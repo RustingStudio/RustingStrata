@@ -1,6 +1,8 @@
 use std::process::Command;
 
 fn main() {
+    // Never exists, so cargo reruns this script on every build.
+    println!("cargo:rerun-if-changed=.strata-always-rerun");
     let commit = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
