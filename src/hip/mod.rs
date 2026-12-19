@@ -549,6 +549,7 @@ impl Gpu {
         hip.check(unsafe { (hip.stream_create)(&mut side, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(side)")?;
         let marks = (0..MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
         let mut module: ffi::Module = std::ptr::null_mut();
+        crate::say!("hip: loading kernels for {arch} with hipModuleLoadData (hiprtc {tag})");
         hip.check(unsafe { (hip.module_load)(&mut module, obj.as_ptr().cast()) }, "hipModuleLoadData")?;
         let mut fns = HashMap::new();
         for name in kernel_names() {
@@ -1148,7 +1149,10 @@ fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::R
     // compile again instead of handing the loader a truncated object (which fails as "no kernel image is available"
     // and silently leaves the model on the CPU).
     if let Ok(b) = std::fs::read(&path) {
-        if b.starts_with(b"\x7fELF") { return Ok(b) }
+        if b.starts_with(b"\x7fELF") {
+            crate::detail!("hip: cached kernels from {}", path.display());
+            return Ok(b);
+        }
         crate::say!("HIP kernel cache {:016x} is not an ELF object; compiling again", cache_key(src, arch, tag));
         let _ = std::fs::remove_file(&path);
     }

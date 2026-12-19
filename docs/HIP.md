@@ -386,6 +386,7 @@ expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 w
 |---|---|
 | `no HIP runtime: ...` | Install the ROCm runtime, or point `STRATA_HIP` at `libamdhip64.so`. |
 | `hiprtc is required to compile the kernels` | Install hiprtc, or point `STRATA_HIPRTC` at `libhiprtc.so`. |
+| Startup stalls at `hipModuleLoadData` | On Windows a mixed ROCm installation can hang even with cached kernels. Check that `STRATA_HIP` and `STRATA_HIPRTC` point to DLLs from the same installation. If set, `HIP_DEVICE_LIB_PATH` should point to its device libraries. Set `STRATA_VERBOSE=1` to see the cache path. |
 | `hipInit: ...` | Check that `rocminfo` lists the card and that your user can open `/dev/kfd`. |
 | `cannot read the device's gfx architecture; set STRATA_HIP_ARCH (e.g. gfx1201)` | Set `STRATA_HIP_ARCH`. |
 | `HIP backend needs wave32; <gfx> reports warp size 64` | Use `--backend vulkan`. |
