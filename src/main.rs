@@ -389,6 +389,9 @@ struct CalibSetup {
     /// V cache type, as `--v` of the other commands.
     #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
+    /// Place the KV cache in host RAM for all layers or from block N on.
+    #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
+    kv_host: Option<String>,
     /// The GGUF with the n-gram table, or the shard that is in another folder, as `--ple` of the other commands.
     #[arg(long)]
     ple: Option<PathBuf>,
@@ -428,6 +431,7 @@ impl CalibSetup {
         let mut val = |flag: &str, v: Option<String>| if let Some(v) = v { a.extend([flag.to_string(), v]); };
         val("--k", self.k.clone());
         val("--v", self.v.clone());
+        val("--kv-host", self.kv_host.clone());
         val("--threads", self.threads.map(|n| n.to_string()));
         val("--cache-ram", self.cache_ram.map(|n| n.to_string()));
         val("--ram-margin", self.ram_margin.map(|n| n.to_string()));
@@ -1244,6 +1248,7 @@ impl Engine {
         CalibSetup {
             k: self.k.clone(),
             v: self.v.clone(),
+            kv_host: self.kv_host.clone(),
             ple: None, // `serve` sets `STRATA_PLE` before calibrating; `CalibSetup::args` does not emit `--ple`
             threads: self.threads,
             cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
@@ -8240,7 +8245,7 @@ mod calibrate_cli_tests {
     fn serve_calibrate_forwards_kv_setup_and_aux_flag() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
-            "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16",
+            "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--kv-host", "3",
             "--threads", "6", "--cache-ram", "0", "--ram-margin", "1024", "--max-ram", "8192",
             "--cpu-frac", "0.5", "--host-share", "4", "--arena", "--pin", "--prefill-cpu",
             "--backend", "vulkan", "--device", "1,0", "--split", "30,70", "--vram-margin", "0:512,1:256",
@@ -8256,7 +8261,7 @@ mod calibrate_cli_tests {
         assert_eq!(s.vram_margin, vec!["256", "512"]);
         assert_eq!(s.aux, Some(("--mtp-model", PathBuf::from("head.gguf"))));
         assert_eq!(s.extra, [
-            "--k", "q8", "--v", "f16", "--threads", "6", "--cache-ram", "0",
+            "--k", "q8", "--v", "f16", "--kv-host", "3", "--threads", "6", "--cache-ram", "0",
             "--ram-margin", "1024", "--max-ram", "8192", "--cpu-frac", "0.5", "--host-share", "4",
             "--arena", "--pin", "--prefill-cpu",
         ]);
@@ -8269,6 +8274,7 @@ mod calibrate_cli_tests {
         assert_eq!(bench.kv, "turbo4-3");
         assert_eq!(bench.k.as_deref(), Some("q8"));
         assert_eq!(bench.v.as_deref(), Some("f16"));
+        assert_eq!(bench.kv_host.as_deref(), Some("3"));
         assert_eq!(bench.threads, Some(6));
         assert_eq!(bench.cache_ram, 0);
         assert_eq!(bench.ram_margin, 1024);
