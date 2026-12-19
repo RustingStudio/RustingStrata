@@ -203,6 +203,10 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
   an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
   cache and the thinking.
 - Vulkan was run; CUDA and HIP were not.
+- A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
+  times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
+  matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and
+  Vulkan only (CUDA and HIP have no MXFP8 kernels); `STRATA_NEMO_NOFP8=1` turns it off.
 
 How it runs on the GPU:
 
@@ -224,6 +228,7 @@ How it runs on the GPU:
 | `STRATA_NEMO_NODEV` | unset | `1` keeps the streams and the attention on the host (the recurrent layers stay on the GPU) |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
+| `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8 |
 
 Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, a prompt of 512 tokens and 256 generated: with an 11 GB
 expert budget prefill is 47 tokens/s and decode 19.3 tokens/s; with 14 GB prefill is 52 and decode 21. The MXFP4 file
@@ -395,6 +400,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | Name | What it does |
 |---|---|
 | `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 256 |
+| `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
 | `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token |

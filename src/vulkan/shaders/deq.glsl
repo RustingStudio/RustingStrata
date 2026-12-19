@@ -496,6 +496,11 @@ void deq8(U8 w, uint b, uint sub, out float o[8]) {
     } else if (T == 43) {  // F8_E4M3
         uvec2 v = ld8(w, b + sub * 8u);
         [[unroll]] for (uint i = 0; i < 8; i++) o[i] = f8_e4m3_to_f32(((i < 4 ? v.x : v.y) >> (8u * (i & 3u))) & 0xFFu);
+    } else if (T == 141) {  // MXFP8 (never in a file), 8 blocks of 33: an E8M0 scale 2^(e - 127), then 32 E4M3 bytes
+        // Blocks start at any byte, so the values are read bytewise. e = 0 is the subnormal 2^-127.
+        uint p = b + 33 * (sub >> 2), o8 = p + 1 + (sub & 3) * 8, e = u8_(w, p);
+        float d = uintBitsToFloat(e == 0u ? 0x00400000u : e << 23);
+        [[unroll]] for (uint i = 0; i < 8; i++) o[i] = f8_e4m3_to_f32(u8_(w, o8 + i)) * d;
     } else {
         int q[8]; float d, m;
         qi8(w, b, sub, q, d, m);

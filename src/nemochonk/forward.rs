@@ -87,6 +87,9 @@ pub struct NemoModel<'a> {
     chk: Vec<Vec<f32>>,
     /// The same, right after each layer's mixer.
     chk_mid: Vec<Vec<f32>>,
+    /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
+    /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
+    _repacked: Vec<Box<[u8]>>,
 }
 
 /// A small tensor as f32 values, read from the host map (a GPU copy of it would never be used).
@@ -105,17 +108,50 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
 /// A weight type without kernels on the open backend (MXFP4 on CUDA and HIP, F16 experts) is an error: the expert paths
-/// would hand it to the GPU anyway.
-fn load<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
+/// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
+/// bytes go to `packs`.
+fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
+    let heap = if let Some(b) = repack_fp8(name, &m) {
+        let mut p = packs.borrow_mut();
+        (p.bf16, p.fp8) = (p.bf16 + m.data.len(), p.fp8 + b.len());
+        // SAFETY: the box's heap bytes stay put when it moves into `NemoModel::_repacked`, which drops after every Mat
+        // of the model and is never written. Their pages are never dropped either (`Dev::upload_heap` below): the CPU
+        // paths read `m.data` (a matvec without a VRAM copy, `STRATA_NEMO_CHECK`).
+        (m.data, m.ty) = (unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) }, crate::quant::GgmlType::MXFP8);
+        p.boxes.push(b);
+        true
+    } else { false };
     if let Some((backend, ..)) = crate::deepseek::mat::dev_info() {
         anyhow::ensure!(gpu_ok(m.ty, backend, name.contains("_exps")),
             "{name} is {}, which has no {backend} kernels (STRATA_DS_GPU=0 runs the model on the CPU)", m.ty.name());
     }
     if !name.contains("_exps") {
-        m.gpu = crate::deepseek::mat::dev::get().and_then(|d| d.lock().unwrap().upload(m.data, m.ty, m.rows, m.cols, m.scale));
+        m.gpu = crate::deepseek::mat::dev::get().and_then(|d| {
+            let mut d = d.lock().unwrap();
+            if heap { d.upload_heap(m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
+        });
     }
     Ok(m)
+}
+
+/// The MXFP8 repacks of a model's load and their sizes (`load`).
+#[derive(Default)]
+struct Packs { boxes: Vec<Box<[u8]>>, bf16: usize, fp8: usize }
+
+/// A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 along a row an E4M3
+/// value times one power of two, as weights dequantised from block-scaled FP8 are) comes back as MXFP8: the same values
+/// in 33 bytes a block instead of 64 (`quant::bf16_blocks_to_mxfp8`, exact to the bit or nothing: a matrix with a block off
+/// the grid stays BF16, the check stopping at that block). Which of a file's matrices qualify is decided per matrix at load;
+/// the `detail` line says how many. Only on the CPU and on Vulkan: CUDA and HIP have no MXFP8 kernels, so there the
+/// matrices stay BF16. `STRATA_NEMO_NOFP8=1` turns it off.
+fn repack_fp8(name: &str, m: &Mat) -> Option<Box<[u8]>> {
+    use crate::quant::GgmlType;
+    if m.ty != GgmlType::BF16 || m.cols % 32 != 0 || name.contains("_exps") || std::env::var_os("STRATA_NEMO_NOFP8").is_some() { return None; }
+    if let Some((be, ..)) = crate::deepseek::mat::dev_info() && !GgmlType::MXFP8.gpu(be) { return None; }
+    const CHUNK: usize = 1 << 16;  // values a task: 128 KiB of BF16
+    let mut out = vec![0u8; m.data.len() / 64 * 33].into_boxed_slice();
+    m.data.par_chunks(2 * CHUNK).zip(out.par_chunks_mut(CHUNK / 32 * 33)).all(|(s, d)| crate::quant::bf16_blocks_to_mxfp8(s, d)).then_some(out)
 }
 
 static HITS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
@@ -187,7 +223,9 @@ impl<'a> NemoModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = NemoConfig::from_gguf(g)?;
         // `Mat::load` puts a matrix in VRAM when the GPU path is open (STRATA_DS_GPU=1); the routed experts stay mapped.
-        let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"));
+        let packs = std::cell::RefCell::new(Packs::default());
+        let t0 = std::time::Instant::now();
+        let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
         let v = |il: usize, n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -224,10 +262,16 @@ impl<'a> NemoModel<'a> {
         let rec = (0..cfg.n_layer).map(|il| if cfg.recurrent(il) {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
+        let out_w = load(g, "output.weight", &packs)?;
+        let packs = packs.into_inner();
+        if !packs.boxes.is_empty() {
+            crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
+                packs.boxes.len(), packs.bf16 as f64 / 1e9, packs.fp8 as f64 / 1e9, t0.elapsed().as_secs_f64());
+        }
         Ok(NemoModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
-            out_w: load(g, "output.weight")?,
+            out_w,
             head_read: vec_f32(g, "hc_head_read.weight")?,
             kv: vec![Kv::default(); cfg.n_layer],
             rec,
@@ -243,6 +287,7 @@ impl<'a> NemoModel<'a> {
             force_host: false,
             chk: vec![],
             chk_mid: vec![],
+            _repacked: packs.boxes,
         })
     }
 
