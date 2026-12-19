@@ -73,6 +73,9 @@ impl Model<'_> {
 }
 
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
+/// Tokens per `ple_page_batches` batch.
+pub(crate) const PLE_AHEAD_BATCH: usize = 256;
+
 struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
@@ -985,6 +988,17 @@ impl<'a> Model<'a> {
         pages.into_iter().map(|a| (a, 4096)).collect()
     }
 
+    /// `ple_pages` for each `PLE_AHEAD_BATCH` tokens of a prompt that starts after `prev`, in order, each batch
+    /// continuing from the history the one before left (as `ple_batch` does on the chunks). Lazy, so the first
+    /// batch can be queued before the rest is hashed.
+    pub fn ple_page_batches<'s>(&'s self, mut prev: [i64; 2], tokens: &'s [u32]) -> impl Iterator<Item = Vec<(usize, usize)>> + 's {
+        tokens.chunks(PLE_AHEAD_BATCH).map(move |ch| {
+            let pages = self.ple_pages(prev, ch);
+            for &tk in ch { self.ple_rows(&mut prev, tk); }
+            pages
+        })
+    }
+
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
@@ -1611,6 +1625,92 @@ mod tests {
         assert!((route[1].1 - 3.66 * 0.8 / 0.9).abs() < 1e-6);
         let plain = select_experts(&[0.1, 0.8, 0.4], None, 2, 0.0);
         assert_eq!(plain.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    /// A tiny qwen3 with a zero Q8_0 n-gram table of 200000 rows (34 bytes each, so rows straddle pages) and PLE
+    /// metadata in two heads (one per order): the rows of a token depend on the two tokens before it.
+    fn ple_model(tag: &str) -> (std::path::PathBuf, Gguf) {
+        let path = std::env::temp_dir().join(format!("strata-ple-pages-{}-{tag}.gguf", std::process::id()));
+        crate::testutil::make_qwen3_ple_table(&path, 200_000);
+        (path.clone(), Gguf::open(&path).unwrap())
+    }
+
+    fn with_ple(g: &Gguf) -> Model<'_> {
+        let mut m = Model::load(g).unwrap();
+        m.cfg.n_embd_ple = 32;
+        m.ple = Some(Ple { mult: vec![7919, 104_729, 1_299_709], off: vec![0, 100_000], vocab: vec![99_991, 99_989], eos: 3, heads_per_ngram: 1, direct: None });
+        m
+    }
+
+    fn pages_of(m: &Model, rows: &[u64]) -> Vec<(usize, usize)> {
+        let t = m.w.get("per_layer_token_embd.weight").unwrap();
+        let (base, rb) = (t.data.as_ptr() as usize, t.row_bytes());
+        let mut p: Vec<usize> = rows.iter().flat_map(|&r| { let a = base + r as usize * rb; [a & !4095, (a + rb - 1) & !4095] }).collect();
+        p.sort_unstable();
+        p.dedup();
+        p.into_iter().map(|a| (a, 4096)).collect()
+    }
+
+    /// A row that starts in one page and ends in the next is read ahead as both pages.
+    #[test]
+    fn ple_pages_covers_both_pages_of_a_row_across_a_boundary() {
+        let (path, g) = ple_model("boundary");
+        let m = with_ple(&g);
+        let t = m.w.get("per_layer_token_embd.weight").unwrap();
+        let (base, rb) = (t.data.as_ptr() as usize, t.row_bytes());
+        assert_eq!(rb, 34);
+        let straddles = |r: u64| { let a = base + r as usize * rb; a & !4095 != (a + rb - 1) & !4095 };
+        let mut found = 0;
+        for tk in 0..2000u32 {
+            let mut prev = [-1i64; 2];
+            let rows = m.ple_rows(&mut prev, tk);
+            let pages = m.ple_pages([-1; 2], &[tk]);
+            for &r in &rows {
+                let a = base + r as usize * rb;
+                assert!(pages.contains(&(a & !4095, 4096)), "token {tk} row {r}: first page missing");
+                assert!(pages.contains(&((a + rb - 1) & !4095, 4096)), "token {tk} row {r}: last page missing");
+                found += straddles(r) as usize;
+            }
+            assert!(pages.windows(2).all(|w| w[0].0 < w[1].0), "sorted and unique");
+        }
+        assert!(found > 0, "no token read a row across a page boundary: the fixture does not test it");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A 300-token prompt split at the 256-token batch: the second batch hashes with the history `ple_batch`
+    /// leaves after the first, not with a fresh sequence start.
+    #[test]
+    fn ple_page_batches_continue_the_history_across_the_batch_boundary() {
+        let (path, g) = ple_model("split");
+        let m = with_ple(&g);
+        let tokens: Vec<u32> = (0..300u32).map(|i| (i * 37 + 11) % 61).collect();
+        assert_eq!(PLE_AHEAD_BATCH, 256);
+        let batches: Vec<_> = m.ple_page_batches([-1; 2], &tokens).collect();
+        assert_eq!(batches.len(), 2);
+
+        // The reference: ple_batch over the whole prompt in the same two pieces, rows hashed one token at a time.
+        let mut prev = [-1i64; 2];
+        let pe = m.ple_batch(&mut prev, &tokens[..PLE_AHEAD_BATCH]);
+        assert_eq!(pe.len(), PLE_AHEAD_BATCH * m.cfg.n_embd);
+        let mut ref_prev = [-1i64; 2];
+        let first: Vec<u64> = tokens[..PLE_AHEAD_BATCH].iter().flat_map(|&t| m.ple_rows(&mut ref_prev, t)).collect();
+        assert_eq!(prev, ref_prev, "ple_batch leaves the same history");
+        let second: Vec<u64> = tokens[PLE_AHEAD_BATCH..].iter().flat_map(|&t| m.ple_rows(&mut prev, t)).collect();
+        assert_eq!(batches[0], pages_of(&m, &first));
+        assert_eq!(batches[1], pages_of(&m, &second));
+
+        // The history matters: starting the second batch fresh reads other rows.
+        let fresh: Vec<u64> = { let mut p = [-1i64; 2]; tokens[PLE_AHEAD_BATCH..].iter().flat_map(|&t| m.ple_rows(&mut p, t)).collect() };
+        assert_ne!(second, fresh);
+        assert_ne!(batches[1], pages_of(&m, &fresh));
+        // One batch over the whole prompt reads the union.
+        let mut all: Vec<_> = batches.concat();
+        all.sort_unstable();
+        all.dedup();
+        let mut p = [-1i64; 2];
+        let whole: Vec<u64> = tokens.iter().flat_map(|&t| m.ple_rows(&mut p, t)).collect();
+        assert_eq!(all, pages_of(&m, &whole));
+        std::fs::remove_file(path).ok();
     }
 
     fn w_str(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
