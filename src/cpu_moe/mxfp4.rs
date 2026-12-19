@@ -45,20 +45,8 @@ pub(crate) fn rows(data: &[u8], rows: usize, cols: usize, scale: f32, xs: &[&[f3
         let input = pack(x);
         out.par_chunks_mut(32).enumerate().for_each(|(tile, dst)| {
             let start = tile * 32 * stride;
-            // Keep four independent sums in flight. All four rows reuse the same
-            // activation bytes and block sums without reassociating the float adds.
-            let mut chunks = dst.chunks_exact_mut(4);
-            let mut weights = &data[start..];
-            for group in &mut chunks {
-                let (four, rest) = weights.split_at(4 * stride);
-                let sums = unsafe { dot::<4, 1>(four, stride, [&input]) };
-                for (v, [sum]) in group.iter_mut().zip(sums) {
-                    *v = sum * scale;
-                }
-                weights = rest;
-            }
-            for (v, row) in chunks.into_remainder().iter_mut().zip(weights.chunks_exact(stride)) {
-                *v = unsafe { dot::<1, 1>(row, stride, [&input])[0][0] } * scale;
+            unsafe {
+                decode_tile(&data[start..], stride, &input, scale, dst);
             }
         });
         return Some(out);
@@ -66,21 +54,8 @@ pub(crate) fn rows(data: &[u8], rows: usize, cols: usize, scale: f32, xs: &[&[f3
     let inputs: Vec<_> = xs.iter().map(|x| pack(x)).collect();
     out.par_chunks_mut(32 * n).enumerate().for_each(|(tile, dst)| {
         let start = tile * 32 * stride;
-        for (ys, row) in dst.chunks_exact_mut(n).zip(data[start..].chunks_exact(stride)) {
-            for (x, y) in inputs.chunks(4).zip(ys.chunks_mut(4)) {
-                unsafe {
-                    match x {
-                        [a, b, c, d] => y.copy_from_slice(&dot::<1, 4>(row, stride, [a, b, c, d])[0]),
-                        [a, b, c] => y.copy_from_slice(&dot::<1, 3>(row, stride, [a, b, c])[0]),
-                        [a, b] => y.copy_from_slice(&dot::<1, 2>(row, stride, [a, b])[0]),
-                        [a] => y[0] = dot::<1, 1>(row, stride, [a])[0][0],
-                        _ => unreachable!(),
-                    }
-                }
-                for v in y {
-                    *v *= scale;
-                }
-            }
+        unsafe {
+            prefill_tile(&data[start..], stride, &inputs, scale, dst);
         }
     });
     let mut tokens = vec![0.0; out.len()];
@@ -92,9 +67,54 @@ pub(crate) fn rows(data: &[u8], rows: usize, cols: usize, scale: f32, xs: &[&[f3
     Some(tokens)
 }
 
+// Keep the runtime feature boundary outside the decode loop so the compiler
+// can reuse the shuffle constants across all rows of a tile.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
+unsafe fn decode_tile(data: &[u8], stride: usize, input: &Packed, scale: f32, dst: &mut [f32]) {
+    // Keep four independent sums in flight. All four rows reuse the same
+    // activation bytes and block sums without reassociating the float adds.
+    let mut chunks = dst.chunks_exact_mut(4);
+    let mut weights = data;
+    for group in &mut chunks {
+        let (four, rest) = weights.split_at(4 * stride);
+        let sums = unsafe { dot::<4, 1>(four, stride, [input]) };
+        for (v, [sum]) in group.iter_mut().zip(sums) {
+            *v = sum * scale;
+        }
+        weights = rest;
+    }
+    for (v, row) in chunks.into_remainder().iter_mut().zip(weights.chunks_exact(stride)) {
+        *v = unsafe { dot::<1, 1>(row, stride, [input])[0][0] } * scale;
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
+unsafe fn prefill_tile(data: &[u8], stride: usize, inputs: &[Packed], scale: f32, dst: &mut [f32]) {
+    for (ys, row) in dst.chunks_exact_mut(inputs.len()).zip(data.chunks_exact(stride)) {
+        for (x, y) in inputs.chunks(4).zip(ys.chunks_mut(4)) {
+            unsafe {
+                match x {
+                    [a, b, c, d] => y.copy_from_slice(&dot::<1, 4>(row, stride, [a, b, c, d])[0]),
+                    [a, b, c] => y.copy_from_slice(&dot::<1, 3>(row, stride, [a, b, c])[0]),
+                    [a, b] => y.copy_from_slice(&dot::<1, 2>(row, stride, [a, b])[0]),
+                    [a] => y[0] = dot::<1, 1>(row, stride, [a])[0][0],
+                    _ => unreachable!(),
+                }
+            }
+            for v in y {
+                *v *= scale;
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
+#[inline]
 unsafe fn dot<const R: usize, const N: usize>(data: &[u8], stride: usize, xs: [&Packed; N]) -> [[f32; N]; R] {
-    let rows: [_; R] = std::array::from_fn(|r| data[r * stride..][..stride].as_chunks::<136>().0);
+    let mut rows = [&[][..]; R];
+    for (r, row) in rows.iter_mut().enumerate() {
+        *row = data[r * stride..][..stride].as_chunks::<136>().0;
+    }
     let mut out = [[0.0; N]; R];
     // SAFETY: each weight slice has 136 bytes (last load at 72), qs has
     // four 64-byte vectors and bs has 16 i16 sums. All loads are unaligned.
