@@ -661,6 +661,9 @@ impl ExpertCache {
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
         anyhow::ensure!(!self.poisoned, "expert cache is quarantined after an unrecoverable metadata error");
         if self.mapped || self.arena { return Ok(false); }
+        if self.indirect() {
+            return self.resize_indirect(m, gpu, budget);
+        }
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
         let eff_budget = budget.min(self.full.0);
         let frac = (eff_budget as f64 / total.max(1) as f64).min(1.0);
@@ -692,6 +695,296 @@ impl ExpertCache {
             reused_logical_slots: 0,
         };
         Ok(true)
+    }
+
+    fn expert_score(&self, il: usize, e: usize) -> f32 {
+        let idx = il * self.n_expert + e;
+        self.counts[idx] + 0.01 * self.long[idx]
+    }
+
+    fn resize_indirect(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
+        let mut changed = false;
+        let res = self.resize_indirect_inner(m, gpu, budget, &mut changed);
+        if res.is_err() && changed {
+            // Invalidate captured graphs whenever a partially completed resize moved or retired any address.
+            let _ = gpu.graph_clear();
+        }
+        res
+    }
+
+    fn resize_indirect_inner(&mut self, m: &Model, gpu: &dyn Backend, budget: usize, changed: &mut bool) -> anyhow::Result<bool> {
+        let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
+        let eff_budget = budget.min(self.full.0);
+        let frac = (eff_budget as f64 / total.max(1) as f64).min(1.0);
+        let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
+        let (w0, m0, d0) = (self.weight_htod_bytes, self.metadata_htod_bytes, self.dtod_bytes);
+        let mut tel = ResizeTelemetry {
+            requested_budget_bytes: budget as u64,
+            effective_budget_bytes: eff_budget as u64,
+            ..Default::default()
+        };
+        let seg_target = indirect_segment_bytes();
+
+        for p in 0..self.pools.len() {
+            let target_slots = want[p];
+            let stride = self.pools[p].slot_bytes;
+            let cur_cap = self.pools[p].slot_cap();
+            let cur_res = self.pools[p].resident_count();
+
+            if target_slots < cur_cap && !self.pools[p].segments.is_empty() {
+                let mut keep_segs = 0usize;
+                let mut kept_slots = 0usize;
+                for seg in &self.pools[p].segments {
+                    if kept_slots + seg.slots <= target_slots {
+                        kept_slots += seg.slots;
+                        keep_segs += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                // Budget below one preferred segment: compact the `target_slots` hottest experts into a
+                // right-sized segment (`target_slots * stride`) so we never silently exceed the requested budget.
+                if keep_segs == 0 && target_slots > 0 {
+                    let mut all_live: Vec<(usize, usize, usize)> = Vec::new();
+                    for s in 0..self.pools[p].owner.len() {
+                        if let Some((il, e)) = self.pools[p].owner[s] {
+                            if self.pools[p].slot_locs[s].is_some() { all_live.push((s, il, e)); }
+                        }
+                    }
+                    all_live.sort_by(|a, b| self.expert_score(b.1, b.2).total_cmp(&self.expert_score(a.1, a.2)).then(a.0.cmp(&b.0)));
+                    let keep_n = target_slots.min(all_live.len());
+                    if let Ok(compact_buf) = gpu.zeros::<u8>(target_slots * stride) {
+                        gpu.sync()?;
+                        let new_seg_idx = self.pools[p].segments.len();
+                        tel.allocated_gpu_bytes += compact_buf.len() as u64;
+                        self.pools[p].segments.push(Segment { buf: compact_buf, slots: target_slots });
+                        for (k, &(slot, _, _)) in all_live.iter().take(keep_n).enumerate() {
+                            let (src_seg, src_off) = self.pools[p].slot_locs[slot].unwrap();
+                            let dst_off = k * stride;
+                            gpu.dtod(&self.pools[p].segments[src_seg].buf, src_off,
+                                     &self.pools[p].segments[new_seg_idx].buf, dst_off, stride)?;
+                            gpu.sync()?;
+                            self.dtod_bytes += stride as u64;
+                            let new_addr = self.pools[p].segments[new_seg_idx].buf.addr() + dst_off as u64;
+                            let old_addr = self.pools[p].slot_addrs[slot];
+                            self.pools[p].slot_locs[slot] = Some((new_seg_idx, dst_off));
+                            self.pools[p].slot_addrs[slot] = new_addr;
+                            if let Err(err) = sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes) {
+                                self.pools[p].slot_locs[slot] = Some((src_seg, src_off));
+                                self.pools[p].slot_addrs[slot] = old_addr;
+                                return Err(err);
+                            }
+                            tel.relocated_experts += 1;
+                            *changed = true;
+                        }
+                        for &(slot, _, _) in all_live.iter().skip(keep_n) {
+                            self.invalidate_slot(gpu, p, slot)?;
+                            tel.evicted_experts += 1;
+                            *changed = true;
+                        }
+                        let freed = self.retire_unreferenced_segments(gpu)?;
+                        tel.released_gpu_bytes += freed as u64;
+                        if freed > 0 { *changed = true; }
+                    } else {
+                        // Tight VRAM fallback: retire oversized segments first, then allocate exact compact segment.
+                        let hot_keep: Vec<(usize, usize)> = all_live.iter().take(keep_n).map(|&(_, il, e)| (il, e)).collect();
+                        for &(slot, _, _) in &all_live {
+                            self.invalidate_slot(gpu, p, slot)?;
+                            tel.evicted_experts += 1;
+                            *changed = true;
+                        }
+                        let freed = self.retire_unreferenced_segments(gpu)?;
+                        tel.released_gpu_bytes += freed as u64;
+                        let compact_buf = gpu.zeros::<u8>(target_slots * stride)?;
+                        tel.allocated_gpu_bytes += compact_buf.len() as u64;
+                        let seg_idx = self.pools[p].segments.len();
+                        self.pools[p].segments.push(Segment { buf: compact_buf, slots: target_slots });
+                        for (k, (il, e)) in hot_keep.into_iter().enumerate() {
+                            let Some((slot, reused)) = self.pools[p].alloc_logical_slot() else { break };
+                            self.pools[p].slot_locs[slot] = Some((seg_idx, k * stride));
+                            self.pools[p].owner[slot] = Some((il, e));
+                            self.admit_indirect_slot(m, gpu, p, il, e, slot)?;
+                            tel.admitted_experts += 1;
+                            if reused { tel.reused_logical_slots += 1; }
+                            *changed = true;
+                        }
+                    }
+                    continue;
+                }
+
+                if keep_segs < self.pools[p].segments.len() {
+                    let mut past: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut low: Vec<(usize, usize, usize)> = Vec::new();
+                    for s in 0..self.pools[p].owner.len() {
+                        let Some((il, e)) = self.pools[p].owner[s] else { continue };
+                        let Some((si, _)) = self.pools[p].slot_locs[s] else { continue };
+                        if si >= keep_segs { past.push((s, il, e)); } else { low.push((s, il, e)); }
+                    }
+                    past.sort_by(|a, b| self.expert_score(b.1, b.2).total_cmp(&self.expert_score(a.1, a.2)).then(a.0.cmp(&b.0)));
+                    low.sort_by(|a, b| self.expert_score(a.1, a.2).total_cmp(&self.expert_score(b.1, b.2)).then(a.0.cmp(&b.0)));
+
+                    let mut vacant_phys = self.pools[p].vacant_physical_slots(keep_segs);
+                    let mut low_idx = 0usize;
+                    if !past.is_empty() { gpu.sync()?; }
+
+                    for (past_slot, pil, pe) in past {
+                        let Some((src_seg, src_off)) = self.pools[p].slot_locs[past_slot] else { continue };
+                        if let Some((dst_seg, dst_off)) = vacant_phys.pop() {
+                            gpu.dtod(&self.pools[p].segments[src_seg].buf, src_off,
+                                     &self.pools[p].segments[dst_seg].buf, dst_off, stride)?;
+                            gpu.sync()?;
+                            self.dtod_bytes += stride as u64;
+                            let new_addr = self.pools[p].segments[dst_seg].buf.addr() + dst_off as u64;
+                            let old_addr = self.pools[p].slot_addrs[past_slot];
+                            self.pools[p].slot_locs[past_slot] = Some((dst_seg, dst_off));
+                            self.pools[p].slot_addrs[past_slot] = new_addr;
+                            if let Err(err) = sync_addr_entry(&self.pools, gpu, p, past_slot, &mut self.metadata_htod_bytes) {
+                                self.pools[p].slot_locs[past_slot] = Some((src_seg, src_off));
+                                self.pools[p].slot_addrs[past_slot] = old_addr;
+                                return Err(err);
+                            }
+                            tel.relocated_experts += 1;
+                            *changed = true;
+                        } else if low_idx < low.len()
+                            && self.expert_score(pil, pe) > self.expert_score(low[low_idx].1, low[low_idx].2)
+                        {
+                            let (cold_slot, _, _) = low[low_idx];
+                            low_idx += 1;
+                            let (dst_seg, dst_off) = self.pools[p].slot_locs[cold_slot].unwrap();
+                            self.invalidate_slot(gpu, p, cold_slot)?;
+                            gpu.sync()?;
+                            gpu.dtod(&self.pools[p].segments[src_seg].buf, src_off,
+                                     &self.pools[p].segments[dst_seg].buf, dst_off, stride)?;
+                            gpu.sync()?;
+                            self.dtod_bytes += stride as u64;
+                            let new_addr = self.pools[p].segments[dst_seg].buf.addr() + dst_off as u64;
+                            let old_addr = self.pools[p].slot_addrs[past_slot];
+                            self.pools[p].slot_locs[past_slot] = Some((dst_seg, dst_off));
+                            self.pools[p].slot_addrs[past_slot] = new_addr;
+                            if let Err(err) = sync_addr_entry(&self.pools, gpu, p, past_slot, &mut self.metadata_htod_bytes) {
+                                self.pools[p].slot_locs[past_slot] = Some((src_seg, src_off));
+                                self.pools[p].slot_addrs[past_slot] = old_addr;
+                                return Err(err);
+                            }
+                            tel.evicted_experts += 1;
+                            tel.relocated_experts += 1;
+                            *changed = true;
+                        } else {
+                            self.invalidate_slot(gpu, p, past_slot)?;
+                            tel.evicted_experts += 1;
+                            *changed = true;
+                        }
+                    }
+
+                    let freed = self.retire_unreferenced_segments(gpu)?;
+                    tel.released_gpu_bytes += freed as u64;
+                    if freed > 0 { *changed = true; }
+                }
+            } else if target_slots > cur_res {
+                let n = self.n_expert;
+                let mut cands: Vec<(usize, usize)> = Vec::new();
+                for (il, lopt) in self.layers.iter().enumerate() {
+                    let Some(lx) = lopt.as_ref() else { continue };
+                    if lx.pool != p { continue; }
+                    for e in 0..n {
+                        if lx.table[e] < 0 { cands.push((il, e)); }
+                    }
+                }
+                cands.sort_by(|a, b| self.expert_score(b.0, b.1).total_cmp(&self.expert_score(a.0, a.1)).then(a.cmp(b)));
+                let mut cand_iter = cands.into_iter();
+                let mut res_now = cur_res;
+
+                let vacant_phys = self.pools[p].vacant_physical_slots(self.pools[p].segments.len());
+                for (seg_idx, off) in vacant_phys {
+                    if res_now >= target_slots { break; }
+                    let Some((il, e)) = cand_iter.next() else { break };
+                    let Some((slot, reused)) = self.pools[p].alloc_logical_slot() else { break };
+                    self.pools[p].slot_locs[slot] = Some((seg_idx, off));
+                    self.pools[p].owner[slot] = Some((il, e));
+                    if let Err(err) = self.admit_indirect_slot(m, gpu, p, il, e, slot) {
+                        self.pools[p].slot_locs[slot] = None;
+                        self.pools[p].slot_addrs[slot] = 0;
+                        self.pools[p].owner[slot] = None;
+                        if let Some(lx) = self.layers[il].as_mut() { lx.table[e] = -1; }
+                        return Err(err);
+                    }
+                    res_now += 1;
+                    tel.admitted_experts += 1;
+                    if reused { tel.reused_logical_slots += 1; }
+                    *changed = true;
+                }
+
+                let mut need_slots = target_slots.saturating_sub(res_now);
+                let mut per_seg = (seg_target / stride.max(1)).max(1);
+                if need_slots >= 2 && per_seg >= need_slots && self.pools[p].segments.is_empty() {
+                    per_seg = (need_slots / 2).max(1);
+                }
+                while need_slots > 0 {
+                    let take = need_slots.min(per_seg);
+                    let buf = match gpu.zeros::<u8>(take * stride) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            crate::say!("expert grow: segment allocation of {} MB failed ({err:#}); keeping {} resident experts",
+                                (take * stride) >> 20, self.resident_count());
+                            break;
+                        }
+                    };
+                    tel.allocated_gpu_bytes += buf.len() as u64;
+                    let seg_idx = self.pools[p].segments.len();
+                    self.pools[p].segments.push(Segment { buf, slots: take });
+                    let mut filled_in_seg = 0usize;
+                    for k in 0..take {
+                        let Some((il, e)) = cand_iter.next() else { break };
+                        let Some((slot, reused)) = self.pools[p].alloc_logical_slot() else { break };
+                        self.pools[p].slot_locs[slot] = Some((seg_idx, k * stride));
+                        self.pools[p].owner[slot] = Some((il, e));
+                        if let Err(err) = self.admit_indirect_slot(m, gpu, p, il, e, slot) {
+                            self.pools[p].slot_locs[slot] = None;
+                            self.pools[p].slot_addrs[slot] = 0;
+                            self.pools[p].owner[slot] = None;
+                            if let Some(lx) = self.layers[il].as_mut() { lx.table[e] = -1; }
+                            let _ = self.retire_unreferenced_segments(gpu);
+                            return Err(err);
+                        }
+                        filled_in_seg += 1;
+                        tel.admitted_experts += 1;
+                        if reused { tel.reused_logical_slots += 1; }
+                        *changed = true;
+                    }
+                    if filled_in_seg == 0 {
+                        let _ = self.retire_unreferenced_segments(gpu);
+                        break;
+                    }
+                    need_slots = need_slots.saturating_sub(filled_in_seg);
+                }
+            }
+        }
+
+        let actual_alloc: u64 = self.pools.iter().map(|p| p.total_bytes() as u64).sum();
+        let live_bytes: u64 = self.pools.iter().map(|p| (p.resident_count() * p.slot_bytes) as u64).sum();
+        let w_delta = self.weight_htod_bytes - w0;
+        tel.actual_allocated_bytes = actual_alloc;
+        tel.weight_htod_bytes = w_delta;
+        tel.metadata_htod_bytes = self.metadata_htod_bytes - m0;
+        tel.dtod_bytes = self.dtod_bytes - d0;
+        tel.retained_weight_bytes = live_bytes.saturating_sub(w_delta);
+        self.last_resize = tel;
+        Ok(*changed)
+    }
+
+    fn admit_indirect_slot(&mut self, m: &Model, gpu: &dyn Backend, p: usize, il: usize, e: usize, slot: usize) -> anyhow::Result<()> {
+        let n = self.n_expert;
+        place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, slot, Pages::Cold, &mut self.weight_htod_bytes)?;
+        sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes)?;
+        if let Err(err) = sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes) {
+            self.pools[p].slot_addrs[slot] = 0;
+            if sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes).is_err() {
+                self.quarantine(gpu);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Slots in the pools now, and their bytes and slots at the load.
