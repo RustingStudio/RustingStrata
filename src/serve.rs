@@ -929,7 +929,7 @@ pub fn slots_for(mut v: serde_json::Value, who: Option<&Who>) -> serde_json::Val
     v
 }
 
-/// Inline `GET /slots` answer from the model thread's last snapshot (used at `--parallel 1` on the connection thread
+/// Inline `GET /slots` answer from the model thread's last snapshot (used on the connection thread
 /// so polling does not queue behind an active reply). Matches `handle()`'s status codes: 503 while no model is loaded,
 /// loading or auto-unloaded, 501 when a loaded CPU/own-backend model exposes no slot state, and 200 otherwise.
 pub fn inline_slots_reply(st: &Stats, who: Option<&Who>) -> (&'static str, Value) {
@@ -939,9 +939,7 @@ pub fn inline_slots_reply(st: &Stats, who: Option<&Who>) -> (&'static str, Value
     if st.slot_list.is_empty() {
         return ("501 Not Implemented", serde_json::json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}}));
     }
-    let mut slots = st.slot_list.clone();
-    // One slot at `--parallel 1`: busy while a reply runs.
-    if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
+    let slots = &st.slot_list;
     ("200 OK", slots_for(serde_json::json!({"slots": slots, "n_slots": slots.len()}), who))
 }
 
@@ -953,11 +951,30 @@ pub struct SlotSnapshot {
     pub id: usize,
     pub n_ctx: usize,
     pub is_processing: bool,
+    pub n_prompt_tokens: usize,
+    pub n_prompt_tokens_processed: usize,
     pub n_ctx_processed: usize,
     pub n_cache_tokens: usize,
     pub owner: u64,
     pub search_start: u64,
     pub n_evaluated_tokens: u64,
+}
+
+impl SlotSnapshot {
+    pub fn begin(&mut self, owner: u64, total: usize) {
+        // A new key must not see the previous user's cache length.
+        if self.owner != owner { self.n_cache_tokens = 0; }
+        self.owner = owner;
+        self.is_processing = true;
+        self.n_prompt_tokens = total;
+        self.n_prompt_tokens_processed = 0;
+        self.n_ctx_processed = 0;
+    }
+
+    pub fn advance(&mut self, position: usize) {
+        self.n_prompt_tokens_processed = self.n_prompt_tokens_processed.max(position.min(self.n_prompt_tokens));
+        self.n_ctx_processed = self.n_prompt_tokens_processed;
+    }
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader

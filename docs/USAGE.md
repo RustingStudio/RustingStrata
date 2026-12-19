@@ -508,6 +508,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | `POST /v1/messages/count_tokens` | Token count of a Messages request. |
 | `GET /props` | As llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |
 | `POST /tokenize`, `POST /detokenize` | As llama-server. |
+| `GET /slots` | Live GPU slots. During a request, `n_prompt_tokens` is the full prompt size and `n_prompt_tokens_processed` advances during prefill. Both reset to zero when idle. Customer keys see only their own slots. |
 | `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
 | `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
 | `POST /api/load` | See [Chat page](#chat-page). |

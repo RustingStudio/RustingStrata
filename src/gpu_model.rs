@@ -2291,6 +2291,11 @@ impl<'a> GpuModel<'a> {
         (if s == self.cur { self.rope_offset != 0 } else { self.seqs[s].rope != 0 }) || self.windowed(s)
     }
 
+    /// Current position, including any prefix reused for this prompt.
+    pub fn slot_position(&self, s: usize) -> usize {
+        if s == self.cur { self.pos } else { self.seqs[s].pos }
+    }
+
     /// The tokens behind slot `s`'s saved state and their owner (see `prefill_cached`).
     pub fn slot_saved(&self, s: usize) -> (&[u32], u64) {
         if s == self.cur { (&self.saved_ids, self.saved_owner) } else { (&self.seqs[s].saved_ids, self.seqs[s].saved_owner) }

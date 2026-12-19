@@ -3816,13 +3816,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             drop(state);
                             return reply(b, "200 OK");
                         }
-                        // `GET /slots` (gputaskman polls it) is answered here from the model thread's last snapshot, so it does
-                        // not wait behind a reply and the client does not time out and drop the connection. Under `--parallel`
-                        // the slots' busy state lives on the model thread, so it queues (`Job::Slots`).
-                        Ok(r) if host.parallel <= 1 && r.method == "GET" && r.path.split('?').next() == Some("/slots")
+                        // `GET /slots` (gputaskman polls it) is answered here from the model thread's last snapshot, so it can answer during prefill.
+                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/slots")
                             && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let (status, body) = {
-                                let st = st.lock().unwrap();
+                                let mut st = st.lock().unwrap();
+                                if st.slot_list.len() == 1 && st.state == "reading" {
+                                    st.refresh_live();
+                                    let read = st.live_prompt_read;
+                                    st.slot_list[0].advance(read);
+                                }
                                 serve::inline_slots_reply(&st, who.as_ref())
                             };
                             return reply(body, status);
@@ -5736,8 +5739,6 @@ enum Job {
     Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
     /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
     Vram { reserve: Option<usize>, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
-    /// `GET /slots`: read all slots' state (busy, ctx, cached tokens, owner). Answers on the model thread.
-    Slots { back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
 }
 
 /// Save, restore or erase slot `id`'s cached prompt; answers as llama-server does.
@@ -5847,14 +5848,14 @@ impl Sched {
     }
 
     /// Take the jobs that come within `wait`.
-    fn take(&mut self, jobs: &std::sync::mpsc::Receiver<Job>, wait: Duration) {
+    fn take(&mut self, jobs: &std::sync::mpsc::Receiver<Job>, wait: Duration, g: &GpuModel, stats: &std::sync::Mutex<serve::Stats>) {
         let mut got: Vec<Job> = jobs.recv_timeout(wait).into_iter().collect();
         got.extend(jobs.try_iter());
         for j in got {
             match j {
-                Job::Done(s) => { self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
+                Job::Done(s) => { stats.lock().unwrap().slot_list[s] = idle_slot(g, s); self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
                 Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
-                j @ (Job::Slot { .. } | Job::Vram { .. } | Job::Slots { .. }) => self.slot_jobs.push(j),
+                j @ (Job::Slot { .. } | Job::Vram { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
             }
         }
@@ -5954,27 +5955,17 @@ impl Serving {
                 if (!open || wake.is_some() || next.lock().unwrap().is_some()) && live.load(Relaxed) == 0 { break; }
                 // A request that comes now stays in the queue and loads the model again.
                 if live.load(Relaxed) == 0 && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
-                s.take(&jobs, s.wait());
+                s.take(&jobs, s.wait(), g, &self.stats);
                 for j in std::mem::take(&mut s.slot_jobs) {
                     match j {
                         Job::Slot { slot, action, file, owner, back } => {
                             let busy = s.held.get(slot).copied().unwrap_or(false);
-                            let _ = back.send(if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) });
+                            let result = if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) };
+                            if !busy && slot < n { self.stats.lock().unwrap().slot_list[slot] = idle_slot(g, slot); }
+                            let _ = back.send(result);
                         }
                         Job::Vram { reserve, back } => { let _ = back.send(g.vram_reserve(reserve)); }
-                        Job::Slots { back } => {
-                            let ctx = g.ctx();
-                            let slots: Vec<_> = (0..n).map(|i| {
-                                let (saved, owner) = g.slot_saved(i);
-                                json!({"id": i, "n_ctx": ctx, "is_processing": s.held[i], "n_ctx_processed": saved.len(),
-                                    "n_cache_tokens": saved.len(), "owner": owner,
-                                    "search_start": 0, "n_evaluated_tokens": 0})
-                            }).collect();
-                            // `n_slots` with the list, as the other two `/slots` replies send it (`Serving::handle`'s
-                            // GPU arm and the inline snapshot arm): a client reads the count from either.
-                            let _ = back.send(Ok(json!({"slots": slots, "n_slots": n})));
-                        }
-                        _ => unreachable!("only slot, vram and slots jobs are queued here"),
+                        _ => unreachable!("only slot and vram jobs are queued here"),
                     }
                 }
                 // Prefill between decode steps, in the free slot whose saved state the prompt extends the furthest, else
@@ -6012,15 +6003,30 @@ impl Serving {
                 }
                 for (sl, _) in &adm { s.held[*sl] = false; }
                 if !adm.is_empty() {
+                    {
+                        let mut st = self.stats.lock().unwrap();
+                        for (sl, job) in &adm {
+                            let (owner, total) = match job {
+                                Job::Chat { ids, owner, .. } => (*owner, ids.len()),
+                                Job::Image { p, owner, .. } => (*owner, p.ids.len()),
+                                _ => unreachable!(),
+                            };
+                            st.slot_list[*sl].begin(owner, total);
+                        }
+                    }
                     // Between two prefill forwards the decoding slots run for as long as the forward before took, so
                     // long prompts share the GPU with them evenly instead of stalling them.
                     // ponytail: an even share; weigh it (or cap the prompt's chunk) if first-token time matters more.
                     let (started, mut t0) = (Instant::now(), Instant::now());
                     let res: Vec<anyhow::Result<(Vec<f32>, usize)>> = {
                         let mut between = |g: &mut GpuModel| {
+                            {
+                                let mut st = self.stats.lock().unwrap();
+                                for (sl, _) in &adm { st.slot_list[*sl].advance(g.slot_position(*sl)); }
+                            }
                             let end = Instant::now() + t0.elapsed();
                             while s.decoding() > 0 && Instant::now() < end {
-                                s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())));
+                                s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())), g, &self.stats);
                                 if s.ready() { s.run(g); }
                             }
                             t0 = Instant::now();
@@ -6060,6 +6066,9 @@ impl Serving {
                             s.tick += 1;
                             s.freed[sl] = s.tick;
                         }
+                        let snapshot = &mut self.stats.lock().unwrap().slot_list[sl];
+                        if s.held[sl] { snapshot.advance(snapshot.n_prompt_tokens); }
+                        else { *snapshot = idle_slot(g, sl); }
                     }
                     gpu_model_stats(g, &mut self.stats.lock().unwrap());
                 }
@@ -6364,15 +6373,15 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
 }
 
-/// Every slot's llama-server record for `GET /slots`, read on the connection thread (`slot_list`). Taken on the model
-/// thread, at load and after each request; `is_processing` is filled in when the route answers.
+fn idle_slot(g: &GpuModel, i: usize) -> serve::SlotSnapshot {
+    let (saved, owner) = g.slot_saved(i);
+    serve::SlotSnapshot { id: i, n_ctx: g.ctx(), is_processing: false, n_ctx_processed: saved.len(),
+        n_prompt_tokens: 0, n_prompt_tokens_processed: 0,
+        n_cache_tokens: saved.len(), owner, search_start: 0, n_evaluated_tokens: 0 }
+}
+
 fn publish_slots(g: &GpuModel, s: &mut serve::Stats) {
-    let ctx = g.ctx();
-    s.slot_list = (0..g.slots()).map(|i| {
-        let (saved, owner) = g.slot_saved(i);
-        serve::SlotSnapshot { id: i, n_ctx: ctx, is_processing: false, n_ctx_processed: saved.len(),
-            n_cache_tokens: saved.len(), owner, search_start: 0, n_evaluated_tokens: 0 }
-    }).collect();
+    s.slot_list = (0..g.slots()).map(|i| idle_slot(g, i)).collect();
 }
 
 /// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
@@ -6706,28 +6715,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => bad(&mut w, format!("{err:#}")) }
         }
-        // llama-server's slot list: the slot count, context and cached tokens of every slot (`GpuModel::slot_saved`);
-        // busy and owner are the model thread's view under `--parallel` (`Job::Slots`). gputaskman polls this.
         ("GET", "/slots") => {
-            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
-            let res = match &l.r {
-                Runner::Gpu(g) => {
-                    let ctx = g.ctx();
-                    let (n, slots) = (g.slots(), (0..g.slots()).map(|i| {
-                        let (saved, owner) = g.slot_saved(i);
-                        json!({"id": i, "n_ctx": ctx, "is_processing": false, "n_ctx_processed": saved.len(),
-                            "n_cache_tokens": saved.len(), "owner": owner, "search_start": 0, "n_evaluated_tokens": 0})
-                    }).collect::<Vec<_>>());
-                    Ok(json!({"slots": slots, "n_slots": n}))
-                }
-                Runner::Slot(c) => {
-                    let (back, rx) = std::sync::mpsc::channel();
-                    c.tx.send(Job::Slots { back }).map_err(|_| anyhow::anyhow!("model gone"))
-                        .and_then(|_| rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?)
-                }
-                _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}})),
-            };
-            match res { Ok(v) => send(&mut w, "200 OK", serve::slots_for(v, Some(&who))), Err(err) => send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})) }
+            let (status, body) = serve::inline_slots_reply(&s.stats.lock().unwrap(), Some(&who));
+            send(&mut w, status, body)
         }
         ("GET", "/api/download") => send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())),
         ("POST", "/api/download/cancel") => { s.dl.lock().unwrap().cancel = true; send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())) }
@@ -6977,7 +6967,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
                 let live_prompt_len = match &vision_prompt { Some((p, _)) => p.ids.len(), None => ids.len() };
-                s.stats.lock().unwrap().start_prefill(live_prompt_len);
+                {
+                    let mut st = s.stats.lock().unwrap();
+                    st.start_prefill(live_prompt_len);
+                    if matches!(r, Runner::Gpu(_)) { st.slot_list[0].begin(who.id, live_prompt_len); }
+                }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
@@ -6994,7 +6988,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
                 prefilled = true;
                 t1 = Instant::now();
-                s.stats.lock().unwrap().finish_prefill(live_prompt_len.saturating_sub(cached), (t1 - t0).as_secs_f64());
+                {
+                    let mut st = s.stats.lock().unwrap();
+                    st.finish_prefill(live_prompt_len.saturating_sub(cached), (t1 - t0).as_secs_f64());
+                    if matches!(r, Runner::Gpu(_)) { st.slot_list[0].advance(live_prompt_len); }
+                }
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 if req.stream {
                     if anth {

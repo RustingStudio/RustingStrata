@@ -1296,7 +1296,7 @@ fn serve_slot_save_restore() {
             let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("chat A: {first}"))?;
             // The slot that took A saves it; the others hold no prompt.
             let slots = parallel.parse::<usize>().unwrap();
-            // GET /slots: llama-server's list, answered inline at --parallel 1 and by the model thread above it.
+            // GET /slots: llama-server's list, answered inline from the model thread snapshot.
             let list = {
                 let mut c = std::net::TcpStream::connect(&addr).unwrap();
                 write!(c, "GET /slots HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
@@ -2366,9 +2366,15 @@ fn inline_slots_reply_matches_model_state_and_owner_filter() {
     gpu.busy = 1;
     gpu.slot_list = vec![SlotSnapshot {
         id: 0, n_ctx: 4096, is_processing: false, n_ctx_processed: 42,
-        n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
+        n_prompt_tokens: 0, n_prompt_tokens_processed: 0, n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
     }];
+    gpu.slot_list[0].begin(7, 512);
+    gpu.slot_list[0].advance(128);
+    gpu.slot_list[0].advance(64);
     let (st, v) = inline_slots_reply(&gpu, Some(&admin));
+    assert_eq!(v["slots"][0]["n_prompt_tokens"], 512);
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 128);
+    assert_eq!(v["slots"][0]["n_ctx_processed"], 128);
     assert_eq!(st, "200 OK");
     assert_eq!(v["n_slots"], 1);
     assert_eq!(v["slots"][0]["is_processing"], true);
@@ -2381,4 +2387,16 @@ fn inline_slots_reply_matches_model_state_and_owner_filter() {
     let (st, v) = inline_slots_reply(&gpu, Some(&owner9));
     assert_eq!(st, "200 OK");
     assert!(v["slots"].as_array().unwrap().is_empty());
+
+    let mut second = gpu.slot_list[0].clone();
+    second.id = 1;
+    second.begin(9, 25);
+    second.advance(1024);
+    gpu.slot_list.push(second);
+    let (_, v) = inline_slots_reply(&gpu, Some(&owner9));
+    assert_eq!(v["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(v["slots"][0]["n_cache_tokens"], 0);
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 25);
+    let (_, v) = inline_slots_reply(&gpu, Some(&owner7));
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 128);
 }
