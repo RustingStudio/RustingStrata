@@ -222,8 +222,8 @@ impl Steer {
     fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler) {
         if was == Part::Think && now == Part::Think { self.think_n += 1; }
         if was == Part::Think && now == Part::Text && let Some(c) = self.call.take() { self.queue.extend(c); }
-        // the forced call's [TOOL_CALLS] opened the reply: its name and [ARGS] follow
-        if was == Part::Text && now == Part::Call && let Some(c) = self.call.take() { self.queue.extend(c.into_iter().skip(1)); }
+        // the forced call's [TOOL_CALLS] opened the reply or ended the reasoning: its name and [ARGS] follow
+        if was != Part::Call && now == Part::Call && let Some(c) = self.call.take() { self.queue.extend(c.into_iter().skip(1)); }
         // the model calls by itself
         if now == Part::Call { self.call = None; }
         if now == Part::Call && Some(t) == self.ids[2] && let Some(a) = self.args.take() { smp.limit = Some(a); }
@@ -709,6 +709,15 @@ mod tests {
         assert_eq!(out[0], calls, "the sampler's pick at step 0 is the call");
         assert_eq!(out[1..1 + name.len()], name[..]);
         assert_eq!(out[1 + name.len()], args);
+        // [TOOL_CALLS] right in the reasoning, without [/THINK]: the named call's name and [ARGS] still follow
+        let mut smp = Sampler::greedy();
+        let script: Vec<u32> = [think, words[0], calls].into_iter().chain(std::iter::repeat_n(words[1], 3 + name.len())).collect();
+        let out = steered(&tok, &mut Steer::for_request(&tok, &q, 0).unwrap(), &mut smp, &script);
+        assert_eq!(out[..3], [think, words[0], calls]);
+        assert_eq!(out[3..3 + name.len()], name[..]);
+        assert_eq!(out[3 + name.len()], args);
+        assert!(smp.limit.is_some(), "the arguments' grammar is in place");
+        assert_ne!(*out.last().unwrap(), words[1], "the grammar refuses a word as arguments");
         // a continued reasoning: no call before the think block ends
         let mut st = Steer::for_request(&tok, &q, 0).unwrap();
         st.think_open = true;
