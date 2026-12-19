@@ -8,27 +8,60 @@ layout(local_size_x_id = 6) in;
 
 layout(push_constant) uniform P { U8 w; F32 x; F32 y; uint xs; uint ys; uint cols; uint rows; float sc; } p;
 layout(constant_id = 5) const uint NT = 1;
+layout(constant_id = 7) const uint SPLIT = 1;
+shared float gf_red[SPLIT > 1u ? (SPLIT * NT) : 1u];
 
-void step(uint row, uint lane, uint s, inout float acc[NT]) {
+void step(uint row, uint lane, uint s, bool x_a16, inout float acc[NT]) {
     float v[8];
     deq8(p.w, row * rowb(p.cols) + s * SBB, lane, v);
+    vec4 w0 = vec4(v[0], v[1], v[2], v[3]), w1 = vec4(v[4], v[5], v[6], v[7]);
     [[unroll]] for (uint t = 0; t < NT; t++) {
-        uint o = t * p.xs + s * 256 + lane * 8;
-        acc[t] += v[0] * p.x.v[o] + v[1] * p.x.v[o + 1] + v[2] * p.x.v[o + 2] + v[3] * p.x.v[o + 3]
-                + v[4] * p.x.v[o + 4] + v[5] * p.x.v[o + 5] + v[6] * p.x.v[o + 6] + v[7] * p.x.v[o + 7];
+        uint o = t * p.xs + s * 256u + lane * 8u;
+        vec4 x0, x1;
+        if (x_a16) {
+            uint64_t xa = uint64_t(p.x) + uint64_t(o) * 4ul;
+            x0 = F32x4(xa).v[0];
+            x1 = F32x4(xa + 16ul).v[0];
+        } else {
+            x0 = vec4(p.x.v[o], p.x.v[o + 1u], p.x.v[o + 2u], p.x.v[o + 3u]);
+            x1 = vec4(p.x.v[o + 4u], p.x.v[o + 5u], p.x.v[o + 6u], p.x.v[o + 7u]);
+        }
+        acc[t] += dot(w0, x0) + dot(w1, x1);
     }
 }
 
 void main() {
-    uint row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32) + WARP, lane = LANE;
-    if (row >= p.rows) return;
+    uint lane = LANE;
+    bool x_a16 = ((uint(uint64_t(p.x)) & 15u) == 0u) && ((p.xs & 3u) == 0u) && ((p.cols & 7u) == 0u);
+    uint nsb = p.cols >> 8;
     float acc[NT];
     [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
-    // Four super-blocks per step so their loads overlap; the sums keep their order.
-    uint s = 0, nsb = p.cols >> 8;
-    for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) step(row, lane, s + j, acc);
-    for (; s < nsb; s++) step(row, lane, s, acc);
-    if ((p.cols & 255) > lane * 8) step(row, lane, nsb, acc);
+    if (SPLIT > 1u) {
+        uint row = gl_WorkGroupID.x;
+        if (row >= p.rows) return;
+        for (uint s = WARP; s < nsb; s += SPLIT) step(row, lane, s, x_a16, acc);
+        if (WARP == 0u && (p.cols & 255u) > lane * 8u) step(row, lane, nsb, x_a16, acc);
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            float a = warp_sum(acc[t]);
+            if (lane == 0u) gf_red[WARP * NT + t] = a;
+        }
+        barrier();
+        if (WARP == 0u && lane == 0u) {
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                float a = 0.0;
+                [[unroll]] for (uint k = 0u; k < SPLIT; k++) a += gf_red[k * NT + t];
+                p.y.v[t * p.ys + row] = a * p.sc;
+            }
+        }
+        return;
+    }
+    uint row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32) + WARP;
+    if (row >= p.rows) return;
+    const uint UNROLL = NT >= 3u ? 2u : 4u;
+    uint s = 0;
+    for (; s + UNROLL <= nsb; s += UNROLL) [[unroll]] for (uint j = 0; j < UNROLL; j++) step(row, lane, s + j, x_a16, acc);
+    for (; s < nsb; s++) step(row, lane, s, x_a16, acc);
+    if ((p.cols & 255) > lane * 8) step(row, lane, nsb, x_a16, acc);
     [[unroll]] for (uint t = 0; t < NT; t++) {
         float a = warp_sum(acc[t]);
         if (lane == 0) p.y.v[t * p.ys + row] = a * p.sc;
