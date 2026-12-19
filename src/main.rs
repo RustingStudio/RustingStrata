@@ -2427,6 +2427,14 @@ enum CalibrateSub {
         dry_run: bool,
     },
 }
+// Print the Version and commit id after every bench.             
+fn print_bench_build() {
+    println!(
+        "\nRustingStrata {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("STRATA_GIT_COMMIT")
+    );
+}
 
 // Private exit status for a calibration bench child. Preserve the typed GPU error
 // across the process boundary without matching a filename or log message.
@@ -3115,6 +3123,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         say!("gpu: {} MiB in the weight budget ({slots} expert slots), {} MiB of it left", bytes >> 20,
                             rusting_strata::deepseek::mat::budget_left() >> 20);
                     }
+                    print_bench_build();
                     return r;
                 }
             }
@@ -3172,6 +3181,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
             }
+            print_bench_build();
         }
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, setup, lora, gpu: _, mtp_model, draft_model,
                          samples, reps, warmup, pp, tg, chunk_values, task, seed,
