@@ -45,8 +45,20 @@ pub(crate) fn rows(data: &[u8], rows: usize, cols: usize, scale: f32, xs: &[&[f3
         let input = pack(x);
         out.par_chunks_mut(32).enumerate().for_each(|(tile, dst)| {
             let start = tile * 32 * stride;
-            for (v, row) in dst.iter_mut().zip(data[start..].chunks_exact(stride)) {
-                *v = unsafe { dot(row, [&input])[0] } * scale;
+            // Keep four independent sums in flight. All four rows reuse the same
+            // activation bytes and block sums without reassociating the float adds.
+            let mut chunks = dst.chunks_exact_mut(4);
+            let mut weights = &data[start..];
+            for group in &mut chunks {
+                let (four, rest) = weights.split_at(4 * stride);
+                let sums = unsafe { dot::<4, 1>(four, stride, [&input]) };
+                for (v, [sum]) in group.iter_mut().zip(sums) {
+                    *v = sum * scale;
+                }
+                weights = rest;
+            }
+            for (v, row) in chunks.into_remainder().iter_mut().zip(weights.chunks_exact(stride)) {
+                *v = unsafe { dot::<1, 1>(row, stride, [&input])[0][0] } * scale;
             }
         });
         return Some(out);
@@ -58,10 +70,10 @@ pub(crate) fn rows(data: &[u8], rows: usize, cols: usize, scale: f32, xs: &[&[f3
             for (x, y) in inputs.chunks(4).zip(ys.chunks_mut(4)) {
                 unsafe {
                     match x {
-                        [a, b, c, d] => y.copy_from_slice(&dot(row, [a, b, c, d])),
-                        [a, b, c] => y.copy_from_slice(&dot(row, [a, b, c])),
-                        [a, b] => y.copy_from_slice(&dot(row, [a, b])),
-                        [a] => y[0] = dot(row, [a])[0],
+                        [a, b, c, d] => y.copy_from_slice(&dot::<1, 4>(row, stride, [a, b, c, d])[0]),
+                        [a, b, c] => y.copy_from_slice(&dot::<1, 3>(row, stride, [a, b, c])[0]),
+                        [a, b] => y.copy_from_slice(&dot::<1, 2>(row, stride, [a, b])[0]),
+                        [a] => y[0] = dot::<1, 1>(row, stride, [a])[0][0],
                         _ => unreachable!(),
                     }
                 }
@@ -81,8 +93,9 @@ pub(crate) fn rows(data: &[u8], rows: usize, cols: usize, scale: f32, xs: &[&[f3
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
-unsafe fn dot<const N: usize>(row: &[u8], xs: [&Packed; N]) -> [f32; N] {
-    let mut out = [0.0; N];
+unsafe fn dot<const R: usize, const N: usize>(data: &[u8], stride: usize, xs: [&Packed; N]) -> [[f32; N]; R] {
+    let rows: [_; R] = std::array::from_fn(|r| data[r * stride..][..stride].as_chunks::<136>().0);
+    let mut out = [[0.0; N]; R];
     // SAFETY: each weight slice has 136 bytes (last load at 72), qs has
     // four 64-byte vectors and bs has 16 i16 sums. All loads are unaligned.
     unsafe {
@@ -100,51 +113,54 @@ unsafe fn dot<const N: usize>(row: &[u8], xs: [&Packed; N]) -> [f32; N] {
         let ix2 = _mm512_add_epi8(ix, _mm512_set1_epi8(4));
         // Exponent offsets 0,17,34,51 in each of the two source vectors.
         let sel = _mm512_setr_epi64(0x7362514033221100, 0, 0, 0, 0, 0, 0, 0);
-        for (i, b) in row.chunks_exact(136).enumerate() {
-            let left = _mm512_loadu_si512(b.as_ptr().cast());
-            let right = _mm512_loadu_si512(b[68..].as_ptr().cast());
-            let a = _mm512_permutex2var_epi8(left, ix, right);
-            let b1 = _mm512_permutex2var_epi8(
-                _mm512_loadu_si512(b[4..].as_ptr().cast()),
-                ix2,
-                _mm512_loadu_si512(b[72..].as_ptr().cast()),
-            );
-            let unpack = |p| _mm512_permutexvar_epi8(p, lut);
-            let w = [
-                unpack(a),
-                unpack(b1),
-                unpack(_mm512_srli_epi16::<4>(a)),
-                unpack(_mm512_srli_epi16::<4>(b1)),
-            ];
-            let e = _mm256_cvtepu8_epi32(_mm512_castsi512_si128(_mm512_permutex2var_epi8(left, sel, right)));
-            // mxfp4_scale, including the two subnormal exponents.
-            let normal = _mm256_slli_epi32::<23>(_mm256_sub_epi32(e, _mm256_set1_epi32(1)));
-            let small = _mm256_sllv_epi32(_mm256_set1_epi32(0x0020_0000), e);
-            let d = _mm256_castsi256_ps(_mm256_blendv_epi8(
-                normal,
-                small,
-                _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e),
-            ));
-            for (sum, x) in out.iter_mut().zip(xs) {
-                let y = &x.0[i];
-                let dot =
-                    |j: usize, t| _mm512_dpbusd_epi32(t, w[j], _mm512_loadu_si512(y.qs[j * 64..].as_ptr().cast()));
-                let z = _mm512_setzero_si512();
-                let t = _mm512_add_epi32(dot(1, dot(0, z)), dot(3, dot(2, z)));
-                let dots = _mm256_add_epi32(
-                    _mm512_cvtepi64_epi32(t),
-                    _mm512_cvtepi64_epi32(_mm512_srli_epi64::<32>(t)),
+        for i in 0..stride / 136 {
+            for (row, sums) in rows.iter().zip(&mut out) {
+                let b = &row[i];
+                let left = _mm512_loadu_si512(b.as_ptr().cast());
+                let right = _mm512_loadu_si512(b[68..].as_ptr().cast());
+                let a = _mm512_permutex2var_epi8(left, ix, right);
+                let b1 = _mm512_permutex2var_epi8(
+                    _mm512_loadu_si512(b[4..].as_ptr().cast()),
+                    ix2,
+                    _mm512_loadu_si512(b[72..].as_ptr().cast()),
                 );
-                let corr = _mm256_madd_epi16(_mm256_loadu_si256(y.bs.as_ptr().cast()), _mm256_set1_epi16(16));
-                let v = _mm256_mul_ps(
-                    _mm256_set1_ps(y.d),
-                    _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_sub_epi32(dots, corr))),
-                );
-                // Add the scaled block results in the same order as the scalar kernel.
-                let mut terms = [0.0; 8];
-                _mm256_storeu_ps(terms.as_mut_ptr(), v);
-                for t in terms {
-                    *sum += t;
+                let unpack = |p| _mm512_permutexvar_epi8(p, lut);
+                let w = [
+                    unpack(a),
+                    unpack(b1),
+                    unpack(_mm512_srli_epi16::<4>(a)),
+                    unpack(_mm512_srli_epi16::<4>(b1)),
+                ];
+                let e = _mm256_cvtepu8_epi32(_mm512_castsi512_si128(_mm512_permutex2var_epi8(left, sel, right)));
+                // mxfp4_scale, including the two subnormal exponents.
+                let normal = _mm256_slli_epi32::<23>(_mm256_sub_epi32(e, _mm256_set1_epi32(1)));
+                let small = _mm256_sllv_epi32(_mm256_set1_epi32(0x0020_0000), e);
+                let d = _mm256_castsi256_ps(_mm256_blendv_epi8(
+                    normal,
+                    small,
+                    _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e),
+                ));
+                for (sum, x) in sums.iter_mut().zip(xs) {
+                    let y = &x.0[i];
+                    let dot =
+                        |j: usize, t| _mm512_dpbusd_epi32(t, w[j], _mm512_loadu_si512(y.qs[j * 64..].as_ptr().cast()));
+                    let z = _mm512_setzero_si512();
+                    let t = _mm512_add_epi32(dot(1, dot(0, z)), dot(3, dot(2, z)));
+                    let dots = _mm256_add_epi32(
+                        _mm512_cvtepi64_epi32(t),
+                        _mm512_cvtepi64_epi32(_mm512_srli_epi64::<32>(t)),
+                    );
+                    let corr = _mm256_madd_epi16(_mm256_loadu_si256(y.bs.as_ptr().cast()), _mm256_set1_epi16(16));
+                    let v = _mm256_mul_ps(
+                        _mm256_set1_ps(y.d),
+                        _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_sub_epi32(dots, corr))),
+                    );
+                    // Add the scaled block results in the same order as the scalar kernel.
+                    let mut terms = [0.0; 8];
+                    _mm256_storeu_ps(terms.as_mut_ptr(), v);
+                    for t in terms {
+                        *sum += t;
+                    }
                 }
             }
         }
