@@ -145,16 +145,17 @@ fn video_entry(p: &Json, key: &str) -> Option<String> {
 pub fn image_mark(prompt: &str) -> &'static str { if prompt.contains(IMAGE_MARK) { IMAGE_MARK } else { "<image>" } }
 
 /// One chat message. `content` is already text (content parts joined with newlines, as llama.cpp does), with one
-/// `IMAGE_MARK` per image in `images`.
+/// `IMAGE_MARK` per image in `images`. `texts` holds the text parts one by one when the content was a list of parts,
+/// for a template that joins them its own way.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String> }
+pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String>, pub texts: Option<Vec<String>> }
 
 /// A tool call in an assistant message; `args` is the parsed arguments object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call { pub name: String, pub args: Json }
 
 impl Msg {
-    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![] } }
+    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![], texts: None } }
 
     /// Parses one OpenAI message. Roles are limited to the ones the templates know, because the role goes into the
     /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (#136).
@@ -163,6 +164,10 @@ impl Msg {
         let role = if role == "developer" { "system" } else { role };
         if !["system", "user", "assistant", "tool"].contains(&role) { bail!("unknown role {role:?}"); }
         let mut images = vec![];
+        let texts = match m.get("content") {
+            Json::Arr(parts) => Some(parts.iter().filter(|p| p.get("type").as_str() == Some("text")).map(|p| p.get("text").as_str().unwrap_or("").to_string()).collect()),
+            _ => None,
+        };
         let content = match m.get("content") {
             Json::Str(s) => s.clone(),
             Json::Arr(parts) => {
@@ -226,7 +231,7 @@ impl Msg {
             }).collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
-        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().or_else(|| m.get("reasoning").as_str()).map(Into::into), calls, images })
+        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().or_else(|| m.get("reasoning").as_str()).map(Into::into), calls, images, texts })
     }
 }
 
