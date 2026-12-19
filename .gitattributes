@@ -1,0 +1,3 @@
+tools/gen_spirv.sh text eol=lf
+src/vulkan/shaders/tables.glsl text eol=lf
+src/vulkan/spv/*.spv binary

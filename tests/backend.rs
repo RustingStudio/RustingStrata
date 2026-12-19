@@ -169,7 +169,11 @@ fn preflight_of_the_reference_model() {
 fn spirv_is_fresh() {
     if std::process::Command::new("glslc").arg("--version").output().is_err() { return eprintln!("SKIP: no glslc"); }
     let tmp = std::env::temp_dir().join(format!("strata-spv-{}", std::process::id()));
-    let st = std::process::Command::new("tools/gen_spirv.sh").arg(&tmp).status().unwrap();
+    // Windows cannot launch a shell script directly. Use sh from Git for Windows or MSYS2.
+    let st = match std::process::Command::new("sh").arg("tools/gen_spirv.sh").arg(&tmp).status() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return eprintln!("SKIP: no sh for tools/gen_spirv.sh"),
+        result => result.expect("run sh tools/gen_spirv.sh"),
+    };
     assert!(st.success());
     let names = |d: &std::path::Path| { let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect(); v.sort(); v };
     let committed = std::path::Path::new("src/vulkan/spv");
