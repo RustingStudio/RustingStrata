@@ -36,7 +36,7 @@ impl PreprocessedImage {
     }
 }
 
-/// Decode a PNG/JPEG/WebP byte stream to RGB.
+/// Decode a PNG/JPEG/WebP/TIFF byte stream to RGB.
 pub fn decode_bytes(bytes: &[u8]) -> anyhow::Result<Rgb> {
     let img = image::load_from_memory(bytes).context("decode image")?;
     Ok(to_rgb(img))
@@ -88,7 +88,7 @@ pub fn dimensions_from_bytes(bytes: &[u8]) -> anyhow::Result<(usize, usize)> {
     Ok((w as usize, h as usize))
 }
 
-/// Read just the size-bearing header of the supported PNG, JPEG and WebP formats.
+/// Read just the size-bearing header for PNG, JPEG and WebP. TIFF directories may follow the pixels.
 fn stream_dimensions(reader: impl Read) -> anyhow::Result<(usize, usize)> {
     fn read<const N: usize>(r: &mut impl Read) -> std::io::Result<[u8; N]> {
         let mut bytes = [0; N];
@@ -144,6 +144,12 @@ fn stream_dimensions(reader: impl Read) -> anyhow::Result<(usize, usize)> {
                 }
                 _ => bail!("unsupported WebP header"),
             }
+        }
+        order @ (b"II" | b"MM") => {
+            // TIFF directories use absolute offsets. Bound the seekable copy like an HTTP image.
+            let mut bytes = order.to_vec();
+            r.take(10 * 1024 * 1024 - 2).read_to_end(&mut bytes)?;
+            dimensions_from_bytes(&bytes)?
         }
         _ => bail!("unrecognized image format"),
     };
@@ -490,6 +496,16 @@ mod tests {
             assert_eq!(stream_dimensions(&mut reader).unwrap(), (37, 19));
             assert!(reader.position() <= 8192, "consumed the trailing body for {format:?}");
         }
+    }
+
+    #[test]
+    fn tiff_data_url_dimensions_match_the_decoded_image() {
+        let img = DynamicImage::ImageRgb8(RgbImage::new(37, 19));
+        let mut data = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut data, image::ImageFormat::Tiff).unwrap();
+        let url = format!("data:image/tiff;base64,{}", base64::engine::general_purpose::STANDARD.encode(data.get_ref()));
+        assert_eq!(image_dimensions(&url).unwrap(), (37, 19));
+        assert_eq!(decode_bytes(data.get_ref()).unwrap().dimensions(), (37, 19));
     }
 
     #[test]
