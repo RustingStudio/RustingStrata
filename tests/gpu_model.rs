@@ -1817,3 +1817,127 @@ fn cvec_step_rows_opposite_slots_and_swap() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Incremental segmented expert cache shrink/grow and numerical parity on a real MoE model.
+#[test]
+fn segmented_expert_cache_incremental_resize_and_parity() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if !m.cfg.is_moe() { return; }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let prompt = tok.encode("The capital of France is Paris, and the capital of Germany is").unwrap();
+
+    for (bk, gpu) in common::backends() {
+        if !gpu.moe_indirect_supported() { continue; }
+        let _addr = common::EnvVar::set(&_gpu, "STRATA_EXPERT_ADDRESSING", "indirect");
+        let mut gm = GpuModel::load(&m, gpu, 256, 32, 256 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        let cache = gm.cache.as_ref().expect("MoE cache");
+        assert!(cache.indirect());
+        let total = cache.total_experts();
+        let stride = cache.slot_bytes_total() / cache.resident_count().max(1);
+        let full_budget = total * stride;
+        let partial_budget = (total * 2 / 5).max(1) * stride;
+        let smaller_budget = (total / 5).max(1) * stride;
+        let sub_seg_budget = 4 * stride;
+
+        // Baseline full-residency logits.
+        let ref_pre = gm.prefill(&prompt).unwrap();
+        let tok0 = ops::argmax(&ref_pre) as u32;
+        let ref_dec = gm.step(tok0).unwrap();
+
+        // Warm-up + 5 measured repetitions of Full -> Partial -> Full (uniform segments).
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), partial_budget).unwrap();
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), full_budget).unwrap();
+
+        let mut shrink_ms = Vec::new();
+        let mut grow_ms = Vec::new();
+        let mut last_shrink = Default::default();
+        let mut last_grow = Default::default();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), partial_budget).unwrap();
+            shrink_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            last_shrink = gm.cache.as_ref().unwrap().last_resize_telemetry();
+            assert_eq!(last_shrink.weight_htod_bytes, 0, "{bk}: shrink must do 0 weight H2D");
+            assert!(last_shrink.actual_allocated_bytes <= last_shrink.effective_budget_bytes);
+
+            let t1 = std::time::Instant::now();
+            gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), full_budget).unwrap();
+            grow_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            last_grow = gm.cache.as_ref().unwrap().last_resize_telemetry();
+        }
+        shrink_ms.sort_by(|a, b| a.total_cmp(b));
+        grow_ms.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "segmented {bk} indirect (5 reps): shrink med={:.2}ms min={:.2}ms max={:.2}ms (htod={}B dtod={}B meta={}B retained={}B released={}B alloc={}B) | grow med={:.2}ms min={:.2}ms max={:.2}ms (htod={}B dtod={}B meta={}B reused={} alloc={}B)",
+            shrink_ms[2], shrink_ms[0], shrink_ms[4],
+            last_shrink.weight_htod_bytes, last_shrink.dtod_bytes, last_shrink.metadata_htod_bytes,
+            last_shrink.retained_weight_bytes, last_shrink.released_gpu_bytes, last_shrink.actual_allocated_bytes,
+            grow_ms[2], grow_ms[0], grow_ms[4],
+            last_grow.weight_htod_bytes, last_grow.dtod_bytes, last_grow.metadata_htod_bytes,
+            last_grow.reused_logical_slots, last_grow.actual_allocated_bytes,
+        );
+
+        // Partial -> Smaller Partial -> Sub-segment (< 1 preferred segment) -> Full.
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), smaller_budget).unwrap();
+        let t_p2 = gm.cache.as_ref().unwrap().last_resize_telemetry();
+        assert_eq!(t_p2.weight_htod_bytes, 0);
+        assert!(t_p2.actual_allocated_bytes <= t_p2.effective_budget_bytes);
+
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), sub_seg_budget).unwrap();
+        let t_sub = gm.cache.as_ref().unwrap().last_resize_telemetry();
+        assert_eq!(t_sub.weight_htod_bytes, 0);
+        assert!(t_sub.actual_allocated_bytes <= t_sub.effective_budget_bytes,
+            "{bk}: sub-segment actual {} > effective {}", t_sub.actual_allocated_bytes, t_sub.effective_budget_bytes);
+
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), full_budget).unwrap();
+        assert_eq!(gm.cache.as_ref().unwrap().resident_count(), total);
+        assert!(gm.cache.as_ref().unwrap().fully_resident());
+
+        // Post-cycle numerical parity must be bit-exact against pre-resize full-residency logits.
+        gm.reset().unwrap();
+        let post_pre = gm.prefill(&prompt).unwrap();
+        let post_dec = gm.step(tok0).unwrap();
+        assert_eq!(max_diff(&ref_pre, &post_pre), 0.0, "{bk}: prefill parity after resize cycles");
+        assert_eq!(max_diff(&ref_dec, &post_dec), 0.0, "{bk}: decode parity after resize cycles");
+        drop(gm);
+        drop(_addr);
+
+        // Contiguous baseline (5 reps after warm-up) for direct apples-to-apples comparison.
+        let Some((_, gpu_c)) = common::backends().into_iter().find(|(b, _)| *b == bk) else { continue };
+        let mut gm_c = GpuModel::load(&m, gpu_c, 256, 32, 256 << 20, 0).unwrap();
+        gm_c.adapt_every = 0;
+        assert!(!gm_c.cache.as_ref().unwrap().indirect());
+        gm_c.cache.as_mut().unwrap().resize(&m, gm_c.gpu.as_ref(), partial_budget).unwrap();
+        gm_c.cache.as_mut().unwrap().resize(&m, gm_c.gpu.as_ref(), full_budget).unwrap();
+        let mut c_shrink_ms = Vec::new();
+        let mut c_grow_ms = Vec::new();
+        let mut c_last_s = Default::default();
+        let mut c_last_g = Default::default();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            gm_c.cache.as_mut().unwrap().resize(&m, gm_c.gpu.as_ref(), partial_budget).unwrap();
+            c_shrink_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            c_last_s = gm_c.cache.as_ref().unwrap().last_resize_telemetry();
+
+            let t1 = std::time::Instant::now();
+            gm_c.cache.as_mut().unwrap().resize(&m, gm_c.gpu.as_ref(), full_budget).unwrap();
+            c_grow_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            c_last_g = gm_c.cache.as_ref().unwrap().last_resize_telemetry();
+        }
+        c_shrink_ms.sort_by(|a, b| a.total_cmp(b));
+        c_grow_ms.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "segmented {bk} contiguous (5 reps): shrink med={:.2}ms min={:.2}ms max={:.2}ms (htod={}B dtod={}B meta={}B retained={}B released={}B alloc={}B) | grow med={:.2}ms min={:.2}ms max={:.2}ms (htod={}B dtod={}B meta={}B alloc={}B)",
+            c_shrink_ms[2], c_shrink_ms[0], c_shrink_ms[4],
+            c_last_s.weight_htod_bytes, c_last_s.dtod_bytes, c_last_s.metadata_htod_bytes,
+            c_last_s.retained_weight_bytes, c_last_s.released_gpu_bytes, c_last_s.actual_allocated_bytes,
+            c_grow_ms[2], c_grow_ms[0], c_grow_ms[4],
+            c_last_g.weight_htod_bytes, c_last_g.dtod_bytes, c_last_g.metadata_htod_bytes,
+            c_last_g.actual_allocated_bytes,
+        );
+    }
+}

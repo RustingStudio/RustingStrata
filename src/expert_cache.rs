@@ -2009,4 +2009,574 @@ pub(crate) mod tests {
         assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
     }
 
+    struct FaultState {
+        next_addr: u64,
+        live_allocs: usize,
+        fail_alloc_on: Option<usize>,
+        alloc_calls: usize,
+        fail_htod_on: Vec<usize>,
+        htod_calls: usize,
+        fail_dtod_on: Option<usize>,
+        dtod_calls: usize,
+        fail_sync_freed_on: Option<usize>,
+        sync_freed_calls: usize,
+        graph_clears: usize,
+        free_bytes: Option<usize>,
+    }
+
+    struct FaultBackend {
+        state: std::sync::Mutex<FaultState>,
+    }
+
+    impl FaultBackend {
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new(FaultState {
+                    next_addr: 0x1000_0000,
+                    live_allocs: 0,
+                    fail_alloc_on: None,
+                    alloc_calls: 0,
+                    fail_htod_on: Vec::new(),
+                    htod_calls: 0,
+                    fail_dtod_on: None,
+                    dtod_calls: 0,
+                    fail_sync_freed_on: None,
+                    sync_freed_calls: 0,
+                    graph_clears: 0,
+                    free_bytes: Some(512 << 20),
+                }),
+            }
+        }
+    }
+
+    impl Backend for FaultBackend {
+        fn name(&self) -> &'static str { "fault-stub" }
+        fn device(&self) -> String { "fault-stub".into() }
+        fn moe_indirect_supported(&self) -> bool { true }
+        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+            let mut st = self.state.lock().unwrap();
+            st.alloc_calls += 1;
+            if st.fail_alloc_on == Some(st.alloc_calls) {
+                anyhow::bail!("injected alloc failure on call {}", st.alloc_calls);
+            }
+            let addr = st.next_addr;
+            st.next_addr += bytes.max(64).next_multiple_of(64) as u64;
+            st.live_allocs += 1;
+            Ok(Buf::new(addr, bytes.max(1), ()))
+        }
+        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.htod_calls += 1;
+            if st.fail_htod_on.contains(&st.htod_calls) {
+                anyhow::bail!("injected htod failure on call {}", st.htod_calls);
+            }
+            Ok(())
+        }
+        fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
+        fn dtod(&self, _src: &Buf, _src_off: usize, _dst: &Buf, _dst_off: usize, _bytes: usize) -> anyhow::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.dtod_calls += 1;
+            if st.fail_dtod_on == Some(st.dtod_calls) {
+                anyhow::bail!("injected dtod failure on call {}", st.dtod_calls);
+            }
+            Ok(())
+        }
+        fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
+        fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
+            let free = self.state.lock().unwrap().free_bytes.unwrap_or(512 << 20);
+            Ok((free, 1 << 30))
+        }
+        fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+        fn sync_freed(&self) -> anyhow::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.sync_freed_calls += 1;
+            if st.fail_sync_freed_on == Some(st.sync_freed_calls) {
+                anyhow::bail!("injected sync_freed failure on call {}", st.sync_freed_calls);
+            }
+            Ok(())
+        }
+        fn graph_clear(&self) -> anyhow::Result<()> {
+            self.state.lock().unwrap().graph_clears += 1;
+            Ok(())
+        }
+        fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+            let v = vec![0u32; words.max(1)].into_boxed_slice();
+            Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
+        }
+        fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+        fn kv_rows(&self) -> bool { true }
+        fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+        fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+        fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
+        fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
+        fn dequant(&self, _w: &crate::backend::GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
+        fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _o: u64) -> anyhow::Result<()> { Ok(()) }
+        fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _st: u64, _b: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _n: usize, _r: usize, _e: f32, _p: usize, _nr: usize, _st: u64, _b: f32, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+        fn add(&self, _x: u64, _y: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }
+        fn conv_silu(&self, _q: u64, _s: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _nn: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn deltanet(&self, y: u64, s: u64, b: u64, g: u64, d: u64, a: u64, o: u64, nk: usize, nv: usize, i: bool, dk: usize, dv: usize, sc: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+            let _ = (y, s, b, g, d, a, o, nk, nv, i, dk, dv, sc, t, ych, snap, nsnap);
+            Ok(())
+        }
+        fn conv_seq(&self, _q: u64, _s: u64, _w: u64, _y: u64, _c: usize, _k: usize, _t: usize, _snap: u64, _ns: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dflash2_conv(&self, _x: u64, _dw: u64, _b: u64, _o: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _p: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _st: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine_seq(&self, _x: u64, _ye: u64, _wt: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+        fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _st: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _p: u64, _st: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wt: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
+        fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wt: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _st: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    fn build_indirect_cache(m: &Model, gpu: &FaultBackend) -> ExpertCache {
+        let prev_addr = std::env::var_os("STRATA_EXPERT_ADDRESSING");
+        unsafe {
+            std::env::set_var("STRATA_EXPERT_ADDRESSING", "indirect");
+        }
+        let cache = ExpertCache::new(m, gpu, 256 << 20, 0, 0..m.cfg.n_layer).unwrap();
+        unsafe {
+            match prev_addr { Some(v) => std::env::set_var("STRATA_EXPERT_ADDRESSING", v), None => std::env::remove_var("STRATA_EXPERT_ADDRESSING") }
+        }
+        assert!(cache.indirect());
+        assert!(!cache.is_poisoned());
+        cache
+    }
+
+    #[test]
+    fn indirect_addressing_env_defaults_to_contiguous_and_parses_opt_in() {
+        assert_eq!(ExpertAddressing::parse(None), ExpertAddressing::Contiguous);
+        assert_eq!(ExpertAddressing::parse(Some("")), ExpertAddressing::Contiguous);
+        assert_eq!(ExpertAddressing::parse(Some("contiguous")), ExpertAddressing::Contiguous);
+        assert_eq!(ExpertAddressing::parse(Some("indirect")), ExpertAddressing::Indirect);
+        assert_eq!(ExpertAddressing::parse(Some("INDIRECT")), ExpertAddressing::Indirect);
+        assert_eq!(ExpertAddressing::parse(Some("  indirect  ")), ExpertAddressing::Indirect);
+        assert_eq!(ExpertAddressing::parse(Some("1")), ExpertAddressing::Contiguous);
+        assert_eq!(ExpertAddressing::parse(Some("bogus")), ExpertAddressing::Contiguous);
+    }
+
+    #[test]
+    fn indirect_multi_segment_lookup_relocation_retirement_and_fault_recovery() {
+        let path = std::env::temp_dir().join(format!("strata-{}-indirect-reloc.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe_sized(&path, 2, 6);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu = FaultBackend::new();
+
+        // 2 layers * 6 experts = 12 slots split across 2 independent segments (6 slots each).
+        let mut cache = build_indirect_cache(&m, &gpu);
+        assert_eq!(cache.resident_count(), 12);
+        assert!(cache.fully_resident());
+        assert_eq!(cache.segment_count(), 2);
+        assert_eq!(cache.address_table_bytes(), 12 * 8);
+
+        let lx = cache.layer(0).unwrap();
+        let addrs = cache.mat_addrs(lx);
+        for &(base, stride) in &addrs {
+            assert_eq!(stride & crate::backend::INDIRECT_STRIDE_FLAG, crate::backend::INDIRECT_STRIDE_FLAG);
+            assert!(base >= 0x1000_0000);
+        }
+
+        // Relocate slot 0 into a fresh segment; logical slot ID stays unchanged while device address moves.
+        let (il0, e0) = cache.pools[0].owner[0].unwrap();
+        let old_slot = cache.slot(il0, e0);
+        let old_addr = cache.expert_mat_addrs(il0, e0).unwrap()[0];
+        let new_addr = cache.relocate_slot_to_new_segment(&gpu, 0, 0).unwrap();
+        assert_ne!(new_addr, old_addr);
+        assert_eq!(cache.slot(il0, e0), old_slot);
+        assert_eq!(cache.expert_mat_addrs(il0, e0).unwrap()[0], new_addr);
+
+        // Failed D2D relocation must leave the old address untouched.
+        let (il1, e1) = cache.pools[0].owner[1].unwrap();
+        let addr1_before = cache.expert_mat_addrs(il1, e1).unwrap()[0];
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_dtod_on = Some(st.dtod_calls + 1);
+        }
+        assert!(cache.relocate_slot_to_new_segment(&gpu, 0, 1).is_err());
+        assert_eq!(cache.expert_mat_addrs(il1, e1).unwrap()[0], addr1_before);
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_dtod_on = None;
+        }
+
+        // Relocate all remaining slots of segment 0 out, then retire segment 0.
+        let seg0_slots: Vec<usize> = cache.pools[0].slot_locs.iter().enumerate()
+            .filter_map(|(s, loc)| (loc.map(|(seg, _)| seg) == Some(0)).then_some(s))
+            .collect();
+        for s in seg0_slots {
+            cache.relocate_slot_to_new_segment(&gpu, 0, s).unwrap();
+        }
+        let segs_before = cache.segment_count();
+        let stride = cache.pools[0].slot_bytes;
+        let retired = cache.retire_unreferenced_segments(&gpu).unwrap();
+        assert_eq!(retired, 6 * stride);
+        assert_eq!(cache.segment_count(), segs_before - 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn indirect_lifecycle_safety_transactional_invalidation_poison_and_sync_freed() {
+        let path = std::env::temp_dir().join(format!("strata-{}-indirect-safety.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe_sized(&path, 2, 4);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu = FaultBackend::new();
+        let mut cache = build_indirect_cache(&m, &gpu); // 8 slots across 2 segments (4 slots each)
+        assert_eq!(cache.resident_count(), 8);
+        assert!(cache.fully_resident());
+
+        // 1. First htod failure in invalidate_slot must roll back cleanly (not poisoned).
+        let (il0, e0) = cache.pools[0].owner[0].unwrap();
+        let addr0 = cache.expert_mat_addrs(il0, e0).unwrap()[0];
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_htod_on = vec![st.htod_calls + 1];
+        }
+        assert!(cache.invalidate_slot(&gpu, 0, 0).is_err());
+        assert!(!cache.is_poisoned(), "single htod failure rolls back cleanly");
+        assert_eq!(cache.slot(il0, e0), 0);
+        assert_eq!(cache.expert_mat_addrs(il0, e0).unwrap()[0], addr0);
+        assert_eq!(cache.resident_count(), 8);
+
+        // 2. Successful invalidate_slot decrements resident_count and flips fully_resident to false.
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_htod_on.clear();
+        }
+        cache.invalidate_slot(&gpu, 0, 0).unwrap();
+        assert_eq!(cache.slot(il0, e0), -1);
+        assert_eq!(cache.resident_count(), 7);
+        assert!(!cache.fully_resident());
+
+        // 3. Invalidate remaining slots in segment 0; sync_freed() failure during retire must preserve ownership.
+        let rest_seg0: Vec<usize> = cache.pools[0].slot_locs.iter().enumerate()
+            .filter_map(|(s, loc)| (loc.map(|(seg, _)| seg) == Some(0)).then_some(s))
+            .collect();
+        for s in rest_seg0 {
+            cache.invalidate_slot(&gpu, 0, s).unwrap();
+        }
+        let segs_before = cache.segment_count();
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_sync_freed_on = Some(st.sync_freed_calls + 1);
+        }
+        assert!(cache.retire_unreferenced_segments(&gpu).is_err());
+        assert_eq!(cache.segment_count(), segs_before, "segment ownership preserved on sync_freed error");
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_sync_freed_on = None;
+        }
+        let stride = cache.pools[0].slot_bytes;
+        assert_eq!(cache.retire_unreferenced_segments(&gpu).unwrap(), 4 * stride);
+        assert_eq!(cache.segment_count(), segs_before - 1);
+
+        // 4. Partial-resize error must still invalidate GPU graphs via graph_clear().
+        let clears_before = gpu.state.lock().unwrap().graph_clears;
+        {
+            let mut st = gpu.state.lock().unwrap();
+            // 1st expert admission takes 5 htod calls (3 matrices + 2 metadata); fail during the 2nd expert.
+            st.fail_htod_on = vec![st.htod_calls + 8];
+        }
+        let _ = cache.resize(&m, &gpu, 8 * stride);
+        assert!(gpu.state.lock().unwrap().graph_clears > clears_before, "graph_clear must fire after partial mutation");
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_htod_on.clear();
+        }
+
+        // 5. Double htod failure (metadata update + rollback both fail) must quarantine/poison the cache.
+        let live_slot = cache.pools[0].owner.iter().position(Option::is_some).unwrap();
+        {
+            let mut st = gpu.state.lock().unwrap();
+            let base = st.htod_calls;
+            // Fail the 2nd htod (table_dev update) AND the 3rd htod (addr_table rollback).
+            st.fail_htod_on = vec![base + 2, base + 3];
+        }
+        assert!(cache.invalidate_slot(&gpu, 0, live_slot).is_err());
+        assert!(cache.is_poisoned(), "failed rollback must quarantine the cache");
+        assert_eq!(cache.resident_count(), 0, "quarantined cache marks all slots non-resident");
+        assert!(cache.resize(&m, &gpu, 8 * stride).is_err(), "quarantined cache rejects further resizes");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn indirect_incremental_shrink_grow_reuse_and_sub_segment_budget() {
+        let path = std::env::temp_dir().join(format!("strata-{}-indirect-budget.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe_sized(&path, 2, 6);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu = FaultBackend::new();
+
+        // 12 experts across 2 segments (6 slots each).
+        let mut cache = build_indirect_cache(&m, &gpu);
+        let stride = cache.pools[0].slot_bytes;
+        assert_eq!(cache.slot_bytes_total(), 12 * stride);
+
+        // Full(12) -> Partial(6): 0 weight H2D, 1 segment retired.
+        cache.resize(&m, &gpu, 6 * stride).unwrap();
+        let t_shrink = cache.last_resize_telemetry();
+        assert_eq!(cache.resident_count(), 6);
+        assert_eq!(cache.segment_count(), 1);
+        assert_eq!(t_shrink.weight_htod_bytes, 0);
+        assert_eq!(t_shrink.retained_weight_bytes, 6 * stride as u64);
+        assert_eq!(t_shrink.released_gpu_bytes, 6 * stride as u64);
+        assert!(t_shrink.actual_allocated_bytes <= t_shrink.effective_budget_bytes);
+
+        // OOM during grow leaves surviving experts intact and stops cleanly without poisoning.
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_alloc_on = Some(st.alloc_calls + 1);
+        }
+        cache.resize(&m, &gpu, 12 * stride).unwrap();
+        assert_eq!(cache.resident_count(), 6, "surviving experts intact after OOM on grow");
+        assert!(!cache.is_poisoned());
+
+        // Repeated shrink/grow cycles do not leak segments or bloat logical slots.
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_alloc_on = None;
+        }
+        for _ in 0..4 {
+            cache.resize(&m, &gpu, 12 * stride).unwrap();
+            assert_eq!(cache.resident_count(), 12);
+            assert_eq!(cache.slot_bytes_total(), 12 * stride);
+            assert_eq!(cache.pools[0].owner.len(), 12);
+            cache.resize(&m, &gpu, 6 * stride).unwrap();
+            assert_eq!(cache.resident_count(), 6);
+            assert_eq!(cache.slot_bytes_total(), 6 * stride);
+        }
+
+        // Partial(6) -> Sub-segment Partial(2) (budget < 1 preferred segment of 6 slots):
+        // Must NOT exceed effective_budget_bytes!
+        cache.resize(&m, &gpu, 2 * stride).unwrap();
+        let t_sub = cache.last_resize_telemetry();
+        assert_eq!(cache.resident_count(), 2);
+        assert_eq!(cache.segment_count(), 1);
+        assert_eq!(cache.slot_bytes_total(), 2 * stride);
+        assert_eq!(t_sub.weight_htod_bytes, 0, "sub-segment compaction uses D2D, zero H2D");
+        assert!(t_sub.actual_allocated_bytes <= t_sub.effective_budget_bytes,
+            "actual {} must not exceed effective budget {}", t_sub.actual_allocated_bytes, t_sub.effective_budget_bytes);
+
+        // Sub-segment Partial(2) -> Full(12): uploads only the 10 missing experts, reuses vacant logical slots.
+        cache.resize(&m, &gpu, 12 * stride).unwrap();
+        let t_grow = cache.last_resize_telemetry();
+        assert_eq!(cache.resident_count(), 12);
+        assert!(cache.fully_resident());
+        assert_eq!(t_grow.weight_htod_bytes, 10 * stride as u64);
+        assert_eq!(t_grow.reused_logical_slots, 10);
+        assert_eq!(cache.pools[0].owner.len(), 12, "no logical slot bloat after reuse");
+
+        // Shrink back to 6 after non-uniform segments [2, 6, 4]: must still never exceed budget.
+        cache.resize(&m, &gpu, 6 * stride).unwrap();
+        let t_post = cache.last_resize_telemetry();
+        assert!(t_post.actual_allocated_bytes <= t_post.effective_budget_bytes);
+        assert!(cache.resident_count() >= 2 && cache.resident_count() <= 6);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn indirect_native_expert_adaptation_with_incremental_resize() {
+        let path = std::env::temp_dir().join(format!("strata-{}-indirect-adapt.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe_sized(&path, 2, 6);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu = FaultBackend::new();
+
+        // 12 experts across 2 segments (6 slots each).
+        let mut cache = build_indirect_cache(&m, &gpu);
+        let stride = cache.pools[0].slot_bytes;
+
+        // 1. Shrink to 6 slots -> record hot non-resident experts -> adapt() -> verify swap into live slot -> grow back.
+        cache.resize(&m, &gpu, 6 * stride).unwrap();
+        assert_eq!(cache.resident_count(), 6);
+        let cold: Vec<(usize, usize)> = (0..2)
+            .flat_map(|il| (0..6).map(move |e| (il, e)))
+            .filter(|&(il, e)| !cache.resident(il, e))
+            .collect();
+        assert_eq!(cold.len(), 6);
+        let (hot_il, hot_e) = cold[0];
+        for _ in 0..32 {
+            cache.record(hot_il, &[hot_e as i32]);
+        }
+        let swaps_before = cache.swaps;
+        cache.adapt(&m, &gpu, 4).unwrap();
+        assert!(cache.swaps > swaps_before, "native adapt() should promote hot non-resident expert");
+        assert!(cache.resident(hot_il, hot_e), "hot expert must now be resident");
+        assert_eq!(cache.resident_count(), 6, "adapt() preserves resident count");
+        // Verify invalidated slots were not overwritten by adapt() (vacant slots remain None).
+        let vacant = cache.pools[0].owner.iter().filter(|o| o.is_none()).count();
+        assert_eq!(vacant, 6, "adapt() swaps only live occupied slots, leaving invalidated slots vacant");
+
+        // Grow back to 12: hot_e stays at its exact address, vacant slots are reused.
+        let hot_addr_before = cache.expert_mat_addrs(hot_il, hot_e).unwrap()[0];
+        cache.resize(&m, &gpu, 12 * stride).unwrap();
+        assert_eq!(cache.resident_count(), 12);
+        assert_eq!(cache.expert_mat_addrs(hot_il, hot_e).unwrap()[0], hot_addr_before);
+
+        // 2. Grow -> make a tail-segment expert hot -> shrink: hot expert must be relocated via D2D and survive!
+        let tail_seg = cache.pools[0].segments.len() - 1;
+        let tail_slot = cache.pools[0].slot_locs.iter().position(|loc| loc.map(|(s, _)| s) == Some(tail_seg)).unwrap();
+        let (tail_il, tail_e) = cache.pools[0].owner[tail_slot].unwrap();
+        for _ in 0..64 {
+            cache.record(tail_il, &[tail_e as i32]);
+        }
+        cache.resize(&m, &gpu, 6 * stride).unwrap();
+        assert_eq!(cache.resident_count(), 6);
+        assert!(cache.resident(tail_il, tail_e), "hot expert in retired tail segment must survive via D2D relocation");
+        assert!(cache.last_resize_telemetry().dtod_bytes >= stride as u64, "D2D relocation must be accounted in telemetry");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Self-contained synthetic `qwen3moe` GGUF with `attn_q_norm`/`attn_k_norm` so Vulkan `GpuModel::load`
+    /// runs completely independently of `dense_stream.rs`.
+    fn write_standalone_qwen3moe_gguf(path: &std::path::Path, layers: usize, n_expert: usize) {
+        const N: usize = 64;
+        fn w_s(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
+        fn w_kv(b: &mut Vec<u8>, k: &str, ty: u32, v: &[u8]) { w_s(b, k); b.extend(ty.to_le_bytes()); b.extend(v); }
+        let mut kvs = Vec::new();
+        let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+        let u = |b: &mut Vec<u8>, k: &str, v: u32| w_kv(b, k, 4, &v.to_le_bytes());
+        s(&mut kvs, "general.architecture", "qwen3moe");
+        s(&mut kvs, "tokenizer.ggml.model", "gpt2");
+        u(&mut kvs, "qwen3moe.block_count", layers as u32);
+        u(&mut kvs, "qwen3moe.embedding_length", N as u32);
+        u(&mut kvs, "qwen3moe.feed_forward_length", N as u32);
+        u(&mut kvs, "qwen3moe.attention.head_count", 1);
+        u(&mut kvs, "qwen3moe.attention.head_count_kv", 1);
+        u(&mut kvs, "qwen3moe.attention.key_length", N as u32);
+        w_kv(&mut kvs, "qwen3moe.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+        u(&mut kvs, "qwen3moe.expert_count", n_expert as u32);
+        u(&mut kvs, "qwen3moe.expert_used_count", 2);
+        u(&mut kvs, "qwen3moe.expert_feed_forward_length", N as u32);
+
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut seed = 17u32;
+        let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+            let cnt: usize = dims.iter().map(|&d| d as usize).product();
+            w_s(&mut hdr, name);
+            hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes()); // F32
+            hdr.extend((body.len() as u64).to_le_bytes());
+            for _ in 0..cnt {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = if scale == 0.0 { 1.0 } else { scale * ((seed >> 8) as f32 / 16777216.0 * 2.0 - 1.0) };
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            while body.len() % 32 != 0 { body.push(0); }
+        };
+        let n = N as u64;
+        add_t("token_embd.weight", &[n, 8], 0.05);
+        add_t("output_norm.weight", &[n], 0.0);
+        add_t("output.weight", &[n, 8], 0.05);
+        for l in 0..layers {
+            add_t(&format!("blk.{l}.attn_norm.weight"), &[n], 0.0);
+            add_t(&format!("blk.{l}.ffn_norm.weight"), &[n], 0.0);
+            add_t(&format!("blk.{l}.attn_q_norm.weight"), &[n], 0.0);
+            add_t(&format!("blk.{l}.attn_k_norm.weight"), &[n], 0.0);
+            add_t(&format!("blk.{l}.attn_q.weight"), &[n, n], 0.03);
+            add_t(&format!("blk.{l}.attn_k.weight"), &[n, n], 0.03);
+            add_t(&format!("blk.{l}.attn_v.weight"), &[n, n], 0.03);
+            add_t(&format!("blk.{l}.attn_output.weight"), &[n, n], 0.03);
+            add_t(&format!("blk.{l}.ffn_gate_inp.weight"), &[n, n_expert as u64], 0.05);
+            add_t(&format!("blk.{l}.ffn_gate_exps.weight"), &[n, n, n_expert as u64], 0.03);
+            add_t(&format!("blk.{l}.ffn_up_exps.weight"), &[n, n, n_expert as u64], 0.03);
+            add_t(&format!("blk.{l}.ffn_down_exps.weight"), &[n, n, n_expert as u64], 0.03);
+        }
+        let n_tensors = 3 + 12 * layers as u64;
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(n_tensors.to_le_bytes());
+        gg.extend(12u64.to_le_bytes());
+        gg.extend(kvs);
+        gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        gg.extend(body);
+        std::fs::write(path, &gg).unwrap();
+    }
+
+    #[test]
+    fn vulkan_synthetic_moe_indirect_parity_and_relocation() {
+        let open_vk = || -> Option<Box<dyn Backend>> {
+            crate::vulkan::Vk::new(0).ok().map(|v| Box::new(v) as Box<dyn Backend>)
+        };
+        let Some(vk_contig) = open_vk() else { return; };
+        if !vk_contig.moe_indirect_supported() { return; }
+        let path = std::env::temp_dir().join(format!("strata-{}-indirect-vk.gguf", std::process::id()));
+        write_standalone_qwen3moe_gguf(&path, 2, 4);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+
+        let prev_addr = std::env::var_os("STRATA_EXPERT_ADDRESSING");
+        let prev_seg = std::env::var_os("STRATA_EXPERT_SEGMENT_SLOTS");
+
+        // Reference contiguous run.
+        unsafe {
+            std::env::remove_var("STRATA_EXPERT_ADDRESSING");
+            std::env::remove_var("STRATA_EXPERT_SEGMENT_SLOTS");
+        }
+        let mut gm_contig = crate::gpu_model::GpuModel::load(&m, vk_contig, 32, 8, 64 << 20, 0).unwrap();
+        gm_contig.adapt_every = 0;
+        let ref_prefill = gm_contig.prefill(&[1, 2, 3]).unwrap();
+        let ref_decode = gm_contig.step(4).unwrap();
+        drop(gm_contig);
+
+        // Multi-segment indirect run (2 slots/segment => 4 independent allocations for 8 experts).
+        unsafe {
+            std::env::set_var("STRATA_EXPERT_ADDRESSING", "indirect");
+            std::env::set_var("STRATA_EXPERT_SEGMENT_SLOTS", "2");
+        }
+        let vk_ind = open_vk().unwrap();
+        let mut gm_ind = crate::gpu_model::GpuModel::load(&m, vk_ind, 32, 8, 64 << 20, 0).unwrap();
+        gm_ind.adapt_every = 0;
+        assert!(gm_ind.cache.as_ref().unwrap().indirect());
+        assert_eq!(gm_ind.cache.as_ref().unwrap().segment_count(), 2);
+        let ind_prefill = gm_ind.prefill(&[1, 2, 3]).unwrap();
+        let ind_decode = gm_ind.step(4).unwrap();
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        assert!(max_diff(&ref_prefill, &ind_prefill) < 1e-5, "prefill parity");
+        assert!(max_diff(&ref_decode, &ind_decode) < 1e-5, "decode parity");
+
+        // Incremental shrink (8 -> 4 -> 8) + re-verify parity.
+        let stride = gm_ind.cache.as_ref().unwrap().pools[0].slot_bytes;
+        gm_ind.cache.as_mut().unwrap().resize(&m, gm_ind.gpu.as_ref(), 4 * stride).unwrap();
+        assert_eq!(gm_ind.cache.as_ref().unwrap().resident_count(), 4);
+        assert_eq!(gm_ind.cache.as_ref().unwrap().last_resize_telemetry().weight_htod_bytes, 0);
+        gm_ind.cache.as_mut().unwrap().resize(&m, gm_ind.gpu.as_ref(), 8 * stride).unwrap();
+        assert_eq!(gm_ind.cache.as_ref().unwrap().resident_count(), 8);
+        assert_eq!(gm_ind.cache.as_ref().unwrap().last_resize_telemetry().weight_htod_bytes, 4 * stride as u64);
+        gm_ind.reset().unwrap();
+        let post_prefill = gm_ind.prefill(&[1, 2, 3]).unwrap();
+        let post_decode = gm_ind.step(4).unwrap();
+        assert!(max_diff(&ref_prefill, &post_prefill) < 1e-5, "post-resize prefill parity");
+        assert!(max_diff(&ref_decode, &post_decode) < 1e-5, "post-resize decode parity");
+
+        unsafe {
+            match prev_addr { Some(v) => std::env::set_var("STRATA_EXPERT_ADDRESSING", v), None => std::env::remove_var("STRATA_EXPERT_ADDRESSING") }
+            match prev_seg { Some(v) => std::env::set_var("STRATA_EXPERT_SEGMENT_SLOTS", v), None => std::env::remove_var("STRATA_EXPERT_SEGMENT_SLOTS") }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
