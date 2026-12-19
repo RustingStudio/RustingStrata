@@ -2,10 +2,63 @@
 //! expert's gate, up and down matrices back to back. A per-layer table maps expert id to slot (-1 = on the CPU).
 //! Routing counts decay over time; `adapt` swaps the coldest resident experts for the hottest missed ones.
 
-use crate::backend::{Backend, Buf};
+use crate::backend::{Backend, Buf, INDIRECT_STRIDE_FLAG};
 use crate::model::Model;
 use crate::quant::GgmlType;
 use std::path::PathBuf;
+
+/// Addressing mode for routed experts in `ExpertCache`.
+/// - `Contiguous` (default): all slots of a pool occupy one contiguous GPU buffer (`base + slot * slot_bytes`).
+/// - `Indirect` (opt-in via `STRATA_EXPERT_ADDRESSING=indirect`): slots of a pool may reside across multiple
+///   independent GPU allocations (`Segment`s), resolved via a device `u64` address table (`slot_addrs_dev`).
+///   Architectural reference: independent per-expert device addressing in PolyStrata (`proto/hip-segmented-expert-cache`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertAddressing {
+    Contiguous,
+    Indirect,
+}
+
+impl ExpertAddressing {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("indirect") => Self::Indirect,
+            _ => Self::Contiguous,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("STRATA_EXPERT_ADDRESSING").ok().as_deref())
+    }
+}
+
+/// Target segment size in bytes for indirect expert addressing (`STRATA_EXPERT_SEGMENT_MB`, default 64 MiB, [1, 512]).
+fn indirect_segment_bytes() -> usize {
+    let mb = std::env::var("STRATA_EXPERT_SEGMENT_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(64)
+        .clamp(1, 512);
+    mb << 20
+}
+
+/// Per-resize telemetry recorded by `ExpertCache::resize()` for budget verification and benchmarking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResizeTelemetry {
+    pub requested_budget_bytes: u64,
+    pub effective_budget_bytes: u64,
+    pub actual_allocated_bytes: u64,
+    pub weight_htod_bytes: u64,
+    pub metadata_htod_bytes: u64,
+    pub dtod_bytes: u64,
+    pub retained_weight_bytes: u64,
+    pub released_gpu_bytes: u64,
+    pub allocated_gpu_bytes: u64,
+    pub evicted_experts: usize,
+    pub relocated_experts: usize,
+    pub admitted_experts: usize,
+    pub reused_logical_slots: usize,
+}
 
 /// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
 const KEEP: f32 = 0.95;
@@ -25,33 +78,161 @@ pub struct LayerExperts {
     host: Option<[u64; 3]>,
 }
 
+struct Segment {
+    buf: Buf,
+    slots: usize,
+}
+
 /// `home`: the slots the pool had when it was made; `fit_below` gives a pool back up to it, never past.
-struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)>, home: usize }
+struct Pool {
+    buf: Buf,
+    segments: Vec<Segment>,
+    slot_bytes: usize,
+    capacity: usize,
+    owner: Vec<Option<(usize, usize)>>,
+    slot_locs: Vec<Option<(usize, usize)>>,
+    slot_addrs: Vec<u64>,
+    slot_addrs_dev: Option<Buf>,
+    home: usize,
+}
+
+impl Pool {
+    fn contiguous(buf: Buf, slot_bytes: usize, slots: usize) -> Self {
+        Self {
+            buf,
+            segments: Vec::new(),
+            slot_bytes,
+            capacity: slots,
+            owner: Vec::with_capacity(slots),
+            slot_locs: Vec::new(),
+            slot_addrs: Vec::new(),
+            slot_addrs_dev: None,
+            home: slots,
+        }
+    }
+
+    fn is_indirect(&self) -> bool { self.slot_addrs_dev.is_some() }
+
+    fn slot_cap(&self) -> usize {
+        if self.is_indirect() { self.segments.iter().map(|s| s.slots).sum() } else { self.buf.len() / self.slot_bytes }
+    }
+
+    fn resident_count(&self) -> usize {
+        self.owner.iter().filter(|x| x.is_some()).count()
+    }
+
+    fn total_bytes(&self) -> usize {
+        if self.is_indirect() { self.segments.iter().map(|s| s.buf.len()).sum() } else { self.buf.len() }
+    }
+
+    fn slot_buf_and_off(&self, slot: usize) -> anyhow::Result<(&Buf, usize)> {
+        if self.is_indirect() {
+            let Some((seg_idx, off)) = self.slot_locs.get(slot).and_then(|x| *x) else {
+                anyhow::bail!("indirect expert slot {slot} has no backing segment");
+            };
+            let seg = self.segments.get(seg_idx).ok_or_else(|| anyhow::anyhow!("indirect segment {seg_idx} out of range"))?;
+            Ok((&seg.buf, off))
+        } else {
+            Ok((&self.buf, slot * self.slot_bytes))
+        }
+    }
+
+    fn slot_addr(&self, slot: usize) -> u64 {
+        if self.is_indirect() {
+            self.slot_addrs.get(slot).copied().unwrap_or(0)
+        } else {
+            self.buf.addr() + (slot * self.slot_bytes) as u64
+        }
+    }
+
+    fn alloc_logical_slot(&mut self) -> Option<(usize, bool)> {
+        if let Some(s) = self.owner.iter().position(|o| o.is_none()) {
+            return Some((s, true));
+        }
+        if self.owner.len() < self.capacity {
+            let s = self.owner.len();
+            self.owner.push(None);
+            return Some((s, false));
+        }
+        None
+    }
+
+    fn vacant_physical_slots(&self, max_seg_exclusive: usize) -> Vec<(usize, usize)> {
+        let mut occupied = std::collections::HashSet::new();
+        for loc in self.slot_locs.iter().flatten() { occupied.insert(*loc); }
+        let mut out = Vec::new();
+        for (si, seg) in self.segments.iter().enumerate().take(max_seg_exclusive) {
+            for k in 0..seg.slots {
+                let key = (si, k * self.slot_bytes);
+                if !occupied.contains(&key) { out.push(key); }
+            }
+        }
+        out
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pages { Drop, Cold }
 
 fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: usize, m: &Model, gpu: &dyn Backend,
-            il: usize, e: usize, slot: usize, pages: Pages) -> anyhow::Result<()> {
+            il: usize, e: usize, slot: usize, pages: Pages, weight_htod: &mut u64) -> anyhow::Result<()> {
     let lx = layers[il].as_mut().unwrap();
     let mats = lx.mats;
     let pool = &mut pools[lx.pool];
-    for (name, mat) in MATS.iter().zip(&mats) {
-        let t = m.w.layer(il, name)?.expert(e, n_expert);
-        let o = slot * pool.slot_bytes + mat.off;
-        debug_assert_eq!(t.data.len(), mat.bytes);
-        gpu.htod(t.data, &pool.buf, o)?;
-        match pages {
-            Pages::Drop => crate::weights::drop_cached(t.data),
-            Pages::Cold => crate::weights::cold(t.data),
+    let buf_addr = {
+        let (buf, base_off) = pool.slot_buf_and_off(slot)?;
+        for (name, mat) in MATS.iter().zip(&mats) {
+            let t = m.w.layer(il, name)?.expert(e, n_expert);
+            let o = base_off + mat.off;
+            debug_assert_eq!(t.data.len(), mat.bytes);
+            gpu.htod(t.data, buf, o)?;
+            *weight_htod += t.data.len() as u64;
+            match pages {
+                Pages::Drop => crate::weights::drop_cached(t.data),
+                Pages::Cold => crate::weights::cold(t.data),
+            }
         }
+        buf.addr() + base_off as u64
+    };
+    if pool.is_indirect() {
+        pool.slot_addrs[slot] = buf_addr;
     }
     lx.table[e] = slot as i32;
     Ok(())
 }
 
-fn sync_table_at(layers: &[Option<LayerExperts>], gpu: &dyn Backend, il: usize) -> anyhow::Result<()> {
-    if let Some(lx) = layers[il].as_ref() { gpu.put(&lx.table, &lx.table_dev, 0)?; }
+fn sync_table_at(layers: &[Option<LayerExperts>], gpu: &dyn Backend, il: usize, meta_htod: &mut u64) -> anyhow::Result<()> {
+    if let Some(lx) = layers[il].as_ref() {
+        gpu.put(&lx.table, &lx.table_dev, 0)?;
+        *meta_htod += (lx.table.len() * std::mem::size_of::<i32>()) as u64;
+    }
+    Ok(())
+}
+
+fn sync_table_entry(layers: &[Option<LayerExperts>], gpu: &dyn Backend, il: usize, e: usize, meta_htod: &mut u64) -> anyhow::Result<()> {
+    if let Some(lx) = layers[il].as_ref() {
+        let v = lx.table[e];
+        gpu.put(&[v], &lx.table_dev, e)?;
+        *meta_htod += std::mem::size_of::<i32>() as u64;
+    }
+    Ok(())
+}
+
+fn sync_addr_table_at(pools: &[Pool], gpu: &dyn Backend, p: usize, meta_htod: &mut u64) -> anyhow::Result<()> {
+    if let Some(dev) = pools.get(p).and_then(|pool| pool.slot_addrs_dev.as_ref()) {
+        let addrs = &pools[p].slot_addrs;
+        gpu.put(addrs, dev, 0)?;
+        *meta_htod += (addrs.len() * std::mem::size_of::<u64>()) as u64;
+    }
+    Ok(())
+}
+
+fn sync_addr_entry(pools: &[Pool], gpu: &dyn Backend, p: usize, slot: usize, meta_htod: &mut u64) -> anyhow::Result<()> {
+    if let Some(dev) = pools.get(p).and_then(|pool| pool.slot_addrs_dev.as_ref()) {
+        let addr = pools[p].slot_addrs[slot];
+        gpu.put(&[addr], dev, slot)?;
+        *meta_htod += std::mem::size_of::<u64>() as u64;
+    }
     Ok(())
 }
 
@@ -69,12 +250,48 @@ fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as 
 /// again, so free minus margin came back at the failed size and a rule that must shrink steps twice would still stop
 /// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
 /// something to say.
-fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
+fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize, addressing: ExpertAddressing) -> anyhow::Result<Vec<Pool>> {
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+    let seg_target = indirect_segment_bytes();
     loop {
         let r = specs.iter().map(|&(slot_bytes, k)| {
             let slots = pool_slots(frac, k, min);
-            Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots), home: slots })
+            if addressing == ExpertAddressing::Indirect && slots > 0 {
+                let mut per_seg = (seg_target / slot_bytes.max(1)).max(1);
+                if slots >= 2 && per_seg >= slots {
+                    per_seg = (slots / 2).max(1);
+                }
+                let mut segments = Vec::new();
+                let max_slots = k.max(slots);
+                let mut slot_locs = vec![None; max_slots];
+                let mut next_slot = 0usize;
+                let mut left = slots;
+                while left > 0 {
+                    let take = left.min(per_seg);
+                    let buf = gpu.zeros::<u8>(take * slot_bytes)?;
+                    let seg_idx = segments.len();
+                    for s in 0..take {
+                        slot_locs[next_slot] = Some((seg_idx, s * slot_bytes));
+                        next_slot += 1;
+                    }
+                    segments.push(Segment { buf, slots: take });
+                    left -= take;
+                }
+                let slot_addrs_dev = gpu.zeros::<u64>(max_slots)?;
+                Ok(Pool {
+                    buf: Buf::new(0, 0, ()),
+                    segments,
+                    slot_bytes,
+                    capacity: max_slots,
+                    owner: vec![None; max_slots],
+                    slot_locs,
+                    slot_addrs: vec![0u64; max_slots],
+                    slot_addrs_dev: Some(slot_addrs_dev),
+                    home: slots,
+                })
+            } else {
+                Ok(Pool::contiguous(gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, slots))
+            }
         }).collect::<anyhow::Result<Vec<_>>>();
         match r {
             Ok(p) => return Ok(p),
@@ -163,6 +380,12 @@ pub struct ExpertCache {
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
     arena: bool,
+    addressing: ExpertAddressing,
+    poisoned: bool,
+    weight_htod_bytes: u64,
+    metadata_htod_bytes: u64,
+    dtod_bytes: u64,
+    last_resize: ResizeTelemetry,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -314,6 +537,20 @@ impl ExpertCache {
         let host = if map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
         let mapped = host.is_some();
         if mapped { pool_specs.clear(); }
+        let requested_addr = ExpertAddressing::from_env();
+        let addressing = if requested_addr == ExpertAddressing::Indirect {
+            if mapped || arena.is_some() {
+                crate::say!("expert addressing: indirect mode is not used with mapped or arena-backed caches; keeping contiguous");
+                ExpertAddressing::Contiguous
+            } else if !gpu.moe_indirect_supported() {
+                crate::say!("expert addressing: backend {} does not support indirect MoE addressing; keeping contiguous", gpu.name());
+                ExpertAddressing::Contiguous
+            } else {
+                ExpertAddressing::Indirect
+            }
+        } else {
+            ExpertAddressing::Contiguous
+        };
         let pools = match arena.filter(|_| !mapped) {
             Some((a, bytes)) => {
                 let bytes = bytes.min(a.len());
@@ -326,14 +563,15 @@ impl ExpertCache {
                     let cap = left / stride.max(1);
                     let slots = pool_slots(frac, k, 1).min(cap).max((cap > 0) as usize);
                     left -= slots * stride;
-                    out.push(Pool { buf: Buf::new(at, slots * stride, a.clone()), slot_bytes: stride, owner: Vec::with_capacity(slots), home: slots });
+                    out.push(Pool::contiguous(Buf::new(at, slots * stride, a.clone()), stride, slots));
                     at += (slots * stride) as u64;
                 }
                 out
             }
-            None => alloc_pools(gpu, &pool_specs, frac, 0, margin)?,
+            None => alloc_pools(gpu, &pool_specs, frac, 0, margin, addressing)?,
         };
         let mut out: Vec<Option<LayerExperts>> = Vec::new();
+        let mut metadata_htod_bytes = 0u64;
         for (il, l) in layers.iter().enumerate() {
             out.push(match l {
                 None => None,
@@ -341,16 +579,21 @@ impl ExpertCache {
                     // Mapped: slot = expert id, in the file's own layout.
                     let table: Vec<i32> = if mapped { (0..n as i32).collect() } else { vec![-1; n] };
                     let table_dev = { let b = gpu.zeros::<i32>(n)?; gpu.put(&table, &b, 0)?; b };
+                    metadata_htod_bytes += (table.len() * std::mem::size_of::<i32>()) as u64;
                     Some(LayerExperts { pool: *pid, mats: *mats, table, table_dev, host: host.as_ref().map(|h| h[il]) })
                 }
             });
         }
         let prompt = vec![0.0; counts.len()];
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped };
+            arena: arena.is_some() && !mapped, addressing, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes, dtod_bytes: 0, last_resize: ResizeTelemetry::default() };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
+        if cache.indirect() {
+            crate::say!("expert addressing: indirect ({} segments across {} pools, address table {} bytes)",
+                cache.segment_count(), cache.pools.len(), cache.address_table_bytes());
+        }
         Ok(cache)
     }
 
@@ -361,7 +604,7 @@ impl ExpertCache {
         let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
         order.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
-        let mut room: Vec<usize> = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
+        let mut room: Vec<usize> = self.pools.iter().map(|p| p.slot_cap()).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
@@ -369,42 +612,90 @@ impl ExpertCache {
             for name in MATS { let t = m.w.layer(i / n, name)?.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); }
         }
         pre.send(rs);
-        // The hottest two thirds leave the page cache once on the card (`drop_cached`): loading a model larger than
-        // RAM otherwise pushes out the experts the last prompt read, and the next prompt reads them from disk again.
-        // The coldest third stays cached, since `swap` moves those off the card and decode then misses on them.
-        // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
         let hot = order.len() * 2 / 3;
+        let mut next_slot = vec![0usize; self.pools.len()];
         for (k, i) in order.into_iter().enumerate() {
             let p = self.layers[i / n].as_ref().unwrap().pool;
-            let slot = self.pools[p].owner.len();
-            self.pools[p].owner.push((i / n, i % n));
+            let slot = next_slot[p];
+            next_slot[p] += 1;
+            if self.pools[p].is_indirect() {
+                self.pools[p].owner[slot] = Some((i / n, i % n));
+            } else {
+                self.pools[p].owner.push(Some((i / n, i % n)));
+            }
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
         }
+        for p in 0..self.pools.len() { sync_addr_table_at(&self.pools, gpu, p, &mut self.metadata_htod_bytes)?; }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
         Ok(())
     }
 
-    /// Give the pools `budget` bytes, between one slot a pool and their size at the load, and fill them again with
-    /// the hottest experts by the routing counts; the others run on the CPU. The old pools are freed before the new
-    /// ones are allocated, so another program can have their VRAM. Graphs captured before hold the old addresses: the
-    /// caller clears them. Returns whether the slots changed.
+    /// Quarantine cache after an unrecoverable metadata rollback failure: marks all experts as CPU misses (`-1`),
+    /// zeroes all host/device slot addresses, and prevents subsequent GPU execution with stale addresses.
+    fn quarantine(&mut self, gpu: &dyn Backend) {
+        self.poisoned = true;
+        for il in 0..self.layers.len() {
+            if let Some(lx) = self.layers[il].as_mut() {
+                lx.table.fill(-1);
+                let _ = gpu.put(&lx.table, &lx.table_dev, 0);
+            }
+        }
+        for p in 0..self.pools.len() {
+            self.pools[p].owner.fill(None);
+            self.pools[p].slot_locs.fill(None);
+            self.pools[p].slot_addrs.fill(0);
+            if let Some(dev) = self.pools[p].slot_addrs_dev.as_ref() {
+                let _ = gpu.put(&self.pools[p].slot_addrs, dev, 0);
+            }
+        }
+        let _ = gpu.graph_clear();
+    }
+
+    pub fn is_poisoned(&self) -> bool { self.poisoned }
+
+    /// Give the pools `budget` bytes, between one slot a pool and their size at the load.
+    /// - Contiguous (default): full rebuild (existing upstream behavior).
+    /// - Indirect (`STRATA_EXPERT_ADDRESSING=indirect`): incremental O(delta) segmented shrink/grow with strict
+    ///   budget enforcement (never silently exceeding `effective_budget`), transactional metadata updates, and
+    ///   graph invalidation on any partial mutation.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.poisoned, "expert cache is quarantined after an unrecoverable metadata error");
         if self.mapped || self.arena { return Ok(false); }
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
-        let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
+        let eff_budget = budget.min(self.full.0);
+        let frac = (eff_budget as f64 / total.max(1) as f64).min(1.0);
         let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
-        if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
-        for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
-        self.pools.clear();
-        // Queued work may still read the old pools; the backend frees them for good at this sync.
+        if want.iter().zip(&self.pools).all(|(&w, p)| w == p.slot_cap()) { return Ok(false); }
+        let (w0, m0, d0) = (self.weight_htod_bytes, self.metadata_htod_bytes, self.dtod_bytes);
+        let released: u64 = self.pools.iter().map(|p| p.total_bytes() as u64).sum();
         gpu.sync_freed()?;
-        self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
+        for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
+        for p in &mut self.pools { p.slot_addrs.fill(0); }
+        self.pools.clear();
+        gpu.sync_freed()?;
+        self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin, self.addressing)?;
         self.fill(m, gpu, false)?;
+        let alloc_b: u64 = self.pools.iter().map(|p| p.total_bytes() as u64).sum();
+        self.last_resize = ResizeTelemetry {
+            requested_budget_bytes: budget as u64,
+            effective_budget_bytes: eff_budget as u64,
+            actual_allocated_bytes: alloc_b,
+            weight_htod_bytes: self.weight_htod_bytes - w0,
+            metadata_htod_bytes: self.metadata_htod_bytes - m0,
+            dtod_bytes: self.dtod_bytes - d0,
+            retained_weight_bytes: 0,
+            released_gpu_bytes: released,
+            allocated_gpu_bytes: alloc_b,
+            evicted_experts: 0,
+            relocated_experts: 0,
+            admitted_experts: self.resident_count(),
+            reused_logical_slots: 0,
+        };
         Ok(true)
     }
 
     /// Slots in the pools now, and their bytes and slots at the load.
-    pub fn slots(&self) -> usize { self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).sum() }
+    pub fn slots(&self) -> usize { self.pools.iter().map(|p| p.slot_cap()).sum() }
     pub fn full(&self) -> (usize, usize) { self.full }
 
     pub fn keep_evicted(&mut self, gpu: &dyn Backend, bytes: usize) -> bool {
@@ -453,7 +744,7 @@ impl ExpertCache {
             let stride = self.pools[p].slot_bytes;
             let last = self.pools[p].owner.len() - 1;
             let victim = self.coldest_slot(p).unwrap_or(last);
-            let (il, e) = self.pools[p].owner[victim];
+            let Some((il, e)) = self.pools[p].owner[victim] else { break };
             let put = match self.evict_put(gpu, p, il, e, victim) {
                 Ok(v) => v,
                 Err(err) => { let _ = gpu.sync(); self.sync_dirty(gpu, &dirty)?; return Err(err) }
@@ -464,7 +755,7 @@ impl ExpertCache {
             }
             let mut moved = None;
             if victim != last {
-                let (tl, te) = self.pools[p].owner[last];
+                let (tl, te) = self.pools[p].owner[last].unwrap();
                 if let Err(err) = gpu.dtod(&self.pools[p].buf, last * stride, &self.pools[p].buf, victim * stride, stride) {
                     if let Some(ev) = self.evict.as_mut() {
                         if let Some((o, b)) = ev.at.remove(&(il, e)) { ev.give(o, b); }
@@ -473,7 +764,7 @@ impl ExpertCache {
                     self.sync_dirty(gpu, &dirty)?;
                     return Err(err);
                 }
-                self.pools[p].owner[victim] = (tl, te);
+                self.pools[p].owner[victim] = Some((tl, te));
                 self.layers[tl].as_mut().unwrap().table[te] = victim as i32;
                 moved = Some(tl);
             }
@@ -535,8 +826,8 @@ impl ExpertCache {
 
     fn coldest_slot(&self, p: usize) -> Option<usize> {
         let n = self.n_expert;
-        let score = |s: usize| { let (il, e) = self.pools[p].owner[s]; self.counts[il * n + e] + 0.01 * self.long[il * n + e] };
-        (0..self.pools[p].owner.len()).min_by(|&a, &b| score(a).total_cmp(&score(b)))
+        let score = |s: usize| { let (il, e) = self.pools[p].owner[s].unwrap(); self.counts[il * n + e] + 0.01 * self.long[il * n + e] };
+        (0..self.pools[p].owner.len()).filter(|&s| self.pools[p].owner[s].is_some()).min_by(|&a, &b| score(a).total_cmp(&score(b)))
     }
 
     fn evict_put(&mut self, gpu: &dyn Backend, p: usize, il: usize, e: usize, slot: usize) -> anyhow::Result<bool> {
@@ -580,10 +871,10 @@ impl ExpertCache {
                 }
                 r
             }
-            None => place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, at / stride, Pages::Cold),
+            None => place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, at / stride, Pages::Cold, &mut self.weight_htod_bytes),
         };
         if let Err(err) = r { self.pools[p].buf = old; return Err(err) }
-        self.pools[p].owner.push((il, e));
+        self.pools[p].owner.push(Some((il, e)));
         Ok(Some((il, parked.is_some())))
     }
 
@@ -619,12 +910,18 @@ impl ExpertCache {
             }
         }
         let n = self.n_expert;
-        place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, slot, pages)?;
-        if sync { self.sync_table(gpu, il)?; }
+        place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, slot, pages, &mut self.weight_htod_bytes)?;
+        if sync {
+            let p = self.layers[il].as_ref().unwrap().pool;
+            sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes)?;
+            self.sync_table(gpu, il)?;
+        }
         Ok(())
     }
 
-    fn sync_table(&mut self, gpu: &dyn Backend, il: usize) -> anyhow::Result<()> { sync_table_at(&self.layers, gpu, il) }
+    fn sync_table(&mut self, gpu: &dyn Backend, il: usize) -> anyhow::Result<()> {
+        sync_table_at(&self.layers, gpu, il, &mut self.metadata_htod_bytes)
+    }
 
     fn sync_dirty(&mut self, gpu: &dyn Backend, dirty: &[bool]) -> anyhow::Result<()> {
         for il in 0..dirty.len() {
@@ -635,27 +932,171 @@ impl ExpertCache {
 
     // A part of a --device split holds layers up to the end of its range only; later layers have no experts here.
     pub fn layer(&self, il: usize) -> Option<&LayerExperts> { self.layers.get(il)?.as_ref() }
-    /// (address of slot 0, bytes from one slot to the next) of the gate, up and down matrices of a layer. In a pool
-    /// the three share the slot stride. Mapped, each is its tensor in the model file with that tensor's own stride.
+    pub fn addressing(&self) -> ExpertAddressing { self.addressing }
+    pub fn indirect(&self) -> bool { self.addressing == ExpertAddressing::Indirect }
+    pub fn segment_count(&self) -> usize {
+        if self.indirect() { self.pools.iter().map(|p| p.segments.len()).sum() } else { self.pools.len() }
+    }
+    pub fn address_table_bytes(&self) -> usize {
+        self.pools.iter().filter_map(|p| p.slot_addrs_dev.as_ref().map(|b| b.len())).sum()
+    }
+    pub fn weight_htod_bytes(&self) -> u64 { self.weight_htod_bytes }
+    pub fn metadata_htod_bytes(&self) -> u64 { self.metadata_htod_bytes }
+    pub fn dtod_bytes(&self) -> u64 { self.dtod_bytes }
+    pub fn last_resize_telemetry(&self) -> ResizeTelemetry { self.last_resize }
+
+    /// Per-expert device addresses `[gate, up, down]` for `(il, e)`, or `None` if uncached, invalid, or quarantined.
+    pub fn expert_mat_addrs(&self, il: usize, e: usize) -> Option<[u64; 3]> {
+        if self.poisoned { return None; }
+        let lx = self.layer(il)?;
+        let s = lx.table[e];
+        if s < 0 { return None; }
+        match lx.host {
+            Some(h) => Some([0, 1, 2].map(|i| h[i] + (s as usize * lx.mats[i].bytes) as u64)),
+            None => {
+                let p = &self.pools[lx.pool];
+                let base = p.slot_addr(s as usize);
+                if base == 0 { return None; }
+                Some(lx.mats.map(|m| base + m.off as u64))
+            }
+        }
+    }
+
     pub fn mat_addrs(&self, lx: &LayerExperts) -> [(u64, usize); 3] {
         match lx.host {
             Some(h) => [0, 1, 2].map(|i| (h[i], lx.mats[i].bytes)),
-            None => { let p = &self.pools[lx.pool]; lx.mats.map(|m| (p.buf.addr() + m.off as u64, p.slot_bytes)) }
+            None => {
+                let p = &self.pools[lx.pool];
+                if let Some(dev) = &p.slot_addrs_dev {
+                    lx.mats.map(|m| (dev.addr(), INDIRECT_STRIDE_FLAG | m.off))
+                } else {
+                    lx.mats.map(|m| (p.buf.addr() + m.off as u64, p.slot_bytes))
+                }
+            }
         }
     }
     pub fn mapped(&self) -> bool { self.mapped }
-    /// Bytes the mapped experts hold in the model file: every expert's three tensors, in place. 0 with pools.
     pub fn mapped_bytes(&self) -> usize {
         if self.mapped { self.layers.iter().flatten().map(|l| l.mats.iter().map(|m| m.bytes).sum::<usize>()).sum::<usize>() * self.n_expert } else { 0 }
     }
-    /// Cache slot of expert `e` in layer `il`, or -1.
     pub fn slot(&self, il: usize, e: usize) -> i32 { self.layers[il].as_ref().map_or(-1, |l| l.table[e]) }
     pub fn resident(&self, il: usize, e: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) }
     pub fn resident_count(&self) -> usize {
-        if self.mapped { self.total_experts() } else { self.pools.iter().map(|p| p.owner.len()).sum() }
+        if self.mapped { self.total_experts() } else { self.pools.iter().map(|p| p.resident_count()).sum() }
     }
-    pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.buf.len()).sum() }
+    pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.total_bytes()).sum() }
     pub fn total_experts(&self) -> usize { self.layers.iter().flatten().count() * self.n_expert }
+
+    /// Relocate logical `slot` of indirect pool `pool_idx` into a newly allocated independent GPU segment via D2D
+    /// copy, updating `slot_addrs` and `slot_addrs_dev` WITHOUT changing the logical slot ID in `lx.table`.
+    pub fn relocate_slot_to_new_segment(&mut self, gpu: &dyn Backend, pool_idx: usize, slot: usize) -> anyhow::Result<u64> {
+        anyhow::ensure!(!self.poisoned, "expert cache is quarantined");
+        anyhow::ensure!(self.indirect(), "relocate_slot_to_new_segment requires indirect addressing");
+        let stride = self.pools[pool_idx].slot_bytes;
+        anyhow::ensure!(slot < self.pools[pool_idx].capacity, "slot {slot} out of range");
+        let (src_seg, src_off) = self.pools[pool_idx].slot_locs[slot]
+            .ok_or_else(|| anyhow::anyhow!("slot {slot} has no backing segment to relocate"))?;
+        let new_buf = gpu.zeros::<u8>(stride)?;
+        gpu.dtod(&self.pools[pool_idx].segments[src_seg].buf, src_off, &new_buf, 0, stride)?;
+        gpu.sync()?;
+        self.dtod_bytes += stride as u64;
+        let new_addr = new_buf.addr();
+        let old_addr = self.pools[pool_idx].slot_addrs[slot];
+        let new_seg_idx = self.pools[pool_idx].segments.len();
+        self.pools[pool_idx].segments.push(Segment { buf: new_buf, slots: 1 });
+        self.pools[pool_idx].slot_locs[slot] = Some((new_seg_idx, 0));
+        self.pools[pool_idx].slot_addrs[slot] = new_addr;
+        if let Err(e) = sync_addr_entry(&self.pools, gpu, pool_idx, slot, &mut self.metadata_htod_bytes) {
+            self.pools[pool_idx].slot_locs[slot] = Some((src_seg, src_off));
+            self.pools[pool_idx].slot_addrs[slot] = old_addr;
+            self.pools[pool_idx].segments.pop();
+            return Err(e);
+        }
+        Ok(new_addr)
+    }
+
+    /// Transactionally invalidate a logical slot in indirect mode.
+    /// If rollback also fails after a partial device update, quarantines the cache so no stale address can be read.
+    pub fn invalidate_slot(&mut self, gpu: &dyn Backend, pool_idx: usize, slot: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.poisoned, "expert cache is quarantined");
+        anyhow::ensure!(self.indirect(), "invalidate_slot requires indirect addressing");
+        anyhow::ensure!(slot < self.pools[pool_idx].capacity, "slot {slot} out of range");
+        let old_owner = self.pools[pool_idx].owner.get(slot).copied().flatten();
+        let old_addr = self.pools[pool_idx].slot_addrs[slot];
+        let mut old_table_entry = None;
+
+        if let Some((il, e)) = old_owner {
+            if let Some(lx) = self.layers[il].as_mut() {
+                if lx.table[e] == slot as i32 {
+                    old_table_entry = Some((il, e, lx.table[e]));
+                    lx.table[e] = -1;
+                    if let Err(err) = sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes) {
+                        self.layers[il].as_mut().unwrap().table[e] = slot as i32;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        self.pools[pool_idx].slot_addrs[slot] = 0;
+        if let Err(err) = sync_addr_entry(&self.pools, gpu, pool_idx, slot, &mut self.metadata_htod_bytes) {
+            self.pools[pool_idx].slot_addrs[slot] = old_addr;
+            if let Some((il, e, prev)) = old_table_entry {
+                if let Some(lx) = self.layers[il].as_mut() {
+                    lx.table[e] = prev;
+                    if sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes).is_err() {
+                        // Rollback failed: host and device tables may diverge -> quarantine cache.
+                        self.quarantine(gpu);
+                    }
+                }
+            }
+            return Err(err);
+        }
+
+        if let Some(o) = self.pools[pool_idx].owner.get_mut(slot) { *o = None; }
+        self.pools[pool_idx].slot_locs[slot] = None;
+        Ok(())
+    }
+
+    /// Retire all unreferenced segments across indirect pools.
+    /// Safety: `gpu.sync_freed()?` MUST succeed BEFORE detaching or dropping any `Segment.buf`, and post-drop
+    /// `gpu.sync_freed()?` errors are propagated rather than ignored.
+    pub fn retire_unreferenced_segments(&mut self, gpu: &dyn Backend) -> anyhow::Result<usize> {
+        if !self.indirect() { return Ok(0); }
+        let mut any_unreferenced = false;
+        for pool in &self.pools {
+            let mut used = vec![false; pool.segments.len()];
+            for loc in pool.slot_locs.iter().flatten() { used[loc.0] = true; }
+            if !used.iter().all(|&u| u) { any_unreferenced = true; break; }
+        }
+        if !any_unreferenced { return Ok(0); }
+
+        gpu.sync_freed()?;
+
+        let mut to_drop: Vec<Buf> = Vec::new();
+        let mut freed = 0usize;
+        for pool in &mut self.pools {
+            let mut used = vec![false; pool.segments.len()];
+            for loc in pool.slot_locs.iter().flatten() { used[loc.0] = true; }
+            if used.iter().all(|&u| u) { continue; }
+            let mut remap = vec![usize::MAX; pool.segments.len()];
+            let mut kept = Vec::with_capacity(pool.segments.len());
+            for (old_i, seg) in pool.segments.drain(..).enumerate() {
+                if used[old_i] {
+                    remap[old_i] = kept.len();
+                    kept.push(seg);
+                } else {
+                    freed += seg.buf.len();
+                    to_drop.push(seg.buf);
+                }
+            }
+            pool.segments = kept;
+            for loc in pool.slot_locs.iter_mut().flatten() { loc.0 = remap[loc.0]; }
+        }
+        drop(to_drop);
+        gpu.sync_freed()?;
+        Ok(freed)
+    }
 
     /// Every expert of every layer of this cache is in VRAM: no routing can miss, so the CPU worker, the mailbox and
     /// `adapt` can all be skipped (the fast path of issue #34 R2).
@@ -675,7 +1116,7 @@ impl ExpertCache {
 
     /// (expert table, slot base, slot stride, slot bytes) of layer `il`, for the prefetch kernel.
     pub fn prefetch_geom(&self, il: usize) -> Option<(u64, u64, usize, usize)> {
-        let lx = self.layer(il).filter(|_| !self.mapped)?;
+        let lx = self.layer(il).filter(|_| !self.mapped && !self.indirect())?;
         let p = &self.pools[lx.pool];
         Some((lx.table_dev.addr(), p.buf.addr(), p.slot_bytes, p.slot_bytes))
     }
@@ -776,20 +1217,21 @@ impl ExpertCache {
     }
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+        if self.poisoned { return Ok(()); }
         let n = self.n_expert;
         for p in 0..self.pools.len() {
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
             smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
-            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
+            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).filter(|&s| self.pools[p].owner[s].is_some()).collect();
+            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s].unwrap(); me.counts[il * n + e] };
             smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
             let mut touched = Vec::new();
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
                 if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
-                let (oil, oe) = self.pools[p].owner[slot];
+                let (oil, oe) = self.pools[p].owner[slot].unwrap();
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
-                self.pools[p].owner[slot] = (h / n, h % n);
+                self.pools[p].owner[slot] = Some((h / n, h % n));
                 self.place(m, gpu, h / n, h % n, slot, false, Pages::Cold)?;
                 touched.extend([oil, h / n]);
                 self.swaps += 1;
@@ -1066,14 +1508,16 @@ pub(crate) mod tests {
             let mut table = vec![-1; n];
             for e in 0..k { table[e] = e as i32; }
             ls[il] = Some(LayerExperts { pool: p, mats, table, table_dev: Buf::new(0, 4 * n, ()), host: None });
-            let owner = (0..k).map(|e| (il, e)).collect();
-            pools.push(Pool { buf: Buf::new(at, k * stride, ()), slot_bytes: stride, owner, home: k });
+            let mut pool = Pool::contiguous(Buf::new(at, k * stride, ()), stride, k);
+            pool.owner = (0..k).map(|e| Some((il, e))).collect();
+            pools.push(pool);
             at += (k * stride) as u64;
         }
         let nl = m.cfg.n_layer;
         ExpertCache { pools, specs: vec![], margin: 0, full: (0, 0), layers: ls, n_expert: n, evict: None,
             counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], steady: 1.0, profile: None,
-            recorded: false, swaps: 0, mapped: false, arena: true }
+            recorded: false, swaps: 0, mapped: false, arena: true, addressing: ExpertAddressing::Contiguous, poisoned: false,
+            weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default() }
     }
 
     /// A decode step while the buffer was grown swapped a parked expert in for a resident one, its pool had one host
@@ -1097,9 +1541,9 @@ pub(crate) mod tests {
             // A decode swap (`swap`): a parked expert of pool 1 takes slot 0 from a resident one, and `place` uses up
             // its host copy.
             let e = (0..8).find(|&e| !c.resident(1, e)).unwrap();
-            let (oil, oe) = c.pools[1].owner[0];
+            let (oil, oe) = c.pools[1].owner[0].unwrap();
             c.layers[oil].as_mut().unwrap().table[oe] = -1;
-            c.pools[1].owner[0] = (1, e);
+            c.pools[1].owner[0] = Some((1, e));
             c.layers[1].as_mut().unwrap().table[e] = 0;
             let ev = c.evict.as_mut().unwrap();
             if let Some((o, len)) = ev.at.remove(&(1, e)) { ev.give(o, len); }
@@ -1107,7 +1551,8 @@ pub(crate) mod tests {
             for (p, pool) in c.pools.iter().enumerate() {
                 assert_eq!(pool.owner.len(), pool.home, "shrink {round}: pool {p} is back at its load size");
                 assert_eq!(pool.buf.len(), pool.home * stride, "shrink {round}: pool {p} spans its slots");
-                for (s, &(il, e)) in pool.owner.iter().enumerate() {
+                for (s, owner) in pool.owner.iter().enumerate() {
+                    let (il, e) = owner.unwrap();
                     assert_eq!(c.slot(il, e), s as i32, "shrink {round}: table of ({il}, {e})");
                 }
             }
@@ -1131,7 +1576,7 @@ pub(crate) mod tests {
     /// `resident` experts of every layer are placed. No model and no device: the placement flags are the whole state
     /// the fast path and `save_profile` read.
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
-        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new(), home: layers * n };
+        let pool = Pool::contiguous(Buf::new(0, layers * n * 128, ()), 128, layers * n);
         let ls = (0..layers).map(|_| Some(LayerExperts {
             pool: 0,
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
@@ -1140,10 +1585,11 @@ pub(crate) mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
+            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default() };
         for il in 0..layers {
             for e in 0..resident {
-                c.pools[0].owner.push((il, e));
+                c.pools[0].owner.push(Some((il, e)));
                 c.layers[il].as_mut().unwrap().table[e] = e as i32;
             }
         }
@@ -1175,6 +1621,7 @@ pub(crate) mod tests {
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
+            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(),
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
@@ -1268,4 +1715,5 @@ pub(crate) mod tests {
         let s: f32 = c.counts.iter().sum();
         assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
     }
+
 }

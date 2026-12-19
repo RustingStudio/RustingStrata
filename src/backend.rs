@@ -19,6 +19,10 @@ pub fn att_gqa_min() -> i32 {
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
 pub const GEMM_BM: usize = 128;
+/// High bit of `stride` in `moe_gemv` / `moe_down_combine`: when set, `w` is a device pointer to a `u64`
+/// per-slot base-address table (`slot_addrs_dev`) and the lower 63 bits of `stride` are the byte offset
+/// of the matrix within each expert's allocation. A zero entry in `slot_addrs_dev` is skipped safely.
+pub const INDIRECT_STRIDE_FLAG: usize = 1usize << 63;
 
 /// `len` bytes of device memory at device address `addr`, freed when the last clone drops.
 #[derive(Clone)]
@@ -996,6 +1000,8 @@ pub trait Backend: Send {
     /// `n` f32 of `SharedHost` memory, or None where the backend has none (the hand-off then copies through `Vec`s).
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
+    /// Whether `moe_gemv` and `moe_down_combine` accept `INDIRECT_STRIDE_FLAG` in `stride`.
+    fn moe_indirect_supported(&self) -> bool { false }
     fn moe_mailbox_optional(&self) -> bool { false }
 
     /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.

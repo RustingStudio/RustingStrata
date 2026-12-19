@@ -5742,7 +5742,8 @@ impl<'a> GpuModel<'a> {
                         && shared.as_ref().is_some_and(|s| !s.down.ty.float_x());
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
-                            let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
+                            let w2 = if cache.indirect() { (mu.off as i64) - (mg.off as i64) } else { wu.wrapping_sub(wg) as i64 };
+                            let pair = (w2, p("ue") as i64 - p("ge") as i64);
                             g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), Some(pair), p("hq"))?;
                         } else {
                             g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;
