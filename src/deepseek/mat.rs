@@ -59,8 +59,10 @@ pub(crate) mod dev {
         let n = CHUNK.min(left / (2 << 20) * (2 << 20));
         (n >= len).then_some(n)
     }
-    /// `STRATA_DS_ARENA=0` uploads each cached expert as its own allocation (the old way).
-    fn arena_on() -> bool { std::env::var("STRATA_DS_ARENA").map_or(true, |v| v != "0") }
+    /// Whether `be` takes its buffers from shared chunks. Only HIP: it rounds every allocation up to 2 MiB, while
+    /// Vulkan does not, and there the whole chunks the budget counts only cost slots (4550 against 4970 on NemoChonk
+    /// Q4_K_M). `STRATA_DS_ARENA=0` gives each buffer its own allocation on HIP too.
+    fn arena_on(be: &dyn Backend) -> bool { be.name() == "hip" && std::env::var("STRATA_DS_ARENA").map_or(true, |v| v != "0") }
     #[test]
     fn chunks_shrink_to_the_budget_left() {
         let mib = 1 << 20;
@@ -942,14 +944,14 @@ pub(crate) mod dev {
         /// room for.
         fn expert_fits(&self, d: usize, len: usize) -> bool {
             let p = &self.parts[d];
-            if !arena_on() { return p.bytes + len <= p.budget; }
+            if !arena_on(&*p.be) { return p.bytes + len <= p.budget; }
             p.arena.last().is_some_and(|(b, used)| used + len.next_multiple_of(CHUNK_ALIGN) <= b.len())
                 || chunk_size(p.budget.saturating_sub(p.bytes), len.next_multiple_of(CHUNK_ALIGN)).is_some()
         }
         /// `upload_on` for a cached expert: a slice of GPU `d`'s current arena chunk, after a new chunk when it is full.
         /// A type `Backend::upload` converts (F16) still gets its own allocation.
         fn upload_expert(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            if !arena_on() || crate::backend::upload_type(ty) != ty { return self.upload_on(d, data, ty, rows, cols, scale); }
+            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty { return self.upload_on(d, data, ty, rows, cols, scale); }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
@@ -973,7 +975,7 @@ pub(crate) mod dev {
         /// chunk, or no budget left for a chunk. A failed copy is also None, and the caller then retries on its own.
         #[allow(clippy::too_many_arguments)]
         fn upload_dense(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
-            if !arena_on() || crate::backend::upload_type(ty) != ty { return None; }
+            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty { return None; }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
@@ -1724,7 +1726,7 @@ pub(crate) mod dev {
         pub fn small_f32(&self, v: &[f32]) -> Option<Buf> {
             let p = self.parts.first()?;
             let bytes = 4 * v.len().max(1);
-            let b = if bytes > SMALL_MAX || !arena_on() { p.be.alloc(bytes).ok()? } else {
+            let b = if bytes > SMALL_MAX || !arena_on(&*p.be) { p.be.alloc(bytes).ok()? } else {
                 let mut cur = self.small.lock().unwrap();
                 let len = bytes.next_multiple_of(CHUNK_ALIGN);
                 if !cur.as_ref().is_some_and(|(c, used)| used + len <= c.len()) { *cur = Some((p.be.alloc(SMALL_CHUNK).ok()?, 0)); }
