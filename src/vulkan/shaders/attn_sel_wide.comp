@@ -1,0 +1,45 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// `Backend::attn_sel` for one K/V head shared by 8 to 32 query heads (NemoChonk's attention: 16 heads of 256):
+// query t's `nh` heads over its own list of keys (idx[t * ns ..], the first cnt[t] count) of the f16 K/V rows of `hd`.
+// Workgroup = query, warp w its heads w * HPW .., lane its hd / 32 dims; 16 keys of K and V in shared memory at a time
+// (32 KB at hd 256), an online softmax per head. attn_sel.comp keeps 32 keys and every head's query and output in
+// shared memory, which at 16 heads of 256 is 98 KB.
+layout(constant_id = 1) const uint HPW = 2;  // heads a warp (nh / 8)
+layout(constant_id = 2) const uint DPL = 8;  // dims a lane (hd / 32)
+layout(push_constant) uniform P { F32 q; U16 k; U16 v; U32 idx; I32 cnt; F32 o; uint nh; uint ns; float scale; } p;
+shared float ks[16 * 32 * DPL], vs[16 * 32 * DPL];
+void main() {
+    uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, lane = LANE, w = WARP, hd = 32 * DPL;
+    uint n = uint(p.cnt.v[t]);
+    float q[HPW * DPL], acc[HPW * DPL], m[HPW], l[HPW];
+    [[unroll]] for (uint hh = 0; hh < HPW; hh++) {
+        m[hh] = -1e30; l[hh] = 0.0;
+        [[unroll]] for (uint e = 0; e < DPL; e++) { q[hh * DPL + e] = p.q.v[(t * p.nh + w * HPW + hh) * hd + lane * DPL + e]; acc[hh * DPL + e] = 0.0; }
+    }
+    for (uint b = 0; b < n; b += 16) {
+        barrier();
+        for (uint i = tid; i < 16 * hd; i += 256) {
+            uint kk = i / hd, c = i % hd;
+            uint row = b + kk < n ? p.idx.v[t * p.ns + b + kk] : 0u;
+            ks[i] = b + kk < n ? unpackHalf2x16(uint(p.k.v[row * hd + c])).x : 0.0;
+            vs[i] = b + kk < n ? unpackHalf2x16(uint(p.v.v[row * hd + c])).x : 0.0;
+        }
+        barrier();
+        uint nb = min(16u, n - b);
+        for (uint kk = 0; kk < nb; kk++) {
+            [[unroll]] for (uint hh = 0; hh < HPW; hh++) {
+                float s = 0.0;
+                [[unroll]] for (uint e = 0; e < DPL; e++) s = fma(q[hh * DPL + e], ks[kk * hd + lane * DPL + e], s);
+                s = (W64 ? warp_sum(s) : subgroupAdd(s)) * p.scale;
+                float mn = max(m[hh], s), corr = expf_(m[hh] - mn), pe = expf_(s - mn);
+                l[hh] = l[hh] * corr + pe;
+                m[hh] = mn;
+                [[unroll]] for (uint e = 0; e < DPL; e++) acc[hh * DPL + e] = fma(pe, vs[kk * hd + lane * DPL + e], acc[hh * DPL + e] * corr);
+            }
+        }
+    }
+    [[unroll]] for (uint hh = 0; hh < HPW; hh++)
+        [[unroll]] for (uint e = 0; e < DPL; e++) p.o.v[(t * p.nh + w * HPW + hh) * hd + lane * DPL + e] = n > 0 ? fdiv(acc[hh * DPL + e], l[hh]) : 0.0;
+}

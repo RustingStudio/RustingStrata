@@ -639,7 +639,9 @@ pub trait Backend: Send {
     /// if non-null) to `wts`, and optional `gu_sc[id]` (or `1.0`) to `gsc_out`.
     /// Attention of `nt` queries, each over its own key list: row t of `idx` (`ns` u32 positions, the first `cnt[t]`
     /// valid) names the rows of the f16 caches `kc`/`vc` (`[(pos * nkv + g) * hd]`) that query t attends. `q` and
-    /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers.
+    /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers and NemoChonk's attention. Every query needs at least
+    /// one key (each sees its own position): with `cnt[t]` 0 its output is undefined (Vulkan's one-K/V-head kernel
+    /// writes 0, the general one divides by a zero sum).
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
     /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores

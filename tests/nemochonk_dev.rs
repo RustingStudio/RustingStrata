@@ -1,4 +1,6 @@
-//! The Vulkan kernels of NemoChonk's all-device decode (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`) against plain
+//! The Vulkan kernels of NemoChonk's all-device decode (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`) and of its
+//! prompt chunks (`nemo_attn_chunk`, the recurrent layer's `nemo_conv_chunk` and `nemo_gdp_scan`, `idx_score`,
+//! `attn_sel` with one K/V head, `relu_sqr`, and `conv_seq` and `moe_combine_seq` past one launch's grid) against plain
 //! f32 host code that follows `src/nemochonk/forward.rs`.
 mod common;
 use half::f16;
@@ -118,7 +120,9 @@ fn nemo_attn_chunk_matches_host() {
 }
 
 /// A chunk of the recurrent layer (`nemo_conv_chunk`, `nemo_conv_state`, `nemo_gdp_scan`) against the host's per-token code of
-/// `NemoModel::gdp`, over two chunks so that the conv state and the delta-net state carry over.
+/// `NemoModel::gdp`, over two chunks so that the conv state and the delta-net state carry over. Head 1's q and k inputs
+/// are zero and head 2's about 1e-4: the norm x / sqrt(sum x^2 + 1e-6) keeps the first at exactly zero and must not
+/// inflate the second to unit length.
 #[test]
 fn nemo_gdp_chunk_matches_host() {
     let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
@@ -133,7 +137,10 @@ fn nemo_gdp_chunk_matches_host() {
     let silu = |x: f32| x / (1.0 + (-x).exp());
     let sigm = |x: f32| 1.0 / (1.0 + (-x).exp());
     for nt in [37usize, 5] {
-        let (qkv, al, be, gt) = (rand(nt * ch, &mut s, 2.0), rand(nt * h, &mut s, 1.0), rand(nt * r * h, &mut s, 2.0), rand(nt * h * dv, &mut s, 2.0));
+        let (mut qkv, al, be, gt) = (rand(nt * ch, &mut s, 2.0), rand(nt * h, &mut s, 1.0), rand(nt * r * h, &mut s, 2.0), rand(nt * h * dv, &mut s, 2.0));
+        for t in 0..nt { for v in 0..=r { for (hd, f) in [(1usize, 0.0f32), (2, 1e-4)] {
+            for x in &mut qkv[t * ch + v * h * dk + hd * dk..][..dk] { *x *= f; }
+        } } }
         let (qb, alb, beb, gtb) = (common::up(g, &qkv), common::up(g, &al), common::up(g, &be), common::up(g, &gt));
         let (mb, ob) = (g.zeros::<f32>(nt * ch).unwrap(), g.zeros::<f32>(nt * h * dv).unwrap());
         g.nemo_conv_chunk(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, nt, h * (1 + r)).unwrap();
@@ -174,5 +181,140 @@ fn nemo_gdp_chunk_matches_host() {
         assert!(rel(&got, &want) < 1e-4, "chunk of {nt}: output rel err {:e}", rel(&got, &want));
         assert!(rel(&gs, &hs) < 1e-4, "chunk of {nt}: state rel err {:e}", rel(&gs, &hs));
         assert!(rel(&gc, &hc) < 1e-6, "chunk of {nt}: conv state rel err {:e}", rel(&gc, &hc));
+        for t in 0..nt {
+            assert!(got[(t * h + 1) * dv..][..dv].iter().all(|&x| x == 0.0), "chunk of {nt}: token {t}'s zero head gave output");
+            let (a, b) = (&got[(t * h + 2) * dv..][..dv], &want[(t * h + 2) * dv..][..dv]);
+            assert!(rel(a, b) < 1e-3, "chunk of {nt}: token {t}'s small head is off by {:e}", rel(a, b));
+        }
+    }
+}
+
+fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+fn silu(x: f32) -> f32 { x * sigmoid(x) }
+fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() }
+
+/// Indexer scores (`idx_score`) of 21 queries, the last of 321 keys (a partial block of 8 queries, two blocks of 256
+/// keys), and of one query: 4 heads of 128 (NemoChonk) and of 256 (the widest the kernel takes), 2 heads of 64.
+#[test]
+fn idx_score_matches_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let mut s = 31;
+    for (ih, d) in [(4usize, 128usize), (4, 256), (2, 64)] {
+        for (nk, nt) in [(321usize, 21usize), (41, 1)] {
+            let p0 = nk - nt;
+            let (q, w, k) = (rand(nt * ih * d, &mut s, 1.0), rand(nt * ih, &mut s, 1.0), rand(nk * d, &mut s, 1.0));
+            let (qb, wb, kb, sb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k), common::up(g, &vec![f32::NAN; nt * nk]));
+            g.idx_score(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+            let got: Vec<f32> = common::down(g, &sb);
+            for t in 0..nt {
+                for j in 0..=p0 + t {
+                    let want: f32 = (0..ih).map(|h| dot(&q[(t * ih + h) * d..][..d], &k[j * d..][..d]).max(0.0) * w[t * ih + h]).sum();
+                    assert!((got[t * nk + j] - want).abs() <= 1e-4 * want.abs().max(1.0), "idx_score {ih}x{d} query {t} key {j}: {} vs {want}", got[t * nk + j]);
+                }
+            }
+        }
+    }
+}
+
+/// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape, the wide kernel) over f16 rows and
+/// per-query key lists of 40, 17, 1, 33, 16 and 0 keys; also 24 and 32 heads (3 and 4 a warp), the others it takes.
+#[test]
+fn attn_sel_one_kv_head_matches_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let mut s = 41;
+    let (hd, nkv, ns) = (256usize, 90usize, 40usize);
+    let cnt: Vec<i32> = vec![40, 17, 1, 33, 16, 0];
+    let nt = cnt.len();
+    for nh in [16usize, 24, 32] {
+        let (q, kc, vc) = (rand(nt * nh * hd, &mut s, 1.0), rand(nkv * hd, &mut s, 3.0), rand(nkv * hd, &mut s, 1.0));
+        let (kc, vc): (Vec<f32>, Vec<f32>) = (kc.iter().map(|&x| r16(x)).collect(), vc.iter().map(|&x| r16(x)).collect());
+        let bits = |v: &[f32]| v.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
+        let idx: Vec<u32> = (0..nt * ns).map(|i| ((i * 37 + i / ns * 11) % nkv) as u32).collect();
+        let (qb, kb, vb, ib, cb, ob) = (common::up(g, &q), common::up(g, &bits(&kc)), common::up(g, &bits(&vc)), common::up(g, &idx), common::up(g, &cnt), g.zeros::<f32>(nt * nh * hd).unwrap());
+        let scale = 1.0 / (hd as f32).sqrt();
+        g.attn_sel(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), ob.addr(), nt, nh, 1, hd, ns, scale).unwrap();
+        let got: Vec<f32> = common::down(g, &ob);
+        for t in 0..nt {
+            let keys = &idx[t * ns..t * ns + cnt[t] as usize];
+            let mut want = vec![0f32; nh * hd];
+            for h in 0..nh {
+                if keys.is_empty() { break; }
+                let qh = &q[(t * nh + h) * hd..][..hd];
+                let p: Vec<f32> = keys.iter().map(|&j| dot(qh, &kc[j as usize * hd..][..hd]) * scale).collect();
+                let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                let z: f32 = p.iter().map(|x| (x - mx).exp()).sum();
+                for (x, &j) in p.iter().zip(keys) { for e in 0..hd { want[h * hd + e] += (x - mx).exp() / z * vc[j as usize * hd + e]; } }
+            }
+            let o = &got[t * nh * hd..(t + 1) * nh * hd];
+            assert!(if keys.is_empty() { o.iter().all(|&x| x == 0.0) } else { rel(o, &want) < 1e-5 }, "attn_sel {nh} heads query {t}: rel err {:e}", rel(o, &want));
+        }
+    }
+}
+
+/// `relu_sqr` keeps large inputs finite (tanh of a large argument) and matches the host's clamp, also past the
+/// 65535 workgroups one launch can have (the call splits).
+#[test]
+fn relu_sqr_matches_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let vals = [-1e30f32, -5e3, -16.0, -0.5, 0.0, 0.25, 3.0, 16.0, 200.0, 5e3, 1e30, f32::MAX];
+    let n = 65535 * 256 + 4099;
+    let x: Vec<f32> = (0..n).map(|i| vals[i % vals.len()]).collect();
+    let b = common::up(g, &x);
+    g.relu_sqr(b.addr(), n, 16.0).unwrap();
+    let got: Vec<f32> = common::down(g, &b);
+    for (i, (x, y)) in x.iter().zip(&got).enumerate() {
+        let want = (16.0 * (x / 16.0).tanh()).max(0.0).powi(2);
+        assert!(y.is_finite() && (y - want).abs() <= 1e-4 * want.max(1.0), "relu_sqr({x}) at {i} = {y}, want {want}");
+    }
+}
+
+/// `conv_seq` over more channels than one launch can cover in a token (65535 workgroups of 256): with 5592325
+/// channels a launch takes 2 tokens, so 7 tokens go in runs of 2, 2, 2 and 1, each run reading the state the run
+/// before left. Against the host conv and SiLU, and the state (the last 3 inputs) after it.
+#[test]
+fn conv_seq_runs_match_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let (ch, kw, t) = (65535 * 256 / 3 + 5, 4usize, 7usize);
+    let mut s = 51;
+    let (x, w, st0) = (rand(t * ch, &mut s, 1.0), rand(ch * kw, &mut s, 0.5), rand((kw - 1) * ch, &mut s, 1.0));
+    let (xb, wb, sb, yb) = (common::up(g, &x), common::up(g, &w), common::up(g, &st0), g.zeros::<f32>(t * ch).unwrap());
+    g.conv_seq(xb.addr(), sb.addr(), wb.addr(), yb.addr(), ch, kw, t, 0, 0).unwrap();
+    let (y, st): (Vec<f32>, Vec<f32>) = (common::down(g, &yb), common::down(g, &sb));
+    // Input s of channel c: the state for s < 0, else token s.
+    let input = |s: isize, c: usize| if s < 0 { st0[(kw as isize - 1 + s) as usize * ch + c] } else { x[s as usize * ch + c] };
+    for tok in 0..t {
+        for c in (0..ch).step_by(997).chain([ch - 1]) {
+            let a: f32 = (0..kw).map(|k| w[c * kw + k] * input(tok as isize - (kw as isize - 1) + k as isize, c)).sum();
+            let want = silu(a);
+            assert!((y[tok * ch + c] - want).abs() <= 1e-5 * want.abs().max(1.0), "token {tok} channel {c}: {} vs {want}", y[tok * ch + c]);
+        }
+    }
+    for k in 0..kw - 1 { for c in (0..ch).step_by(991) { assert_eq!(st[k * ch + c], x[(t - (kw - 1) + k) * ch + c], "state slot {k} channel {c}"); } }
+}
+
+/// `moe_combine_seq` over more channels than one launch can cover in a token: runs of 2, 2, 2 and 1 tokens, each
+/// with its own weights, rows, shared expert and gate. Against the host sum.
+#[test]
+fn moe_combine_seq_runs_match_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let (n, k, t, rows) = (65535 * 256 / 3 + 5, 2usize, 7usize, 3usize);
+    let mut s = 61;
+    let (x, ye, sh) = (rand(t * n, &mut s, 1.0), rand(rows * n, &mut s, 1.0), rand(t * n, &mut s, 1.0));
+    let (wts, sg) = (rand(t * k, &mut s, 1.0), rand(t, &mut s, 2.0));
+    let inv: Vec<i32> = (0..t * k).map(|i| ((i * 5 + 1) % rows) as i32).collect();
+    let (xb, yb, wb, ib, hb, gb) = (common::up(g, &x), common::up(g, &ye), common::up(g, &wts), common::up(g, &inv), common::up(g, &sh), common::up(g, &sg));
+    g.moe_combine_seq(xb.addr(), yb.addr(), wb.addr(), ib.addr(), k, hb.addr(), gb.addr(), n, t).unwrap();
+    let got: Vec<f32> = common::down(g, &xb);
+    for tok in 0..t {
+        for d in (0..n).step_by(1009).chain([n - 1]) {
+            let mut want = (0..k).map(|j| wts[tok * k + j] * ye[inv[tok * k + j] as usize * n + d]).sum::<f32>();
+            want += sigmoid(sg[tok]) * sh[tok * n + d] + x[tok * n + d];
+            assert!((got[tok * n + d] - want).abs() <= 1e-5 * want.abs().max(1.0), "token {tok} channel {d}: {} vs {want}", got[tok * n + d]);
+        }
     }
 }
