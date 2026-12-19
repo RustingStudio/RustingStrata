@@ -1,5 +1,5 @@
 //! The Vulkan kernels of NemoChonk's all-device decode (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`) and of its
-//! prompt chunks (`nemo_attn_chunk`, the recurrent layer's `nemo_conv_chunk` and `nemo_gdp_scan`, `idx_score`,
+//! prompt chunks (`nemo_attn_chunk`, the recurrent layer's `nemo_conv_chunk` and `nemo_gdp_scan`, `idx_score`, `idx_select`,
 //! `attn_sel` with one K/V head, `relu_sqr`, and `conv_seq` and `moe_combine_seq` past one launch's grid) against plain
 //! f32 host code that follows `src/nemochonk/forward.rs`.
 mod common;
@@ -193,6 +193,17 @@ fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
 fn silu(x: f32) -> f32 { x * sigmoid(x) }
 fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() }
 
+/// The host path's pick from a row of scores (`attention_core`): the `top` highest in `total_cmp` order, ties to the
+/// lower position, ascending; all of them when there are at most `top`.
+fn host_pick(row: &[f32], top: usize) -> Vec<u32> {
+    if row.len() <= top { return (0..row.len() as u32).collect(); }
+    let mut v: Vec<(f32, u32)> = row.iter().enumerate().map(|(p, &x)| (x, p as u32)).collect();
+    v.select_nth_unstable_by(top - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut p: Vec<u32> = v[..top].iter().map(|x| x.1).collect();
+    p.sort_unstable();
+    p
+}
+
 /// Indexer scores (`idx_score`) of 21 queries, the last of 321 keys (a partial block of 8 queries, two blocks of 256
 /// keys), and of one query: 4 heads of 128 (NemoChonk) and of 256 (the widest the kernel takes), 2 heads of 64.
 #[test]
@@ -213,6 +224,115 @@ fn idx_score_matches_host() {
                     assert!((got[t * nk + j] - want).abs() <= 1e-4 * want.abs().max(1.0), "idx_score {ih}x{d} query {t} key {j}: {} vs {want}", got[t * nk + j]);
                 }
             }
+        }
+    }
+}
+
+/// Scores, pick and their composition at NemoChonk's shape, 64 queries over 6000 keys, top 2048:
+/// - `idx_select` on the scores read back from the card gives exactly the host pick on those same scores (count,
+///   positions strictly ascending, the same list);
+/// - against the host pick from the host's own f32 scores (`attention_core`) only near ties at the border may swap
+///   (the sums run in another order).
+#[test]
+fn idx_score_picks_match_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let (ih, d, nk, nt, top) = (4usize, 128usize, 6000usize, 64usize, 2048usize);
+    let p0 = nk - nt;
+    let mut s = 53;
+    let (q, w) = (rand(nt * ih * d, &mut s, 1.0), rand(nt * ih, &mut s, 0.1));
+    let k: Vec<f32> = rand(nk * d, &mut s, 1.0).into_iter().map(r16).collect();
+    let (qb, wb, kb, sb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k), g.zeros::<f32>(nt * nk).unwrap());
+    let (ib, cb) = (g.zeros::<u32>(nt * top).unwrap(), g.zeros::<i32>(nt).unwrap());
+    g.idx_score(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+    g.idx_select(sb.addr(), ib.addr(), cb.addr(), nt, p0, nk, top, top).unwrap();
+    let (sc, idx, cnt): (Vec<f32>, Vec<u32>, Vec<i32>) = (common::down(g, &sb), common::down(g, &ib), common::down(g, &cb));
+    let mut diff = 0;
+    for t in 0..nt {
+        let got = &idx[t * top..(t + 1) * top];
+        assert_eq!(cnt[t] as usize, top, "query {t}: count");
+        assert!(got.windows(2).all(|p| p[0] < p[1]), "query {t}: positions not strictly ascending");
+        assert!(got == &host_pick(&sc[t * nk..t * nk + p0 + t + 1], top)[..], "query {t}: not the host pick on the card's scores");
+        let own: Vec<f32> = (0..=p0 + t).map(|j| (0..ih).map(|h| dot(&q[(t * ih + h) * d..][..d], &k[j * d..][..d]).max(0.0) * w[t * ih + h]).sum()).collect();
+        let want: std::collections::BTreeSet<u32> = host_pick(&own, top).into_iter().collect();
+        diff += got.iter().filter(|j| !want.contains(j)).count();
+    }
+    eprintln!("idx_score + idx_select: {diff} of {} picked keys differ from the host pick on its own scores", nt * top);
+    assert!(diff * 10000 <= nt * top, "{diff} of {} picked keys differ from the host pick", nt * top);
+}
+
+/// `idx_select` at its cutoff, one row each against the host pick: all scores equal; three values only, so the cutoff
+/// value fills parts of all nine 1024-key tiles; +0 and -0 exactly at the cutoff (`total_cmp` puts +0 above -0) and
+/// with the cutoff inside the +0s; infinities and NaNs of both signs (`total_cmp` order: -NaN below -inf, +NaN above
+/// +inf; the scores of the model are NaN only from NaN or infinite inputs).
+#[test]
+fn idx_select_cutoff_cases() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let top = 2048usize;
+    let mut s = 89;
+    let mut rows: Vec<(&str, Vec<f32>)> = vec![("all equal", vec![1.0; 5000])];
+    rows.push(("three values", rand(9000, &mut s, 1.0).iter().map(|x| (x * 1.49).round()).collect()));
+    for (name, pz) in [("+0 / -0 at the cutoff", 1048usize), ("cutoff inside +0", 3000)] {
+        let mut r: Vec<f32> = rand(6000, &mut s, 1.0).iter().map(|x| -0.0 * x.signum()).collect();
+        let pos: Vec<usize> = (0..6000).filter(|i| i % 5 == 1).take(1000).collect();
+        for &i in &pos { r[i] = 1.0 + i as f32; }
+        let mut n = 0;
+        for (i, x) in r.iter_mut().enumerate() { if !pos.contains(&i) { *x = if n < pz && i % 3 != 0 { n += 1; 0.0 } else { -0.0 }; } }
+        rows.push((name, r));
+    }
+    let mut r = rand(3000, &mut s, 1.0);
+    for i in 0..3000 {
+        match i % 10 {
+            0 | 3 | 6 => r[i] = f32::NEG_INFINITY,
+            1 => r[i] = f32::from_bits(0xffc0_0000),
+            2 if i % 100 == 2 => r[i] = f32::from_bits(0x7fc0_0000),
+            4 if i % 100 == 4 => r[i] = f32::INFINITY,
+            5 if i % 100 == 5 => r[i] = f32::from_bits(0x7f80_0001),
+            _ => {}
+        }
+    }
+    rows.push(("infinities and NaNs", r));
+    for (name, row) in rows {
+        let nk = row.len();
+        let (sb, ib, cb) = (common::up(g, &row), g.zeros::<u32>(top).unwrap(), g.zeros::<i32>(1).unwrap());
+        g.idx_select(sb.addr(), ib.addr(), cb.addr(), 1, nk - 1, nk, top, top).unwrap();
+        let (idx, cnt): (Vec<u32>, Vec<i32>) = (common::down(g, &ib), common::down(g, &cb));
+        assert_eq!(cnt[0] as usize, top, "{name}: count");
+        assert!(idx == host_pick(&row, top), "{name}: not the host pick");
+    }
+    // Shapes past what the kernel's 32-bit counts hold are refused, not run.
+    assert!(g.idx_select(0, 0, 0, 1, 0xffff_fc00, 0xffff_fc01, top, top).is_err(), "a row of 2^32 - 1023 keys was accepted");
+    assert!(g.idx_select(0, 0, 0, 1, (1 << 31) - 1, 1 << 31, 1 << 31, 1 << 31).is_err(), "a key count past i32 was accepted");
+}
+
+/// `idx_select` against the host path's pick (`attention_core`: the `top` highest scores in `total_cmp` order, ties to
+/// the lower position, ascending): rows that see fewer keys than `top` and rows past it, with signed scores, scores
+/// on a coarse grid (many ties at the border), signed zeros, and rows of 2.5K and 70K keys.
+#[test]
+fn idx_select_matches_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let mut s = 47;
+    for (base, rows, top, grid) in [(2040usize, 20usize, 2048usize, 0f32), (2500, 6, 2048, 64.0), (70000, 3, 2048, 0.0), (70000, 2, 2048, 4.0), (5, 9, 8, 0.0)] {
+        let sst = base + rows;
+        let mut sc = rand(rows * sst, &mut s, 3.0);
+        if grid > 0.0 { sc.iter_mut().for_each(|x| *x = (*x * grid).round() / grid); }
+        for (i, x) in sc.iter_mut().enumerate().filter(|(i, _)| i % 97 == 0) { *x = if i % 2 == 0 { 0.0 } else { -0.0 }; }
+        let (sb, ib, cb) = (common::up(g, &sc), g.zeros::<u32>(rows * top).unwrap(), g.zeros::<i32>(rows).unwrap());
+        g.idx_select(sb.addr(), ib.addr(), cb.addr(), rows, base, sst, top, top).unwrap();
+        let (idx, cnt): (Vec<u32>, Vec<i32>) = (common::down(g, &ib), common::down(g, &cb));
+        for r in 0..rows {
+            let nk = base + r + 1;
+            let want: Vec<u32> = if nk <= top { (0..nk as u32).collect() } else {
+                let mut v: Vec<(f32, u32)> = sc[r * sst..r * sst + nk].iter().enumerate().map(|(p, &x)| (x, p as u32)).collect();
+                v.select_nth_unstable_by(top - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let mut p: Vec<u32> = v[..top].iter().map(|x| x.1).collect();
+                p.sort_unstable();
+                p
+            };
+            assert_eq!(cnt[r] as usize, want.len(), "idx_select base {base} row {r}: count");
+            assert!(idx[r * top..r * top + want.len()] == want[..], "idx_select base {base} grid {grid} row {r}: other keys");
         }
     }
 }

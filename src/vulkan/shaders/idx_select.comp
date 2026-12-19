@@ -1,0 +1,79 @@
+#version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+layout(local_size_x = 1024) in;
+#include "common.glsl"
+// NemoChonk's indexer key selection on the card (`Backend::idx_select`, after `idx_score`): workgroup r takes the
+// query at position base + r, which sees the keys 0 ..= base + r. With at most `top` of them it keeps all; else the
+// `top` with the highest scores in row r of `score` (stride sst), ties to the lower position: the order of
+// `f32::total_cmp` and the tie-break of the host path (`nemochonk::forward::attention_core`). Writes the kept
+// positions ascending to idx[r * ns ..] and their number to cnt[r].
+// The passes are qsa_select.comp's (radix select on digits of 11, 11 and 10 bits, then an ordered compaction with a
+// running count), on keys that order like the floats: the scores here can be negative (signed indexer weights).
+layout(push_constant) uniform P { F32 score; U32 idx; I32 cnt; uint base; uint sst; uint top; uint ns; } p;
+shared uint hist[2048], sthr, skk;
+shared uint ws[32];
+
+// Exclusive prefix sum over the workgroup; tot gets the total.
+uint block_scan(uint v, out uint tot) {
+    uint x = W64 ? warp_scan(v) : subgroupInclusiveAdd(v), w = WARP;
+    barrier();
+    if (LANE == 31) ws[w] = x;
+    barrier();
+    if (w == 0) ws[LANE] = W64 ? warp_scan(ws[LANE]) : subgroupInclusiveAdd(ws[LANE]);
+    barrier();
+    tot = ws[31];
+    return x - v + (w > 0 ? ws[w - 1] : 0);
+}
+
+// The float's bits mapped to an unsigned key in total_cmp order.
+uint okey(float f) { uint u = floatBitsToUint(f); return (u & 0x80000000u) != 0 ? ~u : u | 0x80000000u; }
+
+void main() {
+    uint r = gl_WorkGroupID.x, nk = p.base + r + 1, tid = gl_LocalInvocationID.x, n = gl_WorkGroupSize.x;
+    uint so = r * p.sst, io = r * p.ns;
+    if (nk <= p.top) {
+        for (uint i = tid; i < nk; i += n) p.idx.v[io + i] = i;
+        if (tid == 0) p.cnt.v[r] = int(nk);
+        return;
+    }
+    uint thr = 0, hi = 0, kk = p.top;
+    for (uint d = 0; d < 3; d++) {
+        uint sh = d == 0 ? 21 : d == 1 ? 10 : 0, nbin = d == 2 ? 1024 : 2048;
+        for (uint i = tid; i < 2048; i += n) hist[i] = 0;
+        barrier();
+        for (uint i0 = 0; i0 < nk; i0 += n) {  // the same trip count for every thread: the subgroup operations see all lanes
+            uint i = i0 + tid, u = i < nk ? okey(p.score.v[so + i]) : 0;
+            bool m = i < nk && (u & hi) == thr;
+            uint bin = (u >> sh) & (nbin - 1), lo = subgroupMin(m ? bin : ~0u);
+            if (subgroupAll(!m || bin == lo)) {
+                uint c = subgroupBallotBitCount(subgroupBallot(m));
+                if (subgroupElect() && c > 0) atomicAdd(hist[lo], c);
+            } else if (m) atomicAdd(hist[bin], 1);
+        }
+        barrier();
+        // The highest bin whose count, with the bins above it, reaches kk: thread t sums bins nbin-1-2t and
+        // nbin-2-2t, the scan adds the bins above them.
+        bool own = 2 * tid < nbin;
+        uint hb = nbin - 1 - 2 * min(tid, nbin / 2 - 1), h1 = own ? hist[hb] : 0, h0 = own ? hist[hb - 1] : 0, tot;
+        uint e = block_scan(h1 + h0, tot);
+        if (own && e < kk && e + h1 + h0 >= kk) {
+            bool first = e + h1 >= kk;
+            sthr = thr | (first ? hb : hb - 1) << sh; skk = kk - (first ? e : e + h1);
+        }
+        barrier();
+        thr = sthr; kk = skk; hi |= (nbin - 1) << sh;
+        barrier();
+    }
+    // Ordered compaction: every key above thr and the first kk equal to it, each at its rank among those.
+    uint bg = 0, be = 0;
+    for (uint i0 = 0; i0 < nk; i0 += n) {
+        uint i = i0 + tid, u = i < nk ? okey(p.score.v[so + i]) : 0;
+        uint g = i < nk && u > thr ? 1 : 0, e = i < nk && u == thr ? 1 : 0, tot;
+        uint x = block_scan(g << 16 | e, tot);  // a tile's counts fit in 16 bits each
+        uint gt = bg + (x >> 16), eq = be + (x & 0xffffu);
+        if (g == 1 || (e == 1 && eq < kk)) p.idx.v[io + gt + min(eq, kk)] = i;
+        bg += tot >> 16; be += tot & 0xffffu;
+    }
+    if (tid == 0) p.cnt.v[r] = int(p.top);
+}

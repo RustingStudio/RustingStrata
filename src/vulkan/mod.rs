@@ -109,6 +109,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     ("idx_score", include_bytes!("spv/idx_score.spv")),
+    ("idx_select", include_bytes!("spv/idx_select.spv")),
     ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
@@ -266,6 +267,9 @@ struct Inner {
     gqa1: bool,
     /// VK_KHR_cooperative_matrix with the 16 x 16 x 16 f16 / f32 shape is enabled (`gemm_f`, `attn_prefill`).
     coop: bool,
+    /// `idx_select` can run: 1024-thread workgroups (size, invocations and subgroups a workgroup at the subgroup size
+    /// the pipelines get) and subgroup ballot and vote in compute shaders.
+    sel1024: bool,
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
     /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
     dp_tile: bool,
@@ -550,7 +554,10 @@ impl Vk {
         crate::say!("vulkan device {device}: {name}");
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
+        let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg).push_next(&mut p11)) };
+        let sg_ops = if p11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE) { p11.subgroup_supported_operations } else { vk::SubgroupFeatureFlags::empty() };
+        let (max_sgs, dev_sg) = (sg.max_compute_workgroup_subgroups, p11.subgroup_size);
         let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
         // A compute-only family (AMD's async compute rings) first: the graphics ring is the desktop's, and a long
@@ -609,6 +616,11 @@ impl Vk {
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
                 .iter().any(|k| name_up.contains(k)));
+        // idx_select: 1024 threads a workgroup, in subgroups of 32 (requested) or the device's fixed size.
+        let vote = sg_ops.contains(vk::SubgroupFeatureFlags::VOTE);
+        let sel1024 = limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_work_group_size[0] >= 1024
+            && max_sgs >= 1024 / if wave64 || !request_sg { dev_sg.max(1) } else { 32 }
+            && vote && sg_ops.contains(vk::SubgroupFeatureFlags::BALLOT);
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
@@ -715,7 +727,7 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, sel1024, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -2012,6 +2024,15 @@ impl Backend for Vk {
             "idx_score: {nh} heads of {hd} ({nt} queries, {nk} keys) unsupported");
         if nt == 0 { return Ok(()); }
         self.run("idx_score", &[0, nh as u32, (hd / 4) as u32], [nk.div_ceil(256), nt.div_ceil(8), 1], &[&q, &w, &k, &out, &(nt as u32), &(nk as u32)])
+    }
+    fn idx_select(&self, score: u64, idx: u64, cnt: u64, rows: usize, base: usize, sst: usize, top: usize, ns: usize) -> anyhow::Result<()> {
+        // The compaction packs a tile's counts in 16 bits; the row and its keys index in 32 bits, and a row's key count
+        // (the last row's: base + rows) must stay an i32 (`cnt`) and leave the 1024-key steps room below 2^32.
+        ensure!(self.0.sel1024, "idx_select: the device lacks 1024-thread workgroups or subgroup ballot and vote");
+        ensure!(rows <= 65535 && top > 0 && top <= ns && base + rows <= sst && base + rows <= i32::MAX as usize && rows * sst < 1 << 32 && rows * ns < 1 << 32,
+            "idx_select: {rows} rows from {base} (stride {sst}, top {top}, list {ns}) unsupported");
+        if rows == 0 { return Ok(()); }
+        self.run("idx_select", &[], [rows, 1, 1], &[&score, &idx, &cnt, &(base as u32), &(sst as u32), &(top as u32), &(ns as u32)])
     }
     fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("vit_norm", &[], [rows, 1, 1], &[&x, &out, &w, &b, &(n as u32), &eps])

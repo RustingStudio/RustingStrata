@@ -1945,6 +1945,7 @@ pub(crate) mod dev {
             let nt = cnt.len();
             let be = &self.parts.first()?.be;
             if nt == 0 || idx.len() % nt != 0 || q.len() != nt * nh * hd || be.kv_words(k.len(), hd) != k.len() || be.kv_words_v(v.len(), hd) != v.len() { return None; }
+            let mut t = std::time::Instant::now();
             let (ka, va) = self.kv_rows_f16(key, new, k, v, hd)?;
             let (p, ns, row) = (&self.parts[0], idx.len() / nt, nh * hd);
             let mut out = Vec::with_capacity(q.len());
@@ -1954,10 +1955,13 @@ pub(crate) mod dev {
                 p.be.put(&q[t0 * row..(t0 + m) * row], &b, 0).ok()?;
                 p.be.put(&idx[t0 * ns..(t0 + m) * ns], &b, o[1] / 4).ok()?;
                 p.be.put(&cnt[t0..t0 + m], &b, o[2] / 4).ok()?;
+                attp(2, &mut t, &*p.be, true);
                 let a = |i: usize| b.addr() + o[i] as u64;
                 p.be.attn_sel(a(0), ka, va, a(1), a(2), a(3), m, nh, 1, hd, ns, 1.0 / (hd as f32).sqrt()).ok()?;
+                attp(3, &mut t, &*p.be, true);
                 trip();
                 out.extend(p.be.get::<f32>(&b, o[3] / 4, m * row).ok()?);
+                attp(4, &mut t, &*p.be, false);
             }
             Some(out)
         }
@@ -2541,9 +2545,63 @@ pub(crate) mod dev {
             be.put(q, &b, 0).ok()?;
             be.put(w, &b, o[1] / 4).ok()?;
             let a = |i: usize| b.addr() + o[i] as u64;
+            let mut t = std::time::Instant::now();
             be.idx_score(a(0), a(1), kaddr, a(2), nt, nk, nh, hd).ok()?;
+            attp(0, &mut t, &**be, true);
             trip();
-            be.get(&b, o[2] / 4, nt * nk).ok()
+            let r = be.get(&b, o[2] / 4, nt * nk).ok();
+            attp(1, &mut t, &**be, false);
+            r
+        }
+        /// NemoChonk's prompt attention past `top` keys with no readback but its output (`STRATA_NEMO_NOGPUSEL` turns it
+        /// off): the indexer scores (`Backend::idx_score`, blocks of queries that keep them under 128 MB), the key
+        /// selection (`Backend::idx_select`: the host path's order and tie-break on the same scores, so the same keys as
+        /// `idx_score` followed by the host pick) and the attention over the picked rows (`Backend::attn_sel`, f16 K/V
+        /// rows as in `attn_sel_rows`), all on the card. `ik` the indexer keys (rows of `id`, under `ikey` as in
+        /// `idx_score`), `k`/`v` the cache rows (under `kvkey`), all up to the chunk's last position; the rows from `p0`
+        /// on are new. `q` [t][nh][hd], `iq` [t][ih][id], `w` [t][ih] already scaled. Returns [t][nh][hd]; None when
+        /// a kernel refuses (nothing is changed but the rows on the card, which the old path uses as they are).
+        #[allow(clippy::too_many_arguments)]
+        pub fn idx_attn_rows(&mut self, ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: &[f32], iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
+            let be = &self.parts.first()?.be;
+            if be.name() != "vulkan" || !(1..=4).contains(&ih) || ih == 0 || id == 0 || hd == 0 || top == 0 { return None; }
+            let nt = w.len() / ih;
+            let nk = ik.len() / id;
+            if nt == 0 || nk != p0 + nt || q.len() != nt * nh * hd || iq.len() != nt * ih * id || k.len() != nk * hd
+                || be.kv_words(k.len(), hd) != k.len() || be.kv_words_v(v.len(), hd) != v.len() { return None; }
+            let kaddr = self.rows_on_card(ikey, p0, bytes_of(ik), 4 * id)?;
+            let mut t = std::time::Instant::now();
+            let (ka, va) = self.kv_rows_f16(kvkey, p0, k, v, hd)?;
+            let (p, row) = (&self.parts[0], nh * hd);
+            let block = ((32usize << 20) / nk).max(1).min(nt);
+            let piece = PIECE.min(nt);
+            let (b, o) = sections(p, &[4 * iq.len(), 4 * w.len(), 4 * nt * top, 4 * nt, 4 * block * nk, 4 * piece * row, 4 * piece * row])?;
+            let a = |i: usize| b.addr() + o[i] as u64;
+            p.be.put(iq, &b, 0).ok()?;
+            p.be.put(w, &b, o[1] / 4).ok()?;
+            attp(2, &mut t, &*p.be, true);
+            // Queries before `sel` see at most `top` keys: idx_select keeps all of them without reading a score.
+            let sel = top.saturating_sub(p0).min(nt);
+            p.be.idx_select(a(4), a(2), a(3), sel, p0, p0 + sel, top, top).ok()?;
+            for s0 in (sel..nt).step_by(block) {
+                let s1 = (s0 + block).min(nt);
+                p.be.idx_score(a(0) + (4 * s0 * ih * id) as u64, a(1) + (4 * s0 * ih) as u64, kaddr, a(4), s1 - s0, p0 + s1, ih, id).ok()?;
+                attp(0, &mut t, &*p.be, true);
+                p.be.idx_select(a(4), a(2) + (4 * s0 * top) as u64, a(3) + (4 * s0) as u64, s1 - s0, p0 + s0, p0 + s1, top, top).ok()?;
+                attp(5, &mut t, &*p.be, true);
+            }
+            let mut out = Vec::with_capacity(q.len());
+            for t0 in (0..nt).step_by(piece) {
+                let m = piece.min(nt - t0);
+                p.be.put(&q[t0 * row..(t0 + m) * row], &b, o[5] / 4).ok()?;
+                attp(2, &mut t, &*p.be, true);
+                p.be.attn_sel(a(5), ka, va, a(2) + (4 * t0 * top) as u64, a(3) + (4 * t0) as u64, a(6), m, nh, 1, hd, top, 1.0 / (hd as f32).sqrt()).ok()?;
+                attp(3, &mut t, &*p.be, true);
+                trip();
+                out.extend(p.be.get::<f32>(&b, o[6] / 4, m * row).ok()?);
+                attp(4, &mut t, &*p.be, false);
+            }
+            Some(out)
         }
         /// `rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows).
         /// One upload and one readback for all jobs. None when the batch does not fit the scratch buffers.
@@ -2823,6 +2881,20 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 /// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `STRATA_DS_PROF=2` split of the prompt attention past `idx_top_k` keys, ns: score kernel, score readback, K/V/query
+/// uploads, attention kernel, attention readback, GPU key selection. The kernels are timed by a wait after them.
+pub static ATTP_T: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_DS_PROF").is_some_and(|v| v == "2"))
+}
+fn attp(i: usize, t: &mut std::time::Instant, be: &dyn crate::backend::Backend, wait: bool) {
+    if !prof_on() { return; }
+    if wait { let _ = be.sync(); }
+    let n = std::time::Instant::now();
+    ATTP_T[i].fetch_add((n - *t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    *t = n;
+}
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
@@ -2853,6 +2925,11 @@ pub fn attn_sel(q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: u
 /// `Dev::gdn_scan` on the first GPU. None without a GPU.
 pub fn gdn_scan(qkv: &[f32], beta: &[f32], alpha: &[f32], w: &[f32], dtb: &[f32], a: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, dv: usize, eps: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().gdn_scan(qkv, beta, alpha, w, dtb, a, conv, s, nk, dk, dv, eps))
+}
+/// `Dev::idx_attn_rows` on the open GPU path (None without one).
+#[allow(clippy::too_many_arguments)]
+pub fn idx_attn_rows(ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: &[f32], iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
+    dev::get()?.lock().unwrap().idx_attn_rows(ikey, kvkey, p0, ik, k, v, q, iq, w, nh, hd, ih, id, top)
 }
 /// `Dev::idx_score` on the first GPU. None without a GPU or when the backend has no such kernel.
 pub fn idx_score(key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {

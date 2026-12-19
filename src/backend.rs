@@ -665,6 +665,11 @@ pub trait Backend: Send {
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores
     /// up to each query's own position (j <= nk - nt + t) are defined.
     fn idx_score(&self, _q: u64, _w: u64, _k: u64, _out: u64, _nt: usize, _nk: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: indexer scores not implemented", self.name()) }
+    /// Indexer key selection after `idx_score`: row r of `score` (u32 stride `sst`) belongs to the query at position
+    /// base + r, which sees keys 0 ..= base + r. With at most `top` of them all are kept; else the `top` with the highest
+    /// scores (`f32::total_cmp` order, ties to the lower position). The kept positions go ascending to idx[r * ns ..]
+    /// (u32), their number to cnt[r] (i32): the lists `attn_sel` takes.
+    fn idx_select(&self, _score: u64, _idx: u64, _cnt: u64, _rows: usize, _base: usize, _sst: usize, _top: usize, _ns: usize) -> anyhow::Result<()> { anyhow::bail!("{}: indexer selection not implemented", self.name()) }
     /// Absorbed MLA attention: `nh` heads of pre-scaled f32 queries (hd) over f16 latent rows `kc` (hd, V their first
     /// vd); query t sees `cnt[t]` keys, positions `idx[t * ns..]` or 0.. when `idx` is 0. `out`: f32 [t][head][vd].
     /// `qp` (not 0): the query dims from vd on are read there (rows `qps` apart) and `q` holds only the first vd
