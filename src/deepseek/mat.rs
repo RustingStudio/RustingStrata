@@ -2276,6 +2276,9 @@ pub fn situ_experts_split(gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], beta
 pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
     // A host matrix does not take the device lock: its rows run while another thread holds the device.
     if let Some(y) = dev::get().filter(|_| m.gpu.is_some()).and_then(|d| d.lock().unwrap().rows(m, xs)) { return y; }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if m.ty == GgmlType::MXFP4 && m.gpu.is_none() && m.int_dot().is_some()
+        && let Some(y) = crate::cpu_moe::mxfp4::rows(m.data, m.rows, m.cols, m.scale, xs) { return y; }
     let (n, mut y) = (xs.len(), vec![0f32; xs.len() * m.rows]);
     // On the CPU each weight row is read once for all the activations: the dots of `matvec`, in another order.
     if let Some(dot) = m.int_dot().filter(|_| n > 1 && (m.gpu.is_none() || dev::get().is_none()) && xs.iter().all(|x| x.len() == m.cols)) {

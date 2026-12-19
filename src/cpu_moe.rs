@@ -2,6 +2,9 @@
 //! (ported from llama.cpp `ggml_vec_dot_*_q8_K_generic`, MIT License, ggml authors). Types without an integer
 //! kernel fall back to f32 dequantization.
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(crate) mod mxfp4;
+
 use crate::model::Model;
 use crate::ops;
 use crate::quant::{GgmlType, KVALUES_FP4, tables::*};
