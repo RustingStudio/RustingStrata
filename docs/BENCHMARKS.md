@@ -690,7 +690,7 @@ Caveats: two runs a cell. The first run of a cell includes warm-up, which gives 
 ## Not yet measured
 
 - Qwen3-Next against llama.cpp in one table.
-- NemoChonk Nano (IQ2_M, Q4_K_M) against llama.cpp: only RustingStrata's own speed is measured, see [MODELS.md](MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb).
+- NemoChonk Nano (IQ2_M, Q4_K_M, MXFP4) against llama.cpp: only RustingStrata's own speed is measured, see [MODELS.md](MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb).
 - Speculative/MTP for Qwen3.8-Flash-Next: neither RustingStrata nor llama.cpp has an MTP head for this file.
 - Other GPUs: see [V100-results.md](V100-results.md) and [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
 

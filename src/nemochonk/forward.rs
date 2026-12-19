@@ -97,9 +97,21 @@ fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     Ok(v)
 }
 
+/// Whether weights of type `ty` can run on `backend`. A plain matrix of F16 is converted to F32 on upload; routed
+/// experts (`expert`) are handed to the GPU in their own type (resident or staged), so F16 has no kernels there.
+fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
+    ty.gpu(backend) || ty == crate::quant::GgmlType::F16 && !expert
+}
+
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
+/// A weight type without kernels on the open backend (MXFP4 on CUDA and HIP, F16 experts) is an error: the expert paths
+/// would hand it to the GPU anyway.
 fn load<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
+    if let Some((backend, ..)) = crate::deepseek::mat::dev_info() {
+        anyhow::ensure!(gpu_ok(m.ty, backend, name.contains("_exps")),
+            "{name} is {}, which has no {backend} kernels (STRATA_DS_GPU=0 runs the model on the CPU)", m.ty.name());
+    }
     if !name.contains("_exps") {
         m.gpu = crate::deepseek::mat::dev::get().and_then(|d| d.lock().unwrap().upload(m.data, m.ty, m.rows, m.cols, m.scale));
     }
@@ -1097,6 +1109,15 @@ impl<'a> NemoModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f16_runs_as_a_plain_matrix_only() {
+        use crate::quant::GgmlType::*;
+        assert!(gpu_ok(F16, "vulkan", false) && gpu_ok(F16, "cuda", false));
+        assert!(!gpu_ok(F16, "vulkan", true) && !gpu_ok(F16, "cuda", true), "F16 experts have no kernels");
+        assert!(gpu_ok(MXFP4, "vulkan", true) && !gpu_ok(MXFP4, "cuda", true) && !gpu_ok(MXFP4, "hip", false));
+        assert!(gpu_ok(BF16, "vulkan", true) && gpu_ok(Q4K, "cuda", true));
+    }
 
     #[test]
     fn relu_clamp_squares_the_clamped_value() {

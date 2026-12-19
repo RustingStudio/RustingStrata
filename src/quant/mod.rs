@@ -41,9 +41,9 @@ impl GgmlType {
             IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 => 17, NVFP4 => 36,
         }
     }
-    /// Backend `backend` ("cuda" or "vulkan") has kernels for this type. F16 has none: `Backend::upload` converts it to
-    /// F32, which holds its values exactly.
-    pub fn gpu(self, _backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K | MXFP4) }
+    /// Backend `backend` ("cuda", "hip" or "vulkan") has kernels for this type. F16 has none: `Backend::upload` converts
+    /// it to F32, which holds its values exactly. MXFP4 has kernels on Vulkan only.
+    pub fn gpu(self, backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K) && (self != MXFP4 || backend == "vulkan") }
     pub fn row_bytes(self, n: u64) -> usize { n as usize / self.block_elems() * self.block_bytes() }
     pub fn name(self) -> &'static str {
         match self {

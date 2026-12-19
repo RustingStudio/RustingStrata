@@ -22,7 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | greedy only | text only, no tools |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | greedy only | text only, no tools |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -57,6 +57,10 @@ a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and
 | Low-bit and ternary | Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0 |
 | FP4 | MXFP4, NVFP4 |
 | Trellis types of agentionai's llama.cpp fork | TQ2_T, TQK6, TQK7 |
+
+MXFP4 runs on Vulkan and the CPU; CUDA and HIP have no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
+except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values below 2^-123): their halved scale is an
+f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there.
 
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types.
@@ -176,11 +180,12 @@ rustingstrata serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
 Quality: same top token as llama.cpp at 45, 46, 44 and 46 of 48 steps after prompts of 2k, 3.8k, 16k and 32k tokens.
 Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 
-## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB)
+## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
-experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4, which has no Vulkan kernels yet,
-so only the IQ2_M and Q4_K_M files were run.
+experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
+makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan and on
+the CPU. CUDA and HIP have no MXFP4 kernels and stop at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
@@ -221,15 +226,26 @@ How it runs on the GPU:
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
 
 Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, a prompt of 512 tokens and 256 generated: with an 11 GB
-expert budget prefill is 47 tokens/s and decode 19.3 tokens/s; with 14 GB prefill is 52 and decode 21. The prompt is
-the slow part: the experts of a chunk stream through PCIe once a chunk. These are RustingStrata numbers only; the
-model has not been measured against llama.cpp yet.
+expert budget prefill is 47 tokens/s and decode 19.3 tokens/s; with 14 GB prefill is 52 and decode 21. The MXFP4 file
+(`bench --pp 512 --tg 256`, 3 runs) prefills 55.7 tokens/s and decodes 17.0 with the default budget (12.9 GB, 3056
+expert slots); its BF16 projections are larger than the Q4_K_M file's. The prompt is the slow part: the experts of a
+chunk stream through PCIe once a chunk. These are RustingStrata numbers only; the model has not been measured against
+llama.cpp yet.
 
 Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
 random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older
 projection-only one included, because the GPU GEMVs quantize their activations to 8 bits. `STRATA_NEMO_CHECK_GDP=1` and
 `STRATA_NEMO_CHECK_DEV=1` run each recurrent layer, and each decode token, on the host path as well and print the
-difference; `tests/nemochonk_dev.rs` checks the stream, K/V and attention kernels against host code.
+difference; `tests/nemochonk_dev.rs` checks the stream, K/V and attention kernels against host code. On the MXFP4 file
+the Vulkan run and the CPU run (`STRATA_DS_GPU=0`) of `score` agree on the Rome prompt below: top token " Rome" at
+log-probability -0.0077 against -0.0079, the same top 5, logits within 1.4% of the largest (prefill) and 1.6% (a decode
+token on the device path).
+
+```bash
+echo '{"prompt":[1,2599,9056,1398,10188,1460,13125,1046,1879,9056,1398,26048,1460,19639,1046,1879,9056,1398,36096,1460],"continuation":[1]}' > rome.json
+rustingstrata score --backend vulkan --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
+STRATA_DS_GPU=0 rustingstrata score --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
+```
 
 ## GigaChat 4 (37B-A4B Q4_K_M, 23 GB)
 

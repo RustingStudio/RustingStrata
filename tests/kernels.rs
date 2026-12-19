@@ -1616,6 +1616,7 @@ fn attn_decode_bandwidth() {
 /// | IQ3_S | 110 | `d` f16 @0 |
 /// | IQ4_XS | 136 | `d` f16 @0 |
 /// | IQ4_NL | 18 | `d` f16 @0 |
+/// | MXFP4 | 17 | E8M0 scale @0, exponents -6 to 2 |
 ///
 /// Every produced f32 is asserted finite, so a NaN/inf scale cannot mask a kernel bug later.
 fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
@@ -1654,6 +1655,8 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
                     }
                     // Four UE4M3 scales, exponents 3 to 4 (about 0.004 to 0.015).
                     GgmlType::NVFP4 => for v in &mut b[..4] { *v = 0x18 + (rnd() % 16) as u8; },
+                    // One E8M0 scale, 2^-6 to 2^2 (bias 127).
+                    GgmlType::MXFP4 => b[0] = 121 + (rnd() % 9) as u8,
                     _ => b[0..2].copy_from_slice(&scale(&mut rnd)),
                 }
                 b
@@ -1682,8 +1685,8 @@ fn random_tensor_scales_are_finite() {
 }
 
 /// Every supported `GgmlType`, in the order `from_u32` accepts them.
-/// Every type with GPU kernels, and F16 (which the loader converts, but the kernels also read natively). The CPU-only
-/// types of #171 (Q1_0, PQ2_0, Q8_1, Q8_K, MXFP4) are left out.
+/// Every type with Vulkan kernels, and F16 (which the loader converts, but the kernels also read natively). The CPU-only
+/// types of #171 (Q1_0, PQ2_0, Q8_1, Q8_K) are left out.
 fn all_types() -> Vec<GgmlType> {
     (0..150).filter_map(|i| GgmlType::from_u32(i).ok()).filter(|&t| t.gpu("vulkan") || t == GgmlType::F16).collect()
 }
@@ -1692,7 +1695,8 @@ fn all_types() -> Vec<GgmlType> {
 fn gemv_partial_superblocks_and_q2_0() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
-        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
+        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
+            if !ty.gpu(bk) { continue; }  // MXFP4: Vulkan only
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
                 let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)
@@ -1861,7 +1865,7 @@ fn vulkan_type_matrix() {
     let gpu: &dyn Backend = &g;
     let not_impl = |e: &anyhow::Error| format!("{e:#}").contains("not implemented");
     let types = all_types();
-    assert_eq!(types.len(), 31, "GgmlType variants");
+    assert_eq!(types.len(), 32, "GgmlType variants");
     let (rows, ne, cols, nt) = (40, 4, 256, 3);
     let mut failures = 0;
     for ty in types {
@@ -3326,5 +3330,37 @@ fn topk_rows_matches_host() {
         assert!(gpu.topk_rows(small.addr(), 64, 1, 33).unwrap().is_none(), "{bk} k > 32 must return None");
         assert!(gpu.topk_rows(small.addr(), 1, 33, 1).unwrap().is_none(), "{bk} rows past the cap (16 CUDA, 32 Vulkan) must return None");
         assert!(gpu.topk_rows(small.addr(), 8, 1, 0).unwrap().is_none(), "{bk} k == 0 must return None");
+    }
+}
+
+/// MXFP4 block scales at the edges of E8M0 against the CPU decode, every E2M1 code in both nibbles. Exponents 2 to 255
+/// are bit-identical (254 and 255 overflow to inf for the large codes, as on the CPU). For 0 and 1 the halved scale
+/// (2^-128, 2^-127) is an f32 subnormal: a device that flushes subnormals in shader arithmetic gives 0 for those
+/// blocks, one that keeps them gives the CPU value. Nothing else is accepted.
+#[test]
+fn mxfp4_scale_exponents_match_cpu() {
+    for (bk, gpu) in common::backends() {
+        if !GgmlType::MXFP4.gpu(bk) { continue; }
+        let gpu = &*gpu;
+        for e in [0u8, 1, 2, 127, 254, 255] {
+            // Two blocks: codes 0..15 low / 15..0 high, then the reverse, so each code sits in both nibbles.
+            let mut data = vec![0u8; 17 * 8];
+            for (i, b) in data.chunks_mut(17).enumerate() {
+                b[0] = e;
+                for j in 0..16 { let (lo, hi) = if i % 2 == 0 { (j, 15 - j) } else { (15 - j, j) }; b[1 + j] = lo as u8 | (hi as u8) << 4; }
+            }
+            let wb = gpu.alloc(data.len()).unwrap();
+            gpu.htod(&data, &wb, 0).unwrap();
+            let wt = GpuTensor::new(GgmlType::MXFP4, 1, 256, wb);
+            let out = gpu.zeros::<f32>(256).unwrap();
+            gpu.dequant(&wt, 1, out.addr()).unwrap();
+            let got: Vec<f32> = down(gpu, &out);
+            let mut want = vec![0f32; 256];
+            rusting_strata::quant::dequant_row(GgmlType::MXFP4, &data, &mut want);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                let ok = g.to_bits() == w.to_bits() || e < 2 && *g == 0.0 && g.is_sign_negative() == w.is_sign_negative();
+                assert!(ok, "{bk} MXFP4 e={e} value {i}: GPU {g:e} ({:#x}), CPU {w:e} ({:#x})", g.to_bits(), w.to_bits());
+            }
+        }
     }
 }
