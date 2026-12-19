@@ -497,6 +497,11 @@ pub trait Backend: Send {
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// `nemo_read` on `rows` tokens: token r reads the streams at `x + r * 3n` and writes `o + r * n`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_read_rows(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_rows not implemented", self.name()) }
+    /// `nemo_write` on `rows` tokens: token r updates the streams at `x + r * 3n` from `u + r * n`.
+    fn nemo_write_rows(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write_rows not implemented", self.name()) }
     /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {

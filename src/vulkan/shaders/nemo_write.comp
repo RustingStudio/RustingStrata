@@ -1,14 +1,15 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
-// NemoChonk block output, one token: x'[o] = sum_i mix[o * 3 + i] x[i] + wr[o] u, per element, on the three streams in place.
+// NemoChonk block output: x'[o] = sum_i mix[o * 3 + i] x[i] + wr[o] u, per element, on the three streams in place.
+// Token r (workgroup y) updates x[r * 3n ..] from u[r * n ..].
 layout(push_constant) uniform P { F32 x; F32 mix; F32 wr; F32 u; uint n; } p;
 void main() {
-    uint e = gl_GlobalInvocationID.x, n = p.n;
+    uint e = gl_GlobalInvocationID.x, n = p.n, xb = gl_WorkGroupID.y * 3 * n;
     if (e >= n) return;
-    float old0 = p.x.v[e], old1 = p.x.v[n + e], old2 = p.x.v[2 * n + e], u = p.u.v[e];
+    float old0 = p.x.v[xb + e], old1 = p.x.v[xb + n + e], old2 = p.x.v[xb + 2 * n + e], u = p.u.v[gl_WorkGroupID.y * n + e];
     for (uint o = 0; o < 3; o++) {
         float m = p.mix.v[o * 3] * old0 + p.mix.v[o * 3 + 1] * old1 + p.mix.v[o * 3 + 2] * old2;
-        p.x.v[o * n + e] = m + p.wr.v[o] * u;
+        p.x.v[xb + o * n + e] = m + p.wr.v[o] * u;
     }
 }
