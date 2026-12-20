@@ -64,10 +64,10 @@ fn nemo_chunk(c: Option<ChunkArg>) -> rusting_strata::nemochonk::forward::Chunk 
     }
 }
 
-/// Whether a calibration file's chunk applies to NemoChonk: `--chunk` wins over the file, and in fast mode on Vulkan the
+/// Whether a calibration file's chunk applies to NemoChonk: `--chunk` wins over the file, and in fast mode on Vulkan and HIP the
 /// chunk follows the card's room, which a size measured on the default path must not replace.
 fn nemo_takes_calibration(chunk: Option<ChunkArg>, backend: &str, fast: bool) -> bool {
-    chunk.is_none() && !(fast && backend == "vulkan")
+    chunk.is_none() && !(fast && matches!(backend, "vulkan" | "hip"))
 }
 
 #[derive(Args, Clone)]
@@ -9552,8 +9552,8 @@ mod calibrate_cli_tests {
 
     #[test]
     fn a_calibrated_chunk_does_not_replace_nemochonks_option_or_fast_mode() {
-        for (chunk, backend, fast, takes) in [(None, "vulkan", false, true), (None, "cuda", true, true), (None, "hip", true, true),
-            (None, "vulkan", true, false), (Some(ChunkArg::Fixed(2048)), "vulkan", false, false), (Some(ChunkArg::Dynamic), "cuda", false, false)] {
+        for (chunk, backend, fast, takes) in [(None, "vulkan", false, true), (None, "cuda", true, true), (None, "hip", false, true),
+            (None, "vulkan", true, false), (None, "hip", true, false), (Some(ChunkArg::Fixed(2048)), "vulkan", false, false), (Some(ChunkArg::Dynamic), "cuda", false, false)] {
             assert_eq!(nemo_takes_calibration(chunk, backend, fast), takes, "{chunk:?} {backend} fast {fast}");
         }
     }
