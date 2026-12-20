@@ -421,9 +421,37 @@ pub(crate) mod dev {
         (batch, misses)
     }
 
+    // Both backends address a matrix as base + uint64(id) * stride. The common
+    // divisor lets separately allocated matrices share one launch even across 4 GiB.
+    fn expert_offsets(ptrs: &[u64]) -> Option<(u64, usize, Vec<i32>)> {
+        let base = *ptrs.iter().min()?;
+        let gcd = |mut a: u64, mut b: u64| { while b != 0 { (a, b) = (b, a % b); } a };
+        let stride = ptrs.iter().fold(0, |g, &p| gcd(g, p - base)).max(1);
+        let ids = ptrs.iter().map(|&p| i32::try_from((p - base) / stride).ok()).collect::<Option<_>>()?;
+        Some((base, stride.try_into().ok()?, ids))
+    }
+
+    #[test]
+    fn scattered_expert_addresses() {
+        let ptrs = [0x2_0000_0100, 0x100, 0x200];
+        let (base, stride, ids) = expert_offsets(&ptrs).unwrap();
+        for (ptr, id) in ptrs.into_iter().zip(ids) { assert_eq!(ptr, base + id as u64 * stride as u64); }
+        assert_eq!(expert_offsets(&[42]), Some((42, 1, vec![0])));
+        assert!(expert_offsets(&[0, 1, 1 << 32]).is_none());
+    }
+
     /// The coldest slot `(position, gpu, uses)` on `gpu` (any GPU when None): the victim `Dev::admit` overwrites.
-    fn coldest(slots: impl Iterator<Item = (usize, usize, f32)>, gpu: Option<usize>) -> Option<(usize, usize, f32)> {
-        slots.filter(|s| gpu.is_none_or(|g| s.1 == g)).min_by(|a, b| a.2.total_cmp(&b.2))
+    fn coldest(slots: impl Iterator<Item = (usize, usize, f32)>, gpu: Option<usize>, count: f32,
+               eligible: impl Fn(usize) -> bool) -> Option<(usize, usize, f32)> {
+        let mut best = None;
+        for (p, device, freq) in slots {
+            // Skip tensor lookups for slots that cannot win. Keep the first slot on ties.
+            if count <= freq + 1.0 || best.is_some_and(|(_, _, f)| freq >= f)
+                || gpu.is_some_and(|g| device != g) || !eligible(p) { continue; }
+            best = Some((p, device, freq));
+            if freq == 0.0 { break; }
+        }
+        best
     }
     #[test]
     fn layers_spread_over_the_gpus_by_promised_share() {
@@ -441,9 +469,11 @@ pub(crate) mod dev {
     #[test]
     fn admit_victims_stay_on_one_gpu() {
         let slots = [(0, 0, 5.0), (1, 1, 1.0), (2, 0, 2.0)];
-        assert_eq!(coldest(slots.into_iter(), None), Some((1, 1, 1.0)));
-        assert_eq!(coldest(slots.into_iter(), Some(0)), Some((2, 0, 2.0)));
-        assert_eq!(coldest(slots.into_iter(), Some(3)), None);
+        assert_eq!(coldest(slots.into_iter(), None, 2.0, |_| true), None);
+        assert_eq!(coldest(slots.into_iter(), None, 4.0, |p| p != 1), Some((2, 0, 2.0)));
+        assert_eq!(coldest(slots.into_iter(), None, 10.0, |_| true), Some((1, 1, 1.0)));
+        assert_eq!(coldest(slots.into_iter(), Some(0), 10.0, |_| true), Some((2, 0, 2.0)));
+        assert_eq!(coldest(slots.into_iter(), Some(3), 10.0, |_| true), None);
     }
     fn plain_first_enabled_from(v: Option<&str>) -> bool { v.is_some_and(|v| v != "0") }
     fn plain_first_enabled() -> bool { plain_first_enabled_from(std::env::var("STRATA_DS_PLAIN_FIRST").ok().as_deref()) }
@@ -1075,19 +1105,25 @@ pub(crate) mod dev {
                 if best.is_none_or(|b| *n > b.1) { best = Some((i, *n)); }
             }
             let (i, count) = best?;
+            // Even a zero-frequency victim needs a lead of more than one.
+            if count <= 1.0 { return None; }
             let now = self.now;
             // The coldest slot of each matrix's shape that is free to overwrite, on `gpu`: with several GPUs all the
             // matrices of the candidate end up on the GPU of the first one placed (resident or victim), so an expert's
             // GEMVs stay on one card.
-            let victim = |s: &Self, ty: GgmlType, rows: usize, cols: usize, not: Option<usize>, gpu: Option<usize>| coldest(s.exs.iter().enumerate()
-                .filter(|&(p, e)| e.2 + 96 <= now && Some(p) != not && !s.pinned.contains(&e.1) && { let t = s.tensor(e.0); t.ty == ty && t.rows == rows && t.cols == cols })
-                .map(|(p, e)| (p, gpu_of(e.0), e.3)), gpu);
+            let victim = |s: &Self, ty: GgmlType, rows: usize, cols: usize, not: Option<usize>, gpu: Option<usize>| {
+                coldest(s.exs.iter().enumerate().map(|(p, e)| (p, gpu_of(e.0), e.3)), gpu, count, |p| {
+                    let (id, key, time, _) = s.exs[p];
+                    if time + 96 > now || Some(p) == not { return false; }
+                    let t = s.tensor(id);
+                    t.ty == ty && t.rows == rows && t.cols == cols && !s.pinned.contains(&key)
+                })
+            };
             let mut gpu = cands[i].iter().find_map(|m| self.ex.get(&(m.0.as_ptr() as usize)).map(|&p| gpu_of(self.exs[p].0)));
             let mut plan = vec![];
             for &(data, ty, rows, cols, _) in &cands[i] {
                 if self.ex.contains_key(&(data.as_ptr() as usize)) { continue; }
-                let (p, d, c) = victim(self, ty, rows, cols, plan.first().map(|&(p, _)| p), gpu)?;
-                if count <= c + 1.0 { return None; }
+                let (p, d, _) = victim(self, ty, rows, cols, plan.first().map(|&(p, _)| p), gpu)?;
                 gpu = Some(d);
                 plan.push((p, data));
             }
@@ -1305,10 +1341,7 @@ pub(crate) mod dev {
         fn gemv_many(&self, p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
             let w0 = ws.first()?;
             if p.be.name() != "cuda" || ws.len() > IDS || ws.iter().any(|w| w.ty != w0.ty || w.rows != w0.rows || w.cols != w0.cols || w.scale != 1.0) { return None; }
-            let base = ws.iter().map(|w| w.ptr).min()?;
-            let gcd = |mut a: u64, mut b: u64| { while b != 0 { (a, b) = (b, a % b); } a };
-            let g = ws.iter().fold(0, |g, w| gcd(g, w.ptr - base)).max(1);
-            let ids = ws.iter().map(|w| i32::try_from((w.ptr - base) / g).ok()).collect::<Option<Vec<_>>>()?;
+            let (base, g, ids) = expert_offsets(&ws.iter().map(|w| w.ptr).collect::<Vec<_>>())?;
             let at = p.y.len() / 4 - IDS;
             p.be.put(&ids, &p.y, at).ok()?;
             p.be.moe_gemv(w0.ty, w0.rows, w0.cols, base, g as usize, p.y.addr() + 4 * at as u64, ws.len(), x, xs, xg, y, None, 0).ok()
@@ -1602,16 +1635,35 @@ pub(crate) mod dev {
             p.be.put(x, xd, 0).ok()?;
             // One copy for the two tile lists, input row indices, weights and inverse map.
             let mut meta = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
-            meta.extend_from_slice(bytes_of(&tiles));
+            // Decode has just one activation per selected expert. Put both ID lists in
+            // the tile space so the two GEMVs share the same metadata upload.
+            let vectors = if nt == 1 && pairs.iter().all(|ps| ps.len() == 1)
+                && matches!(p.be.name(), "cuda" | "vulkan")
+                && crate::nemochonk::forward::fast() {
+                expert_offsets(&ptrs[..n]).zip(expert_offsets(&ptrs[n..]))
+            } else { None };
+            if let Some((up, down)) = &vectors {
+                meta.extend_from_slice(bytes_of(&up.2));
+                meta.extend_from_slice(bytes_of(&down.2));
+                meta.resize(4 * ints, 0);
+            } else {
+                meta.extend_from_slice(bytes_of(&tiles));
+            }
             meta.extend_from_slice(bytes_of(&xrow));
             meta.extend_from_slice(bytes_of(&wts));
             meta.extend_from_slice(bytes_of(&inv));
             p.be.htod(&meta, &p.y, 0).ok()?;
             let t1 = std::time::Instant::now();
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
-            p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
-            p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
-            p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
+            if let Some((up, dn)) = vectors {
+                p.be.moe_gemv(ut, ur, uc, up.0, up.1, ia(0), n, xd.addr(), uc, n, ya(act), None, 0).ok()?;
+                p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
+                p.be.moe_gemv(dt, dr, dc, dn.0, dn.1, ia(n), n, ya(act), nf, 1, ya(down), None, 0).ok()?;
+            } else {
+                p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
+                p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
+                p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
+            }
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
             let t2 = std::time::Instant::now();
             trip();
@@ -2300,6 +2352,7 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
         let xq: Vec<_> = xs.par_iter().map(|x| crate::cpu_moe::quantize_q8k(x)).collect();
         let mut by_row = vec![0f32; m.rows * n];
         let dot4 = crate::cpu_moe::int_dot4(m.ty);
+        let dot8 = if n >= 8 { crate::cpu_moe::int_dot8(m.ty) } else { None };
         let sc = m.scale;
         // Q6_K, Q3_K and Q2_K: the one-row 4-activation kernels win below 8 activations (measured at 4, DeepSeek-V3 shapes,
         // 12 threads: Q6_K 30.4 against 43.6 ms, Q2_K 16.0 against 22.5 ms).
@@ -2309,6 +2362,13 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
             for (k, o) in o.chunks_exact_mut(n).enumerate() {
                 let w = &m.data[(c * 32 + k) * rb..(c * 32 + k + 1) * rb];
                 let mut t = 0;
+                if let Some(dot8) = dot8 {
+                    while t + 8 <= n {
+                        let v = dot8(w, std::array::from_fn(|j| xq[t + j].as_slice()));
+                        for j in 0..8 { o[t + j] = v[j] * sc; }
+                        t += 8;
+                    }
+                }
                 if let Some(dot4) = dot4 {
                     while t + 4 <= n {
                         let v4 = dot4(w, [&xq[t], &xq[t + 1], &xq[t + 2], &xq[t + 3]]);
@@ -2316,7 +2376,15 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
                         t += 4;
                     }
                 }
-                for t in t..n { o[t] = dot(w, &xq[t]) * sc; }
+                // Short expert batches frequently end in two or three rows. Decode the
+                // IQ grid once and discard the padded lanes.
+                if n - t >= 2 && matches!(m.ty, GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S)
+                    && let Some(dot4) = dot4 {
+                    let v = dot4(w, std::array::from_fn(|j| xq[(t + j).min(n - 1)].as_slice()));
+                    for j in 0..n - t { o[t + j] = v[j] * sc; }
+                } else {
+                    for j in t..n { o[j] = dot(w, &xq[j]) * sc; }
+                }
             }
         });
         y.par_chunks_mut(m.rows).enumerate().for_each(|(t, y)| {

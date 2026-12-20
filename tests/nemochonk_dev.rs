@@ -121,8 +121,13 @@ fn nemo_attn_chunk_matches_host() {
 /// `NemoModel::gdp`, over two chunks so that the conv state and the delta-net state carry over.
 #[test]
 fn nemo_gdp_chunk_matches_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (name, gpu) in common::backends_except(&["hip"]) {
+        eprintln!("testing {name} recurrent scan");
+        check_gdp(&*gpu);
+    }
+}
+
+fn check_gdp(g: &dyn Backend) {
     let (h, dk, dv, r, eps) = (4usize, 128usize, 64usize, 3usize, 1e-5f32);
     let ch = h * (dk + r * (dk + dv));
     let mut s = 21;
@@ -132,13 +137,18 @@ fn nemo_gdp_chunk_matches_host() {
     let (mut hc, mut hs) = (vec![0f32; 3 * ch], vec![0f32; h * dv * dk]);
     let silu = |x: f32| x / (1.0 + (-x).exp());
     let sigm = |x: f32| 1.0 / (1.0 + (-x).exp());
-    for nt in [37usize, 5] {
+    for nt in [37usize, 5, 1, 2] {
         let (qkv, al, be, gt) = (rand(nt * ch, &mut s, 2.0), rand(nt * h, &mut s, 1.0), rand(nt * r * h, &mut s, 2.0), rand(nt * h * dv, &mut s, 2.0));
         let (qb, alb, beb, gtb) = (common::up(g, &qkv), common::up(g, &al), common::up(g, &be), common::up(g, &gt));
         let (mb, ob) = (g.zeros::<f32>(nt * ch).unwrap(), g.zeros::<f32>(nt * h * dv).unwrap());
-        g.nemo_conv_chunk(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, nt, h * (1 + r)).unwrap();
-        g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
-        g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+        if nt == 1 {
+            g.conv_silu(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, 4, 0, 1e-6).unwrap();
+            g.nemo_gdp(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+        } else {
+            g.nemo_conv_chunk(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, nt, h * (1 + r)).unwrap();
+            g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
+            g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+        }
         // Host: conv, l2 norm of q and the k updates, then the core per token.
         let inp: Vec<f32> = hc.iter().chain(&qkv).copied().collect();
         let mut mixed = vec![0f32; nt * ch];

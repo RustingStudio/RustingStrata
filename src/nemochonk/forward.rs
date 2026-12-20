@@ -173,6 +173,8 @@ static CORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
+pub(crate) fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
+
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 
 fn hc(g: &Gguf, il: usize, what: &str) -> Result<Hc> {
@@ -295,7 +297,7 @@ impl<'a> NemoModel<'a> {
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
             device_moe: crate::deepseek::mat::dev_info().is_some_and(|(backend, ..)| {
-                backend != "cuda" || std::env::var("STRATA_NEMO_CUDA_MOE").as_deref() == Ok("1")
+                backend != "cuda" || fast() || std::env::var("STRATA_NEMO_CUDA_MOE").as_deref() == Ok("1")
             }),
             gdev: vec![],
             on_device: false,
@@ -371,9 +373,11 @@ impl<'a> NemoModel<'a> {
         if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
         let d = d.lock().unwrap();
-        // Only Vulkan implements the recurrent kernels. Other backends can
-        // still run the projections while the host maintains recurrent state.
-        if d.info().0 != "vulkan" { return; }
+        let cuda = d.info().0 == "cuda";
+        if cuda {
+            if !fast()
+                || self.cfg.d_state != 128 || self.cfg.d_value != 64 || HOUSEHOLDER != 3 { return; }
+        } else if d.info().0 != "vulkan" { return; }
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
@@ -388,7 +392,8 @@ impl<'a> NemoModel<'a> {
             }
         }
         self.gdev = out;
-        self.ndev = self.build_ndev(&d);
+        // The attention and residual stream kernels are still Vulkan-only.
+        if !cuda { self.ndev = self.build_ndev(&d); }
     }
 
     /// The device streams, norms and caches of the all-device decode; None unless every attention layer's matrices and the
@@ -972,7 +977,20 @@ impl<'a> NemoModel<'a> {
                          sh_act: &[f32], up_exps: &Mat, down_exps: &Mat, down_sh: &Mat, shared: Option<Vec<f32>>) -> (Vec<Vec<f32>>, Vec<f32>) {
         let cfg = &self.cfg;
         let (ne, nl, nt, k) = (cfg.n_expert, cfg.latent, sels.len(), cfg.n_used);
+        let speed = fast() && self.device_moe;
+        let cpumin: usize = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if speed { 4 } else { 24 });
         let exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter().map(|(&e, uses)| {
+            // Reserve cache space for hot experts across the model. Otherwise the
+            // first few layers can fill it with experts used only once in the prompt.
+            if speed && uses.len() <= cpumin {
+                let up = up_exps.expert_host(e, ne);
+                let down = down_exps.expert_host(e, ne);
+                let cached = crate::deepseek::mat::dev::get().is_some_and(|d| {
+                    let d = d.lock().unwrap();
+                    d.resident(up.data) && d.resident(down.data)
+                });
+                if !cached { return (e, uses, up.staged(), down.staged()); }
+            }
             let (up, down) = (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false));
             // An expert with only one matrix in VRAM streams both: the call needs them on one device.
             let both = up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED) && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
@@ -1000,7 +1018,6 @@ impl<'a> NemoModel<'a> {
             eprintln!("CHUNK HIST staged experts {} ({} MiB): {}", cnt.iter().sum::<usize>(), tot >> 20, line.join("  "));
         }
         // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU groups.
-        let cpumin: usize = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
         let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::deepseek::mat::dev::STAGED);
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
