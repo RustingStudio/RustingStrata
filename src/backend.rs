@@ -153,6 +153,30 @@ pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, s
 
 /// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
 /// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
+/// `n` F16 values of `data` as f32, converted on every core (the chunks are independent, so the result is the same as
+/// one `dequant_row` over all of `data`).
+pub(crate) fn f16_to_f32(data: &[u8], n: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    const CH: usize = 1 << 16;
+    let mut f = vec![0f32; n];
+    f.par_chunks_mut(CH).enumerate().for_each(|(i, o)| crate::quant::dequant_row(GgmlType::F16, &data[2 * i * CH..2 * (i * CH + o.len())], o));
+    f
+}
+#[cfg(test)]
+mod f16_upload_tests {
+    use super::*;
+    #[test]
+    fn parallel_f16_conversion_matches_one_pass() {
+        // Sizes around the chunk boundary, and a tail that is not a whole chunk.
+        for n in [1usize, 7, 65535, 65536, 65537, 3 * 65536 + 17] {
+            let data: Vec<u8> = (0..2 * n).map(|i| (i * 31 % 251) as u8 & if i % 2 == 1 { 0x3f } else { 0xff }).collect();
+            let mut want = vec![0f32; n];
+            crate::quant::dequant_row(GgmlType::F16, &data, &mut want);
+            let got = f16_to_f32(&data, n);
+            assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "n = {n}");
+        }
+    }
+}
 pub fn upload_type(ty: GgmlType) -> GgmlType { if ty == GgmlType::F16 { GgmlType::F32 } else { ty } }
 
 pub trait PrefillRead {
@@ -325,10 +349,11 @@ pub trait Backend: Send {
     fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
         let gt = match upload_type(t.ty) {
             GgmlType::F32 if t.ty == GgmlType::F16 => {
-                let mut f = vec![0f32; t.rows * t.cols];
-                crate::quant::dequant_row(GgmlType::F16, t.data, &mut f);
+                let f = f16_to_f32(t.data, t.rows * t.cols);
                 let b = self.alloc(4 * f.len())?;
-                self.htod(&f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), &b, 0)?;
+                // SAFETY: f32 has no padding or invalid byte patterns; hosts are little-endian (x86, aarch64).
+                debug_assert!(cfg!(target_endian = "little"));
+                self.htod(unsafe { std::slice::from_raw_parts(f.as_ptr().cast::<u8>(), 4 * f.len()) }, &b, 0)?;
                 GpuTensor::new(GgmlType::F32, t.rows, t.cols, b)
             }
             ty => {
