@@ -828,6 +828,12 @@ pub(crate) mod dev {
         pub fn bytes(&self) -> usize {
             self.parts.iter().map(|p| p.bytes).sum::<usize>().saturating_sub(self.freed.load(std::sync::atomic::Ordering::Relaxed))
         }
+        /// For PROF: the driver's free VRAM, the tracked weight bytes against their budget, and the resident expert
+        /// tensors' count and tracked bytes.
+        pub fn vram_ledger(&self) -> (usize, usize, usize, usize, usize) {
+            let free = self.parts[0].be.mem_info().map_or(0, |(f, _)| f);
+            (free, self.bytes(), self.parts.iter().map(|p| p.budget).sum(), self.exs.len(), self.exs.iter().map(|e| self.tensor(e.0).bytes()).sum())
+        }
         pub(in crate::deepseek) fn profile_parts(&mut self, cards: &[usize]) {
             for (i, p) in self.parts.iter_mut().enumerate() {
                 eprintln!("{} device {}: weights {} MiB, attention layers {}, expert matrix hits {} uploads {}",
@@ -1019,12 +1025,12 @@ pub(crate) mod dev {
             // The GPU with the most free budget used to win per expert, which spread every layer over both cards.
             let pref = group.and_then(|(base, len)| self.affinity(base, len));
             // Essential first: with a reserve, an upload leaves `margin/2 + reserve` of live VRAM free for the buffers
-            // allocated after the budget (device state, chunk scratch, staging). State that already ate into the floor
-            // lets uploads through as before; the backend's margin policy still applies to every one.
+            // allocated after the budget (device state, chunk scratch, staging); one that cannot keep the floor is
+            // refused, so those allocations never fail against a full cache. The backend's margin policy still applies.
             let reserve = reserve();
             let room = |d: usize, p: &Part| {
                 let floor = margin_of(d) / 2 + reserve;
-                let keeps = reserve == 0 || p.be.mem_info().map_or(true, |(free, _)| free >= data.len() + floor || free < floor);
+                let keeps = reserve == 0 || p.be.mem_info().map_or(true, |(free, _)| free >= data.len() + floor);
                 (p.bytes + data.len() <= p.budget && keeps).then(|| p.budget - p.bytes)
             };
             let pick = pref.filter(|&d| room(d, &self.parts[d]).is_some())
@@ -1560,11 +1566,11 @@ pub(crate) mod dev {
             use crate::backend::GEMM_BM;
             let t0 = std::time::Instant::now();
             let d = self.part_of(ups.first()?)?;
-            if ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
+            if ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { RELU2_FAIL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); return None; }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
             let (n, nt, np) = (ups.len(), x.len() / ups[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
             let sides = [ups, downs];
-            let (owned, ptrs) = self.weights(p, &sides)?;
+            let (owned, ptrs) = match self.weights(p, &sides) { Some(v) => v, None => { RELU2_FAIL[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); return None; } };
             // GEMM tiles [weights, first pair | pairs << 32] of the ups, then of the downs.
             let (mut tiles, mut xrow) = (vec![], vec![]);
             let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
@@ -1587,14 +1593,14 @@ pub(crate) mod dev {
                 }
             }
             let (n_tiles, ints) = (tiles.len() / 4, 2 * tiles.len());
-            if np == 0 || ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
-            let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
+            if np == 0 || ints + np + 2 * nt * k > p.y.len() / 4 { RELU2_FAIL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); return None; }
+            let xb = if x.len() > p.x.len() / 4 { match p.be.alloc(4 * x.len()) { Ok(b) => Some(b), Err(_) => { RELU2_FAIL[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed); return None; } } } else { None };
             let xd = xb.as_ref().unwrap_or(&p.x);
             // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
             // The part's scratch (an allocation a call costs Vulkan about 0.6 ms), cleared for the region this call uses
             // on the device: a host buffer of zeros cost ~5.6 GB of PCIe traffic per prompt chunk.
             let need = 4 * (nt * nl + np * (nf + nl));
-            let (b, _) = sections(p, &[need])?;
+            let (b, _) = match sections(p, &[need]) { Some(v) => v, None => { RELU2_FAIL[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed); return None; } };
             p.be.memset(&Buf::new(b.addr(), need, b.clone())).ok()?;
             let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
             let (act, down) = (nt * nl, nt * nl + np * nf);
@@ -2394,6 +2400,8 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 /// Expert cache lookups since the last PROF print: [hit, miss].
 /// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// `relu2_chunk` bail-outs since the last PROF print, by guard: part/scale, weight staging, y capacity, xb, sections.
+pub static RELU2_FAIL: [std::sync::atomic::AtomicU64; 5] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
