@@ -870,16 +870,23 @@ impl<'a> NemoModel<'a> {
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
         let t_core = std::time::Instant::now();
         // The keys each query attends, ascending (None: all that precede it).
-        let picks: Vec<Option<Vec<u32>>> = (0..nt).map(|t| {
+        let picks: Vec<Option<Vec<u32>>> = (0..nt).into_par_iter().map(|t| {
             let valid = p0 + t + 1;
             (sel_on && valid > cfg.idx_top_k).then(|| {
                 let qs = &iq[t * ih * id..(t + 1) * ih * id];
                 let ws = &iw[t * ih..(t + 1) * ih];
-                let mut scored: Vec<(f32, u32)> = (0..valid).into_par_iter().map(|p| {
+                let score = |p: usize| {
                     let key = &ic[p * id..(p + 1) * id];
                     let s: f32 = (0..ih).map(|h| dot(&qs[h * id..(h + 1) * id], key).max(0.0) * ws[h] * wscale).sum();
                     (s, p as u32)
-                }).collect();
+                };
+                // A prompt has enough independent queries to keep the pool busy. Only
+                // split one query across workers for decode and short prompt tails.
+                let mut scored: Vec<_> = if nt >= 4 {
+                    (0..valid).map(score).collect()
+                } else {
+                    (0..valid).into_par_iter().map(score).collect()
+                };
                 scored.select_nth_unstable_by(cfg.idx_top_k - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
                 scored.truncate(cfg.idx_top_k);
                 let mut p: Vec<u32> = scored.into_iter().map(|s| s.1).collect();
@@ -908,8 +915,8 @@ impl<'a> NemoModel<'a> {
                 return y.chunks_exact(o.rows).map(|c| c.to_vec()).collect();
             }
         }
-        att.par_chunks_mut(nh * hd).enumerate().for_each(|(t, out)| {
-            let keys: Vec<u32> = picks[t].clone().unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
+        att.par_chunks_mut(nh * hd).zip(picks.into_par_iter()).enumerate().for_each(|(t, (out, picked))| {
+            let keys = picked.unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
             let n = keys.len();
             if nt >= 4 {
                 // A chunk has a task for every token; the heads share the keys, so each K and V row is read once for all of them.
