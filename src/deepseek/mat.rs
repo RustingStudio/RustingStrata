@@ -237,7 +237,7 @@ pub(crate) mod dev {
     /// VRAM each device keeps free beyond the weight budget and the margin for the buffers the budget does not cover
     /// (K/V, state, prompt scratch; in bytes). One value for every device; 0 until the architecture's entry sets one.
     static RESERVE: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
-    /// The part of the reserve that only a Vulkan device keeps (`set_reserve_vulkan`).
+    /// The part of the reserve that only a Vulkan or HIP device keeps (`set_reserve_vulkan`).
     static RESERVE_VK: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
     /// Whether `DEV` is open: None before the first `get` and after `free`.
     static OPEN: Mutex<Option<bool>> = Mutex::new(None);
@@ -276,11 +276,11 @@ pub(crate) mod dev {
     /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
     /// default) leaves the budget as the fraction alone sizes it.
     pub fn set_reserve(bytes: usize) { *RESERVE.lock().unwrap() = bytes; }
-    /// `set_reserve` for buffers only the Vulkan backend allocates (NemoChonk's prompt path): a device of another
-    /// backend does not keep these bytes free.
+    /// `set_reserve` for the buffers of NemoChonk's on-card prompt path, which Vulkan and HIP allocate: a CUDA device
+    /// does not keep these bytes free.
     pub fn set_reserve_vulkan(bytes: usize) { *RESERVE_VK.lock().unwrap() = bytes; }
     /// The reserve of a device of backend `name`.
-    fn reserve_on(name: &str) -> usize { reserve() + if name == "vulkan" { *RESERVE_VK.lock().unwrap() } else { 0 } }
+    fn reserve_on(name: &str) -> usize { reserve() + if matches!(name, "vulkan" | "hip") { *RESERVE_VK.lock().unwrap() } else { 0 } }
     /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
     /// bytes stay free for everything allocated after the weights.
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
@@ -692,7 +692,7 @@ pub(crate) mod dev {
         }
         // The formula's shape: fixed + per_chunk_token * chunk + per_ctx_token * ctx.
         assert_eq!(super::reserve_for("", 0, 0), 0);
-        // NemoChonk's buffers are Vulkan's alone (`reserve_vulkan_for`): nothing for CUDA and HIP.
+        // NemoChonk's on-card prompt buffers are in `reserve_vulkan_for` (Vulkan and HIP): nothing in the general reserve.
         assert_eq!(super::reserve_for(crate::nemochonk::ARCH, 65536, 4096), 0);
         assert_eq!(super::card_prompt_reserve(1 << 18, 1024), 1280 * mib + (272 << 10) * 1024 + (13 << 10) * (1 << 18));
         assert_eq!(super::card_prompt_reserve(65536, 16384), 1280 * mib + (272 << 10) * 16384 + (13 << 10) * 65536);
@@ -707,9 +707,9 @@ pub(crate) mod dev {
         super::dev_set_reserve(768 * mib);
         assert_eq!(reserve(), 768 * mib);
         assert_eq!(capped_budget(8 << 30, 8 << 30, 512 * mib, reserve()), (8 << 30) - 512 * mib - 768 * mib);
-        // The Vulkan-only part counts on a Vulkan device alone.
+        // The on-card prompt part counts on a Vulkan or HIP device, not on CUDA.
         super::dev_set_reserve_vulkan(256 * mib);
-        assert_eq!([reserve_on("vulkan"), reserve_on("cuda"), reserve_on("hip")], [1024 * mib, 768 * mib, 768 * mib]);
+        assert_eq!([reserve_on("vulkan"), reserve_on("cuda"), reserve_on("hip")], [1024 * mib, 768 * mib, 1024 * mib]);
         super::dev_set_reserve(0);
         super::dev_set_reserve_vulkan(0);
         assert_eq!(reserve_on("vulkan"), 0);
@@ -4519,11 +4519,11 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     };
     fixed + per_chunk_token * chunk + per_ctx_token * ctx
 }
-/// `dev::set_reserve_vulkan`: the reserve only a Vulkan device keeps, on top of `dev_set_reserve`'s.
+/// `dev::set_reserve_vulkan`: the reserve only a Vulkan or HIP device keeps, on top of `dev_set_reserve`'s.
 pub fn dev_set_reserve_vulkan(bytes: usize) { dev::set_reserve_vulkan(bytes) }
-/// The reserve of the buffers only the Vulkan backend allocates, from the context (`--ctx`; without it the caller caps
+/// The reserve of the buffers only the Vulkan and HIP backends allocate, from the context (`--ctx`; without it the caller caps
 /// the trained one at 65536) and the prompt chunk: NemoChonk's prompt path keeps its K/V and indexer rows and its chunk
-/// scratch on the card there; CUDA and HIP have neither. 0 for the others. `lends`: prompts can borrow the expert cache
+/// scratch on the card there; CUDA has neither. 0 for the others. `lends`: prompts can borrow the expert cache
 /// (`--arena`), which leaves less to reserve (`nemochonk::forward::reserved_chunk`).
 pub fn reserve_vulkan_for(arch: &str, ctx: usize, lends: bool) -> usize {
     if arch != crate::nemochonk::ARCH || !crate::nemochonk::forward::fast() { return 0; }

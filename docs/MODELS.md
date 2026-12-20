@@ -400,9 +400,10 @@ On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent
 (`idx_score`), the key choice (`idx_select`, with the CPU path's order and tie-break) and the attention over the chosen rows
 (`attn_sel_hip`). HIP has no host-mapped expert memory, no `nemo_kv_rows` and no 8-bit float expert GEMM yet. So the host
 chooses the experts and rounds the K/V rows, no prompt borrows the expert cache (`--arena` moves no experts there), and MXFP4
-experts run on the int8 GEMM. At pp 8192 on an RX 9070 XT prefill rose from 207 to 1360 tok/s (`--vram-margin 2048`; with 512 the
-scratch of the key choice did not fit and that stage ran on the host, 995 tok/s), measured on 2026-12-20, before this path
-and Vulkan's fast mode were merged.
+experts run on the int8 GEMM. At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
+`STRATA_MLOCK_EXPERTS=1`), measured on 2026-12-20, before this path and Vulkan's fast mode were merged. The weight budget
+keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
+allocation, and the experts then ran on the CPU (about 70 tok/s).
 
 The results round differently from the default path's and can flip near ties.
 
