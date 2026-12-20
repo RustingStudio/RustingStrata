@@ -575,7 +575,9 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   soon as the model writes it. Models with `<function=..>` calls (Qwen3.5, Qwen3.6, Qwen3 Coder) also stream a string
   argument as it is written. Other formats and the Messages API send the arguments when the call is complete.
 - Each reply carries `usage` and llama-server's `timings` block: `prompt_n`, `prompt_ms`, `prompt_per_second`,
-  `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`. llama-swap shows the speeds from it.
+  `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`, and `draft_n` and `draft_n_accepted` when the
+  reply proposed speculative drafts (drafted and accepted tokens, under the names llama-server uses). llama-swap
+  shows the speeds and the draft acceptance from it.
 - A streamed reply sends its response head before the prompt runs. While the prompt runs, and while a tool call is
   held back, it sends the SSE comment `: keep-alive` every 15 s.
 

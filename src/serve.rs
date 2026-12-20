@@ -413,7 +413,7 @@ impl Done {
     /// The llama-server `timings` block of this reply; `t` is when its prefill started.
     pub fn timings(&self, t: std::time::Instant) -> Value {
         let decode_ms = (t.elapsed().as_secs_f64() - self.prefill_s).max(0.0) * 1e3;
-        timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, decode_ms)
+        timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, decode_ms, self.drafts.map(|(_, proposed, accepted)| (proposed, accepted)))
     }
 }
 
@@ -466,12 +466,13 @@ pub fn format_drafts_suffix(drafts: Option<(&str, usize, usize)>) -> String {
 
 /// The `timings` block llama-server puts in its responses. llama-swap and other OpenAI-compatible clients read it for
 /// prefill/decode rates. `prompt_n` is the uncached part of the prompt and `cache_n` the part served from cache, as in
-/// llama-server.
-pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64, decode_ms: f64) -> Value {
+/// llama-server. `drafts` is `(proposed, accepted)` when the reply proposed speculative drafts; it is then reported as
+/// `draft_n` and `draft_n_accepted`, the names llama-server uses for the same counters.
+pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64, decode_ms: f64, drafts: Option<(usize, usize)>) -> Value {
     let prompt_n = prompt.saturating_sub(cached);
     let per_token_ms = |ms: f64, n: usize| if n == 0 { 0.0 } else { ms / n as f64 };
     let per_second = |ms: f64, n: usize| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "prompt_n": prompt_n,
         "prompt_ms": prefill_ms,
         "prompt_per_token_ms": per_token_ms(prefill_ms, prompt_n),
@@ -481,7 +482,12 @@ pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64,
         "predicted_per_token_ms": per_token_ms(decode_ms, completion),
         "predicted_per_second": per_second(decode_ms, completion),
         "cache_n": cached,
-    })
+    });
+    if let Some((proposed, accepted)) = drafts {
+        v["draft_n"] = proposed.into();
+        v["draft_n_accepted"] = accepted.into();
+    }
+    v
 }
 
 /// Writes one response with a body.
