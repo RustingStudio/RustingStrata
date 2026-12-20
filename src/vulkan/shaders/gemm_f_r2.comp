@@ -1,0 +1,120 @@
+#version 460
+// RDNA2-tuned f16/f32 prefill GEMM: XM (16, 32 or 64) positions x 64 weight rows per workgroup,
+// 4 * XM threads (64, 128 or 256), each computing a 4 x 4 output tile with bank-conflict-free LDS (PW = 33),
+// strided-16 row mapping (n = tx + 16*j) for coalesced stores, f16vec2 unpack for AMD v_fma_mix_f32,
+// and small-tile XM = 16 / 32 dispatch for MoE and narrow float projections (router, rel, sink, conv_proj).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 6) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
+layout(constant_id = 5) const uint XM = 64;
+layout(constant_id = 7) const uint MIN_CNT = 0;
+layout(constant_id = 8) const uint MAX_CNT = 128;
+
+const uint BK = 64;
+const uint PW = 33; // 32 words (64 f16 halves) + 1 pad word for zero LDS bank conflicts
+shared uint xh[XM * PW];
+shared uint wh[64 * PW];
+
+uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+
+void ldw_part(U8 wt, uint n0, uint kb, uint r, uint j, out uint wv[4]) {
+    uint sb = kb >> 2u, part = kb & 3u;
+    float v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64u) + sb * SBB, part * 8u + j, v);
+    [[unroll]] for (uint e = 0u; e < 4u; e++) wv[e] = h2(v[2u * e], v[2u * e + 1u]);
+}
+
+void stw_part(uint r, uint j, uint wv[4]) {
+    uint o = r * PW + j * 4u;
+    wh[o] = wv[0]; wh[o + 1u] = wv[1]; wh[o + 2u] = wv[2]; wh[o + 3u] = wv[3];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint m0, cnt;
+    U8 wt;
+    if (uint64_t(p.tiles) != 0ul) {
+        uint64_t t = p.tiles.v[2u * gl_WorkGroupID.y + 1u];
+        wt = U8(p.tiles.v[2u * gl_WorkGroupID.y]);
+        m0 = uint(t);
+        cnt = uint(t >> 32u);
+        if (cnt <= MIN_CNT || cnt > MAX_CNT) return;
+    } else {
+        wt = U8(p.wd);
+        m0 = gl_WorkGroupID.y * XM;
+        if (m0 >= p.nd) return;
+        cnt = min(XM, p.nd - m0);
+    }
+
+    load_tables();
+
+    uint tx = tid & 15u;
+    uint ty = tid >> 4u;
+    uint nthr = 4u * XM;
+
+    for (uint m_off = 0u; m_off < cnt; m_off += XM) {
+        uint sub_cnt = min(XM, cnt - m_off);
+        uint m_base = m0 + m_off;
+
+        float acc[4][4];
+        [[unroll]] for (uint i = 0u; i < 4u; i++)
+            [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = 0.0;
+
+        // Each thread loads 4 vec4 (16 floats = 8 f16vec2 words) of x per step: 4 * XM threads * 16 = XM * 64 floats.
+        uint xr = tid >> 2u;       // 0 .. XM - 1
+        uint xs4 = (tid & 3u) * 4u; // 0, 4, 8, 12 in vec4 units (16 floats)
+        uint xbase = xr < sub_cnt ? ((uint64_t(p.xrow) != 0ul ? uint(p.xrow.v[m_base + xr]) : (m_base + xr)) * p.xs) / 4u + xs4 : ~0u;
+
+        for (uint kb = 0u; kb < p.nk; kb++) {
+            uint k_v4 = kb * (BK / 4u);
+            uint xo = xr * PW + (tid & 3u) * 8u;
+            [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                vec4 v = xbase != ~0u ? p.x.v[xbase + k_v4 + q] : vec4(0.0);
+                v = clamp(v, vec4(-65504.0), vec4(65504.0));
+                xh[xo + 2u * q]      = h2(v.x, v.y);
+                xh[xo + 2u * q + 1u] = h2(v.z, v.w);
+            }
+            // 512 weight parts (64 rows x 8 parts of 8 floats) divided across nthr threads.
+            for (uint p_idx = tid; p_idx < 512u; p_idx += nthr) {
+                uint r = p_idx >> 3u, j = p_idx & 7u;
+                uint wv[4];
+                ldw_part(wt, n0, kb, r, j, wv);
+                stw_part(r, j, wv);
+            }
+            barrier();
+
+            if (ty * 4u < sub_cnt) {
+                [[dont_unroll]] for (uint k = 0u; k < BK / 2u; k++) {
+                    f16vec2 xv[4], wf[4];
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) xv[i] = unpackFloat2x16(xh[(ty * 4u + i) * PW + k]);
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) wf[j] = unpackFloat2x16(wh[(tx + 16u * j) * PW + k]);
+                    [[unroll]] for (uint i = 0u; i < 4u; i++)
+                        [[unroll]] for (uint j = 0u; j < 4u; j++)
+                            acc[i][j] = fma(float(xv[i].y), float(wf[j].y), fma(float(xv[i].x), float(wf[j].x), acc[i][j]));
+                }
+            }
+            if (kb + 1u < p.nk) barrier();
+        }
+
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            uint r = ty * 4u + i;
+            if (r >= sub_cnt) continue;
+            uint row_off = (m_base + r) * p.ys + n0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint n = tx + 16u * j;
+                if (n0 + n >= p.rows) continue;
+                uint o = row_off + n;
+                float v = acc[i][j] * p.sc;
+                p.y.v[o] = p.act == 0u ? v : (p.act == 1u ? silu(p.y.v[o]) * v : p.y.v[o] + v);
+            }
+        }
+        if (m_off + XM < cnt) barrier();
+    }
+}
