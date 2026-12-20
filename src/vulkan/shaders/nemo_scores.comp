@@ -1,0 +1,17 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// One logical warp per causal key. Convert floats to monotonically increasing unsigned keys.
+layout(push_constant) uniform P { F32 q; F32 w; F32 k; U32 scores; uint nt; uint nk; float scale; } p;
+void main() {
+    uint t = gl_WorkGroupID.y, j = gl_WorkGroupID.x * 8 + WARP;
+    if (j > p.nk - p.nt + t) return;
+    float sum = 0.0;
+    [[unroll]] for (uint h = 0; h < 4; ++h) {
+        float s = 0.0;
+        for (uint i = LANE; i < 128; i += 32) s += p.q.v[(t*4+h)*128+i] * p.k.v[j*128+i];
+        sum += max(0.0, warp_sum(s)) * p.w.v[t*4+h] * p.scale;
+    }
+    uint u = floatBitsToUint(sum);
+    if (LANE == 0) p.scores.v[t*p.nk+j] = u ^ (u >> 31 != 0 ? 0xffffffffu : 0x80000000u);
+}

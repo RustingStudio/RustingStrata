@@ -2,8 +2,8 @@
 //! (`STRATA_DS_DUMP=dir` writes `l_out-N.f32` and friends in llama.cpp's layout, so they diff against
 //! `llama-eval-callback` dumps). The pass is layer-major over a chunk of tokens: a weight row is read once for all of
 //! them, and a routed expert once for every token that picked it.
-//! The host path runs the prompt chunks (the projections and the experts that fit in VRAM on the GPU, the recurrent core and
-//! the attention on the CPU); `forward_dev` runs one decode token with the streams on the GPU. The K/V and indexer caches
+//! Prompt chunks can offload projections, experts, recurrent state and sparse attention.
+//! `forward_dev` runs one decode token with the streams on the GPU. The K/V and indexer caches
 //! are f32 values rounded to f16, like llama.cpp's f16 cache.
 use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
 use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
@@ -58,6 +58,9 @@ struct Kv {
     k: Vec<f32>,
     v: Vec<f32>,
     idx: Vec<f32>,
+    // Device mirror for sparse attention. Reset and device-to-host transitions
+    // replace the whole Kv, so a new sequence cannot reuse stale rows.
+    sparse: Option<crate::deepseek::mat::dev::NemoSparse>,
 }
 
 pub struct NemoModel<'a> {
@@ -462,7 +465,7 @@ impl<'a> NemoModel<'a> {
         for il in 0..self.layers.len() {
             if nd.layers[il].kv.is_none() { continue; }
             let (k, v, idx) = nd.kv_down(&d, il, self.dev_rows, self.attn_dims()).expect("nemochonk: read back a K/V cache");
-            self.kv[il] = Kv { k, v, idx };
+            self.kv[il] = Kv { k, v, idx, sparse: None };
         }
         self.kv_dev = false;
     }
@@ -898,6 +901,20 @@ impl<'a> NemoModel<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
         let t_core = std::time::Instant::now();
+        if sel_on && fast() && !self.force_host && !self.dumping()
+            && (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256)
+            && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+            && let Some(d) = crate::deepseek::mat::dev::get()
+        {
+            // Release the device lock before projecting the attention output.
+            let got = d.lock().unwrap().nemo_sparse(&mut kv.sparse, kc, vc, ic, &qp, &iq, &iw, nt, n_kv);
+            if let Some(a) = got {
+                ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let y = matvec_rows(o, &a.chunks_exact(nh * hd).collect::<Vec<_>>());
+                return y.chunks_exact(o.rows).map(|c| c.to_vec()).collect();
+            }
+            kv.sparse = None;
+        }
         // The keys each query attends, ascending (None: all that precede it).
         let picks: Vec<Option<Vec<u32>>> = (0..nt).into_par_iter().map(|t| {
             let valid = p0 + t + 1;

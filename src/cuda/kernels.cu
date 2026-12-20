@@ -85,6 +85,17 @@ __device__ float block_sum(float v) {
 
 // ---- dequant: 8 values [8*sub, 8*sub+8) of a 256-element super-block ----
 
+// Max over the whole block; every thread gets the result. blockDim.x must be a multiple of 32.
+__device__ float block_max(float v) {
+    __shared__ float s[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_max(v);
+    __syncthreads();
+    if (lane == 0) s[w] = v;
+    __syncthreads();
+    return warp_max(lane < nw ? s[lane] : -3.0e38f);
+}
+
 template <int T> __device__ void deq8(const u8* b, int sub, float* o);
 
 template <> __device__ __forceinline__ void deq8<0>(const u8* b, int sub, float* o) {  // F32
@@ -3213,6 +3224,114 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
     }
 }
 
+#if !STRATA_HIP
+// Nano's four index heads share each 128-wide key. One warp scores a
+// query/key pair. Only the causal prefix is consumed by nemo_select.
+extern "C" __global__ void nemo_scores(const float* q, const float* w, const float* k,
+                                        unsigned* scores, int nt, int nk, float scale) {
+    int t = blockIdx.y, j = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (j > nk - nt + t) return;
+    float sum = 0;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float s = 0;
+        #pragma unroll
+        for (int i = lane; i < 128; i += 32) s += q[(t*4+h)*128+i] * k[j*128+i];
+        sum += fmaxf(0.0f, warp_sum(s)) * w[t*4+h] * scale;
+    }
+    unsigned u = __float_as_uint(sum);
+    if (!lane) scores[t*nk+j] = u ^ (u >> 31 ? 0xffffffffu : 0x80000000u);
+}
+
+// One block per query. Find the 2048th greatest score by descending bytes.
+// Emit in position order, admitting earlier positions first on threshold ties.
+extern "C" __global__ void nemo_select(const unsigned* scores, unsigned* ids, int nt, int nk) {
+    int t = blockIdx.x, i = threadIdx.x, n = nk - nt + t + 1;
+    ids += t * 2048;
+    if (n <= 2048) {
+        for (int j = i; j < n; j += 256) ids[j] = j;
+        return;
+    }
+    scores += t * nk;
+    __shared__ unsigned hist[256], ties[256], threshold, rank;
+    if (i == 0) { threshold = 0; rank = 2048; }
+    __syncthreads();
+    unsigned mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[i] = 0;
+        __syncthreads();
+        for (int j = i; j < n; j += 256) {
+            unsigned v = scores[j];
+            if ((v & mask) == threshold) atomicAdd(&hist[(v >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (i == 0) {
+            unsigned r = rank;
+            for (int b = 255; b >= 0; --b) {
+                if (r <= hist[b]) { threshold |= (unsigned)b << shift; rank = r; break; }
+                r -= hist[b];
+            }
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    int begin = n*i/256, end = n*(i+1)/256;
+    unsigned gt = 0, eq = 0;
+    for (int j = begin; j < end; ++j) {
+        gt += scores[j] > threshold;
+        eq += scores[j] == threshold;
+    }
+    hist[i] = gt; ties[i] = eq;
+    __syncthreads();
+    if (i == 0) {
+        unsigned at = 0, left = rank;
+        for (int b = 0; b < 256; ++b) {
+            unsigned take = min(left, ties[b]), count = hist[b] + take;
+            hist[b] = at; ties[b] = take;
+            at += count; left -= take;
+        }
+    }
+    __syncthreads();
+    unsigned pos = hist[i], left = ties[i];
+    for (int j = begin; j < end; ++j) {
+        unsigned v = scores[j];
+        if (v > threshold || (v == threshold && left)) {
+            ids[pos++] = j;
+            if (v == threshold) --left;
+        }
+    }
+}
+
+extern "C" __global__ void nemo_attend(const float* q, const float* k, const float* v,
+    const unsigned* ids, float* out, int p0, int nh, float scale) {
+    int t = blockIdx.y, at = (t*nh + blockIdx.x)*256, i = threadIdx.x;
+    int n = min(p0 + t + 1, 2048);
+    __shared__ float sc[2048];
+    __shared__ unsigned sel[2048];
+    for (int j = i; j < n; j += 256) sel[j] = ids[t*2048+j];
+    __syncthreads();
+    for (int j = i/32; j < n; j += 8) {
+        float s = 0;
+        #pragma unroll
+        for (int d = i%32; d < 256; d += 32) s += q[at+d] * k[sel[j]*256+d];
+        s = warp_sum(s);
+        if (i%32 == 0) sc[j] = s * scale;
+    }
+    __syncthreads();
+    float mx = -3.4e38f;
+    for (int j = i; j < n; j += 256) mx = fmaxf(mx, sc[j]);
+    mx = block_max(mx);
+    float z = 0;
+    for (int j = i; j < n; j += 256) { sc[j] = expf(sc[j]-mx); z += sc[j]; }
+    z = block_sum(z);
+    __syncthreads();
+    float acc = 0;
+    #pragma unroll 8
+    for (int j = 0; j < n; ++j) acc += sc[j] * v[sel[j]*256+i];
+    out[at+i] = acc/z;
+}
+#endif
+
 // Q and the three keys use sqrt(sum(x*x) + eps), unlike conv_silu's floor.
 extern "C" __global__ void nemo_l2(float* mixed, int ch) {
     float* p = mixed + (size_t)blockIdx.y * ch + 128 * blockIdx.x + threadIdx.x;
@@ -3398,17 +3517,6 @@ extern "C" __global__ void softcap(float* x, int n, float cap) {
 }
 
 // ---- Inkling 2's decode token on the device (inkling2::device); the host math is in src/inkling2/forward.rs ----
-
-// Max over the whole block; every thread gets the result. blockDim.x must be a multiple of 32.
-__device__ float block_max(float v) {
-    __shared__ float s[32];
-    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    v = warp_max(v);
-    __syncthreads();
-    if (lane == 0) s[w] = v;
-    __syncthreads();
-    return warp_max(lane < nw ? s[lane] : -3.0e38f);
-}
 
 // Depth mix, one block of 256 per (query row, token): softmax-weighted sum of the RMS-normed states (the nb blocks
 // of shape [nb][nt][n], then cur [nt][n]; at most 5), scored by state . query / sqrt(n).

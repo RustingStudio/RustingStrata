@@ -73,6 +73,13 @@ pub(crate) mod dev {
             self.freed.fetch_add(self.acct, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    #[derive(Clone)]
+    pub(crate) struct NemoSparse {
+        buf: Buf,
+        capacity: usize,
+        rows: usize,
+    }
+
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`).
     pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf }
     #[derive(Default)]
@@ -1835,6 +1842,42 @@ pub(crate) mod dev {
             drop(owned);
             y
         }
+        /// The persistent buffer holds the keys, values and index keys of just
+        /// this layer. Only the appended suffix crosses PCIe after the first call.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn nemo_sparse(&self, cache: &mut Option<NemoSparse>, k: &[f32], v: &[f32], ik: &[f32],
+                                  q: &[f32], iq: &[f32], iw: &[f32], nt: usize, n: usize) -> Option<Vec<f32>> {
+            let p = self.parts.first()?;
+            let be = &*p.be;
+            // Bound temporary memory and use the CPU path for larger shapes.
+            if !matches!(be.name(), "cuda" | "vulkan") || n > 32768 || nt == 0 || nt > n
+                || nt > 1024 || nt * n > 16 * 1024 * 1024
+                || k.len() != n * 256 || v.len() != k.len() || ik.len() != n * 128
+                || q.len() != nt * 4096 || iq.len() != nt * 512 || iw.len() != nt * 4 { return None; }
+            if cache.as_ref().is_none_or(|c| c.capacity < n || c.rows > n - nt) {
+                *cache = None;
+                // Leave room for decode even at exact prompt chunk boundaries.
+                let capacity = (n + 128).next_multiple_of(2048).min(32768);
+                *cache = Some(NemoSparse { buf: be.alloc(4 * capacity * 640).ok()?, capacity, rows: 0 });
+            }
+            let c = cache.as_mut()?;
+            let m = c.capacity * 256;
+            be.put(&k[c.rows * 256..], &c.buf, c.rows * 256).ok()?;
+            be.put(&v[c.rows * 256..], &c.buf, m + c.rows * 256).ok()?;
+            be.put(&ik[c.rows * 128..], &c.buf, 2 * m + c.rows * 128).ok()?;
+            c.rows = n;
+            let (tmp, off) = sections(p, &[4*q.len(), 4*iq.len(), 4*iw.len(), 4*nt*n, 4*nt*2048, 4*q.len()])?;
+            let addr = |i: usize| tmp.addr() + off[i] as u64;
+            for (i, src) in [q, iq, iw].into_iter().enumerate() { be.put(src, &tmp, off[i] / 4).ok()?; }
+            let ka = c.buf.addr();
+            let va = ka + (4 * m) as u64;
+            let ia = ka + (8 * m) as u64;
+            be.nemo_select(addr(1), addr(2), ia, addr(3), addr(4), nt, n, 1.0 / 512f32.sqrt()).ok()?;
+            be.nemo_attend(addr(0), ka, va, addr(4), addr(5), n - nt, nt, 16, 1.0 / 16.0).ok()?;
+            trip();
+            be.get(&tmp, off[5] / 4, q.len()).ok()
+        }
+
         /// NemoChonk attention of a chunk of `nt` queries at position `p0`, plain causal over all `p0 + nt` cached keys:
         /// `q` is [nt][nh][hd], `kc` and `vc` are [p0 + nt][hd] (f16-rounded f32 values), the result [nt][nh][hd]. One
         /// upload and one readback into the shared `nemo_scratch`. None unless the first GPU has the kernel or the

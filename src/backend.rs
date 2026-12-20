@@ -556,6 +556,18 @@ pub trait Backend: Send {
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv not implemented", self.name())
     }
+    /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)
+    /// causal key positions in ascending order to ids[t][2048]. Scratch is nt*nk words.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_select(&self, _q: u64, _w: u64, _k: u64, _scratch: u64, _ids: u64, _nt: usize, _nk: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano key selection unavailable", self.name())
+    }
+    /// Nano attention using nemo_select's position lists. Q and output are
+    /// [nt][nh][256], K and V are [p0+nt][256], all f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attend(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
+    }
     /// NemoChonk attention, one token: `nh` query heads over one K/V head, softmax over the first `n` (<= 2048) cached keys.
     #[allow(clippy::too_many_arguments)]
     fn nemo_attn(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _n: usize, _hd: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {

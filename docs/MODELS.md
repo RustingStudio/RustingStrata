@@ -223,7 +223,7 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
 On CUDA, `STRATA_NEMO_CUDA_MOE=1` runs the clamped squared ReLU between the expert projections on the GPU.
 It also enables grouped GPU experts for prompt chunks. GPU rounding can change the selected tokens.
 The default keeps the original routing and activation behavior and skips unsupported GPU work.
-CUDA attention stays on the host.
+CUDA attention stays on the host by default.
 
 Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. Both favor prompt experts used
 more than four times when filling the GPU cache. During decode, resident experts use grouped
@@ -231,9 +231,17 @@ matrix-vector products when their addresses fit the kernel. CUDA also enables ex
 keeps the recurrent state on the GPU when its weights fit. `STRATA_NEMO_NOGDP=1` keeps that state on
 the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
 
+Past 2,048 keys, fast mode can run Nano's indexer and sparse attention on either GPU backend.
+Each query scores only the keys it can see. The best 2,048 positions are kept in sequence order,
+with earlier positions winning ties. Each attention layer keeps a GPU copy of its key, value and
+indexer rows. Decode uploads only new rows until the buffer grows. The host still holds the full cache.
+The GPU path handles Nano's 16 attention heads of width 256 and four index heads of width 128,
+up to 32,768 keys, 1,024 queries per chunk and 16,777,216 query-key pairs per chunk. Larger shapes
+or insufficient device memory use CPU attention. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
+
 ```bash
-STRATA_NEMO_FAST=1 rustingstrata bench --backend cuda --model "$MODEL" --pp 256 --tg 33 --reps 4 --threads 6
-STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --pp 256 --tg 33 --reps 4 --threads 6
+STRATA_NEMO_FAST=1 rustingstrata bench --backend cuda --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
+STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
 ```
 
 ### Vulkan execution
@@ -241,14 +249,14 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --pp 25
 - A prompt chunk (48 tokens or more, 1024 by default) runs on the GPU except for the routing and the streams. A
   recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the
   output projection, with the state staying on the GPU. The attention of a chunk runs on the GPU while the context is
-  within the indexer's `top_k` (2048 keys), on the CPU beyond. The router, the latent projection and the shared
+  within the indexer's `top_k` (2048 keys). Beyond that it uses the CPU unless fast mode offloads sparse attention. The router, the latent projection and the shared
   expert go in one round trip. The routed experts run in groups, the ones not in VRAM streamed up; the staged ones
   that get at most `STRATA_NEMO_CPUMIN` tokens in the chunk run on the CPU instead, at the same time, so their
   weights do not cross PCIe.
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
-  a longer context reads the caches back and decodes through the host path.
+  a longer context reads the caches back. Fast mode can still offload sparse attention as above.
 - The expert cache follows the text: the most used expert that missed takes the slots of a less used one, at most one
   a layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it.
 
@@ -260,13 +268,13 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --pp 25
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
-| `STRATA_NEMO_NODEV` | unset | `1` keeps the streams and the attention on the host (the recurrent layers stay on the GPU) |
+| `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
 | `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8 |
 | `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
-| `STRATA_NEMO_NOGPUATT` | unset | `1` runs the attention of a prompt chunk on the CPU |
+| `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
 
 Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, `--vram-margin 2048`, 64 tokens generated, mean of two runs:
 a prompt of 512 tokens prefills at 189 tokens/s and decodes at 21; a prompt of 2048 tokens prefills at 186 and decodes
