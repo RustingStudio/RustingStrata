@@ -929,7 +929,7 @@ fn upload_weight(b: &dyn Backend, w: &Tensor) -> anyhow::Result<(GpuTensor, usiz
         (GpuTensor::new(w.ty, w.rows, cols, buf).with_scale(w.scale), cols)
     } else {
         let mut f = vec![0f32; w.rows * cols];
-        for (r, row) in f.chunks_exact_mut(cols).enumerate() { w.row(r, &mut row[..w.cols]); }
+        f.par_chunks_mut(cols).enumerate().for_each(|(r, row)| w.row(r, &mut row[..w.cols]));
         (GpuTensor::new(GgmlType::F32, w.rows, cols, put(b, &f)?), cols)
     })
 }
