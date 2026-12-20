@@ -218,11 +218,15 @@ pub fn decoded(n: usize) {
         HIDE_DECODE_AT.store(usize::MAX, Relaxed);
         let mut guard = run().0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = guard.as_mut().filter(|r| !r.decode) {
-            r.hidden_decode = true;
-            if let Some(rows) = r.rows.take() {
-                clear_rows(rows);
-            }
+            hide_decode_rows(r);
         }
+    }
+}
+
+fn hide_decode_rows(r: &mut Run) {
+    r.hidden_decode = true;
+    if let Some(rows) = r.rows.take() {
+        clear_rows(rows);
     }
 }
 
@@ -933,6 +937,16 @@ fn visible_phases(
     (prefill, decode)
 }
 
+// Hold the run lock through drawing so a turn cannot end or start streaming after validation.
+fn with_current_status(snapshot: &Run, draw: impl FnOnce()) {
+    let guard = run().0.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|current| {
+        current.started == snapshot.started && current.active > 0 && !current.hidden_decode
+    }) {
+        draw();
+    }
+}
+
 fn status_worker() {
     let (lock, wake) = run();
     let (mut last_p, mut last_d, mut at) = (0usize, 0usize, Instant::now());
@@ -1084,16 +1098,14 @@ fn status_worker() {
                     secs,
                     r.decode,
                 ) {
-                    crate::say!("{line}");
+                    // Plain status has no inline rows. Use status directly because say locks the run.
+                    with_current_status(&r, || eprintln!("{}", status(&line)));
                 }
             }
             last_draw = Instant::now();
             drawn_width = terminal_width();
         } else if let Some(rows) = &r.rows {
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|current| {
-                current.started == r.started && current.active > 0 && !current.hidden_decode
-            }) {
+            with_current_status(&r, || {
                 draw_rows(
                     rows,
                     &r,
@@ -1112,7 +1124,7 @@ fn status_worker() {
                 rows.header.tick();
                 drawn_width = terminal_width();
                 last_draw = Instant::now();
-            }
+            });
         }
         (last_p, last_d, at) = (p, d, now);
     }
@@ -1183,6 +1195,32 @@ fn format_duration(d: Duration) -> String {
     format!("{:.2}s", d.as_secs_f64())
 }
 
+fn format_speed(phase: &str, count: usize, rate: f64, suffix: &str) -> String {
+    format!("{phase}: {rate:.1} tok/s, {count} tok{suffix}")
+}
+
+fn completed_speed(phase: &str, count: usize, elapsed: Duration, suffix: &str) -> String {
+    let rate = if elapsed.is_zero() {
+        0.0
+    } else {
+        count as f64 / elapsed.as_secs_f64()
+    };
+    format_speed(phase, count, rate, suffix)
+}
+
+/// Report completed interactive work. Prefill counts only tokens processed on this turn.
+pub fn completed_turn(
+    prefill: Option<(usize, Duration)>,
+    decode: (usize, Duration),
+    decode_suffix: &str,
+) {
+    if let Some((count, elapsed)) = prefill {
+        say(&completed_speed("prefill", count, elapsed, ""));
+    }
+    let (count, elapsed) = decode;
+    say(&completed_speed("decode", count, elapsed, decode_suffix));
+}
+
 /// The speed line from the tokens of this run (`dp`, `dd`), those since the last line (`np`, `nd`), the seconds the
 /// prompt tokens took and the seconds since the last line. None when nothing ran.
 fn speed_line(
@@ -1195,19 +1233,10 @@ fn speed_line(
     decode: bool,
 ) -> Option<String> {
     if dd > 0 {
-        return (decode && nd > 0).then(|| {
-            format!(
-                "decode: {:.1} tok/s, {dd} tok",
-                nd as f64 / window_s.max(1e-9)
-            )
-        });
+        return (decode && nd > 0)
+            .then(|| format_speed("decode", dd, nd as f64 / window_s.max(1e-9), ""));
     }
-    (np > 0).then(|| {
-        format!(
-            "prefill: {:.1} tok/s, {dp} tok",
-            dp as f64 / prefill_s.max(1e-9)
-        )
-    })
+    (np > 0).then(|| format_speed("prefill", dp, dp as f64 / prefill_s.max(1e-9), ""))
 }
 
 /// A request or chat turn that generates; the speed line (`live`) covers it until it is dropped. Requests that run
@@ -1298,6 +1327,34 @@ impl Live {
             r.cached_prefill = r.cached_prefill.saturating_add(add).saturating_sub(remove);
         }
     }
+    /// Process a known number of new prompt tokens in a serial interactive turn, keeping any
+    /// incremental backend counts and filling in the remainder after the work returns.
+    pub fn prefill<T>(
+        &mut self,
+        new_tokens: usize,
+        cached: usize,
+        work: impl FnOnce() -> T,
+    ) -> (T, Duration) {
+        self.prefill_total(new_tokens);
+        self.prefill_cached(cached);
+        let before = prefilled_count();
+        let start = Instant::now();
+        let result = work();
+        let elapsed = start.elapsed();
+        let counted = prefilled_count().wrapping_sub(before);
+        prefilled(new_tokens.saturating_sub(counted));
+        (result, elapsed)
+    }
+
+    /// Clear prefill rows before the first streamed text when live decode is disabled.
+    pub fn streaming(&self) {
+        let mut guard = run().0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = guard.as_mut().filter(|r| !r.decode) {
+            HIDE_DECODE_AT.store(usize::MAX, Relaxed);
+            hide_decode_rows(r);
+        }
+    }
+
     /// Attach completed request counters for the experts and speculative drafter rows.
     pub fn quality(&mut self, experts: Option<(usize, usize)>, drafts: Option<(usize, usize)>) {
         if let Some(r) = run().0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1640,6 +1697,84 @@ mod tests {
         assert_eq!(server_average_status(0, "PREFILL", 0, 0.0), "");
         assert!(server_average_status(1, "PREFILL", 24, 2.0).contains("AVG PREFILL · 12.0 tok/s"));
         assert!(server_last_status("DECODE", 8, 2.0).contains("LAST 8 tokens · 4.0 tok/s · 2.00s"));
+    }
+
+    static LIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn consecutive_chat_turns_have_independent_live_accounting() {
+        let _test_guard = LIVE_TEST_LOCK.lock().unwrap();
+        for (new_tokens, cached, incremental, reply) in [(12, 0, 12, 4), (5, 15, 2, 0)] {
+            let (p0, d0) = (prefilled_count(), DECODED.load(Relaxed));
+            let mut live = Live::start();
+            live.prefill(new_tokens, cached, || prefilled(incremental));
+            live.streaming();
+            decoded(reply);
+            {
+                let guard = run().0.lock().unwrap();
+                let state = guard.as_ref().unwrap();
+                assert_eq!(state.active, 1);
+                assert_eq!(state.p0, p0);
+                assert_eq!(state.d0, d0);
+                assert_eq!(state.expected_prefill, new_tokens);
+                assert_eq!(state.cached_prefill, cached);
+                assert_eq!(prefilled_count() - state.p0, new_tokens);
+                assert_eq!(DECODED.load(Relaxed) - state.d0, reply);
+                assert!(state.hidden_decode);
+            }
+            drop(live);
+            assert!(run().0.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn live_status_discards_snapshots_after_streaming_and_between_turns() {
+        let _test_guard = LIVE_TEST_LOCK.lock().unwrap();
+        let snapshot = || run().0.lock().unwrap().as_ref().unwrap().clone();
+        let mut drawn = Vec::new();
+
+        let first_turn = Live::start();
+        let first_prefill = snapshot();
+        with_current_status(&first_prefill, || drawn.push("first prefill"));
+        first_turn.streaming();
+        with_current_status(&first_prefill, || drawn.push("first stream"));
+        drop(first_turn);
+        with_current_status(&first_prefill, || drawn.push("between turns"));
+
+        let second_turn = Live::start();
+        let second_prefill = snapshot();
+        with_current_status(&first_prefill, || drawn.push("stale first prefill"));
+        with_current_status(&second_prefill, || drawn.push("second prefill"));
+        second_turn.streaming();
+        with_current_status(&second_prefill, || drawn.push("second stream"));
+        drop(second_turn);
+
+        assert_eq!(drawn, ["first prefill", "second prefill"]);
+    }
+
+    #[test]
+    fn completed_speed_formats_chat_summaries_and_empty_replies() {
+        assert_eq!(
+            completed_speed("prefill", 256, Duration::from_secs_f64(8.65), ""),
+            "prefill: 29.6 tok/s, 256 tok"
+        );
+        assert_eq!(
+            completed_speed(
+                "decode",
+                64,
+                Duration::from_secs_f64(13.6),
+                ", expert hit rate 75.0%"
+            ),
+            "decode: 4.7 tok/s, 64 tok, expert hit rate 75.0%"
+        );
+        assert_eq!(
+            completed_speed("decode", 0, Duration::ZERO, ""),
+            "decode: 0.0 tok/s, 0 tok"
+        );
+        assert_eq!(
+            completed_speed("decode", 1, Duration::ZERO, ""),
+            "decode: 0.0 tok/s, 1 tok"
+        );
     }
 
     #[test]

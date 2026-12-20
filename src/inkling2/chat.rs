@@ -2,9 +2,15 @@
 //! A reply is a list of blocks, each `<|message_model|>`, a content token, the body and `<|end_message|>`; the model
 //! writes the block headers itself, so the prompt has no generation prefix.
 use super::forward::{Checkpoint, Inkling2Model};
-use crate::{chat::{Hold, Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
+use crate::{
+    chat::{Hold, Json, Msg},
+    gguf::Gguf,
+    ops::Sampler, term,
+    tokenizer::Tokenizer,
+};
 use anyhow::{Context, bail, ensure};
 use std::io::{BufRead, Write};
+use std::time::Instant;
 
 /// Runtime options for Inkling 2 `generate`, `chat`, and `serve`.
 #[derive(Clone, Debug)]
@@ -458,7 +464,7 @@ pub fn chat_image_opts(
     let stdin = std::io::stdin();
     let mut ended = true;
     loop {
-        print!("{}", crate::term::prompt());
+        print!("{}", term::prompt());
         std::io::stdout().flush()?;
         let mut line = String::new();
         if stdin.lock().read_line(&mut line)? == 0 { break; }
@@ -476,24 +482,65 @@ pub fn chat_image_opts(
             format!("{}{DONE}{USER}{TEXT}{line}{END}", if ended { "" } else { END })
         };
         let seq = prompt_seq(&tok, &text, if first_turn { images } else { None })?;
-        if m.toks.len() + seq.len() >= m.max_ctx {
+        let cached = m.toks.len();
+        if seq.len() >= m.max_ctx.saturating_sub(cached) {
             println!("context is full ({} tokens); restart the chat", m.max_ctx);
             break;
         }
-        let logits = m.prefill_embds(&seq);
+        let mut live = term::Live::start();
+        let (logits, prefill_elapsed) = live.prefill(seq.len(), cached, || m.prefill_embds(&seq));
         let left = m.max_ctx - m.toks.len();
         let mut last = Part::Text;
         let mut smp = opts.sampler.clone();
-        (_, ended) = decode_with(&mut m, &tok, logits, n.min(left), &mut smp, opts.thinking_budget, &[], |p, start, s| {
-            if start && p != last {
-                let on = crate::term::out();
-                print!("{}", match p { Part::Think if on => "\x1b[2m", Part::Think => "", _ if last == Part::Think && on => "\x1b[0m\n", _ => "\n" });
-                last = p;
-            }
-            print!("{s}");
-            std::io::stdout().flush().is_ok()
-        });
-        println!("{}", if last == Part::Think && crate::term::out() { "\x1b[0m" } else { "" });
+        let mut stream_result = Ok(());
+        let mut stdout = std::io::stdout();
+        live.streaming();
+        let decode_start = Instant::now();
+        let (count, stopped) = decode_with(
+            &mut m,
+            &tok,
+            logits,
+            n.min(left),
+            &mut smp,
+            opts.thinking_budget,
+            &[],
+            |p, start, s| {
+                let prefix = if start && p != last {
+                    let on = term::out();
+                    let prefix = match p {
+                        Part::Think if on => "\x1b[2m",
+                        Part::Think => "",
+                        _ if last == Part::Think && on => "\x1b[0m\n",
+                        _ => "\n",
+                    };
+                    last = p;
+                    prefix
+                } else {
+                    ""
+                };
+                stream_result = write!(stdout, "{prefix}{s}").and_then(|()| stdout.flush());
+                if stream_result.is_err() {
+                    // decode_with returns before counting the last token when a sink stops the stream.
+                    term::decoded(1);
+                }
+                stream_result.is_ok()
+            },
+        );
+        let decode_elapsed = decode_start.elapsed();
+        ended = stopped;
+        drop(live);
+        stream_result?;
+        let reset = if last == Part::Think && term::out() {
+            "\x1b[0m"
+        } else {
+            ""
+        };
+        writeln!(stdout, "{reset}")?;
+        term::completed_turn(
+            Some((seq.len(), prefill_elapsed)),
+            (count, decode_elapsed),
+            "",
+        );
     }
     Ok(())
 }
