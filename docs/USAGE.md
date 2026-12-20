@@ -234,6 +234,10 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   layers `N..n_layer` from host RAM through reusable VRAM staging buffers (each slot is sized to the maximum packed
   layer size assigned to it, and a single streamed layer allocates one buffer even under `async`). `async` overlaps copy-queue H2D transfers
   with GPU-side synchronization; requires fixed `--chunk`, `--parallel 1`, `--mtp 0`, and `f16` KV cache.
+  `STRATA_WEIGHT_PREFETCH=1` enables optional 1-layer lookahead on dedicated copy queues with 2 staging buffers
+  (default `0`; safely gated off on single-queue devices). When all dense layers fit within the streaming VRAM budget,
+  explicit `--resident-layers N` is preserved with a log note, while `calibrate --dense-stream` prunes avoidable
+  near-full streaming candidates automatically.
   Experimental MoE support in the main GPU engine streams common layer weights, router and shared expert weights.
   On Vulkan, all routed experts must remain resident in the GPU expert cache (partial expert caches and CPU expert
   misses are rejected); CUDA and HIP allow partial expert caches with CPU miss recovery (mapped zero-copy caches are
