@@ -38,6 +38,7 @@ const SPV: &[(&str, &[u8])] = &[
     #[cfg(feature = "cvec")]
     ("cvec_apply", include_bytes!("spv/cvec_apply.spv")),
     ("deltanet", include_bytes!("spv/deltanet.spv")),
+    ("deltanet_chunk", include_bytes!("spv/deltanet_chunk.spv")),
     ("dequant", include_bytes!("spv/dequant.spv")),
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
@@ -481,13 +482,19 @@ fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &
 impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
-        let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
+        Self::new_with_kv(device, crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode())
+    }
+    #[cfg(test)]
+    fn new_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Vk> {
+        Self::new_with_kv(device, kv_k_mode, kv_v_mode)
+    }
+    fn new_with_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Vk> {
         // ponytail: Vulkan turbo gave wrong text on Qwen3-4B (RTX 3060) and its hd 128 prefill needs 64000 B of shared
         // memory; refused until fixed, `STRATA_VK_TURBO=1` opens it for tests.
         let ready = |m: u32| m < 4 || m == 7;  // f16, q8, q4, q2 and q5
         ensure!((ready(kv_k_mode) && ready(kv_v_mode)) || std::env::var_os("STRATA_VK_TURBO").is_some(),
             "--kv turbo* is not ready on Vulkan yet; use the CUDA backend or --kv q8/q4/q5");
-        ensure!(!(crate::cuda::kv_mode() > 0 && crate::cuda::llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
+        ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
         // RADV hides VK_AMD_device_coherent_memory on RDNA4 (RX 9000) unless this driconf option is set, and without
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
         // Mesa reads the option from the environment when the device is created; other drivers ignore it.
@@ -581,8 +588,8 @@ impl Vk {
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
                 .iter().any(|k| name_up.contains(k)));
-        let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
-            && std::env::var_os("STRATA_VK_DP_OLD").is_none();
+        let rdna2 = dev_props.vendor_id == 0x1002 && !igpu
+            && ["RX 6", "W6", "GFX103", "NAVI2", "V620"].iter().any(|k| name_up.contains(k));
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
@@ -666,6 +673,8 @@ impl Vk {
         unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drv)) };
         if drv.driver_id == vk::DriverId::AMD_PROPRIETARY && smem_limit == 32768 { smem_limit = 49152; }
         if let Ok(v) = std::env::var("STRATA_VK_SMEM_LIMIT") { smem_limit = v.parse().context("STRATA_VK_SMEM_LIMIT")?; }
+        let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && smem_limit >= 33 << 10
+            && std::env::var_os("STRATA_VK_DP_OLD").is_none();
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(qf);
         let pool = unsafe { dev.create_command_pool(&pool_info, None) }?;
         let gpool = unsafe { dev.create_command_pool(&pool_info, None) }?;
@@ -685,7 +694,7 @@ impl Vk {
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
         let mm_sg = if intel && sg.min_subgroup_size <= 8 { 8 } else { 32 };  // Intel: the smallest size, as llama.cpp
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
-        let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
+        let delta_nc = if intel || rdna2 { 2 } else { 4 };  // Intel & RDNA2: 2 cuts VGPRs ~3x and doubles WGs/CU
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
@@ -2136,6 +2145,15 @@ impl Backend for Vk {
     }
     fn delta_snap_stride(&self) -> usize { crate::gpu_model::SNAP_STRIDE }
     fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, snap_stride: usize) -> anyhow::Result<()> {
+        if t >= 16 && nsnap == 0 && dk == 128 && dv % 16 == 0 && ych % 4 == 0
+            && (self.0.wave64 || self.0.request_sg) && self.0.delta_sg >= 16
+            && std::env::var_os("STRATA_VK_NO_DELTA_CHUNK").is_none()
+        {
+            return self.run("deltanet_chunk", &[], [nv, dv / 16, 1], &[
+                &y, &s, &beta, &g, &o, &dt_bias, &a,
+                &(nk as u32), &(nv as u32), &(interleave as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32),
+            ]);
+        }
         let (nc, sgs, rows) = self.delta_cfg(dk, dv)?;  // rows: state rows per workgroup / 8, as before
         let spec = self.delta_spec(snap_stride, nc, sgs, true);
         self.run("deltanet", &spec, [nv, dv.div_ceil(8 * rows), 1], &[&y, &s, &beta, &g, &o, &snap, &dt_bias, &a, &0u64, &(nk as u32), &(nv as u32),
@@ -2801,6 +2819,184 @@ mod tests {
             let expect = &idx[..k];
             let actual = &got[r * k..(r + 1) * k];
             assert_eq!(actual, expect, "row {r} mismatch");
+        }
+    }
+
+    #[test]
+    fn vulkan_attn_prefill_tile_matches_dp() {
+        let mut s = 0x9182_7364_55aa_cc11u64;
+        let next = |st: &mut u64| -> u64 { *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *st };
+        let rf = |st: &mut u64, scale: f32| (((next(st) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * scale;
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        for &kv_mode in &[0u32, 1u32, 2u32, 3u32, 7u32] {
+            let vk = match Vk::new_kv(0, kv_mode, kv_mode) { Ok(v) => v, Err(_) => return };
+            for &(hd, nh, nkv) in &[(64usize, 4usize, 2usize), (128, 8, 2), (256, 16, 2)] {
+                let (pos0, t) = (96usize, 40usize);
+                let total = pos0 + t;
+                let kvd = nkv * hd;
+                let q_vals: Vec<f32> = (0..t * nh * hd).map(|_| rf(&mut s, 0.5)).collect();
+                let k_vals: Vec<f32> = (0..total * kvd).map(|_| rf(&mut s, 0.5)).collect();
+                let v_vals: Vec<f32> = (0..total * kvd).map(|_| rf(&mut s, 0.5)).collect();
+                let qg_vals: Vec<f32> = (0..t * nh * 2 * hd).map(|_| rf(&mut s, 1.0)).collect();
+                let sink_vals: Vec<f32> = (0..nh).map(|_| rf(&mut s, 0.5)).collect();
+                let q_b = vk.alloc(q_vals.len() * 4).unwrap();
+                let k_f32 = vk.alloc(k_vals.len() * 4).unwrap();
+                let v_f32 = vk.alloc(v_vals.len() * 4).unwrap();
+                let qg_b = vk.alloc(qg_vals.len() * 4).unwrap();
+                let sink_b = vk.alloc(sink_vals.len() * 4).unwrap();
+                let step0 = vk.alloc(8).unwrap();
+                let step_t = vk.alloc(8).unwrap();
+                vk.htod(to_bytes(&q_vals), &q_b, 0).unwrap();
+                vk.htod(to_bytes(&k_vals), &k_f32, 0).unwrap();
+                vk.htod(to_bytes(&v_vals), &v_f32, 0).unwrap();
+                vk.htod(to_bytes(&qg_vals), &qg_b, 0).unwrap();
+                vk.htod(to_bytes(&sink_vals), &sink_b, 0).unwrap();
+                let s0 = [0i32, 0];
+                let st = [pos0 as i32, 0];
+                vk.htod(unsafe { std::slice::from_raw_parts(s0.as_ptr().cast::<u8>(), 8) }, &step0, 0).unwrap();
+                vk.htod(unsafe { std::slice::from_raw_parts(st.as_ptr().cast::<u8>(), 8) }, &step_t, 0).unwrap();
+                let kv_bytes = vk.kv_words(total * kvd, hd) * 2;
+                let kc_b = vk.alloc(kv_bytes).unwrap();
+                let vc_b = vk.alloc(kv_bytes).unwrap();
+                vk.kv_store(k_f32.addr(), v_f32.addr(), kc_b.addr(), vc_b.addr(), kvd, total, step0.addr(), hd).unwrap();
+                // QSA mask: 1 bit per 4 keys, mw words per query row.
+                let mw = (total / 4 + 1).div_ceil(32);
+                let mut qm_vals = vec![0u32; t * mw];
+                for qi in 0..t {
+                    for w in 0..mw {
+                        let mut bits = (next(&mut s) as u32) & 0x50A5_00FFu32;
+                        if qi % 3 == 0 { bits &= 0xFFFF_00FFu32; }
+                        qm_vals[qi * mw + w] = bits;
+                    }
+                    let last_blk = (pos0 + qi) >> 2;
+                    qm_vals[qi * mw + (last_blk >> 5)] |= 1u32 << (last_blk & 31);
+                }
+                let qm_b = vk.alloc(qm_vals.len() * 4).unwrap();
+                vk.htod(unsafe { std::slice::from_raw_parts(qm_vals.as_ptr().cast::<u8>(), qm_vals.len() * 4) }, &qm_b, 0).unwrap();
+                let scale = 1.0f32 / (hd as f32).sqrt();
+                let g = nh / nkv;
+                let hper = g.min(32);
+                let bq = 32 / hper;
+                let hgroups = g.div_ceil(hper);
+                for &(use_qm, win, use_sink, use_qg) in &[
+                    (false, 0i32, false, false),
+                    (false, 48i32, true, true),
+                    (true, 0i32, false, true),
+                ] {
+                    let qm_a = if use_qm { qm_b.addr() } else { 0u64 };
+                    let mw_a = if use_qm { mw as u32 } else { 0u32 };
+                    let sink_a = if use_sink { sink_b.addr() } else { 0u64 };
+                    let qg_a = if use_qg { qg_b.addr() } else { 0u64 };
+                    let o_ref = vk.alloc(t * nh * hd * 4).unwrap();
+                    let o_got = vk.alloc(t * nh * hd * 4).unwrap();
+                    vk.run("attn_prefill_dp", &[0, (hd / 32) as u32], [t.div_ceil(4), nh, 1],
+                        &[&q_b.addr(), &kc_b.addr(), &vc_b.addr(), &qg_a, &o_ref.addr(), &step_t.addr(), &(t as u32), &(nh as u32), &(nkv as u32), &scale, &qm_a, &mw_a, &0u32, &sink_a, &win]).unwrap();
+                    vk.run("attn_prefill_tile", &[0, hd as u32], [t.div_ceil(bq), nkv * hgroups, 1],
+                        &[&q_b.addr(), &kc_b.addr(), &vc_b.addr(), &qg_a, &o_got.addr(), &step_t.addr(), &(t as u32), &(nh as u32), &(nkv as u32), &scale, &qm_a, &mw_a,
+                          &(bq as u32), &(hper as u32), &(hgroups as u32), &0u32, &sink_a, &win]).unwrap();
+                    let r = read_f32(&vk, &o_ref, t * nh * hd);
+                    let got = read_f32(&vk, &o_got, t * nh * hd);
+                    let max_diff = r.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(max_diff <= 1e-4, "attn_prefill_tile kv={kv_mode} hd={hd} qm={use_qm} win={win} max_diff={max_diff}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_deltanet_chunk_matches_seq() {
+        let vk = match Vk::new(0) { Ok(v) => v, Err(_) => return };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        let mut s = 0x55aa_1234_9988_7766u64;
+        let next = |st: &mut u64| -> u64 { *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *st };
+        let rf = |st: &mut u64, scale: f32| (((next(st) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * scale;
+        let (nk, nv, dk, dv) = (16usize, 32usize, 128usize, 128usize);
+        let ych = 2 * nk * dk + nv * dv;
+        let scale = 1.0f32 / (dk as f32).sqrt();
+        for &(t, ilv, with_dtb, with_o) in &[
+            (16usize, false, false, true),
+            (37usize, true, true, true),
+            (64usize, false, false, false),
+        ] {
+            let mut y_vals = vec![0.0f32; t * ych];
+            for tok in 0..t {
+                for h in 0..nk {
+                    let mut nq = 0.0f32;
+                    let mut nk_sq = 0.0f32;
+                    for d in 0..dk {
+                        let qv = rf(&mut s, 1.0);
+                        let kv = rf(&mut s, 1.0);
+                        y_vals[tok * ych + h * dk + d] = qv;
+                        y_vals[tok * ych + nk * dk + h * dk + d] = kv;
+                        nq += qv * qv;
+                        nk_sq += kv * kv;
+                    }
+                    let iq = 1.0 / nq.sqrt().max(1e-6);
+                    let ik = 1.0 / nk_sq.sqrt().max(1e-6);
+                    for d in 0..dk {
+                        y_vals[tok * ych + h * dk + d] *= iq;
+                        y_vals[tok * ych + nk * dk + h * dk + d] *= ik;
+                    }
+                }
+                for i in 0..nv * dv { y_vals[tok * ych + 2 * nk * dk + i] = rf(&mut s, 0.5); }
+            }
+            let beta_vals: Vec<f32> = (0..t * nv).map(|_| if with_dtb { rf(&mut s, 2.0) } else { (next(&mut s) & 0xff) as f32 / 255.0 }).collect();
+            let g_vals: Vec<f32> = (0..t * nv).map(|_| if with_dtb { rf(&mut s, 1.0) } else { -((next(&mut s) & 0xff) as f32 / 128.0) }).collect();
+            let dtb_vals: Vec<f32> = (0..nv).map(|_| rf(&mut s, 0.5)).collect();
+            let ga_vals: Vec<f32> = (0..nv).map(|_| -0.1 - ((next(&mut s) & 0xff) as f32 / 512.0)).collect();
+            let s_init: Vec<f32> = (0..nv * dv * dk).map(|_| rf(&mut s, 0.1)).collect();
+            let y_b = vk.alloc(y_vals.len() * 4).unwrap();
+            let beta_b = vk.alloc(beta_vals.len() * 4).unwrap();
+            let g_b = vk.alloc(g_vals.len() * 4).unwrap();
+            let dtb_b = vk.alloc(dtb_vals.len() * 4).unwrap();
+            let ga_b = vk.alloc(ga_vals.len() * 4).unwrap();
+            let s_ref = vk.alloc(s_init.len() * 4).unwrap();
+            let s_got = vk.alloc(s_init.len() * 4).unwrap();
+            let o_ref = vk.alloc(t * nv * dv * 4).unwrap();
+            let o_got = vk.alloc(t * nv * dv * 4).unwrap();
+            vk.htod(to_bytes(&y_vals), &y_b, 0).unwrap();
+            vk.htod(to_bytes(&beta_vals), &beta_b, 0).unwrap();
+            vk.htod(to_bytes(&g_vals), &g_b, 0).unwrap();
+            vk.htod(to_bytes(&dtb_vals), &dtb_b, 0).unwrap();
+            vk.htod(to_bytes(&ga_vals), &ga_b, 0).unwrap();
+            vk.htod(to_bytes(&s_init), &s_ref, 0).unwrap();
+            vk.htod(to_bytes(&s_init), &s_got, 0).unwrap();
+            let dtb_a = if with_dtb { dtb_b.addr() } else { 0u64 };
+            let ga_a = if with_dtb { ga_b.addr() } else { 0u64 };
+            let or_a = if with_o { o_ref.addr() } else { 0u64 };
+            let og_a = if with_o { o_got.addr() } else { 0u64 };
+            let (nc, sgs, rows) = vk.delta_cfg(dk, dv).unwrap();
+            let spec = vk.delta_spec(1, nc, sgs, true);
+            vk.run("deltanet", &spec, [nv, dv.div_ceil(8 * rows), 1], &[
+                &y_b.addr(), &s_ref.addr(), &beta_b.addr(), &g_b.addr(), &or_a, &0u64, &dtb_a, &ga_a, &0u64,
+                &(nk as u32), &(nv as u32), &(ilv as u32), &(dk as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32), &0u32,
+            ]).unwrap();
+            vk.run("deltanet_chunk", &[], [nv, dv / 16, 1], &[
+                &y_b.addr(), &s_got.addr(), &beta_b.addr(), &g_b.addr(), &og_a, &dtb_a, &ga_a,
+                &(nk as u32), &(nv as u32), &(ilv as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32),
+            ]).unwrap();
+            let sr = read_f32(&vk, &s_ref, s_init.len());
+            let sg = read_f32(&vk, &s_got, s_init.len());
+            let s_diff = sr.iter().zip(&sg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(s_diff <= 1e-4, "deltanet_chunk state mismatch t={t} ilv={ilv} dtb={with_dtb} max_diff={s_diff}");
+            if with_o {
+                let or = read_f32(&vk, &o_ref, t * nv * dv);
+                let og = read_f32(&vk, &o_got, t * nv * dv);
+                let o_diff = or.iter().zip(&og).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(o_diff <= 1e-4, "deltanet_chunk out mismatch t={t} ilv={ilv} dtb={with_dtb} max_diff={o_diff}");
+            }
         }
     }
 }
