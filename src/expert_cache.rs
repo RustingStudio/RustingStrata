@@ -1208,14 +1208,14 @@ pub(crate) mod tests {
             let mut table = vec![-1; n];
             for e in 0..k { table[e] = e as i32; }
             ls[il] = Some(LayerExperts { pool: p, mats, table, table_dev: Buf::new(0, 4 * n, ()), host: None });
-            let owner = (0..k).map(|e| (il, e)).collect();
+            let owner = (0..k).map(|e| Some((il, e))).collect();
             pools.push(Pool { buf: Buf::new(at, k * stride, ()), slot_bytes: stride, owner, home: k });
             at += (k * stride) as u64;
         }
         let nl = m.cfg.n_layer;
         ExpertCache { pools, specs: vec![], margin: 0, full: (0, 0), layers: ls, n_expert: n, evict: None,
             counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], steady: 1.0, profile: None,
-            recorded: false, swaps: 0, mapped: false, arena: true }
+            recorded: false, swaps: 0, mapped: false, mapped_ranges: vec![], arena: true, poisoned: false }
     }
 
     /// A decode step while the buffer was grown swapped a parked expert in for a resident one, its pool had one host
@@ -1239,9 +1239,9 @@ pub(crate) mod tests {
             // A decode swap (`swap`): a parked expert of pool 1 takes slot 0 from a resident one, and `place` uses up
             // its host copy.
             let e = (0..8).find(|&e| !c.resident(1, e)).unwrap();
-            let (oil, oe) = c.pools[1].owner[0];
+            let (oil, oe) = c.pools[1].owner[0].unwrap();
             c.layers[oil].as_mut().unwrap().table[oe] = -1;
-            c.pools[1].owner[0] = (1, e);
+            c.pools[1].owner[0] = Some((1, e));
             c.layers[1].as_mut().unwrap().table[e] = 0;
             let ev = c.evict.as_mut().unwrap();
             if let Some((o, len)) = ev.at.remove(&(1, e)) { ev.give(o, len); }
@@ -1249,7 +1249,8 @@ pub(crate) mod tests {
             for (p, pool) in c.pools.iter().enumerate() {
                 assert_eq!(pool.owner.len(), pool.home, "shrink {round}: pool {p} is back at its load size");
                 assert_eq!(pool.buf.len(), pool.home * stride, "shrink {round}: pool {p} spans its slots");
-                for (s, &(il, e)) in pool.owner.iter().enumerate() {
+                for (s, &entry) in pool.owner.iter().enumerate() {
+                    let (il, e) = entry.unwrap();
                     assert_eq!(c.slot(il, e), s as i32, "shrink {round}: table of ({il}, {e})");
                 }
             }
