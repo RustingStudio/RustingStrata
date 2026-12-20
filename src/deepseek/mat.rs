@@ -1208,16 +1208,25 @@ pub(crate) mod dev {
         /// first value; the caller keeps it until the results are read): one allocation for the chunk, because an
         /// allocation a matrix costs Vulkan over a millisecond each.
         pub(crate) fn weights(&self, p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<u64>)> {
-            let pad = |m: &Mat| m.data.len().next_multiple_of(64);
-            let all = || sides.iter().flat_map(|s| s.iter());
-            let n: usize = all().filter(|m| m.gpu == Some(STAGED)).map(pad).sum();
+            let n = Self::stage_bytes(sides);
             let b = if n == 0 { Buf::new(0, 0, ()) } else { p.be.alloc(n).ok()? };
-            let mut off = 0;
-            let ptrs = all().map(|m| Some(match m.gpu? {
-                STAGED => { p.be.htod(m.data, &b, off).ok()?; off += pad(m); b.addr() + (off - pad(m)) as u64 }
-                t => self.tensor(t).ptr,
-            })).collect::<Option<Vec<_>>>()?;
+            let ptrs = self.stage_weights(p, sides, &b, 0)?;
             Some((b, ptrs))
+        }
+        fn stage_bytes(sides: &[&[Mat]]) -> usize {
+            sides.iter().flat_map(|s| s.iter()).filter(|m| m.gpu == Some(STAGED))
+                .map(|m| m.data.len().next_multiple_of(64)).sum()
+        }
+        fn stage_weights(&self, p: &Part, sides: &[&[Mat]], b: &Buf, mut off: usize) -> Option<Vec<u64>> {
+            sides.iter().flat_map(|s| s.iter()).map(|m| Some(match m.gpu? {
+                STAGED => {
+                    let ptr = b.addr() + off as u64;
+                    p.be.htod(m.data, b, off).ok()?;
+                    off += m.data.len().next_multiple_of(64);
+                    ptr
+                }
+                t => self.tensor(t).ptr,
+            })).collect()
         }
         /// Inkling's routed experts of one token in one round trip: `gus[i]` x (n gates, then n ups), the activation
         /// on the device (`Backend::situ`, the gate and up rows of expert i times `gs[i]`), then `downs[i]` of that.
@@ -1556,7 +1565,11 @@ pub(crate) mod dev {
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
             let (n, nt, np) = (ups.len(), x.len() / ups[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
             let sides = [ups, downs];
-            let (owned, ptrs) = self.weights(p, &sides)?;
+            // Keep the staging area after the output rows. The synchronous readback
+            // below finishes both GEMMs before the next group reuses this scratch.
+            let need = 4 * (nt * nl + np * (nf + nl));
+            let (b, off) = sections(p, &[need.next_multiple_of(64), Self::stage_bytes(&sides)])?;
+            let ptrs = self.stage_weights(p, &sides, &b, off[1])?;
             // GEMM tiles [weights, first pair | pairs << 32] of the ups, then of the downs.
             let (mut tiles, mut xrow) = (vec![], vec![]);
             let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
@@ -1582,19 +1595,18 @@ pub(crate) mod dev {
             if np == 0 || ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
             let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
             let xd = xb.as_ref().unwrap_or(&p.x);
-            // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
-            // The part's scratch (an allocation a call costs Vulkan about 0.6 ms), cleared for the region this call uses
-            // on the device: a host buffer of zeros cost ~5.6 GB of PCIe traffic per prompt chunk.
-            let need = 4 * (nt * nl + np * (nf + nl));
-            let (b, _) = sections(p, &[need])?;
-            p.be.memset(&Buf::new(b.addr(), need, b.clone())).ok()?;
+            // Only the combine adds to old values. Both GEMMs overwrite every pair.
+            p.be.memset(&Buf::new(b.addr(), 4 * nt * nl, b.clone())).ok()?;
             let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
             let (act, down) = (nt * nl, nt * nl + np * nf);
             p.be.put(x, xd, 0).ok()?;
-            p.be.put(&tiles, &p.y, 0).ok()?;
-            p.be.put(&xrow, &p.y, ints).ok()?;
-            p.be.put(&wts, &p.y, ints + np).ok()?;
-            p.be.put(&inv, &p.y, ints + np + nt * k).ok()?;
+            // One copy for the two tile lists, input row indices, weights and inverse map.
+            let mut meta = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
+            meta.extend_from_slice(bytes_of(&tiles));
+            meta.extend_from_slice(bytes_of(&xrow));
+            meta.extend_from_slice(bytes_of(&wts));
+            meta.extend_from_slice(bytes_of(&inv));
+            p.be.htod(&meta, &p.y, 0).ok()?;
             let t1 = std::time::Instant::now();
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
             p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
@@ -1608,7 +1620,6 @@ pub(crate) mod dev {
             RELU2_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             RELU2_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            drop(owned);
             Some(y)
         }
         /// Device copy of one NemoChonk recurrent layer's state and small weights (`nemo_gdp_step`), on the first GPU.
@@ -1779,6 +1790,9 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_attn_chunk(&self, q: &[f32], kc: &[f32], vc: &[f32], p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
+            // CUDA currently uses host attention. Avoid uploading Q and the full
+            // prefix K/V only to hit the unsupported backend method.
+            if p.be.name() == "cuda" { return None; }
             let n = p0 + nt;
             if nt == 0 || nh == 0 || hd == 0 || n > 2048 || hd > 256 || q.len() != nt * nh * hd
                 || kc.len() < n * hd || vc.len() < n * hd { return None; }

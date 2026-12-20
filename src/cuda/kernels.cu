@@ -3213,6 +3213,16 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
     }
 }
 
+// NemoChonk's shared and routed experts. Keep the intermediate on the device.
+extern "C" __global__ void nemo_relu_sqr(float* x, int n, float lim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    if (lim > 0.0f) v = lim * tanhf(v / lim);
+    v = fmaxf(v, 0.0f);
+    x[i] = v * v;
+}
+
 extern "C" __global__ void add(float* x, const float* y, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];

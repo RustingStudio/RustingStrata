@@ -176,3 +176,21 @@ fn nemo_gdp_chunk_matches_host() {
         assert!(rel(&gc, &hc) < 1e-6, "chunk of {nt}: conv state rel err {:e}", rel(&gc, &hc));
     }
 }
+
+#[test]
+fn nemo_relu_sqr_matches_host_with_partial_block() {
+    let mut seed = 63;
+    let input = rand(1031, &mut seed, 80.0);
+    for (name, gpu) in common::backends_except(&["hip"]) {
+        for lim in [0.0f32, 16.0] {
+            let buf = common::up(&*gpu, &input);
+            gpu.relu_sqr(buf.addr(), input.len(), lim).unwrap();
+            let got = gpu.get::<f32>(&buf, 0, input.len()).unwrap();
+            for (&x, y) in input.iter().zip(got) {
+                let v = if lim > 0.0 { lim * (x / lim).tanh() } else { x };
+                let expected = v.max(0.0).powi(2);
+                assert!((y - expected).abs() <= 2e-6 * expected.max(1.0), "{name} {x} {y} {expected}");
+            }
+        }
+    }
+}

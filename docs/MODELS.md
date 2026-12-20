@@ -22,7 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, tool calls |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan and CUDA tested, HIP untested | sampling | text only, tool calls |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -189,6 +189,7 @@ the CPU. CUDA and HIP have no MXFP4 kernels and stop at load with that message; 
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
+rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
 - Text only: there is no vision and no MTP head; a request with images is refused.
@@ -213,13 +214,18 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
   every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
   an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
   cache and the thinking.
-- Vulkan was run; CUDA and HIP were not.
+- The UD-IQ2_XXS GGUF was tested on an RTX 3060 with CUDA and Vulkan. HIP remains untested.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
   matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and
   Vulkan only (CUDA and HIP have no MXFP8 kernels); `STRATA_NEMO_NOFP8=1` turns it off.
 
-How it runs on the GPU:
+On CUDA, `STRATA_NEMO_CUDA_MOE=1` runs the clamped squared ReLU between the expert projections on the GPU.
+It also enables grouped GPU experts for prompt chunks. GPU rounding can change the selected tokens.
+The default keeps the original routing and activation behavior and skips unsupported GPU work.
+The recurrent state and attention stay on the host on CUDA.
+
+### Vulkan execution
 
 - A prompt chunk (48 tokens or more, 1024 by default) runs on the GPU except for the routing and the streams. A
   recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the
@@ -239,7 +245,8 @@ How it runs on the GPU:
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
 | `STRATA_NEMO_CHUNK` | `1024` | Prompt chunk in tokens |
-| `STRATA_NEMO_GPU_MOE_MIN` | `48` | Chunks of at least this many tokens run their experts on the GPU |
+| `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
+| `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
 | `STRATA_NEMO_NODEV` | unset | `1` keeps the streams and the attention on the host (the recurrent layers stay on the GPU) |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |

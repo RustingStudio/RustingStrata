@@ -71,6 +71,9 @@ pub struct NemoModel<'a> {
     kv: Vec<Kv>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    /// CUDA can keep the squared activation between GEMMs on device, with different
+    /// rounding from the old host path. Choose once when loading the model.
+    device_moe: bool,
     /// Device copies of the recurrent layers (`Dev::nemo_gdp_new`), None for an attention layer; empty when a decode
     /// token cannot run them on the GPU (no GPU, or a matrix is not in VRAM).
     gdev: Vec<Option<crate::deepseek::mat::dev::NemoGdp>>,
@@ -291,6 +294,9 @@ impl<'a> NemoModel<'a> {
             cfg,
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            device_moe: crate::deepseek::mat::dev_info().is_some_and(|(backend, ..)| {
+                backend != "cuda" || std::env::var("STRATA_NEMO_CUDA_MOE").as_deref() == Ok("1")
+            }),
             gdev: vec![],
             on_device: false,
             ndev: None,
@@ -1014,7 +1020,9 @@ impl<'a> NemoModel<'a> {
                 let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
                 let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
                 let t_r2 = std::time::Instant::now();
-                let got = crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP);
+                let got = if self.device_moe {
+                    crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
+                } else { None };
                 R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 match got {
                     Some(y) => {
@@ -1097,7 +1105,7 @@ impl<'a> NemoModel<'a> {
         // is the only other one. A prompt chunk (no dump) does the same for the whole chunk (`nemo_moe_chunk_in`).
         // `STRATA_NEMO_NOFUSE=1` keeps the separate trips.
         let flat = |v: &[Vec<f32>]| v.iter().flat_map(|r| r.iter().copied()).collect::<Vec<f32>>();
-        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
+        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if self.device_moe && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
             let dev = || crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap());
             if nt == 1 && nt < gpu_moe_min() {
                 dev().and_then(|d| d.nemo_moe_in(gate_inp, lat_down, up_sh, down_sh, &routed[0], &curs[0], RELU_CLAMP))
