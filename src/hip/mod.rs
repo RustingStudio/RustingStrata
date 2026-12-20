@@ -1797,6 +1797,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn nemo_attn_sel(&self, q: u64, kc: u64, vc: u64, sel: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, topk: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(topk <= 2048 && hd <= 256, "nemo_attn_sel: topk {topk} or head dim {hd} are over the kernel's limits");
+        launch!(self, "nemo_attn_sel", cfg((nh as u32, nt as u32), 256, 0), q, kc, vc, sel, o, p0 as i32, nh as i32, hd as i32, topk as i32, scale);
+        Ok(())
+    }
+
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
         launch!(self, "swiglu_q", cfg((n.div_ceil(256) as u32, rows as u32), 32, 0), g, u, n as i32, xq);
         Ok(xq)

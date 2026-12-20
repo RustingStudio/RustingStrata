@@ -1841,6 +1841,69 @@ pub(crate) mod dev {
             trip();
             p.be.get(sc.as_ref()?, qo, qo).ok()
         }
+        /// NemoChonk attention of a chunk past the indexer's `top_k`: score every visible key on the card
+        /// (`idx_score`, head dim 128), pick each query's top-k on the host in the CPU path's order, then run the
+        /// gather attention on the card. Returns the [nt][nh * hd] rows; None when a step is unavailable or does
+        /// not fit, and the caller falls back to the CPU path.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_sel_attn(&self, ik: &[f32], iq: &[f32], iw: &[f32], q: &[f32], kc: &[f32], vc: &[f32], p0: usize, nt: usize, nh: usize, hd: usize, ih: usize, id: usize, topk: usize, scale: f32) -> Option<Vec<f32>> {
+            let p = self.parts.first()?;
+            let nk = ik.len() / id;
+            if nt == 0 || nh == 0 || hd == 0 || ih == 0 || topk == 0 || topk > 2048 || nk < p0 + nt
+                || q.len() != nt * nh * hd || iq.len() != nt * ih * id || iw.len() != nt * ih
+                || kc.len() < nk * hd || vc.len() < nk * hd { SELATT_FAIL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); return None; }
+            let scores = match self.nemo_sel_scores(p, ik, iq, iw, nt, nk, ih, id) { Some(s) => s, None => { SELATT_FAIL[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); return None; } };
+            // The selection on the host: score descending, then index ascending -- the CPU path's comparator. A
+            // query that sees no more than `topk` keys attends all of them, an identity row.
+            let mut sel = vec![0i32; nt * topk];
+            for t in 0..nt {
+                let valid = p0 + t + 1;
+                let row = &mut sel[t * topk..];
+                if valid <= topk {
+                    for (j, d) in row.iter_mut().enumerate() { *d = j as i32; }
+                } else {
+                    let mut scored: Vec<(f32, u32)> = (0..valid).map(|j| (scores[t * nk + j], j as u32)).collect();
+                    scored.select_nth_unstable_by(topk - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    scored.truncate(topk);
+                    let mut keys: Vec<u32> = scored.into_iter().map(|s| s.1).collect();
+                    keys.sort_unstable();
+                    for (d, &k) in row.iter_mut().zip(&keys) { *d = k as i32; }
+                }
+            }
+            match self.nemo_sel_gather(p, q, kc, vc, &sel, nk, p0, nt, nh, hd, topk, scale) { Some(a) => Some(a), None => { SELATT_FAIL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); None } }
+        }
+        /// The indexer scores [t][key] of `nt` queries over the `nk` keys: one upload of queries, weights and keys,
+        /// one readback. The kernel skips the blocks no query of its row can see, so entries past a query's causal
+        /// range hold garbage; callers read only `0..valid`.
+        #[allow(clippy::too_many_arguments)]
+        fn nemo_sel_scores(&self, p: &Part, ik: &[f32], iq: &[f32], iw: &[f32], nt: usize, nk: usize, ih: usize, id: usize) -> Option<Vec<f32>> {
+            let (b, o) = sections(p, &[4 * iq.len(), 4 * iw.len(), 4 * ik.len(), 4 * nt * nk])?;
+            p.be.put(iq, &b, 0).ok()?;
+            p.be.put(iw, &b, o[1] / 4).ok()?;
+            p.be.put(ik, &b, o[2] / 4).ok()?;
+            let at = |i: usize| b.addr() + o[i] as u64;
+            p.be.idx_score(at(0), at(1), at(2), at(3), nt, nk, ih, id).ok()?;
+            trip();
+            p.be.get(&b, o[3] / 4, nt * nk).ok()
+        }
+        /// The gather attention over the selection rows: [q][o][kc][vc][sel] in the shared scratch, one upload, one
+        /// launch, one readback of the [nt][nh * hd] rows.
+        #[allow(clippy::too_many_arguments)]
+        fn nemo_sel_gather(&self, p: &Part, q: &[f32], kc: &[f32], vc: &[f32], sel: &[i32], nk: usize, p0: usize, nt: usize, nh: usize, hd: usize, topk: usize, scale: f32) -> Option<Vec<f32>> {
+            let qo = nt * nh * hd;
+            let total = 2 * qo + 2 * nk * hd + sel.len();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let (qa, oa, ka, va, sa) = (base, base + 4 * qo as u64, base + 8 * qo as u64, base + 4 * (2 * qo + nk * hd) as u64, base + 4 * (2 * qo + 2 * nk * hd) as u64);
+            p.be.put(q, sc.as_ref()?, 0).ok()?;
+            p.be.put(&kc[..nk * hd], sc.as_ref()?, 2 * qo).ok()?;
+            p.be.put(&vc[..nk * hd], sc.as_ref()?, 2 * qo + nk * hd).ok()?;
+            p.be.put(sel, sc.as_ref()?, 2 * qo + 2 * nk * hd).ok()?;
+            p.be.nemo_attn_sel(qa, ka, va, sa, oa, p0, nt, nh, hd, topk, scale).ok()?;
+            trip();
+            p.be.get(sc.as_ref()?, qo, qo).ok()
+        }
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on
         /// another GPU, or the chunk does not fit the scratch buffers.
@@ -2402,6 +2465,8 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 /// `relu2_chunk` bail-outs since the last PROF print, by guard: part/scale, weight staging, y capacity, xb, sections.
 pub static RELU2_FAIL: [std::sync::atomic::AtomicU64; 5] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// `nemo_sel_attn` bail-outs since the last PROF print, by step: shape guard, scoring, gather.
+pub static SELATT_FAIL: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];

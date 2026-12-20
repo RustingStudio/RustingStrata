@@ -3379,6 +3379,47 @@ extern "C" __global__ void nemo_attn_chunk(const float* q, const float* kc, cons
     }
 }
 
+// NemoChonk attention of a chunk past the indexer's `top_k`: query t attends only the keys of its selection row
+// `sel` (int32, row t at `t * topk`), a count of n = min(p0 + t + 1, topk) -- rows with p0 + t + 1 <= topk list
+// their own positions, so boundary chunks take the same kernel. Otherwise as `nemo_attn_chunk`: one block per head
+// of one query, the scores in shared memory, the gathered K/V rows read once per head.
+extern "C" __global__ void nemo_attn_sel(const float* q, const float* kc, const float* vc, const int* sel, float* o,
+                                          int p0, int nh, int hd, int topk, float scale) {
+    __shared__ float sc[2048];
+    __shared__ float red[32];
+    int h = blockIdx.x, t = blockIdx.y, n = min(p0 + t + 1, topk);
+    size_t qa = ((size_t)t * nh + h) * hd;
+    const int* srow = sel + (size_t)t * topk;
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    // Scores: a warp takes every nw-th selected key, its lanes the head's elements.
+    for (int j = warp; j < n; j += nw) {
+        size_t k = (size_t)srow[j] * hd;
+        float s = 0.0f;
+        for (int e = lane; e < hd; e += 32) s += q[qa + e] * kc[k + e];
+        s = warp_sum(s);
+        if (lane == 0) sc[j] = s * scale;
+    }
+    __syncthreads();
+    float m = -3.0e38f;
+    for (int j = tid; j < n; j += blockDim.x) m = fmaxf(m, sc[j]);
+    m = warp_max(m);
+    __syncthreads();
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    for (int i = 0; i < nw; i++) m = fmaxf(m, red[i]);
+    float z = 0.0f;
+    for (int j = tid; j < n; j += blockDim.x) { float e = expf(sc[j] - m); sc[j] = e; z += e; }
+    z = block_sum(z);
+    __syncthreads();
+    for (int j = tid; j < n; j += blockDim.x) sc[j] /= z;
+    __syncthreads();
+    for (int d = tid; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < n; j++) acc += sc[j] * vc[(size_t)srow[j] * hd + d];
+        o[qa + d] = acc;
+    }
+}
+
 // NemoChonk recurrent layer, one token: gates, three Householder updates of the delta-net state, the read, the output
 // gate and the per-head RMS norm. Workgroup = one head (64 threads); invocation j = state row j of that head (dk
 // floats). `mixed` is the conv output of one token: q [h * dk], k [r * h * dk] (update-major), v [r * h * dv]. q and

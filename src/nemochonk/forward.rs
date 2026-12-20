@@ -696,6 +696,7 @@ impl<'a> NemoModel<'a> {
             { let t = &crate::deepseek::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
             { let f = &crate::deepseek::mat::RELU2_FAIL; eprintln!("  relu2 fails: part/scale {}, weights {}, y-cap {}, xb {}, sections {}", f[0].swap(0, Relaxed), f[1].swap(0, Relaxed), f[2].swap(0, Relaxed), f[3].swap(0, Relaxed), f[4].swap(0, Relaxed)); }
             eprintln!("  recurrent cores {:.1} ms, attention {:.1} ms, experts in VRAM {} of {}, admitted {}", CORE_NS.swap(0, Relaxed) as f64 / 1e6, ATT_NS.swap(0, Relaxed) as f64 / 1e6, HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
+            { let f = &crate::deepseek::mat::SELATT_FAIL; eprintln!("  selatt fails: shape {}, scores {}, gather {}", f[0].swap(0, Relaxed), f[1].swap(0, Relaxed), f[2].swap(0, Relaxed)); }
             if let Some(d) = crate::deepseek::mat::dev::get() {
                 let (free, tracked, budget, n_ex, ex) = d.lock().unwrap().vram_ledger();
                 eprintln!("  vram: {} MiB free, {} of {} MiB tracked, {} expert tensors {} MiB", free >> 20, tracked >> 20, budget >> 20, n_ex, ex >> 20);
@@ -906,6 +907,19 @@ impl<'a> NemoModel<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
         let t_core = std::time::Instant::now();
+        // Past the indexer's `top_k` the queries attend their selected keys: the scores and the gather attention on
+        // the card, the selection on the host. A step that does not fit leaves `dev_att` None and the CPU path runs.
+        // One query -- a host-path decode token -- keeps the CPU path: uploading the caches for a single row costs
+        // more than the whole scan.
+        let check_selatt = std::env::var_os("STRATA_NEMO_CHECK_SELATT").is_some();
+        let dev_att = if sel_on && nt > 1 && !self.dumping() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none() {
+            crate::deepseek::mat::dev::get().and_then(|d| d.lock().unwrap().nemo_sel_attn(ic, &iq, &iw, &qp, &kv.k, &kv.v, p0, nt, nh, hd, ih, id, cfg.idx_top_k, scale))
+        } else { None };
+        if let Some(a) = &dev_att && !check_selatt {
+            ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            let y = matvec_rows(o, &a.chunks_exact(nh * hd).collect::<Vec<_>>());
+            return y.chunks_exact(o.rows).map(|c| c.to_vec()).collect();
+        }
         // The keys each query attends, ascending (None: all that precede it).
         let picks: Vec<Option<Vec<u32>>> = (0..nt).map(|t| {
             let valid = p0 + t + 1;
@@ -983,6 +997,18 @@ impl<'a> NemoModel<'a> {
             });
         });
         ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if check_selatt && let Some(a) = &dev_att {
+            // Validation mode: the CPU path ran on the same state; report how far the card's attention is from it.
+            let (mut max, mut over) = (0f32, 0usize);
+            for (x, y) in att.iter().zip(a.iter()) {
+                let d = (x - y).abs();
+                if d > max { max = d; }
+                if d > 1e-4 { over += 1; }
+            }
+            eprintln!("CHECK_SELATT layer {il} p0 {p0}: max |device - cpu| {max:.3e}, {over} of {} over 1e-4", att.len());
+            let y = matvec_rows(o, &a.chunks_exact(nh * hd).collect::<Vec<_>>());
+            return y.chunks_exact(o.rows).map(|c| c.to_vec()).collect();
+        }
         let y = matvec_rows(o, &att.chunks_exact(nh * hd).collect::<Vec<_>>());
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
     }
