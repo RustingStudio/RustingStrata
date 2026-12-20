@@ -8833,6 +8833,176 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
     }
 }
 
+#if STRATA_HIP
+// A pair of signed q8 bytes (low byte first, the cache's even-then-odd order) times one block scale, as two f16
+// values: q * d rounded once to f16, which is ldkv's M == 1 result.
+__device__ __forceinline__ u32 q8_h2(u32 x, float s) {
+    return (u32)f2h((float)(signed char)(x & 0xffu) * s) | ((u32)f2h((float)(signed char)((x >> 8) & 0xffu) * s) << 16);
+}
+// `attn_prefill_gather` on the WMMA matrix cores (HIP gfx12, opt-in with STRATA_QSA_GATHER_WMMA=1; the design of hipfire's
+// indexed_attention_gathered_wmma_f16_gfx1201, Apache-2.0). f16 or q8 K and V caches (K_MODE/V_MODE 0/1, any mix), hd
+// 256, G = nh / nkv <= 16 only; the launcher keeps everything else on the scalar kernel. Same grid (T, nkv), block 128
+// (4 waves). The G query heads are the 16 rows of the WMMA M side (zero rows past G). Per tile of TK = 64 selected cells:
+//   S: wave w takes cells 16 w .. +16: S[head][cell] = Q K^T, Q as f16 fragments in registers, K rows straight from the
+//      cache (one lane a cell; a q8 row dequantized to f16 fragments in registers before the WMMA), 16 WMMA over hd;
+//      scaled and written to shared memory (-inf past the list's end).
+//   softmax: 8 lanes a head, fp32 online softmax (running max and sum in registers); P goes to shared memory as f16.
+//   O += P V: the tile's V rows are staged through shared memory ([cell][hd + 8]) as f16 (a q8 row dequantized while
+//      staged) and read as the transposed B operand; wave w owns dims 64 w .. +64 (4 accumulator tiles). Products are
+//      f16, sums f32; the sum of the weights is f32.
+extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather_wmma(const float* q, const u16* kc, const u16* vc,
+                                                                          const float* qg, float* out, const int* step, int T,
+                                                                          int nh, int nkv, float scale, const int* sel, int sst) {
+#if GEMM_WMMA && K_MODE <= 1 && V_MODE <= 1
+    constexpr int hd = 256, TK = 64, VS = hd + 8, PP = TK + 8, SS = TK + 1;
+    constexpr int KB = hd + hd / 16;            // bytes of a q8 cache row (256 int8 + eight f16 block scales)
+    __shared__ __align__(16) u16 vs[TK * VS];   // the tile's V rows
+    __shared__ __align__(16) u16 ps[16 * PP];   // P, 16 heads x TK cells, f16
+    __shared__ float ss[16 * SS];               // scaled scores
+    __shared__ float al[16], sl[16];            // rescale of the tile, final sums
+    const float ninf = __int_as_float(0xff800000);
+    const int qi = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15;
+    const int w0 = STRATA_WMMA_K0(lane), G = nh / nkv;
+    const int* s = sel + (size_t)qi * sst;
+    int n = s[0];
+    const bool dense = n < 0;
+    if (dense) n = step[0] + qi + 1;
+    strata_hip::strata_hk qa[16];
+    {
+        const float* qp = q + (size_t)qi * nh * hd + (size_t)(kvh * G + l16) * hd + w0;
+#pragma unroll
+        for (int k = 0; k < 16; k++)
+#pragma unroll
+            for (int e = 0; e < STRATA_WMMA_K; e++) qa[k][e] = (_Float16)(l16 < G ? qp[16 * k + e] : 0.0f);
+    }
+    strata_hip::strata_f8 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[j][i] = 0.0f;
+    const int h = tid >> 3, sub = tid & 7;
+    float m = ninf, l = 0.0f;
+    for (int c0 = 0; c0 < n; c0 += TK) {
+        __syncthreads();
+        if constexpr (V_MODE == 0) {
+            for (int i = tid; i < TK * 32; i += 128) {
+                const int r = i >> 5, c = i & 31, t = c0 + r;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (t < n) v = *(const uint4*)(vc + ((size_t)(dense ? t : s[1 + t]) * nkv + kvh) * hd + 8 * c);
+                *(uint4*)(vs + r * VS + 8 * c) = v;
+            }
+        } else {
+            // Two threads a q8 row, four 32-value blocks each: read the block's bytes and scale, write the f16 values.
+            const int r = tid >> 1, b0 = (tid & 1) * (hd / 64), t = c0 + r;
+            const u16* dst = vs + r * VS + 32 * b0;
+            if (t < n) {
+                const unsigned char* row = (const unsigned char*)(vc + ((size_t)(dense ? t : s[1 + t]) * nkv + kvh) * (KB / 2));
+#pragma unroll
+                for (int b = 0; b < hd / 64; b++) {
+                    const float sc = h2f(*(const u16*)(row + hd + 2 * (b0 + b)));
+                    const unsigned char* src = row + 32 * (b0 + b);
+                    u32* out = (u32*)(dst + 32 * b);
+#pragma unroll
+                    for (int u = 0; u < 4; u++) {
+                        // 8-byte loads: a q8 row is 136 B, so a row starts 8- but not 16-byte aligned.
+                        const uint2 x = *(const uint2*)(src + 8 * u);
+                        out[4 * u] = q8_h2(x.x, sc);
+                        out[4 * u + 1] = q8_h2(x.x >> 16, sc);
+                        out[4 * u + 2] = q8_h2(x.y, sc);
+                        out[4 * u + 3] = q8_h2(x.y >> 16, sc);
+                    }
+                }
+            } else {
+                for (int u = 0; u < 32 * hd / 64 / 8; u++) *(uint4*)(dst + 8 * u) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        {
+            const int t = c0 + 16 * w + l16;
+            const bool ok = t < n;
+            const size_t row = (size_t)(ok ? (dense ? t : s[1 + t]) : 0) * nkv + kvh;
+            if constexpr (K_MODE == 0) {
+                const u16* kr = kc + row * hd + w0;
+                strata_hip::strata_f8 c;
+#pragma unroll
+                for (int i = 0; i < 8; i++) c[i] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 16; k++) c = strata_hip::strata_wmma(qa[k], strata_hip::strata_ld_wmma(kr + 16 * k), c);
+#pragma unroll
+                for (int i = 0; i < 8; i++) ss[STRATA_WMMA_ROW(lane, i) * SS + 16 * w + l16] = ok ? c[i] * scale : ninf;
+            } else {
+                // A q8 K row: the f16 fragments are dequantized from the row's 128 bytes + 8 scales into registers.
+                const unsigned char* row8 = (const unsigned char*)(kc + row * (KB / 2));
+                strata_hip::strata_f8 c;
+#pragma unroll
+                for (int i = 0; i < 8; i++) c[i] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 16; k++) {
+                    // The fragment's STRATA_WMMA_K dims start at 16 k + w0 (8- or 16-aligned), inside one 32-value block.
+                    const int d0 = 16 * k + w0;
+                    const float sc = h2f(*(const u16*)(row8 + hd + 2 * (d0 >> 5)));
+                    unsigned w4[STRATA_WMMA_K / 4];
+#pragma unroll
+                    for (int i = 0; i < STRATA_WMMA_K / 4; i++) w4[i] = *(const unsigned*)(row8 + d0 + 4 * i);
+                    strata_hip::strata_hk kb;
+#pragma unroll
+                    for (int i = 0; i < STRATA_WMMA_K / 4; i++)
+#pragma unroll
+                        for (int b = 0; b < 4; b++)
+                            kb[4 * i + b] = (_Float16)((float)(signed char)((w4[i] >> (8 * b)) & 0xffu) * sc);
+                    c = strata_hip::strata_wmma(qa[k], kb, c);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; i++) ss[STRATA_WMMA_ROW(lane, i) * SS + 16 * w + l16] = ok ? c[i] * scale : ninf;
+            }
+        }
+        __syncthreads();
+        {
+            float x[8], mx = ninf;
+#pragma unroll
+            for (int j = 0; j < 8; j++) { x[j] = ss[h * SS + sub * 8 + j]; mx = fmaxf(mx, x[j]); }
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            const float mn = fmaxf(m, mx), a = m == ninf ? 0.0f : expf(m - mn);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) { float p = expf(x[j] - mn); sum += p; ps[h * PP + sub * 8 + j] = f2h(p); }
+            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+            l = l * a + sum;
+            m = mn;
+            if (sub == 0) al[h] = a;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float a = al[STRATA_WMMA_ROW(lane, i)];
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j][i] *= a;
+        }
+#pragma unroll
+        for (int k0 = 0; k0 < TK; k0 += 16) {
+            const strata_hip::strata_hk pa = strata_hip::strata_ld_wmma(ps + l16 * PP + k0 + w0);
+            const u16* vb = vs + (k0 + w0) * VS + w * 64 + l16;
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j] = strata_hip::strata_wmma(pa, strata_hip::strata_ld_wmma_t(vb + 16 * j, VS), acc[j]);
+        }
+    }
+    if (sub == 0) sl[h] = l;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int r = STRATA_WMMA_ROW(lane, i);
+        if (r >= G) continue;
+        const float inv = sl[r] > 0.0f ? 1.0f / sl[r] : 0.0f;
+        const size_t hh = (size_t)qi * nh + kvh * G + r;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int d = w * 64 + 16 * j + l16;
+            const float gate = qg ? sigmoid(qg[hh * 2 * hd + hd + d]) : 1.0f;
+            out[hh * hd + d] = acc[j][i] * inv * gate;
+        }
+    }
+#endif
+}
+#endif
 
 // ---- QSA sparse attention indexer (qwen4exp, see Model::qsa) ----
 // Raw indexer keys (128 dims) are pooled per block of 4 positions: mean, rms norm, NEOX rope at the block's first
