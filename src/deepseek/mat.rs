@@ -1018,9 +1018,17 @@ pub(crate) mod dev {
             // layer's matvecs hit `batch_mats`' single-GPU path instead of two sequential batches with two readbacks.
             // The GPU with the most free budget used to win per expert, which spread every layer over both cards.
             let pref = group.and_then(|(base, len)| self.affinity(base, len));
-            let room = |p: &Part| (p.bytes + data.len() <= p.budget).then(|| p.budget - p.bytes);
-            let pick = pref.filter(|&d| room(&self.parts[d]).is_some())
-                .or_else(|| (0..self.parts.len()).filter_map(|d| room(&self.parts[d]).map(|r| (r, d))).max().map(|(_, d)| d));
+            // Essential first: with a reserve, an upload leaves `margin/2 + reserve` of live VRAM free for the buffers
+            // allocated after the budget (device state, chunk scratch, staging). State that already ate into the floor
+            // lets uploads through as before; the backend's margin policy still applies to every one.
+            let reserve = reserve();
+            let room = |d: usize, p: &Part| {
+                let floor = margin_of(d) / 2 + reserve;
+                let keeps = reserve == 0 || p.be.mem_info().map_or(true, |(free, _)| free >= data.len() + floor || free < floor);
+                (p.bytes + data.len() <= p.budget && keeps).then(|| p.budget - p.bytes)
+            };
+            let pick = pref.filter(|&d| room(d, &self.parts[d]).is_some())
+                .or_else(|| (0..self.parts.len()).filter_map(|d| room(d, &self.parts[d]).map(|r| (r, d))).max().map(|(_, d)| d));
             if !replay && let Some(d) = pick {
                 let i = self.upload_on(d, data, ty, rows, cols, scale)?;
                 self.parts[d].fills += 1;
@@ -1741,36 +1749,68 @@ pub(crate) mod dev {
         /// (the state and conv state of `g` advance by the chunk) and the output projection `o`. One upload and one readback.
         /// None unless all seven matrices are in VRAM on the first GPU.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_chunk(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
-            let p = self.parts.first()?;
+        pub fn nemo_gdp_chunk(&mut self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
+            // Every step names itself and its error when it fails; the caller runs the chunk on the CPU then.
+            macro_rules! step {
+                ($e:expr) => {
+                    match $e {
+                        Ok(v) => v,
+                        Err(e) => { eprintln!("nemo_gdp_chunk: {}: {e:#}", stringify!($e)); return None; }
+                    }
+                };
+            }
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || x.len() % nt != 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
-            let (owned, ts) = self.tensors(p, &[&all])?;
             let (n_in, ch) = (x.len() / nt, h * (dk + r * (dk + dv)));
             // Scratch floats: x, qkv, conv out, alpha, beta, gate, read, y (each a block of nt rows).
             let sizes = [n_in, ch, ch, h, r * h, h * dv, h * dv, o.rows];
             let total: usize = sizes.iter().map(|s| s * nt).sum();
-            let mut sc = self.nemo_scratch.lock().unwrap();
-            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            self.nemo_scratch_fit(4 * total)?;
+            let p = self.parts.first()?;
+            let (owned, ts) = self.tensors(p, &[&all])?;
+            let sc = self.nemo_scratch.lock().unwrap();
             let base = sc.as_ref()?.addr();
             let mut at = [0u64; 8];
             let mut off = 0u64;
             for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
             let [xa, qkv, mixed, al, be, gt, rd, ya] = at;
-            p.be.put(x, sc.as_ref()?, 0).ok()?;
+            step!(p.be.put(x, sc.as_ref()?, 0));
             // (matrix, output address, output row stride)
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             for (i, (y, st)) in outs.iter().enumerate() {
-                if nt <= 4 { p.be.gemvn(&ts[i], xa, n_in, *y, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, xa, n_in, *y, *st, 0).ok()?; }
+                if nt <= 4 { step!(p.be.gemvn(&ts[i], xa, n_in, *y, *st, nt)); } else { step!(p.be.gemm_dense(&ts[i], nt, xa, n_in, *y, *st, 0)); }
             }
-            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
-            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
-            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, ya, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, ya, o.rows, 0).ok()?; }
+            step!(p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)));
+            step!(p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt));
+            step!(p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin));
+            if nt <= 4 { step!(p.be.gemvn(&ts[6], rd, o.cols, ya, o.rows, nt)); } else { step!(p.be.gemm_dense(&ts[6], nt, rd, o.cols, ya, o.rows, 0)); }
             trip();
-            let y = p.be.get(sc.as_ref()?, (ya - base) as usize / 4, nt * o.rows).ok();
+            let y = p.be.get(sc.as_ref()?, (ya - base) as usize / 4, nt * o.rows)
+                .map_err(|e| eprintln!("nemo_gdp_chunk: readback: {e:#}")).ok();
             drop(owned);
             y
+        }
+        /// The shared chunk scratch grown to `need` bytes; short of VRAM it gives back expert slots first (the
+        /// `rows_on` pattern), so a chunk does not fall to the CPU over scratch alone.
+        fn nemo_scratch_fit(&mut self, need: usize) -> Option<()> {
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_some_and(|b| b.len() >= need) { return Some(()); }
+            *sc = None;
+            let grown = match self.parts[0].be.alloc(need) {
+                Ok(b) => Some(b),
+                Err(_) => {
+                    drop(sc);
+                    self.release(0, need);
+                    sc = self.nemo_scratch.lock().unwrap();
+                    if sc.as_ref().is_some_and(|b| b.len() >= need) { return Some(()); }
+                    match self.parts[0].be.alloc(need) {
+                        Ok(b) => Some(b),
+                        Err(e2) => { eprintln!("nemo_gdp_chunk: scratch of {need} bytes: {e2:#}"); None }
+                    }
+                }
+            };
+            *sc = Some(grown?);
+            Some(())
         }
         /// NemoChonk attention of a chunk of `nt` queries at position `p0`, plain causal over all `p0 + nt` cached keys:
         /// `q` is [nt][nh][hd], `kc` and `vc` are [p0 + nt][hd] (f16-rounded f32 values), the result [nt][nh][hd]. One
@@ -2447,7 +2487,8 @@ pub fn dev_margin() -> usize { dev::max_margin() }
 pub fn dev_set_reserve(bytes: usize) { dev::set_reserve(bytes) }
 /// The reserve an architecture needs from `--ctx` and its prefill chunk, in bytes: the buffers that the weight budget
 /// does not cover (K/V, state, prompt scratch), as a `fixed + per_chunk_token * chunk + per_ctx_token * ctx` form.
-/// Gemma 4, Kolibri and Raon have measured constants; the others return 0 until a model is at hand to measure on.
+/// Gemma 4, Kolibri, Raon and NemoChonk have measured constants; the others return 0 until a model is at hand to
+/// measure on.
 pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     // Measured as the process's own VRAM (DRM fdinfo) less a full weight budget, on Vulkan, with about a quarter on
     // top. The other architectures have no model to measure on yet and keep 0, which is the
@@ -2466,6 +2507,11 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
         crate::gigachat4::ARCH => (0, 0, 0),
         // 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens.
         crate::raon::ARCH => (100 * MIB, 116 * KIB, 0),
+        // 172416 a chunk token is the measured `nemo_gdp_chunk` scratch; the fixed part covers the 192 MiB
+        // staging-group peak and the device state, measured at 88 MiB on a 16 GB card (the `STRATA_DS_PROF` line in
+        // `open_gdev`). NemoChonk's experts run through this module's staged slabs and `relu2_chunk`, not the
+        // standard engine's `expert_cache` pools, so its reserve is sized here as for the other own-path models.
+        crate::nemochonk::ARCH => (320 * MIB, 172416, 0),
         // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
         _ => (0, 0, 0),
     };

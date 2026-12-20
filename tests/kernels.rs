@@ -2840,6 +2840,319 @@ fn tensor_scale_applies_to_all_gpu_ops() {
 }
 
 #[test]
+fn relu_sqr_matches_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        // NemoChonk's activation: lim > 0 clamps through tanh, lim <= 0 squares the plain relu. 4097 is not a
+        // multiple of the block, and the values span both sides of zero and the clamp.
+        for lim in [16.0f32, 0.0, -1.0] {
+            let x: Vec<f32> = xs(4097).into_iter().map(|v| v * 500.0).collect();
+            let want: Vec<f32> = x.iter().map(|&v| {
+                let mut y = if lim > 0.0 { lim * (v / lim).tanh() } else { v };
+                y = y.max(0.0);
+                y * y
+            }).collect();
+            let d = up(gpu, &x);
+            gpu.relu_sqr(d.addr(), x.len(), lim).unwrap();
+            let e = rel_l2(&down::<f32>(gpu, &d), &want);
+            assert!(e < 1e-6, "{bk} relu_sqr lim={lim} rel_l2 {e}");
+        }
+    }
+}
+
+// ---- NemoChonk kernels ----
+
+fn n_silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+fn n_sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+fn n_softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
+
+/// x rounded to the nearest f16 value, ties to even (the CPU side of nemo_kv's r16).
+fn nemo_r16(x: f32) -> f32 {
+    let u = x.to_bits();
+    let (sign, a) = (u & 0x8000_0000, u & 0x7fff_ffff);
+    if a >= 0x7f80_0000 { return x; }
+    if a >= 0x477f_f000 { return f32::from_bits(sign | 0x7f80_0000); }
+    if a < 0x3880_0000 { return (x * 16777216.0).round_ties_even() * 5.9604645e-8; }
+    f32::from_bits(sign | ((a + 0x0fff + ((a >> 13) & 1)) & 0xffff_e000))
+}
+
+/// One NemoChonk recurrent step on the CPU: `mixed` is the raw conv output of one token (q [h * dk], then r updates
+/// of k [r * h * dk], then r of v [r * h * dv]; q and k are l2-normalized here), `state` the h * dv rows of dk that
+/// are updated in place. Returns the gated, normed read o [h * dv].
+#[allow(clippy::too_many_arguments)]
+fn nemo_gdp_step_cpu(mixed: &[f32], al: &[f32], be: &[f32], gt: &[f32], dtb: &[f32], a: &[f32], norm: &[f32],
+                     state: &mut [f32], h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32,
+                     dmin: Option<f32>) -> Vec<f32> {
+    let mut o = vec![0f32; h * dv];
+    for hd in 0..h {
+        let mut qs = vec![0f32; dk];
+        let mut ks = vec![vec![0f32; dk]; r];
+        for v in 0..=r {
+            let base = if v == 0 { hd * dk } else { h * dk + (v - 1) * h * dk + hd * dk };
+            let s: f32 = mixed[base..base + dk].iter().map(|x| x * x).sum();
+            let inv = 1.0 / (s + 1e-6).sqrt();
+            let dst = if v == 0 { &mut qs } else { &mut ks[v - 1] };
+            for i in 0..dk { dst[i] = mixed[base + i] * inv; }
+        }
+        let mut g = n_softplus(al[hd] + dtb[hd]) * a[hd];
+        if let Some(dm) = dmin { g = g.clamp(dm, 0.0); }
+        let e = g.exp();
+        for j in 0..dv {
+            let row = (hd * dv + j) * dk;
+            let mut st = vec![0f32; dk];
+            for i in 0..dk { st[i] = state[row + i] * e; }
+            for step in 0..r {
+                let d: f32 = (0..dk).map(|i| st[i] * ks[step][i]).sum();
+                let vv = mixed[h * dk * (1 + r) + step * h * dv + hd * dv + j];
+                let delta = (vv - d) * n_sigmoid(be[step * h + hd]);
+                for i in 0..dk { st[i] += delta * ks[step][i]; }
+            }
+            let res: f32 = (0..dk).map(|i| st[i] * qs[i]).sum();
+            for i in 0..dk { state[row + i] = st[i]; }
+            o[hd * dv + j] = res * scale * n_silu(gt[hd * dv + j]);
+        }
+        let ms: f32 = o[hd * dv..(hd + 1) * dv].iter().map(|v| v * v).sum::<f32>() / dv as f32;
+        let inv = 1.0 / (ms + eps).sqrt();
+        for j in 0..dv { o[hd * dv + j] *= inv * norm[hd * dv + j]; }
+    }
+    o
+}
+
+#[test]
+fn nemo_read_write_match_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let (n, eps) = (1000, 1e-5);
+        let x = xs(3 * n + 5)[5..].to_vec();
+        let w: Vec<f32> = xs(9).iter().map(|v| v * 0.5 + 1.0).collect();
+        let norm = xs(n + 3)[3..].to_vec();
+        let mix: Vec<f32> = (0..n).map(|i| w[0] * x[i] + w[1] * x[n + i] + w[2] * x[2 * n + i]).collect();
+        let ms: f32 = mix.iter().map(|v| v * v).sum::<f32>() / n as f32;
+        let inv = 1.0 / (ms + eps).sqrt();
+        let want: Vec<f32> = mix.iter().zip(&norm).map(|(v, &nm)| v * inv * nm).collect();
+        let (dx, dw, dnorm, do_) = (up(gpu, &x), up(gpu, &w), up(gpu, &norm), gpu.zeros::<f32>(n).unwrap());
+        gpu.nemo_read(dx.addr(), dw.addr(), dnorm.addr(), do_.addr(), n, eps).unwrap();
+        let e = rel_l2(&down::<f32>(gpu, &do_), &want);
+        assert!(e <= 1e-6, "{bk} nemo_read rel_l2 {e}");
+        // The write: mix x + wr u per stream, in place.
+        let (mixm, wr, u) = (xs(11)[2..].to_vec(), xs(5)[2..].to_vec(), xs(n + 4)[4..].to_vec());
+        let want_w: Vec<Vec<f32>> = (0..3).map(|o| (0..n).map(|e| {
+            let m = mixm[o * 3] * x[e] + mixm[o * 3 + 1] * x[n + e] + mixm[o * 3 + 2] * x[2 * n + e];
+            m + wr[o] * u[e]
+        }).collect()).collect();
+        let (dm, dwr, du) = (up(gpu, &mixm), up(gpu, &wr), up(gpu, &u));
+        let dx2 = up(gpu, &x);
+        gpu.nemo_write(dx2.addr(), dm.addr(), dwr.addr(), du.addr(), n).unwrap();
+        let got = down::<f32>(gpu, &dx2);
+        for o in 0..3 {
+            let e = rel_l2(&got[o * n..(o + 1) * n], &want_w[o]);
+            assert!(e <= 1e-6, "{bk} nemo_write stream {o} rel_l2 {e}");
+        }
+    }
+}
+
+#[test]
+fn nemo_kv_matches_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        // hd over one block, id under it; k and v scaled into the f16 subnormal range of r16.
+        let (pos, hd, id, eps) = (2, 300, 64, 1e-5);
+        let k: Vec<f32> = xs(hd + 3)[3..].iter().map(|v| v * 1e-5).collect();
+        let v: Vec<f32> = xs(hd + 5)[5..].iter().map(|v| v * 1e-5).collect();
+        let ik = xs(id + 7)[7..].to_vec();
+        let nw: Vec<f32> = xs(2 * id + 1)[1..].iter().map(|x| x * 0.3 + 1.0).collect();
+        let nb = xs(id + 9)[9..].to_vec();
+        let mean: f32 = ik.iter().sum::<f32>() / id as f32;
+        let var: f32 = ik.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / id as f32;
+        let inv = 1.0 / (var + eps).sqrt();
+        let mut want_k = vec![0f32; (pos + 1) * hd];
+        let mut want_v = vec![0f32; (pos + 1) * hd];
+        let mut want_i = vec![0f32; (pos + 1) * id];
+        for i in 0..hd {
+            want_k[pos * hd + i] = nemo_r16(k[i]);
+            want_v[pos * hd + i] = nemo_r16(v[i]);
+        }
+        for t in 0..id { want_i[pos * id + t] = nemo_r16((ik[t] - mean) * inv * nw[t] + nb[t]); }
+        let (dk_, dv_, dik, dnw, dnb) = (up(gpu, &k), up(gpu, &v), up(gpu, &ik), up(gpu, &nw), up(gpu, &nb));
+        let (dka, dva, dic) = (gpu.zeros::<f32>((pos + 1) * hd).unwrap(), gpu.zeros::<f32>((pos + 1) * hd).unwrap(), gpu.zeros::<f32>((pos + 1) * id).unwrap());
+        gpu.nemo_kv(dk_.addr(), dv_.addr(), dik.addr(), dnw.addr(), dnb.addr(), dka.addr(), dva.addr(), dic.addr(), pos, hd, id, eps).unwrap();
+        // K and V are a pure elementwise rounding: the same bits as the CPU reference.
+        assert_eq!(down::<f32>(gpu, &dka), want_k, "{bk} nemo_kv kc");
+        assert_eq!(down::<f32>(gpu, &dva), want_v, "{bk} nemo_kv vc");
+        // The indexer key goes through the layer norm, whose sums order differently from the CPU's.
+        let e = rel_l2(&down::<f32>(gpu, &dic), &want_i);
+        assert!(e <= 1e-4, "{bk} nemo_kv ic rel_l2 {e}");
+    }
+}
+
+#[test]
+fn nemo_conv_chunk_matches_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        // ch over two blocks plus a partial one; nn normalizes the first two groups of 128 channels.
+        let (ch, nt, nn) = (300, 5, 2);
+        let qkv = xs(nt * ch + 3)[3..].to_vec();
+        let st0 = xs(3 * ch + 5)[5..].to_vec();
+        let w = xs(ch * 4 + 7)[7..].to_vec();
+        let inp = |i: usize, c: usize| -> f32 { if i < 3 { st0[i * ch + c] } else { qkv[(i - 3) * ch + c] } };
+        let mut want = vec![0f32; nt * ch];
+        for t in 0..nt {
+            for c in 0..ch {
+                let acc: f32 = (0..4).map(|k| w[c * 4 + k] * inp(t + k, c)).sum();
+                want[t * ch + c] = n_silu(acc);
+            }
+            for g in 0..nn {
+                let s: f32 = (g * 128..((g + 1) * 128).min(ch)).map(|c| want[t * ch + c] * want[t * ch + c]).sum();
+                let inv = 1.0 / (s + 1e-6).sqrt();
+                for c in g * 128..((g + 1) * 128).min(ch) { want[t * ch + c] *= inv; }
+            }
+        }
+        let mut want_st = vec![0f32; 3 * ch];
+        for c in 0..ch {
+            want_st[c] = inp(nt, c);
+            want_st[ch + c] = inp(nt + 1, c);
+            want_st[2 * ch + c] = inp(nt + 2, c);
+        }
+        let (dq, ds, dw) = (up(gpu, &qkv), up(gpu, &st0), up(gpu, &w));
+        let dy = gpu.zeros::<f32>(nt * ch).unwrap();
+        gpu.nemo_conv_chunk(dq.addr(), ds.addr(), dw.addr(), dy.addr(), ch, nt, nn).unwrap();
+        let e = rel_l2(&down::<f32>(gpu, &dy), &want);
+        assert!(e <= 1e-5, "{bk} nemo_conv_chunk y rel_l2 {e}");
+        let ds2 = up(gpu, &st0);
+        gpu.nemo_conv_state(dq.addr(), ds2.addr(), ch, nt).unwrap();
+        let e = rel_l2(&down::<f32>(gpu, &ds2), &want_st);
+        assert!(e == 0.0, "{bk} nemo_conv_state rel_l2 {e}");
+    }
+}
+
+#[test]
+fn nemo_gdp_matches_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        // dv = 64 fills the workgroup (the kernel gives invocation j state row j of the head).
+        let (h, dk, dv, r, scale, eps) = (2, 128, 64, 3, 0.125, 1e-5);
+        let ch = h * (dk + r * (dk + dv));
+        let mixed = xs(ch + 5)[5..].to_vec();
+        let al: Vec<f32> = xs(h + 3)[3..].iter().map(|v| v * 0.5).collect();
+        let be: Vec<f32> = xs(r * h + 2)[2..].iter().map(|v| v * 2.0).collect();
+        let gt = xs(h * dv + 4)[4..].to_vec();
+        let dtb: Vec<f32> = xs(h + 6)[6..].iter().map(|v| -0.2 * v.abs()).collect();
+        let a: Vec<f32> = xs(h + 8)[8..].iter().map(|v| -2.0 * v.abs() - 1.5).collect();
+        let norm: Vec<f32> = xs(h * dv + 1)[1..].iter().map(|v| v * 0.2 + 1.0).collect();
+        let state0: Vec<f32> = xs(h * dv * dk + 9)[9..].iter().map(|v| 0.1 * v).collect();
+        for dmin in [None, Some(-1.0)] {
+            let mut st = state0.clone();
+            let want = nemo_gdp_step_cpu(&mixed, &al, &be, &gt, &dtb, &a, &norm, &mut st, h, dk, dv, r, scale, eps, dmin);
+            let (dm, da, db, dg, ddt, dn, dnorm) = (up(gpu, &mixed), up(gpu, &al), up(gpu, &be), up(gpu, &gt), up(gpu, &dtb), up(gpu, &a), up(gpu, &norm));
+            let ds = up(gpu, &state0);
+            let do_ = gpu.zeros::<f32>(h * dv).unwrap();
+            gpu.nemo_gdp(dm.addr(), da.addr(), db.addr(), dg.addr(), ddt.addr(), dn.addr(), dnorm.addr(), ds.addr(), do_.addr(),
+                         h, dk, dv, r, scale, eps, dmin).unwrap();
+            let (eo, es) = (rel_l2(&down::<f32>(gpu, &do_), &want), rel_l2(&down::<f32>(gpu, &ds), &st));
+            assert!(eo <= 1e-5 && es <= 1e-5, "{bk} nemo_gdp dmin={dmin:?}: out {eo}, state {es}");
+        }
+    }
+}
+
+#[test]
+fn nemo_gdp_scan_matches_steps() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let (h, dk, dv, r, nt, scale, eps) = (2, 128, 16, 3, 4, 0.125, 1e-5);
+        let ch = h * (dk + r * (dk + dv));
+        let raw: Vec<f32> = xs(nt * ch + 5)[5..].to_vec();
+        let al_t: Vec<f32> = xs(nt * h + 3)[3..].iter().map(|v| v * 0.5).collect();
+        let be_t: Vec<f32> = xs(nt * r * h + 2)[2..].iter().map(|v| v * 2.0).collect();
+        let gt_t = xs(nt * h * dv + 4)[4..].to_vec();
+        let dtb: Vec<f32> = xs(h + 6)[6..].iter().map(|v| -0.2 * v.abs()).collect();
+        let a: Vec<f32> = xs(h + 8)[8..].iter().map(|v| -2.0 * v.abs() - 1.5).collect();
+        let norm: Vec<f32> = xs(h * dv + 1)[1..].iter().map(|v| v * 0.2 + 1.0).collect();
+        let state0: Vec<f32> = xs(h * dv * dk + 9)[9..].iter().map(|v| 0.1 * v).collect();
+        // The scan kernel takes q and k already l2-normalized, as nemo_conv_chunk's nn groups produce.
+        let mut normed = raw.clone();
+        for t in 0..nt {
+            for hd in 0..h {
+                for v in 0..=r {
+                    let off = if v == 0 { hd * dk } else { h * dk + (v - 1) * h * dk + hd * dk };
+                    let s: f32 = (0..dk).map(|i| raw[t * ch + off + i] * raw[t * ch + off + i]).sum();
+                    let inv = 1.0 / (s + 1e-6).sqrt();
+                    for i in 0..dk { normed[t * ch + off + i] = raw[t * ch + off + i] * inv; }
+                }
+            }
+        }
+        for dmin in [None, Some(-1.0)] {
+            let mut st = state0.clone();
+            let mut want = vec![0f32; nt * h * dv];
+            for t in 0..nt {
+                let o = nemo_gdp_step_cpu(&raw[t * ch..(t + 1) * ch], &al_t[t * h..(t + 1) * h], &be_t[t * r * h..(t + 1) * r * h],
+                                          &gt_t[t * h * dv..(t + 1) * h * dv], &dtb, &a, &norm, &mut st, h, dk, dv, r, scale, eps, dmin);
+                want[t * h * dv..(t + 1) * h * dv].copy_from_slice(&o);
+            }
+            let (dm, da, db, dg, ddt, dn, dnorm) = (up(gpu, &normed), up(gpu, &al_t), up(gpu, &be_t), up(gpu, &gt_t), up(gpu, &dtb), up(gpu, &a), up(gpu, &norm));
+            let ds = up(gpu, &state0);
+            let do_ = gpu.zeros::<f32>(nt * h * dv).unwrap();
+            gpu.nemo_gdp_scan(dm.addr(), da.addr(), db.addr(), dg.addr(), ddt.addr(), dn.addr(), dnorm.addr(), ds.addr(), do_.addr(),
+                              h, dk, dv, r, nt, ch, scale, eps, dmin).unwrap();
+            let (eo, es) = (rel_l2(&down::<f32>(gpu, &do_), &want), rel_l2(&down::<f32>(gpu, &ds), &st));
+            assert!(eo <= 1e-5 && es <= 1e-5, "{bk} nemo_gdp_scan dmin={dmin:?}: out {eo}, state {es}");
+        }
+    }
+}
+
+#[test]
+fn nemo_attn_matches_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let (n, hd, nh, scale) = (150, 64, 3, 0.125);
+        let q = xs(nh * hd + 3)[3..].to_vec();
+        let kc = xs(n * hd + 5)[5..].to_vec();
+        let vc = xs(n * hd + 7)[7..].to_vec();
+        let mut want = vec![0f32; nh * hd];
+        for h in 0..nh {
+            let scores: Vec<f32> = (0..n).map(|j| (0..hd).map(|e| q[h * hd + e] * kc[j * hd + e]).sum::<f32>() * scale).collect();
+            let m = scores.iter().cloned().fold(f32::MIN, f32::max);
+            let ex: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+            let z: f32 = ex.iter().sum();
+            for t in 0..hd { want[h * hd + t] = (0..n).map(|j| ex[j] / z * vc[j * hd + t]).sum(); }
+        }
+        let (dq, dkc, dvc) = (up(gpu, &q), up(gpu, &kc), up(gpu, &vc));
+        let do_ = gpu.zeros::<f32>(nh * hd).unwrap();
+        gpu.nemo_attn(dq.addr(), dkc.addr(), dvc.addr(), do_.addr(), n, hd, nh, scale).unwrap();
+        let e = rel_l2(&down::<f32>(gpu, &do_), &want);
+        assert!(e <= 1e-5, "{bk} nemo_attn rel_l2 {e}");
+    }
+}
+
+#[test]
+fn nemo_attn_chunk_matches_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let (p0, nt, nh, hd, scale) = (3, 5, 2, 32, 0.125);
+        let n_max = p0 + nt;
+        let q = xs(nt * nh * hd + 3)[3..].to_vec();
+        let kc = xs(n_max * hd + 5)[5..].to_vec();
+        let vc = xs(n_max * hd + 7)[7..].to_vec();
+        let mut want = vec![0f32; nt * nh * hd];
+        for t in 0..nt {
+            for h in 0..nh {
+                let n = p0 + t + 1;
+                let qa = (t * nh + h) * hd;
+                let scores: Vec<f32> = (0..n).map(|j| (0..hd).map(|e| q[qa + e] * kc[j * hd + e]).sum::<f32>() * scale).collect();
+                let m = scores.iter().cloned().fold(f32::MIN, f32::max);
+                let ex: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                let z: f32 = ex.iter().sum();
+                for d in 0..hd { want[qa + d] = (0..n).map(|j| ex[j] / z * vc[j * hd + d]).sum(); }
+            }
+        }
+        let (dq, dkc, dvc) = (up(gpu, &q), up(gpu, &kc), up(gpu, &vc));
+        let do_ = gpu.zeros::<f32>(nt * nh * hd).unwrap();
+        gpu.nemo_attn_chunk(dq.addr(), dkc.addr(), dvc.addr(), do_.addr(), p0, nt, nh, hd, scale).unwrap();
+        let e = rel_l2(&down::<f32>(gpu, &do_), &want);
+        assert!(e <= 1e-5, "{bk} nemo_attn_chunk rel_l2 {e}");
+    }
+}
+
+#[test]
 fn situ_q_and_softcap_match_reference() {
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;

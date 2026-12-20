@@ -3252,6 +3252,279 @@ extern "C" __global__ void swiglu_clamp(float* g, const float* u, int n, float l
     if (i < n) g[i] = silu(fminf(g[i], lim)) * fminf(fmaxf(u[i], -lim), lim);
 }
 
+// x = relu(lim * tanh(x / lim))^2 (NemoChonk's squared ReLU; lim <= 0 skips the tanh clamp).
+extern "C" __global__ void relu_sqr(float* x, int n, float lim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        if (lim > 0.f) v = lim * tanhf(v / lim);
+        v = fmaxf(v, 0.f);
+        x[i] = v * v;
+    }
+}
+
+// ---- NemoChonk ----
+
+// x rounded to the nearest f16 value, ties to even (the caches store f16-rounded f32; a float -> half -> float round
+// trip may truncate). Callers' values are far below the overflow bound, which maps to inf anyway.
+__device__ __forceinline__ float nemo_r16(float x) {
+    u32 u = __float_as_uint(x), sign = u & 0x80000000u, a = u & 0x7fffffffu;
+    if (a >= 0x7f800000u) return x;
+    if (a >= 0x477ff000u) return __uint_as_float(sign | 0x7f800000u);
+    if (a < 0x38800000u) return rintf(x * 16777216.0f) * 5.9604645e-8f;  // f16 subnormal: steps of 2^-24
+    return __uint_as_float(sign | ((a + 0x0fffu + ((a >> 13) & 1u)) & 0xffffe000u));
+}
+
+// NemoChonk block input, one token: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm over the three streams
+// x[s * n ..]. One workgroup of 256.
+extern "C" __global__ void nemo_read(const float* x, const float* w, const float* norm, float* o, int n, float eps) {
+    float w0 = w[0], w1 = w[1], w2 = w[2];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float v = w0 * x[i] + w1 * x[n + i] + w2 * x[2 * n + i]; s += v * v; }
+    float inv = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float v = w0 * x[i] + w1 * x[n + i] + w2 * x[2 * n + i]; o[i] = v * inv * norm[i]; }
+}
+
+// NemoChonk block output, one token: x'[o] = sum_i mix[o * 3 + i] x[i] + wr[o] u, per element, on the three streams in place.
+extern "C" __global__ void nemo_write(float* x, const float* mix, const float* wr, const float* u, int n) {
+    int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    float old0 = x[e], old1 = x[n + e], old2 = x[2 * n + e], uu = u[e];
+    for (int o = 0; o < 3; o++) {
+        float m = mix[o * 3] * old0 + mix[o * 3 + 1] * old1 + mix[o * 3 + 2] * old2;
+        x[o * n + e] = m + wr[o] * uu;
+    }
+}
+
+// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key caches. The indexer key
+// goes through a layer norm with weight and bias first, then the same rounding. One workgroup of 256 (id <= 256).
+extern "C" __global__ void nemo_kv(const float* k, const float* v, const float* ik, const float* nw, const float* nb,
+                                   float* kc, float* vc, float* ic, int pos, int hd, int id, float eps) {
+    int t = threadIdx.x;
+    for (int i = t; i < hd; i += blockDim.x) { kc[pos * hd + i] = nemo_r16(k[i]); vc[pos * hd + i] = nemo_r16(v[i]); }
+    float x = t < id ? ik[t] : 0.0f;
+    float mean = block_sum(x) / (float)id;
+    float d = t < id ? x - mean : 0.0f;
+    float inv = 1.0f / sqrtf(block_sum(d * d) / (float)id + eps);
+    if (t < id) ic[pos * id + t] = nemo_r16(d * inv * nw[t] + nb[t]);
+}
+
+// NemoChonk attention, one token: workgroup = query head. One K/V head, no positions, softmax over the n cached keys
+// (n <= 2048: while the indexer would keep every key). q [nh * hd], caches [n * hd] (f16-rounded f32), o [nh * hd].
+extern "C" __global__ void nemo_attn(const float* q, const float* kc, const float* vc, float* o, int n, int hd, float scale) {
+    __shared__ float sc[2048];
+    __shared__ float red[32];
+    int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5, nw = blockDim.x >> 5;
+    // Scores: a warp takes every nw-th key, its lanes the head's elements.
+    for (int j = warp; j < n; j += nw) {
+        float s = 0.0f;
+        for (int e = lane; e < hd; e += 32) s += q[h * hd + e] * kc[j * hd + e];
+        s = warp_sum(s);
+        if (lane == 0) sc[j] = s * scale;
+    }
+    __syncthreads();
+    float m = -3.0e38f;
+    for (int j = t; j < n; j += blockDim.x) m = fmaxf(m, sc[j]);
+    m = warp_max(m);
+    __syncthreads();
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    for (int i = 0; i < nw; i++) m = fmaxf(m, red[i]);
+    float z = 0.0f;
+    for (int j = t; j < n; j += blockDim.x) { float e = expf(sc[j] - m); sc[j] = e; z += e; }
+    z = block_sum(z);
+    __syncthreads();
+    if (t < hd) {
+        float acc = 0.0f;
+        for (int j = 0; j < n; j++) acc += (sc[j] / z) * vc[j * hd + t];
+        o[h * hd + t] = acc;
+    }
+}
+
+// NemoChonk attention, a chunk of queries: workgroup (query head h, token t) attends keys 0 .. p0 + t (n = p0 + t + 1,
+// plain causal attention over all preceding keys). q [(t * nh + h) * hd], caches [n * hd] (f16-rounded f32), o
+// [(t * nh + h) * hd]. n <= 2048, hd <= 256.
+extern "C" __global__ void nemo_attn_chunk(const float* q, const float* kc, const float* vc, float* o,
+                                           int p0, int nh, int hd, float scale) {
+    __shared__ float sc[2048];
+    __shared__ float red[32];
+    int h = blockIdx.x, t = blockIdx.y, n = p0 + t + 1;
+    size_t qa = ((size_t)t * nh + h) * hd;
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    // Scores: a warp takes every nw-th key, its lanes the head's elements.
+    for (int j = warp; j < n; j += nw) {
+        float s = 0.0f;
+        for (int e = lane; e < hd; e += 32) s += q[qa + e] * kc[j * hd + e];
+        s = warp_sum(s);
+        if (lane == 0) sc[j] = s * scale;
+    }
+    __syncthreads();
+    float m = -3.0e38f;
+    for (int j = tid; j < n; j += blockDim.x) m = fmaxf(m, sc[j]);
+    m = warp_max(m);
+    __syncthreads();
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    for (int i = 0; i < nw; i++) m = fmaxf(m, red[i]);
+    float z = 0.0f;
+    for (int j = tid; j < n; j += blockDim.x) { float e = expf(sc[j] - m); sc[j] = e; z += e; }
+    z = block_sum(z);
+    __syncthreads();
+    for (int j = tid; j < n; j += blockDim.x) sc[j] /= z;
+    __syncthreads();
+    for (int d = tid; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < n; j++) acc += sc[j] * vc[j * hd + d];
+        o[qa + d] = acc;
+    }
+}
+
+// NemoChonk recurrent layer, one token: gates, three Householder updates of the delta-net state, the read, the output
+// gate and the per-head RMS norm. Workgroup = one head (64 threads); invocation j = state row j of that head (dk
+// floats). `mixed` is the conv output of one token: q [h * dk], k [r * h * dk] (update-major), v [r * h * dv]. q and
+// k are l2-normalized here (x / sqrt(sum x^2 + 1e-6)). al [h], be [r * h] and gt [h * dv] are the raw alpha, beta and
+// gate projections. The decay is applied before the first update only.
+extern "C" __global__ void nemo_gdp(const float* mixed, const float* al, const float* be, const float* gt,
+                                    const float* dtb, const float* a, const float* norm, float* state, float* o,
+                                    int h, int dk, int dv, int r, float scale, float eps, float dmin, int has_min) {
+    __shared__ float qs[128];
+    __shared__ float ks[3][128];
+    int hd = blockIdx.x, j = threadIdx.x;
+    // The 1 + r vectors of this head, normalized: invocation j loads dk / 64 elements of each.
+    for (int v = 0; v <= r; v++) {
+        float s = 0.0f;
+        int base = v == 0 ? hd * dk : h * dk + (v - 1) * h * dk + hd * dk;
+        for (int i = j; i < dk; i += 64) { float x = mixed[base + i]; s += x * x; }
+        float inv = 1.0f / sqrtf(block_sum(s) + 1e-6f);
+        for (int i = j; i < dk; i += 64) {
+            float x = mixed[base + i] * inv;
+            if (v == 0) qs[i] = x; else ks[v - 1][i] = x;
+        }
+    }
+    __syncthreads();
+    float g = softplus(al[hd] + dtb[hd]) * a[hd];
+    if (has_min != 0) g = fminf(fmaxf(g, dmin), 0.0f);
+    float e = expf(g);
+    int row = (hd * dv + j) * dk;
+    float st[128];
+    for (int i = 0; i < dk; i++) st[i] = state[row + i] * e;
+    for (int step = 0; step < r; step++) {
+        float d = 0.0f;
+        for (int i = 0; i < dk; i++) d += st[i] * ks[step][i];
+        float vv = mixed[h * dk * (1 + r) + step * h * dv + hd * dv + j];
+        float delta = (vv - d) * sigmoid(be[step * h + hd]);
+        for (int i = 0; i < dk; i++) st[i] += delta * ks[step][i];
+    }
+    float res = 0.0f;
+    for (int i = 0; i < dk; i++) { res += st[i] * qs[i]; state[row + i] = st[i]; }
+    res *= scale;
+    // Gate first, then the RMS norm over the head's value width and its weight.
+    res *= silu(gt[hd * dv + j]);
+    float ms = block_sum(res * res) / (float)dv;
+    o[hd * dv + j] = res / sqrtf(ms + eps) * norm[hd * dv + j];
+}
+
+// The conv input row i of channel c: the state rows 0..2, then the chunk's rows.
+__device__ __forceinline__ float nemo_inp(const float* qkv, const float* state, int ch, int i, int c) {
+    return i < 3 ? state[i * ch + c] : qkv[(i - 3) * ch + c];
+}
+
+// NemoChonk recurrent layer, a chunk of nt tokens, step 1: the causal conv (4 taps) and SiLU over [3 state rows, the
+// chunk's rows], then the l2 norm of the first `nn` groups of 128 channels (q, then the r updates of k), as nemo_gdp
+// does for one token: x / sqrt(sum x^2 + 1e-6). qkv and y are [nt][ch]; the state is [3][ch], oldest row first.
+// mode 0: y = conv(qkv), reads the state only. mode 1: the state becomes the last three input rows; run after mode 0.
+extern "C" __global__ void nemo_conv_chunk(const float* qkv, float* state, const float* w, float* y,
+                                           int ch, int nt, int nn, int mode) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (mode == 1) {
+        if (c >= ch) return;
+        float a = nemo_inp(qkv, state, ch, nt, c), b = nemo_inp(qkv, state, ch, nt + 1, c), d = nemo_inp(qkv, state, ch, nt + 2, c);
+        state[c] = a; state[ch + c] = b; state[2 * ch + c] = d;
+        return;
+    }
+    int t = blockIdx.y;
+    float v = 0.0f;
+    if (c < ch) {
+        float acc = 0.0f;
+        for (int k = 0; k < 4; k++) acc += w[c * 4 + k] * nemo_inp(qkv, state, ch, t + k, c);
+        v = silu(acc);
+    }
+    if (blockIdx.x < nn) v *= 1.0f / sqrtf(block_sum(v * v) + 1e-6f);
+    if (c < ch) y[t * ch + c] = v;
+}
+
+// The sum over an 8-lane group: one state row of nemo_gdp_scan.
+__device__ __forceinline__ float nemo_lsum8(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    return v;
+}
+
+// NemoChonk recurrent layer, a chunk of nt tokens, step 2: per token the decay, the 3 Householder updates of the
+// delta-net state, the read and the output gate, as nemo_gdp does for one token (the per-head RMS norm is
+// nemo_gdp_norm's). `mixed` is nemo_conv_chunk's output [nt][ch] with q and k already normalized. al [nt][h], be
+// [nt][3 * h] and gt [nt][h * dv] are the raw alpha, beta and gate projections; o is [nt][h * dv]. dk = 128, r = 3.
+// A state row (dk = 128 floats) lives in 8 lanes, 16 floats each (element sub + 8 m); a workgroup is one wave of 4
+// rows of one head, so the token loop has no barrier. The arrays have constant bounds to stay in registers.
+extern "C" __global__ void nemo_gdp_scan(const float* mixed, const float* al, const float* be, const float* gt,
+                                         const float* dtb, const float* a, float* state, float* o,
+                                         int h, int dv, int nt, int ch, float scale, float dmin, int has_min) {
+    const int DK = 128, EPL = 16;
+    int lane = threadIdx.x, sub = lane & 7;
+    int row = blockIdx.x * 4 + (lane >> 3), hd = row / dv, j = row % dv;
+    float st[EPL], q[EPL], k0[EPL], k1[EPL], k2[EPL];
+    #pragma unroll
+    for (int m = 0; m < EPL; m++) st[m] = state[row * DK + sub + 8 * m];
+    for (int t = 0; t < nt; t++) {
+        int tb = t * ch;
+        #pragma unroll
+        for (int m = 0; m < EPL; m++) {
+            int i = hd * DK + sub + 8 * m;
+            q[m] = mixed[tb + i];
+            k0[m] = mixed[tb + h * DK + i];
+            k1[m] = mixed[tb + 2 * h * DK + i];
+            k2[m] = mixed[tb + 3 * h * DK + i];
+        }
+        float g = softplus(al[t * h + hd] + dtb[hd]) * a[hd];
+        if (has_min != 0) g = fminf(fmaxf(g, dmin), 0.0f);
+        float e = expf(g);
+        int vb = tb + 4 * h * DK + hd * dv + j;
+        float v0 = mixed[vb], v1 = mixed[vb + h * dv], v2 = mixed[vb + 2 * h * dv];
+        float b0 = sigmoid(be[(t * 3) * h + hd]), b1 = sigmoid(be[(t * 3 + 1) * h + hd]), b2 = sigmoid(be[(t * 3 + 2) * h + hd]);
+        float d = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < EPL; m++) { st[m] *= e; d += st[m] * k0[m]; }
+        float delta = (v0 - nemo_lsum8(d)) * b0;
+        d = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < EPL; m++) { st[m] += delta * k0[m]; d += st[m] * k1[m]; }
+        delta = (v1 - nemo_lsum8(d)) * b1;
+        d = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < EPL; m++) { st[m] += delta * k1[m]; d += st[m] * k2[m]; }
+        delta = (v2 - nemo_lsum8(d)) * b2;
+        d = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < EPL; m++) { st[m] += delta * k2[m]; d += st[m] * q[m]; }
+        float res = nemo_lsum8(d) * scale;
+        res *= silu(gt[(t * h + hd) * dv + j]);
+        if (sub == 0) o[(t * h + hd) * dv + j] = res;
+    }
+    #pragma unroll
+    for (int m = 0; m < EPL; m++) state[row * DK + sub + 8 * m] = st[m];
+}
+
+// NemoChonk recurrent layer, a chunk: the per-head RMS norm over the value width of nemo_gdp_scan's gated read, in
+// place. Workgroup (head, token); invocation j = value row j.
+extern "C" __global__ void nemo_gdp_norm(float* o, const float* norm, int h, int dv, float eps) {
+    int hd = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    size_t at = ((size_t)t * h + hd) * dv + j;
+    float res = j < dv ? o[at] : 0.0f;
+    float ms = block_sum(res * res) / (float)dv;
+    if (j < dv) o[at] = res / sqrtf(ms + eps) * norm[hd * dv + j];
+}
+
 #if !STRATA_HIP && defined(STRATA_DS_PREFILL_CHAIN)
 // Swap token and output-group axes, preserving every payload bit.
 extern "C" __global__ void ds_transpose(const u32* x, u32* y, int outer, int inner, int width) {

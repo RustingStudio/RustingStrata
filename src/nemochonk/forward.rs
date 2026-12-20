@@ -365,9 +365,10 @@ impl<'a> NemoModel<'a> {
         if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
         let d = d.lock().unwrap();
-        // Only Vulkan implements the recurrent kernels. Other backends can
+        // The recurrent kernels run on Vulkan, CUDA and HIP. Other backends can
         // still run the projections while the host maintains recurrent state.
-        if d.info().0 != "vulkan" { return; }
+        if !matches!(d.info().0, "vulkan" | "cuda" | "hip") { return; }
+        let free0 = d.parts[0].be.mem_info().map_or(0, |(f, _)| f);
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
@@ -383,6 +384,10 @@ impl<'a> NemoModel<'a> {
         }
         self.gdev = out;
         self.ndev = self.build_ndev(&d);
+        if std::env::var_os("STRATA_DS_PROF").is_some() {
+            let free = d.parts[0].be.mem_info().map_or(0, |(f, _)| f);
+            eprintln!("nemochonk: device state {} MiB, {} MiB VRAM free after", (free0 - free) >> 20, free >> 20);
+        }
     }
 
     /// The device streams, norms and caches of the all-device decode; None unless every attention layer's matrices and the
@@ -502,16 +507,16 @@ impl<'a> NemoModel<'a> {
     }
 
     /// A chunk of tokens through recurrent layer `il` on the GPU, one round trip (state and conv state stay on the device).
-    fn gdp_chunk_gpu(&self, il: usize, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    /// None if the call failed — e.g. its scratch would not fit in VRAM; the caller then runs the chunk on the CPU.
+    fn gdp_chunk_gpu(&self, il: usize, curs: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
         let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let mut d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let x = curs.concat();
         let t0 = std::time::Instant::now();
-        let y = d.nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, &x, curs.len(), cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min)
-            .expect("nemochonk: recurrent layer chunk on the GPU");
+        let y = d.nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, &x, curs.len(), cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min)?;
         CORE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
+        Some(y.chunks_exact(o.rows).map(|c| c.to_vec()).collect())
     }
 
     /// `gdp_chunk_gpu` next to the CPU `gdp` on a copy of the same state (`STRATA_NEMO_CHECK_GDP`): prints the relative errors.
@@ -521,7 +526,7 @@ impl<'a> NemoModel<'a> {
         let (c0, s0) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
         let mut rec = Rec { conv: c0, state: s0 };
         let want = self.gdp(il, curs, &mut rec);
-        let got = self.gdp_chunk_gpu(il, curs);
+        let got = self.gdp_chunk_gpu(il, curs).expect("nemochonk: recurrent layer chunk on the GPU");
         let (c1, s1) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
         let rel = |a: &[f32], b: &[f32]| { let (n, d) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2))); (n / d.max(1e-30)).sqrt() };
         eprintln!("CHECK gdp chunk of {} layer {il}: out {:.2e} state {:.2e} conv {:.2e}", curs.len(), rel(&got.concat(), &want.concat()), rel(&s1, &rec.state), rel(&c1, &rec.conv));
@@ -587,7 +592,7 @@ impl<'a> NemoModel<'a> {
         let gpu_gdp = nt == 1 && !dump && !self.force_host && !self.gdev.is_empty();
         // A prompt chunk: the recurrent layers run on the GPU too, their state staying there.
         if nt > 1 && !dump && !self.force_host && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() { self.open_gdev(); }
-        let gpu_chunk = nt > 1 && !dump && !self.force_host && !self.gdev.is_empty() && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none();
+        let mut gpu_chunk = nt > 1 && !dump && !self.force_host && !self.gdev.is_empty() && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none();
         if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX {
             self.rec_to_device();
             self.kv_to_device(p0);
@@ -613,7 +618,33 @@ impl<'a> NemoModel<'a> {
                 Mixer::Gdp { .. } if gpu_gdp && std::env::var_os("STRATA_NEMO_CHECK_GDP").is_some() => self.gdp_checked(il, &curs),
                 Mixer::Gdp { .. } if gpu_gdp => vec![self.gdp_gpu(il, &curs[0])],
                 Mixer::Gdp { .. } if gpu_chunk && std::env::var_os("STRATA_NEMO_CHECK_GDP").is_some() => self.gdp_chunk_checked(il, &curs),
-                Mixer::Gdp { .. } if gpu_chunk => self.gdp_chunk_gpu(il, &curs),
+                Mixer::Gdp { .. } if gpu_chunk => match self.gdp_chunk_gpu(il, &curs) {
+                    Some(y) => y,
+                    None => {
+                        // The chunk failed before touching layer `il`'s state, but the layers below it already ran: their
+                        // states are on the device. Bring them back so the host `rec` is the truth again, then run this
+                        // layer's chunk on the CPU; the rest of the prefill follows on the host too.
+                        gpu_chunk = false;
+                        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!("nemochonk: a recurrent chunk did not fit in VRAM; this prefill's remaining recurrent layers run on the CPU");
+                        }
+                        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+                        for j in 0..il {
+                            if let Some(g) = &self.gdev[j] {
+                                let (c, s) = d.nemo_gdp_get(g, self.rec[j].conv.len(), self.rec[j].state.len()).expect("nemochonk: read back a recurrent state");
+                                self.rec[j].conv = c;
+                                self.rec[j].state = s;
+                            }
+                        }
+                        drop(d);
+                        self.on_device = false;
+                        let mut rec = std::mem::take(&mut self.rec[il]);
+                        let upd = self.gdp(il, &curs, &mut rec);
+                        self.rec[il] = rec;
+                        upd
+                    }
+                },
                 Mixer::Gdp { .. } => {
                     let mut rec = std::mem::take(&mut self.rec[il]);
                     let upd = self.gdp(il, &curs, &mut rec);
