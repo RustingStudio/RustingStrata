@@ -245,9 +245,131 @@ pub(super) struct PackedStreamSpec {
     pub(super) scale: f32,
 }
 
+/// Explicit per-tensor static placement plan for dense weight streaming.
+///
+/// Decouples resident vs. streamed placement from a contiguous `0..resident_layers` prefix so
+/// individual complete tensors, indivisible fused groups, or whole layers anywhere in the model
+/// can be statically resident while remaining tensors stream through compact per-layer packages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DensePlacementPlan {
+    pub total_layers: usize,
+    /// Resident tensors identified by `(physical_layer, canonical_tensor_suffix)`.
+    pub resident_tensors: HashSet<(usize, &'static str)>,
+}
+
+impl DensePlacementPlan {
+    /// Standard contiguous prefix placement: layers `0..resident_layers` fully resident,
+    /// layers `resident_layers..n_layer` fully streamed.
+    pub fn prefix(m: &Model<'_>, resident_layers: usize) -> anyhow::Result<Self> {
+        validate_resident_layers(m, resident_layers)?;
+        let mut resident_tensors = HashSet::new();
+        for il in 0..resident_layers {
+            for name in layer_dense_tensor_names(m, il) {
+                resident_tensors.insert((il, name));
+            }
+        }
+        Ok(Self {
+            total_layers: m.cfg.n_layer,
+            resident_tensors,
+        })
+    }
+
+    /// Fully resident dense placement (no streamed dense tensors).
+    pub fn full_resident(m: &Model<'_>) -> anyhow::Result<Self> {
+        Self::prefix(m, m.cfg.n_layer)
+    }
+
+    /// Prefix placement plus explicit additional resident tensors (expanding fused GGUF tensor
+    /// groups atomically so split views from one fused tensor are promoted together).
+    pub fn with_promoted(
+        m: &Model<'_>,
+        resident_layers: usize,
+        promoted: &[(usize, &'static str)],
+    ) -> anyhow::Result<Self> {
+        let mut plan = Self::prefix(m, resident_layers)?;
+        for &(il, name) in promoted {
+            ensure!(il < m.cfg.n_layer, "promoted layer {il} out of bounds (0..{})", m.cfg.n_layer);
+            for member in indivisible_tensor_group(m, il, name) {
+                plan.resident_tensors.insert((il, member));
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn is_resident(&self, il: usize, name: &str) -> bool {
+        self.resident_tensors.contains(&(il, name))
+    }
+
+    /// Number of layers that have zero streamed dense tensors (fully resident).
+    pub fn fully_resident_layer_count(&self, m: &Model<'_>) -> usize {
+        (0..self.total_layers)
+            .filter(|&il| layer_dense_tensor_names(m, il).into_iter().all(|name| self.is_resident(il, name)))
+            .count()
+    }
+}
+
+/// All dense tensor suffixes belonging to layer `il` (including optional QSA, PLE, and shared experts).
+pub(super) fn layer_dense_tensor_names(m: &Model<'_>, il: usize) -> Vec<&'static str> {
+    let mut names = stream_layer_tensors(&m.cfg, il);
+    if m.cfg.layers[il] != LayerKind::Delta
+        && m.cfg.idx_top_k > 0
+        && m.w.layer(il, "indexer.k_proj.weight").is_ok()
+    {
+        names.extend([
+            "indexer.k_proj.weight",
+            "indexer.q_proj.weight",
+            "indexer.k_norm.weight",
+            "indexer.q_norm.weight",
+        ]);
+    }
+    if m.w.layer(il, "ple_key.weight").is_ok() {
+        names.extend([
+            "ple_key.weight",
+            "ple_value.weight",
+            "ple_norm_key.weight",
+            "ple_norm_query.weight",
+            "ple_norm_conv.weight",
+            "ple_conv1d.weight",
+        ]);
+    }
+    if m.cfg.is_moe_layer(il) && m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
+        names.extend(["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"]);
+        if m.w.layer(il, "ffn_gate_inp_shexp.weight").is_ok() {
+            names.push("ffn_gate_inp_shexp.weight");
+        }
+    }
+    names
+}
+
+/// Return the indivisible tensor group containing `(il, name)`: when the GGUF stores a fused
+/// tensor split into canonical views by `Weights::new_with_aux`, keep its member views together.
+pub(super) fn indivisible_tensor_group(m: &Model<'_>, il: usize, name: &'static str) -> Vec<&'static str> {
+    let has_raw = |suffix: &str| m.w.g.tensors.contains_key(&format!("blk.{il}.{suffix}"));
+    match name {
+        "attn_qkv.weight" | "attn_gate.weight" if has_raw("attn_qkv_gate.weight") => {
+            vec!["attn_qkv.weight", "attn_gate.weight"]
+        }
+        "ssm_beta.weight" | "ssm_alpha.weight"
+            if has_raw("ssm_beta_alpha.weight") || has_raw("ssm_ba.weight") =>
+        {
+            vec!["ssm_beta.weight", "ssm_alpha.weight"]
+        }
+        "hc_attn_down.weight" | "hc_attn_inject.weight" if has_raw("hc_attn_down_inject.weight") => {
+            vec!["hc_attn_down.weight", "hc_attn_inject.weight"]
+        }
+        "hc_ffn_down.weight" | "hc_ffn_inject.weight" if has_raw("hc_ffn_down_inject.weight") => {
+            vec!["hc_ffn_down.weight", "hc_ffn_inject.weight"]
+        }
+        _ => vec![name],
+    }
+}
+
 /// A validated metadata-only description shared by budget checks and packing.
 pub(super) struct DenseStreamLayout {
-    resident_layers: usize,
+    pub(super) resident_layers: usize,
+    pub(super) placement: DensePlacementPlan,
+    pub(super) streamed_layers: Vec<usize>,
+    pub(super) layer_to_stream_idx: Vec<Option<usize>>,
     max_bytes: usize,
     total_bytes: usize,
     layer_ranges: Vec<(usize, usize)>,
@@ -260,10 +382,16 @@ impl DenseStreamLayout {
     pub(super) fn slot_capacities(&self, buffers: usize) -> Vec<usize> {
         slot_capacities_for_ranges(&self.layer_ranges, buffers)
     }
+
+    pub(super) fn has_streamed_layers(&self) -> bool {
+        !self.streamed_layers.is_empty()
+    }
 }
 
 pub(super) struct PackedDenseStream {
     pub(super) resident_layers: usize,
+    pub(super) streamed_layers: Vec<usize>,
+    pub(super) layer_to_stream_idx: Vec<Option<usize>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) max_bytes: usize,
     pub(super) host_slab: MmapMut,
@@ -355,6 +483,8 @@ pub struct DenseStreamStats {
 /// Runtime state for synchronous and asynchronous dense layer streaming.
 pub(super) struct DenseStream {
     pub(super) resident_layers: usize,
+    pub(super) streamed_layers: Vec<usize>,
+    pub(super) layer_to_stream_idx: Vec<Option<usize>>,
     pub(super) config: WeightStreamConfig,
     pub(super) capability: AsyncCopyCapability,
     pub(super) copy_queue_overlap: bool,
@@ -396,6 +526,18 @@ impl DenseStream {
             Ok(false) => crate::say!("dense streaming: {} could not pin host slab, using the staging ring", gpu.name()),
             Err(e) => crate::say!("dense streaming: {} host registration failed ({e:#}), using the staging ring", gpu.name()),
         }
+    }
+
+    pub(super) fn stream_idx_for_layer(&self, il: usize) -> Option<usize> {
+        self.layer_to_stream_idx.get(il).copied().flatten()
+    }
+
+    /// Locate the next physical layer after `after_il` that requires streaming (non-contiguous
+    /// schedule support; compatible with future RS25-B lookahead).
+    #[allow(dead_code)]
+    pub(super) fn next_streamed_layer(&self, after_il: usize) -> Option<usize> {
+        let pos = self.streamed_layers.partition_point(|&il| il <= after_il);
+        self.streamed_layers.get(pos).copied()
     }
 
     pub(super) fn slot_for_stream_idx(&self, idx: usize) -> usize {
@@ -938,43 +1080,29 @@ fn verify_no_unexpected_layer_tensors(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn stream_layer_layout(
     m: &Model<'_>,
     il: usize,
     gpu_name: &str,
 ) -> anyhow::Result<(Vec<PackedStreamSpec>, usize)> {
-    let mut names = stream_layer_tensors(&m.cfg, il);
-    if m.cfg.layers[il] != LayerKind::Delta
-        && m.cfg.idx_top_k > 0
-        && m.w.layer(il, "indexer.k_proj.weight").is_ok()
-    {
-        names.extend([
-            "indexer.k_proj.weight",
-            "indexer.q_proj.weight",
-            "indexer.k_norm.weight",
-            "indexer.q_norm.weight",
-        ]);
-    }
-    if m.w.layer(il, "ple_key.weight").is_ok() {
-        names.extend([
-            "ple_key.weight",
-            "ple_value.weight",
-            "ple_norm_key.weight",
-            "ple_norm_query.weight",
-            "ple_norm_conv.weight",
-            "ple_conv1d.weight",
-        ]);
-    }
-    if m.cfg.is_moe_layer(il) && m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
-        names.extend(["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"]);
-        if m.w.layer(il, "ffn_gate_inp_shexp.weight").is_ok() {
-            names.push("ffn_gate_inp_shexp.weight");
-        }
-    }
+    stream_layer_layout_filtered(m, il, gpu_name, None)
+}
+
+fn stream_layer_layout_filtered(
+    m: &Model<'_>,
+    il: usize,
+    gpu_name: &str,
+    resident_tensors: Option<&HashSet<(usize, &'static str)>>,
+) -> anyhow::Result<(Vec<PackedStreamSpec>, usize)> {
+    let names = layer_dense_tensor_names(m, il);
     verify_no_unexpected_layer_tensors(m, il, &names)?;
     let mut end = 0usize;
     let mut specs = Vec::with_capacity(names.len());
     for name in names {
+        if resident_tensors.is_some_and(|set| set.contains(&(il, name))) {
+            continue;
+        }
         let t = m.w.layer(il, name)?;
         let full_name = format!("blk.{il}.{name}");
         let force_f32 = name == "ple_conv1d.weight";
@@ -1006,20 +1134,54 @@ pub(super) fn plan_dense_stream_layers(
     resident_layers: usize,
     gpu_name: &str,
 ) -> anyhow::Result<DenseStreamLayout> {
-    validate_resident_layers(m, resident_layers)?;
-    let mut layer_ranges = Vec::with_capacity(m.cfg.n_layer - resident_layers);
+    let placement = DensePlacementPlan::prefix(m, resident_layers)?;
+    plan_dense_stream_for_placement(m, placement, gpu_name)
+}
+
+/// Plan streamed layer offsets, explicit non-contiguous schedule, and slot capacities for an
+/// arbitrary `DensePlacementPlan` (partial layers, non-contiguous streamed layers, or empty stream).
+pub(super) fn plan_dense_stream_for_placement(
+    m: &Model<'_>,
+    placement: DensePlacementPlan,
+    gpu_name: &str,
+) -> anyhow::Result<DenseStreamLayout> {
+    ensure!(
+        placement.total_layers == m.cfg.n_layer,
+        "dense placement layer count {} does not match model layer count {}",
+        placement.total_layers,
+        m.cfg.n_layer
+    );
+    let mut streamed_layers = Vec::new();
+    let mut layer_to_stream_idx = vec![None; m.cfg.n_layer];
+    let mut layer_ranges = Vec::new();
     let mut specs = Vec::new();
-    let mut max_bytes = 0;
+    let mut max_bytes = 0usize;
     let mut total_bytes = 0usize;
-    for il in resident_layers..m.cfg.n_layer {
-        let (layout, layer_bytes) = stream_layer_layout(m, il, gpu_name)?;
+    for il in 0..m.cfg.n_layer {
+        let (layout, layer_bytes) = stream_layer_layout_filtered(m, il, gpu_name, Some(&placement.resident_tensors))?;
+        if layout.is_empty() {
+            continue;
+        }
+        let stream_idx = streamed_layers.len();
+        streamed_layers.push(il);
+        layer_to_stream_idx[il] = Some(stream_idx);
         let start = total_bytes;
         total_bytes = start.checked_add(layer_bytes).context("dense stream total host slab size overflow")?;
         layer_ranges.push((start, total_bytes));
         specs.extend(layout);
         max_bytes = max_bytes.max(layer_bytes);
     }
-    Ok(DenseStreamLayout { resident_layers, max_bytes, total_bytes, layer_ranges, specs })
+    let resident_layers = m.cfg.n_layer - streamed_layers.len();
+    Ok(DenseStreamLayout {
+        resident_layers,
+        placement,
+        streamed_layers,
+        layer_to_stream_idx,
+        max_bytes,
+        total_bytes,
+        layer_ranges,
+        specs,
+    })
 }
 
 /// Materialize the already validated layout after the pre-load budget check.
@@ -1027,14 +1189,25 @@ fn pack_dense_stream_layout(
     m: &Model<'_>,
     layout: DenseStreamLayout,
 ) -> anyhow::Result<PackedDenseStream> {
-    let DenseStreamLayout { resident_layers, max_bytes, total_bytes, layer_ranges, specs } = layout;
+    let DenseStreamLayout {
+        resident_layers,
+        streamed_layers,
+        layer_to_stream_idx,
+        max_bytes,
+        total_bytes,
+        layer_ranges,
+        specs,
+        ..
+    } = layout;
     // Like GGUF anonymous reads, use a stable, zero-filled mapping. Register only whole pages.
     let mut host_slab = MmapMut::map_anon(slab_bytes(total_bytes)?)?;
     ensure!(host_slab.is_empty() || (host_slab.as_ptr() as usize).is_multiple_of(HOST_PAGE_ALIGN),
         "unaligned dense stream host mapping");
     for spec in &specs {
         let t = m.w.layer(spec.il, spec.name)?;
-        let (start, end) = layer_ranges[spec.il - resident_layers];
+        let stream_idx = layer_to_stream_idx[spec.il]
+            .with_context(|| format!("dense stream missing schedule index for layer {}", spec.il))?;
+        let (start, end) = layer_ranges[stream_idx];
         let dst = &mut host_slab[start..end][spec.compute.offset..][..spec.compute.bytes];
         // ple_conv consumes a raw pointer, so bake in its scale as resident to_f32 does.
         let conv = spec.name == "ple_conv1d.weight";
@@ -1058,6 +1231,8 @@ fn pack_dense_stream_layout(
     }
     Ok(PackedDenseStream {
         resident_layers,
+        streamed_layers,
+        layer_to_stream_idx,
         max_bytes,
         host_slab,
         layer_ranges,
@@ -1125,10 +1300,8 @@ pub(super) fn build_dense_stream(
     }
     let mut map = HashMap::with_capacity(packed.specs.len());
     for s in packed.specs {
-        let stream_idx = s
-            .il
-            .checked_sub(packed.resident_layers)
-            .context("dense stream layer index underflow")?;
+        let stream_idx = packed.layer_to_stream_idx[s.il]
+            .with_context(|| format!("dense stream missing schedule index for layer {}", s.il))?;
         let slot_idx = stream_idx % slots.len();
         let backing = &slots[slot_idx].buf;
         let view = s.compute.view(backing)?;
@@ -1142,6 +1315,8 @@ pub(super) fn build_dense_stream(
     Ok((
         DenseStream {
             resident_layers: packed.resident_layers,
+            streamed_layers: packed.streamed_layers,
+            layer_to_stream_idx: packed.layer_to_stream_idx,
             config,
             capability,
             copy_queue_overlap,
@@ -1227,6 +1402,510 @@ fn resident_weight_bytes(
     }
 }
 
+/// HIP `hipMalloc` rounds standalone allocations up to 2 MiB.
+pub(super) const HIP_ALLOC_GRANULARITY: usize = 2 << 20;
+
+/// Actual device allocation size for a single standalone `gpu.alloc(bytes)` on `gpu_name`.
+pub(super) fn standalone_alloc_bytes(bytes: usize, gpu_name: &str) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    match gpu_name {
+        "hip" => bytes.next_multiple_of(HIP_ALLOC_GRANULARITY),
+        _ => bytes.next_multiple_of(STREAM_ALIGN),
+    }
+}
+
+/// Estimate actual device allocation bytes for a set of persistent resident tensors `(bytes, in_arena)`,
+/// modeling `WeightArena`'s 64 MiB first-fit chunks on HIP and standalone allocations elsewhere.
+pub(super) fn persistent_alloc_bytes(tensors: &[(usize, bool)], gpu_name: &str) -> anyhow::Result<usize> {
+    if gpu_name != "hip" {
+        let mut total = 0usize;
+        for &(bytes, _) in tensors {
+            total = total
+                .checked_add(standalone_alloc_bytes(bytes, gpu_name))
+                .context("persistent allocation byte overflow")?;
+        }
+        return Ok(total);
+    }
+    // Mirror `WeightArena` first-fit packing into 64 MiB chunks on HIP.
+    let mut chunks: Vec<usize> = Vec::new();
+    let mut standalone = 0usize;
+    for &(bytes, in_arena) in tensors {
+        if bytes == 0 {
+            continue;
+        }
+        if in_arena && bytes < arena::CHUNK / 2 {
+            let aligned = bytes.next_multiple_of(arena::CHUNK_ALIGN);
+            if let Some(used) = chunks.iter_mut().find(|u| **u + aligned <= arena::CHUNK) {
+                *used += aligned;
+            } else {
+                chunks.push(aligned);
+            }
+        } else {
+            standalone = standalone
+                .checked_add(standalone_alloc_bytes(bytes, gpu_name))
+                .context("HIP standalone allocation byte overflow")?;
+        }
+    }
+    chunks
+        .len()
+        .checked_mul(arena::CHUNK)
+        .and_then(|c| c.checked_add(standalone))
+        .context("HIP arena allocation byte overflow")
+}
+
+/// Comparison of a streaming placement against the existing upstream fully-resident dense path
+/// under the complete VRAM budget (`resident_dense + staging + expert_cache + remaining_runtime`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvoidableStagingAssessment {
+    pub baseline_resident_layers: usize,
+    pub total_layers: usize,
+    pub baseline_dense_alloc_bytes: usize,
+    pub baseline_staging_alloc_bytes: usize,
+    pub full_dense_alloc_bytes: usize,
+    pub preserved_expert_cache_bytes: usize,
+    pub baseline_complete_vram: usize,
+    pub full_resident_complete_vram: usize,
+    pub full_residency_feasible: bool,
+}
+
+/// Collect `(compute_bytes, arena_eligible)` for all resident dense tensors in `placement`
+/// plus output norm / `output_hc_*`.
+pub(super) fn placement_resident_alloc_entries(
+    m: &Model<'_>,
+    placement: &DensePlacementPlan,
+    gpu_name: &str,
+) -> anyhow::Result<Vec<(usize, bool)>> {
+    let c = &m.cfg;
+    let mut entries = Vec::new();
+    let mut seen_phys: HashSet<(usize, &'static str)> = HashSet::new();
+    for il in 0..c.n_layer {
+        let phys = c.phys_layer.get(il).copied().unwrap_or(il);
+        for name in layer_dense_tensor_names(m, il) {
+            if !placement.is_resident(il, name) {
+                continue;
+            }
+            if !seen_phys.insert((phys, name)) {
+                continue;
+            }
+            let force_f32 = name == "ple_conv1d.weight";
+            let (src_ty, layout) = tensor_upload_layout_mode(
+                m.w.layer(il, name)?,
+                gpu_name,
+                &format!("blk.{il}.{name}"),
+                force_f32,
+            )?;
+            let in_arena = !force_f32 && upload_type(src_ty) == src_ty && layout.bytes < arena::CHUNK / 2;
+            entries.push((layout.bytes, in_arena));
+        }
+    }
+    if c.hc_n > 0 {
+        for s in ["norm", "down", "up", "inject"] {
+            let name = format!("output_hc_{s}.weight");
+            let t = if s == "inject" {
+                let Some(t) = super::optional_hc_inject(m, &name)? else { continue };
+                t
+            } else { m.w.get(&name)? };
+            let (src_ty, layout) = tensor_upload_layout(t, gpu_name, &name)?;
+            let in_arena = upload_type(src_ty) == src_ty && layout.bytes < arena::CHUNK / 2;
+            entries.push((layout.bytes, in_arena));
+        }
+    } else {
+        let (src_ty, norm_layout) = tensor_upload_layout(
+            m.w.get("output_norm.weight")?,
+            gpu_name,
+            "output_norm.weight",
+        )?;
+        let in_arena = upload_type(src_ty) == src_ty && norm_layout.bytes < arena::CHUNK / 2;
+        entries.push((norm_layout.bytes, in_arena));
+    }
+    Ok(entries)
+}
+
+/// Unique compute bytes uploaded for all resident dense tensors in `placement` plus output norm / `output_hc_*`.
+fn resident_weight_bytes_for_placement(
+    m: &Model<'_>,
+    placement: &DensePlacementPlan,
+    gpu_name: &str,
+) -> anyhow::Result<usize> {
+    let entries = placement_resident_alloc_entries(m, placement, gpu_name)?;
+    let mut total = 0usize;
+    for (bytes, _) in entries {
+        total = total
+            .checked_add(bytes)
+            .context("dense resident weight budget overflow")?;
+    }
+    Ok(total)
+}
+
+/// Complete VRAM and transfer evaluation of a `DensePlacementPlan` under
+/// `total_vram = resident_dense_alloc + staging_alloc + expert_cache + remaining_runtime`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementEvaluation {
+    pub plan: DensePlacementPlan,
+    pub resident_dense_alloc_bytes: usize,
+    pub staging_alloc_bytes: usize,
+    pub staging_slot_capacities: [usize; 2],
+    pub staging_buffers: usize,
+    pub preserved_expert_cache_bytes: usize,
+    pub remaining_runtime_bytes: usize,
+    pub total_vram_bytes: usize,
+    pub streamed_layers: Vec<usize>,
+    pub packed_h2d_bytes_per_pass: usize,
+}
+
+/// Result of deterministic Stage C3 budget-aware placement optimization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimizedPlacement {
+    pub baseline: PlacementEvaluation,
+    pub selected: PlacementEvaluation,
+    pub promoted_full_residency: bool,
+    pub promoted_layers: Vec<usize>,
+    pub promoted_tensors: Vec<(usize, &'static str)>,
+}
+
+/// Evaluate a candidate `DensePlacementPlan` under the complete allocation budget.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_placement(
+    m: &Model<'_>,
+    gpu: &dyn Backend,
+    ctx: usize,
+    chunk: usize,
+    margin: usize,
+    config: WeightStreamConfig,
+    plan: DensePlacementPlan,
+    expert_cache_bytes: usize,
+) -> anyhow::Result<PlacementEvaluation> {
+    let gpu_name = gpu.name();
+    let layout = plan_dense_stream_for_placement(m, plan, gpu_name)?;
+    let budget = compute_budget_for_layout(m, gpu, ctx, chunk, margin, config, &layout)?;
+    let resident_entries = placement_resident_alloc_entries(m, &layout.placement, gpu_name)?;
+    let resident_dense_alloc_bytes = persistent_alloc_bytes(&resident_entries, gpu_name)?;
+    let staging_alloc_bytes: usize = budget.staging_slot_capacities[..budget.staging_buffers.min(2)]
+        .iter()
+        .map(|&cap| standalone_alloc_bytes(cap, gpu_name))
+        .sum();
+    let preserved_expert_cache_bytes = expert_cache_bytes.max(budget.required_experts);
+    let remaining_runtime_bytes = budget
+        .post_load_reserve(false)?
+        .checked_add(budget.lm_head)
+        .and_then(|n| n.checked_add(budget.kv))
+        .and_then(|n| n.checked_add(budget.recurrent))
+        .and_then(|n| n.checked_add(budget.scratch))
+        .context("placement evaluation runtime VRAM overflow")?;
+    let total_vram_bytes = resident_dense_alloc_bytes
+        .checked_add(staging_alloc_bytes)
+        .and_then(|n| n.checked_add(preserved_expert_cache_bytes))
+        .and_then(|n| n.checked_add(remaining_runtime_bytes))
+        .context("placement evaluation total VRAM overflow")?;
+    Ok(PlacementEvaluation {
+        plan: layout.placement,
+        resident_dense_alloc_bytes,
+        staging_alloc_bytes,
+        staging_slot_capacities: budget.staging_slot_capacities,
+        staging_buffers: budget.staging_buffers,
+        preserved_expert_cache_bytes,
+        remaining_runtime_bytes,
+        total_vram_bytes,
+        streamed_layers: layout.streamed_layers,
+        packed_h2d_bytes_per_pass: layout.total_bytes,
+    })
+}
+
+/// Deterministic budget-aware placement optimizer (Stage C3).
+///
+/// Optimizes `resident_dense + staging + expert_cache + remaining_runtime` subject to `vram_cap`
+/// (defaulting to `baseline.total_vram_bytes` when `None`), preserving `expert_cache_bytes`:
+/// 1. Eliminate all dense streaming when full residency fits within `vram_cap`.
+/// 2. Eliminate complete streamed layers (recomputing compacted slot assignments each step).
+/// 3. Promote indivisible tensor groups in staging-slot bottleneck layers (unique or tied maxima).
+/// 4. Promote remaining indivisible tensor groups to reduce repeated H2D bytes within remaining headroom.
+/// 5. Fall back to the baseline prefix plan if no strictly better feasible candidate exists.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize_dense_placement(
+    m: &Model<'_>,
+    gpu: &dyn Backend,
+    ctx: usize,
+    chunk: usize,
+    resident_layers: usize,
+    margin: usize,
+    config: WeightStreamConfig,
+    expert_cache_bytes: usize,
+    vram_cap: Option<usize>,
+) -> anyhow::Result<OptimizedPlacement> {
+    let base_plan = DensePlacementPlan::prefix(m, resident_layers)?;
+    let baseline = evaluate_placement(m, gpu, ctx, chunk, margin, config, base_plan, expert_cache_bytes)?;
+    let cap = vram_cap.unwrap_or(baseline.total_vram_bytes);
+    let preserved_experts = baseline.preserved_expert_cache_bytes;
+
+    let build_result = |selected: PlacementEvaluation| -> OptimizedPlacement {
+        let promoted_full_residency = !baseline.streamed_layers.is_empty() && selected.streamed_layers.is_empty();
+        let mut promoted_layers: Vec<usize> = baseline
+            .streamed_layers
+            .iter()
+            .copied()
+            .filter(|il| !selected.streamed_layers.contains(il))
+            .collect();
+        promoted_layers.sort_unstable();
+        let mut promoted_tensors: Vec<(usize, &'static str)> = selected
+            .plan
+            .resident_tensors
+            .iter()
+            .copied()
+            .filter(|t| !baseline.plan.resident_tensors.contains(t))
+            .collect();
+        promoted_tensors.sort_unstable();
+        OptimizedPlacement {
+            baseline: baseline.clone(),
+            selected,
+            promoted_full_residency,
+            promoted_layers,
+            promoted_tensors,
+        }
+    };
+
+    if baseline.streamed_layers.is_empty() {
+        return Ok(build_result(baseline.clone()));
+    }
+
+    // Priority 1: eliminate all dense streaming if full residency fits within `cap`.
+    let full_eval = evaluate_placement(
+        m,
+        gpu,
+        ctx,
+        chunk,
+        margin,
+        config,
+        DensePlacementPlan::full_resident(m)?,
+        preserved_experts,
+    )?;
+    if full_eval.total_vram_bytes <= cap {
+        return Ok(build_result(full_eval));
+    }
+
+    let mut current = baseline.clone();
+
+    // Priority 2: eliminate complete streamed layers (recomputing slot assignments after each removal).
+    loop {
+        if current.streamed_layers.is_empty() {
+            break;
+        }
+        let mut best: Option<(usize, PlacementEvaluation)> = None;
+        for &il in &current.streamed_layers {
+            let mut cand_plan = current.plan.clone();
+            for name in layer_dense_tensor_names(m, il) {
+                cand_plan.resident_tensors.insert((il, name));
+            }
+            let eval = evaluate_placement(m, gpu, ctx, chunk, margin, config, cand_plan, preserved_experts)?;
+            if eval.total_vram_bytes > cap {
+                continue;
+            }
+            let h2d_saved = current.packed_h2d_bytes_per_pass.saturating_sub(eval.packed_h2d_bytes_per_pass);
+            let better = match &best {
+                None => h2d_saved > 0,
+                Some((best_il, best_eval)) => {
+                    let best_saved = current.packed_h2d_bytes_per_pass.saturating_sub(best_eval.packed_h2d_bytes_per_pass);
+                    (h2d_saved, std::cmp::Reverse(eval.total_vram_bytes), std::cmp::Reverse(il))
+                        > (best_saved, std::cmp::Reverse(best_eval.total_vram_bytes), std::cmp::Reverse(*best_il))
+                }
+            };
+            if better {
+                best = Some((il, eval));
+            }
+        }
+        match best {
+            Some((_, next)) => current = next,
+            None => break,
+        }
+    }
+
+    // Priority 3 & 4: promote indivisible tensor groups in bottleneck layers (unique or tied slot maxima)
+    // and then any remaining streamed tensor groups that strictly reduce H2D bytes within `cap`.
+    let max_tensor_steps = 64usize;
+    for _ in 0..max_tensor_steps {
+        if current.streamed_layers.is_empty() {
+            break;
+        }
+        let cur_layout = plan_dense_stream_for_placement(m, current.plan.clone(), gpu.name())?;
+        let buffers = config.buffers.max(1);
+        let slot_caps = cur_layout.slot_capacities(buffers);
+        let mut bottleneck_layers: Vec<usize> = Vec::new();
+        for (stream_idx, &(start, end)) in cur_layout.layer_ranges.iter().enumerate() {
+            let slot = stream_idx % buffers;
+            if end - start == slot_caps[slot] {
+                bottleneck_layers.push(cur_layout.streamed_layers[stream_idx]);
+            }
+        }
+
+        // Collect unique candidate groups: first individual groups in bottleneck layers, then
+        // tied-bottleneck same-suffix groups (to break ties across multiple max-sized layers),
+        // then remaining streamed groups.
+        let mut candidates: Vec<Vec<(usize, &'static str)>> = Vec::new();
+        let mut seen_keys: HashSet<Vec<(usize, &'static str)>> = HashSet::new();
+        let mut push_cand = |mut grp: Vec<(usize, &'static str)>| {
+            grp.sort_unstable();
+            grp.dedup();
+            if !grp.is_empty() && seen_keys.insert(grp.clone()) {
+                candidates.push(grp);
+            }
+        };
+
+        for &il in &bottleneck_layers {
+            for name in layer_dense_tensor_names(m, il) {
+                if !current.plan.is_resident(il, name) {
+                    let grp: Vec<_> = indivisible_tensor_group(m, il, name).into_iter().map(|n| (il, n)).collect();
+                    push_cand(grp);
+                }
+            }
+        }
+        if bottleneck_layers.len() > 1 {
+            let first_il = bottleneck_layers[0];
+            for name in layer_dense_tensor_names(m, first_il) {
+                if current.plan.is_resident(first_il, name) {
+                    continue;
+                }
+                let mut tied_grp = Vec::new();
+                for &il in &bottleneck_layers {
+                    if !current.plan.is_resident(il, name) && m.w.layer(il, name).is_ok() {
+                        for member in indivisible_tensor_group(m, il, name) {
+                            tied_grp.push((il, member));
+                        }
+                    }
+                }
+                if tied_grp.len() > indivisible_tensor_group(m, first_il, name).len() {
+                    push_cand(tied_grp);
+                }
+            }
+        }
+        for &il in &current.streamed_layers {
+            if bottleneck_layers.contains(&il) {
+                continue;
+            }
+            for name in layer_dense_tensor_names(m, il) {
+                if !current.plan.is_resident(il, name) {
+                    let grp: Vec<_> = indivisible_tensor_group(m, il, name).into_iter().map(|n| (il, n)).collect();
+                    push_cand(grp);
+                }
+            }
+        }
+
+        let mut best: Option<(Vec<(usize, &'static str)>, PlacementEvaluation)> = None;
+        for grp in candidates {
+            let mut cand_plan = current.plan.clone();
+            for &(il, name) in &grp {
+                cand_plan.resident_tensors.insert((il, name));
+            }
+            let eval = evaluate_placement(m, gpu, ctx, chunk, margin, config, cand_plan, preserved_experts)?;
+            if eval.total_vram_bytes > cap {
+                continue;
+            }
+            let h2d_saved = current.packed_h2d_bytes_per_pass.saturating_sub(eval.packed_h2d_bytes_per_pass);
+            let staging_saved = current.staging_alloc_bytes.saturating_sub(eval.staging_alloc_bytes);
+            if h2d_saved == 0 && staging_saved == 0 {
+                continue;
+            }
+            let layers_removed = current.streamed_layers.len().saturating_sub(eval.streamed_layers.len());
+            let score = (
+                layers_removed,
+                staging_saved > 0,
+                h2d_saved,
+                std::cmp::Reverse(eval.total_vram_bytes),
+            );
+            let better = match &best {
+                None => true,
+                Some((best_grp, best_eval)) => {
+                    let best_layers = current.streamed_layers.len().saturating_sub(best_eval.streamed_layers.len());
+                    let best_h2d = current.packed_h2d_bytes_per_pass.saturating_sub(best_eval.packed_h2d_bytes_per_pass);
+                    let best_stg = current.staging_alloc_bytes.saturating_sub(best_eval.staging_alloc_bytes);
+                    let best_score = (
+                        best_layers,
+                        best_stg > 0,
+                        best_h2d,
+                        std::cmp::Reverse(best_eval.total_vram_bytes),
+                    );
+                    score > best_score || (score == best_score && grp < *best_grp)
+                }
+            };
+            if better {
+                best = Some((grp, eval));
+            }
+        }
+        match best {
+            Some((_, next)) => current = next,
+            None => break,
+        }
+    }
+
+    // Fallback check: keep baseline if no strictly better placement was found.
+    let improved = current.streamed_layers.len() < baseline.streamed_layers.len()
+        || current.packed_h2d_bytes_per_pass < baseline.packed_h2d_bytes_per_pass
+        || current.staging_alloc_bytes < baseline.staging_alloc_bytes;
+    Ok(build_result(if improved { current } else { baseline.clone() }))
+}
+
+/// Evaluate whether the remaining streamed dense layers can become permanently resident using
+/// the VRAM released by eliminating their staging buffers, preserving `expert_cache_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assess_avoidable_staging(
+    m: &Model<'_>,
+    gpu: &dyn Backend,
+    ctx: usize,
+    chunk: usize,
+    resident_layers: usize,
+    margin: usize,
+    config: WeightStreamConfig,
+    expert_cache_bytes: usize,
+) -> anyhow::Result<AvoidableStagingAssessment> {
+    let gpu_name = gpu.name();
+    let baseline = compute_budget(m, gpu, ctx, chunk, resident_layers, margin, config)?;
+
+    let base_plan = DensePlacementPlan::prefix(m, resident_layers)?;
+    let full_plan = DensePlacementPlan::full_resident(m)?;
+    let base_entries = placement_resident_alloc_entries(m, &base_plan, gpu_name)?;
+    let full_entries = placement_resident_alloc_entries(m, &full_plan, gpu_name)?;
+    let baseline_dense_alloc = persistent_alloc_bytes(&base_entries, gpu_name)?;
+    let full_dense_alloc = persistent_alloc_bytes(&full_entries, gpu_name)?;
+    let baseline_staging_alloc: usize = baseline.staging_slot_capacities[..baseline.staging_buffers.min(2)]
+        .iter()
+        .map(|&cap| standalone_alloc_bytes(cap, gpu_name))
+        .sum();
+
+    // Preserve the same routed-expert cache allocation on both sides of the comparison:
+    // on Vulkan MoE streaming, `baseline.required_experts` is full cache; on CUDA/HIP,
+    // `expert_cache_bytes` represents the real baseline partial or full expert cache.
+    let preserved_expert_cache = expert_cache_bytes.max(baseline.required_experts);
+    let runtime_common = baseline
+        .post_load_reserve(false)?
+        .checked_add(baseline.lm_head)
+        .and_then(|n| n.checked_add(baseline.kv))
+        .and_then(|n| n.checked_add(baseline.recurrent))
+        .and_then(|n| n.checked_add(baseline.scratch))
+        .and_then(|n| n.checked_add(preserved_expert_cache))
+        .context("avoidable staging common VRAM overflow")?;
+
+    let baseline_complete_vram = runtime_common
+        .checked_add(baseline_dense_alloc)
+        .and_then(|n| n.checked_add(baseline_staging_alloc))
+        .context("avoidable staging baseline VRAM overflow")?;
+    let full_resident_complete_vram = runtime_common
+        .checked_add(full_dense_alloc)
+        .context("avoidable staging full-resident VRAM overflow")?;
+
+    Ok(AvoidableStagingAssessment {
+        baseline_resident_layers: resident_layers,
+        total_layers: m.cfg.n_layer,
+        baseline_dense_alloc_bytes: baseline_dense_alloc,
+        baseline_staging_alloc_bytes: baseline_staging_alloc,
+        full_dense_alloc_bytes: full_dense_alloc,
+        preserved_expert_cache_bytes: preserved_expert_cache,
+        baseline_complete_vram,
+        full_resident_complete_vram,
+        full_residency_feasible: resident_layers < m.cfg.n_layer
+            && full_resident_complete_vram <= baseline_complete_vram,
+    })
+}
+
 /// Estimate VRAM and owned host RAM budget for dense layer streaming under `config`.
 pub(crate) fn compute_budget(
     m: &Model<'_>,
@@ -1254,7 +1933,11 @@ pub(super) fn compute_budget_for_layout(
     let c = &m.cfg;
     let gpu_name = gpu.name();
     let resident_layers = layout.resident_layers;
-    let resident_weights = resident_weight_bytes(m, resident_layers, gpu_name)?;
+    let resident_weights = if layout.has_streamed_layers() {
+        resident_weight_bytes_for_placement(m, &layout.placement, gpu_name)?
+    } else {
+        resident_weight_bytes(m, m.cfg.n_layer, gpu_name)?
+    };
     let slot_caps = layout.slot_capacities(config.buffers);
     let staging_slot = slot_caps.iter().copied().max().unwrap_or(0);
     let packed_host = layout.total_bytes;
@@ -4145,5 +4828,243 @@ mod tests {
         assert_eq!(h2d_summary[0], h2d_summary[1]);
         assert_eq!(h2d_summary[1], h2d_summary[2]);
         assert_eq!(h2d_summary[0].0, 4);
+    }
+
+    #[test]
+    fn stage_c1_avoidable_staging_assessment_and_promotion() {
+        let dir = TempDir::new("stage_c1");
+        let p = dir.path().join("q35_c1.gguf");
+        write_qwen35_gguf(&p, &Qwen35Opts { layers: 4, ..Qwen35Opts::default() });
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+
+        let mock = MockGpu::new("vulkan", 512 << 20, 1024 << 20);
+        let h = MockHandle(mock.clone());
+        // 2/4 resident with 2 staging slots: 2 remaining layers fit inside their own 2 staging slots!
+        let a2 = assess_avoidable_staging(&m, &h, 64, 16, 2, 0, WeightStreamConfig::async_double(), 0).unwrap();
+        assert!(a2.full_residency_feasible, "2/4 async-2 should be promotable: {a2:?}");
+        assert!(a2.full_resident_complete_vram <= a2.baseline_complete_vram);
+        assert!(a2.baseline_staging_alloc_bytes > 0);
+
+        // 3/4 resident with 1 staging slot (sync): 1 remaining layer fits inside its own 1 staging slot!
+        let a3 = assess_avoidable_staging(&m, &h, 64, 16, 3, 0, WeightStreamConfig::sync(), 0).unwrap();
+        assert!(a3.full_residency_feasible, "3/4 sync should be promotable: {a3:?}");
+
+        // 1/4 resident with 2 staging slots: 3 remaining layers exceed 2 staging slots -> not promotable.
+        let a1 = assess_avoidable_staging(&m, &h, 64, 16, 1, 0, WeightStreamConfig::async_double(), 0).unwrap();
+        assert!(!a1.full_residency_feasible, "1/4 async-2 must not be promoted: {a1:?}");
+
+        // Explicit load_with_stream_config preserves exact resident_layers=2 (no silent reinterpretation).
+        let gm_explicit = GpuModel::load_with_stream_config(
+            &m, Box::new(MockHandle(mock.clone())), 64, 16, 0, 0, 2, WeightStreamConfig::async_double(), None,
+        ).unwrap();
+        assert_eq!(gm_explicit.stream_stats().unwrap().resident_layers, 2);
+
+        // Opt-in load_with_promoted_stream_config eliminates staging and reuses upstream resident path.
+        let gm_promoted = GpuModel::load_with_promoted_stream_config(
+            &m, Box::new(MockHandle(mock.clone())), 64, 16, 0, 0, 2, WeightStreamConfig::async_double(), None, 0,
+        ).unwrap();
+        assert!(gm_promoted.stream_stats().is_none(), "promoted model must have zero dense staging");
+
+        // MoE partial-cache preservation on CUDA: expert_cache_bytes is preserved on both sides.
+        let p_moe = dir.path().join("moe_c1.gguf");
+        write_qwen35_gguf(&p_moe, &Qwen35Opts { layers: 4, moe: true, ..Qwen35Opts::default() });
+        let gm_f = Gguf::open(&p_moe).unwrap();
+        let m_moe = Model::load(&gm_f).unwrap();
+        let cuda_mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+        let partial_cache = 8 << 20;
+        let a_moe = assess_avoidable_staging(
+            &m_moe, &MockHandle(cuda_mock), 64, 16, 2, 0, WeightStreamConfig::async_double(), partial_cache,
+        ).unwrap();
+        assert_eq!(a_moe.preserved_expert_cache_bytes, partial_cache);
+        assert!(a_moe.full_residency_feasible);
+    }
+
+    #[test]
+    fn stage_c2_mixed_tensor_residency_non_contiguous_schedule_and_gpu_parity() {
+        let dir = TempDir::new("stage_c2");
+        let p = dir.path().join("q3_c2.gguf");
+        write_multilayer_qwen3(&p, 5, true);
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+
+        // 1. Non-contiguous schedule + partial layer:
+        //    L0 fully resident (prefix), L1 partial (ffn_gate promoted), L2 fully resident (middle!),
+        //    L3 fully streamed, L4 fully streamed -> streamed_layers = [1, 3, 4].
+        let mut promoted = vec![(1, "ffn_gate.weight")];
+        for name in layer_dense_tensor_names(&m, 2) {
+            promoted.push((2, name));
+        }
+        let plan = DensePlacementPlan::with_promoted(&m, 1, &promoted).unwrap();
+        assert_eq!(plan.fully_resident_layer_count(&m), 2);
+        let layout = plan_dense_stream_for_placement(&m, plan.clone(), "vulkan").unwrap();
+        assert_eq!(layout.streamed_layers, vec![1, 3, 4]);
+        assert_eq!(layout.layer_to_stream_idx, vec![None, Some(0), None, Some(1), Some(2)]);
+        // L1's promoted ffn_gate.weight must NOT appear in packed streamed specs (zero duplication).
+        assert!(!layout.specs.iter().any(|s| s.il == 1 && s.name == "ffn_gate.weight"));
+        assert!(!layout.specs.iter().any(|s| s.il == 2));
+
+        // Slot capacities recomputed over compacted [L1(s0), L3(s1), L4(s0)].
+        let prefix_layout = plan_dense_stream_layers(&m, 1, "vulkan").unwrap();
+        assert!(layout.total_bytes < prefix_layout.total_bytes);
+
+        let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+        let mut gm = GpuModel::load_with_placement(
+            &m, Box::new(MockHandle(mock.clone())), 64, 4, 0, 0, plan.clone(), WeightStreamConfig::async_double(), None,
+        ).unwrap();
+        let ds = gm.stream.as_ref().unwrap();
+        assert_eq!(ds.streamed_layers, vec![1, 3, 4]);
+        assert_eq!(ds.next_streamed_layer(0), Some(1));
+        assert_eq!(ds.next_streamed_layer(1), Some(3));
+        assert_eq!(ds.next_streamed_layer(3), Some(4));
+        assert_eq!(ds.next_streamed_layer(4), None);
+
+        gm.step(1).unwrap();
+        let st = gm.stream_stats().unwrap();
+        assert_eq!(st.htod_transfers, 3, "only 3 non-empty streamed layers transfer per step");
+        assert_eq!(st.slot_transfers, [2, 1], "L1->s0, L3->s1, L4->s0");
+
+        // 2. Empty streamed schedule via DensePlacementPlan::full_resident -> zero staging.
+        let full_plan = DensePlacementPlan::full_resident(&m).unwrap();
+        let gm_full = GpuModel::load_with_placement(
+            &m, Box::new(MockHandle(mock.clone())), 64, 4, 0, 0, full_plan, WeightStreamConfig::async_double(), None,
+        ).unwrap();
+        assert!(gm_full.stream_stats().is_none());
+
+        // 3. Non-fused tensor promotes individually without dragging unrelated tensors.
+        let p_q35 = dir.path().join("q35_c2.gguf");
+        write_qwen35_gguf(&p_q35, &Qwen35Opts { layers: 4, ..Qwen35Opts::default() });
+        let gf = Gguf::open(&p_q35).unwrap();
+        let mf = Model::load(&gf).unwrap();
+        let single_plan = DensePlacementPlan::with_promoted(&mf, 0, &[(0, "attn_qkv.weight")]).unwrap();
+        assert!(single_plan.is_resident(0, "attn_qkv.weight"));
+        assert!(!single_plan.is_resident(0, "attn_gate.weight"));
+
+        // 4. Live Vulkan GPU parity for partial + non-contiguous mixed residency (if GPU available).
+        if let Some(bk_ref) = open_live_gpu("vulkan") {
+            let prompt = [1u32, 3, 5, 2, 4, 6];
+            let mut gm_ref = GpuModel::load(&m, bk_ref, 64, 4, 0, 0).unwrap();
+            gm_ref.short = 2;
+            let ref_pf = gm_ref.prefill(&prompt).unwrap();
+            let ref_d1 = gm_ref.step(2).unwrap();
+
+            let bk_mix = open_live_gpu("vulkan").unwrap();
+            let mut gm_mix = GpuModel::load_with_placement(
+                &m, bk_mix, 64, 4, 0, 0, plan, WeightStreamConfig::async_double(), None,
+            ).unwrap();
+            gm_mix.short = 2;
+            let mix_pf = gm_mix.prefill(&prompt).unwrap();
+            let mix_d1 = gm_mix.step(2).unwrap();
+            compare_logits("stage_c2 mixed residency prefill", &mix_pf, &ref_pf, 1e-5, 1e-4);
+            compare_logits("stage_c2 mixed residency decode", &mix_d1, &ref_d1, 1e-5, 1e-4);
+            let st_mix = gm_mix.stream_stats().unwrap();
+            // 2 prefill chunks (4 + 2) + 1 decode step = 3 passes * 3 streamed layers = 9 H2D transfers
+            assert_eq!(st_mix.htod_transfers, 9);
+        }
+    }
+
+    #[test]
+    fn stage_c3_budget_aware_optimizer_determinism_bottlenecks_and_moe_independence() {
+        let dir = TempDir::new("stage_c3");
+        // 6-layer Qwen3.5 hybrid (Delta + Attn mix): asymmetric layer sizes create unique slot bottlenecks.
+        let p = dir.path().join("q35_c3.gguf");
+        write_qwen35_gguf(&p, &Qwen35Opts { layers: 6, ..Qwen35Opts::default() });
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+
+        let mock = MockGpu::new("vulkan", 512 << 20, 1024 << 20);
+        let h = MockHandle(mock.clone());
+
+        // 1. Priority 1: 4/6 async-2 -> full dense residency (2 streamed layers fit in 2 staging slots).
+        let opt_full = optimize_dense_placement(&m, &h, 64, 16, 4, 0, WeightStreamConfig::async_double(), 0, None).unwrap();
+        assert!(opt_full.promoted_full_residency);
+        assert!(opt_full.selected.streamed_layers.is_empty());
+        assert_eq!(opt_full.selected.staging_alloc_bytes, 0);
+        assert_eq!(opt_full.selected.packed_h2d_bytes_per_pass, 0);
+        assert!(opt_full.selected.total_vram_bytes <= opt_full.baseline.total_vram_bytes);
+
+        // 2a. Unique staging bottleneck (4-layer Qwen3.5, res=1 -> streamed [1(D), 2(D), 3(A)]):
+        //     Slot 0 holds [1(D), 3(A)] so L1 is a unique max (Delta > Attn). Promoting tensors from L1
+        //     shrinks slot 0 staging by the same bytes added to resident_dense -> net <= 0 VRAM,
+        //     strictly reducing both staging and repeated H2D bytes!
+        let p4 = dir.path().join("q35_c3_4l.gguf");
+        write_qwen35_gguf(&p4, &Qwen35Opts { layers: 4, ..Qwen35Opts::default() });
+        let g4 = Gguf::open(&p4).unwrap();
+        let m4 = Model::load(&g4).unwrap();
+        let opt_a = optimize_dense_placement(&m4, &h, 64, 16, 1, 0, WeightStreamConfig::async_double(), 0, None).unwrap();
+        let opt_b = optimize_dense_placement(&m4, &h, 64, 16, 1, 0, WeightStreamConfig::async_double(), 0, None).unwrap();
+        assert_eq!(opt_a, opt_b, "optimizer must be deterministic");
+        assert!(opt_a.selected.total_vram_bytes <= opt_a.baseline.total_vram_bytes);
+        assert!(opt_a.selected.packed_h2d_bytes_per_pass < opt_a.baseline.packed_h2d_bytes_per_pass);
+        assert!(opt_a.selected.staging_alloc_bytes < opt_a.baseline.staging_alloc_bytes);
+
+        // 2b. Tied staging maxima (6-layer Qwen3.5, res=1 -> slot0=[1(D),3(A),5(D)], slot1=[2(D),4(D)]):
+        //     Both slots have tied Delta maxima, so with zero extra VRAM headroom the optimizer
+        //     must stay <= baseline VRAM and never overcommit.
+        let opt_tied = optimize_dense_placement(&m, &h, 64, 16, 1, 0, WeightStreamConfig::async_double(), 0, None).unwrap();
+        assert!(opt_tied.selected.total_vram_bytes <= opt_tied.baseline.total_vram_bytes);
+
+        // 3. Budget headroom allows eliminating whole streamed layers (Priority 2) before tensor promotion.
+        let one_layer_extra = opt_tied.baseline.staging_slot_capacities[0];
+        let opt_headroom = optimize_dense_placement(
+            &m,
+            &h,
+            64,
+            16,
+            1,
+            0,
+            WeightStreamConfig::async_double(),
+            0,
+            Some(opt_tied.baseline.total_vram_bytes + one_layer_extra),
+        )
+        .unwrap();
+        assert!(opt_headroom.selected.total_vram_bytes <= opt_tied.baseline.total_vram_bytes + one_layer_extra);
+        assert!(opt_headroom.selected.streamed_layers.len() < opt_tied.baseline.streamed_layers.len());
+
+        // 4. Fallback when vram_cap is strictly below any feasible candidate: returns baseline unchanged.
+        let opt_tight = optimize_dense_placement(&m, &h, 64, 16, 1, 0, WeightStreamConfig::sync(), 0, Some(1)).unwrap();
+        assert_eq!(opt_tight.selected, opt_tight.baseline);
+
+        // 5. MoE partial expert-cache independence on CUDA: expert_cache_bytes is preserved verbatim.
+        let p_moe = dir.path().join("moe_c3.gguf");
+        write_qwen35_gguf(&p_moe, &Qwen35Opts { layers: 6, moe: true, ..Qwen35Opts::default() });
+        let gm_f = Gguf::open(&p_moe).unwrap();
+        let m_moe = Model::load(&gm_f).unwrap();
+        let cuda_mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+        let partial_cache = 16 << 20;
+        let opt_moe = optimize_dense_placement(
+            &m_moe,
+            &MockHandle(cuda_mock),
+            64,
+            16,
+            4,
+            0,
+            WeightStreamConfig::async_double(),
+            partial_cache,
+            None,
+        )
+        .unwrap();
+        assert_eq!(opt_moe.baseline.preserved_expert_cache_bytes, partial_cache);
+        assert_eq!(opt_moe.selected.preserved_expert_cache_bytes, partial_cache);
+        assert!(opt_moe.promoted_full_residency);
+
+        // 6. Live Vulkan GPU numerical parity for optimizer-selected mixed placement.
+        if let Some(bk_ref) = open_live_gpu("vulkan") {
+            let prompt = [1u32, 3, 5, 2, 4, 6];
+            let mut gm_ref = GpuModel::load(&m4, bk_ref, 64, 16, 0, 0).unwrap();
+            gm_ref.short = 2;
+            let ref_pf = gm_ref.prefill(&prompt).unwrap();
+            let ref_d1 = gm_ref.step(2).unwrap();
+
+            let bk_opt = open_live_gpu("vulkan").unwrap();
+            let mut gm_opt = GpuModel::load_with_placement(
+                &m4, bk_opt, 64, 16, 0, 0, opt_a.selected.plan.clone(), WeightStreamConfig::async_double(), None,
+            ).unwrap();
+            gm_opt.short = 2;
+            let opt_pf = gm_opt.prefill(&prompt).unwrap();
+            let opt_d1 = gm_opt.step(2).unwrap();
+            compare_logits("stage_c3 optimized placement prefill", &opt_pf, &ref_pf, 1e-5, 1e-4);
+            compare_logits("stage_c3 optimized placement decode", &opt_d1, &ref_d1, 1e-5, 1e-4);
+        }
     }
 }

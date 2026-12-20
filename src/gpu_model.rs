@@ -94,7 +94,10 @@ mod prefill;
 pub mod pf_prof;
 pub mod rpc;
 
-pub use dense_stream::{DenseStreamBudget, DenseStreamStats, WeightStreamConfig, WeightStreamMode};
+pub use dense_stream::{
+    AvoidableStagingAssessment, DensePlacementPlan, DenseStreamBudget, DenseStreamStats,
+    OptimizedPlacement, PlacementEvaluation, WeightStreamConfig, WeightStreamMode,
+};
 use dense_stream::{DenseStream, SlotState, StreamHealth};
 #[cfg(test)]
 use dense_stream::StreamFault;
@@ -1281,6 +1284,106 @@ impl<'a> GpuModel<'a> {
         dense_stream::compute_budget(m, gpu, ctx, chunk, resident_layers, vram_margin, config)
     }
 
+    /// Deterministic budget-aware dense placement optimizer (Stage C3) evaluating
+    /// `resident_dense + staging + expert_cache + remaining_runtime` without reducing `expert_cache_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn optimize_dense_placement(
+        m: &Model<'_>,
+        gpu: &dyn Backend,
+        ctx: usize,
+        chunk: usize,
+        resident_layers: usize,
+        vram_margin: usize,
+        config: WeightStreamConfig,
+        expert_cache_bytes: usize,
+        vram_cap: Option<usize>,
+    ) -> anyhow::Result<OptimizedPlacement> {
+        dense_stream::optimize_dense_placement(
+            m,
+            gpu,
+            ctx,
+            chunk,
+            resident_layers,
+            vram_margin,
+            config,
+            expert_cache_bytes,
+            vram_cap,
+        )
+    }
+
+    /// Evaluate whether all remaining streamed dense layers can be promoted to permanent residency
+    /// using the VRAM freed by eliminating staging buffers, preserving `expert_cache_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assess_avoidable_staging(
+        m: &Model<'_>,
+        gpu: &dyn Backend,
+        ctx: usize,
+        chunk: usize,
+        resident_layers: usize,
+        vram_margin: usize,
+        config: WeightStreamConfig,
+        expert_cache_bytes: usize,
+    ) -> anyhow::Result<AvoidableStagingAssessment> {
+        dense_stream::assess_avoidable_staging(
+            m,
+            gpu,
+            ctx,
+            chunk,
+            resident_layers,
+            vram_margin,
+            config,
+            expert_cache_bytes,
+        )
+    }
+
+    /// Single-device load that promotes an eligible streaming configuration to the existing upstream
+    /// fully-resident dense path before allocating weights or staging buffers when `assess_avoidable_staging`
+    /// proves full residency fits within `<=` the baseline streaming VRAM budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_promoted_stream_config(
+        m: &'a Model<'a>,
+        gpu: Box<dyn Backend>,
+        ctx: usize,
+        chunk: usize,
+        vram_margin: usize,
+        k: usize,
+        resident_layers: usize,
+        stream_config: WeightStreamConfig,
+        host_cap: Option<u64>,
+        expert_cache_bytes: usize,
+    ) -> anyhow::Result<GpuModel<'a>> {
+        dense_stream::validate_resident_layers(m, resident_layers)?;
+        let effective_res = if resident_layers < m.cfg.n_layer {
+            let a = dense_stream::assess_avoidable_staging(
+                m,
+                &*gpu,
+                ctx,
+                chunk,
+                resident_layers,
+                vram_margin,
+                stream_config,
+                expert_cache_bytes,
+            )?;
+            if a.full_residency_feasible {
+                crate::say!(
+                    "dense streaming: promoted {resident_layers}/{} -> {}/{} fully resident (complete VRAM {:.1} MiB <= {:.1} MiB, eliminated {:.1} MiB staging)",
+                    m.cfg.n_layer,
+                    m.cfg.n_layer,
+                    m.cfg.n_layer,
+                    a.full_resident_complete_vram as f64 / 1048576.0,
+                    a.baseline_complete_vram as f64 / 1048576.0,
+                    a.baseline_staging_alloc_bytes as f64 / 1048576.0,
+                );
+                m.cfg.n_layer
+            } else {
+                resident_layers
+            }
+        } else {
+            resident_layers
+        };
+        Self::load_with_stream_config(m, gpu, ctx, chunk, vram_margin, k, effective_res, stream_config, host_cap)
+    }
+
     /// Dense streaming configuration, synchronization, memory, and timing telemetry when active.
     pub fn stream_stats(&self) -> Option<DenseStreamStats> {
         self.stream.as_ref().map(|s| s.stats(self.m.cfg.n_layer))
@@ -1301,7 +1404,27 @@ impl<'a> GpuModel<'a> {
         dense_stream::validate_resident_layers(m, resident_layers)?;
         stream_config.validate()?;
         let snap = std::env::var_os("STRATA_SPEC_SNAP").is_some();
-        Self::load_part_with_stream(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, snap, Some((resident_layers, stream_config)), host_cap)
+        let placement = DensePlacementPlan::prefix(m, resident_layers)?;
+        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, snap, Some((placement, stream_config)), host_cap)
+    }
+
+    /// Single-device load with an explicit per-tensor `DensePlacementPlan` (supports full residency,
+    /// prefix residency, partially resident layers, and non-contiguous streamed-layer schedules).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_placement(
+        m: &'a Model<'a>,
+        gpu: Box<dyn Backend>,
+        ctx: usize,
+        chunk: usize,
+        vram_margin: usize,
+        k: usize,
+        placement: DensePlacementPlan,
+        stream_config: WeightStreamConfig,
+        host_cap: Option<u64>,
+    ) -> anyhow::Result<GpuModel<'a>> {
+        stream_config.validate()?;
+        let snap = std::env::var_os("STRATA_SPEC_SNAP").is_some();
+        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, snap, Some((placement, stream_config)), host_cap)
     }
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
@@ -1311,12 +1434,13 @@ impl<'a> GpuModel<'a> {
     /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part_with_stream(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, snap, None, None)
+        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, snap, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn load_part_with_stream(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(usize, WeightStreamConfig)>, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
-        let stream_resident = stream_spec.map(|(res, _)| res);
+    fn load_part_with_placement(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(DensePlacementPlan, WeightStreamConfig)>, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
+        let stream_resident = stream_spec.as_ref().map(|(plan, _)| plan.fully_resident_layer_count(m));
+        let placement_guard = stream_spec.as_ref().map(|(plan, _)| plan.clone());
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
@@ -1333,7 +1457,8 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
-        if let Some((res, cfg)) = stream_spec {
+        if let Some((ref plan, cfg)) = stream_spec {
+            let res = plan.fully_resident_layer_count(m);
             dense_stream::validate_streaming_config(m, range.clone(), ns, k, snap, res)?;
             let cap = dense_stream::validate_backend_capability(&*gpu, cfg)?;
             if cfg.mode == WeightStreamMode::Async && !cap.has_copy_queue_overlap() && res < c.n_layer {
@@ -1368,7 +1493,11 @@ impl<'a> GpuModel<'a> {
         };
         let (free0, total0) = gpu.mem_info()?;
         let stream_plan = match stream_spec {
-            Some((res, cfg)) => Some((res, cfg, dense_stream::plan_dense_stream_layers(m, res, gpu.name())?)),
+            Some((plan, cfg)) => {
+                let layout = dense_stream::plan_dense_stream_for_placement(m, plan, gpu.name())?;
+                let res = layout.resident_layers;
+                Some((res, cfg, layout))
+            }
             None => None,
         };
         let stream_budget = match &stream_plan {
@@ -1379,8 +1508,19 @@ impl<'a> GpuModel<'a> {
                     let owned = b.total_host_bytes(m.ram_estimate(), gpu.name())?;
                     ensure!(u64::try_from(owned)? <= cap, "dense streaming needs at least {owned} B of owned host RAM (model and streaming reserve), over the {cap} B RAM cap");
                 }
-                if res < c.n_layer {
+                if layout.has_streamed_layers() {
                     b.log(m.ram_estimate(), gpu.name(), free0, total0);
+                    if let Ok(a) = dense_stream::assess_avoidable_staging(m, &*gpu, ctx, chunk, res, vram_margin, cfg, b.required_experts) {
+                        if a.full_residency_feasible {
+                            crate::say!(
+                                "dense streaming note: all {} layers fit permanently in <= the streaming VRAM budget ({:.1} MiB <= {:.1} MiB, staging {:.1} MiB avoidable); keeping explicit --resident-layers {res} as requested",
+                                c.n_layer,
+                                a.full_resident_complete_vram as f64 / 1048576.0,
+                                a.baseline_complete_vram as f64 / 1048576.0,
+                                a.baseline_staging_alloc_bytes as f64 / 1048576.0,
+                            );
+                        }
+                    }
                 }
                 dense_stream::check_vram_budget(free0, total0, b.required_vram()?, ctx, chunk.min(ctx), res, c.n_layer, "pre-load")?;
                 Some(b)
@@ -1388,7 +1528,7 @@ impl<'a> GpuModel<'a> {
             None => None,
         };
         let (mut dense_stream, stream_tensors) = match stream_plan {
-            Some((res, cfg, layout)) if res < c.n_layer => {
+            Some((_, cfg, layout)) if layout.has_streamed_layers() => {
                 let (ds, map) = dense_stream::build_dense_stream(m, &*gpu, layout, cfg)?;
                 if cfg.mode == WeightStreamMode::Async { gpu.enable_stream_copy(); }
                 (Some(ds), map)
@@ -1400,8 +1540,10 @@ impl<'a> GpuModel<'a> {
             if let Some(gt) = stream_tensors.get(&(il, s)) {
                 return Ok(gt.clone());
             }
-            if stream_resident.filter(|&res| res < c.n_layer).is_some_and(|res| il >= res) {
-                anyhow::bail!("dense layer streaming: unexpected tensor blk.{il}.{s} not in stream layout");
+            if let Some(plan) = &placement_guard {
+                if !plan.is_resident(il, s) {
+                    anyhow::bail!("dense layer streaming: unexpected tensor blk.{il}.{s} not in stream layout");
+                }
             }
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
             if p != il && !m.w.g.tensors.contains_key(&format!("blk.{il}.{s}")) {
@@ -2336,10 +2478,9 @@ impl<'a> GpuModel<'a> {
         if self.m.cfg.is_moe() {
             Self::check_moe_stream_cache(&*self.gpu, self.cache.as_ref())?;
         }
-        if il < ds.resident_layers { return Ok(()); }
+        let Some(idx) = ds.stream_idx_for_layer(il) else { return Ok(()); };
         ensure!(!self.gpu.capturing(), "dense layer streaming cannot run during GPU graph capture");
         ensure!(!self.gpu.beside_active(), "dense layer streaming cannot run while an async side queue is active");
-        let idx = il.checked_sub(ds.resident_layers).context("dense stream layer index underflow")?;
         let slot_idx = ds.slot_for_stream_idx(idx);
         let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
         let state = slot.state.get();
@@ -2410,8 +2551,7 @@ impl<'a> GpuModel<'a> {
     /// kernels have been enqueued, recording the GPU-side consumed dependency for safe future reuse.
     pub(super) fn finish_stream_layer(&self, il: usize) -> anyhow::Result<()> {
         let Some(ds) = &self.stream else { return Ok(()) };
-        if il < ds.resident_layers { return Ok(()); }
-        let idx = il.checked_sub(ds.resident_layers).context("dense stream layer index underflow")?;
+        let Some(idx) = ds.stream_idx_for_layer(il) else { return Ok(()); };
         let slot_idx = ds.slot_for_stream_idx(idx);
         let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
         ensure!(

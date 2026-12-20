@@ -5765,7 +5765,18 @@ fn prepare_dense_stream_settings(s: &CalibSettings, g: &Gguf, arch: &str) -> any
                 .iter()
                 .find(|c| c.mode == WeightStreamMode::Async && c.buffers == 2)
                 .and_then(|&cfg| (0..=max_sync_fit).rev().find(|&r| fits(r, cfg)));
-            resident_layer_grid(n_layer, max_sync_fit, max_async2_fit)
+            let mut grid = resident_layer_grid(n_layer, max_sync_fit, max_async2_fit);
+            // Stage C1: in auto-derived calibration (no explicit `--resident-layers`), prune avoidable
+            // near-full streaming candidates when full residency fits in <= the same complete VRAM.
+            if grid.contains(&n_layer) {
+                grid.retain(|&r| {
+                    r == n_layer || !stream_configs.iter().all(|&cfg| {
+                        GpuModel::assess_avoidable_staging(&m, &*gpu, s.ctx, min_chunk, r, margin, cfg, 0)
+                            .is_ok_and(|a| a.full_residency_feasible)
+                    })
+                });
+            }
+            grid
         };
         (stream_configs, resident_values)
     };
