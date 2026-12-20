@@ -1188,14 +1188,16 @@ impl Usage {
     }
 
     /// Adds one request to `path` (written to a temporary file and renamed, so a crash leaves the old totals).
-    // ponytail: read-modify-write per request under a process lock; two servers sharing the file can lose counts.
     pub fn add(path: &Path, key: &str, l: &Last) -> anyhow::Result<()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+        // Servers sharing a data directory must lock the same file across renames of usage.json.
+        let lock = std::fs::File::options().write(true).create(true).truncate(false).open(path.with_extension("json.lock"))?;
+        lock.lock()?;
         let mut u = Usage::load(path)?;
         u.models.entry(l.model.clone()).or_default().add(l);
         u.keys.entry(key.to_string()).or_default().add(l);
-        if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&u)?)?;
         Ok(std::fs::rename(&tmp, path)?)
@@ -1272,6 +1274,32 @@ mod usage_tests {
     use super::{Last, Usage, date};
 
     #[test]
+    fn usage_from_two_servers() {
+        use std::{env, fs, process};
+        const N: u64 = 64;
+        if let Some(path) = env::var_os("STRATA_TEST_USAGE_PATH") {
+            let last = Last { model: "tiny".into(), prompt_tokens: 3, ..Default::default() };
+            for _ in 0..N { Usage::add(path.as_ref(), "open", &last).unwrap(); }
+            return;
+        }
+
+        // Each server has its own process mutex and shares the same data directory.
+        let dir = env::temp_dir().join(format!("strata-servers-{}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("usage.json");
+        let servers = [(); 2].map(|_| process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "serve::usage_tests::usage_from_two_servers"])
+            .env("STRATA_TEST_USAGE_PATH", &path).spawn().unwrap());
+        let results = servers.map(|mut s| s.wait().unwrap());
+        let usage = Usage::load(&path);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(results.iter().all(|s| s.success()));
+        let u = usage.unwrap();
+        assert_eq!(u.models["tiny"].requests, 2 * N);
+        assert_eq!(u.keys["open"].prompt_tokens, 2 * N * 3);
+    }
+
+    #[test]
     fn usage_adds_and_persists() {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(1795728053), "2026-11-26");
@@ -1285,6 +1313,7 @@ mod usage_tests {
         Usage::add(&p, "bob", &l(30, "b")).unwrap();
         let u = Usage::load(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(p.with_extension("json.lock")).unwrap();
         let a = &u.models["a"];
         assert_eq!((a.requests, a.prompt_tokens, a.cached_tokens, a.completion_tokens, a.first, a.last), (2, 200, 80, 40, 10, 20));
         assert_eq!((u.keys["open"].requests, u.keys["bob"].requests, u.models["b"].first), (2, 1, 30));

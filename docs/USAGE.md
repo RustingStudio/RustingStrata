@@ -22,7 +22,8 @@ A failed command prints one `error: ...` line and exits with status 1. Colours g
 turns them off.
 
 `serve` adds each answered chat to `usage.json` next to the default models folder
-(`~/.local/share/rusting_strata/usage.json` on Linux). Delete the file to start `stats` again.
+(`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
+updating the totals. To reset `stats`, stop the servers and delete only `usage.json`.
 
 ## Terminal
 
