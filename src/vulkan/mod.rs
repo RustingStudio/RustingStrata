@@ -2457,3 +2457,56 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn host_readback_requires_pending_work_outside_recording() {
+    assert!(check_readback(false, false, false, true).is_ok());
+    assert!(check_readback(false, false, false, false).is_err());
+    assert!(check_readback(true, false, false, true).is_err());
+    assert!(check_readback(false, true, false, true).is_err());
+    assert!(check_readback(false, false, true, true).is_err());
+}
+
+/// Hold the second submission behind the unused transfer timeline. Even if the
+/// waiter regresses to waiting for all work, release the gate before asserting.
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn host_readback_waits_only_for_the_requested_submission() -> anyhow::Result<()> {
+    let gpu = Vk::new(0)?;
+    assert!(!gpu.copy_beside_overlaps());
+    gpu.sync()?;
+    assert!(gpu.kick_signal().is_err());
+    gpu.batch(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    gpu.graph(42, &mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    if gpu.beside_overlaps() {
+        gpu.beside(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    }
+    let (a, pa) = gpu.host_mailbox(64)?;
+    let (b, pb) = gpu.host_mailbox(64)?;
+    let ones = (&gpu as &dyn Backend).zeros::<f32>(64)?;
+    (&gpu as &dyn Backend).put(&[1.0f32; 64], &ones, 0)?;
+    gpu.add(a.addr(), ones.addr(), 64)?;
+    let first = gpu.kick_signal()?.unwrap();
+    let wait = gpu.signal_waiter().unwrap();
+    let foreign = HostSignal { timeline: Arc::new(()), value: first.value };
+    assert!(wait(foreign).is_err());
+    gpu.add(b.addr(), ones.addr(), 64)?;
+    let gate = gpu.0.st().tval + 1;
+    gpu.0.st().twait = gate;
+    let second = gpu.kick_signal()?.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let value = first.value();
+    let worker = wait.clone();
+    std::thread::spawn(move || { let _ = tx.send(worker(first)); });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    unsafe {
+        gpu.0.dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gpu.0.tsem).value(gate))?;
+    }
+    result??;
+    assert!(second.value() > value && value > 0);
+    for i in 0..64 { assert_eq!(unsafe { pa.cast::<f32>().add(i).read_volatile() }, 1.0); }
+    drop(gpu);
+    wait(second)?;
+    for i in 0..64 { assert_eq!(unsafe { pb.cast::<f32>().add(i).read_volatile() }, 1.0); }
+    Ok(())
+}

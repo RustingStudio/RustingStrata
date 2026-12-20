@@ -307,6 +307,16 @@ pub trait Backend: Send {
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
     /// Submit pending compute writes for host readback. Unsupported backends kick and return None.
     /// On Vulkan this requires pending work outside graph, batch and side recording.
+    ///
+    /// A router such as NemoChonk can overlap independent work with readback:
+    /// ```ignore
+    /// let wait = gpu.signal_waiter().context("no host readback")?;
+    /// dispatch_router(gpu, mapped.addr())?;
+    /// let ready = gpu.kick_signal()?.context("no completion")?;
+    /// queue_independent_work(gpu)?;
+    /// wait(ready)?;
+    /// read_router_results(&mapped)?;
+    /// ```
     fn kick_signal(&self) -> anyhow::Result<Option<HostSignal>> { self.kick()?; Ok(None) }
     /// Wait on this backend's host-read signal from any thread. Keep the coherent mapping alive
     /// and free of later writes through the read. A failed wait never authorizes a read.
