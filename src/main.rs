@@ -2427,13 +2427,9 @@ enum CalibrateSub {
         dry_run: bool,
     },
 }
-// Print the Version and commit id after every bench.             
+// Print the version to stderr after every bench, so stdout stays parseable.
 fn print_bench_build() {
-    println!(
-        "\nRustingStrata {} ({})",
-        env!("CARGO_PKG_VERSION"),
-        env!("STRATA_GIT_COMMIT")
-    );
+    eprintln!("\nRustingStrata {}", env!("CARGO_PKG_VERSION"));
 }
 
 // Private exit status for a calibration bench child. Preserve the typed GPU error
