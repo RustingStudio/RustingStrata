@@ -2,7 +2,8 @@
 //! 1. Synthetic 2-layer (1 RDA + 1 MLA, dense + MoE + shared + effort steering) GGUF built in memory:
 //!    verifies `RaonConfig::from_gguf`, `RaonModel::new`, chunked `prefill` vs token-by-token `step` parity,
 //!    reasoning effort steering, and `reset()` determinism.
-//! 2. Optional real-model test gated by `STRATA_RAON_MODEL`.
+//! 2. Serve and unload the synthetic model, checking its reported context limit.
+//! 3. Optional real-model test gated by `STRATA_RAON_MODEL`.
 use rusting_strata::{gguf::Gguf, raon::forward::RaonModel, tokenizer::Tokenizer};
 use std::io::Write;
 
@@ -73,6 +74,15 @@ fn build_synthetic_raon_gguf(path: &std::path::Path) {
     let mut n_kv = 0u64;
     macro_rules! add_kv { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv, $k, $v); n_kv += 1; }; }
     add_kv!(kv_str, "general.architecture", "raon1");
+    // A small vocabulary lets the server open this model for the unload test.
+    let vocab: Vec<_> = (0..n_vocab).map(|i| char::from(b'A' + i as u8).to_string()).collect();
+    let words: Vec<_> = vocab.iter().map(String::as_str).collect();
+    add_kv!(kv_str, "tokenizer.ggml.model", "gpt2");
+    add_kv!(kv_str, "tokenizer.ggml.pre", "qwen2");
+    add_kv!(kv_str_arr, "tokenizer.ggml.tokens", &words);
+    add_kv!(kv_str_arr, "tokenizer.ggml.merges", &[]);
+    add_kv!(kv_u32_arr, "tokenizer.ggml.token_type", &vec![1; n_vocab]);
+    add_kv!(kv_u32, "tokenizer.ggml.eos_token_id", n_vocab as u32 - 1);
     add_kv!(kv_u32, "raon1.block_count", n_layer as u32);
     add_kv!(kv_u32, "raon1.context_length", 128);
     add_kv!(kv_u32, "raon1.embedding_length", n_embd as u32);
@@ -200,6 +210,44 @@ fn build_synthetic_raon_gguf(path: &std::path::Path) {
     let mut f = std::fs::File::create(path).unwrap();
     f.write_all(&hdr).unwrap();
     f.write_all(&data_buf).unwrap();
+}
+
+#[test]
+fn unloaded_raon_keeps_its_effective_context() {
+    use std::{net::TcpListener, process::{Child, Command}, time::{Duration, Instant}};
+
+    let dir = std::env::temp_dir().join(format!("strata_raon_unload_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    build_synthetic_raon_gguf(&dir.join("tiny.gguf"));
+    struct Server(Child, std::path::PathBuf);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut server = Server(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--model", "tiny.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--threads", "2"])
+        .current_dir(&dir).spawn().unwrap(), dir);
+    let http: ureq::Agent = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(5))).build().into();
+    let health = || -> Option<serde_json::Value> {
+        let mut r = http.get(format!("http://{addr}/health")).call().ok()?;
+        serde_json::from_str(&r.body_mut().read_to_string().unwrap()).ok()
+    };
+    let start = Instant::now();
+    let loaded = loop {
+        if let Some(h) = health() { break h }
+        assert!(server.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(15), "server did not load");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // When --ctx is omitted, Raon takes its context limit from the GGUF.
+    assert_eq!(loaded["max_context"], 128);
+    http.post(format!("http://{addr}/api/unload")).header("Content-Type", "application/json").send("{}").unwrap();
+    let asleep = health().unwrap();
+    assert_eq!(asleep["unloaded"], true);
+    assert_eq!(asleep["max_context"], loaded["max_context"]);
 }
 
 #[test]

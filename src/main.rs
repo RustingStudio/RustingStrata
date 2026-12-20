@@ -3894,7 +3894,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Next::Load(p, w) => { *s.asleep.lock().unwrap() = None; (p, Some(w)) }
                         Next::Wake(p) => (p, None),
                         Next::Unload(w) => {
-                            let model = s.asleep.lock().unwrap().as_ref().map(|t| s.name(t));
+                            let model = s.asleep.lock().unwrap().as_ref().map(|(t, _)| s.name(t));
                             send_unload_reply(w, model.as_deref());
                             continue;
                         }
@@ -3966,18 +3966,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     None => serve_model(&target, engine.clone(), &s, &mut w),
                 });
                 match run {
-                    Ok(Next::Load(p, w)) => next = Some((p, Some(w))),
+                    Ok((Next::Load(p, w), _)) => next = Some((p, Some(w))),
                     // A chat request named another model. This one comes back with the next chat if that load fails.
-                    Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(target); next = Some((q, None)); }
+                    Ok((Next::Wake(q), ctx)) => { *s.asleep.lock().unwrap() = Some((target, ctx)); next = Some((q, None)); }
                     // `--auto-unload`: `serve_model` has freed the model. Its name stays in the model list, as a chat
                     // loads it again.
-                    Ok(Next::Idle) => {
+                    Ok((Next::Idle, ctx)) => {
                         say!("unloaded {} after {} s without a chat request", p.display(), s.idle.lock().unwrap().map_or(0, |d| d.as_secs()));
-                        s.sleep(target, engine.ctx);
+                        s.sleep(target, ctx);
                     }
-                    Ok(Next::Unload(w)) => {
+                    Ok((Next::Unload(w), ctx)) => {
                         let name = s.name(&target);
-                        s.sleep(target, engine.ctx);
+                        s.sleep(target, ctx);
                         say!("unloaded {name} on request");
                         send_unload_reply(w, Some(&name));
                     }
@@ -3992,7 +3992,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(p)), "type": "server_error"}}).to_string();
                         let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         let back = s.asleep.lock().unwrap().take();
-                        match back { Some(a) => s.sleep(a, engine.ctx), None => s.stats.lock().unwrap().unload(None) }
+                        match back { Some((a, ctx)) => s.sleep(a, ctx), None => s.stats.lock().unwrap().unload(None) }
                     }
                     Err(e) if w.is_none() => return Err(e),
                     Err(e) => {
@@ -5611,9 +5611,9 @@ struct Serving {
     opts: std::sync::Mutex<serde_json::Value>,
     /// `--auto-unload` (or the page's load option): the model is freed after this long without a chat request.
     idle: std::sync::Mutex<Option<Duration>>,
-    /// The model `--auto-unload` freed (while another loads for a chat request: the model to go back to if that load
-    /// fails), and the chat request that waits for a load (answered once the model has loaded).
-    asleep: std::sync::Mutex<Option<ModelTarget>>,
+    /// The model to reload, or to go back to if another load fails, and its effective context limit.
+    asleep: std::sync::Mutex<Option<(ModelTarget, usize)>>,
+    /// The chat request waiting for a model to load.
     parked: std::sync::Mutex<Option<Queued>>,
     /// `--slot-save-path`.
     slot_dir: Option<PathBuf>,
@@ -5670,7 +5670,9 @@ impl Serving {
             };
             let chat = self.wants_model(&q);
             // The model the request names, else the one `--auto-unload` freed.
-            if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| &l.target)).or_else(|| self.asleep.lock().unwrap().clone().filter(|_| l.is_none())) {
+            if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| &l.target)).or_else(|| {
+                self.asleep.lock().unwrap().as_ref().filter(|_| l.is_none()).map(|(t, _)| t.clone())
+            }) {
                 *self.parked.lock().unwrap() = Some((c, q, i, hold));
                 return Next::Wake(p);
             }
@@ -5688,7 +5690,7 @@ impl Serving {
         let mut st = self.stats.lock().unwrap();
         st.unload(None);
         (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model.path), true, ctx);
-        *self.asleep.lock().unwrap() = Some(model);
+        *self.asleep.lock().unwrap() = Some((model, ctx));
     }
     /// A request for the model that `handle` does not refuse for its Host, key or content type. Only these count as
     /// use for `--auto-unload` and load the freed model again: the page, the stats and the model list do not.
@@ -6272,7 +6274,8 @@ fn default_target(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> anyhow
     }
 }
 
-fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<Next> {
+// Return the context the runner actually used. It can differ from the server's --ctx default.
+fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<(Next, usize)> {
     let model = target.path.as_path();
     say!("loading {}", model.display());
     let name = s.name(target);
@@ -6353,18 +6356,19 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
     let next = s.serve(Some(&mut l), &engine);
-    let own_drafts = {
+    let (own_drafts, ctx) = {
         let mut st = s.stats.lock().unwrap();
+        let ctx = st.ctx;
         let d = matches!(l.r, Runner::Own(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
         st.unload(None);
-        d
+        (d, ctx)
     };
     if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
         say!("{kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64);
     }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
-    Ok(next)
+    Ok((next, ctx))
 }
 
 /// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
@@ -6614,7 +6618,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let efforts = s.stats.lock().unwrap().efforts.clone();
             let models: Vec<_> = s.models().into_iter().map(|(id, target, n)| {
                 let p = &target.path;
-                let unloaded = asleep.as_ref().is_some_and(|a| a.same(&target));
+                let unloaded = asleep.as_ref().is_some_and(|(a, _)| a.same(&target));
                 let image = match e.aux.iter().find(|(k, _)| same_file(k, p)).and_then(|(_, a)| a.0.as_ref()) {
                     Some(m) => m.as_os_str() != "none",
                     None => s.engine_for(&target, e).mmproj_for(p).is_some(),

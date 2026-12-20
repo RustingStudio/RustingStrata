@@ -405,8 +405,8 @@ flags work with the Qwen-family models only.
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
-  again and prefills its whole prompt. Meanwhile the model stays in `/v1/models`, and `/health` answers `200 {"status":
-  "ok", "unloaded": true}`.
+  again and prefills its whole prompt. Meanwhile the model stays in `/v1/models` with its last effective context
+  limit. `/health` reports the same limit in `max_context` and answers `200` with `"unloaded": true`.
 - `--cors-origin http://127.0.0.1:9999` answers a preflight `OPTIONS` with `204` before the key check. Set `--api-key`
   with it: without a key any page the browser opens may use the server.
 
