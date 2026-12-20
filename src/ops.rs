@@ -105,16 +105,20 @@ pub fn rope_vision(x: &mut [f32], y: i32, x_pos: i32, base: f32) {
     }
 }
 
-/// Text-model M-RoPE: pairs `(i, i + n_rot/2)`, the section only selects the position; the theta exponent is
-/// global `i`, matching `ggml_rope_multi` for `GGML_ROPE_TYPE_MROPE`.
+/// Qwen interleaves time, height and width. A missing axis slot uses the fourth position.
+pub(crate) fn imrope_axis(i: usize, sections: [usize; 4]) -> usize {
+    let period = sections.iter().copied().sum::<usize>();
+    let j = if period == 0 { i } else { i % period };
+    let axis = j % 3;
+    if j / 3 < sections[axis] { axis } else { 3 }
+}
+
+/// Interleaved M-RoPE keeps the global frequency index for each pair.
 pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 4], base: f32) {
     let half = n_rot / 2;
     let theta_scale = base.powf(-2.0 / n_rot as f32);
-    let mut ends = [0usize; 4];
-    let mut acc = 0;
-    for i in 0..4 { acc += sections[i]; ends[i] = acc; }
     for i in 0..half {
-        let sec = if i < ends[0] { 0 } else if i < ends[1] { 1 } else if i < ends[2] { 2 } else { 3 };
+        let sec = imrope_axis(i, sections);
         let theta = pos[sec] as f32 * theta_scale.powi(i as i32);
         let (s, c) = (theta.sin(), theta.cos());
         let (a, b) = (x[i], x[i + half]);
@@ -571,6 +575,18 @@ mod tests {
         assert_eq!(s.phase_temp(false, 0.2), 0.6);
         s.think_temp = None;
         assert_eq!(s.phase_temp(true, 0.2), 0.2);
+    }
+
+    #[test]
+    fn image_axes_match_qwen_interleaving() {
+        let mut x = [0.0; 64];
+        x[..32].fill(1.0);
+        rope_mrope(&mut x, 64, [1, 2, 3, 4], [11, 11, 10, 0], 1.0);
+        for i in 0..32 {
+            let angle = (1 + i % 3) as f32;
+            assert_eq!((x[i], x[32 + i]), (angle.cos(), angle.sin()));
+        }
+        assert_eq!((0..6).map(|i| imrope_axis(i, [1, 2, 1, 2])).collect::<Vec<_>>(), [0, 1, 2, 3, 1, 3]);
     }
 
     #[test]

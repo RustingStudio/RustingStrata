@@ -3210,8 +3210,14 @@ extern "C" __global__ void l2_norm(float* x, int n, int per, int stride, float e
 
 // grid = tokens (each rotates its per heads), block = n_rot / 2. NEOX pairs (i, i + n_rot/2), only lo <= i < hi (M-RoPE
 // rotates each section of pairs by its own position). Token t sits at position step[0] + t.
-extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, const int* step, float base, int lo, int hi) {
+extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, const int* step, float base, int lo, int hi,
+                                     unsigned nt, unsigned ny, unsigned nx, unsigned period, unsigned mask) {
     int pos = step[0] + blockIdx.x;
+    if (period) {
+        unsigned j = threadIdx.x % period, axis = j % 3;
+        if (j / 3 >= (axis == 0 ? nt : axis == 1 ? ny : nx)) axis = 3;
+        pos = step[2 * axis] + (((mask >> axis) & 1) ? blockIdx.x : 0);
+    }
     int i = threadIdx.x, half = n_rot / 2;
     if (i < lo || i >= hi) return;
     double theta = (double)pos * pow((double)base, -2.0 * i / n_rot);  // f64 is slow: once per token, not per head

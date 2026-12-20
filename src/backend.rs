@@ -140,13 +140,8 @@ pub fn mrope_segments(pos: &[[i32; 4]]) -> Vec<(usize, usize, [bool; 4])> {
 pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, segs: &[(usize, usize, [bool; 4])], pos: u64,
                            n_rot: usize, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
     for (k, &(a, len, inc)) in segs.iter().enumerate() {
-        let (half, mut lo, xa) = (n_rot / 2, 0, x + (4 * a * per * stride) as u64);
-        for (s, n) in sections.into_iter().enumerate() {
-            let hi = if s == 3 { half } else { (lo + n).min(half) };
-            let p = pos + (32 * k + 8 * s) as u64;
-            if hi > lo { g.rope_pairs(xa, stride, len * per, if inc[s] { per } else { len * per }, n_rot, p, base, lo, hi)?; }
-            lo = hi;
-        }
+        let xa = x + (4 * a * per * stride) as u64;
+        g.rope_interleaved(xa, stride, len * per, per, n_rot, pos + 32 * k as u64, base, sections, inc)?;
     }
     Ok(())
 }
@@ -491,16 +486,17 @@ pub trait Backend: Send {
     fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rope_pairs(x, stride, heads, per, n_rot, step, base, 0, n_rot / 2)
     }
-    /// `rope_neox` of pairs `lo..hi` only (M-RoPE: one call per section, each with its own position buffer).
+    /// `rope_neox` of pairs `lo..hi` only.
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()>;
-    /// M-RoPE (`ops::rope_mrope`): section s of the pairs turns by position `pos[2 * s]` (`pos`: four [position, _]
-    /// i32 pairs); pairs past the sections use the last position.
+    /// One position per axis, stored as four [position, _] pairs.
     fn rope_mrope(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
-        let (half, mut lo) = (n_rot / 2, 0);
-        for (s, n) in sections.into_iter().enumerate() {
-            let hi = if s == 3 { half } else { (lo + n).min(half) };
-            if hi > lo { self.rope_pairs(x, stride, heads, per, n_rot, pos + 8 * s as u64, base, lo, hi)?; }
-            lo = hi;
+        self.rope_interleaved(x, stride, heads, per, n_rot, pos, base, sections, [true; 4])
+    }
+    /// Rotate a segment. Only axes marked in inc advance between tokens.
+    fn rope_interleaved(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        for i in 0..n_rot / 2 {
+            let axis = crate::ops::imrope_axis(i, sections);
+            self.rope_pairs(x, stride, heads, if inc[axis] { per } else { heads }, n_rot, pos + 8 * axis as u64, base, i, i + 1)?;
         }
         Ok(())
     }
