@@ -5,7 +5,13 @@ use std::path::Path;
 
 /// Write a tiny dense qwen3 (1 block, 64 wide, 1 head, vocab 8) to `path`: the smallest model that loads through
 /// `Model::load` and runs on a GPU backend. `seed_off` varies the weights, so two such files differ.
-pub(crate) fn make_qwen3(path: &Path, seed_off: usize) {
+pub(crate) fn make_qwen3(path: &Path, seed_off: usize) { qwen3_file(path, seed_off, None) }
+
+/// `make_qwen3` with an all-zero Q8_0 `per_layer_token_embd.weight` of `rows` rows of 32 values: 34 bytes a row, so
+/// rows straddle 4096-byte pages. The file has no `ple` metadata; a test sets `Model::ple` itself.
+pub(crate) fn make_qwen3_ple_table(path: &Path, rows: u64) { qwen3_file(path, 0, Some(rows)) }
+
+fn qwen3_file(path: &Path, seed_off: usize, ple_rows: Option<u64>) {
     let mut kvs = Vec::new();
     let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
     let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
@@ -50,10 +56,19 @@ pub(crate) fn make_qwen3(path: &Path, seed_off: usize) {
     add_t("blk.0.ffn_gate.weight", &[64, 64], 0.01);
     add_t("blk.0.ffn_up.weight", &[64, 64], 0.01);
     add_t("blk.0.ffn_down.weight", &[64, 64], 0.01);
+    if let Some(rows) = ple_rows {
+        w_s(&mut hdr, "per_layer_token_embd.weight");
+        hdr.extend(2u32.to_le_bytes());
+        for d in [32, rows] { hdr.extend(d.to_le_bytes()); }
+        hdr.extend(8u32.to_le_bytes());  // Q8_0
+        hdr.extend((body.len() as u64).to_le_bytes());
+        body.resize(body.len() + 34 * rows as usize, 0);
+        while body.len() % 32 != 0 { body.push(0); }
+    }
     let mut gg = Vec::new();
     gg.extend(b"GGUF");
     gg.extend(3u32.to_le_bytes());
-    gg.extend(14u64.to_le_bytes());
+    gg.extend((14 + ple_rows.is_some() as u64).to_le_bytes());
     gg.extend(8u64.to_le_bytes());
     gg.extend(kvs);
     gg.extend(hdr);
