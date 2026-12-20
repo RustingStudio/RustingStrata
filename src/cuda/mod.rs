@@ -2714,13 +2714,16 @@ impl Backend for Gpu {
         let resolved = resolve_qsa_gather(self.qsa_policy, idx_top_k, self.has_qsa_gather());
         if let QsaGatherPolicy::Auto { .. } = self.qsa_policy {
             let line = match resolved {
-                Some(t) => Some(format!(
-                    "CUDA QSA gather auto: threshold {t} = idx_top_k {idx_top_k} x factor (heuristic, not a cross-GPU law)")),
-                None if idx_top_k == 0 => Some("CUDA QSA gather auto: the model has no QSA idx_top_k; gather stays disabled".to_string()),
-                None => Some(format!("CUDA QSA gather auto: idx_top_k {idx_top_k} x factor overflows; gather stays disabled")),
+                Some(t) => format!(
+                    "CUDA QSA gather auto: threshold {t} = idx_top_k {idx_top_k} x factor (heuristic, not a cross-GPU law)"),
+                None if idx_top_k == 0 => "CUDA QSA gather auto: the model has no QSA idx_top_k; gather stays disabled".to_string(),
+                None => format!("CUDA QSA gather auto: idx_top_k {idx_top_k} x factor overflows; gather stays disabled"),
             };
-            let _ = self.qsa_auto_log.set(line);
-            if let Some(l) = self.qsa_auto_log.get().and_then(|o| o.as_deref()) { crate::say!("{l}"); }
+            // Log only on the first successful `set`: `qsa_gather_min` runs per chunk, so a later re-resolve must
+            // not repeat the stored line. OnceLock::set returns Err after the first call.
+            if self.qsa_auto_log.set(Some(line.clone())).is_ok() {
+                crate::say!("{line}");
+            }
         }
         resolved
     }
@@ -3202,22 +3205,38 @@ mod tests {
         }
     }
 
+    /// Restores STRATA_KV_K / STRATA_KV_V to their saved values on drop, so the turbo
+    /// test never leaves modified KV-mode env vars behind — not even when Gpu::new
+    /// fails or the test panics.
+    struct KvEnvRestore { saved_k: Option<String>, saved_v: Option<String> }
+    impl Drop for KvEnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.saved_k { Some(v) => { let _ = std::env::set_var("STRATA_KV_K", v); }, None => { let _ = std::env::remove_var("STRATA_KV_K"); } }
+                match &self.saved_v { Some(v) => { let _ = std::env::set_var("STRATA_KV_V", v); }, None => { let _ = std::env::remove_var("STRATA_KV_V"); } }
+            }
+        }
+    }
+
     /// Turbo gather vs masked for the mixed K/V pairs: store random values with the same kernel the model uses
     /// (kv_store picks the turbo path from the env modes), then compare both attention paths within the established
-    /// tolerance. Each pair sets STRATA_KV_K/V before Gpu::new reads them, so run this test alone:
-    /// `cargo test --release --lib cuda::tests::cuda_qsa_gather_turbo_pairs_match_masked_attention -- --exact --nocapture`.
+    /// tolerance. Each pair sets STRATA_KV_K/V before Gpu::new reads them; the guard above restores them on every
+    /// exit path. A missing CUDA driver skips, but a kernel compile error is a test failure.
     #[test]
     fn cuda_qsa_gather_turbo_pairs_match_masked_attention() {
         const HD: usize = 256; const NH: usize = 32; const NKV: usize = 4; const T: usize = 64;
         let scale = 1.0 / (HD as f32).sqrt();
         let saved_k = std::env::var("STRATA_KV_K").ok();
         let saved_v = std::env::var("STRATA_KV_V").ok();
+        let _guard = KvEnvRestore { saved_k, saved_v };
+        if !unsafe { sys::is_culib_present() } {
+            eprintln!("skipping turbo gather test: no CUDA driver");
+            return;
+        }
         for (k_name, v_name) in [("turbo4", "turbo4"), ("turbo4", "q8"), ("q8", "turbo4"), ("turbo3", "turbo3"), ("turbo2", "turbo2")] {
             unsafe { std::env::set_var("STRATA_KV_K", k_name); std::env::set_var("STRATA_KV_V", v_name); }
-            let gpu = match Gpu::new(0) {
-                Ok(gpu) => gpu,
-                Err(e) => { eprintln!("skipping turbo gather test: {e:#}"); return; }
-            };
+            // A kernel compile error here is a test failure, not a silent skip.
+            let gpu = Gpu::new(0).unwrap_or_else(|e| panic!("CUDA QSA gather turbo test: Gpu::new failed (kernel compile/init): {e:#}"));
             let g: &dyn Backend = &gpu;
             // Sparse four-token cells plus the causal tail, as in the q8 test; 127 and 4095 are context boundaries.
             for step0 in [127usize, 4095usize] {
@@ -3278,10 +3297,7 @@ mod tests {
                 assert!(rel_rms < 0.02 && max_abs < 0.01, "CUDA gather diverges from masked attention for K={k_name}, V={v_name}: max_abs={max_abs}, rel_rms={rel_rms}");
             }
         }
-        unsafe {
-            match &saved_k { Some(v) => { std::env::set_var("STRATA_KV_K", v); }, None => { let _ = std::env::remove_var("STRATA_KV_K"); } }
-            match &saved_v { Some(v) => { std::env::set_var("STRATA_KV_V", v); }, None => { let _ = std::env::remove_var("STRATA_KV_V"); } }
-        }
+        // _guard drops here, restoring the original STRATA_KV_K / STRATA_KV_V.
     }
 
     #[test]
