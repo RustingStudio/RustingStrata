@@ -231,7 +231,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 - `--tail-skip` works on the main engine and Inkling 2, not with `--parallel`, and on Inkling 2 not with
   `--fixed-experts`. The idea is PolyStrata's route tail skip.
 - `--resident-layers` / `--weight-stream`: keeps dense layer computation on a single GPU (`--gpu`) while streaming
-  layers `N..n_layer` from host RAM through reusable VRAM staging buffers. `async` overlaps copy-queue H2D transfers
+  layers `N..n_layer` from host RAM through reusable VRAM staging buffers (each slot is sized to the maximum packed
+  layer size assigned to it, and a single streamed layer allocates one buffer even under `async`). `async` overlaps copy-queue H2D transfers
   with GPU-side synchronization; requires fixed `--chunk`, `--parallel 1`, `--mtp 0`, and `f16` KV cache.
   Experimental MoE support in the main GPU engine streams common layer weights, router and shared expert weights.
   On Vulkan, all routed experts must remain resident in the GPU expert cache (partial expert caches and CPU expert

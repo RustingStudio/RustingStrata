@@ -254,12 +254,39 @@ pub(super) struct DenseStreamLayout {
     specs: Vec<PackedStreamSpec>,
 }
 
+impl DenseStreamLayout {
+    /// Compute the required GPU staging capacity (in bytes) for each slot under
+    /// `slot_index = stream_index % buffer_count`.
+    pub(super) fn slot_capacities(&self, buffers: usize) -> Vec<usize> {
+        slot_capacities_for_ranges(&self.layer_ranges, buffers)
+    }
+}
+
 pub(super) struct PackedDenseStream {
     pub(super) resident_layers: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) max_bytes: usize,
     pub(super) host_slab: MmapMut,
     pub(super) layer_ranges: Vec<(usize, usize)>,
     pub(super) specs: Vec<PackedStreamSpec>,
+}
+
+impl PackedDenseStream {
+    pub(super) fn slot_capacities(&self, buffers: usize) -> Vec<usize> {
+        slot_capacities_for_ranges(&self.layer_ranges, buffers)
+    }
+}
+
+fn slot_capacities_for_ranges(layer_ranges: &[(usize, usize)], buffers: usize) -> Vec<usize> {
+    if layer_ranges.is_empty() || buffers == 0 {
+        return Vec::new();
+    }
+    let mut caps = vec![0usize; buffers];
+    for (stream_idx, &(start, end)) in layer_ranges.iter().enumerate() {
+        let slot_idx = stream_idx % buffers;
+        caps[slot_idx] = caps[slot_idx].max(end - start);
+    }
+    caps
 }
 
 /// Measured runtime process RSS / HWM snapshot (`(VmRSS, VmHWM)` in bytes) on Linux.
@@ -300,6 +327,7 @@ pub struct DenseStreamStats {
     pub copy_queue_overlap: bool,
     pub staging_slot_bytes: usize,
     pub staging_total_bytes: usize,
+    pub staging_slot_capacities: [usize; 2],
     pub packed_host_bytes: usize,
     pub host_slab_bytes: usize,
     pub host_pinned: bool,
@@ -464,6 +492,10 @@ impl DenseStream {
 
     pub(super) fn stats(&self, total_layers: usize) -> DenseStreamStats {
         let (rss, hwm) = process_memory_bytes();
+        let mut staging_slot_capacities = [0usize; 2];
+        for (dst, slot) in staging_slot_capacities.iter_mut().zip(&self.slots) {
+            *dst = slot.buf.len();
+        }
         DenseStreamStats {
             resident_layers: self.resident_layers,
             total_layers,
@@ -474,6 +506,7 @@ impl DenseStream {
             copy_queue_overlap: self.copy_queue_overlap,
             staging_slot_bytes: self.slot_bytes,
             staging_total_bytes: self.staging_total_bytes(),
+            staging_slot_capacities,
             packed_host_bytes: self.layer_ranges.last().map_or(0, |&(_, end)| end),
             host_slab_bytes: self.host_slab.len(),
             host_pinned: self.host_pinned,
@@ -512,6 +545,7 @@ pub struct DenseStreamBudget {
     pub(super) required_experts: usize,
     pub(super) staging_slot: usize,
     pub(super) staging: usize,
+    pub(super) staging_slot_capacities: [usize; 2],
     pub(super) packed_host: usize,
     pub(super) host_slab_bytes: usize,
     pub(super) pinned_host_target: usize,
@@ -605,8 +639,9 @@ impl DenseStreamBudget {
         let pinned_est = self
             .estimated_pinned_host_bytes(backend_name)
             .unwrap_or(usize::MAX);
+        let slot_caps = &self.staging_slot_capacities[..self.staging_buffers.min(self.staging_slot_capacities.len())];
         crate::say!(
-            "dense stream VRAM estimate ({}/{} resident, mode {}, {}x staging, prefetch {}): weights+norm {}, LM head {}, required expert slots {}, staging {} ({} x {}), KV {}, recurrent {} (+{} saved), scratch {}, runtime reserve {}, margin {}; estimated required {:.1} MiB vs {:.1} MiB free / {:.1} MiB total",
+            "dense stream VRAM estimate ({}/{} resident, mode {}, {}x staging, prefetch {}): weights+norm {}, LM head {}, required expert slots {}, staging {} (slots {:?}, max {}), KV {}, recurrent {} (+{} saved), scratch {}, runtime reserve {}, margin {}; estimated required {:.1} MiB vs {:.1} MiB free / {:.1} MiB total",
             self.resident_layers,
             self.n_layer,
             self.mode.as_str(),
@@ -616,7 +651,7 @@ impl DenseStreamBudget {
             self.lm_head,
             self.required_experts,
             self.staging,
-            self.staging_buffers,
+            slot_caps,
             self.staging_slot,
             self.kv,
             self.recurrent,
@@ -1049,10 +1084,15 @@ pub(super) fn build_dense_stream(
 ) -> anyhow::Result<(DenseStream, HashMap<(usize, &'static str), GpuTensor>)> {
     let capability = validate_backend_capability(gpu, config)?;
     let packed = pack_dense_stream_layout(m, layout)?;
-    let mut slots = Vec::with_capacity(config.buffers);
-    if packed.max_bytes > 0 {
-        for slot_idx in 0..config.buffers {
-            let b = gpu.alloc(packed.max_bytes)?;
+    let slot_caps = packed.slot_capacities(config.buffers);
+    let max_slot_bytes = slot_caps.iter().copied().max().unwrap_or(0);
+    let mut slots = Vec::with_capacity(slot_caps.iter().filter(|&&c| c > 0).count());
+    if max_slot_bytes > 0 {
+        for (slot_idx, &cap) in slot_caps.iter().enumerate() {
+            if cap == 0 {
+                continue;
+            }
+            let b = gpu.alloc(cap)?;
             ensure!(
                 b.addr().is_multiple_of(STREAM_ALIGN as u64),
                 "dense stream staging slot {slot_idx} address {:#x} is not {STREAM_ALIGN}-byte aligned",
@@ -1106,7 +1146,7 @@ pub(super) fn build_dense_stream(
             capability,
             copy_queue_overlap,
             slots,
-            slot_bytes: packed.max_bytes,
+            slot_bytes: max_slot_bytes,
             host_slab: packed.host_slab,
             layer_ranges: packed.layer_ranges,
             host_pinned: false,
@@ -1215,16 +1255,20 @@ pub(super) fn compute_budget_for_layout(
     let gpu_name = gpu.name();
     let resident_layers = layout.resident_layers;
     let resident_weights = resident_weight_bytes(m, resident_layers, gpu_name)?;
-    let staging_slot = layout.max_bytes;
+    let slot_caps = layout.slot_capacities(config.buffers);
+    let staging_slot = slot_caps.iter().copied().max().unwrap_or(0);
     let packed_host = layout.total_bytes;
-    let staging_buffers = if resident_layers < c.n_layer {
-        config.buffers
-    } else {
-        0
-    };
-    let staging = staging_slot
-        .checked_mul(staging_buffers)
-        .context("dense stream total staging VRAM overflow")?;
+    let staging_buffers = slot_caps.iter().filter(|&&c| c > 0).count();
+    let mut staging_slot_capacities = [0usize; 2];
+    let mut staging = 0usize;
+    for (idx, &cap) in slot_caps.iter().filter(|&&c| c > 0).enumerate() {
+        if let Some(dst) = staging_slot_capacities.get_mut(idx) {
+            *dst = cap;
+        }
+        staging = staging
+            .checked_add(cap)
+            .context("dense stream total staging VRAM overflow")?;
+    }
     let host_slab_bytes = slab_bytes(packed_host)?;
     let pinned_host_target = if config.mode == WeightStreamMode::Async
         && host_slab_bytes > 0
@@ -1386,6 +1430,7 @@ pub(super) fn compute_budget_for_layout(
         },
         staging_slot,
         staging,
+        staging_slot_capacities,
         packed_host,
         host_slab_bytes,
         pinned_host_target,
@@ -2474,8 +2519,15 @@ mod tests {
         assert_eq!(b2_full.staging_buffers, 0);
         assert_eq!(b2_sync1.staging, b2_sync1.staging_slot);
         assert_eq!(b2_async1.staging, b2_sync1.staging_slot);
-        assert_eq!(b2_async2.staging, 2 * b2_sync1.staging_slot);
-        assert_eq!(b2_async2.required_vram().unwrap() - b2_async1.required_vram().unwrap(), b2_sync1.staging_slot);
+        assert_eq!(
+            b2_async2.staging,
+            b2_async2.staging_slot_capacities[0] + b2_async2.staging_slot_capacities[1]
+        );
+        assert!(b2_async2.staging <= 2 * b2_sync1.staging_slot);
+        assert_eq!(
+            b2_async2.required_vram().unwrap() - b2_async1.required_vram().unwrap(),
+            b2_async2.staging - b2_async1.staging
+        );
         assert_eq!(b2_sync1.pinned_host_target, 0);
         assert_eq!(b2_async1.pinned_host_target, b2_async1.host_slab_bytes);
         assert_eq!(b2_async2.pinned_host_target, b2_async2.host_slab_bytes);
@@ -2559,9 +2611,11 @@ mod tests {
         let probe = MockGpu::new("cuda", 512 << 20, 1024 << 20);
         let b1 = compute_budget(&ms, &MockHandle(probe.clone()), 64, 16, 1, 0, WeightStreamConfig::async_single()).unwrap();
         let b2 = compute_budget(&ms, &MockHandle(probe.clone()), 64, 16, 1, 0, WeightStreamConfig::async_double()).unwrap();
-        assert_eq!(b2.required_vram().unwrap() - b1.required_vram().unwrap(), b1.staging_slot);
+        let extra_slot = b2.staging - b1.staging;
+        assert!(extra_slot > 0);
+        assert_eq!(b2.required_vram().unwrap() - b1.required_vram().unwrap(), extra_slot);
         // Pick free VRAM right between b1 and b2 requirements: async-1 fits, async-2 fails pre-load VRAM check!
-        let between_vram = b1.required_vram().unwrap() + (b1.staging_slot / 2);
+        let between_vram = b1.required_vram().unwrap() + (extra_slot / 2);
         assert!(between_vram < b2.required_vram().unwrap());
         let vram_fit_1 = MockGpu::new("cuda", between_vram, 1024 << 20);
         let _gm1 = GpuModel::load_with_stream_config(&ms, Box::new(MockHandle(vram_fit_1)), 64, 16, 0, 0, 1, WeightStreamConfig::async_single(), None).unwrap();
@@ -3932,5 +3986,164 @@ mod tests {
                 assert!(events.iter().any(|e| matches!(e, MockEvent::Zero(addr, n) if *addr != mo && *n == 4 * 16 * embed)));
             }
         }
+    }
+
+    #[test]
+    fn per_slot_staging_asymmetric_equal_odd_even_single_and_resident() {
+        let dir = TempDir::new("per_slot_staging");
+
+        // 1. Asymmetric layer sizes (DeltaNet vs Attn in Qwen3.5):
+        //    4 layers -> even asymmetric (2 streamed @ res=2: [DeltaNet, Attn]),
+        //    odd (3 streamed @ res=1), single (1 streamed @ res=3), and resident (res=4).
+        let p_asym = dir.path().join("asym_q35.gguf");
+        write_qwen35_gguf(
+            &p_asym,
+            &Qwen35Opts {
+                layers: 4,
+                ..Qwen35Opts::default()
+            },
+        );
+        let g_asym = Gguf::open(&p_asym).unwrap();
+        let m_asym = Model::load(&g_asym).unwrap();
+        let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+        let cfg_double = WeightStreamConfig::async_double();
+        let cfg_single = WeightStreamConfig::async_single();
+        let cfg_sync = WeightStreamConfig::sync();
+
+        for (res, expected_streamed, expect_diff) in [(2usize, 2usize, true), (1, 3, false)] {
+            let layout = plan_dense_stream_layers(&m_asym, res, "cuda").unwrap();
+            assert_eq!(layout.layer_ranges.len(), expected_streamed);
+            let caps = layout.slot_capacities(2);
+            assert_eq!(caps.len(), 2);
+            if expect_diff {
+                assert_ne!(caps[0], caps[1], "res={res} should assign different max sizes to slots 0 and 1");
+            }
+            assert!(caps[0].is_multiple_of(STREAM_ALIGN) && caps[1].is_multiple_of(STREAM_ALIGN));
+
+            let budget = compute_budget_for_layout(&m_asym, &MockHandle(mock.clone()), 64, 16, 0, cfg_double, &layout).unwrap();
+            let (ds, map) = build_dense_stream(&m_asym, &MockHandle(mock.clone()), layout, cfg_double).unwrap();
+            assert_eq!(ds.slots.len(), 2);
+            assert_eq!(ds.slots[0].buf.len(), caps[0]);
+            assert_eq!(ds.slots[1].buf.len(), caps[1]);
+            assert_eq!(budget.staging_slot_capacities, [caps[0], caps[1]]);
+            assert_eq!(budget.staging, caps[0] + caps[1]);
+            if expect_diff {
+                assert!(budget.staging < 2 * budget.staging_slot);
+            } else {
+                assert_eq!(budget.staging, 2 * budget.staging_slot);
+            }
+            assert_eq!(budget.staging, ds.staging_total_bytes());
+            assert_eq!(budget.staging_slot, ds.slot_bytes);
+            assert_eq!(ds.stats(m_asym.cfg.n_layer).staging_slot_capacities, [caps[0], caps[1]]);
+
+            for (&(il, _), gt) in &map {
+                let slot_idx = (il - res) % 2;
+                let lo = ds.slots[slot_idx].buf.addr();
+                let hi = lo + ds.slots[slot_idx].buf.len() as u64;
+                let end = gt.ptr + gt.bytes() as u64;
+                assert!(gt.ptr >= lo && end <= hi, "layer {il} out of slot {slot_idx} bounds");
+                assert_eq!(gt.ptr % STREAM_ALIGN as u64, 0);
+            }
+        }
+
+        // 2. Single streamed layer: async_double allocates only 1 slot, matching sync and async_single.
+        let layout_one = plan_dense_stream_layers(&m_asym, 3, "cuda").unwrap();
+        assert_eq!(layout_one.layer_ranges.len(), 1);
+        let one_layer_bytes = layout_one.layer_ranges[0].1 - layout_one.layer_ranges[0].0;
+        for cfg in [cfg_sync, cfg_single, cfg_double] {
+            let b = compute_budget(&m_asym, &MockHandle(mock.clone()), 64, 16, 3, 0, cfg).unwrap();
+            assert_eq!(b.staging_buffers, 1);
+            assert_eq!(b.staging_slot, one_layer_bytes);
+            assert_eq!(b.staging, one_layer_bytes);
+            assert_eq!(b.staging_slot_capacities, [one_layer_bytes, 0]);
+            let gm = GpuModel::load_with_stream_config(
+                &m_asym, Box::new(MockHandle(mock.clone())), 64, 16, 0, 0, 3, cfg, None,
+            ).unwrap();
+            let st = gm.stream_stats().unwrap();
+            assert_eq!(st.buffers, 1);
+            assert_eq!(st.staging_slot_bytes, one_layer_bytes);
+            assert_eq!(st.staging_total_bytes, one_layer_bytes);
+            assert_eq!(st.staging_slot_capacities, [one_layer_bytes, 0]);
+        }
+
+        // 3. Fully resident model: zero staging buffers and zero staging bytes.
+        let b_res = compute_budget(&m_asym, &MockHandle(mock.clone()), 64, 16, 4, 0, cfg_double).unwrap();
+        assert_eq!(b_res.staging_buffers, 0);
+        assert_eq!(b_res.staging_slot, 0);
+        assert_eq!(b_res.staging, 0);
+        assert_eq!(b_res.staging_slot_capacities, [0, 0]);
+        let gm_res = GpuModel::load_with_stream_config(
+            &m_asym, Box::new(MockHandle(mock.clone())), 64, 16, 0, 0, 4, cfg_double, None,
+        ).unwrap();
+        assert!(gm_res.stream_stats().is_none());
+
+        // 4. Equal and odd asymmetric slot capacities.
+        assert_eq!(slot_capacities_for_ranges(&[(0, 4096), (4096, 8192), (8192, 12288)], 2), vec![4096, 4096]);
+        assert_eq!(slot_capacities_for_ranges(&[(0, 4096), (4096, 8192), (8192, 16384)], 2), vec![8192, 4096]);
+    }
+
+    #[test]
+    fn per_slot_staging_runtime_h2d_ordering_and_fault_recovery() {
+        let dir = TempDir::new("per_slot_runtime");
+        let p = dir.path().join("asym_runtime.gguf");
+        write_qwen35_gguf(
+            &p,
+            &Qwen35Opts {
+                layers: 4,
+                ..Qwen35Opts::default()
+            },
+        );
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+
+        let mut h2d_summary = Vec::new();
+        for cfg in [WeightStreamConfig::sync(), WeightStreamConfig::async_single(), WeightStreamConfig::async_double()] {
+            let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+            let budget = compute_budget(&m, &MockHandle(mock.clone()), 64, 16, 2, 0, cfg).unwrap();
+            let mut gm = GpuModel::load_with_stream_config(
+                &m, Box::new(MockHandle(mock.clone())), 64, 16, 0, 0, 2, cfg, None,
+            ).unwrap();
+            let st0 = gm.stream_stats().unwrap();
+            assert_eq!(st0.staging_total_bytes, budget.staging);
+            assert_eq!(st0.staging_slot_bytes, budget.staging_slot);
+            assert_eq!(st0.staging_slot_capacities, budget.staging_slot_capacities);
+            if cfg.buffers == 2 {
+                assert_ne!(st0.staging_slot_capacities[0], st0.staging_slot_capacities[1]);
+                assert!(st0.staging_total_bytes < 2 * st0.staging_slot_bytes);
+            }
+
+            let logits = gm.stream_operation(|model| {
+                for _pass in 0..2 {
+                    for il in 2..model.m.cfg.n_layer {
+                        model.stage_stream_layer(il)?;
+                        model.finish_stream_layer(il)?;
+                    }
+                }
+                Ok(vec![0.0f32; 4])
+            }).unwrap();
+            assert_eq!(logits.len(), 4);
+            let st1 = gm.stream_stats().unwrap();
+            h2d_summary.push((st1.htod_transfers, st1.htod_bytes));
+            if cfg == WeightStreamConfig::async_double() {
+                assert_eq!(st1.slot_transfers, [2, 2]);
+                assert_eq!(st1.ready_waits, 4);
+                assert_eq!(st1.consumed_waits, 2);
+
+                // Fault injection & reset recovery must leave slots idle and model usable.
+                gm.stream.as_ref().unwrap().fault.set(Some(StreamFault::AfterUpload(3)));
+                assert!(gm.stream_operation(|model| {
+                    model.stage_stream_layer(2)?;
+                    model.finish_stream_layer(2)?;
+                    model.stage_stream_layer(3)
+                }).is_err());
+                gm.reset().unwrap();
+                for slot in &gm.stream.as_ref().unwrap().slots {
+                    assert_eq!(slot.state.get(), SlotState::Idle);
+                }
+            }
+        }
+        assert_eq!(h2d_summary[0], h2d_summary[1]);
+        assert_eq!(h2d_summary[1], h2d_summary[2]);
+        assert_eq!(h2d_summary[0].0, 4);
     }
 }

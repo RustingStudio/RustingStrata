@@ -405,6 +405,7 @@ fn dense_stream_bench_json(
             "async_capability": st.capability.as_str(),
             "copy_queue_overlap": st.copy_queue_overlap,
             "staging_slot_bytes": st.staging_slot_bytes,
+            "staging_slot_capacities": &st.staging_slot_capacities[..st.buffers.min(st.staging_slot_capacities.len())],
             "staging_bytes": st.staging_total_bytes,
             "packed_host_bytes": st.packed_host_bytes,
             "host_slab_bytes": st.host_slab_bytes,
@@ -437,6 +438,7 @@ fn dense_stream_bench_json(
             "async_capability": capability.as_str(),
             "copy_queue_overlap": cfg.mode == WeightStreamMode::Async && capability.has_copy_queue_overlap(),
             "staging_slot_bytes": 0,
+            "staging_slot_capacities": [],
             "staging_bytes": 0,
             "packed_host_bytes": 0,
             "host_slab_bytes": 0,
@@ -822,8 +824,13 @@ impl Runner<'_> {
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
             if let Some(st) = g.stream_stats() {
+                let slot_caps_kib: Vec<usize> = st.staging_slot_capacities
+                    [..st.buffers.min(st.staging_slot_capacities.len())]
+                    .iter()
+                    .map(|&b| b >> 10)
+                    .collect();
                 say!(
-                    "dense layer H2D ({}, buffers={}, prefetch={}): {} B ({:.2} MiB) in {} transfers ({}/{} resident, {} KiB total staging [{} x {} KiB], slots={:?}, host_syncs={}, gpu_waits=ready:{}/consumed:{}, overlap_opportunities={}, ping_pong={}, submit={:.2} ms, sync_wait={:.2} ms, compute_dispatch={:.2} ms, op_wall={:.2} ms{})",
+                    "dense layer H2D ({}, buffers={}, prefetch={}): {} B ({:.2} MiB) in {} transfers ({}/{} resident, {} KiB total staging [slots {:?} KiB, max {} KiB], slots={:?}, host_syncs={}, gpu_waits=ready:{}/consumed:{}, overlap_opportunities={}, ping_pong={}, submit={:.2} ms, sync_wait={:.2} ms, compute_dispatch={:.2} ms, op_wall={:.2} ms{})",
                     st.mode.as_str(),
                     st.buffers,
                     st.prefetch,
@@ -833,7 +840,7 @@ impl Runner<'_> {
                     st.resident_layers,
                     st.total_layers,
                     st.staging_total_bytes >> 10,
-                    st.buffers,
+                    slot_caps_kib,
                     st.staging_slot_bytes >> 10,
                     st.slot_transfers,
                     st.per_layer_host_syncs,
@@ -1489,8 +1496,13 @@ impl Engine {
         }
         settings(self, self.chunk(), mtp);
         if let Some(st) = g.stream_stats() {
+            let slot_caps_mib: Vec<String> = st.staging_slot_capacities
+                [..st.buffers.min(st.staging_slot_capacities.len())]
+                .iter()
+                .map(|&b| format!("{:.2}", b as f64 / 1048576.0))
+                .collect();
             say!(
-                "dense streaming: {}/{} layers resident (--resident-layers {}, --weight-stream {}, buffers={}, prefetch={}, capability={}, copy_queue_overlap={}, staging={:.2} MiB [{} x {:.2} MiB], host_slab={:.2} MiB, host_pinned={} [{:.2} MiB])",
+                "dense streaming: {}/{} layers resident (--resident-layers {}, --weight-stream {}, buffers={}, prefetch={}, capability={}, copy_queue_overlap={}, staging={:.2} MiB [slots {} MiB, max {:.2} MiB], host_slab={:.2} MiB, host_pinned={} [{:.2} MiB])",
                 st.resident_layers,
                 st.total_layers,
                 st.resident_layers,
@@ -1500,7 +1512,7 @@ impl Engine {
                 st.capability.as_str(),
                 st.copy_queue_overlap,
                 st.staging_total_bytes as f64 / 1048576.0,
-                st.buffers,
+                slot_caps_mib.join(" + "),
                 st.staging_slot_bytes as f64 / 1048576.0,
                 st.host_slab_bytes as f64 / 1048576.0,
                 st.host_pinned,
@@ -9410,7 +9422,8 @@ mod flag_tests {
             capability: AsyncCopyCapability::DedicatedCopyQueue,
             copy_queue_overlap: true,
             staging_slot_bytes: 62_555_136,
-            staging_total_bytes: 125_110_272,
+            staging_total_bytes: 104_498_176,
+            staging_slot_capacities: [62_555_136, 41_943_040],
             packed_host_bytes: 1_233_400_000,
             host_slab_bytes: 1_233_403_904,
             host_pinned: true,
@@ -9446,6 +9459,9 @@ mod flag_tests {
         assert_eq!(j["async_capability"], "dedicated_copy_queue");
         assert_eq!(j["copy_queue_overlap"], true);
         assert_eq!(j["per_layer_host_syncs"], 0);
+        assert_eq!(j["staging_slot_bytes"], 62_555_136);
+        assert_eq!(j["staging_bytes"], 104_498_176);
+        assert_eq!(j["staging_slot_capacities"], serde_json::json!([62_555_136, 41_943_040]));
         assert_eq!(j["slot_transfers"], serde_json::json!([20, 20]));
         assert_eq!(j["overlap_opportunities"], 38);
     }
