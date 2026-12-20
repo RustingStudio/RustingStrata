@@ -2473,6 +2473,98 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Submit streamed layer `il`'s packed weights onto the dedicated copy queue ahead of consumption
+    /// (without calling `copy_join()`), reusing the existing asymmetric staging slots.
+    pub(super) fn prefetch_stream_layer(&self, il: usize) -> anyhow::Result<()> {
+        let Some(ds) = &self.stream else { return Ok(()) };
+        if !ds.lookahead_enabled() {
+            return Ok(());
+        }
+        let Some(idx) = ds.stream_idx_for_layer(il) else {
+            return Ok(());
+        };
+        if self.m.cfg.is_moe() {
+            Self::check_moe_stream_cache(&*self.gpu, self.cache.as_ref())?;
+        }
+        ensure!(!self.gpu.capturing(), "dense layer streaming cannot run during GPU graph capture");
+        ensure!(!self.gpu.beside_active(), "dense layer streaming cannot run while an async side queue is active");
+        let slot_idx = ds.slot_for_stream_idx(idx);
+        let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
+        let state = slot.state.get();
+        match state {
+            SlotState::Prefetching(existing) if existing == il => return Ok(()),
+            SlotState::Prefetching(existing) => {
+                bail!("dense stream staging slot {slot_idx} already has pending prefetch for layer {existing} before layer {il}");
+            }
+            SlotState::InUse(layer) => {
+                bail!("dense stream staging slot {slot_idx} is still in use by layer {layer} (premature prefetch prevented before layer {il})");
+            }
+            SlotState::Idle | SlotState::Consumed | SlotState::Marked(_) => {}
+        }
+        let bytes = ds.layer_slice(idx)?;
+        ensure!(bytes.len() <= slot.buf.len(), "dense stream layer {il} ({} B) exceeds staging slot {slot_idx} ({} B)", bytes.len(), slot.buf.len());
+
+        let switched = ds.last_slot.get().is_some_and(|prev| prev != slot_idx);
+        let mut wait_ns = 0;
+        if let SlotState::Marked(mark) = state {
+            let start = std::time::Instant::now();
+            self.gpu.copy_waits(mark)?;
+            wait_ns = start.elapsed().as_nanos() as u64;
+        }
+        let start = std::time::Instant::now();
+        let mut upload = || self.gpu.htod(bytes, &slot.buf, 0);
+        if state == SlotState::Consumed {
+            self.gpu.copy_beside(&mut upload)?;
+        } else {
+            self.gpu.copy_independent(&mut upload)?;
+        }
+        let submit_ns = start.elapsed().as_nanos() as u64;
+        slot.state.set(SlotState::Prefetching(il));
+        let overlapping_resident = ds.streamed_layers.first() == Some(&il) && il > 0;
+        let overlapping_alternate = ds.slots.iter().enumerate().any(|(i, s)| {
+            i != slot_idx && matches!(s.state.get(), SlotState::InUse(_))
+        });
+        ds.record_transfer(
+            slot_idx,
+            bytes.len(),
+            submit_ns,
+            wait_ns,
+            0,
+            u64::from(state != SlotState::Idle),
+            0,
+            overlapping_resident || overlapping_alternate || switched,
+            switched,
+        )?;
+        Ok(())
+    }
+
+    /// Early-submit the first streamed layer before resident-layer compute when lookahead is active.
+    pub(super) fn prefetch_first_stream_layer(&self, start_layer: usize) -> anyhow::Result<()> {
+        let Some(ds) = &self.stream else { return Ok(()) };
+        if ds.lookahead_enabled() {
+            if let Some(&first_il) = ds.streamed_layers.first() {
+                if first_il >= start_layer && (first_il > start_layer || ds.slots.len() >= 2) {
+                    self.prefetch_stream_layer(first_il)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Acquire streamed layer `il` for compute and, when lookahead is active on a dedicated copy
+    /// queue, immediately prefetch the next actual streamed layer into the alternate staging slot.
+    pub(super) fn begin_stream_layer(&self, il: usize) -> anyhow::Result<()> {
+        self.stage_stream_layer(il)?;
+        if let Some(ds) = &self.stream {
+            if ds.lookahead_enabled() && ds.slots.len() >= 2 && ds.stream_idx_for_layer(il).is_some() {
+                if let Some(next_il) = ds.next_streamed_layer(il) {
+                    self.prefetch_stream_layer(next_il)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
         let Some(ds) = &self.stream else { return Ok(()) };
         if self.m.cfg.is_moe() {
@@ -2484,6 +2576,23 @@ impl<'a> GpuModel<'a> {
         let slot_idx = ds.slot_for_stream_idx(idx);
         let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
         let state = slot.state.get();
+        if let SlotState::Prefetching(prefetched) = state {
+            ensure!(
+                prefetched == il,
+                "dense stream staging slot {slot_idx} holds prefetched layer {prefetched}, expected layer {il}"
+            );
+            #[cfg(test)]
+            self.inject_stream_fault(StreamFault::BeforeCopyJoin(il))?;
+            let start = std::time::Instant::now();
+            self.gpu.copy_join()?;
+            ds.record_ready_wait(start.elapsed().as_nanos() as u64);
+            slot.state.set(SlotState::InUse(il));
+            ds.last_slot.set(Some(slot_idx));
+            ds.active_layer_start.set(Some(std::time::Instant::now()));
+            #[cfg(test)]
+            self.inject_stream_fault(StreamFault::AfterUpload(il))?;
+            return Ok(());
+        }
         if let SlotState::InUse(layer) = state {
             bail!("dense stream staging slot {slot_idx} is still in use by layer {layer} (premature reuse prevented before layer {il})");
         }
@@ -4693,6 +4802,8 @@ impl<'a> GpuModel<'a> {
             if pend != 0 { g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?; }
             Ok(())
         };
+        let start_layer = from.unwrap_or(self.first);
+        self.prefetch_first_stream_layer(start_layer)?;
         for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
             let il = self.first + i;
             if from != Some(il) {
@@ -4708,7 +4819,7 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
-            self.stage_stream_layer(il)?;
+            self.begin_stream_layer(il)?;
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
             #[cfg(feature = "cvec")]
             if let Some(cv) = &self.cvec && cv.covers(il) {

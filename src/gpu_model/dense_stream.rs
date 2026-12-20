@@ -6,9 +6,10 @@
 //! staging buffers with independent per-slot tensor views:
 //! - `sync` (1 buffer, prefetch 0): synchronous reference baseline (`gpu.sync()` before
 //!   overwrite and after H2D).
-//! - `async` (1 or 2 buffers, prefetch 0): native asynchronous copy-queue transfers with
+//! - `async` (1 or 2 buffers, prefetch 0 or 1): native asynchronous copy-queue transfers with
 //!   GPU-side ready/consumed event dependencies (`copy_beside` / `copy_independent` / `copy_join` /
-//!   `copy_waits` / `main_mark`) and zero per-layer global CPU-GPU sync.
+//!   `copy_waits` / `main_mark`), optional 1-layer lookahead on dedicated copy queues, and zero
+//!   per-layer global CPU-GPU sync.
 
 use super::{arena, prefill, LayerKind};
 use crate::backend::{upload_type, AsyncCopyCapability, Backend, Buf, GpuTensor};
@@ -89,6 +90,14 @@ impl WeightStreamConfig {
         }
     }
 
+    pub const fn async_double_prefetch() -> Self {
+        Self {
+            mode: WeightStreamMode::Async,
+            buffers: 2,
+            prefetch: 1,
+        }
+    }
+
     pub(crate) fn new(mode: WeightStreamMode, buffers: usize, prefetch: usize) -> anyhow::Result<Self> {
         let cfg = Self {
             mode,
@@ -100,7 +109,7 @@ impl WeightStreamConfig {
     }
 
     /// Resolve streaming parameters from CLI mode and optional environment variable strings
-    /// (`STRATA_WEIGHT_BUFFERS=1|2`, `STRATA_WEIGHT_PREFETCH=0`).
+    /// (`STRATA_WEIGHT_BUFFERS=1|2`, `STRATA_WEIGHT_PREFETCH=0|1`).
     pub fn resolve(
         mode: WeightStreamMode,
         buffers_env: Option<&str>,
@@ -118,7 +127,7 @@ impl WeightStreamConfig {
         let prefetch = match prefetch_env.map(str::trim) {
             None => 0,
             Some(s) => s.parse::<usize>().with_context(|| {
-                format!("invalid STRATA_WEIGHT_PREFETCH={s:?} (expected 0; next-layer prefetch is not implemented yet)")
+                format!("invalid STRATA_WEIGHT_PREFETCH={s:?} (expected 0 or 1)")
             })?,
         };
         Self::new(mode, buffers, prefetch)
@@ -131,14 +140,27 @@ impl WeightStreamConfig {
             self.buffers
         );
         ensure!(
-            self.prefetch == 0,
-            "unsupported STRATA_WEIGHT_PREFETCH={} (only 0 is currently supported; next-layer prefetching is not implemented yet)",
+            self.prefetch <= 1,
+            "unsupported STRATA_WEIGHT_PREFETCH={} (expected 0 or 1)",
             self.prefetch
         );
         if self.mode == WeightStreamMode::Sync {
             ensure!(
                 self.buffers == 1,
                 "--weight-stream sync requires STRATA_WEIGHT_BUFFERS=1 (got {}); use --weight-stream async for double buffering",
+                self.buffers
+            );
+            ensure!(
+                self.prefetch == 0,
+                "--weight-stream sync requires STRATA_WEIGHT_PREFETCH=0 (got {}); use --weight-stream async for lookahead",
+                self.prefetch
+            );
+        }
+        if self.prefetch > 0 {
+            ensure!(
+                self.buffers == 2,
+                "STRATA_WEIGHT_PREFETCH={} requires STRATA_WEIGHT_BUFFERS=2 (got {})",
+                self.prefetch,
                 self.buffers
             );
         }
@@ -177,6 +199,8 @@ pub(super) enum StreamHealth {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SlotState {
     Idle,
+    /// Dedicated-queue transfer submitted ahead of consumption; `copy_join()` pending.
+    Prefetching(usize),
     InUse(usize),
     /// Single slot, previous reader on the main queue.
     Consumed,
@@ -533,8 +557,7 @@ impl DenseStream {
     }
 
     /// Locate the next physical layer after `after_il` that requires streaming (non-contiguous
-    /// schedule support; compatible with future RS25-B lookahead).
-    #[allow(dead_code)]
+    /// schedule support used by RS25-B lookahead).
     pub(super) fn next_streamed_layer(&self, after_il: usize) -> Option<usize> {
         let pos = self.streamed_layers.partition_point(|&il| il <= after_il);
         self.streamed_layers.get(pos).copied()
@@ -615,6 +638,27 @@ impl DenseStream {
         Ok(())
     }
 
+    pub(super) fn lookahead_enabled(&self) -> bool {
+        self.config.mode == WeightStreamMode::Async
+            && self.config.prefetch > 0
+            && self.copy_queue_overlap
+            && !self.slots.is_empty()
+            && (self.slots.len() >= 2 || self.resident_layers > 0)
+    }
+
+    pub(super) fn effective_prefetch(&self) -> usize {
+        if self.lookahead_enabled() {
+            self.config.prefetch
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn record_ready_wait(&self, wait_ns: u64) {
+        self.ready_waits.set(self.ready_waits.get().saturating_add(1));
+        self.sync_wait_ns.set(self.sync_wait_ns.get().saturating_add(wait_ns));
+    }
+
     pub(super) fn record_sync_wait(&self, ns: u64) {
         self.sync_wait_ns.set(self.sync_wait_ns.get().saturating_add(ns));
     }
@@ -643,7 +687,7 @@ impl DenseStream {
             total_layers,
             mode: self.config.mode,
             buffers: self.slots.len(),
-            prefetch: self.config.prefetch,
+            prefetch: self.effective_prefetch(),
             capability: self.capability,
             copy_queue_overlap: self.copy_queue_overlap,
             staging_slot_bytes: self.slot_bytes,
@@ -2097,12 +2141,21 @@ pub(super) fn compute_budget_for_layout(
         _ => 0,
     };
 
+    let effective_prefetch = if config.mode == WeightStreamMode::Async
+        && gpu.async_copy_capability().has_copy_queue_overlap()
+        && (staging_buffers >= 2 || (staging_buffers == 1 && resident_layers > 0))
+    {
+        config.prefetch
+    } else {
+        0
+    };
+
     Ok(DenseStreamBudget {
         resident_layers,
         n_layer: c.n_layer,
         mode: config.mode,
         staging_buffers,
-        prefetch: config.prefetch,
+        prefetch: effective_prefetch,
         resident_weights,
         lm_head: head_layout.bytes,
         // Only an active stream without CPU miss recovery requires every routed expert.
@@ -3018,12 +3071,20 @@ mod tests {
             WeightStreamConfig::async_double()
         );
         assert_eq!(
+            WeightStreamConfig::resolve(WeightStreamMode::Async, Some("1"), None).unwrap(),
+            WeightStreamConfig::async_single()
+        );
+        assert_eq!(
             WeightStreamConfig::resolve(WeightStreamMode::Async, Some("1"), Some("0")).unwrap(),
             WeightStreamConfig::async_single()
         );
         assert_eq!(
             WeightStreamConfig::resolve(WeightStreamMode::Async, Some("2"), Some("0")).unwrap(),
             WeightStreamConfig::async_double()
+        );
+        assert_eq!(
+            WeightStreamConfig::resolve(WeightStreamMode::Async, Some("2"), Some("1")).unwrap(),
+            WeightStreamConfig::async_double_prefetch()
         );
 
         // Invalid combinations must fail closed.
@@ -3032,9 +3093,9 @@ mod tests {
             (WeightStreamMode::Async, Some("0"), None, "expected 1 or 2"),
             (WeightStreamMode::Async, Some("3"), None, "expected 1 or 2"),
             (WeightStreamMode::Async, Some("two"), None, "invalid STRATA_WEIGHT_BUFFERS"),
-            (WeightStreamMode::Sync, Some("1"), Some("1"), "not implemented yet"),
-            (WeightStreamMode::Async, Some("1"), Some("1"), "not implemented yet"),
-            (WeightStreamMode::Async, Some("2"), Some("2"), "not implemented yet"),
+            (WeightStreamMode::Sync, Some("1"), Some("1"), "requires STRATA_WEIGHT_PREFETCH=0"),
+            (WeightStreamMode::Async, Some("1"), Some("1"), "requires STRATA_WEIGHT_BUFFERS=2"),
+            (WeightStreamMode::Async, Some("2"), Some("2"), "expected 0 or 1"),
             (WeightStreamMode::Async, Some("2"), Some("yes"), "invalid STRATA_WEIGHT_PREFETCH"),
         ] {
             let err = WeightStreamConfig::resolve(mode, buf, pf).unwrap_err().to_string();
@@ -4021,7 +4082,7 @@ mod tests {
         let prompt = [1u32, 3, 5, 2, 4, 6];
         let pf = resident.prefill(&prompt).unwrap();
         let step = resident.step(7).unwrap();
-        for cfg in [WeightStreamConfig::sync(), WeightStreamConfig::async_double()] {
+        for cfg in [WeightStreamConfig::sync(), WeightStreamConfig::async_double(), WeightStreamConfig::async_double_prefetch()] {
             let bk = open_live_gpu("vulkan").unwrap();
             let mut streamed = GpuModel::load_with_stream_config(&m, bk, 64, 4, 0, 0, 2, cfg, None).unwrap();
             streamed.short = 2;
@@ -4055,7 +4116,8 @@ mod tests {
         let stream_modes = [
             ("sync-1", WeightStreamConfig::sync()),
             ("async-1", WeightStreamConfig::async_single()),
-            ("async-2", WeightStreamConfig::async_double()),
+            ("async-2-p0", WeightStreamConfig::async_double()),
+            ("async-2-p1", WeightStreamConfig::async_double_prefetch()),
         ];
         for bk_name in backends {
             let bk_res = open_live_gpu(bk_name).unwrap();
@@ -4093,7 +4155,12 @@ mod tests {
                         assert!(gm.stream_stats().is_none());
                     } else {
                         let st = gm.stream_stats().unwrap();
-                        assert_eq!((st.resident_layers, st.total_layers, st.mode, st.buffers, st.prefetch), (res, 4, cfg.mode, cfg.buffers, 0));
+                        let expected_prefetch = if cfg.mode == WeightStreamMode::Async && cfg.prefetch > 0 && st.copy_queue_overlap && (st.buffers >= 2 || res > 0) {
+                            cfg.prefetch
+                        } else {
+                            0
+                        };
+                        assert_eq!((st.resident_layers, st.total_layers, st.mode, st.buffers, st.prefetch), (res, 4, cfg.mode, cfg.buffers, expected_prefetch));
                         assert!(st.staging_total_bytes > 0 && st.htod_bytes > 0);
                         // 2 chunks (4 + 2) + 2 steps + 1 restore step = 5 passes
                         let expected_xfers = 5 * (4 - res) as u64;
@@ -5065,6 +5132,129 @@ mod tests {
             let opt_d1 = gm_opt.step(2).unwrap();
             compare_logits("stage_c3 optimized placement prefill", &opt_pf, &ref_pf, 1e-5, 1e-4);
             compare_logits("stage_c3 optimized placement decode", &opt_d1, &ref_d1, 1e-5, 1e-4);
+        }
+    }
+
+    #[test]
+    fn async_lookahead_event_ordering_asymmetric_slots_and_fault_recovery() {
+        let dir = TempDir::new("async_lookahead");
+        let p = dir.path().join("q35_lookahead.gguf");
+        // 5-layer Qwen3.5 hybrid gives odd/even streamed counts and asymmetric per-slot capacities.
+        write_qwen35_gguf(&p, &Qwen35Opts { layers: 5, ..Qwen35Opts::default() });
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+
+        // 1. DedicatedCopyQueue with resident_layers=1 (4 streamed layers: L1..L4, even count):
+        //    First streamed layer L1 must be prefetched BEFORE resident layer L0 compute, and L2..L4
+        //    must be prefetched BEFORE the preceding streamed layer's compute finishes.
+        let cfg_p0 = WeightStreamConfig::async_double();
+        let cfg_p1 = WeightStreamConfig::async_double_prefetch();
+        for res in [0usize, 1, 2] {
+            let mock0 = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+            let mut gm0 = GpuModel::load_with_stream_config(
+                &m, Box::new(MockHandle(mock0.clone())), 64, 16, 0, 0, res, cfg_p0, None,
+            ).unwrap();
+            let mock1 = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+            let mut gm1 = GpuModel::load_with_stream_config(
+                &m, Box::new(MockHandle(mock1.clone())), 64, 16, 0, 0, res, cfg_p1, None,
+            ).unwrap();
+            let st0_init = gm0.stream_stats().unwrap();
+            let st1_init = gm1.stream_stats().unwrap();
+            assert_eq!(st1_init.staging_slot_capacities, st0_init.staging_slot_capacities, "lookahead must not increase staging capacity");
+            assert_eq!(st1_init.staging_total_bytes, st0_init.staging_total_bytes);
+            assert_eq!(st0_init.prefetch, 0);
+            assert_eq!(st1_init.prefetch, 1);
+
+            let _ = mock1.take_events();
+            gm0.step(1).unwrap();
+            gm1.step(1).unwrap();
+            let evs = mock1.take_events();
+            let st0 = gm0.stream_stats().unwrap();
+            let st1 = gm1.stream_stats().unwrap();
+            let n_streamed = (5 - res) as u64;
+            assert_eq!(st1.htod_transfers, n_streamed);
+            assert_eq!(st1.htod_bytes, st0.htod_bytes, "lookahead must not change H2D bytes");
+            assert_eq!(st1.ready_waits, n_streamed);
+            assert_eq!(st1.per_layer_host_syncs, 0);
+
+            let slot0_lo = gm1.stream.as_ref().unwrap().slots[0].buf.addr();
+            let slot1_lo = gm1.stream.as_ref().unwrap().slots[1].buf.addr();
+            let first_htod = evs.iter().position(|e| matches!(e, MockEvent::Htod { in_copy: true, dst_addr, .. } if *dst_addr == slot0_lo)).unwrap();
+            let first_compute = evs.iter().position(|e| matches!(e, MockEvent::ComputeWeightRead { .. })).unwrap();
+            assert!(first_htod < first_compute, "res={res}: first streamed layer must submit H2D before compute starts");
+            // Second streamed layer (slot 1) must submit before first streamed layer's MainMark.
+            if 5 - res >= 2 {
+                let first_mark = evs.iter().position(|e| matches!(e, MockEvent::MainMark(_))).unwrap();
+                let second_htod = evs.iter().position(|e| matches!(e, MockEvent::Htod { in_copy: true, dst_addr, .. } if *dst_addr == slot1_lo)).unwrap();
+                assert!(second_htod < first_mark, "res={res}: next streamed layer must prefetch before current layer completes");
+            }
+            // No pending Prefetching slots left after stream_operation exits.
+            for slot in &gm1.stream.as_ref().unwrap().slots {
+                assert_eq!(slot.state.get(), SlotState::Idle);
+            }
+        }
+
+        // 2. SingleQueueGpuAsync (Vulkan without dedicated transfer queue): lookahead must stay disabled.
+        {
+            let mock_sq = MockGpu::with_capability("vulkan", 512 << 20, 1024 << 20, AsyncCopyCapability::SingleQueueGpuAsync);
+            let mut gm_sq = GpuModel::load_with_stream_config(
+                &m, Box::new(MockHandle(mock_sq.clone())), 64, 16, 0, 0, 1, cfg_p1, None,
+            ).unwrap();
+            let _ = mock_sq.take_events();
+            gm_sq.step(1).unwrap();
+            let st_sq = gm_sq.stream_stats().unwrap();
+            assert_eq!(st_sq.prefetch, 0, "SingleQueueGpuAsync must not activate hardware lookahead");
+            assert_eq!(st_sq.htod_transfers, 4);
+            assert_eq!(st_sq.ready_waits, 0);
+        }
+
+        // 3. Pending-transfer fault recovery during in-flight prefetch: must drain via copy_join + sync_freed
+        //    and reset all slots to Idle so subsequent steps succeed after reset().
+        {
+            let mock_f = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+            let mut gm_f = GpuModel::load_with_stream_config(
+                &m, Box::new(MockHandle(mock_f.clone())), 64, 16, 0, 0, 1, cfg_p1, None,
+            ).unwrap();
+            let _ = mock_f.take_events();
+            // Fault right after L1 while L2 is Prefetching in slot 1.
+            gm_f.stream.as_ref().unwrap().fault.set(Some(StreamFault::BetweenLayers(1)));
+            assert!(gm_f.step(1).is_err());
+            let evs = mock_f.take_events();
+            assert!(evs.contains(&MockEvent::CopyJoin));
+            assert!(evs.contains(&MockEvent::SyncFreed));
+            for slot in &gm_f.stream.as_ref().unwrap().slots {
+                assert_eq!(slot.state.get(), SlotState::Idle);
+            }
+            gm_f.reset().unwrap();
+            gm_f.step(1).unwrap();
+            for slot in &gm_f.stream.as_ref().unwrap().slots {
+                assert_eq!(slot.state.get(), SlotState::Idle);
+            }
+        }
+
+        // 4. Non-contiguous schedule with lookahead: L0 resident, L1 partial, L2 resident (gap!),
+        //    L3 streamed, L4 streamed -> lookahead must jump across L2 (prefetch L3 during L1).
+        {
+            let mut promoted = vec![(1, "attn_qkv.weight")];
+            for name in layer_dense_tensor_names(&m, 2) {
+                promoted.push((2, name));
+            }
+            let plan = DensePlacementPlan::with_promoted(&m, 1, &promoted).unwrap();
+            let mock_nc = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+            let mut gm_nc = GpuModel::load_with_placement(
+                &m, Box::new(MockHandle(mock_nc.clone())), 64, 16, 0, 0, plan, cfg_p1, None,
+            ).unwrap();
+            assert_eq!(gm_nc.stream.as_ref().unwrap().streamed_layers, vec![1, 3, 4]);
+            let _ = mock_nc.take_events();
+            gm_nc.step(1).unwrap();
+            let st_nc = gm_nc.stream_stats().unwrap();
+            assert_eq!(st_nc.prefetch, 1);
+            assert_eq!(st_nc.htod_transfers, 3);
+            assert_eq!(st_nc.slot_transfers, [2, 1]);
+            assert_eq!(st_nc.ready_waits, 3);
+            for slot in &gm_nc.stream.as_ref().unwrap().slots {
+                assert_eq!(slot.state.get(), SlotState::Idle);
+            }
         }
     }
 }

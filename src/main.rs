@@ -5711,8 +5711,8 @@ fn prepare_dense_stream_settings(s: &CalibSettings, g: &Gguf, arch: &str) -> any
         None => None,
     };
     if let Ok(raw) = std::env::var("STRATA_WEIGHT_PREFETCH") {
-        let p = raw.trim().parse::<usize>().with_context(|| format!("invalid STRATA_WEIGHT_PREFETCH={raw:?} (expected 0)"))?;
-        anyhow::ensure!(p == 0, "unsupported STRATA_WEIGHT_PREFETCH={p} (only 0 is supported)");
+        let p = raw.trim().parse::<usize>().with_context(|| format!("invalid STRATA_WEIGHT_PREFETCH={raw:?} (expected 0 or 1)"))?;
+        anyhow::ensure!(p <= 1, "unsupported STRATA_WEIGHT_PREFETCH={p} (expected 0 or 1)");
     }
 
     let m = Model::load(g)?;
@@ -9401,7 +9401,7 @@ mod flag_tests {
         assert_eq!(def_engine.effective_weight_stream_config_with(None, None).unwrap(), Some(WeightStreamConfig::sync()));
         assert_eq!(def_engine.effective_weight_stream_config_with(Some("1"), Some("0")).unwrap(), Some(WeightStreamConfig::sync()));
         assert!(def_engine.effective_weight_stream_config_with(Some("2"), Some("0")).unwrap_err().to_string().contains("STRATA_WEIGHT_BUFFERS=1"));
-        assert!(def_engine.effective_weight_stream_config_with(Some("1"), Some("1")).unwrap_err().to_string().contains("not implemented yet"));
+        assert!(def_engine.effective_weight_stream_config_with(Some("1"), Some("1")).unwrap_err().to_string().contains("requires STRATA_WEIGHT_PREFETCH=0"));
 
         // 5. Async single-buffer, double-buffer, and invalid env rejection.
         let super::Cmd::Generate { engine: async_engine, .. } = super::Cli::try_parse_from([
@@ -9412,7 +9412,9 @@ mod flag_tests {
         assert_eq!(async_engine.effective_weight_stream_config_with(Some("2"), Some("0")).unwrap(), Some(WeightStreamConfig::async_double()));
         assert!(async_engine.effective_weight_stream_config_with(Some("0"), Some("0")).is_err());
         assert!(async_engine.effective_weight_stream_config_with(Some("3"), Some("0")).is_err());
-        assert!(async_engine.effective_weight_stream_config_with(Some("2"), Some("1")).is_err());
+        assert_eq!(async_engine.effective_weight_stream_config_with(Some("2"), Some("1")).unwrap(), Some(WeightStreamConfig::async_double_prefetch()));
+        assert!(async_engine.effective_weight_stream_config_with(Some("1"), Some("1")).is_err());
+        assert!(async_engine.effective_weight_stream_config_with(Some("2"), Some("2")).is_err());
 
         // 6. /api/load JSON support for weight_stream.
         let super::Cmd::Serve { engine: srv, .. } = super::Cli::try_parse_from([

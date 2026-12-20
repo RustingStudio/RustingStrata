@@ -943,6 +943,7 @@ impl GpuModel<'_> {
             })?;
             Ok(marks)
         };
+        self.prefetch_first_stream_layer(self.first)?;
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
@@ -963,7 +964,7 @@ impl GpuModel<'_> {
                 (Vec::new(), Vec::new())
             };
             if il < c.n_layer {
-                self.stage_stream_layer(il)?;
+                self.begin_stream_layer(il)?;
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
                         for r in 0..t {
