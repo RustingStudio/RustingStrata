@@ -40,6 +40,38 @@ fn nemo_read_write_match_host() {
     }
 }
 
+/// `nemo_read_rows` and `nemo_write_rows` on 5 tokens against the host's per-token code: token r's streams at `x + r * 3n`.
+#[test]
+fn nemo_read_write_rows_match_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+        eprintln!("backend {bk}");
+        let g: &dyn Backend = &*gpu;
+        let (n, eps, rows) = (3072usize, 1e-5f32, 5usize);
+        let mut s = 17;
+        let x = rand(rows * 3 * n, &mut s, 2.0);
+        let (w, norm, mix, wr, u) = (rand(3, &mut s, 1.0), rand(n, &mut s, 1.5), rand(9, &mut s, 1.0), rand(3, &mut s, 1.0), rand(rows * n, &mut s, 1.0));
+        let (xb, wb, nb, ob) = (common::up(g, &x), common::up(g, &w), common::up(g, &norm), g.zeros::<f32>(rows * n).unwrap());
+        g.nemo_read_rows(xb.addr(), wb.addr(), nb.addr(), ob.addr(), n, eps, rows).unwrap();
+        let got: Vec<f32> = common::down(g, &ob);
+        let mut want = vec![0f32; rows * n];
+        for r in 0..rows {
+            let xr = &x[r * 3 * n..][..3 * n];
+            let sum: Vec<f32> = (0..n).map(|e| (0..3).map(|s| w[s] * xr[s * n + e]).sum()).collect();
+            let inv = 1.0 / (sum.iter().map(|v| v * v).sum::<f32>() / n as f32 + eps).sqrt();
+            for e in 0..n { want[r * n + e] = sum[e] * inv * norm[e]; }
+        }
+        assert!(rel(&got, &want) < 1e-5, "{bk}: nemo_read_rows rel err {:e}", rel(&got, &want));
+        let (mb, wrb, ub) = (common::up(g, &mix), common::up(g, &wr), common::up(g, &u));
+        g.nemo_write_rows(xb.addr(), mb.addr(), wrb.addr(), ub.addr(), n, rows).unwrap();
+        let got: Vec<f32> = common::down(g, &xb);
+        let mut want = vec![0f32; rows * 3 * n];
+        for r in 0..rows { for o in 0..3 { for e in 0..n {
+            want[r * 3 * n + o * n + e] = (0..3).map(|i| mix[o * 3 + i] * x[r * 3 * n + i * n + e]).sum::<f32>() + wr[o] * u[r * n + e];
+        } } }
+        assert!(rel(&got, &want) < 1e-6, "{bk}: nemo_write_rows rel err {:e}", rel(&got, &want));
+    }
+}
+
 #[test]
 fn nemo_kv_and_attention_match_host() {
     for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
