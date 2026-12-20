@@ -328,6 +328,10 @@ load balancer can send the next request to the server with the lowest `waiting /
 `strata_vram_used_bytes`, `strata_vram_total_bytes`, `strata_ram_cap_bytes` and, for MoE models,
 `strata_expert_hits_total` and `strata_expert_misses_total` (these two restart at each model load).
 
+While a model is loaded, `strata_model_info{model="..."} 1` gives its public name (including a router name or
+`--alias`) and `strata_context_limit_tokens` gives its context limit when known. Both disappear during loading
+and after an unload, including `--auto-unload`. Request and token totals still count across model changes.
+
 ```yaml
 scrape_configs:
   - job_name: strata

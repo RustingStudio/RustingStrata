@@ -942,6 +942,34 @@ fn stats_keep_totals_across_loads() {
 }
 
 #[test]
+fn prometheus_identifies_only_the_loaded_model() {
+    use rusting_strata::serve::Stats;
+    let mut s = Stats::default();
+    let absent = |s: &Stats| {
+        let p = s.prometheus(0, 1);
+        assert!(!p.contains("strata_model_info") && !p.contains("strata_context_limit_tokens"), "{p}");
+    };
+    absent(&s);
+    s.unload(Some("a\\b\"c\nd".into()));
+    s.file = "hidden-file".into();
+    s.ctx = 4096;
+    absent(&s); // still loading
+
+    s.loading = false;
+    let p = s.prometheus(0, 1);
+    assert!(p.contains("# TYPE strata_model_info gauge\nstrata_model_info{model=\"a\\\\b\\\"c\\nd\"} 1\n"), "{p}");
+    assert!(p.contains("# TYPE strata_context_limit_tokens gauge\nstrata_context_limit_tokens 4096\n"), "{p}");
+    assert!(!p.contains("hidden-file"));
+
+    s.unloaded = true; // auto-unload keeps the name for the next chat
+    absent(&s);
+    s.unload(Some("next".into()));
+    s.loading = false;
+    let p = s.prometheus(0, 1);
+    assert!(p.contains("strata_model_info{model=\"next\"} 1\n") && !p.contains("strata_context_limit_tokens"), "{p}");
+}
+
+#[test]
 fn draft_kind_and_ngram_enabled_are_consistent() {
     use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
     use rusting_strata::serve::{DraftModel, draft_kind, ngram_enabled};

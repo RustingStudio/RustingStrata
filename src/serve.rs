@@ -1315,6 +1315,14 @@ impl Stats {
             m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
             m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
         }
+        // Auto-unload keeps the name and context so the next chat can reload the model.
+        if let Some(name) = &self.model && !self.loading && !self.unloaded {
+            if self.ctx != 0 {
+                m("context_limit_tokens", "gauge", "Context limit of the loaded model in tokens.", self.ctx as u64);
+            }
+            let name = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+            s += &format!("# HELP strata_model_info The loaded model by its public name.\n# TYPE strata_model_info gauge\nstrata_model_info{{model=\"{name}\"}} 1\n");
+        }
         s
     }
 
