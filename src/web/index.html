@@ -1314,7 +1314,7 @@ const runSet = (p, think = $('think').value) => ({ ...(p ? { ...sampler(id => p[
 function fields({ think, system, ...o }) {
   // Both fields: the level for the models that read one, on/off for the others (and for `serve --think false`).
   const f = { ...o, reasoning_effort: think, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes(think) } };
-  if (!$('cvecl').hidden) f.experimental_speed_projection = $('cvec').checked;
+  if (!$('cvecl').hidden) f.cvec = $('cvec').checked;
   return f;
 }
 // Presets: named sets of the system prompt and sampler values.

@@ -25,7 +25,7 @@ pub enum CvecMode {
 pub enum CvecDir {
     /// Use each layer's own `direction.<l>` tensor.
     PerLayer,
-    /// Use `direction.<L>` across all steered layers (project mode).
+    /// Use `direction.<L>` across all steered layers (both `add` and `project` modes).
     Single(usize),
 }
 
@@ -61,7 +61,8 @@ pub fn parse_cvec_dir(s: &str) -> Result<CvecDir, String> {
     if t.eq_ignore_ascii_case("per-layer") {
         return Ok(CvecDir::PerLayer);
     }
-    if let Some(rest) = t.strip_prefix("single:") {
+    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("single:") {
+        let rest = &t[7..];
         let l = rest
             .parse::<usize>()
             .map_err(|_| format!("invalid --cvec-dir '{s}' (expected 'per-layer' or 'single:<layer>')"))?;
@@ -128,6 +129,7 @@ fn decode_direction_tensor(g: &Gguf, t: &crate::gguf::TensorInfo, n_embd: usize)
         }
         other => bail!("{}: unsupported control vector tensor type {other} (expected F32, F16, or BF16)", t.name),
     }
+    ensure!(out.iter().all(|v| v.is_finite()), "{}: direction tensor contains non-finite values", t.name);
     Ok(out)
 }
 
@@ -136,6 +138,12 @@ impl CvecHost {
     pub fn load(spec: &CvecSpec, n_layer: usize, n_embd: usize, model_arch: &str) -> anyhow::Result<Self> {
         ensure!(!spec.files.is_empty(), "no control vector files specified");
         ensure!(n_layer > 0 && n_embd > 0, "invalid model dimensions ({n_layer}x{n_embd})");
+        if spec.mode == CvecMode::Project && spec.files.len() == 1 && spec.files[0].1 < 0.0 {
+            bail!(
+                "--cvec-mode project: negative scale ({}) has no sign effect for a single vector (projection uses ||d|| and v*v^T); use a positive scale or --cvec-mode add",
+                spec.files[0].1
+            );
+        }
 
         let mut data = vec![0.0f32; n_layer * n_embd];
         let mut have = vec![false; n_layer];
@@ -176,12 +184,12 @@ impl CvecHost {
         let last = spec.last.filter(|&x| x > 0 && x < n_layer).unwrap_or(n_layer - 1);
         ensure!(first <= last, "--control-vector-layer-range: first ({first}) > last ({last})");
 
-        let single = match (spec.mode, &spec.dir) {
-            (CvecMode::Project, CvecDir::Single(l)) => {
-                ensure!(*l < n_layer && have[*l], "--cvec-dir single:{l}: the vector has no direction for layer {l}");
+        let single = match &spec.dir {
+            CvecDir::Single(l) => {
+                ensure!(*l > 0 && *l < n_layer && have[*l], "--cvec-dir single:{l}: the vector has no direction for layer {l}");
                 Some(*l)
             }
-            _ => None,
+            CvecDir::PerLayer => None,
         };
 
         let mut dir = vec![0.0f32; n_layer * n_embd];
@@ -199,6 +207,7 @@ impl CvecHost {
             match spec.mode {
                 CvecMode::Project => {
                     let nrm = src_slice.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+                    ensure!(nrm.is_finite(), "control vector layer {l} overflowed to non-finite norm");
                     if nrm <= 0.0 {
                         continue;
                     }
@@ -209,6 +218,7 @@ impl CvecHost {
                     }
                 }
                 CvecMode::Add => {
+                    ensure!(src_slice.iter().all(|v| v.is_finite()), "control vector layer {l} has non-finite values");
                     if src_slice.iter().all(|&v| v == 0.0) {
                         continue;
                     }
@@ -327,16 +337,20 @@ impl GpuCvec {
     }
 
     /// Upload per-row `on[t]` flags (`0` or `1`) for batched multi-slot forwards.
-    pub fn set_row_flags(&mut self, gpu: &dyn Backend, flags: &[i32]) -> anyhow::Result<()> {
+    /// Returns `Ok(true)` if `on_rows` was allocated or reallocated (callers must clear cached graphs).
+    pub fn set_row_flags(&mut self, gpu: &dyn Backend, flags: &[i32]) -> anyhow::Result<bool> {
         if flags.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut reallocated = false;
         if self.on_rows.is_none() || self.on_rows_cap < flags.len() {
             let cap = flags.len().max(self.on_rows_cap.max(16));
             self.on_rows = Some(gpu.alloc(cap * std::mem::size_of::<i32>())?);
             self.on_rows_cap = cap;
+            reallocated = true;
         }
-        gpu.put(flags, self.on_rows.as_ref().unwrap(), 0)
+        gpu.put(flags, self.on_rows.as_ref().unwrap(), 0)?;
+        Ok(reallocated)
     }
 
     /// Returns `(on_ptr, on_stride)` for launching `cvec_apply`.
@@ -399,7 +413,7 @@ mod tests {
         fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
     }
 
-    fn write_cvec_gguf(tag: &str, hint: Option<&str>, tensors: &[(usize, &[f32])]) -> TempFile {
+    fn write_cvec_gguf_typed(tag: &str, hint: Option<&str>, tensors: &[(usize, u32, &[f32])]) -> TempFile {
         let f = TempFile::new(&format!("cvec_{tag}"), "gguf");
         let mut out = Vec::new();
         out.extend_from_slice(b"GGUF");
@@ -421,26 +435,47 @@ mod tests {
         }
 
         let mut offset = 0u64;
-        for (layer, vals) in tensors {
+        for (layer, ty, vals) in tensors {
             let name = format!("direction.{layer}");
             out.extend_from_slice(&(name.len() as u64).to_le_bytes());
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(&1u32.to_le_bytes());
             out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes()); // F32
+            out.extend_from_slice(&ty.to_le_bytes());
             out.extend_from_slice(&offset.to_le_bytes());
-            offset += (vals.len() * 4) as u64;
+            let elem_bytes = match *ty { 0 => 4, 1 | 30 => 2, _ => panic!("unsupported test ty {ty}") };
+            offset += (vals.len() * elem_bytes) as u64;
         }
         while out.len() % 32 != 0 {
             out.push(0);
         }
-        for (_, vals) in tensors {
-            for &v in *vals {
-                out.extend_from_slice(&v.to_le_bytes());
+        for (_, ty, vals) in tensors {
+            match *ty {
+                0 => {
+                    for &v in *vals {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                1 => {
+                    for &v in *vals {
+                        out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                    }
+                }
+                30 => {
+                    for &v in *vals {
+                        out.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+                    }
+                }
+                _ => unreachable!(),
             }
         }
         std::fs::File::create(&f.0).unwrap().write_all(&out).unwrap();
         f
+    }
+
+    fn write_cvec_gguf(tag: &str, hint: Option<&str>, tensors: &[(usize, &[f32])]) -> TempFile {
+        let typed: Vec<(usize, u32, &[f32])> = tensors.iter().map(|&(l, v)| (l, 0u32, v)).collect();
+        write_cvec_gguf_typed(tag, hint, &typed)
     }
 
     #[test]
@@ -532,27 +567,221 @@ mod tests {
     }
 
     #[test]
-    fn real_qwen4_cvec_loads_if_present() {
-        let p = r"G:\Dev\Neuralnetwork\LLM\models\alesha-pro\Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF\qwen4-35b-a3b-cvec-nht.gguf";
-        if !Path::new(p).is_file() {
-            return;
-        }
+    fn parse_mode_and_dir() {
+        assert_eq!(parse_cvec_mode("project").unwrap(), CvecMode::Project);
+        assert_eq!(parse_cvec_mode("ADD").unwrap(), CvecMode::Add);
+        assert_eq!(parse_cvec_mode("  Project ").unwrap(), CvecMode::Project);
+        assert!(parse_cvec_mode("mul").is_err());
+
+        assert_eq!(parse_cvec_dir("per-layer").unwrap(), CvecDir::PerLayer);
+        assert_eq!(parse_cvec_dir("Per-Layer").unwrap(), CvecDir::PerLayer);
+        assert_eq!(parse_cvec_dir("single:3").unwrap(), CvecDir::Single(3));
+        assert_eq!(parse_cvec_dir("SINGLE:2").unwrap(), CvecDir::Single(2));
+        assert!(parse_cvec_dir("single:").is_err());
+        assert!(parse_cvec_dir("single:abc").is_err());
+        assert!(parse_cvec_dir("all").is_err());
+    }
+
+    #[test]
+    fn load_f16_bf16_and_combine_multiple_scaled_files() {
+        let d1 = [1.0f32, -2.0, 0.5, 4.0];
+        let d2 = [0.25f32, 3.0, -1.5, 0.0];
+        let g1 = write_cvec_gguf_typed("f16_bf16", Some("qwen3"), &[(1, 1, &d1), (2, 30, &d2)]);
+        let g2 = write_cvec_gguf("f32_extra", Some("qwen3"), &[(1, &[2.0, 4.0, -1.0, 0.0])]);
+
         let host = CvecHost::load(
             &CvecSpec {
-                files: vec![(p.to_string(), 1.0)],
+                files: vec![
+                    (g1.0.display().to_string(), 1.0),
+                    (g2.0.display().to_string(), 0.5),
+                ],
+                first: Some(1),
+                last: Some(2),
+                mode: CvecMode::Add,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            3,
+            4,
+            "qwen3",
+        )
+        .unwrap();
+
+        // Layer 1: d1 + 0.5 * [2, 4, -1, 0] = [2.0, 0.0, 0.0, 4.0]
+        assert_eq!(&host.dir[4..8], &[2.0, 0.0, 0.0, 4.0]);
+        // Layer 2: d2 (exact in both f16 and bf16)
+        assert_eq!(&host.dir[8..12], &d2);
+    }
+
+    #[test]
+    fn single_dir_works_in_add_and_project_and_rejects_missing() {
+        let d1 = [1.0f32, 2.0, 0.0, 0.0];
+        let d2 = [0.0f32, 0.0, 3.0, 4.0];
+        let gguf = write_cvec_gguf("single_both", Some("qwen3"), &[(1, &d1), (2, &d2)]);
+        let path = gguf.0.display().to_string();
+
+        // Add mode with Single(2) applies layer 2's vector to layers 1 and 2.
+        let host_add = CvecHost::load(
+            &CvecSpec {
+                files: vec![(path.clone(), 0.5)],
+                first: Some(1),
+                last: Some(2),
+                mode: CvecMode::Add,
+                dir: CvecDir::Single(2),
+                default_on: true,
+            },
+            3,
+            4,
+            "qwen3",
+        )
+        .unwrap();
+        assert_eq!(&host_add.dir[4..8], &[0.0, 0.0, 1.5, 2.0]);
+        assert_eq!(&host_add.dir[8..12], &[0.0, 0.0, 1.5, 2.0]);
+
+        // Project mode with Single(2) normalizes layer 2's vector across layers 1 and 2.
+        let host_proj = CvecHost::load(
+            &CvecSpec {
+                files: vec![(path.clone(), 1.0)],
+                first: Some(1),
+                last: Some(2),
+                mode: CvecMode::Project,
+                dir: CvecDir::Single(2),
+                default_on: true,
+            },
+            3,
+            4,
+            "qwen3",
+        )
+        .unwrap();
+        assert!((host_proj.s[1] - 5.0).abs() < 1e-6);
+        assert!((host_proj.s[2] - 5.0).abs() < 1e-6);
+        assert!((host_proj.dir[4 + 2] - 0.6).abs() < 1e-6);
+        assert!((host_proj.dir[4 + 3] - 0.8).abs() < 1e-6);
+
+        // Missing layer 0 or out-of-range layer is rejected.
+        for bad_l in [0, 3] {
+            let err = CvecHost::load(
+                &CvecSpec {
+                    files: vec![(path.clone(), 1.0)],
+                    first: None,
+                    last: None,
+                    mode: CvecMode::Add,
+                    dir: CvecDir::Single(bad_l),
+                    default_on: true,
+                },
+                3,
+                4,
+                "qwen3",
+            );
+            assert!(err.is_err(), "single:{bad_l} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_and_single_negative_project_scale() {
+        let nan_gguf = write_cvec_gguf("nan", Some("qwen3"), &[(1, &[1.0, f32::NAN, 0.0, 0.0])]);
+        assert!(CvecHost::load(
+            &CvecSpec {
+                files: vec![(nan_gguf.0.display().to_string(), 1.0)],
                 first: None,
                 last: None,
                 mode: CvecMode::Project,
                 dir: CvecDir::PerLayer,
                 default_on: true,
             },
-            40,
-            2048,
-            "qwen4exp",
+            3,
+            4,
+            "qwen3",
+        ).is_err());
+
+        let inf_gguf = write_cvec_gguf("inf", Some("qwen3"), &[(1, &[1.0, f32::INFINITY, 0.0, 0.0])]);
+        assert!(CvecHost::load(
+            &CvecSpec {
+                files: vec![(inf_gguf.0.display().to_string(), 1.0)],
+                first: None,
+                last: None,
+                mode: CvecMode::Add,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            3,
+            4,
+            "qwen3",
+        ).is_err());
+
+        let ok1 = write_cvec_gguf("neg1", Some("qwen3"), &[(1, &[1.0, 0.0, 0.0, 0.0])]);
+        let ok2 = write_cvec_gguf("neg2", Some("qwen3"), &[(1, &[0.0, 2.0, 0.0, 0.0])]);
+        // Single-file negative scale in Project mode is rejected.
+        assert!(CvecHost::load(
+            &CvecSpec {
+                files: vec![(ok1.0.display().to_string(), -1.0)],
+                first: None,
+                last: None,
+                mode: CvecMode::Project,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            3,
+            4,
+            "qwen3",
+        ).is_err());
+        // Single-file negative scale in Add mode is allowed.
+        let add_neg = CvecHost::load(
+            &CvecSpec {
+                files: vec![(ok1.0.display().to_string(), -1.5)],
+                first: None,
+                last: None,
+                mode: CvecMode::Add,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            3,
+            4,
+            "qwen3",
+        ).unwrap();
+        assert_eq!(add_neg.dir[4], -1.5);
+        // Multi-file linear combination with negative scale in Project mode is allowed.
+        let proj_combo = CvecHost::load(
+            &CvecSpec {
+                files: vec![
+                    (ok1.0.display().to_string(), 3.0),
+                    (ok2.0.display().to_string(), -2.0),
+                ],
+                first: None,
+                last: None,
+                mode: CvecMode::Project,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            3,
+            4,
+            "qwen3",
+        ).unwrap();
+        assert!((proj_combo.s[1] - 5.0).abs() < 1e-6);
+        assert!((proj_combo.dir[4] - 0.6).abs() < 1e-6);
+        assert!((proj_combo.dir[5] + 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn real_cvec_loads_from_env_if_set() {
+        let Ok(p) = std::env::var("STRATA_TEST_CVEC") else { return; };
+        let n_layer: usize = std::env::var("STRATA_TEST_CVEC_LAYERS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        let n_embd: usize = std::env::var("STRATA_TEST_CVEC_EMBD").ok().and_then(|s| s.parse().ok()).unwrap_or(2048);
+        let arch = std::env::var("STRATA_TEST_CVEC_ARCH").unwrap_or_else(|_| "qwen4exp".to_string());
+        let host = CvecHost::load(
+            &CvecSpec {
+                files: vec![(p, 1.0)],
+                first: None,
+                last: None,
+                mode: CvecMode::Project,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            n_layer,
+            n_embd,
+            &arch,
         )
         .unwrap();
-        assert_eq!(host.first, 1);
-        assert_eq!(host.last, 39);
-        assert!(host.steered[1..40].iter().all(|&b| b));
+        assert!(host.steered.iter().any(|&b| b));
     }
 }

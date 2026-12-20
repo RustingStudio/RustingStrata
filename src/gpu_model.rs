@@ -2385,6 +2385,17 @@ impl<'a> GpuModel<'a> {
     /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
     pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
 
+    pub fn has_cvec(&self) -> bool {
+        #[cfg(feature = "cvec")]
+        { self.cvec.is_some() }
+        #[cfg(not(feature = "cvec"))]
+        { false }
+    }
+
+    pub fn slot_saved_cvec(&self, s: usize) -> bool {
+        if s == self.cur { self.saved_cvec } else { self.seqs[s].saved_cvec }
+    }
+
     pub fn cvec_enabled(&self) -> bool {
         #[cfg(feature = "cvec")]
         { self.cvec.is_some() && self.slot_cvec }
@@ -2417,6 +2428,7 @@ impl<'a> GpuModel<'a> {
 
     #[cfg(feature = "cvec")]
     pub fn set_cvec(&mut self, host: &crate::cvec::CvecHost) -> anyhow::Result<()> {
+        anyhow::ensure!(self.m.cfg.mhc_streams == 0, "control vectors are not supported for mHC models");
         let mut p = Some(self);
         while let Some(q) = p {
             let rows_cap = q.bt.as_ref().map_or(step_rows_max(), |b| b.rows.max(step_rows_max()));
@@ -2687,7 +2699,9 @@ impl<'a> GpuModel<'a> {
         #[cfg(feature = "cvec")]
         if self.cvec.is_some() {
             let flags: Vec<i32> = rows.iter().map(|&(s, ..)| i32::from(self.slot_cvec_state(s))).collect();
-            self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)?;
+            if self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)? {
+                self.gpu.graph_clear()?;
+            }
         }
         let seq = self.begin_seq();
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32, seq as i32]).collect::<Vec<_>>(), &self.step_buf, 0)?;
@@ -3512,7 +3526,7 @@ impl<'a> GpuModel<'a> {
         self.m.cfg.ssm_d_state.hash(&mut h);
         if let Some(q) = &self.qsa { q.ring[0].len().hash(&mut h); }
         #[cfg(feature = "cvec")]
-        if let Some(cv) = &self.cvec { (cv.digest, cv.enabled).hash(&mut h); }
+        if let Some(cv) = &self.cvec { cv.digest.hash(&mut h); }
         let mut p = Some(self);
         while let Some(q) = p {
             q.layers.len().hash(&mut h);
@@ -3526,9 +3540,8 @@ impl<'a> GpuModel<'a> {
     /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
-        let cv = self.cvec_enabled();
-        let entries: Vec<&Parked> = self.parked.iter().filter(|p| p.cvec == cv).take(4).collect();
-        if entries.is_empty() { return Ok(()) }
+        if self.parked.is_empty() { return Ok(()) }
+        let entries: Vec<&Parked> = self.parked.iter().take(4).collect();
         self.write_states(path, &entries)
     }
 
@@ -3543,11 +3556,15 @@ impl<'a> GpuModel<'a> {
         let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
+        let ver = if self.has_cvec() { 2u32 } else { 1u32 };
         w.write_all(b"STRATAPC")?;
-        w.write_all(&1u32.to_le_bytes())?;
+        w.write_all(&ver.to_le_bytes())?;
         w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
+            if ver >= 2 {
+                w.write_all(&[u8::from(pk.cvec)])?;
+            }
             w.write_all(&pk.owner.to_le_bytes())?;
             w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
             for &id in &pk.ids {
@@ -3628,7 +3645,7 @@ impl<'a> GpuModel<'a> {
         let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
         let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1, "unsupported prompt cache version {ver}");
+        ensure!(ver == 1 || ver == 2, "unsupported prompt cache version {ver}");
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
@@ -3638,6 +3655,14 @@ impl<'a> GpuModel<'a> {
         let n_parts_expected = self.parts().count();
         let mut loaded = Vec::new();
         for _ in 0..n_entries {
+            let cvec = if ver >= 2 {
+                let mut b = [0u8; 1];
+                r.read_exact(&mut b)?;
+                ensure!(b[0] <= 1, "corrupt prompt cache cvec flag");
+                b[0] != 0
+            } else {
+                false
+            };
             r.read_exact(&mut u8b)?;
             let owner = u64::from_le_bytes(u8b);
             r.read_exact(&mut u4)?;
@@ -3683,7 +3708,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts, sys: false, cvec: self.cvec_enabled() });
+            loaded.push(Parked { ids, owner, parts, sys: false, cvec });
         }
         Ok(loaded)
     }
@@ -3739,7 +3764,7 @@ impl<'a> GpuModel<'a> {
             let mut q = Some(&mut *self);
             for c in st.parts {
                 let Some(m) = q else { break };
-                (m.sys, m.sys_owner) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner);
+                (m.sys, m.sys_owner, m.sys_cvec) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner, st.cvec);
                 q = m.next.as_deref_mut();
             }
         }

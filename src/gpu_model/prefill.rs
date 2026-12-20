@@ -1733,7 +1733,9 @@ impl GpuModel<'_> {
                 g.put(&table, &bt.kvt, 0)?;
                 #[cfg(feature = "cvec")]
                 if let Some(cv) = q.cvec.as_mut() {
-                    cv.set_row_flags(&*q.gpu, &cvec_flags)?;
+                    if cv.set_row_flags(&*q.gpu, &cvec_flags)? {
+                        q.gpu.graph_clear()?;
+                    }
                 }
                 qp = q.next.as_deref_mut();
             }
@@ -1745,7 +1747,9 @@ impl GpuModel<'_> {
         #[cfg(feature = "cvec")]
         if self.bt.as_ref().is_some_and(|b| b.dense) && self.cvec.is_some() {
             let flags: Vec<i32> = rows.iter().map(|&(sl, ..)| i32::from(self.slot_cvec_state(sl))).collect();
-            self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)?;
+            if self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)? {
+                self.gpu.graph_clear()?;
+            }
         }
         let res = {
             // The logits come from the last part of a --device split (only a model with recurrent layers or experts
@@ -1908,6 +1912,8 @@ mod tests {
             anyhow::ensure!(nt > 0, "launch hc_write: zero rows");
             Ok(())
         }
+        #[cfg(feature = "cvec")]
+        fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize, _on_stride: i32) -> anyhow::Result<()> { Ok(()) }
         fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
         fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _base: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
@@ -2447,6 +2453,150 @@ mod tests {
             gm_a.load_prompt_cache(&shared).unwrap();
             let (_, reused) = gm_a.prefill_cached(&[1, 2, 3, 5], 0, 3).unwrap();
             assert_eq!(reused, 3);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cvec")]
+    fn stub_cvec_host(n_layer: usize, n_embd: usize, val: f32, default_on: bool) -> crate::cvec::CvecHost {
+        let mut dir = vec![0.0f32; n_layer * n_embd];
+        let mut s = vec![0.0f32; n_layer];
+        let mut steered = vec![false; n_layer];
+        if n_layer > 1 {
+            dir[n_embd] = val;
+            s[1] = 1.0;
+            steered[1] = true;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (crate::cvec::CvecMode::Add as i32).hash(&mut h);
+        1usize.hash(&mut h);
+        (n_layer - 1).hash(&mut h);
+        for &v in &dir { v.to_bits().hash(&mut h); }
+        for &v in &s { v.to_bits().hash(&mut h); }
+        crate::cvec::CvecHost {
+            dir,
+            s,
+            steered,
+            mode: crate::cvec::CvecMode::Add,
+            first: 1,
+            last: n_layer - 1,
+            n_embd,
+            default_on,
+            digest: h.finish().max(1),
+            summary: "add:1-1 (1 steered)".to_string(),
+        }
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_cache_isolation_and_prompt_cache_survives_toggle() {
+        let path = write_tiny_mtp_gguf("cvec_pc", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_cvec_pc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("cvec.stratapc");
+
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let host_off = stub_cvec_host(2, 64, 1.0, false);
+        let host_other = stub_cvec_host(2, 64, 2.0, true);
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_on).unwrap();
+            gm.load_prompt_cache(&file).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            gm.sync_saved_to_prompt_cache().unwrap();
+
+            gm.set_cvec_enabled(false).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 5], 0, 3).unwrap();
+            assert_eq!(reused, 0, "cvec=false must not reuse cvec=true state");
+            gm.sync_saved_to_prompt_cache().unwrap();
+
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6], 0, 3).unwrap();
+            assert_eq!(reused, 3, "parked cvec=true state must be preserved");
+            gm.sync_saved_to_prompt_cache().unwrap();
+        }
+
+        // Reload with same vector (different default_on) — fingerprint must still match and both states survive.
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_off).unwrap();
+            gm.load_prompt_cache(&file).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 7], 0, 3).unwrap();
+            assert_eq!(reused, 3, "persisted cvec=false state must reload");
+
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 8], 0, 3).unwrap();
+            assert_eq!(reused, 3, "persisted cvec=true state must reload");
+        }
+
+        // Different control vector digest must fail fingerprint check.
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_other).unwrap();
+            assert!(gm.load_prompt_cache(&file).is_err(), "different cvec digest must fail fingerprint check");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_save_slot_and_restore_slot_preserve_saved_and_sys_cvec() {
+        let path = write_tiny_mtp_gguf("cvec_slot", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_cvec_slot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("slot0.stratapc");
+
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let host_off = stub_cvec_host(2, 64, 1.0, false);
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_on).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5], 2, 4).unwrap();
+            assert_eq!(reused, 0);
+            // Toggle off before save_slot to ensure current cv.enabled doesn't corrupt saved_cvec / sys_cvec metadata.
+            gm.set_cvec_enabled(false).unwrap();
+            gm.save_slot(0, &file).unwrap();
+        }
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_off).unwrap();
+            gm.restore_slot(0, &file, 0).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 6], 0, 4).unwrap();
+            assert_eq!(reused, 0, "cvec=false must not reuse restored cvec=true slot or stash");
+
+            gm.restore_slot(0, &file, 0).unwrap();
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 6], 0, 4).unwrap();
+            assert_eq!(reused, 4, "cvec=true must reuse restored saved state");
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 9, 10], 0, 3).unwrap();
+            assert_eq!(reused, 2, "cvec=true must reuse restored sys stash");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

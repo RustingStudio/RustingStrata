@@ -1082,6 +1082,10 @@ impl Engine {
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
+            #[cfg(feature = "cvec")]
+            if self.cvec_spec()?.is_some() {
+                anyhow::bail!("--control-vector requires --gpu");
+            }
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             for n in notes { say!("{n}"); }
             self.mtp = Some(mtp);
@@ -6230,7 +6234,7 @@ impl Serving {
                     let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
                         let (sv, o) = g.slot_saved(i);
                         #[cfg(feature = "cvec")]
-                        let cv_ok = g.slot_cvec_state(i) == *cvec;
+                        let cv_ok = !g.has_cvec() || g.slot_saved_cvec(i) == *cvec;
                         #[cfg(not(feature = "cvec"))]
                         let cv_ok = true;
                         (if o == *owner && cv_ok && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
@@ -6244,7 +6248,7 @@ impl Serving {
                     let Some(sl) = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
                         let (sv, o) = g.slot_saved(i);
                         #[cfg(feature = "cvec")]
-                        let cv_ok = g.slot_cvec_state(i) == *cvec;
+                        let cv_ok = !g.has_cvec() || g.slot_saved_cvec(i) == *cvec;
                         #[cfg(not(feature = "cvec"))]
                         let cv_ok = true;
                         (if o == *owner && cv_ok && ids[..*keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
@@ -6552,9 +6556,9 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     }
     if let Runner::Gpu(g) = &mut r {
         g.set_decode_only(true);
-        #[cfg(feature = "cvec")]
-        if g.cvec_info().is_some() { s.cvec_on.store(g.cvec_enabled(), Relaxed); }
     }
+    #[cfg(feature = "cvec")]
+    s.cvec_on.store(match &r { Runner::Gpu(g) => g.cvec_enabled(), _ => false }, Relaxed);
     if r.expert_bytes_per_token() > 0 {
         rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }
@@ -6877,11 +6881,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 {
                     l.as_ref().and_then(|l| match &l.r {
                         Runner::Gpu(g) => g.cvec_info(),
-                        Runner::Slot(_) => s.cvec_meta.lock().unwrap().clone().map(|mut v| {
-                            v["enabled"] = json!(s.cvec_on.load(Relaxed));
-                            v
-                        }),
+                        Runner::Slot(_) => s.cvec_meta.lock().unwrap().clone(),
                         _ => None,
+                    }).map(|mut v| {
+                        v["enabled"] = json!(s.cvec_on.load(Relaxed));
+                        v
                     })
                 }
                 #[cfg(not(feature = "cvec"))]
@@ -6906,11 +6910,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("GET", "/api/cvec") => {
             let info = l.as_ref().and_then(|l| match &l.r {
                 Runner::Gpu(g) => g.cvec_info(),
-                Runner::Slot(_) => s.cvec_meta.lock().unwrap().clone().map(|mut v| {
-                    v["enabled"] = json!(s.cvec_on.load(Relaxed));
-                    v
-                }),
+                Runner::Slot(_) => s.cvec_meta.lock().unwrap().clone(),
                 _ => None,
+            })
+            .map(|mut v| {
+                v["enabled"] = json!(s.cvec_on.load(Relaxed));
+                v
             })
             .unwrap_or_else(|| json!({"loaded": false, "enabled": false}));
             send(&mut w, "200 OK", info)
@@ -6921,13 +6926,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             match &mut l.r {
                 Runner::Gpu(g) => {
-                    if g.cvec_info().is_none() {
+                    let Some(mut meta) = g.cvec_info() else {
                         return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
-                    }
+                    };
+                    let cur = s.cvec_on.load(Relaxed);
                     let on = if let Some(b) = v["enabled"].as_bool() {
                         b
                     } else if v["toggle"].as_bool() == Some(true) {
-                        !g.cvec_enabled()
+                        !cur
                     } else {
                         return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
                     };
@@ -6935,8 +6941,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                     }
                     s.cvec_on.store(on, Relaxed);
+                    meta["enabled"] = json!(on);
                     say!("control vector: {}", if on { "on" } else { "off" });
-                    send(&mut w, "200 OK", g.cvec_info().unwrap())
+                    send(&mut w, "200 OK", meta)
                 }
                 Runner::Slot(_) => {
                     let Some(mut meta) = s.cvec_meta.lock().unwrap().clone() else {

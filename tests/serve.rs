@@ -2672,3 +2672,38 @@ fn serve_messages_reports_matched_stop_sequence() {
         assert_eq!(end["content"][0]["text"], "A");
     });
 }
+
+#[cfg(feature = "cvec")]
+#[test]
+fn chat_request_and_messages_body_parse_cvec() {
+    let base = |extra: &str| format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}]{extra}}}"#);
+
+    assert_eq!(chat_request(base("").as_bytes()).unwrap().cvec, None);
+    assert_eq!(chat_request(base(r#", "cvec": true"#).as_bytes()).unwrap().cvec, Some(true));
+    assert_eq!(chat_request(base(r#", "cvec": false"#).as_bytes()).unwrap().cvec, Some(false));
+    assert_eq!(
+        chat_request(base(r#", "chat_template_kwargs": {"cvec": false}"#).as_bytes()).unwrap().cvec,
+        Some(false)
+    );
+    // Top-level `cvec` takes precedence over `chat_template_kwargs.cvec`.
+    assert_eq!(
+        chat_request(base(r#", "cvec": true, "chat_template_kwargs": {"cvec": false}"#).as_bytes()).unwrap().cvec,
+        Some(true)
+    );
+    // Removed legacy alias is ignored.
+    assert_eq!(
+        chat_request(base(r#", "experimental_speed_projection": true"#).as_bytes()).unwrap().cvec,
+        None
+    );
+
+    // Anthropic `/v1/messages` conversion forwards `cvec` cleanly.
+    for val in [false, true] {
+        let mbody = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], "max_tokens": 8, "cvec": {val}}}"#);
+        let converted = messages_body(mbody.as_bytes()).unwrap();
+        let req = chat_request(&converted).unwrap();
+        assert_eq!(req.cvec, Some(val));
+    }
+    let legacy = r#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "experimental_speed_projection": true}"#;
+    let converted = messages_body(legacy.as_bytes()).unwrap();
+    assert_eq!(chat_request(&converted).unwrap().cvec, None);
+}
