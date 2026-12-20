@@ -217,6 +217,24 @@ fn relu_sqr(x: f32) -> f32 {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() }
 
+// Each key serves all query heads. Pack one query once and vectorize across
+// heads, preserving the original accumulation order within each dot product.
+fn pack_heads<const H: usize>(q: &[f32], width: usize) -> Vec<[f32; H]> {
+    debug_assert_eq!(q.len(), width * H);
+    (0..width).map(|i| std::array::from_fn(|h| q[h * width + i])).collect()
+}
+
+#[inline]
+fn head_dots<const H: usize>(q: &[[f32; H]], key: &[f32]) -> [f32; H] {
+    debug_assert_eq!(q.len(), key.len());
+    let mut scores = [0.0; H];
+    for (row, &k) in q.iter().zip(key) {
+        for h in 0..H { scores[h] += row[h] * k; }
+    }
+    scores
+}
+
+
 fn rows_of(v: &[Vec<f32>]) -> Vec<&[f32]> { v.iter().map(|x| x.as_slice()).collect() }
 
 /// Several matrices, each on its own activations: one GPU round trip when they are all in VRAM. One flat,
@@ -886,9 +904,14 @@ impl<'a> NemoModel<'a> {
             (sel_on && valid > cfg.idx_top_k).then(|| {
                 let qs = &iq[t * ih * id..(t + 1) * ih * id];
                 let ws = &iw[t * ih..(t + 1) * ih];
+                let packed = (ih == 4).then(|| pack_heads::<4>(qs, id));
                 let score = |p: usize| {
                     let key = &ic[p * id..(p + 1) * id];
-                    let s: f32 = (0..ih).map(|h| dot(&qs[h * id..(h + 1) * id], key).max(0.0) * ws[h] * wscale).sum();
+                    let s: f32 = if let Some(q) = &packed {
+                        head_dots(q, key).into_iter().zip(ws).map(|(v, &w)| v.max(0.0) * w * wscale).sum()
+                    } else {
+                        (0..ih).map(|h| dot(&qs[h * id..(h + 1) * id], key).max(0.0) * ws[h] * wscale).sum()
+                    };
                     (s, p as u32)
                 };
                 // A prompt has enough independent queries to keep the pool busy. Only
@@ -932,9 +955,15 @@ impl<'a> NemoModel<'a> {
             if nt >= 4 {
                 // A chunk has a task for every token; the heads share the keys, so each K and V row is read once for all of them.
                 let mut sc = vec![0f32; nh * n];
+                let query = &qp[t * nh * hd..(t + 1) * nh * hd];
+                let packed = (nh == 16).then(|| pack_heads::<16>(query, hd));
                 for (i, &k) in keys.iter().enumerate() {
                     let kr = &kc[k as usize * hd..(k as usize + 1) * hd];
-                    for h in 0..nh { sc[h * n + i] = dot(&qp[(t * nh + h) * hd..(t * nh + h + 1) * hd], kr) * scale; }
+                    if let Some(q) = &packed {
+                        for (h, v) in head_dots(q, kr).into_iter().enumerate() { sc[h * n + i] = v * scale; }
+                    } else {
+                        for h in 0..nh { sc[h * n + i] = dot(&query[h * hd..(h + 1) * hd], kr) * scale; }
+                    }
                 }
                 for p in sc.chunks_exact_mut(n) {
                     let mx = p.iter().cloned().fold(f32::MIN, f32::max);
@@ -1322,6 +1351,23 @@ impl<'a> NemoModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_scores_match_scalar_attention_and_indexer() {
+        fn check<const H: usize>(width: usize) {
+            let query: Vec<_> = (0..H * width).map(|i| (i as f32 * 0.031).sin()).collect();
+            let packed = pack_heads::<H>(&query, width);
+            for offset in [0, 1, 23] {
+                let key = &query[offset..offset + width];
+                let scores = head_dots(&packed, key);
+                for (score, q) in scores.iter().zip(query.chunks_exact(width)) {
+                    assert_eq!(score.to_bits(), dot(q, key).to_bits());
+                }
+            }
+        }
+        check::<4>(128);
+        check::<16>(256);
+    }
 
     #[test]
     fn router_matches_full_sort_at_ties() {
