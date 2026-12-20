@@ -182,8 +182,21 @@ impl CvecHost {
             ensure!(found > 0, "{path}: no usable direction.<layer> tensors in layers 1..{}", n_layer - 1);
         }
 
-        let first = spec.first.filter(|&x| x > 0).unwrap_or(1);
-        let last = spec.last.filter(|&x| x > 0 && x < n_layer).unwrap_or(n_layer - 1);
+        ensure!(n_layer > 1, "model has only {n_layer} layer(s); control vectors require at least 2 layers");
+        let first = match spec.first {
+            Some(x) => {
+                ensure!(x >= 1 && x < n_layer, "--control-vector-layer-range: first ({x}) must be in 1..={}", n_layer - 1);
+                x
+            }
+            None => 1,
+        };
+        let last = match spec.last {
+            Some(x) => {
+                ensure!(x >= 1 && x < n_layer, "--control-vector-layer-range: last ({x}) must be in 1..={}", n_layer - 1);
+                x
+            }
+            None => n_layer - 1,
+        };
         ensure!(first <= last, "--control-vector-layer-range: first ({first}) > last ({last})");
 
         let single = match &spec.dir {
@@ -209,11 +222,12 @@ impl CvecHost {
             match spec.mode {
                 CvecMode::Project => {
                     let nrm = src_slice.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
-                    ensure!(nrm.is_finite(), "control vector layer {l} overflowed to non-finite norm");
+                    let s_f32 = nrm as f32;
+                    ensure!(nrm.is_finite() && s_f32.is_finite(), "control vector layer {l} overflowed to non-finite norm");
                     if nrm <= 0.0 {
                         continue;
                     }
-                    s[l] = nrm as f32;
+                    s[l] = s_f32;
                     let inv = 1.0 / nrm;
                     for (d, &v) in dst_slice.iter_mut().zip(src_slice) {
                         *d = ((v as f64) * inv) as f32;
@@ -832,6 +846,50 @@ mod tests {
         assert!((proj_combo.s[1] - 5.0).abs() < 1e-6);
         assert!((proj_combo.dir[4] - 0.6).abs() < 1e-6);
         assert!((proj_combo.dir[5] + 0.8).abs() < 1e-6);
+
+        // Norm fits in f64 but overflows f32 in Project mode.
+        let huge = write_cvec_gguf("huge_norm", Some("qwen3"), &[(1, &[3e38, 3e38, 0.0, 0.0])]);
+        assert!(CvecHost::load(
+            &CvecSpec {
+                files: vec![(huge.0.display().to_string(), 1.0)],
+                first: None,
+                last: None,
+                mode: CvecMode::Project,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            3,
+            4,
+            "qwen3",
+        ).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_layer_range() {
+        let gguf = write_cvec_gguf("bad_range", Some("qwen3"), &[(1, &[1.0, 0.0, 0.0, 0.0])]);
+        let path = gguf.0.display().to_string();
+        for (n_layer, first, last) in [
+            (4usize, Some(10usize), Some(0usize)),
+            (4, Some(0), Some(2)),
+            (4, Some(1), Some(4)),
+            (4, Some(2), Some(1)),
+            (1, None, None),
+        ] {
+            let err = CvecHost::load(
+                &CvecSpec {
+                    files: vec![(path.clone(), 1.0)],
+                    first,
+                    last,
+                    mode: CvecMode::Add,
+                    dir: CvecDir::PerLayer,
+                    default_on: true,
+                },
+                n_layer,
+                4,
+                "qwen3",
+            );
+            assert!(err.is_err(), "range ({first:?}, {last:?}) for n_layer={n_layer} should be rejected");
+        }
     }
 
     #[test]

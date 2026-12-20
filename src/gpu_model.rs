@@ -2353,8 +2353,10 @@ impl<'a> GpuModel<'a> {
         self.seqs[self.cur] = q;
         self.cur = s;
         #[cfg(feature = "cvec")]
-        if let Some(cv) = self.cvec.as_mut() {
-            let _ = cv.set_enabled(&*self.gpu, self.slot_cvec);
+        if let Some(cv) = self.cvec.as_mut()
+            && let Err(e) = cv.set_enabled(&*self.gpu, self.slot_cvec)
+        {
+            crate::say!("warning: failed to update control vector state for slot {s}: {e:#}");
         }
     }
 
@@ -2411,19 +2413,20 @@ impl<'a> GpuModel<'a> {
     }
 
     #[cfg(feature = "cvec")]
-    pub fn set_slot_cvec(&mut self, s: usize, on: bool) {
+    pub fn set_slot_cvec(&mut self, s: usize, on: bool) -> anyhow::Result<()> {
         let mut p = Some(self);
         while let Some(q) = p {
             if s == q.cur {
                 q.slot_cvec = on;
                 if let Some(cv) = q.cvec.as_mut() {
-                    let _ = cv.set_enabled(&*q.gpu, on);
+                    cv.set_enabled(&*q.gpu, on)?;
                 }
             } else {
                 q.seqs[s].cvec_on = on;
             }
             p = q.next.as_deref_mut();
         }
+        Ok(())
     }
 
     #[cfg(feature = "cvec")]
@@ -3656,7 +3659,7 @@ impl<'a> GpuModel<'a> {
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
-        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model or --kv changed)");
+        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model, --kv, or --control-vector changed)");
         r.read_exact(&mut u4)?;
         let n_entries = u32::from_le_bytes(u4) as usize;
         let n_parts_expected = self.parts().count();

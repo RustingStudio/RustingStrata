@@ -2918,6 +2918,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = engine.open_model(&model)?;
             anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !rusting_strata::config::OWN_ARCHS.contains(&a)),
                 "--rpc needs a Qwen-family model");
+            #[cfg(feature = "cvec")]
+            if !engine.control_vector.is_empty() || !engine.control_vector_scaled.is_empty() {
+                say!("warning: rpc-worker receives control vectors from the main node; --control-vector* on the worker is ignored");
+                engine.control_vector.clear();
+                engine.control_vector_scaled.clear();
+            }
             let m = engine.load_inference_model(&g, None)?;
             rusting_strata::gpu_model::rpc::refuse(&m)?;
             if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
@@ -6311,13 +6317,17 @@ impl Serving {
                             Ok(())
                         };
                         if adm.len() > 1 {
-                            let list: Vec<_> = adm.iter().map(|(sl, c)| {
-                                let Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = c else { unreachable!() };
-                                #[cfg(feature = "cvec")]
-                                g.set_slot_cvec(*sl, *cvec);
-                                (*sl, *owner, &ids[..], *sys, *keep)
-                            }).collect();
-                            match g.prefill_slots(&list, &mut between) {
+                            let prefill_res = (|| -> anyhow::Result<_> {
+                                let mut list = Vec::with_capacity(adm.len());
+                                for (sl, c) in &adm {
+                                    let Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = c else { unreachable!() };
+                                    #[cfg(feature = "cvec")]
+                                    g.set_slot_cvec(*sl, *cvec)?;
+                                    list.push((*sl, *owner, &ids[..], *sys, *keep));
+                                }
+                                g.prefill_slots(&list, &mut between)
+                            })();
+                            match prefill_res {
                                 Ok(v) => v.into_iter().map(Ok).collect(),
                                 Err(e) => adm.iter().map(|_| Err(serve::copy_err(&e))).collect(),
                             }
@@ -6327,15 +6337,19 @@ impl Serving {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
                                     #[cfg(feature = "cvec")]
-                                    g.set_slot_cvec(*sl, *cvec);
-                                    vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
+                                    let r = g.set_slot_cvec(*sl, *cvec).and_then(|()| g.prefill_cached_with(ids, *sys, *keep, &mut between));
+                                    #[cfg(not(feature = "cvec"))]
+                                    let r = g.prefill_cached_with(ids, *sys, *keep, &mut between);
+                                    vec![r]
                                 }
                                 (sl, Job::Image { p, embs, hashes, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
                                     #[cfg(feature = "cvec")]
-                                    g.set_slot_cvec(*sl, *cvec);
-                                    vec![g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)]
+                                    let r = g.set_slot_cvec(*sl, *cvec).and_then(|()| g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between));
+                                    #[cfg(not(feature = "cvec"))]
+                                    let r = g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between);
+                                    vec![r]
                                 }
                                 _ => unreachable!(),
                             }
@@ -6633,6 +6647,11 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.unload(None);
         (d, ctx)
     };
+    #[cfg(feature = "cvec")]
+    {
+        *s.cvec_meta.lock().unwrap() = None;
+        s.cvec_on.store(false, Relaxed);
+    }
     if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
         say!("{kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64);
     }
@@ -6957,82 +6976,54 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         #[cfg(feature = "cvec")]
         ("POST", "/api/cvec") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let Some(mut meta) = (match &l.r {
+                Runner::Gpu(g) => g.cvec_info(),
+                Runner::Cpu(m, _) => m.cvec_info(),
+                Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+            }) else {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
+            };
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            match &mut l.r {
+            let req_on = if let Some(b) = v["enabled"].as_bool() {
+                Some(b)
+            } else if v["toggle"].as_bool() == Some(true) {
+                None
+            } else {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
+            };
+            let on = match &mut l.r {
                 Runner::Gpu(g) => {
-                    let Some(mut meta) = g.cvec_info() else {
-                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
-                    };
-                    let cur = s.cvec_on.load(Relaxed);
-                    let on = if let Some(b) = v["enabled"].as_bool() {
-                        b
-                    } else if v["toggle"].as_bool() == Some(true) {
-                        !cur
-                    } else {
-                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
-                    };
+                    let on = req_on.unwrap_or_else(|| !s.cvec_on.load(Relaxed));
                     if let Err(err) = g.set_cvec_enabled(on) {
                         return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                     }
                     s.cvec_on.store(on, Relaxed);
-                    meta["enabled"] = json!(on);
-                    say!("control vector: {}", if on { "on" } else { "off" });
-                    send(&mut w, "200 OK", meta)
+                    on
                 }
                 Runner::Cpu(m, _) => {
-                    let Some(mut meta) = m.cvec_info() else {
-                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
-                    };
-                    let cur = s.cvec_on.load(Relaxed);
-                    let on = if let Some(b) = v["enabled"].as_bool() {
-                        b
-                    } else if v["toggle"].as_bool() == Some(true) {
-                        !cur
-                    } else {
-                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
-                    };
+                    let on = req_on.unwrap_or_else(|| !s.cvec_on.load(Relaxed));
                     m.set_cvec_enabled(on);
                     s.cvec_on.store(on, Relaxed);
-                    meta["enabled"] = json!(on);
-                    say!("control vector: {}", if on { "on" } else { "off" });
-                    send(&mut w, "200 OK", meta)
+                    on
                 }
                 Runner::Own(_) => {
-                    let Some(mut meta) = s.cvec_meta.lock().unwrap().clone() else {
-                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
-                    };
-                    let cur = s.cvec_on.load(Relaxed);
-                    let on = if let Some(b) = v["enabled"].as_bool() {
-                        b
-                    } else if v["toggle"].as_bool() == Some(true) {
-                        !cur
-                    } else {
-                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
-                    };
+                    let on = req_on.unwrap_or_else(|| !s.cvec_on.load(Relaxed));
                     s.cvec_on.store(on, Relaxed);
                     rusting_strata::cvec::set_active_enabled(on);
-                    meta["enabled"] = json!(on);
-                    say!("control vector: {}", if on { "on" } else { "off" });
-                    send(&mut w, "200 OK", meta)
+                    on
                 }
-                Runner::Slot(_) => {
-                    let Some(mut meta) = s.cvec_meta.lock().unwrap().clone() else {
-                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
-                    };
-                    let cur = s.cvec_on.load(Relaxed);
-                    let on = if let Some(b) = v["enabled"].as_bool() {
-                        b
-                    } else if v["toggle"].as_bool() == Some(true) {
-                        !cur
-                    } else {
-                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
-                    };
-                    s.cvec_on.store(on, Relaxed);
-                    meta["enabled"] = json!(on);
-                    say!("control vector (default for new requests): {}", if on { "on" } else { "off" });
-                    send(&mut w, "200 OK", meta)
-                }
+                Runner::Slot(_) => match req_on {
+                    Some(b) => { s.cvec_on.store(b, Relaxed); b }
+                    None => !s.cvec_on.fetch_xor(true, std::sync::atomic::Ordering::AcqRel),
+                },
+            };
+            meta["enabled"] = json!(on);
+            if matches!(l.r, Runner::Slot(_)) {
+                say!("control vector (default for new requests): {}", if on { "on" } else { "off" });
+            } else {
+                say!("control vector: {}", if on { "on" } else { "off" });
             }
+            send(&mut w, "200 OK", meta)
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {
