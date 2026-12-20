@@ -880,6 +880,9 @@ pub struct ChatRequest {
     /// `logit_bias`, and a GBNF `grammar` the reply must follow (see `crate::grammar`).
     pub logit_bias: Vec<(crate::grammar::BiasKey, f32)>,
     pub grammar: Option<std::sync::Arc<crate::grammar::Grammar>>,
+    /// Per-request control vector toggle (`experimental_speed_projection` / `cvec`).
+    #[cfg(feature = "cvec")]
+    pub cvec: Option<bool>,
     /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
     pub head_sent: bool,
 }
@@ -967,6 +970,10 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
+    #[cfg(feature = "cvec")]
+    let cvec = v["experimental_speed_projection"].as_bool()
+        .or_else(|| v["cvec"].as_bool())
+        .or_else(|| v["chat_template_kwargs"]["cvec"].as_bool());
     Ok(ChatRequest { messages, tools, tool_calls, tool_required, tool_name, parallel_tool_calls: v["parallel_tool_calls"].as_bool().unwrap_or(true), max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage,
         return_progress: v["return_progress"].as_bool().unwrap_or(false), think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
@@ -983,7 +990,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false })
 }
 
 impl ChatRequest {
@@ -1656,7 +1663,7 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
         Some("tool") => out.push(("tool_choice", obj(vec![("type", s("function")), ("function", obj(vec![("name", j.get("tool_choice").get("name").clone())]))]))),
         _ => {}
     }
-    for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream")] {
+    for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream"), ("experimental_speed_projection", "experimental_speed_projection"), ("cvec", "cvec")] {
         if !matches!(j.get(from), Json::Null) { out.push((to, j.get(from).clone())); }
     }
     match j.get("thinking").get("type").as_str() {

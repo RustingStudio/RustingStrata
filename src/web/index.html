@@ -546,6 +546,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
         <button id="attach" type="button" title="Attach an image" data-ic="image">image</button>
         <input id="file" type="file" accept="image/*" hidden>
         <span class="opt"><label>think<select id="think" aria-label="Thinking"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><button class="info" type="button" aria-label="About think" aria-describedby="tip-think">i<span class="tip" id="tip-think" role="tooltip"><b>think</b>How much the model reasons before it answers. Higher is slower and often better on hard questions. The lowest level turns thinking off.</span></button></span>
+        <span class="opt" id="cvecl" hidden><label><input id="cvec" type="checkbox">cvec</label><button class="info" type="button" aria-label="About cvec" aria-describedby="tip-cvec">i<span class="tip" id="tip-cvec" role="tooltip"><b>control vector</b>Applies the loaded control vector at runtime without reloading the model. Toggle off for stock weights, on to steer.</span></button></span>
         <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>The model may run commands and write files in this chat's folder, and call the tools of your MCP servers. Choose which under "run", Tools. Each call asks you first unless you turn that off there.</span></button></span>
         <span class="opt"><label><input id="cmpon" type="checkbox">compare</label><button class="info" type="button" aria-label="About compare" aria-describedby="tip-cmp">i<span class="tip" id="tip-cmp" role="tooltip"><b>compare</b>Answers your next message twice and shows both side by side. A uses the model and settings in use. B uses the ones you choose in the row below.</span></button></span>
         <button id="ctxm" type="button" hidden aria-describedby="tip-ctx"><span id="ctxv"></span><i class="cbar"><i></i></i><span class="tip" id="tip-ctx" role="tooltip"><b>context</b>How much of the model's memory this chat fills, from its last reply. When it is full the model cannot read the start of the chat. Auto compact sums up older messages at the mark set in settings, chat. Click for details.</span></button>
@@ -1312,7 +1313,9 @@ const runSet = (p, think = $('think').value) => ({ ...(p ? { ...sampler(id => p[
 // A reply's settings as request fields.
 function fields({ think, system, ...o }) {
   // Both fields: the level for the models that read one, on/off for the others (and for `serve --think false`).
-  return { ...o, reasoning_effort: think, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes(think) } };
+  const f = { ...o, reasoning_effort: think, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes(think) } };
+  if (!$('cvecl').hidden) f.experimental_speed_projection = $('cvec').checked;
+  return f;
 }
 // Presets: named sets of the system prompt and sampler values.
 const PF = ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop'];
@@ -2578,8 +2581,20 @@ function showOpts(o) {
   $('emmproj').placeholder = o.mmproj_used ? 'now ' + o.mmproj_used : 'next to the model';
   $('ekv').sync();
   $('ecal').hidden = o.calibrated !== false;
+  const cvOn = !!o.cvec?.loaded;
+  $('cvecl').hidden = !cvOn;
+  if (cvOn) $('cvec').checked = !!o.cvec.enabled;
   $('enote').textContent = (o.gpu ? '' : 'Running on the CPU: only context and CPU threads apply. ') + 'Changes apply when a model loads and stay until the server restarts.';
 }
+$('cvec').onchange = async () => {
+  try {
+    const j = await api('/api/cvec', { enabled: $('cvec').checked });
+    $('cvec').checked = !!j.enabled;
+  } catch (e) {
+    $('cvec').checked = !$('cvec').checked;
+    status(e.message, true);
+  }
+};
 $('eapply').onclick = () => {
   const m = known.find(m => m.loaded);
   if (m) { $('dlg').close(); load(m.id); } else $('enote').textContent = 'No model is loaded: load one above and it takes these options.';

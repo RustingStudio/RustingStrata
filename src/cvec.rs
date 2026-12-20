@@ -1,0 +1,519 @@
+//! Runtime control vector (`cvec`) support for steering the residual stream.
+//!
+//! Loads `general.architecture == "controlvector"` GGUF files (`direction.<layer>`)
+//! and applies either projection (`h <- h - s_l (h . v_l) v_l`) or addition (`h <- h + d_l`)
+//! per layer, toggled at runtime via a device flag without reloading weights or re-capturing graphs.
+
+use crate::backend::{Backend, Buf};
+use crate::gguf::{Gguf, Value};
+use anyhow::{Context, bail, ensure};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+
+/// How a control vector modifies each layer's residual stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CvecMode {
+    /// `h <- h - s_l (h . v_l) v_l` where `v_l` is unit norm and `s_l = ||d_l||`.
+    Project = 0,
+    /// `h <- h + d_l` (llama.cpp stock additive mode).
+    Add = 1,
+}
+
+/// Which layers' directions from the GGUF are used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CvecDir {
+    /// Use each layer's own `direction.<l>` tensor.
+    PerLayer,
+    /// Use `direction.<L>` across all steered layers (project mode).
+    Single(usize),
+}
+
+/// Parsed CLI specification for loading one or more control vector GGUFs.
+#[derive(Clone, Debug)]
+pub struct CvecSpec {
+    pub files: Vec<(String, f32)>,
+    pub first: Option<usize>,
+    pub last: Option<usize>,
+    pub mode: CvecMode,
+    pub dir: CvecDir,
+    pub default_on: bool,
+}
+
+impl CvecSpec {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// Parse `--cvec-mode` (`project` or `add`).
+pub fn parse_cvec_mode(s: &str) -> Result<CvecMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "project" => Ok(CvecMode::Project),
+        "add" => Ok(CvecMode::Add),
+        _ => Err(format!("invalid --cvec-mode '{s}' (expected 'add' or 'project')")),
+    }
+}
+
+/// Parse `--cvec-dir` (`per-layer` or `single:<L>`).
+pub fn parse_cvec_dir(s: &str) -> Result<CvecDir, String> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("per-layer") {
+        return Ok(CvecDir::PerLayer);
+    }
+    if let Some(rest) = t.strip_prefix("single:") {
+        let l = rest
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --cvec-dir '{s}' (expected 'per-layer' or 'single:<layer>')"))?;
+        return Ok(CvecDir::Single(l));
+    }
+    Err(format!("invalid --cvec-dir '{s}' (expected 'per-layer' or 'single:<layer>')"))
+}
+
+/// Parse a single `FILE:SCALE` item, splitting on the last `:` so Windows drive letters work.
+pub fn parse_scaled_item(item: &str) -> anyhow::Result<(String, f32)> {
+    let idx = item
+        .rfind(':')
+        .with_context(|| format!("--control-vector-scaled: expected FILE:SCALE, got '{item}'"))?;
+    let path = &item[..idx];
+    let scale_str = &item[idx + 1..];
+    ensure!(!path.is_empty(), "--control-vector-scaled: empty file path in '{item}'");
+    let scale: f32 = scale_str
+        .parse()
+        .with_context(|| format!("--control-vector-scaled: invalid scale '{scale_str}' in '{item}'"))?;
+    ensure!(scale.is_finite(), "--control-vector-scaled: non-finite scale in '{item}'");
+    Ok((path.to_string(), scale))
+}
+
+/// Host-side control vector tables ready to upload to each GPU part.
+#[derive(Clone, Debug)]
+pub struct CvecHost {
+    /// `[n_layer * n_embd]`: unit `v_l` for `Project`, raw `d_l` for `Add`; zeros where unsteered.
+    pub dir: Vec<f32>,
+    /// `[n_layer]`: `||d_l||_2` for `Project`, `1.0` for `Add`, `0.0` where unsteered.
+    pub s: Vec<f32>,
+    /// `[n_layer]`: whether layer `l` is steered.
+    pub steered: Vec<bool>,
+    pub mode: CvecMode,
+    pub first: usize,
+    pub last: usize,
+    pub n_embd: usize,
+    pub default_on: bool,
+    pub digest: u64,
+    pub summary: String,
+}
+
+fn decode_direction_tensor(g: &Gguf, t: &crate::gguf::TensorInfo, n_embd: usize) -> anyhow::Result<Vec<f32>> {
+    let elems: u64 = t.dims.iter().product();
+    ensure!(elems == n_embd as u64, "{}: expected {n_embd} elements, got {elems}", t.name);
+    let mut out = Vec::with_capacity(n_embd);
+    match t.ty {
+        0 => {
+            let bytes = g.raw_bytes(t, n_embd * 4)?;
+            for c in bytes.chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+        }
+        1 => {
+            let bytes = g.raw_bytes(t, n_embd * 2)?;
+            for c in bytes.chunks_exact(2) {
+                out.push(half::f16::from_le_bytes([c[0], c[1]]).to_f32());
+            }
+        }
+        30 => {
+            let bytes = g.raw_bytes(t, n_embd * 2)?;
+            for c in bytes.chunks_exact(2) {
+                out.push(half::bf16::from_le_bytes([c[0], c[1]]).to_f32());
+            }
+        }
+        other => bail!("{}: unsupported control vector tensor type {other} (expected F32, F16, or BF16)", t.name),
+    }
+    Ok(out)
+}
+
+impl CvecHost {
+    /// Load and combine control vector GGUF files into per-layer device tables.
+    pub fn load(spec: &CvecSpec, n_layer: usize, n_embd: usize, model_arch: &str) -> anyhow::Result<Self> {
+        ensure!(!spec.files.is_empty(), "no control vector files specified");
+        ensure!(n_layer > 0 && n_embd > 0, "invalid model dimensions ({n_layer}x{n_embd})");
+
+        let mut data = vec![0.0f32; n_layer * n_embd];
+        let mut have = vec![false; n_layer];
+
+        for (path, scale) in &spec.files {
+            let f = Gguf::head(Path::new(path))?;
+            let arch = f.meta.get("general.architecture").and_then(Value::as_str);
+            ensure!(
+                arch == Some("controlvector"),
+                "{path}: not a control vector GGUF (general.architecture is {:?}, expected \"controlvector\")",
+                arch
+            );
+            if let Some(hint) = f.meta.get("controlvector.model_hint").and_then(Value::as_str)
+                && hint != model_arch
+            {
+                crate::say!("warning: control vector {path} has model_hint '{hint}', loaded model is '{model_arch}'");
+            }
+            let mut found = 0usize;
+            for t in f.tensors.values() {
+                let Some(rest) = t.name.strip_prefix("direction.") else { continue };
+                let Ok(l) = rest.parse::<usize>() else { continue };
+                if l == 0 || l >= n_layer {
+                    continue;
+                }
+                let vals = decode_direction_tensor(&f, t, n_embd)
+                    .with_context(|| format!("{path}: reading {}", t.name))?;
+                let dst = &mut data[l * n_embd..(l + 1) * n_embd];
+                for (d, v) in dst.iter_mut().zip(vals) {
+                    *d += scale * v;
+                }
+                have[l] = true;
+                found += 1;
+            }
+            ensure!(found > 0, "{path}: no usable direction.<layer> tensors in layers 1..{}", n_layer - 1);
+        }
+
+        let first = spec.first.filter(|&x| x > 0).unwrap_or(1);
+        let last = spec.last.filter(|&x| x > 0 && x < n_layer).unwrap_or(n_layer - 1);
+        ensure!(first <= last, "--control-vector-layer-range: first ({first}) > last ({last})");
+
+        let single = match (spec.mode, &spec.dir) {
+            (CvecMode::Project, CvecDir::Single(l)) => {
+                ensure!(*l < n_layer && have[*l], "--cvec-dir single:{l}: the vector has no direction for layer {l}");
+                Some(*l)
+            }
+            _ => None,
+        };
+
+        let mut dir = vec![0.0f32; n_layer * n_embd];
+        let mut s = vec![0.0f32; n_layer];
+        let mut steered = vec![false; n_layer];
+        let mut steered_count = 0usize;
+
+        for l in first..=last {
+            let src = single.unwrap_or(l);
+            if !have[src] {
+                continue;
+            }
+            let src_slice = &data[src * n_embd..(src + 1) * n_embd];
+            let dst_slice = &mut dir[l * n_embd..(l + 1) * n_embd];
+            match spec.mode {
+                CvecMode::Project => {
+                    let nrm = src_slice.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+                    if nrm <= 0.0 {
+                        continue;
+                    }
+                    s[l] = nrm as f32;
+                    let inv = 1.0 / nrm;
+                    for (d, &v) in dst_slice.iter_mut().zip(src_slice) {
+                        *d = ((v as f64) * inv) as f32;
+                    }
+                }
+                CvecMode::Add => {
+                    if src_slice.iter().all(|&v| v == 0.0) {
+                        continue;
+                    }
+                    s[l] = 1.0;
+                    dst_slice.copy_from_slice(src_slice);
+                }
+            }
+            steered[l] = true;
+            steered_count += 1;
+        }
+        ensure!(steered_count > 0, "control vector has no non-zero direction in layers {first}..={last}");
+
+        let mut h = DefaultHasher::new();
+        (spec.mode as i32).hash(&mut h);
+        first.hash(&mut h);
+        last.hash(&mut h);
+        for &v in &dir {
+            v.to_bits().hash(&mut h);
+        }
+        for &v in &s {
+            v.to_bits().hash(&mut h);
+        }
+        let digest = h.finish().max(1);
+
+        let mode_name = match spec.mode {
+            CvecMode::Project => "project",
+            CvecMode::Add => "add",
+        };
+        let dir_note = match single {
+            Some(l) => format!(":single:{l}"),
+            None => String::new(),
+        };
+        let summary = format!("{mode_name}:{first}-{last}{dir_note} ({steered_count} steered)");
+
+        Ok(CvecHost {
+            dir,
+            s,
+            steered,
+            mode: spec.mode,
+            first,
+            last,
+            n_embd,
+            default_on: spec.default_on,
+            digest,
+            summary,
+        })
+    }
+}
+
+/// Per-device GPU buffers and runtime toggle state for a loaded control vector.
+pub struct GpuCvec {
+    pub dir: Buf,
+    pub s: Buf,
+    pub on: Buf,
+    pub steered: Vec<bool>,
+    pub mode: i32,
+    pub first: usize,
+    pub last: usize,
+    pub digest: u64,
+    pub summary: String,
+    pub enabled: bool,
+}
+
+impl GpuCvec {
+    /// Allocate and upload control vector tables onto `gpu`.
+    pub fn upload(gpu: &dyn Backend, host: &CvecHost) -> anyhow::Result<Self> {
+        let dir = gpu.alloc(std::mem::size_of_val(host.dir.as_slice()))?;
+        let s = gpu.alloc(std::mem::size_of_val(host.s.as_slice()))?;
+        let on = gpu.alloc(std::mem::size_of::<i32>())?;
+        gpu.put(&host.dir, &dir, 0)?;
+        gpu.put(&host.s, &s, 0)?;
+        gpu.put(&[i32::from(host.default_on)], &on, 0)?;
+        Ok(GpuCvec {
+            dir,
+            s,
+            on,
+            steered: host.steered.clone(),
+            mode: host.mode as i32,
+            first: host.first,
+            last: host.last,
+            digest: host.digest,
+            summary: host.summary.clone(),
+            enabled: host.default_on,
+        })
+    }
+
+    /// Whether layer `il` has an active non-zero direction in the loaded range.
+    pub fn covers(&self, il: usize) -> bool {
+        il >= self.first && il <= self.last && self.steered.get(il).copied().unwrap_or(false)
+    }
+
+    /// Update the device `on` flag only when the state actually changes.
+    pub fn set_enabled(&mut self, gpu: &dyn Backend, on: bool) -> anyhow::Result<()> {
+        if self.enabled != on {
+            gpu.put(&[i32::from(on)], &self.on, 0)?;
+            self.enabled = on;
+        }
+        Ok(())
+    }
+}
+
+/// CPU reference implementation matching the `cvec_apply` CUDA kernel.
+pub fn apply_cpu(x: &mut [f32], host: &CvecHost, layer: usize, hc: usize, nt: usize, on: bool) {
+    if !on || layer < host.first || layer > host.last || !host.steered.get(layer).copied().unwrap_or(false) {
+        return;
+    }
+    let s = host.s[layer];
+    if s == 0.0 {
+        return;
+    }
+    let n = host.n_embd;
+    let v = &host.dir[layer * n..(layer + 1) * n];
+    for t in 0..nt {
+        for c in 0..hc {
+            let off = (t * hc + c) * n;
+            let r = &mut x[off..off + n];
+            match host.mode {
+                CvecMode::Project => {
+                    let dot: f32 = r.iter().zip(v).map(|(&a, &b)| a * b).sum();
+                    let proj = dot * s;
+                    for (ri, &vi) in r.iter_mut().zip(v) {
+                        *ri -= proj * vi;
+                    }
+                }
+                CvecMode::Add => {
+                    for (ri, &vi) in r.iter_mut().zip(v) {
+                        *ri += vi;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    struct TempFile(std::path::PathBuf);
+    impl TempFile {
+        fn new(tag: &str, ext: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!("rusting_strata_{tag}_{}_{n}.{ext}", std::process::id())))
+        }
+    }
+    impl Drop for TempFile {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+
+    fn write_cvec_gguf(tag: &str, hint: Option<&str>, tensors: &[(usize, &[f32])]) -> TempFile {
+        let f = TempFile::new(&format!("cvec_{tag}"), "gguf");
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        let nkv = if hint.is_some() { 2u64 } else { 1u64 };
+        out.extend_from_slice(&nkv.to_le_bytes());
+
+        let push_kv = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            buf.extend_from_slice(v.as_bytes());
+        };
+        push_kv(&mut out, "general.architecture", "controlvector");
+        if let Some(h) = hint {
+            push_kv(&mut out, "controlvector.model_hint", h);
+        }
+
+        let mut offset = 0u64;
+        for (layer, vals) in tensors {
+            let name = format!("direction.{layer}");
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // F32
+            out.extend_from_slice(&offset.to_le_bytes());
+            offset += (vals.len() * 4) as u64;
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        for (_, vals) in tensors {
+            for &v in *vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::File::create(&f.0).unwrap().write_all(&out).unwrap();
+        f
+    }
+
+    #[test]
+    fn parse_scaled_windows_paths() {
+        assert_eq!(parse_scaled_item(r"G:\models\vec.gguf:1.5").unwrap(), (r"G:\models\vec.gguf".to_string(), 1.5));
+        assert_eq!(parse_scaled_item("/tmp/vec.gguf:-0.25").unwrap(), ("/tmp/vec.gguf".to_string(), -0.25));
+        assert!(parse_scaled_item(r"G:\models\vec.gguf").is_err());
+        assert!(parse_scaled_item(":1.0").is_err());
+    }
+
+    #[test]
+    fn load_and_apply_project_and_add() {
+        let d1 = [3.0f32, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let d2 = [0.0f32, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let gguf = write_cvec_gguf("proj", Some("qwen4exp"), &[(1, &d1), (2, &d2)]);
+        let path = gguf.0.display().to_string();
+
+        // Project mode: d1 has norm 5, normalized direction is [0.6, 0.8, 0...], scale = 1.0 -> s[1] = 5.0.
+        // Note: project mode subtracts s_l * (x . v_l) * v_l; when ||d|| == 1.0 it zeroes the component along v_l.
+        let unit = [0.6f32, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let unit_gguf = write_cvec_gguf("unit", Some("qwen4exp"), &[(1, &unit), (2, &d2)]);
+        let host_proj = CvecHost::load(
+            &CvecSpec {
+                files: vec![(unit_gguf.0.display().to_string(), 1.0)],
+                first: Some(1),
+                last: Some(2),
+                mode: CvecMode::Project,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            4,
+            8,
+            "qwen4exp",
+        )
+        .unwrap();
+        assert!(!host_proj.steered[0]);
+        assert!(host_proj.steered[1]);
+        assert!(host_proj.steered[2]);
+        assert!(!host_proj.steered[3]);
+        assert!((host_proj.s[1] - 1.0).abs() < 1e-6);
+
+        let mut x = vec![3.0f32, 4.0, 7.0, -2.0, 0.0, 0.0, 0.0, 0.0];
+        let mut x_off = x.clone();
+        apply_cpu(&mut x_off, &host_proj, 1, 1, 1, false);
+        assert_eq!(x_off, x);
+
+        apply_cpu(&mut x, &host_proj, 1, 1, 1, true);
+        let dot_after: f32 = x[0] * 0.6 + x[1] * 0.8;
+        assert!(dot_after.abs() < 1e-5, "component along v1 should be projected out, got {dot_after}");
+        assert!((x[2] - 7.0).abs() < 1e-6 && (x[3] + 2.0).abs() < 1e-6);
+
+        // Single(2) + range filtering + Add mode checks.
+        let host_single = CvecHost::load(
+            &CvecSpec {
+                files: vec![(path.clone(), 0.5)],
+                first: Some(1),
+                last: Some(3),
+                mode: CvecMode::Project,
+                dir: CvecDir::Single(2),
+                default_on: true,
+            },
+            4,
+            8,
+            "qwen4exp",
+        )
+        .unwrap();
+        assert_eq!(host_single.s[1], 1.0); // 0.5 * ||d2|| = 0.5 * 2.0
+        assert_eq!(host_single.dir[1 * 8 + 2], 1.0);
+
+        let host_add = CvecHost::load(
+            &CvecSpec {
+                files: vec![(path, 2.0)],
+                first: Some(1),
+                last: Some(1),
+                mode: CvecMode::Add,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            4,
+            8,
+            "qwen4exp",
+        )
+        .unwrap();
+        assert!(host_add.steered[1] && !host_add.steered[2]);
+        let mut y = vec![1.0f32; 8];
+        apply_cpu(&mut y, &host_add, 1, 1, 1, true);
+        assert_eq!(y[0], 7.0); // 1 + 2 * 3
+        assert_eq!(y[1], 9.0); // 1 + 2 * 4
+    }
+
+    #[test]
+    fn real_qwen4_cvec_loads_if_present() {
+        let p = r"G:\Dev\Neuralnetwork\LLM\models\alesha-pro\Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF\qwen4-35b-a3b-cvec-nht.gguf";
+        if !Path::new(p).is_file() {
+            return;
+        }
+        let host = CvecHost::load(
+            &CvecSpec {
+                files: vec![(p.to_string(), 1.0)],
+                first: None,
+                last: None,
+                mode: CvecMode::Project,
+                dir: CvecDir::PerLayer,
+                default_on: true,
+            },
+            40,
+            2048,
+            "qwen4exp",
+        )
+        .unwrap();
+        assert_eq!(host.first, 1);
+        assert_eq!(host.last, 39);
+        assert!(host.steered[1..40].iter().all(|&b| b));
+    }
+}

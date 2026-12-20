@@ -910,6 +910,11 @@ pub trait Backend: Send {
     }
     /// Stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc), for t < nt; `clear`: zero out afterwards.
     fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
+    /// Apply a loaded control vector to `nt` tokens of `hc` residual streams (`r`).
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: control vector not implemented", self.name())
+    }
     /// PLE gate (see `Model::ple`): key and query rows of hc * n per token, value rows of n.
     fn ple_gate(&self, _key: u64, _query: u64, _value: u64, _gated: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: PLE not implemented", self.name()) }
     /// PLE conv and residual add for nt tokens at positions step[0] .. (rows of d); `ring`: 16 rows of d.

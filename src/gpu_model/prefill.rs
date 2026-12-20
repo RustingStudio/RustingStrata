@@ -603,7 +603,7 @@ impl GpuModel<'_> {
         if keep > from {
             self.prefill_with(&tokens[from..keep], between)?;
             self.save_state()?;
-            (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), self.owner);
+            (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), self.owner, self.cvec_enabled());
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
@@ -627,17 +627,17 @@ impl GpuModel<'_> {
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
         let win = self.windowed(self.cur);
         if win { self.reset()?; }
-        let (hit, own) = (self.saved_ids.len(), self.owner);
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
-        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
+        let (hit, own, cv) = (self.saved_ids.len(), self.owner, self.cvec_enabled());
+        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own && self.sys_cvec == cv).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
+        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && self.saved_cvec == cv && tokens[..keep].starts_with(&self.saved_ids);
         // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
-        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | parked {} {:?}",
-            tokens.len(), self.saved_owner, self.sys_owner, self.parked.len(),
-            self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
+        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}, cvec {} vs {cv}) | stash {stashed} (owner {} vs {own}, cvec {} vs {cv}) | parked {} {:?}",
+            tokens.len(), self.saved_owner, self.saved_cvec, self.sys_owner, self.sys_cvec, self.parked.len(),
+            self.parked.iter().map(|p| (p.owner, p.cvec, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
+        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
@@ -703,7 +703,7 @@ impl GpuModel<'_> {
                 if keep > n.max(sys) {
                     self.pos = keep;
                     self.save_state()?;
-                    (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), owner, self.cvec_enabled());
                 }
             }
             self.pos = n;
@@ -736,7 +736,7 @@ impl GpuModel<'_> {
                 anyhow::ensure!(self.pos == at, "prefill_slots: slot {sl} at {} after phase {p}, not {at}", self.pos);
                 if p == 0 { self.stash(&tokens[..sys])?; } else {
                     self.save_state()?;
-                    (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), owner, self.cvec_enabled());
                 }
             }
         }
@@ -1577,6 +1577,10 @@ impl GpuModel<'_> {
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
                     if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
+            }
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && cv.covers(il) && ly.mhc.is_none() {
+                g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), cv.on.addr(), cv.mode, il as i32, ne, c.hc_n.max(1), t)?;
             }
             pp.mark(&**g, pf_prof::MOE)?;
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
