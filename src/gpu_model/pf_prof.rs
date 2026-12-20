@@ -47,8 +47,16 @@ pub const POST: usize = 7;
 pub const MOE: usize = 8;
 pub const TAIL: usize = 9;
 pub const OUT: usize = 10;
-const N: usize = 11;
-const NAMES: [&str; N] = ["in", "pre", "delta", "attn_proj", "qsa_idx", "qsa_sel", "attn", "post", "moe", "tail", "out"];
+pub const MOE_SETUP: usize = 11;
+pub const MOE_SHARED: usize = 12;
+pub const MOE_GATE: usize = 13;
+pub const MOE_UP: usize = 14;
+pub const MOE_DOWN: usize = 15;
+pub const MOE_COPY: usize = 16;
+pub const MOE_SHARED_DOWN: usize = 17;
+const N: usize = 18;
+const NAMES: [&str; N] = ["in", "pre", "delta", "attn_proj", "qsa_idx", "qsa_sel", "attn", "post", "moe",
+    "tail", "out", "moe_setup", "moe_shared", "moe_gate", "moe_up", "moe_down", "moe_copy", "moe_shared_down"];
 
 pub struct Pp {
     on: bool,
