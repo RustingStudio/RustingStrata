@@ -727,10 +727,13 @@ pub struct DenseStreamBudget {
     pub(super) staging_buffers: usize,
     pub(super) prefetch: usize,
     pub(super) resident_weights: usize,
+    pub(super) resident_dense_alloc_bytes: usize,
+    pub(super) arena_enabled: bool,
     pub(super) lm_head: usize,
     pub(super) required_experts: usize,
     pub(super) staging_slot: usize,
     pub(super) staging: usize,
+    pub(super) staging_alloc_bytes: usize,
     pub(super) staging_slot_capacities: [usize; 2],
     pub(super) packed_host: usize,
     pub(super) host_slab_bytes: usize,
@@ -801,13 +804,15 @@ impl DenseStreamBudget {
     }
 
     /// Estimated free VRAM required before allocations begin for `resident_layers` + state + all staging buffers.
+    /// Uses allocator-charged bytes (`resident_dense_alloc_bytes`, `staging_alloc_bytes`) so pre-load validation
+    /// matches `evaluate_placement()` and `assess_avoidable_staging()` exactly.
     pub fn required_vram(&self) -> anyhow::Result<usize> {
         let mut total = self.post_load_reserve(false)?;
         for bytes in [
-            self.resident_weights,
+            self.resident_dense_alloc_bytes,
             self.lm_head,
             self.required_experts,
-            self.staging,
+            self.staging_alloc_bytes,
             self.kv,
             self.recurrent,
             self.scratch,
@@ -1395,57 +1400,6 @@ pub(super) fn build_dense_stream(
     ))
 }
 
-/// Unique compute bytes uploaded for resident layers `0..resident_layers` plus output norm / `output_hc_*`.
-fn resident_weight_bytes(
-    m: &Model<'_>,
-    resident_layers: usize,
-    gpu_name: &str,
-) -> anyhow::Result<usize> {
-    let c = &m.cfg;
-    let mut phys: Vec<usize> = (0..resident_layers)
-        .map(|il| c.phys_layer.get(il).copied().unwrap_or(il))
-        .collect();
-    phys.sort_unstable();
-    phys.dedup();
-    let mut total = 0usize;
-    for name in m.w.g.tensors.keys() {
-        let Some(rest) = name.strip_prefix("blk.") else { continue };
-        let Some((idx, suffix)) = rest.split_once('.') else { continue };
-        let Ok(il) = idx.parse::<usize>() else { continue };
-        if name.contains("_exps.") || suffix.ends_with(".scale") || phys.binary_search(&il).is_err() {
-            continue;
-        }
-        let force_f32 = suffix == "ple_conv1d.weight";
-        let (_, layout) = tensor_upload_layout_mode(m.w.get(name)?, gpu_name, name, force_f32)?;
-        total = total
-            .checked_add(layout.bytes)
-            .context("dense resident weight budget overflow")?;
-    }
-    if c.hc_n > 0 {
-        for s in ["norm", "down", "up", "inject"] {
-            let name = format!("output_hc_{s}.weight");
-            let t = if s == "inject" {
-                let Some(t) = super::optional_hc_inject(m, &name)? else { continue };
-                t
-            } else { m.w.get(&name)? };
-            let (_, layout) = tensor_upload_layout(t, gpu_name, &name)?;
-            total = total
-                .checked_add(layout.bytes)
-                .context("dense output_hc budget overflow")?;
-        }
-        Ok(total)
-    } else {
-        let (_, norm_layout) = tensor_upload_layout(
-            m.w.get("output_norm.weight")?,
-            gpu_name,
-            "output_norm.weight",
-        )?;
-        total
-            .checked_add(norm_layout.bytes)
-            .context("dense output_norm budget overflow")
-    }
-}
-
 /// HIP `hipMalloc` rounds standalone allocations up to 2 MiB.
 pub(super) const HIP_ALLOC_GRANULARITY: usize = 2 << 20;
 
@@ -1580,22 +1534,6 @@ pub(super) fn placement_resident_alloc_entries(
     Ok(entries)
 }
 
-/// Unique compute bytes uploaded for all resident dense tensors in `placement` plus output norm / `output_hc_*`.
-fn resident_weight_bytes_for_placement(
-    m: &Model<'_>,
-    placement: &DensePlacementPlan,
-    gpu_name: &str,
-) -> anyhow::Result<usize> {
-    let entries = placement_resident_alloc_entries(m, placement, gpu_name)?;
-    let mut total = 0usize;
-    for (bytes, _) in entries {
-        total = total
-            .checked_add(bytes)
-            .context("dense resident weight budget overflow")?;
-    }
-    Ok(total)
-}
-
 /// Complete VRAM and transfer evaluation of a `DensePlacementPlan` under
 /// `total_vram = resident_dense_alloc + staging_alloc + expert_cache + remaining_runtime`.
 ///
@@ -1645,15 +1583,6 @@ pub(crate) fn evaluate_placement(
     let gpu_name = gpu.name();
     let layout = plan_dense_stream_for_placement(m, plan, gpu_name)?;
     let budget = compute_budget_for_layout(m, gpu, ctx, chunk, margin, config, &layout)?;
-    let resident_entries = placement_resident_alloc_entries(m, &layout.placement, gpu_name)?;
-    let arena_enabled = arena::WeightArena::enabled_for(gpu_name);
-    let resident_dense_logical_bytes = budget.resident_weights;
-    let resident_dense_alloc_bytes = persistent_alloc_bytes_with_arena(&resident_entries, gpu_name, arena_enabled)?;
-    let staging_logical_bytes = budget.staging;
-    let staging_alloc_bytes: usize = budget.staging_slot_capacities[..budget.staging_buffers.min(2)]
-        .iter()
-        .map(|&cap| standalone_alloc_bytes(cap, gpu_name))
-        .sum();
     let mandatory_expert_cache_bytes = budget.required_experts;
     // Never treat mandatory == 0 (CUDA/HIP partial cache) as absence of a routed-expert cache:
     // preserve the caller-supplied target/allocated expert cache bytes verbatim when larger.
@@ -1665,17 +1594,16 @@ pub(crate) fn evaluate_placement(
         .and_then(|n| n.checked_add(budget.recurrent))
         .and_then(|n| n.checked_add(budget.scratch))
         .context("placement evaluation runtime VRAM overflow")?;
-    let total_vram_bytes = resident_dense_alloc_bytes
-        .checked_add(staging_alloc_bytes)
-        .and_then(|n| n.checked_add(preserved_expert_cache_bytes))
-        .and_then(|n| n.checked_add(remaining_runtime_bytes))
+    let total_vram_bytes = budget
+        .required_vram()?
+        .checked_add(preserved_expert_cache_bytes.saturating_sub(mandatory_expert_cache_bytes))
         .context("placement evaluation total VRAM overflow")?;
     Ok(PlacementEvaluation {
         plan: layout.placement,
-        resident_dense_logical_bytes,
-        resident_dense_alloc_bytes,
-        staging_logical_bytes,
-        staging_alloc_bytes,
+        resident_dense_logical_bytes: budget.resident_weights,
+        resident_dense_alloc_bytes: budget.resident_dense_alloc_bytes,
+        staging_logical_bytes: budget.staging,
+        staging_alloc_bytes: budget.staging_alloc_bytes,
         staging_slot_capacities: budget.staging_slot_capacities,
         staging_buffers: budget.staging_buffers,
         mandatory_expert_cache_bytes,
@@ -1684,7 +1612,7 @@ pub(crate) fn evaluate_placement(
         total_vram_bytes,
         streamed_layers: layout.streamed_layers,
         packed_h2d_bytes_per_pass: layout.total_bytes,
-        arena_enabled,
+        arena_enabled: budget.arena_enabled,
     })
 }
 
@@ -1740,8 +1668,21 @@ pub(crate) fn optimize_dense_placement(
         }
     };
 
+    let finalize = |selected: PlacementEvaluation| -> anyhow::Result<OptimizedPlacement> {
+        if let Some(explicit_cap) = vram_cap {
+            ensure!(
+                selected.total_vram_bytes <= explicit_cap,
+                "placement search did not find a feasible dense placement within VRAM cap: required {} MiB > cap {} MiB (protected expert cache {} MiB)",
+                selected.total_vram_bytes >> 20,
+                explicit_cap >> 20,
+                preserved_experts >> 20,
+            );
+        }
+        Ok(build_result(selected))
+    };
+
     if baseline.streamed_layers.is_empty() {
-        return Ok(build_result(baseline.clone()));
+        return finalize(baseline.clone());
     }
 
     // Priority 1: eliminate all dense streaming if full residency fits within `cap`.
@@ -1756,7 +1697,7 @@ pub(crate) fn optimize_dense_placement(
         preserved_experts,
     )?;
     if full_eval.total_vram_bytes <= cap {
-        return Ok(build_result(full_eval));
+        return finalize(full_eval);
     }
 
     let mut current = baseline.clone();
@@ -1921,16 +1862,7 @@ pub(crate) fn optimize_dense_placement(
     } else {
         baseline.clone()
     };
-    if let Some(explicit_cap) = vram_cap {
-        ensure!(
-            selected.total_vram_bytes <= explicit_cap,
-            "no feasible dense placement within VRAM cap: required {} MiB > cap {} MiB (protected expert cache {} MiB)",
-            selected.total_vram_bytes >> 20,
-            explicit_cap >> 20,
-            preserved_experts >> 20,
-        );
-    }
-    Ok(build_result(selected))
+    finalize(selected)
 }
 
 /// Evaluate whether the remaining streamed dense layers can become permanently resident using
@@ -2009,17 +1941,20 @@ pub(super) fn compute_budget_for_layout(
     let c = &m.cfg;
     let gpu_name = gpu.name();
     let resident_layers = layout.resident_layers;
-    let resident_weights = if layout.has_streamed_layers() {
-        resident_weight_bytes_for_placement(m, &layout.placement, gpu_name)?
-    } else {
-        resident_weight_bytes(m, m.cfg.n_layer, gpu_name)?
-    };
+    let resident_entries = placement_resident_alloc_entries(m, &layout.placement, gpu_name)?;
+    let arena_enabled = arena::WeightArena::enabled_for(gpu_name);
+    let resident_weights = resident_entries.iter().try_fold(0usize, |acc, &(b, _)| {
+        acc.checked_add(b).context("dense resident weight budget overflow")
+    })?;
+    let resident_dense_alloc_bytes =
+        persistent_alloc_bytes_with_arena(&resident_entries, gpu_name, arena_enabled)?;
     let slot_caps = layout.slot_capacities(config.buffers);
     let staging_slot = slot_caps.iter().copied().max().unwrap_or(0);
     let packed_host = layout.total_bytes;
     let staging_buffers = slot_caps.iter().filter(|&&c| c > 0).count();
     let mut staging_slot_capacities = [0usize; 2];
     let mut staging = 0usize;
+    let mut staging_alloc_bytes = 0usize;
     for (idx, &cap) in slot_caps.iter().filter(|&&c| c > 0).enumerate() {
         if let Some(dst) = staging_slot_capacities.get_mut(idx) {
             *dst = cap;
@@ -2027,6 +1962,9 @@ pub(super) fn compute_budget_for_layout(
         staging = staging
             .checked_add(cap)
             .context("dense stream total staging VRAM overflow")?;
+        staging_alloc_bytes = staging_alloc_bytes
+            .checked_add(standalone_alloc_bytes(cap, gpu_name))
+            .context("dense stream total staging allocation overflow")?;
     }
     let host_slab_bytes = slab_bytes(packed_host)?;
     let pinned_host_target = if config.mode == WeightStreamMode::Async
@@ -2189,6 +2127,8 @@ pub(super) fn compute_budget_for_layout(
         staging_buffers,
         prefetch: effective_prefetch,
         resident_weights,
+        resident_dense_alloc_bytes,
+        arena_enabled,
         lm_head: head_layout.bytes,
         // Only an active stream without CPU miss recovery requires every routed expert.
         required_experts: if resident_layers < c.n_layer && c.is_moe() && !gpu.moe_stream_partial_cache_supported() {
@@ -2198,6 +2138,7 @@ pub(super) fn compute_budget_for_layout(
         },
         staging_slot,
         staging,
+        staging_alloc_bytes,
         staging_slot_capacities,
         packed_host,
         host_slab_bytes,
@@ -5124,7 +5065,7 @@ mod tests {
         //    optimize_dense_placement must return Err instead of silently returning an over-budget baseline.
         let err_tight = optimize_dense_placement(&m, &h, 64, 16, 1, 0, WeightStreamConfig::sync(), 0, Some(1))
             .expect_err("explicit infeasible vram_cap must fail closed");
-        assert!(err_tight.to_string().contains("no feasible dense placement within VRAM cap"), "{err_tight}");
+        assert!(err_tight.to_string().contains("placement search did not find a feasible dense placement within VRAM cap"), "{err_tight}");
 
         // 5. MoE partial expert-cache independence on CUDA: expert_cache_bytes is preserved verbatim.
         let p_moe = dir.path().join("moe_c3.gguf");
@@ -5350,5 +5291,42 @@ mod tests {
             Some(ok_exact.baseline.total_vram_bytes - 1),
         );
         assert!(err_under.is_err(), "vram_cap below baseline with no feasible candidate must fail closed");
+
+        // RS26-Final: fully resident baseline early-return must ALSO enforce explicit vram_cap.
+        let full_eval = evaluate_placement(
+            &m_moe, &h_cuda, 64, 16, 0, WeightStreamConfig::async_double(),
+            DensePlacementPlan::full_resident(&m_moe).unwrap(), target_cache,
+        ).unwrap();
+        let full_ok_unrestricted = optimize_dense_placement(
+            &m_moe, &h_cuda, 64, 16, m_moe.cfg.n_layer, 0, WeightStreamConfig::async_double(), target_cache, None,
+        ).unwrap();
+        assert_eq!(full_ok_unrestricted.selected, full_eval);
+        let full_ok_exact = optimize_dense_placement(
+            &m_moe, &h_cuda, 64, 16, m_moe.cfg.n_layer, 0, WeightStreamConfig::async_double(), target_cache,
+            Some(full_eval.total_vram_bytes),
+        ).unwrap();
+        assert_eq!(full_ok_exact.selected, full_eval);
+        let full_err_under = optimize_dense_placement(
+            &m_moe, &h_cuda, 64, 16, m_moe.cfg.n_layer, 0, WeightStreamConfig::async_double(), target_cache,
+            Some(full_eval.total_vram_bytes - 1),
+        ).expect_err("fully resident baseline must not bypass explicit vram_cap");
+        assert!(full_err_under.to_string().contains("placement search did not find a feasible dense placement within VRAM cap"));
+
+        // RS26-Final: compute_budget().required_vram() matches evaluate_placement().total_vram_bytes
+        // (with 0 extra protected expert cache beyond mandatory) across CUDA, HIP, and Vulkan.
+        for bk_name in ["cuda", "hip", "vulkan"] {
+            let mk = MockGpu::new(bk_name, 512 << 20, 1024 << 20);
+            let hk = MockHandle(mk);
+            let b = compute_budget(&m_moe, &hk, 64, 16, 2, 0, WeightStreamConfig::async_double()).unwrap();
+            let e = evaluate_placement(
+                &m_moe, &hk, 64, 16, 0, WeightStreamConfig::async_double(),
+                DensePlacementPlan::prefix(&m_moe, 2).unwrap(), 0,
+            ).unwrap();
+            assert_eq!(b.required_vram().unwrap(), e.total_vram_bytes, "{bk_name}: budget and evaluator must match exactly");
+            assert_eq!(b.resident_dense_alloc_bytes, e.resident_dense_alloc_bytes);
+            assert_eq!(b.staging_alloc_bytes, e.staging_alloc_bytes);
+            assert_eq!(b.resident_weights, e.resident_dense_logical_bytes);
+            assert_eq!(b.staging, e.staging_logical_bytes);
+        }
     }
 }
