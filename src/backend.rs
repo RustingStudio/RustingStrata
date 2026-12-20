@@ -216,6 +216,19 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
     Ok(())
 }
 
+/// Proof of a submitted host-read dependency. Only the issuing backend can mint it.
+#[derive(Clone, Debug)]
+pub struct HostSignal {
+    pub(crate) timeline: std::sync::Arc<()>,
+    pub(crate) value: std::num::NonZeroU64,
+}
+
+impl HostSignal {
+    pub fn value(&self) -> u64 { self.value.get() }
+}
+
+pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -316,6 +329,22 @@ pub trait Backend: Send {
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Submit pending compute writes for host readback. Unsupported backends kick and return None.
+    /// On Vulkan this requires pending work outside graph, batch and side recording.
+    ///
+    /// A router such as NemoChonk can overlap independent work with readback:
+    /// ```ignore
+    /// let wait = gpu.signal_waiter().context("no host readback")?;
+    /// dispatch_router(gpu, mapped.addr())?;
+    /// let ready = gpu.kick_signal()?.context("no completion")?;
+    /// queue_independent_work(gpu)?;
+    /// wait(ready)?;
+    /// read_router_results(&mapped)?;
+    /// ```
+    fn kick_signal(&self) -> anyhow::Result<Option<HostSignal>> { self.kick()?; Ok(None) }
+    /// Wait on this backend's host-read signal from any thread. Keep the coherent mapping alive
+    /// and free of later writes through the read. A failed wait never authorizes a read.
+    fn signal_waiter(&self) -> Option<SignalWaiter> { None }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside
@@ -942,6 +971,9 @@ pub trait Backend: Send {
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
+
+    /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.
+    fn moe_explicit_handoff(&self) -> bool { false }
 
     /// Whether `lora_rows` runs here (CUDA); elsewhere the model adds the expert LoRA deltas on the host.
     fn has_lora_rows(&self) -> bool { false }

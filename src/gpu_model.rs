@@ -879,6 +879,9 @@ pub struct GpuModel<'a> {
     hc_cnt: Option<Buf>,
     /// Time the CPU worker spent computing missed experts (overlaps GPU work).
     pub cpu_time: Duration,
+    /// Reusable host buffers for explicit MoE CPU-handoff (avoid per-layer heap allocations).
+    handoff_route_scratch: std::cell::RefCell<Vec<u32>>,
+    handoff_cpu_y: std::cell::RefCell<Vec<f32>>,
     /// Forwards run again from a MoE combine that gave up waiting for the CPU worker (`finish`).
     pub resumed: std::cell::Cell<usize>,
     /// LoRA overlays already added to the current forward's residual state (one entry per layer).
@@ -1962,7 +1965,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2549,7 +2552,7 @@ impl<'a> GpuModel<'a> {
         let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
         let n = self.row_keys.len() as u64;
         let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n);
-        if !self.lora_host { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        if self.forward_graph_allowed() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         self.finish(nt, 0, None)?;
@@ -3797,10 +3800,15 @@ impl<'a> GpuModel<'a> {
         self.qsa.as_ref().is_some_and(|b| n >= self.gpu.qsa_par_min().max(4 * (b.top + 1)))
     }
 
+    // Explicit handoff submits a route and waits on the host during the forward.
+    fn forward_graph_allowed(&self) -> bool {
+        !self.lora_host && !(self.worker.is_some() && !self.expert_fast_path() && self.gpu.moe_explicit_handoff())
+    }
+
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
-        if !self.lora_host {
+        if self.forward_graph_allowed() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | (self.qsa_par(nt) as u64) << 52, &mut || self.forward(nt, gq, None))
@@ -4942,7 +4950,8 @@ impl<'a> GpuModel<'a> {
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        let handoff = h.worker.is_some() && !fast && g.moe_explicit_handoff();
+        if !self.lora_host && !handoff { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
@@ -5462,9 +5471,9 @@ impl<'a> GpuModel<'a> {
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();
                     // Fully resident (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
-                    // kernels skip every mailbox store and the combine never waits (R2). Vulkan reads the mailbox
-                    // unconditionally, so `moe_mailbox_optional` keeps its behaviour unchanged.
+                    // kernels skip every mailbox store and the combine never waits (R2).
                     let fast = cache.fully_resident() && g.moe_mailbox_optional();
+                    let explicit_handoff = !fast && g.moe_explicit_handoff();
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
                         "the fast path needs every expert of layer {il} in VRAM");
                     let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
@@ -5515,7 +5524,14 @@ impl<'a> GpuModel<'a> {
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
                     // Gyro decode 33.6 -> 33.9 tok/s (6 alternated runs, all 6 won).
                     if !fast {
+                        if explicit_handoff { w.check_route_idle()?; }
                         route()?;
+                        if explicit_handoff {
+                            // Submit `moe_route` asynchronously (with its HOST_READ barrier) and publish its
+                            // timeline token so `CpuWorker` waits on `vkWaitSemaphores` before reading `BAR`.
+                            let sig = g.kick_signal()?.ok_or_else(|| anyhow::anyhow!("missing route completion signal"))?;
+                            w.publish_route(il, sig)?;
+                        }
                         if !sh_gemm && let Some(s) = shared { mv2(&s.gate, &s.up, "shg", "shu")?; }
                     }
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
@@ -5568,15 +5584,30 @@ impl<'a> GpuModel<'a> {
                     if let Some((hid, _, hl)) = hs {
                         g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
                     }
-                    if self.dense_pf.is_some() && mb != 0 && nt <= 4 {
+                    let combine_mb = if explicit_handoff { 0 } else { mb };
+                    if self.dense_pf.is_some() && combine_mb != 0 && nt <= 4 {
                         // `moe_down_combine`'s two halves (the trait default, which HIP uses), with the prefetch between
                         // them: the resident experts' down GEMV stays ahead of it and overlaps the CPU worker.
                         g.moe_gemv(md.ty, md.rows, md.cols, wd, sd, slots, kt, p("ge"), md.cols, 1, p("ye"), None, dq)?;
-                        self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?;
-                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
+                        self.dense_prefetch_next(il, &**g, combine_mb, slots, kt, step)?;
+                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, combine_mb, w.layout.y, step, slots, md.rows, nt)?;
                     } else {
                         g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ge"), p("ye"), dq,
-                                            fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
+                                            fx, p("wh"), sh, sg, combine_mb, w.layout.y, step, nt)?;
+                    }
+                    if explicit_handoff {
+                        // Submit GPU-resident gate/up/down/combine work to overlap with `CpuWorker`, then wait
+                        // only for missed CPU expert results before accumulating into `fx`.
+                        // Phase separation is architecturally inspired by `Engine::moe()` / `Engine::moe_add()`
+                        // by `@VecSzn` in `https://github.com/simplexai-labs/PolyStrata` (commit `1be15a41`,
+                        // PR #357); no PolyStrata source code is reused.
+                        g.kick()?;
+                        let mut route_scratch = self.handoff_route_scratch.borrow_mut();
+                        let mut cpu_y = self.handoff_cpu_y.borrow_mut();
+                        if w.read_missed_y(il, nt, &mut route_scratch, &mut cpu_y)? {
+                            g.put(&cpu_y, &self.bufs["ye"], 0)?;
+                            g.add(fx, p("ye"), nt * ne)?;
+                        }
                     }
                     // The CPU worker adds the deltas of its experts (slot -1); these are the resident ones.
                     for d in self.lora_down.get(&il).into_iter().flatten().filter(|_| !self.lora_host_deltas) {

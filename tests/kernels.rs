@@ -1467,9 +1467,21 @@ fn moe_mailbox_round_trip() {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             unsafe { at(DONE).write_volatile(seq) };
         };
-        let ops = |step: &rusting_strata::backend::Buf| {
+        // Match the model's handoff policy. A polling combine cannot reliably see
+        // the worker's writes on non-coherent integrated Vulkan devices.
+        let explicit = gpu.moe_explicit_handoff();
+        let waiter = if explicit { gpu.signal_waiter() } else { None };
+        let sig_seq = std::sync::atomic::AtomicU32::new(0);
+        let sig_val = std::sync::Mutex::new(None);
+        let ops = |step: &rusting_strata::backend::Buf, s: u32| {
             gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
-            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
+            if explicit {
+                let sig = gpu.kick_signal()?;
+                *sig_val.lock().unwrap() = sig;
+                sig_seq.store(s, std::sync::atomic::Ordering::Release);
+            }
+            let combine_mb = if explicit { 0 } else { mb.addr() };
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), combine_mb, lay.y, step.addr(), slots.addr(), n, t)?;
             gpu.sync()
         };
         // Rounds with new activations: stale mailbox reads would show.
@@ -1479,9 +1491,25 @@ fn moe_mailbox_round_trip() {
             gpu.put(&hs, &dh, 0).unwrap();
             gpu.put(&[0i32, seq], &step, 0).unwrap();
             std::thread::scope(|s| {
-                s.spawn(|| answer(seq as u32));
-                ops(&step).unwrap();
+                s.spawn(|| {
+                    if let Some(w) = &waiter {
+                        while sig_seq.load(std::sync::atomic::Ordering::Acquire) != seq as u32 {
+                            std::hint::spin_loop();
+                        }
+                        w(sig_val.lock().unwrap().take().unwrap()).unwrap();
+                    }
+                    answer(seq as u32);
+                });
+                ops(&step, seq as u32).unwrap();
             });
+            if explicit {
+                assert_eq!(unsafe { at(DONE).read_volatile() }, seq as u32);
+                let cpu: Vec<f32> = (0..n * t).map(|i| f32::from_bits(unsafe { at(lay.y + i).read_volatile() })).collect();
+                let y = up(gpu, &cpu);
+                gpu.add(dx.addr(), y.addr(), n * t).unwrap();
+                gpu.sync().unwrap();
+                assert!(!gpu.stalled());
+            }
             let got = down::<f32>(gpu, &dx);
             let (gi, gs, gw) = (down::<i32>(gpu, &dids), down::<i32>(gpu, &slots), down::<f32>(gpu, &wh));
             for j in 0..k * t {
@@ -1502,7 +1530,7 @@ fn moe_mailbox_round_trip() {
         // request flag: no gain there, #128).
         gpu.put(&[5i32, 1, 2, 3], &dtable, 0).unwrap();
         gpu.put(&[0i32, 4], &step, 0).unwrap();
-        ops(&step).unwrap();
+        ops(&step, 4).unwrap();
         let want = if bk == "vulkan" { (0, 4) } else { (4, 3) };
         assert_eq!(unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) }, want);
         gpu.put(&table, &dtable, 0).unwrap();
@@ -1545,6 +1573,98 @@ fn moe_mailbox_round_trip() {
             assert!(!gpu.stalled());
             assert_eq!(down::<f32>(gpu, &dx), before.iter().enumerate().map(|(i, v)| if i < n { v + v } else { *v }).collect::<Vec<_>>());
         }
+    }
+}
+
+/// Stress test for explicit Vulkan MoE mailbox handoff: 10,000 consecutive sequence-dependent
+/// round trips across 64-byte (`nonCoherentAtomSize`) cache-line boundaries.
+#[test]
+#[ignore]
+fn moe_mailbox_stress_10k() {
+    use rusting_strata::cpu_worker::{DONE, IDS, Mailbox, NTOK};
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        if !gpu.moe_explicit_handoff() { continue; }
+        let waiter = gpu.signal_waiter().expect("explicit handoff requires signal_waiter");
+        let (k, n, t) = (4, 300, 2);
+        let lay = Mailbox::new(k, n);
+        let logits = [4f32, 3.0, 2.0, 1.0, 1.0, 2.0, 3.0, 4.0];
+        let ids = [0, 1, 2, 3, 3, 2, 1, 0];
+        let table = [5, -1, 2, -1];
+        let wts: Vec<f32> = logits.chunks(k).zip(ids.chunks(k)).flat_map(|(l, id)| {
+            let mut p = l.to_vec();
+            rusting_strata::ops::softmax(&mut p);
+            id.iter().map(move |&i| p[i as usize]).collect::<Vec<_>>()
+        }).collect();
+        let h: Vec<f32> = (0..n * t).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();
+        let (dlog, dtable, dh, dye, dsh, dsg, dx) = (
+            up(gpu, &logits), up(gpu, &table), up(gpu, &h),
+            gpu.zeros::<f32>(k * t * n).unwrap(), gpu.zeros::<f32>(n * t).unwrap(),
+            gpu.zeros::<f32>(2).unwrap(), gpu.zeros::<f32>(n * t).unwrap(),
+        );
+        let (dids, slots) = (gpu.zeros::<i32>(k * t).unwrap(), gpu.zeros::<i32>(k * t).unwrap());
+        let (dwts, wh) = (gpu.zeros::<f32>(k * t).unwrap(), gpu.zeros::<f32>(k * t).unwrap());
+        let (mb, host) = gpu.host_mailbox(lay.stride).unwrap();
+        let step = gpu.zeros::<i32>(2).unwrap();
+        let y_dev = gpu.zeros::<f32>(n * t).unwrap();
+        let hp = host as usize;
+        let at = move |o: usize| (hp + 4 * o) as *mut u32;
+        let mut cpu_y = vec![0f32; n * t];
+        let mut want = vec![0f32; n * t];
+        let sig_seq = std::sync::atomic::AtomicU32::new(0);
+        let sig_val = std::sync::Mutex::new(None);
+        for seq in 1u32..=10_000 {
+            let scale = ((seq % 97) + 1) as f32 * 0.01;
+            let hs: Vec<f32> = h.iter().map(|&v| v * scale).collect();
+            gpu.put(&hs, &dh, 0).unwrap();
+            gpu.put(&[0i32, seq as i32], &step, 0).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while sig_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
+                        std::hint::spin_loop();
+                    }
+                    waiter(sig_val.lock().unwrap().take().unwrap()).unwrap();
+                    let rd = |o: usize| unsafe { at(o).read_volatile() };
+                    assert_eq!(rd(NTOK) as usize, t);
+                    for tk in 0..t {
+                        let dst = &mut cpu_y[tk * n..(tk + 1) * n];
+                        dst.fill(0.0);
+                        for j in tk * k..(tk + 1) * k {
+                            if (rd(IDS + 2 * k * t + j) as i32) < 0 {
+                                let wj = f32::from_bits(rd(IDS + k * t + j));
+                                for i in 0..n { dst[i] += wj * f32::from_bits(rd(lay.h + tk * n + i)); }
+                            }
+                        }
+                    }
+                });
+                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0).unwrap();
+                let sig = gpu.kick_signal().unwrap();
+                *sig_val.lock().unwrap() = sig;
+                sig_seq.store(seq, std::sync::atomic::Ordering::Release);
+                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, step.addr(), slots.addr(), n, t).unwrap();
+                gpu.sync().unwrap();
+            });
+            gpu.put(&cpu_y, &y_dev, 0).unwrap();
+            gpu.add(dx.addr(), y_dev.addr(), n * t).unwrap();
+            gpu.sync().unwrap();
+            for tk in 0..t {
+                for i in 0..n {
+                    for j in tk * k..(tk + 1) * k {
+                        if table[ids[j] as usize] < 0 { want[tk * n + i] += wts[j] * hs[tk * n + i]; }
+                    }
+                }
+            }
+            if seq % 250 == 0 || seq == 10_000 {
+                let got = down::<f32>(gpu, &dx);
+                for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert!((g - w).abs() < 1e-3, "{bk} seq {seq} idx {idx}: {g} vs {w}");
+                }
+                let _ = unsafe { at(DONE).read_volatile() };
+                gpu.put(&vec![0f32; n * t], &dx, 0).unwrap();
+                want.fill(0.0);
+            }
+        }
+        eprintln!("{bk}: 10,000 mailbox round trips passed");
     }
 }
 
