@@ -125,6 +125,7 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
   take at most `STRATA_VIDEO_MAX_TOKENS` (half the context by default): a longer video gets a lower rate, and a
   frame that alone is over the limit gets a `400`. The limit depends only on the server, so a video in the history
   gives the same tokens every turn. Frames are encoded on every request; Gemma 4's `serve` has no image cache.
+  To check whether it can reuse the KV prefix, it retains up to 64 MiB of projector rows.
 - Not done: video in `generate` and `chat` for Gemma 4, `--video-fps` as a flag (an environment variable for now),
   the `video` entry in the models' input modalities, and a video button on the chat page. Qwen3-VL stays at 2 fps,
   as in llama.cpp, whatever `--video-fps` says.
