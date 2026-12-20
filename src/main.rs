@@ -1083,8 +1083,8 @@ impl Engine {
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
             #[cfg(feature = "cvec")]
-            if self.cvec_spec()?.is_some() {
-                anyhow::bail!("--control-vector requires --gpu");
+            if let Some(host) = m.cvec_host() {
+                say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
             }
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             for n in notes { say!("{n}"); }
@@ -1189,11 +1189,9 @@ impl Engine {
         // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
         if !self.rpc.is_empty() { self.cache_ram = 0; }
         #[cfg(feature = "cvec")]
-        if let Some(spec) = self.cvec_spec()? {
-            anyhow::ensure!(self.rpc.is_empty(), "--control-vector does not work with --rpc");
-            let host = rusting_strata::cvec::CvecHost::load(&spec, m.cfg.n_layer, m.cfg.n_embd, &m.cfg.arch)?;
+        if let Some(host) = m.cvec_host() {
             say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
-            g.set_cvec(&host)?;
+            g.set_cvec(host)?;
         }
         settings(self, self.chunk(), mtp);
         g.short = short;
@@ -1328,7 +1326,9 @@ impl Engine {
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
         if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         #[cfg(feature = "cvec")]
-        if !self.control_vector.is_empty() || !self.control_vector_scaled.is_empty() {
+        if !matches!(arch, "gemma4" | "glm5-next" | "deepseek41" | rusting_strata::hy4::ARCH)
+            && (!self.control_vector.is_empty() || !self.control_vector_scaled.is_empty())
+        {
             say!("warning: '{arch}' models do not apply control vectors: --control-vector is ignored");
         }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
@@ -2035,7 +2035,23 @@ impl Engine {
     }
 
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+        #[cfg_attr(not(feature = "cvec"), allow(unused_mut))]
+        let mut m = Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)?;
+        #[cfg(feature = "cvec")]
+        if let Some(spec) = self.cvec_spec()? {
+            let host = rusting_strata::cvec::CvecHost::load(&spec, m.cfg.n_layer, m.cfg.n_embd, &m.cfg.arch)?;
+            m.set_cvec(host);
+        }
+        Ok(m)
+    }
+
+    #[cfg(feature = "cvec")]
+    fn install_own_cvec(&self, arch: &str) -> anyhow::Result<Option<rusting_strata::cvec::ActiveGuard>> {
+        if matches!(arch, "gemma4" | "glm5-next" | "deepseek41" | rusting_strata::hy4::ARCH) {
+            Ok(self.cvec_spec()?.map(rusting_strata::cvec::install_spec))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {
@@ -3012,6 +3028,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
+            #[cfg(feature = "cvec")]
+            let _cvec_own = engine.install_own_cvec(g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or(""))?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
@@ -3250,6 +3268,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
                     // After the context is final: the reserve is sized from the `--ctx` this run really uses.
                     engine.own_reserve(&g);
+                    #[cfg(feature = "cvec")]
+                    let _cvec_own = engine.install_own_cvec(arch)?;
                     let r = if arch == "deepseek41" {
                         bench_deepseek(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == "gemma4" {
@@ -3524,6 +3544,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_reserve(&g);
             engine.own_warn(&g);
             let (tpl, jinja) = template(&g, &engine)?;
+            #[cfg(feature = "cvec")]
+            let _cvec_own = engine.install_own_cvec(g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or(""))?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let input = if image.is_empty() { None } else {
@@ -6526,6 +6548,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    #[cfg(feature = "cvec")]
+    let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
@@ -6551,14 +6575,24 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
     #[cfg(feature = "cvec")]
     {
-        let meta = match &r { Runner::Gpu(g) => g.cvec_info(), _ => None };
+        let meta = match &r {
+            Runner::Gpu(g) => g.cvec_info(),
+            Runner::Cpu(m, _) => m.cvec_info(),
+            Runner::Own(_) => rusting_strata::cvec::active_info(),
+            _ => None,
+        };
         *s.cvec_meta.lock().unwrap() = meta;
     }
     if let Runner::Gpu(g) = &mut r {
         g.set_decode_only(true);
     }
     #[cfg(feature = "cvec")]
-    s.cvec_on.store(match &r { Runner::Gpu(g) => g.cvec_enabled(), _ => false }, Relaxed);
+    s.cvec_on.store(match &r {
+        Runner::Gpu(g) => g.cvec_enabled(),
+        Runner::Cpu(m, _) => m.cvec_enabled(),
+        Runner::Own(_) => rusting_strata::cvec::active_info().is_some() && rusting_strata::cvec::active_enabled(),
+        _ => false,
+    }, Relaxed);
     if r.expert_bytes_per_token() > 0 {
         rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }
@@ -6881,8 +6915,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 {
                     l.as_ref().and_then(|l| match &l.r {
                         Runner::Gpu(g) => g.cvec_info(),
-                        Runner::Slot(_) => s.cvec_meta.lock().unwrap().clone(),
-                        _ => None,
+                        Runner::Cpu(m, _) => m.cvec_info(),
+                        Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
                     }).map(|mut v| {
                         v["enabled"] = json!(s.cvec_on.load(Relaxed));
                         v
@@ -6910,8 +6944,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("GET", "/api/cvec") => {
             let info = l.as_ref().and_then(|l| match &l.r {
                 Runner::Gpu(g) => g.cvec_info(),
-                Runner::Slot(_) => s.cvec_meta.lock().unwrap().clone(),
-                _ => None,
+                Runner::Cpu(m, _) => m.cvec_info(),
+                Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
             })
             .map(|mut v| {
                 v["enabled"] = json!(s.cvec_on.load(Relaxed));
@@ -6945,6 +6979,42 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     say!("control vector: {}", if on { "on" } else { "off" });
                     send(&mut w, "200 OK", meta)
                 }
+                Runner::Cpu(m, _) => {
+                    let Some(mut meta) = m.cvec_info() else {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
+                    };
+                    let cur = s.cvec_on.load(Relaxed);
+                    let on = if let Some(b) = v["enabled"].as_bool() {
+                        b
+                    } else if v["toggle"].as_bool() == Some(true) {
+                        !cur
+                    } else {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
+                    };
+                    m.set_cvec_enabled(on);
+                    s.cvec_on.store(on, Relaxed);
+                    meta["enabled"] = json!(on);
+                    say!("control vector: {}", if on { "on" } else { "off" });
+                    send(&mut w, "200 OK", meta)
+                }
+                Runner::Own(_) => {
+                    let Some(mut meta) = s.cvec_meta.lock().unwrap().clone() else {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
+                    };
+                    let cur = s.cvec_on.load(Relaxed);
+                    let on = if let Some(b) = v["enabled"].as_bool() {
+                        b
+                    } else if v["toggle"].as_bool() == Some(true) {
+                        !cur
+                    } else {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
+                    };
+                    s.cvec_on.store(on, Relaxed);
+                    rusting_strata::cvec::set_active_enabled(on);
+                    meta["enabled"] = json!(on);
+                    say!("control vector: {}", if on { "on" } else { "off" });
+                    send(&mut w, "200 OK", meta)
+                }
                 Runner::Slot(_) => {
                     let Some(mut meta) = s.cvec_meta.lock().unwrap().clone() else {
                         return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
@@ -6962,7 +7032,6 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     say!("control vector (default for new requests): {}", if on { "on" } else { "off" });
                     send(&mut w, "200 OK", meta)
                 }
-                _ => send(&mut w, "400 Bad Request", json!({"error": {"message": "control vector is not supported for this model", "type": "invalid_request_error"}})),
             }
         }
         // Answered once the model has loaded (or failed to).
@@ -7159,6 +7228,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     if let Err(err) = g.set_cvec_enabled(want) {
                         return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                     }
+                }
+                Runner::Cpu(m, _) if m.cvec_info().is_some() => {
+                    let want = req.cvec.unwrap_or_else(|| s.cvec_on.load(Relaxed));
+                    m.set_cvec_enabled(want);
                 }
                 Runner::Slot(c) => {
                     c.cvec = req.cvec.unwrap_or_else(|| s.cvec_on.load(Relaxed));

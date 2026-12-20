@@ -10,6 +10,8 @@ use anyhow::{Context, bail, ensure};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How a control vector modifies each layer's residual stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +268,76 @@ impl CvecHost {
             summary,
         })
     }
+
+    pub fn info_json(&self, enabled: bool) -> serde_json::Value {
+        serde_json::json!({
+            "loaded": true,
+            "enabled": enabled,
+            "mode": match self.mode { CvecMode::Project => "project", CvecMode::Add => "add" },
+            "layers": [self.first, self.last],
+            "steered": self.steered.iter().filter(|&&b| b).count(),
+            "summary": self.summary,
+        })
+    }
+}
+
+struct ActiveOwn {
+    spec: CvecSpec,
+    host: Option<CvecHost>,
+}
+
+static ACTIVE_OWN: Mutex<Option<ActiveOwn>> = Mutex::new(None);
+static ACTIVE_OWN_ON: AtomicBool = AtomicBool::new(false);
+
+/// Guard that clears the scoped `OWN_ARCHS` control vector spec when dropped.
+pub struct ActiveGuard;
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = ACTIVE_OWN.lock() {
+            *g = None;
+        }
+        ACTIVE_OWN_ON.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Install a control vector spec for the next `OWN_ARCHS` model loaded in this scope.
+pub fn install_spec(spec: CvecSpec) -> ActiveGuard {
+    ACTIVE_OWN_ON.store(spec.default_on, Ordering::Relaxed);
+    *ACTIVE_OWN.lock().unwrap() = Some(ActiveOwn { spec, host: None });
+    ActiveGuard
+}
+
+/// Load the scoped `OWN_ARCHS` control vector if one was installed via `install_spec`.
+pub fn load_for_own(n_layer: usize, n_embd: usize, arch: &str) -> anyhow::Result<Option<CvecHost>> {
+    let spec = {
+        let g = ACTIVE_OWN.lock().unwrap();
+        let Some(active) = g.as_ref() else { return Ok(None) };
+        active.spec.clone()
+    };
+    let host = CvecHost::load(&spec, n_layer, n_embd, arch)?;
+    crate::say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
+    ACTIVE_OWN_ON.store(host.default_on, Ordering::Relaxed);
+    if let Some(active) = ACTIVE_OWN.lock().unwrap().as_mut() {
+        active.host = Some(host.clone());
+    }
+    Ok(Some(host))
+}
+
+/// Metadata JSON for the currently loaded `OWN_ARCHS` control vector, if any.
+pub fn active_info() -> Option<serde_json::Value> {
+    let g = ACTIVE_OWN.lock().unwrap();
+    g.as_ref()?.host.as_ref().map(|h| h.info_json(ACTIVE_OWN_ON.load(Ordering::Relaxed)))
+}
+
+/// Current default enabled flag for the active `OWN_ARCHS` control vector.
+pub fn active_enabled() -> bool {
+    ACTIVE_OWN_ON.load(Ordering::Relaxed)
+}
+
+/// Set the default enabled flag for the active `OWN_ARCHS` control vector.
+pub fn set_active_enabled(on: bool) {
+    ACTIVE_OWN_ON.store(on, Ordering::Relaxed);
 }
 
 /// Per-device GPU buffers and runtime toggle state for a loaded control vector.

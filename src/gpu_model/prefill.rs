@@ -1579,9 +1579,14 @@ impl GpuModel<'_> {
                 }
             }
             #[cfg(feature = "cvec")]
-            if let Some(cv) = &self.cvec && cv.covers(il) && ly.mhc.is_none() {
+            if let Some(cv) = &self.cvec && cv.covers(il) {
                 let (on_addr, on_stride) = cv.active_on(rows.is_some());
-                g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, c.hc_n.max(1), t, on_stride)?;
+                let (target, hc_streams) = match &ly.mhc {
+                    Some((mk, _, _)) if mk & 2 == 0 => (at(l.hg), c.mhc_streams),
+                    Some(_) => (x, 1),
+                    None => (x, c.hc_n.max(1)),
+                };
+                g.cvec_apply(target, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, hc_streams, t, on_stride)?;
             }
             pp.mark(&**g, pf_prof::MOE)?;
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;

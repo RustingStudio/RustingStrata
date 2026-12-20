@@ -2428,7 +2428,9 @@ impl<'a> GpuModel<'a> {
 
     #[cfg(feature = "cvec")]
     pub fn set_cvec(&mut self, host: &crate::cvec::CvecHost) -> anyhow::Result<()> {
-        anyhow::ensure!(self.m.cfg.mhc_streams == 0, "control vectors are not supported for mHC models");
+        for r in &mut self.rpc {
+            r.set_cvec(host)?;
+        }
         let mut p = Some(self);
         while let Some(q) = p {
             let rows_cap = q.bt.as_ref().map_or(step_rows_max(), |b| b.rows.max(step_rows_max()));
@@ -2443,6 +2445,11 @@ impl<'a> GpuModel<'a> {
 
     #[cfg(feature = "cvec")]
     pub fn set_cvec_enabled(&mut self, on: bool) -> anyhow::Result<()> {
+        if self.slot_cvec != on {
+            for r in &mut self.rpc {
+                r.set_cvec_enabled(on)?;
+            }
+        }
         let mut p = Some(self);
         while let Some(q) = p {
             q.slot_cvec = on;
@@ -4031,10 +4038,15 @@ impl<'a> GpuModel<'a> {
             }
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
             #[cfg(feature = "cvec")]
-            if let Some(cv) = &self.cvec && cv.covers(il) && l.mhc.is_none() {
+            if let Some(cv) = &self.cvec && cv.covers(il) {
                 if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
                 let (on_addr, on_stride) = cv.active_on(!self.rows.is_empty());
-                g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, c.hc_n.max(1), nt, on_stride)?;
+                let (target, hc_streams) = match &l.mhc {
+                    Some((mk, _, _)) if mk & 2 == 0 => (p("mr"), c.mhc_streams),
+                    Some(_) => (x, 1),
+                    None => (x, c.hc_n.max(1)),
+                };
+                g.cvec_apply(target, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, hc_streams, nt, on_stride)?;
             }
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
