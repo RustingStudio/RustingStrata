@@ -255,6 +255,42 @@ fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() 
 
 
 
+/// `idx_score` at NemoChonk's shape (4 heads of 128, keys on the f16 grid), which `nemo_select` runs on HIP, against f64
+/// sums of the same f32 inputs, for chunks of 64, 1 and 40 queries over 2100 and 9100 keys: each score within 1e-4 of the
+/// magnitude of its products. Only the scores up to each query's own position are defined.
+#[test]
+fn idx_score_matches_f64() {
+    for (bk, gpu) in common::backends_except(&["vulkan"]) { // Vulkan scores inside `nemo_select`
+        let g: &dyn Backend = &*gpu;
+        let (ih, d) = (4usize, 128usize);
+        let mut s = 113;
+        for (nt, nk) in [(64usize, 2100usize), (1, 2100), (40, 9100)] {
+            let p0 = nk - nt;
+            let (q, w) = (rand(nt * ih * d, &mut s, 1.0), rand(nt * ih, &mut s, 1.0));
+            let k: Vec<f32> = rand(nk * d, &mut s, 1.0).into_iter().map(r16).collect();
+            let (qb, wb, kb, sb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k), common::up(g, &vec![f32::NAN; nt * nk]));
+            g.idx_score(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+            let got: Vec<f32> = common::down(g, &sb);
+            let mut worst = 0f64;
+            for t in 0..nt {
+                for j in 0..=p0 + t {
+                    let (mut sum, mut mag) = (0f64, 0f64);
+                    for h in 0..ih {
+                        let pr = q[(t * ih + h) * d..][..d].iter().zip(&k[j * d..][..d]).map(|(a, b)| *a as f64 * *b as f64);
+                        let (dd, ab) = pr.fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
+                        sum += dd.max(0.0) * w[t * ih + h] as f64;
+                        mag += ab * (w[t * ih + h] as f64).abs();
+                    }
+                    assert!(got[t * nk + j].is_finite(), "{bk}: idx_score {nt} x {nk}: query {t} key {j} is {}", got[t * nk + j]);
+                    worst = worst.max((got[t * nk + j] as f64 - sum).abs() / mag.max(1e-9));
+                }
+            }
+            eprintln!("{bk}: {nt} x {nk}: worst score error {worst:e} of the products' magnitude");
+            assert!(worst < 1e-4, "{bk}: idx_score {nt} x {nk}: worst error {worst:e}");
+        }
+    }
+}
+
 /// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape) over f16 rows and per-query key lists
 /// of 40, 17, 1, 33, 16, 0 and 100 keys: the cooperative-matrix kernel (f16 Q and softmax weights; the wide f32
 /// kernel where the device refuses it); also 24 and 32 heads (3 and 4 a warp) on the wide f32 kernel.
