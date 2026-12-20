@@ -292,6 +292,10 @@ pub trait Backend: Send {
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Submit queued ops without waiting and return a backend completion token (`0` if unsupported).
+    fn kick_signal(&self) -> anyhow::Result<u64> { self.kick()?; Ok(0) }
+    /// Thread-safe waiter for tokens returned by `kick_signal` (for `moe_explicit_handoff` Vulkan sync).
+    fn signal_waiter(&self) -> Option<std::sync::Arc<dyn Fn(u64) -> anyhow::Result<()> + Send + Sync>> { None }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside
@@ -917,6 +921,9 @@ pub trait Backend: Send {
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
+
+    /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.
+    fn moe_explicit_handoff(&self) -> bool { false }
 
     /// Whether `lora_rows` runs here (CUDA); elsewhere the model adds the expert LoRA deltas on the host.
     fn has_lora_rows(&self) -> bool { false }
