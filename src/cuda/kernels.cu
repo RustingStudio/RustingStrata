@@ -5350,6 +5350,7 @@ extern "C" __global__ void hc_write(float* r, float* out, const float* inj, int 
 // Control vector on the residual stream (one block per (stream, token), 256 threads):
 //   mode == 0 (project): r <- r - s_l * (r . v_l) * v_l    (v_l unit, s_l = |d_l|)
 //   mode == 1 (add):     r <- r + v_l                      (v_l = d_l, s_l = 1)
+// on_stride == 0 broadcasts on[0]; on_stride == 1 reads on[t] (for --parallel batching).
 extern "C" __global__ void cvec_apply(
     float* __restrict__ R,
     const float* __restrict__ dir,
@@ -5358,11 +5359,12 @@ extern "C" __global__ void cvec_apply(
     int mode,
     int layer,
     int n,
-    int hc
+    int hc,
+    int on_stride
 ) {
     float s = s_l[layer];
-    if (*on == 0 || s == 0.0f) return;
     int c = blockIdx.x, t = blockIdx.y;
+    if (on[t * on_stride] == 0 || s == 0.0f) return;
     float* r = R + ((size_t)t * hc + c) * n;
     const float* v = dir + (size_t)layer * n;
     if (mode == 0) {

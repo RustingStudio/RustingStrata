@@ -263,6 +263,9 @@ pub struct GpuCvec {
     pub dir: Buf,
     pub s: Buf,
     pub on: Buf,
+    /// Per-row `on[t]` flags used by `--parallel` batched forwards (`step_rows` / `batch_rows`).
+    pub on_rows: Option<Buf>,
+    pub on_rows_cap: usize,
     pub steered: Vec<bool>,
     pub mode: i32,
     pub first: usize,
@@ -274,17 +277,31 @@ pub struct GpuCvec {
 
 impl GpuCvec {
     /// Allocate and upload control vector tables onto `gpu`.
+    /// `rows_cap`: capacity of the per-row `on[t]` buffer (0 to allocate lazily on first batched call).
     pub fn upload(gpu: &dyn Backend, host: &CvecHost) -> anyhow::Result<Self> {
+        Self::upload_with_rows(gpu, host, 0)
+    }
+
+    pub fn upload_with_rows(gpu: &dyn Backend, host: &CvecHost, rows_cap: usize) -> anyhow::Result<Self> {
         let dir = gpu.alloc(std::mem::size_of_val(host.dir.as_slice()))?;
         let s = gpu.alloc(std::mem::size_of_val(host.s.as_slice()))?;
         let on = gpu.alloc(std::mem::size_of::<i32>())?;
         gpu.put(&host.dir, &dir, 0)?;
         gpu.put(&host.s, &s, 0)?;
         gpu.put(&[i32::from(host.default_on)], &on, 0)?;
+        let on_rows = if rows_cap > 0 {
+            let b = gpu.alloc(rows_cap * std::mem::size_of::<i32>())?;
+            gpu.put(&vec![i32::from(host.default_on); rows_cap], &b, 0)?;
+            Some(b)
+        } else {
+            None
+        };
         Ok(GpuCvec {
             dir,
             s,
             on,
+            on_rows,
+            on_rows_cap: rows_cap,
             steered: host.steered.clone(),
             mode: host.mode as i32,
             first: host.first,
@@ -307,6 +324,28 @@ impl GpuCvec {
             self.enabled = on;
         }
         Ok(())
+    }
+
+    /// Upload per-row `on[t]` flags (`0` or `1`) for batched multi-slot forwards.
+    pub fn set_row_flags(&mut self, gpu: &dyn Backend, flags: &[i32]) -> anyhow::Result<()> {
+        if flags.is_empty() {
+            return Ok(());
+        }
+        if self.on_rows.is_none() || self.on_rows_cap < flags.len() {
+            let cap = flags.len().max(self.on_rows_cap.max(16));
+            self.on_rows = Some(gpu.alloc(cap * std::mem::size_of::<i32>())?);
+            self.on_rows_cap = cap;
+        }
+        gpu.put(flags, self.on_rows.as_ref().unwrap(), 0)
+    }
+
+    /// Returns `(on_ptr, on_stride)` for launching `cvec_apply`.
+    pub fn active_on(&self, use_rows: bool) -> (u64, i32) {
+        if use_rows && let Some(b) = &self.on_rows {
+            (b.addr(), 1)
+        } else {
+            (self.on.addr(), 0)
+        }
     }
 }
 

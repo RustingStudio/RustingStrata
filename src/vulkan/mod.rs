@@ -34,6 +34,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
     ("conv_seq", include_bytes!("spv/conv_seq.spv")),
     ("conv_state", include_bytes!("spv/conv_state.spv")),
+    #[cfg(feature = "cvec")]
+    ("cvec_apply", include_bytes!("spv/cvec_apply.spv")),
     ("deltanet", include_bytes!("spv/deltanet.spv")),
     ("dequant", include_bytes!("spv/dequant.spv")),
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
@@ -2215,6 +2217,10 @@ impl Backend for Vk {
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
+    }
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, r: u64, dir: u64, s: u64, on: u64, mode: i32, layer: i32, n: usize, hc: usize, nt: usize, on_stride: i32) -> anyhow::Result<()> {
+        self.run("cvec_apply", &[], [hc, nt, 1], &[&r, &dir, &s, &on, &(mode as u32), &(layer as u32), &(n as u32), &(hc as u32), &(on_stride as u32)])
     }
     fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("ple_gate", &[], [hc, nt, 1], &[&key, &query, &value, &gated, &(n as u32)])

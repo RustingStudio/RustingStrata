@@ -1580,7 +1580,8 @@ impl GpuModel<'_> {
             }
             #[cfg(feature = "cvec")]
             if let Some(cv) = &self.cvec && cv.covers(il) && ly.mhc.is_none() {
-                g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), cv.on.addr(), cv.mode, il as i32, ne, c.hc_n.max(1), t)?;
+                let (on_addr, on_stride) = cv.active_on(rows.is_some());
+                g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, c.hc_n.max(1), t, on_stride)?;
             }
             pp.mark(&**g, pf_prof::MOE)?;
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
@@ -1714,11 +1715,14 @@ impl GpuModel<'_> {
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
         // Recurrent layers or experts: the layers of `prefill_chunk` in rows mode (`Batch::dense` is the forward below).
         if self.bt.as_ref().is_some_and(|b| !b.dense) {
-            let bt = self.bt.as_ref().unwrap();
-            anyhow::ensure!((1..=bt.rows).contains(&t) && heads.len() <= bt.cap && self.rope_offset == 0, "step_batch: {t} rows, {} answers", heads.len());
+            let (bt_rows, bt_cap) = { let bt = self.bt.as_ref().unwrap(); (bt.rows, bt.cap) };
+            anyhow::ensure!((1..=bt_rows).contains(&t) && heads.len() <= bt_cap && self.rope_offset == 0, "step_batch: {t} rows, {} answers", heads.len());
             if pos.iter().any(|&p| p >= self.ctx) { anyhow::bail!("context full ({} tokens; raise --ctx)", self.ctx); }
             // Every part of a --device split holds the positions and the cache table of its own layers.
-            for q in self.parts() {
+            #[cfg(feature = "cvec")]
+            let cvec_flags: Vec<i32> = rows.iter().map(|&(sl, ..)| i32::from(self.slot_cvec_state(sl))).collect();
+            let mut qp = Some(&mut *self);
+            while let Some(q) = qp {
                 let (g, bt) = (&q.gpu, q.bt.as_ref().unwrap());
                 g.put(&pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(), &bt.step, 0)?;
                 let mut table = vec![0u64; q.layers.len() * 2 * bt.rows];
@@ -1727,11 +1731,21 @@ impl GpuModel<'_> {
                     for (r, &(sl, ..)) in rows.iter().enumerate() { table[(i * bt.rows + r) * 2..][..2].copy_from_slice(&[a[sl].addr(), b[sl].addr()]); }
                 }
                 g.put(&table, &bt.kvt, 0)?;
+                #[cfg(feature = "cvec")]
+                if let Some(cv) = q.cvec.as_mut() {
+                    cv.set_row_flags(&*q.gpu, &cvec_flags)?;
+                }
+                qp = q.next.as_deref_mut();
             }
             let splits = (pos.iter().max().unwrap() + 1).div_ceil(256).clamp(1, crate::backend::ATT_SPLITS);
-            anyhow::ensure!(t * splits <= bt.cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
+            anyhow::ensure!(t * splits <= bt_cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
             let (toks, slots): (Vec<u32>, Vec<usize>) = rows.iter().map(|r| (r.1, r.0)).unzip();
             self.prefill_chunk(&toks, None, Some((&slots, splits)))?;
+        }
+        #[cfg(feature = "cvec")]
+        if self.bt.as_ref().is_some_and(|b| b.dense) && self.cvec.is_some() {
+            let flags: Vec<i32> = rows.iter().map(|&(sl, ..)| i32::from(self.slot_cvec_state(sl))).collect();
+            self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)?;
         }
         let res = {
             // The logits come from the last part of a --device split (only a model with recurrent layers or experts
@@ -1780,6 +1794,11 @@ impl GpuModel<'_> {
                 g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
                 g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
                 g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | BATCHED)?;
+                #[cfg(feature = "cvec")]
+                if let Some(cv) = &self.cvec && cv.covers(self.first + i) {
+                    let (on_addr, on_stride) = cv.active_on(true);
+                    g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, (self.first + i) as i32, ne, 1, t, on_stride)?;
+                }
                 g.kick()?;
             }
             }

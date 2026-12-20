@@ -804,6 +804,8 @@ fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, 
 #[derive(Default)]
 struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
              saved_cvec: bool, sys_cvec: bool,
+             #[cfg(feature = "cvec")]
+             cvec_on: bool,
              ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
 /// See `GpuModel::sys`.
@@ -887,6 +889,8 @@ pub struct GpuModel<'a> {
     sys_owner: u64,
     saved_cvec: bool,
     sys_cvec: bool,
+    #[cfg(feature = "cvec")]
+    slot_cvec: bool,
     #[cfg(feature = "cvec")]
     cvec: Option<crate::cvec::GpuCvec>,
     /// Host memory for `parked`, in bytes (0 = keep none).
@@ -2030,7 +2034,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2340,12 +2344,18 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
         std::mem::swap(&mut self.saved_cvec, &mut q.saved_cvec);
         std::mem::swap(&mut self.sys_cvec, &mut q.sys_cvec);
+        #[cfg(feature = "cvec")]
+        std::mem::swap(&mut self.slot_cvec, &mut q.cvec_on);
         std::mem::swap(&mut self.reply_kept, &mut q.reply_kept);
         std::mem::swap(&mut self.ple_prev, &mut q.ple_prev);
         std::mem::swap(&mut self.saved_ple_prev, &mut q.saved_ple_prev);
         std::mem::swap(&mut self.ple_undo, &mut q.ple_undo);
         self.seqs[self.cur] = q;
         self.cur = s;
+        #[cfg(feature = "cvec")]
+        if let Some(cv) = self.cvec.as_mut() {
+            let _ = cv.set_enabled(&*self.gpu, self.slot_cvec);
+        }
     }
 
     /// Whether slot `s` holds an image prompt (its RoPE positions are offset from its KV rows) or a sliding K/V window
@@ -2377,16 +2387,42 @@ impl<'a> GpuModel<'a> {
 
     pub fn cvec_enabled(&self) -> bool {
         #[cfg(feature = "cvec")]
-        { self.cvec.as_ref().is_some_and(|c| c.enabled) }
+        { self.cvec.is_some() && self.slot_cvec }
         #[cfg(not(feature = "cvec"))]
         { false }
+    }
+
+    pub fn slot_cvec_state(&self, s: usize) -> bool {
+        #[cfg(feature = "cvec")]
+        { if s == self.cur { self.slot_cvec } else { self.seqs[s].cvec_on } }
+        #[cfg(not(feature = "cvec"))]
+        { let _ = s; false }
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_slot_cvec(&mut self, s: usize, on: bool) {
+        let mut p = Some(self);
+        while let Some(q) = p {
+            if s == q.cur {
+                q.slot_cvec = on;
+                if let Some(cv) = q.cvec.as_mut() {
+                    let _ = cv.set_enabled(&*q.gpu, on);
+                }
+            } else {
+                q.seqs[s].cvec_on = on;
+            }
+            p = q.next.as_deref_mut();
+        }
     }
 
     #[cfg(feature = "cvec")]
     pub fn set_cvec(&mut self, host: &crate::cvec::CvecHost) -> anyhow::Result<()> {
         let mut p = Some(self);
         while let Some(q) = p {
-            q.cvec = Some(crate::cvec::GpuCvec::upload(&*q.gpu, host)?);
+            let rows_cap = q.bt.as_ref().map_or(step_rows_max(), |b| b.rows.max(step_rows_max()));
+            q.cvec = Some(crate::cvec::GpuCvec::upload_with_rows(&*q.gpu, host, rows_cap)?);
+            q.slot_cvec = host.default_on;
+            for seq in &mut q.seqs { seq.cvec_on = host.default_on; }
             q.gpu.graph_clear()?;
             p = q.next.as_deref_mut();
         }
@@ -2397,6 +2433,7 @@ impl<'a> GpuModel<'a> {
     pub fn set_cvec_enabled(&mut self, on: bool) -> anyhow::Result<()> {
         let mut p = Some(self);
         while let Some(q) = p {
+            q.slot_cvec = on;
             if let Some(cv) = q.cvec.as_mut() {
                 cv.set_enabled(&*q.gpu, on)?;
             }
@@ -2647,6 +2684,11 @@ impl<'a> GpuModel<'a> {
     /// is graphed by its slots and attention regimes; the last part's is left running.
     fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize]) -> anyhow::Result<()> {
         let nt = rows.len();
+        #[cfg(feature = "cvec")]
+        if self.cvec.is_some() {
+            let flags: Vec<i32> = rows.iter().map(|&(s, ..)| i32::from(self.slot_cvec_state(s))).collect();
+            self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)?;
+        }
         let seq = self.begin_seq();
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32, seq as i32]).collect::<Vec<_>>(), &self.step_buf, 0)?;
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32 + self.rope_offset, seq as i32]).collect::<Vec<_>>(), &self.rope_buf, 0)?;
@@ -3966,7 +4008,8 @@ impl<'a> GpuModel<'a> {
             #[cfg(feature = "cvec")]
             if let Some(cv) = &self.cvec && cv.covers(il) && l.mhc.is_none() {
                 if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
-                g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), cv.on.addr(), cv.mode, il as i32, ne, c.hc_n.max(1), nt)?;
+                let (on_addr, on_stride) = cv.active_on(!self.rows.is_empty());
+                g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, c.hc_n.max(1), nt, on_stride)?;
             }
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {

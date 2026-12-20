@@ -911,8 +911,9 @@ pub trait Backend: Send {
     /// Stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc), for t < nt; `clear`: zero out afterwards.
     fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// Apply a loaded control vector to `nt` tokens of `hc` residual streams (`r`).
+    /// `on_stride == 0` broadcasts `on[0]`; `on_stride == 1` reads `on[t]` per token row.
     #[cfg(feature = "cvec")]
-    fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
+    fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize, _on_stride: i32) -> anyhow::Result<()> {
         anyhow::bail!("{}: control vector not implemented", self.name())
     }
     /// PLE gate (see `Model::ple`): key and query rows of hc * n per token, value rows of n.

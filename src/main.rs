@@ -1186,7 +1186,6 @@ impl Engine {
         if !self.rpc.is_empty() { self.cache_ram = 0; }
         #[cfg(feature = "cvec")]
         if let Some(spec) = self.cvec_spec()? {
-            anyhow::ensure!(self.parallel <= 1, "--control-vector does not work with --parallel > 1");
             anyhow::ensure!(self.rpc.is_empty(), "--control-vector does not work with --rpc");
             let host = rusting_strata::cvec::CvecHost::load(&spec, m.cfg.n_layer, m.cfg.n_embd, &m.cfg.arch)?;
             say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
@@ -4072,7 +4071,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
-                slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), routed, base: engine.clone() };
+                slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
             // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
@@ -5821,6 +5820,9 @@ struct Serving {
     /// Current default runtime state for loaded control vector (`POST /api/cvec` updates it).
     #[cfg(feature = "cvec")]
     cvec_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Last loaded control vector metadata (for `GET /api/cvec` and `/api/models` under `--parallel > 1`).
+    #[cfg(feature = "cvec")]
+    cvec_meta: std::sync::Mutex<Option<serde_json::Value>>,
 }
 
 /// A complete request from the queue, with its key's place when `--max-per-key` counts it (freed once answered).
@@ -5968,9 +5970,9 @@ fn gguf_file(p: &Path) -> anyhow::Result<()> {
 enum Job {
     /// `prefill_cached` in a free slot; answers the logits, the tokens reused, the slot and when the prefill began.
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
-    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, #[cfg(feature = "cvec")] cvec: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// `prefill_image_with` in a free slot, answered as `Chat`.
-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, #[cfg(feature = "cvec")] cvec: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
     /// The request is done with its slot.
@@ -6003,16 +6005,18 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
 /// the chat, after that wait.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant> }
+struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, #[cfg(feature = "cvec")] cvec: bool, conn: Option<TcpStream>, started: Option<Instant> }
 
 impl Client {
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
-        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
+        #[cfg(feature = "cvec")] let cvec = self.cvec;
+        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, gone, back })
     }
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
-        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, gone, back })
+        #[cfg(feature = "cvec")] let cvec = self.cvec;
+        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, #[cfg(feature = "cvec")] cvec, gone, back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -6172,7 +6176,7 @@ impl Serving {
                             let (tx, tok, tpl, jinja, name, target, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, jinja, name, target };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None }), tok, tpl, jinja, name, target };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -6220,22 +6224,30 @@ impl Serving {
                 // recently used slot outright sent every turn of a conversation that holds an image to another slot
                 // than the one with its state: with several slots each turn prefilled from a stale or foreign state.
                 if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. })) {
-                    let Job::Image { p, hashes, keep, owner, .. } = &s.chats[j] else { unreachable!() };
+                    let Job::Image { p, hashes, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = &s.chats[j] else { unreachable!() };
                     let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len() - 1) } else { 0 };
                     let keys = p.cache_keys(hashes);
                     let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
                         let (sv, o) = g.slot_saved(i);
-                        (if o == *owner && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                        #[cfg(feature = "cvec")]
+                        let cv_ok = g.slot_cvec_state(i) == *cvec;
+                        #[cfg(not(feature = "cvec"))]
+                        let cv_ok = true;
+                        (if o == *owner && cv_ok && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
                     });
                     if let Some(sl) = pick { adm.push((sl, s.chats.remove(j).unwrap())); }
                 }
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
                     let Some(j) = s.next_chat() else { break };
                     if !adm.is_empty() && !(fits(&s.chats[j]) && fits(&adm[0].1)) { break; }
-                    let Job::Chat { ids, keep, owner, .. } = &s.chats[j] else { break };
+                    let Job::Chat { ids, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = &s.chats[j] else { break };
                     let Some(sl) = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
                         let (sv, o) = g.slot_saved(i);
-                        (if o == *owner && ids[..*keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                        #[cfg(feature = "cvec")]
+                        let cv_ok = g.slot_cvec_state(i) == *cvec;
+                        #[cfg(not(feature = "cvec"))]
+                        let cv_ok = true;
+                        (if o == *owner && cv_ok && ids[..*keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // Held while the rest are chosen, so that `next_chat` counts it against its key.
                     (s.held[sl], s.who[sl]) = (true, *owner);
@@ -6274,7 +6286,9 @@ impl Serving {
                         };
                         if adm.len() > 1 {
                             let list: Vec<_> = adm.iter().map(|(sl, c)| {
-                                let Job::Chat { ids, sys, keep, owner, .. } = c else { unreachable!() };
+                                let Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = c else { unreachable!() };
+                                #[cfg(feature = "cvec")]
+                                g.set_slot_cvec(*sl, *cvec);
                                 (*sl, *owner, &ids[..], *sys, *keep)
                             }).collect();
                             match g.prefill_slots(&list, &mut between) {
@@ -6283,14 +6297,18 @@ impl Serving {
                             }
                         } else {
                             match &adm[0] {
-                                (sl, Job::Chat { ids, sys, keep, owner, .. }) => {
+                                (sl, Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
+                                    #[cfg(feature = "cvec")]
+                                    g.set_slot_cvec(*sl, *cvec);
                                     vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
                                 }
-                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
+                                    #[cfg(feature = "cvec")]
+                                    g.set_slot_cvec(*sl, *cvec);
                                     vec![g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)]
                                 }
                                 _ => unreachable!(),
@@ -6527,6 +6545,11 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         engine.text_runner(&m, model)?
     };
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
+    #[cfg(feature = "cvec")]
+    {
+        let meta = match &r { Runner::Gpu(g) => g.cvec_info(), _ => None };
+        *s.cvec_meta.lock().unwrap() = meta;
+    }
     if let Runner::Gpu(g) = &mut r {
         g.set_decode_only(true);
         #[cfg(feature = "cvec")]
@@ -6851,7 +6874,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             let cvec_opt: Option<serde_json::Value> = {
                 #[cfg(feature = "cvec")]
-                { l.as_ref().and_then(|l| match &l.r { Runner::Gpu(g) => g.cvec_info(), _ => None }) }
+                {
+                    l.as_ref().and_then(|l| match &l.r {
+                        Runner::Gpu(g) => g.cvec_info(),
+                        Runner::Slot(_) => s.cvec_meta.lock().unwrap().clone().map(|mut v| {
+                            v["enabled"] = json!(s.cvec_on.load(Relaxed));
+                            v
+                        }),
+                        _ => None,
+                    })
+                }
                 #[cfg(not(feature = "cvec"))]
                 { None }
             };
@@ -6872,31 +6904,59 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         }
         #[cfg(feature = "cvec")]
         ("GET", "/api/cvec") => {
-            let info = l.as_ref().and_then(|l| match &l.r { Runner::Gpu(g) => g.cvec_info(), _ => None })
-                .unwrap_or_else(|| json!({"loaded": false, "enabled": false}));
+            let info = l.as_ref().and_then(|l| match &l.r {
+                Runner::Gpu(g) => g.cvec_info(),
+                Runner::Slot(_) => s.cvec_meta.lock().unwrap().clone().map(|mut v| {
+                    v["enabled"] = json!(s.cvec_on.load(Relaxed));
+                    v
+                }),
+                _ => None,
+            })
+            .unwrap_or_else(|| json!({"loaded": false, "enabled": false}));
             send(&mut w, "200 OK", info)
         }
         #[cfg(feature = "cvec")]
         ("POST", "/api/cvec") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
-            let Runner::Gpu(g) = &mut l.r else { return send(&mut w, "400 Bad Request", json!({"error": {"message": "control vector is not supported for this model", "type": "invalid_request_error"}})) };
-            if g.cvec_info().is_none() {
-                return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
-            }
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            let on = if let Some(b) = v["enabled"].as_bool() {
-                b
-            } else if v["toggle"].as_bool() == Some(true) {
-                !g.cvec_enabled()
-            } else {
-                return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
-            };
-            if let Err(err) = g.set_cvec_enabled(on) {
-                return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+            match &mut l.r {
+                Runner::Gpu(g) => {
+                    if g.cvec_info().is_none() {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
+                    }
+                    let on = if let Some(b) = v["enabled"].as_bool() {
+                        b
+                    } else if v["toggle"].as_bool() == Some(true) {
+                        !g.cvec_enabled()
+                    } else {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
+                    };
+                    if let Err(err) = g.set_cvec_enabled(on) {
+                        return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+                    }
+                    s.cvec_on.store(on, Relaxed);
+                    say!("control vector: {}", if on { "on" } else { "off" });
+                    send(&mut w, "200 OK", g.cvec_info().unwrap())
+                }
+                Runner::Slot(_) => {
+                    let Some(mut meta) = s.cvec_meta.lock().unwrap().clone() else {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
+                    };
+                    let cur = s.cvec_on.load(Relaxed);
+                    let on = if let Some(b) = v["enabled"].as_bool() {
+                        b
+                    } else if v["toggle"].as_bool() == Some(true) {
+                        !cur
+                    } else {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
+                    };
+                    s.cvec_on.store(on, Relaxed);
+                    meta["enabled"] = json!(on);
+                    say!("control vector (default for new requests): {}", if on { "on" } else { "off" });
+                    send(&mut w, "200 OK", meta)
+                }
+                _ => send(&mut w, "400 Bad Request", json!({"error": {"message": "control vector is not supported for this model", "type": "invalid_request_error"}})),
             }
-            s.cvec_on.store(on, Relaxed);
-            say!("control vector: {}", if on { "on" } else { "off" });
-            send(&mut w, "200 OK", g.cvec_info().unwrap())
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {
@@ -7086,11 +7146,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if e.force_sampling { req.drop_sampling(); }
             else if let Some(r) = l.target.route(&s.routed) { req.drop_sampling_of(&r.forced); }
             #[cfg(feature = "cvec")]
-            if let Runner::Gpu(g) = r && g.cvec_info().is_some() {
-                let want = req.cvec.unwrap_or_else(|| s.cvec_on.load(Relaxed));
-                if let Err(err) = g.set_cvec_enabled(want) {
-                    return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+            match r {
+                Runner::Gpu(g) if g.cvec_info().is_some() => {
+                    let want = req.cvec.unwrap_or_else(|| s.cvec_on.load(Relaxed));
+                    if let Err(err) = g.set_cvec_enabled(want) {
+                        return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+                    }
                 }
+                Runner::Slot(c) => {
+                    c.cvec = req.cvec.unwrap_or_else(|| s.cvec_on.load(Relaxed));
+                }
+                _ => {}
             }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
