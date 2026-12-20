@@ -1129,6 +1129,18 @@ mod avx2 {
         }
     }
 
+    // Zen and Zen 2 advertise BMI2 but implement PDEP in microcode. Release
+    // binaries target x86-64-v3, so a compile-time BMI2 check alone misses them.
+    #[cfg(target_feature = "bmi2")]
+    fn fast_pdep() -> bool {
+        static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FAST.get_or_init(|| {
+            let id = __cpuid(0);
+            let amd = [id.ebx, id.edx, id.ecx].map(u32::to_le_bytes) == [*b"Auth", *b"enti", *b"cAMD"];
+            !amd || (__cpuid(1).eax >> 20) & 0xff >= 10 // family 19h and newer
+        })
+    }
+
     /// Unpack all 8 signed IQ4_XS sub-block scales (`ls - 32` in `-32..=31`) as `[i16; 8]`,
     /// allowing `vpbroadcastw ymm, m16` on load ports 2/3 (zero Port-5 shuffle pressure).
     #[inline(always)]
@@ -1136,13 +1148,14 @@ mod avx2 {
         let sl = u32::from_le_bytes(b[4..8].try_into().unwrap());
         let sh = u16::from_le_bytes([b[2], b[3]]);
         #[cfg(target_feature = "bmi2")]
-        let sc8 = {
+        let use_pdep = fast_pdep();
+        #[cfg(not(target_feature = "bmi2"))]
+        let use_pdep = false;
+        let sc8 = if use_pdep {
             let lo = _pdep_u64(sl as u64, 0x0F0F_0F0F_0F0F_0F0F);
             let hi = _pdep_u64(sh as u64, 0x3030_3030_3030_3030);
             _mm_cvtsi64_si128((lo | hi) as i64)
-        };
-        #[cfg(not(target_feature = "bmi2"))]
-        let sc8 = {
+        } else {
             let mut tmp = [0u8; 8];
             for ib in 0..8 {
                 tmp[ib] = (((sl >> (4 * ib)) & 0xF) | (((sh as u32 >> (2 * ib)) & 3) << 4)) as u8;
