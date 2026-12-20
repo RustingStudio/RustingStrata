@@ -1890,7 +1890,7 @@ pub(crate) mod tests {
         let nl = m.cfg.n_layer;
         ExpertCache { pools, specs: vec![], margin: 0, full: (0, 0), layers: ls, n_expert: n, evict: None,
             counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], steady: 1.0, profile: None,
-            recorded: false, swaps: 0, mapped: false, arena: true, addressing: ExpertAddressing::Contiguous, poisoned: false,
+            recorded: false, swaps: 0, mapped: false, mapped_ranges: vec![], arena: true, addressing: ExpertAddressing::Contiguous, poisoned: false,
             weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default() }
     }
 
