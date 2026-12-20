@@ -883,6 +883,14 @@ impl Template {
         Ok(Some(s[..end].to_string()))
     }
 
+    /// Prompt for generation, continuing the last assistant message when it is a prefill.
+    pub fn generation_prompt(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> anyhow::Result<(bool, String)> {
+        match self.prompt_open(j, msgs, tools, think, preserve)? {
+            Some(p) => Ok((true, p)),
+            None => Ok((false, self.prompt(j, msgs, tools, think, preserve, true)?)),
+        }
+    }
+
     /// The text that starts a tool call in a reply.
     pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
 

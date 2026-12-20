@@ -405,8 +405,8 @@ flags work with the Qwen-family models only.
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
-  again and prefills its whole prompt. Meanwhile the model stays in `/v1/models`, and `/health` answers `200 {"status":
-  "ok", "unloaded": true}`.
+  again and prefills its whole prompt. Meanwhile the model stays in `/v1/models` with its last effective context
+  limit. `/health` reports the same limit in `max_context` and answers `200` with `"unloaded": true`.
 - `--cors-origin http://127.0.0.1:9999` answers a preflight `OPTIONS` with `204` before the key check. Set `--api-key`
   with it: without a key any page the browser opens may use the server.
 
@@ -575,7 +575,9 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   soon as the model writes it. Models with `<function=..>` calls (Qwen3.5, Qwen3.6, Qwen3 Coder) also stream a string
   argument as it is written. Other formats and the Messages API send the arguments when the call is complete.
 - Each reply carries `usage` and llama-server's `timings` block: `prompt_n`, `prompt_ms`, `prompt_per_second`,
-  `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`. llama-swap shows the speeds from it.
+  `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`, and `draft_n` and `draft_n_accepted` when the
+  reply proposed speculative drafts (drafted and accepted tokens, under the names llama-server uses). llama-swap
+  shows the speeds and the draft acceptance from it.
 - A streamed reply sends its response head before the prompt runs. While the prompt runs, and while a tool call is
   held back, it sends the SSE comment `: keep-alive` every 15 s.
 
@@ -718,6 +720,8 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
+| `STRATA_PLE_RANDOM=0` | Keeps the old rule for the n-gram table: `MADV_RANDOM` only when the model does not fit in RAM. By default the table always gets it (not with `STRATA_PRELOAD_PLE`), because each row fault read a read-ahead window and pushed the prompt's rows out of the page cache. |
+| `STRATA_PLE_AHEAD=0` | Does not read the n-gram table rows of a whole prompt ahead of its prefill chunks. By default a background thread pulls them into the page cache while the chunks run. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |

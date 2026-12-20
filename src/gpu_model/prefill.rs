@@ -284,6 +284,17 @@ impl GpuModel<'_> {
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
+        // The n-gram (PLE) table is not preloaded, so each prompt reads its rows from the drive. Queue the whole
+        // prompt's rows on a `Prefetch` thread, `PLE_AHEAD_BATCH` tokens a batch in order, so they arrive while the chunks run
+        // instead of one page fault per row at the start of each chunk. STRATA_PLE_AHEAD=0 turns it off.
+        let ple_pre = (self.ple_ring.is_some() && std::env::var("STRATA_PLE_AHEAD").map_or(true, |v| v != "0")).then(|| {
+            let pre = crate::weights::Prefetch::start();
+            for rs in self.m.ple_page_batches(self.ple_prev, tokens) {
+                if rs.is_empty() { break; }
+                pre.send(rs);
+            }
+            pre
+        });
         if self.pipe_ok(every, nchunks) {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
@@ -295,6 +306,7 @@ impl GpuModel<'_> {
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
             }
         }
+        drop(ple_pre);
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
         let s = self.tail();
@@ -520,6 +532,7 @@ impl GpuModel<'_> {
         self.reset_shortlist();
         self.note_short_tokens(tokens);
         let reused = self.cache_begin(tokens, keep)?;
+        crate::term::reused(reused);
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
             self.stash(&tokens[..sys])?;
@@ -1195,6 +1208,7 @@ impl GpuModel<'_> {
                         }
                         None => (0, 0),
                     };
+                    pp.mark(&**g, pf_prof::MOE_SHARED)?;
                     probe(&mut tr, "router", &pf.slab, at(l.rl), c.n_expert, t)?;
                     probe(&mut tr, "weights", &pf.slab, at(l.wts), k, t)?;
                     let ids = g.get::<i32>(&pf.ints, 0, t * k)?;
@@ -1407,19 +1421,23 @@ impl GpuModel<'_> {
                             sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
                         }
                         let mut gate_flags = MOE_GATE_X;
+                        pp.mark(&**g, pf_prof::MOE_SETUP)?;
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
                             g.beside(&mut || {
                                 if gu[0].1 > 0 {
                                     g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
+                                    pp.mark(&**g, pf_prof::MOE_GATE)?;
                                     gate_flags |= SAME_X;
                                     g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(gu[1].0), &tiles[2 * gu[1].0..2 * (gu[1].0 + gu[1].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | gate_flags)?;
+                                    pp.mark(&**g, pf_prof::MOE_UP)?;
                                 }
                                 for &((s0, n0), lo, hi) in downs {
                                     let ge = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
                                     if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
                                     g.gemm_grouped(md.ty, md.rows, md.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
                                 }
-                                if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; } }
+                                if !downs.is_empty() { pp.mark(&**g, pf_prof::MOE_DOWN)?; }
+                                if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; pp.mark(&**g, pf_prof::MOE_COPY)?; } }
                                 Ok(())
                             })?;
                         }
@@ -1445,6 +1463,7 @@ impl GpuModel<'_> {
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
                     if let Some(s) = shared { g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?; }
+                    pp.mark(&**g, pf_prof::MOE_SHARED_DOWN)?;
                     // Expert rows are slots (token, j) sorted by expert, not tokens.
                     probe(&mut tr, "experts_gate_up", &pf.slab, at(l.ge), c.n_ff_exp, t * k)?;
                     probe(&mut tr, "experts_down", &pf.slab, at(l.ye), ne, t * k)?;

@@ -18,7 +18,9 @@ fn gpu_forward_matches_cpu_reference() {
 
     for (margin, (bk, gpu)) in [usize::MAX / 2, 512 << 20].into_iter().flat_map(|mg| common::backends().into_iter().map(move |b| (mg, b))) {
         eprintln!("backend {bk}, margin {margin}");
+        let explicit = gpu.moe_explicit_handoff() && m.cfg.is_moe();
         let mut gm = GpuModel::load(&m, gpu, 256, 0, margin, 0).unwrap();
+        let fast = gm.expert_fast_path();
         let t0 = std::time::Instant::now();
         for (i, (&t, w)) in ids.iter().zip(&want).enumerate() {
             let got = gm.step(t).unwrap();
@@ -30,6 +32,11 @@ fn gpu_forward_matches_cpu_reference() {
             let (ga, wa) = (ops::argmax(&got), ops::argmax(w));
             assert!(ga == wa || w[ga] >= w[wa] - 2.0 * diff, "pos {i}: argmax {ga} vs CPU {wa} too far in CPU logits");
             assert!(diff <= tol * range, "pos {i}: {diff} vs range {range}");
+        }
+        if explicit {
+            assert_eq!(gm.mailbox_writes.get() == 0, fast, "resident experts bypass the mailbox");
+            assert_eq!(gm.mailbox_reads.get() == 0, fast, "partial placement consumes the routes");
+            if fast { assert_eq!(gm.misses, 0); }
         }
         eprintln!("{} tokens in {:?} (CPU {:?}), expert hits {} misses {}", ids.len(), t0.elapsed(), gm.cpu_time, gm.hits, gm.misses);
     }

@@ -1070,6 +1070,11 @@ thread_local! {
 /// Nothing when the model fits in RAM (`fits_ram`).
 pub fn random_access(b: &[u8]) {
     if fits_ram() { return; }
+    random_access_always(b)
+}
+
+/// `random_access` whether or not the model fits in RAM (a table `fits_ram` does not count).
+pub fn random_access_always(b: &[u8]) {
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, 1); }
 }

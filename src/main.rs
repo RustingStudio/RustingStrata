@@ -539,7 +539,7 @@ impl Runner<'_> {
         let (logits, reused) = match self {
             Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
-            _ => { self.reset()?; (self.prefill(&ids)?, 0) }
+            _ => { self.reset()?; term::reused(0); (self.prefill(&ids)?, 0) }
         };
         live.prefill_cached(reused);
         detail!("prompt cache: {reused} of {} tokens reused, history {keep}", ids.len());
@@ -3904,7 +3904,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Next::Load(p, w) => { *s.asleep.lock().unwrap() = None; (p, Some(w)) }
                         Next::Wake(p) => (p, None),
                         Next::Unload(w) => {
-                            let model = s.asleep.lock().unwrap().as_ref().map(|t| s.name(t));
+                            let model = s.asleep.lock().unwrap().as_ref().map(|(t, _)| s.name(t));
                             send_unload_reply(w, model.as_deref());
                             continue;
                         }
@@ -3976,18 +3976,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     None => serve_model(&target, engine.clone(), &s, &mut w),
                 });
                 match run {
-                    Ok(Next::Load(p, w)) => next = Some((p, Some(w))),
+                    Ok((Next::Load(p, w), _)) => next = Some((p, Some(w))),
                     // A chat request named another model. This one comes back with the next chat if that load fails.
-                    Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(target); next = Some((q, None)); }
+                    Ok((Next::Wake(q), ctx)) => { *s.asleep.lock().unwrap() = Some((target, ctx)); next = Some((q, None)); }
                     // `--auto-unload`: `serve_model` has freed the model. Its name stays in the model list, as a chat
                     // loads it again.
-                    Ok(Next::Idle) => {
+                    Ok((Next::Idle, ctx)) => {
                         say!("unloaded {} after {} s without a chat request", p.display(), s.idle.lock().unwrap().map_or(0, |d| d.as_secs()));
-                        s.sleep(target, engine.ctx);
+                        s.sleep(target, ctx);
                     }
-                    Ok(Next::Unload(w)) => {
+                    Ok((Next::Unload(w), ctx)) => {
                         let name = s.name(&target);
-                        s.sleep(target, engine.ctx);
+                        s.sleep(target, ctx);
                         say!("unloaded {name} on request");
                         send_unload_reply(w, Some(&name));
                     }
@@ -4002,7 +4002,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(p)), "type": "server_error"}}).to_string();
                         let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         let back = s.asleep.lock().unwrap().take();
-                        match back { Some(a) => s.sleep(a, engine.ctx), None => s.stats.lock().unwrap().unload(None) }
+                        match back { Some((a, ctx)) => s.sleep(a, ctx), None => s.stats.lock().unwrap().unload(None) }
                     }
                     Err(e) if w.is_none() => return Err(e),
                     Err(e) => {
@@ -5621,9 +5621,9 @@ struct Serving {
     opts: std::sync::Mutex<serde_json::Value>,
     /// `--auto-unload` (or the page's load option): the model is freed after this long without a chat request.
     idle: std::sync::Mutex<Option<Duration>>,
-    /// The model `--auto-unload` freed (while another loads for a chat request: the model to go back to if that load
-    /// fails), and the chat request that waits for a load (answered once the model has loaded).
-    asleep: std::sync::Mutex<Option<ModelTarget>>,
+    /// The model to reload, or to go back to if another load fails, and its effective context limit.
+    asleep: std::sync::Mutex<Option<(ModelTarget, usize)>>,
+    /// The chat request waiting for a model to load.
     parked: std::sync::Mutex<Option<Queued>>,
     /// `--slot-save-path`.
     slot_dir: Option<PathBuf>,
@@ -5680,7 +5680,9 @@ impl Serving {
             };
             let chat = self.wants_model(&q);
             // The model the request names, else the one `--auto-unload` freed.
-            if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| &l.target)).or_else(|| self.asleep.lock().unwrap().clone().filter(|_| l.is_none())) {
+            if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| &l.target)).or_else(|| {
+                self.asleep.lock().unwrap().as_ref().filter(|_| l.is_none()).map(|(t, _)| t.clone())
+            }) {
                 *self.parked.lock().unwrap() = Some((c, q, i, hold));
                 return Next::Wake(p);
             }
@@ -5698,7 +5700,7 @@ impl Serving {
         let mut st = self.stats.lock().unwrap();
         st.unload(None);
         (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model.path), true, ctx);
-        *self.asleep.lock().unwrap() = Some(model);
+        *self.asleep.lock().unwrap() = Some((model, ctx));
     }
     /// A request for the model that `handle` does not refuse for its Host, key or content type. Only these count as
     /// use for `--auto-unload` and load the freed model again: the page, the stats and the model list do not.
@@ -6282,7 +6284,8 @@ fn default_target(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> anyhow
     }
 }
 
-fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<Next> {
+// Return the context the runner actually used. It can differ from the server's --ctx default.
+fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<(Next, usize)> {
     let model = target.path.as_path();
     say!("loading {}", model.display());
     let name = s.name(target);
@@ -6363,18 +6366,19 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
     let next = s.serve(Some(&mut l), &engine);
-    let own_drafts = {
+    let (own_drafts, ctx) = {
         let mut st = s.stats.lock().unwrap();
+        let ctx = st.ctx;
         let d = matches!(l.r, Runner::Own(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
         st.unload(None);
-        d
+        (d, ctx)
     };
     if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
         say!("{kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64);
     }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
-    Ok(next)
+    Ok((next, ctx))
 }
 
 /// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
@@ -6529,8 +6533,8 @@ fn format_done_line(key_name: &str, last: &serve::Last, experts: &str, drafts: &
     )
 }
 
-fn llama_timings(l: &serve::Last) -> serde_json::Value {
-    serve::timings(l.prompt_tokens, l.cached_tokens, l.completion_tokens, l.prefill_ms, l.decode_ms)
+fn llama_timings(l: &serve::Last, drafts: Option<(usize, usize)>) -> serde_json::Value {
+    serve::timings(l.prompt_tokens, l.cached_tokens, l.completion_tokens, l.prefill_ms, l.decode_ms, drafts)
 }
 
 /// The chat page, served by the connection threads of `strata serve`.
@@ -6624,7 +6628,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let efforts = s.stats.lock().unwrap().efforts.clone();
             let models: Vec<_> = s.models().into_iter().map(|(id, target, n)| {
                 let p = &target.path;
-                let unloaded = asleep.as_ref().is_some_and(|a| a.same(&target));
+                let unloaded = asleep.as_ref().is_some_and(|(a, _)| a.same(&target));
                 let image = match e.aux.iter().find(|(k, _)| same_file(k, p)).and_then(|(_, a)| a.0.as_ref()) {
                     Some(m) => m.as_os_str() != "none",
                     None => s.engine_for(&target, e).mmproj_for(p).is_some(),
@@ -6798,7 +6802,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
-                let prompt = tpl.prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true)?;
+                let (_, prompt) = tpl.generation_prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.target.path);
@@ -6886,8 +6890,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
             let think = req.think.unwrap_or(e.think_default);
             // A Jinja template can refuse a conversation (`raise_exception`): that is a bad request.
-            let (open, prompt) = match tpl.prompt_open(jinja, &req.messages, &req.tools, think, preserve)
-                .and_then(|o| Ok((o.is_some(), match o { Some(p) => p, None => tpl.prompt(jinja, &req.messages, &req.tools, think, preserve, true)? }))) {
+            let (open, prompt) = match tpl.generation_prompt(jinja, &req.messages, &req.tools, think, preserve) {
                 Ok(x) => x,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
@@ -7016,7 +7019,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     st.start_prefill(live_prompt_len);
                     if matches!(r, Runner::Gpu(_)) { st.slot_list[0].begin(who.id, live_prompt_len); }
                 }
-                let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
+                // Not for the Messages API (no such chunk there), nor `--parallel` (the counters are server-wide).
+                let progress = req.stream && req.return_progress && !anth && !matches!(r, Runner::Slot(_));
+                let run = || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
                         // The system prompt's length, when the prompt starts with it, for `prefill_image_body` to stash.
@@ -7026,7 +7031,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                     None => r.chat(ids.clone(), &hist_ids,
                                    if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
-                }))?;
+                });
+                let (chat_ids, chat_logits, chat_cached) = if progress {
+                    let first = chunk(json!({"role": "assistant", "content": null}), None);
+                    serve::alive_progress(&w, live_prompt_len, first, run)
+                } else {
+                    serve::alive(&w, req.stream, run)
+                }?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 _live.prefill_cached(cached);
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
@@ -7086,10 +7097,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 (Some((h0, m0)), Some((h1, m1))) if h1 + m1 > h0 + m0 => format!(", expert hit rate {:.1}%", 100.0 * (h1 - h0) as f64 / (h1 + m1 - h0 - m0) as f64),
                 _ => String::new(),
             };
-            let drafts = match (d0, drafts_of(r)) {
-                (Some((_, before)), Some((kind, after))) => serve::format_drafts_suffix(serve::draft_delta(kind, before, after)),
-                _ => String::new(),
+            let draft_counts = match (d0, drafts_of(r)) {
+                (Some((_, before)), Some((kind, after))) => serve::draft_delta(kind, before, after),
+                _ => None,
             };
+            let drafts = serve::format_drafts_suffix(draft_counts);
             let decoded = t1.elapsed();
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
@@ -7142,7 +7154,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
-            let timings = llama_timings(&last);
+            let timings = llama_timings(&last, draft_counts.map(|(_, proposed, accepted)| (proposed, accepted)));
             log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
             let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
@@ -7930,7 +7942,7 @@ mod timing_tests {
     fn timings_match_llama_server() {
         let last = Last { prompt_tokens: 100, cached_tokens: 40, completion_tokens: 20,
             prefill_ms: 60.0, decode_ms: 400.0, ..Default::default() };
-        let t = llama_timings(&last);
+        let t = llama_timings(&last, None);
         // llama-server counts the uncached prompt in prompt_n and the reused part in cache_n.
         assert_eq!(t["prompt_n"], 60);
         assert_eq!(t["cache_n"], 40);
@@ -7941,6 +7953,19 @@ mod timing_tests {
         assert_eq!(t["predicted_ms"], 400.0);
         assert_eq!(t["predicted_per_second"], 50.0);
         assert_eq!(t["predicted_per_token_ms"], 20.0);
+        // No drafts proposed: the counters are absent, not zero.
+        assert!(t.get("draft_n").is_none());
+        assert!(t.get("draft_n_accepted").is_none());
+    }
+
+    #[test]
+    fn timings_carry_draft_counts() {
+        let last = Last { prompt_tokens: 100, cached_tokens: 0, completion_tokens: 20,
+            prefill_ms: 60.0, decode_ms: 400.0, ..Default::default() };
+        // The names and meanings are llama-server's: drafted tokens and accepted ones.
+        let t = llama_timings(&last, Some((37, 27)));
+        assert_eq!(t["draft_n"], 37);
+        assert_eq!(t["draft_n_accepted"], 27);
     }
 }
 
