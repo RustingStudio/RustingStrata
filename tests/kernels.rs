@@ -1472,12 +1472,12 @@ fn moe_mailbox_round_trip() {
         let explicit = gpu.moe_explicit_handoff();
         let waiter = if explicit { gpu.signal_waiter() } else { None };
         let sig_seq = std::sync::atomic::AtomicU32::new(0);
-        let sig_val = std::sync::atomic::AtomicU64::new(0);
+        let sig_val = std::sync::Mutex::new(None);
         let ops = |step: &rusting_strata::backend::Buf, s: u32| {
             gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
             if explicit {
                 let sig = gpu.kick_signal()?;
-                sig_val.store(sig, std::sync::atomic::Ordering::Relaxed);
+                *sig_val.lock().unwrap() = sig;
                 sig_seq.store(s, std::sync::atomic::Ordering::Release);
             }
             let combine_mb = if explicit { 0 } else { mb.addr() };
@@ -1496,7 +1496,7 @@ fn moe_mailbox_round_trip() {
                         while sig_seq.load(std::sync::atomic::Ordering::Acquire) != seq as u32 {
                             std::hint::spin_loop();
                         }
-                        w(sig_val.load(std::sync::atomic::Ordering::Relaxed)).unwrap();
+                        w(sig_val.lock().unwrap().take().unwrap()).unwrap();
                     }
                     answer(seq as u32);
                 });
@@ -1612,7 +1612,7 @@ fn moe_mailbox_stress_10k() {
         let mut cpu_y = vec![0f32; n * t];
         let mut want = vec![0f32; n * t];
         let sig_seq = std::sync::atomic::AtomicU32::new(0);
-        let sig_val = std::sync::atomic::AtomicU64::new(0);
+        let sig_val = std::sync::Mutex::new(None);
         for seq in 1u32..=10_000 {
             let scale = ((seq % 97) + 1) as f32 * 0.01;
             let hs: Vec<f32> = h.iter().map(|&v| v * scale).collect();
@@ -1623,7 +1623,7 @@ fn moe_mailbox_stress_10k() {
                     while sig_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
                         std::hint::spin_loop();
                     }
-                    waiter(sig_val.load(std::sync::atomic::Ordering::Relaxed)).unwrap();
+                    waiter(sig_val.lock().unwrap().take().unwrap()).unwrap();
                     let rd = |o: usize| unsafe { at(o).read_volatile() };
                     assert_eq!(rd(NTOK) as usize, t);
                     for tk in 0..t {
@@ -1639,7 +1639,7 @@ fn moe_mailbox_stress_10k() {
                 });
                 gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0).unwrap();
                 let sig = gpu.kick_signal().unwrap();
-                sig_val.store(sig, std::sync::atomic::Ordering::Relaxed);
+                *sig_val.lock().unwrap() = sig;
                 sig_seq.store(seq, std::sync::atomic::Ordering::Release);
                 gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, step.addr(), slots.addr(), n, t).unwrap();
                 gpu.sync().unwrap();

@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, SAME_X};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X};
 use crate::quant::GgmlType;
 use anyhow::{Context, anyhow, ensure};
 use ash::vk;
@@ -217,6 +217,7 @@ const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
 const XQ: usize = 4 << 20;
 
 struct Inner {
+    timeline: Arc<()>,
     _entry: ash::Entry,
     instance: ash::Instance,
     pd: vk::PhysicalDevice,
@@ -681,7 +682,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -747,7 +748,7 @@ impl Vk {
 // Adapted from Andrey Svininykh's #472 (6354065e).
 // Only submitted signals are safe to wait on during recovery.
 fn submit_signal(value: &mut u64, submit: impl FnOnce(u64) -> Result<(), vk::Result>) -> Result<(), vk::Result> {
-    let next = *value + 1;
+    let next = value.checked_add(1).ok_or(vk::Result::ERROR_TOO_MANY_OBJECTS)?;
     submit(next)?;
     *value = next;
     Ok(())
@@ -764,6 +765,12 @@ fn failed_submit_preserves_last_waitable_signal() {
     assert_eq!(value, 7);
     submit_signal(&mut value, |signal| { assert_eq!(signal, 8); Ok(()) }).unwrap();
     assert_eq!(value, 8);
+}
+
+fn check_readback(graph: bool, batch: bool, beside: bool, pending: bool) -> anyhow::Result<()> {
+    ensure!(!graph && !batch && !beside, "host readback inside a graph, batch or beside operation");
+    ensure!(pending, "host readback requires pending compute work");
+    Ok(())
 }
 
 impl Inner {
@@ -885,8 +892,9 @@ impl Inner {
     }
 
     /// Wait on the compute timeline semaphore without locking `State` (Vulkan `vkWaitSemaphores` is thread-safe).
-    fn wait_signal(&self, val: u64) -> anyhow::Result<()> {
-        if val == 0 { return Ok(()); }
+    fn wait_signal(&self, signal: HostSignal) -> anyhow::Result<()> {
+        ensure!(Arc::ptr_eq(&signal.timeline, &self.timeline), "host signal belongs to another timeline");
+        let val = signal.value();
         unsafe {
             self.dev.wait_semaphores(
                 &vk::SemaphoreWaitInfo::default().semaphores(&[self.csem]).values(&[val]),
@@ -1593,18 +1601,20 @@ impl Backend for Vk {
         if st.rec.is_some() || st.batch || st.beside { return Ok(()); }
         self.0.submit(&mut st, None, false)
     }
-    // Timeline-semaphore completion signal for explicit Vulkan handoff: orders host mailbox reads
-    // after `moe_route` + its `COMPUTE_SHADER -> HOST_READ` barrier under the Vulkan memory model
-    // (conceptual reference: Khronos SYCL host/device interaction; Siju Samuel, arXiv:2612.10247).
-    fn kick_signal(&self) -> anyhow::Result<u64> {
+    fn kick_signal(&self) -> anyhow::Result<Option<HostSignal>> {
         let mut st = self.0.st();
-        if st.rec.is_some() || st.batch || st.beside { return Ok(0); }
+        check_readback(st.rec.is_some(), st.batch, st.beside, st.cur.is_some() || !st.queued.is_empty())?;
+        // Include queued command buffers too. All HOST, BAR and BAR_AMD choices require
+        // HOST_COHERENT, so the host needs no mapped-range invalidation after the wait.
+        let cb = self.0.open_cb(&mut st)?;
+        self.0.barrier(cb, true);
         self.0.submit(&mut st, None, false)?;
-        Ok(st.cval)
+        let value = std::num::NonZeroU64::new(st.cval).ok_or_else(|| anyhow::anyhow!("missing compute signal"))?;
+        Ok(Some(HostSignal { timeline: self.0.timeline.clone(), value }))
     }
-    fn signal_waiter(&self) -> Option<Arc<dyn Fn(u64) -> anyhow::Result<()> + Send + Sync>> {
+    fn signal_waiter(&self) -> Option<SignalWaiter> {
         let inner = Arc::clone(&self.0);
-        Some(Arc::new(move |val| inner.wait_signal(val)))
+        Some(Arc::new(move |signal| inner.wait_signal(signal)))
     }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }
@@ -2164,15 +2174,7 @@ impl Backend for Vk {
         let _ = (hid, hmin);
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
         ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        self.run("moe_route", topk_spec(n), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])?;
-        if mb != 0 {
-            let mut st = self.0.st();
-            if st.rec.is_none() {
-                let cb = self.0.open_cb(&mut st)?;
-                self.0.barrier(cb, true);
-            }
-        }
-        Ok(())
+        self.run("moe_route", topk_spec(n), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
     }
     fn moe_prefetch_supported(&self) -> bool { !self.0.gfx11 && !self.0.igpu }
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {

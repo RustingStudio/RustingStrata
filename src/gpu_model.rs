@@ -5523,12 +5523,13 @@ impl<'a> GpuModel<'a> {
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
                     // Gyro decode 33.6 -> 33.9 tok/s (6 alternated runs, all 6 won).
                     if !fast {
+                        if explicit_handoff { w.check_route_idle()?; }
                         route()?;
                         if explicit_handoff {
                             // Submit `moe_route` asynchronously (with its HOST_READ barrier) and publish its
                             // timeline token so `CpuWorker` waits on `vkWaitSemaphores` before reading `BAR`.
-                            let sig = g.kick_signal()?;
-                            w.publish_route(il, sig);
+                            let sig = g.kick_signal()?.ok_or_else(|| anyhow::anyhow!("missing route completion signal"))?;
+                            w.publish_route(il, sig)?;
                         }
                         if !sh_gemm && let Some(s) = shared { mv2(&s.gate, &s.up, "shg", "shu")?; }
                     }

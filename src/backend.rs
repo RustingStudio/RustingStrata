@@ -192,6 +192,19 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
     Ok(())
 }
 
+/// Proof of a submitted host-read dependency. Only the issuing backend can mint it.
+#[derive(Clone, Debug)]
+pub struct HostSignal {
+    pub(crate) timeline: std::sync::Arc<()>,
+    pub(crate) value: std::num::NonZeroU64,
+}
+
+impl HostSignal {
+    pub fn value(&self) -> u64 { self.value.get() }
+}
+
+pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -292,10 +305,12 @@ pub trait Backend: Send {
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
-    /// Submit queued ops without waiting and return a backend completion token (`0` if unsupported).
-    fn kick_signal(&self) -> anyhow::Result<u64> { self.kick()?; Ok(0) }
-    /// Thread-safe waiter for tokens returned by `kick_signal` (for `moe_explicit_handoff` Vulkan sync).
-    fn signal_waiter(&self) -> Option<std::sync::Arc<dyn Fn(u64) -> anyhow::Result<()> + Send + Sync>> { None }
+    /// Submit pending compute writes for host readback. Unsupported backends kick and return None.
+    /// On Vulkan this requires pending work outside graph, batch and side recording.
+    fn kick_signal(&self) -> anyhow::Result<Option<HostSignal>> { self.kick()?; Ok(None) }
+    /// Wait on this backend's host-read signal from any thread. Keep the coherent mapping alive
+    /// and free of later writes through the read. A failed wait never authorizes a read.
+    fn signal_waiter(&self) -> Option<SignalWaiter> { None }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside

@@ -2,12 +2,13 @@
 //! weights, cache slots and (when some expert missed) the normed activation into host-mapped pinned memory, then
 //! raises the layer's request flag (on CUDA a layer with no miss raises only its skip flag). This worker spins on the
 //! flag, computes the missed experts with `cpu_moe`, writes their weighted sum back and raises the done flag, which the
-//! GPU combine kernel waits on only if the layer missed.
+//! GPU combine kernel waits on only if the layer missed. With explicit handoff the worker instead waits for
+//! a host-published submission before reading the mailbox, and the host adds the CPU result after DONE.
 
 use crate::model::Model;
-use crate::backend::{Backend, Buf};
+use crate::backend::{Backend, Buf, HostSignal};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -106,7 +107,11 @@ pub struct CpuWorker {
     stop: Arc<AtomicBool>,
     busy_ns: Arc<AtomicU64>,
     route_seq: Arc<Vec<AtomicU32>>,
-    route_cval: Arc<Vec<AtomicU64>>,
+    // Explicit handoff consumes one layer before dispatching the next. After an error
+    // the worker may still be using the mailbox, so refuse reuse until completion.
+    route_pending: AtomicBool,
+    route_signal: Arc<Mutex<Option<HostSignal>>>,
+    wait_error: Arc<Mutex<Option<anyhow::Error>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -122,11 +127,14 @@ impl CpuWorker {
         let (tx, rx) = mpsc::channel::<u32>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn) = (stop.clone(), busy_ns.clone());
-        let max_layer = moe_layers.iter().copied().max().map_or(0, |il| il + 1);
+        let route_waiter = if gpu.moe_explicit_handoff() {
+            Some(gpu.signal_waiter().ok_or_else(|| anyhow::anyhow!("missing route signal waiter"))?)
+        } else { None };
+        let max_layer = if route_waiter.is_some() { len / layout.stride } else { 0 };
         let route_seq = Arc::new((0..max_layer).map(|_| AtomicU32::new(0)).collect::<Vec<_>>());
-        let route_cval = Arc::new((0..max_layer).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
-        let (rseq_w, rcval_w) = (route_seq.clone(), route_cval.clone());
-        let route_waiter = if gpu.moe_explicit_handoff() { gpu.signal_waiter() } else { None };
+        let route_signal = Arc::new(Mutex::new(None));
+        let wait_error = Arc::new(Mutex::new(None));
+        let (rseq_w, signal_w, error_w) = (route_seq.clone(), route_signal.clone(), wait_error.clone());
         let mp = m as *const Model as usize;
         let lay = Mailbox::new(c.n_expert_used, c.n_embd);
         let layers = moe_layers.clone();
@@ -177,7 +185,13 @@ impl CpuWorker {
                         let req = || rseq_w[il].load(Ordering::Acquire);
                         let skip = || skip_word(seq, 0, rseq_w[first_il].load(Ordering::Acquire), 0);
                         let res = wait_req_hot(seq, req, skip, &st);
-                        if res == Some(seq) && waiter(rcval_w[il].load(Ordering::Relaxed)).is_err() { return; }
+                        if res == Some(seq) {
+                            let signal = signal_w.lock().unwrap().take().expect("published route");
+                            if let Err(e) = waiter(signal) {
+                                *error_w.lock().unwrap() = Some(e);
+                                return;
+                            }
+                        }
                         res
                     } else {
                         let req = || unsafe { at(REQ).read_volatile() };
@@ -270,23 +284,33 @@ impl CpuWorker {
                     // mailbox through the BAR): y before DONE, and DONE out now.
                     if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
                     fence(Ordering::SeqCst);
-                    unsafe { at(DONE).write_volatile(seq) };
+                    unsafe { AtomicU32::from_ptr(at(DONE)) }.store(seq, Ordering::Release);
                     fence(Ordering::SeqCst);
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, timeout: if gpu.moe_explicit_handoff() { wait_timeout() } else { Duration::MAX }, layers, tx: Some(tx), stop, busy_ns, route_seq, route_cval, thread: Some(thread) })
+        let timeout = if gpu.moe_explicit_handoff() { wait_timeout() } else { Duration::MAX };
+        Ok(CpuWorker {
+            _mem: mem, host, dev, layout, seq: 0, timeout, layers, tx: Some(tx), stop, busy_ns,
+            route_seq, route_pending: AtomicBool::new(false), route_signal, wait_error, thread: Some(thread),
+        })
+    }
+
+    pub(crate) fn check_route_idle(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.route_pending.load(Ordering::Relaxed), "previous CPU expert handoff did not complete");
+        Ok(())
     }
 
     /// Publish the Vulkan submission completion token for layer `il` of the current sequence so
     /// `CpuWorker` waits on `vkWaitSemaphores` before reading the host-mapped mailbox payload.
-    pub fn publish_route(&self, il: usize, cval: u64) {
-        if il < self.route_seq.len() {
-            self.route_cval[il].store(cval, Ordering::Relaxed);
-            self.route_seq[il].store(self.seq, Ordering::Release);
-        }
+    pub(crate) fn publish_route(&self, il: usize, signal: HostSignal) -> anyhow::Result<()> {
+        anyhow::ensure!(self.seq != 0 && il < self.route_seq.len(), "invalid route publication");
+        self.route_pending.store(true, Ordering::Relaxed);
+        *self.route_signal.lock().unwrap() = Some(signal);
+        self.route_seq[il].store(self.seq, Ordering::Release);
+        Ok(())
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
@@ -328,9 +352,12 @@ impl CpuWorker {
     /// Wait for layer `il` of the current request and, if any token had a CPU-missed expert (`slot == -1`),
     /// copy each token's CPU output (`nt * n` floats, zeroed for tokens without misses) into `out`.
     /// Reuses `route_words` and `out` to avoid per-layer heap allocations.
-    pub fn read_missed_y(&self, il: usize, nt: usize, route_words: &mut Vec<u32>, out: &mut Vec<f32>) -> anyhow::Result<bool> {
+    pub(crate) fn read_missed_y(&self, il: usize, nt: usize, route_words: &mut Vec<u32>, out: &mut Vec<f32>) -> anyhow::Result<bool> {
         anyhow::ensure!((1..=TMAX).contains(&nt) && self.layers.contains(&il), "invalid handoff layer {il} or token count {nt}");
-        self.wait_done(il)?;
+        if let Err(e) = self.wait_done(il) {
+            return Err(self.wait_error.lock().unwrap().take().unwrap_or(e));
+        }
+        self.route_pending.store(false, Ordering::Relaxed);
         Ok(read_missed_y_from_host(self.host as *const u32, &self.layout, il, nt, route_words, out))
     }
 
@@ -351,7 +378,7 @@ fn wait_done_with_timeout(
 ) -> anyhow::Result<()> {
     let at = |o: usize| unsafe { host.add(il * layout.stride + o) };
     let t0 = Instant::now();
-    while unsafe { at(DONE).read_volatile() } != seq {
+    while unsafe { AtomicU32::from_ptr(at(DONE)) }.load(Ordering::Acquire) != seq {
         anyhow::ensure!(!worker_stopped(), "the CPU expert worker stopped");
         let elapsed = t0.elapsed();
         anyhow::ensure!(
