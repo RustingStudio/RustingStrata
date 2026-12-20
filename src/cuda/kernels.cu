@@ -9784,9 +9784,10 @@ extern "C" __global__ void relu_sqr(float* x, int n, float lim) {
     x[i] = v * v;
 }
 
-// NemoChonk block input, one token: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
+// NemoChonk block input, one token (or token blockIdx.y of a chunk): o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
 // x[s * n ..]. One workgroup, 256 threads.
 extern "C" __global__ void nemo_read(const float* x, const float* w, const float* norm, float* o, int n, float eps) {
+    x += (size_t)blockIdx.y * 3 * n; o += (size_t)blockIdx.y * n;  // token blockIdx.y of a chunk (grid y is 1 for one token)
     float w0 = w[0], w1 = w[1], w2 = w[2];
     float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += 256) { float v = w0 * x[i] + w1 * x[n + i] + w2 * x[2 * n + i]; s += v * v; }
@@ -9798,6 +9799,7 @@ extern "C" __global__ void nemo_read(const float* x, const float* w, const float
 extern "C" __global__ void nemo_write(float* x, const float* mix, const float* wr, const float* u, int n) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n) return;
+    x += (size_t)blockIdx.y * 3 * n; u += (size_t)blockIdx.y * n;  // token blockIdx.y of a chunk
     float old0 = x[e], old1 = x[n + e], old2 = x[2 * n + e], uu = u[e];
     for (int o = 0; o < 3; o++) {
         float m = mix[o * 3] * old0 + mix[o * 3 + 1] * old1 + mix[o * 3 + 2] * old2;
