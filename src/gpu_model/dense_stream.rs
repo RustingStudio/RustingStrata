@@ -1460,15 +1460,28 @@ pub(super) fn standalone_alloc_bytes(bytes: usize, gpu_name: &str) -> usize {
     }
 }
 
-/// Estimate actual device allocation bytes for a set of persistent resident tensors `(bytes, in_arena)`,
-/// modeling `WeightArena`'s 64 MiB first-fit chunks on HIP and standalone allocations elsewhere.
-pub(super) fn persistent_alloc_bytes(tensors: &[(usize, bool)], gpu_name: &str) -> anyhow::Result<usize> {
+/// Estimate actual device allocation bytes with an explicit `arena_on` flag (mirrors `WeightArena`
+/// 64 MiB first-fit chunks on HIP when enabled, or 2 MiB standalone `hipMalloc` rounding when disabled).
+pub(super) fn persistent_alloc_bytes_with_arena(
+    tensors: &[(usize, bool)],
+    gpu_name: &str,
+    arena_on: bool,
+) -> anyhow::Result<usize> {
     if gpu_name != "hip" {
         let mut total = 0usize;
         for &(bytes, _) in tensors {
             total = total
                 .checked_add(standalone_alloc_bytes(bytes, gpu_name))
                 .context("persistent allocation byte overflow")?;
+        }
+        return Ok(total);
+    }
+    if !arena_on {
+        let mut total = 0usize;
+        for &(bytes, _) in tensors {
+            total = total
+                .checked_add(standalone_alloc_bytes(bytes, gpu_name))
+                .context("HIP standalone allocation byte overflow")?;
         }
         return Ok(total);
     }
@@ -1540,7 +1553,7 @@ pub(super) fn placement_resident_alloc_entries(
                 &format!("blk.{il}.{name}"),
                 force_f32,
             )?;
-            let in_arena = !force_f32 && upload_type(src_ty) == src_ty && layout.bytes < arena::CHUNK / 2;
+            let in_arena = !force_f32 && arena::WeightArena::can_pack(src_ty, layout.bytes);
             entries.push((layout.bytes, in_arena));
         }
     }
@@ -1552,7 +1565,7 @@ pub(super) fn placement_resident_alloc_entries(
                 t
             } else { m.w.get(&name)? };
             let (src_ty, layout) = tensor_upload_layout(t, gpu_name, &name)?;
-            let in_arena = upload_type(src_ty) == src_ty && layout.bytes < arena::CHUNK / 2;
+            let in_arena = arena::WeightArena::can_pack(src_ty, layout.bytes);
             entries.push((layout.bytes, in_arena));
         }
     } else {
@@ -1561,7 +1574,7 @@ pub(super) fn placement_resident_alloc_entries(
             gpu_name,
             "output_norm.weight",
         )?;
-        let in_arena = upload_type(src_ty) == src_ty && norm_layout.bytes < arena::CHUNK / 2;
+        let in_arena = arena::WeightArena::can_pack(src_ty, norm_layout.bytes);
         entries.push((norm_layout.bytes, in_arena));
     }
     Ok(entries)
@@ -1585,18 +1598,26 @@ fn resident_weight_bytes_for_placement(
 
 /// Complete VRAM and transfer evaluation of a `DensePlacementPlan` under
 /// `total_vram = resident_dense_alloc + staging_alloc + expert_cache + remaining_runtime`.
+///
+/// Distinguishes logical tensor bytes from allocator-charged bytes, and distinguishes
+/// mandatory minimum expert-cache bytes (`mandatory_expert_cache_bytes`, zero on CUDA/HIP
+/// partial-cache backends) from the protected expert-cache reservation (`preserved_expert_cache_bytes`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacementEvaluation {
     pub plan: DensePlacementPlan,
+    pub resident_dense_logical_bytes: usize,
     pub resident_dense_alloc_bytes: usize,
+    pub staging_logical_bytes: usize,
     pub staging_alloc_bytes: usize,
     pub staging_slot_capacities: [usize; 2],
     pub staging_buffers: usize,
+    pub mandatory_expert_cache_bytes: usize,
     pub preserved_expert_cache_bytes: usize,
     pub remaining_runtime_bytes: usize,
     pub total_vram_bytes: usize,
     pub streamed_layers: Vec<usize>,
     pub packed_h2d_bytes_per_pass: usize,
+    pub arena_enabled: bool,
 }
 
 /// Result of deterministic Stage C3 budget-aware placement optimization.
@@ -1625,12 +1646,18 @@ pub(crate) fn evaluate_placement(
     let layout = plan_dense_stream_for_placement(m, plan, gpu_name)?;
     let budget = compute_budget_for_layout(m, gpu, ctx, chunk, margin, config, &layout)?;
     let resident_entries = placement_resident_alloc_entries(m, &layout.placement, gpu_name)?;
-    let resident_dense_alloc_bytes = persistent_alloc_bytes(&resident_entries, gpu_name)?;
+    let arena_enabled = arena::WeightArena::enabled_for(gpu_name);
+    let resident_dense_logical_bytes = budget.resident_weights;
+    let resident_dense_alloc_bytes = persistent_alloc_bytes_with_arena(&resident_entries, gpu_name, arena_enabled)?;
+    let staging_logical_bytes = budget.staging;
     let staging_alloc_bytes: usize = budget.staging_slot_capacities[..budget.staging_buffers.min(2)]
         .iter()
         .map(|&cap| standalone_alloc_bytes(cap, gpu_name))
         .sum();
-    let preserved_expert_cache_bytes = expert_cache_bytes.max(budget.required_experts);
+    let mandatory_expert_cache_bytes = budget.required_experts;
+    // Never treat mandatory == 0 (CUDA/HIP partial cache) as absence of a routed-expert cache:
+    // preserve the caller-supplied target/allocated expert cache bytes verbatim when larger.
+    let preserved_expert_cache_bytes = expert_cache_bytes.max(mandatory_expert_cache_bytes);
     let remaining_runtime_bytes = budget
         .post_load_reserve(false)?
         .checked_add(budget.lm_head)
@@ -1645,15 +1672,19 @@ pub(crate) fn evaluate_placement(
         .context("placement evaluation total VRAM overflow")?;
     Ok(PlacementEvaluation {
         plan: layout.placement,
+        resident_dense_logical_bytes,
         resident_dense_alloc_bytes,
+        staging_logical_bytes,
         staging_alloc_bytes,
         staging_slot_capacities: budget.staging_slot_capacities,
         staging_buffers: budget.staging_buffers,
+        mandatory_expert_cache_bytes,
         preserved_expert_cache_bytes,
         remaining_runtime_bytes,
         total_vram_bytes,
         streamed_layers: layout.streamed_layers,
         packed_h2d_bytes_per_pass: layout.total_bytes,
+        arena_enabled,
     })
 }
 
@@ -1881,15 +1912,30 @@ pub(crate) fn optimize_dense_placement(
         }
     }
 
-    // Fallback check: keep baseline if no strictly better placement was found.
+    // Fallback check: keep baseline only if it satisfies the explicit VRAM cap.
     let improved = current.streamed_layers.len() < baseline.streamed_layers.len()
         || current.packed_h2d_bytes_per_pass < baseline.packed_h2d_bytes_per_pass
         || current.staging_alloc_bytes < baseline.staging_alloc_bytes;
-    Ok(build_result(if improved { current } else { baseline.clone() }))
+    let selected = if improved && current.total_vram_bytes <= cap {
+        current
+    } else {
+        baseline.clone()
+    };
+    if let Some(explicit_cap) = vram_cap {
+        ensure!(
+            selected.total_vram_bytes <= explicit_cap,
+            "no feasible dense placement within VRAM cap: required {} MiB > cap {} MiB (protected expert cache {} MiB)",
+            selected.total_vram_bytes >> 20,
+            explicit_cap >> 20,
+            preserved_experts >> 20,
+        );
+    }
+    Ok(build_result(selected))
 }
 
 /// Evaluate whether the remaining streamed dense layers can become permanently resident using
 /// the VRAM released by eliminating their staging buffers, preserving `expert_cache_bytes`.
+/// Delegates to `evaluate_placement()` so planning and promotion share one accounting contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assess_avoidable_staging(
     m: &Model<'_>,
@@ -1901,52 +1947,38 @@ pub(crate) fn assess_avoidable_staging(
     config: WeightStreamConfig,
     expert_cache_bytes: usize,
 ) -> anyhow::Result<AvoidableStagingAssessment> {
-    let gpu_name = gpu.name();
-    let baseline = compute_budget(m, gpu, ctx, chunk, resident_layers, margin, config)?;
-
-    let base_plan = DensePlacementPlan::prefix(m, resident_layers)?;
-    let full_plan = DensePlacementPlan::full_resident(m)?;
-    let base_entries = placement_resident_alloc_entries(m, &base_plan, gpu_name)?;
-    let full_entries = placement_resident_alloc_entries(m, &full_plan, gpu_name)?;
-    let baseline_dense_alloc = persistent_alloc_bytes(&base_entries, gpu_name)?;
-    let full_dense_alloc = persistent_alloc_bytes(&full_entries, gpu_name)?;
-    let baseline_staging_alloc: usize = baseline.staging_slot_capacities[..baseline.staging_buffers.min(2)]
-        .iter()
-        .map(|&cap| standalone_alloc_bytes(cap, gpu_name))
-        .sum();
-
-    // Preserve the same routed-expert cache allocation on both sides of the comparison:
-    // on Vulkan MoE streaming, `baseline.required_experts` is full cache; on CUDA/HIP,
-    // `expert_cache_bytes` represents the real baseline partial or full expert cache.
-    let preserved_expert_cache = expert_cache_bytes.max(baseline.required_experts);
-    let runtime_common = baseline
-        .post_load_reserve(false)?
-        .checked_add(baseline.lm_head)
-        .and_then(|n| n.checked_add(baseline.kv))
-        .and_then(|n| n.checked_add(baseline.recurrent))
-        .and_then(|n| n.checked_add(baseline.scratch))
-        .and_then(|n| n.checked_add(preserved_expert_cache))
-        .context("avoidable staging common VRAM overflow")?;
-
-    let baseline_complete_vram = runtime_common
-        .checked_add(baseline_dense_alloc)
-        .and_then(|n| n.checked_add(baseline_staging_alloc))
-        .context("avoidable staging baseline VRAM overflow")?;
-    let full_resident_complete_vram = runtime_common
-        .checked_add(full_dense_alloc)
-        .context("avoidable staging full-resident VRAM overflow")?;
+    let base_eval = evaluate_placement(
+        m,
+        gpu,
+        ctx,
+        chunk,
+        margin,
+        config,
+        DensePlacementPlan::prefix(m, resident_layers)?,
+        expert_cache_bytes,
+    )?;
+    let full_eval = evaluate_placement(
+        m,
+        gpu,
+        ctx,
+        chunk,
+        margin,
+        config,
+        DensePlacementPlan::full_resident(m)?,
+        base_eval.preserved_expert_cache_bytes,
+    )?;
 
     Ok(AvoidableStagingAssessment {
         baseline_resident_layers: resident_layers,
         total_layers: m.cfg.n_layer,
-        baseline_dense_alloc_bytes: baseline_dense_alloc,
-        baseline_staging_alloc_bytes: baseline_staging_alloc,
-        full_dense_alloc_bytes: full_dense_alloc,
-        preserved_expert_cache_bytes: preserved_expert_cache,
-        baseline_complete_vram,
-        full_resident_complete_vram,
+        baseline_dense_alloc_bytes: base_eval.resident_dense_alloc_bytes,
+        baseline_staging_alloc_bytes: base_eval.staging_alloc_bytes,
+        full_dense_alloc_bytes: full_eval.resident_dense_alloc_bytes,
+        preserved_expert_cache_bytes: base_eval.preserved_expert_cache_bytes,
+        baseline_complete_vram: base_eval.total_vram_bytes,
+        full_resident_complete_vram: full_eval.total_vram_bytes,
         full_residency_feasible: resident_layers < m.cfg.n_layer
-            && full_resident_complete_vram <= baseline_complete_vram,
+            && full_eval.total_vram_bytes <= base_eval.total_vram_bytes,
     })
 }
 
@@ -5088,9 +5120,11 @@ mod tests {
         assert!(opt_headroom.selected.total_vram_bytes <= opt_tied.baseline.total_vram_bytes + one_layer_extra);
         assert!(opt_headroom.selected.streamed_layers.len() < opt_tied.baseline.streamed_layers.len());
 
-        // 4. Fallback when vram_cap is strictly below any feasible candidate: returns baseline unchanged.
-        let opt_tight = optimize_dense_placement(&m, &h, 64, 16, 1, 0, WeightStreamConfig::sync(), 0, Some(1)).unwrap();
-        assert_eq!(opt_tight.selected, opt_tight.baseline);
+        // 4. Hard VRAM cap: when neither baseline nor any candidate fits within an explicit vram_cap,
+        //    optimize_dense_placement must return Err instead of silently returning an over-budget baseline.
+        let err_tight = optimize_dense_placement(&m, &h, 64, 16, 1, 0, WeightStreamConfig::sync(), 0, Some(1))
+            .expect_err("explicit infeasible vram_cap must fail closed");
+        assert!(err_tight.to_string().contains("no feasible dense placement within VRAM cap"), "{err_tight}");
 
         // 5. MoE partial expert-cache independence on CUDA: expert_cache_bytes is preserved verbatim.
         let p_moe = dir.path().join("moe_c3.gguf");
@@ -5256,5 +5290,65 @@ mod tests {
                 assert_eq!(slot.state.get(), SlotState::Idle);
             }
         }
+    }
+
+    #[test]
+    fn stage_d0_budget_contract_arena_hard_cap_and_expert_reservation() {
+        // D0.1: HIP arena enabled (64 MiB chunk packing) vs disabled (2 MiB standalone rounding).
+        let small = vec![(100usize << 10, true); 40]; // 40 x 100 KiB (~3.9 MiB logical)
+        let hip_arena_on = persistent_alloc_bytes_with_arena(&small, "hip", true).unwrap();
+        let hip_arena_off = persistent_alloc_bytes_with_arena(&small, "hip", false).unwrap();
+        assert_eq!(hip_arena_on, arena::CHUNK, "40 small tensors pack into one 64 MiB HIP chunk");
+        assert_eq!(hip_arena_off, 40 * HIP_ALLOC_GRANULARITY, "STRATA_WEIGHT_ARENA=0 rounds each tensor to 2 MiB");
+        assert!(hip_arena_on < hip_arena_off);
+
+        let cuda_alloc = persistent_alloc_bytes_with_arena(&small, "cuda", false).unwrap();
+        assert_eq!(cuda_alloc, 40 * (100usize << 10).next_multiple_of(STREAM_ALIGN));
+
+        // D0.1: evaluate_placement and assess_avoidable_staging agree on logical vs alloc bytes.
+        let dir = TempDir::new("stage_d0");
+        let p_moe = dir.path().join("moe_d0.gguf");
+        write_qwen35_gguf(&p_moe, &Qwen35Opts { layers: 4, moe: true, ..Qwen35Opts::default() });
+        let gf = Gguf::open(&p_moe).unwrap();
+        let m_moe = Model::load(&gf).unwrap();
+
+        let cuda_mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+        let h_cuda = MockHandle(cuda_mock);
+        let target_cache = 24 << 20;
+        let eval = evaluate_placement(
+            &m_moe, &h_cuda, 64, 16, 0, WeightStreamConfig::async_double(),
+            DensePlacementPlan::prefix(&m_moe, 2).unwrap(), target_cache,
+        ).unwrap();
+        let assess = assess_avoidable_staging(
+            &m_moe, &h_cuda, 64, 16, 2, 0, WeightStreamConfig::async_double(), target_cache,
+        ).unwrap();
+        assert_eq!(eval.resident_dense_alloc_bytes, assess.baseline_dense_alloc_bytes);
+        assert_eq!(eval.staging_alloc_bytes, assess.baseline_staging_alloc_bytes);
+        assert_eq!(eval.total_vram_bytes, assess.baseline_complete_vram);
+        assert!(eval.resident_dense_logical_bytes <= eval.resident_dense_alloc_bytes);
+        assert!(eval.staging_logical_bytes <= eval.staging_alloc_bytes);
+
+        // D0.3: required_experts == 0 (CUDA partial cache) must NOT erase protected expert_cache_bytes.
+        assert_eq!(eval.mandatory_expert_cache_bytes, 0);
+        assert_eq!(eval.preserved_expert_cache_bytes, target_cache);
+        assert_eq!(assess.preserved_expert_cache_bytes, target_cache);
+
+        // D0.2: valid baseline fallback succeeds when explicit vram_cap == baseline.total_vram_bytes;
+        //       infeasible vram_cap == baseline - 1 fails closed.
+        let ok_exact = optimize_dense_placement(
+            &m_moe, &h_cuda, 64, 16, 1, 0, WeightStreamConfig::sync(), target_cache, Some(
+                evaluate_placement(
+                    &m_moe, &h_cuda, 64, 16, 0, WeightStreamConfig::sync(),
+                    DensePlacementPlan::prefix(&m_moe, 1).unwrap(), target_cache,
+                ).unwrap().total_vram_bytes
+            ),
+        ).unwrap();
+        assert_eq!(ok_exact.selected, ok_exact.baseline);
+
+        let err_under = optimize_dense_placement(
+            &m_moe, &h_cuda, 64, 16, 1, 0, WeightStreamConfig::sync(), target_cache,
+            Some(ok_exact.baseline.total_vram_bytes - 1),
+        );
+        assert!(err_under.is_err(), "vram_cap below baseline with no feasible candidate must fail closed");
     }
 }
