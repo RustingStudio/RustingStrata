@@ -2435,6 +2435,9 @@ const BENCH_GPU_LOST: i32 = 73;
 fn main() {
     no_power_throttling();
     let r = start();
+    // The shared device lives in a static. Join its Vulkan driver workers before process
+    // teardown unloads the shader compiler, including when a command returns an error.
+    rusting_strata::deepseek::mat::dev_free();
     if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
     if let Err(e) = r {
         say!("error: {e:#}");
