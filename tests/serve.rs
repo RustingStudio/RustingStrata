@@ -1448,6 +1448,38 @@ fn assistant_last_message_is_continued() {
 }
 
 #[test]
+fn generation_prompt_selects_prefill_or_new_turn() {
+    use rusting_strata::chat::Call;
+    let tpl = Template::Xml;
+    let m = [Msg::new("user", "Count to five."), Msg::new("assistant", "One, two,")];
+    let mut with_call = m.clone();
+    with_call[1].calls.push(Call { name: "f".into(), args: Json::Obj(vec![]) });
+    for think in [false, true] {
+        let open = tpl.render_open(&m, &[], think, false).unwrap();
+        assert_eq!(tpl.generation_prompt(None, &m, &[], think, false).unwrap(), (true, open));
+        let fresh = tpl.render(&m[..1], &[], think, false, true);
+        assert_eq!(tpl.generation_prompt(None, &m[..1], &[], think, false).unwrap(), (false, fresh));
+    }
+    let fresh = tpl.render(&with_call, &[], false, false, true);
+    assert_eq!(tpl.generation_prompt(None, &with_call, &[], false, false).unwrap(), (false, fresh));
+
+    let j = Jinja::new("base.jinja", include_str!("fixtures/chat/base.jinja").into(), "<s>", "</s>", true).unwrap();
+    let (open, prompt) = tpl.generation_prompt(Some(&j), &m, &[], false, false).unwrap();
+    assert!(open, "{prompt}");
+    assert_eq!(prompt, "<s>User: Count to five.\nBot: One, two,");
+    for msgs in [&m[..1], &with_call[..]] {
+        let fresh = tpl.prompt(Some(&j), msgs, &[], false, false, true).unwrap();
+        assert!(fresh.ends_with("Bot:"), "{fresh}");
+        assert_eq!(tpl.generation_prompt(Some(&j), msgs, &[], false, false).unwrap(), (false, fresh));
+    }
+    let bad = [Msg::new("user", "hi"), Msg::new("tool", "x"), Msg::new("assistant", "ok")];
+    for msgs in [&bad[..2], &bad[..]] {
+        let err = tpl.generation_prompt(Some(&j), msgs, &[], false, false).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown role tool"), "{err:#}");
+    }
+}
+
+#[test]
 fn gpu_dead_matches_only_unrecoverable_errors() {
     use anyhow::Context;
     use cudarc::driver::{DriverError, sys::CUresult};
@@ -2399,4 +2431,155 @@ fn inline_slots_reply_matches_model_state_and_owner_filter() {
     assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 25);
     let (_, v) = inline_slots_reply(&gpu, Some(&owner7));
     assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 128);
+}
+
+// A one-layer CPU Qwen3 model that emits A on every step, with no external weights.
+fn write_tiny_qwen3(path: &std::path::Path) {
+    fn string(out: &mut Vec<u8>, s: &str) {
+        out.extend((s.len() as u64).to_le_bytes());
+        out.extend(s.as_bytes());
+    }
+    let tokens: Vec<String> = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"].into_iter().map(str::to_owned)
+        .chain((b'!'..=b'~').map(|b| char::from(b).to_string()))
+        .chain(["\u{120}".into(), "\u{10a}".into()]).collect(); // byte-level space and newline
+    let mut kv = Vec::new();
+    for (key, value) in [("general.architecture", "qwen3"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")] {
+        string(&mut kv, key);
+        kv.extend(8u32.to_le_bytes());
+        string(&mut kv, value);
+    }
+    for (key, value) in [("tokenizer.ggml.eos_token_id", 1u32), ("qwen3.block_count", 1), ("qwen3.embedding_length", 64),
+        ("qwen3.feed_forward_length", 64), ("qwen3.attention.head_count", 1), ("qwen3.attention.head_count_kv", 1), ("qwen3.context_length", 4096)] {
+        string(&mut kv, key);
+        kv.extend(4u32.to_le_bytes());
+        kv.extend(value.to_le_bytes());
+    }
+    string(&mut kv, "qwen3.attention.layer_norm_rms_epsilon");
+    kv.extend(6u32.to_le_bytes());
+    kv.extend(1e-5f32.to_le_bytes());
+    for (key, ty, len) in [("tokens", 8u32, tokens.len()), ("token_type", 4, tokens.len()), ("merges", 8, 0)] {
+        string(&mut kv, &format!("tokenizer.ggml.{key}"));
+        kv.extend(9u32.to_le_bytes()); kv.extend(ty.to_le_bytes()); kv.extend((len as u64).to_le_bytes());
+        for (i, token) in tokens.iter().take(len).enumerate() {
+            if ty == 8 { string(&mut kv, token); } else { kv.extend((if i < 4 { 3u32 } else { 1 }).to_le_bytes()); }
+        }
+    }
+    let tensors = [("token_embd", tokens.len()), ("output_norm", 0), ("output", tokens.len()), ("blk.0.attn_norm", 0),
+        ("blk.0.ffn_norm", 0), ("blk.0.attn_q_norm", 0), ("blk.0.attn_k_norm", 0), ("blk.0.attn_q", 64), ("blk.0.attn_k", 64),
+        ("blk.0.attn_v", 64), ("blk.0.attn_output", 64), ("blk.0.ffn_up", 64), ("blk.0.ffn_gate", 64), ("blk.0.ffn_down", 64)];
+    let mut header = b"GGUF".to_vec();
+    header.extend(3u32.to_le_bytes());
+    header.extend((tensors.len() as u64).to_le_bytes());
+    header.extend(14u64.to_le_bytes());
+    header.extend(kv);
+    let mut data = Vec::new();
+    let a = tokens.iter().position(|t| t == "A").unwrap();
+    for (name, rows) in tensors {
+        string(&mut header, &format!("{name}.weight"));
+        header.extend((if rows == 0 { 1u32 } else { 2 }).to_le_bytes()); header.extend(64u64.to_le_bytes());
+        if rows != 0 { header.extend((rows as u64).to_le_bytes()); }
+        header.extend(0u32.to_le_bytes()); header.extend((data.len() as u64).to_le_bytes());
+        for i in 0..64 * rows.max(1) {
+            let v = if name == "output" && i == 64 * a { 12.0f32 } else if rows == 0 || name == "token_embd" { 1.0 } else { 0.0 };
+            data.extend(v.to_le_bytes());
+        }
+    }
+    header.resize(header.len().next_multiple_of(32), 0);
+    header.extend(data);
+    std::fs::write(path, header).unwrap();
+}
+
+#[test]
+fn serve_messages_count_tokens_matches_assistant_prefill() {
+    use serde_json::{Value, json};
+    use std::{fs, io::{self, ErrorKind, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, path::PathBuf,
+        process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            for n in 0..100 {
+                let path = std::env::temp_dir().join(format!("strata-messages-{}-{now}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create {}: {e}", path.display()),
+                }
+            }
+            panic!("could not allocate a test directory");
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    struct TestChild(Child);
+    impl Drop for TestChild {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+
+    fn request(addr: SocketAddr, method: &str, path: &str, body: &str, timeout: Duration) -> io::Result<String> {
+        let mut c = TcpStream::connect_timeout(&addr, timeout)?;
+        c.set_read_timeout(Some(timeout))?;
+        c.set_write_timeout(Some(timeout))?;
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+        let mut reply = String::new();
+        c.read_to_string(&mut reply)?;
+        Ok(reply)
+    }
+
+    let dir = TestDir::new();
+    write_tiny_qwen3(&dir.0.join("test.gguf"));
+    let log = dir.0.join("server.log");
+    let server_log = || fs::read_to_string(&log).unwrap_or_default();
+    let (addr, _child) = (1..=3).find_map(|attempt| {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut child = TestChild(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model", "test.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2"])
+            .current_dir(&dir.0).env("XDG_DATA_HOME", &dir.0).env("XDG_CACHE_HOME", &dir.0).env("RAYON_NUM_THREADS", "2")
+            .env_remove("STRATA_API_KEY").env("NO_COLOR", "1").stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(attempt < 3, "test server exited with {status}:\n{}", server_log());
+                return None;
+            }
+            if let Ok(reply) = request(addr, "GET", "/health", "", Duration::from_millis(250))
+                && let Some((head, body)) = reply.split_once("\r\n\r\n")
+                && head.starts_with("HTTP/1.1 200 ")
+                && let Ok(v) = serde_json::from_str::<Value>(body)
+                && v["service"] == "rustingstrata" && v["model"] == "test"
+                && child.0.try_wait().unwrap().is_none()
+            { return Some((addr, child)); }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(child);
+        panic!("test server on {addr} did not become healthy:\n{}", server_log());
+    }).unwrap();
+
+    let post_json = |path, body: &Value| -> Value {
+        let reply = request(addr, "POST", path, &body.to_string(), Duration::from_secs(15))
+            .unwrap_or_else(|e| panic!("{path}: {e}\n{}", server_log()));
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}: {reply:?}"));
+        assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {}\n{body}", head.lines().next().unwrap_or_default());
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("{path}: {e}\n{body}"))
+    };
+    let user = json!({"role":"user","content":"Count to five."});
+    let prefill = json!({"role":"assistant","content":"One, two,"});
+    let check = |case, messages: Vec<Value>| {
+        let q = json!({"model":"test","max_tokens":1,"thinking":{"type":"disabled"},"messages":messages});
+        let count = post_json("/v1/messages/count_tokens", &q);
+        let generated = post_json("/v1/messages", &q);
+        let usage = &generated["usage"];
+        let used: u64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].into_iter()
+            .map(|key| usage[key].as_u64().unwrap_or_else(|| panic!("{case}: invalid usage.{key}: {usage}"))).sum();
+        assert!(used > 0, "{case}: {usage}");
+        let counted = count["input_tokens"].as_u64().expect("count_tokens input_tokens");
+        assert_eq!(counted, used, "{case}: {count}; usage: {usage}");
+        used
+    };
+    let used_user = check("user-last", vec![user.clone()]);
+    let used_prefill = check("assistant prefill", vec![user, prefill]);
+    assert!(used_prefill > used_user, "user-last: {used_user}; assistant prefill: {used_prefill}");
 }
