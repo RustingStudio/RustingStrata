@@ -6788,7 +6788,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
-                let prompt = tpl.prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true)?;
+                let (_, prompt) = tpl.generation_prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.target.path);
@@ -6876,8 +6876,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
             let think = req.think.unwrap_or(e.think_default);
             // A Jinja template can refuse a conversation (`raise_exception`): that is a bad request.
-            let (open, prompt) = match tpl.prompt_open(jinja, &req.messages, &req.tools, think, preserve)
-                .and_then(|o| Ok((o.is_some(), match o { Some(p) => p, None => tpl.prompt(jinja, &req.messages, &req.tools, think, preserve, true)? }))) {
+            let (open, prompt) = match tpl.generation_prompt(jinja, &req.messages, &req.tools, think, preserve) {
                 Ok(x) => x,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
