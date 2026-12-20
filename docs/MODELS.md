@@ -23,6 +23,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
 | [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan and CUDA tested, HIP untested | sampling | text only, tool calls |
+| [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | `muse-glimmer` | CPU with GPU offload | greedy | optional image projector and DFlash2 drafter |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -179,6 +180,20 @@ rustingstrata serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
 
 Quality: same top token as llama.cpp at 45, 46, 44 and 46 of 48 steps after prompts of 2k, 3.8k, 16k and 32k tokens.
 Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
+
+## Muse Glimmer 1.5 30B
+
+Use the target GGUF on its own for text. The model uses a sliding window on three out of every four layers.
+The remaining layers attend to the full history. Generation is greedy.
+
+```sh
+rustingstrata generate --backend cuda --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --prompt "The capital of France is" -n 8
+rustingstrata serve --backend vulkan --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+```
+
+Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input and DFlash2 are experimental and unverified.
+For images, add a matching `--mmproj`. For speculative decoding, pass the matching DFlash2 GGUF
+with `--draft-model`. The target does not have an MTP head. Use the chat completions endpoint for serving.
 
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 

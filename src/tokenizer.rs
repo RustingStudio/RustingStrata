@@ -163,7 +163,12 @@ impl Tokenizer {
         for t in ["<|im_end|>", "<|endoftext|>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        if pre == "inkling2" && let Some(id) = inner.token_to_id("<|content_model_end_sampling|>") && !eos.contains(&id) { eos.push(id); }
+        if pre == "inkling2" {
+            if let Some(id) = inner.token_to_id("<|content_model_end_sampling|>") && !eos.contains(&id) { eos.push(id); }
+        }
+        // Muse shares the Inkling pre-tokenizer but ends a turn with its own marker.
+        if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some(crate::muse_glimmer::ARCH)
+            && let Some(id) = inner.token_to_id("<|eot|>") && !eos.contains(&id) { eos.push(id); }
         // A GigaChat 4 reply ends with the turn separator.
         if pre == "gigachat4" && let Some(id) = inner.token_to_id("<|message_sep|>") && !eos.contains(&id) { eos.push(id); }
         if pre == "flint" {

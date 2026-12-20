@@ -46,6 +46,7 @@ pub mod nemochonk;
 pub mod inkling2;
 pub mod ngram;
 pub mod raon;
+pub mod muse_glimmer;
 pub mod kv_turbo;
 
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).

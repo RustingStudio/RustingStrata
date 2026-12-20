@@ -44,6 +44,31 @@ pub fn rope_neox(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
     }
 }
 
+/// Text-model NORM rope: adjacent pairs `(2i, 2i + 1)`, matching `ggml_rope_ext` with `GGML_ROPE_TYPE_NORMAL`.
+pub fn rope_norm(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
+    for i in 0..n_rot / 2 {
+        let theta = pos as f64 * (base as f64).powf(-2.0 * i as f64 / n_rot as f64);
+        let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+        let (a, b) = (x[2 * i], x[2 * i + 1]);
+        x[2 * i] = a * c - b * s;
+        x[2 * i + 1] = a * s + b * c;
+    }
+}
+
+/// Muse Glimmer vision 2D NORM rope: adjacent pairs in the first half use `pos_w`, the second half `pos_h`.
+pub fn rope_vision_norm(x: &mut [f32], pos_w: i32, pos_h: i32, base: f32) {
+    let half = x.len() / 2;
+    for (off, pos) in [(0usize, pos_w), (half, pos_h)] {
+        for i in 0..half / 2 {
+            let theta = pos as f64 * (base as f64).powf(-2.0 * i as f64 / half as f64);
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let (a, b) = (x[off + 2 * i], x[off + 2 * i + 1]);
+            x[off + 2 * i] = a * c - b * s;
+            x[off + 2 * i + 1] = a * s + b * c;
+        }
+    }
+}
+
 /// LayerNorm over one row (`ggml_norm`, not RMS): mean/variance over all features, then `w`/`b`.
 pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();

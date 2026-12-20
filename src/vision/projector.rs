@@ -5,7 +5,7 @@
 //! projector's merge factor and normalizes with the mmproj's mean/std.
 
 use crate::ops;
-use crate::vision::image::{PreprocessedImage, Rgb, resize_bilinear, resize_bilinear_antialias_f32, resize_bilinear_f32, smart_resize};
+use crate::vision::image::{PreprocessedImage, Rgb, muse_glimmer_target_size, resize_bilinear, resize_bilinear_antialias_f32, resize_bilinear_f32, resize_lanczos, smart_resize};
 use crate::vision::mmproj::{ClipConfig, ClipModel, FfnKind, ProjectorKind};
 use crate::backend::{Backend, GpuTensor};
 use crate::quant::GgmlType;
@@ -36,6 +36,14 @@ impl VisionProjector {
     pub fn preprocess(&self, img: &Rgb) -> anyhow::Result<PreprocessedImage> {
         let c = &self.model.cfg;
         if c.kind == ProjectorKind::DeepSeek41V { return deepseek::preprocess(c, img); }
+        if c.kind == ProjectorKind::MuseGlimmer {
+            let patch_hw = c.patch_size * c.n_merge;
+            let patch_area = patch_hw * patch_hw;
+            let max_tokens = c.image_max_pixels / patch_area;
+            let (tw, th) = muse_glimmer_target_size(img.width() as usize, img.height() as usize, patch_hw, max_tokens.max(1));
+            let resized = resize_lanczos(img, tw, th)?;
+            return PreprocessedImage::from_u8(tw, th, resized.as_raw(), c.image_mean, c.image_std);
+        }
         if c.kind == ProjectorKind::Inkling2V {
             let align = c.merge_align().max(1);
             let (mut sw, mut sh) = (img.width() as usize, img.height() as usize);
@@ -80,6 +88,14 @@ impl VisionProjector {
             let (w, h) = deepseek::size(c, width, height)?;
             // A flat sequence including the learned start, newline and end embeddings.
             return Ok((deepseek::tokens(w, h, align), 1));
+        }
+        if c.kind == ProjectorKind::MuseGlimmer {
+            let patch_area = align * align;
+            let max_tokens = c.image_max_pixels / patch_area;
+            let (tw, th) = muse_glimmer_target_size(width, height, align, max_tokens.max(1));
+            let (nx, ny) = (tw / align, th / align);
+            anyhow::ensure!(nx > 0 && ny > 0, "image {width}x{height} resized to {tw}x{th}, too small for patch {align}");
+            return Ok((nx, ny));
         }
         let (w, h) = if c.kind == ProjectorKind::Inkling2V {
             let aw = width.max(1).div_ceil(align) * align;
@@ -126,6 +142,7 @@ impl VisionProjector {
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
             ProjectorKind::Inkling2V => encode_inkling2v(self, img),
             ProjectorKind::DeepSeek41V => deepseek::encode(self, img),
+            ProjectorKind::MuseGlimmer => encode_muse_glimmer(self, img),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
         }
     }
@@ -741,6 +758,203 @@ fn encode_inkling2v(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Res
         add_bias_rows(&mut out, &p.model.tensor("mm.2.bias")?, c.projection_dim);
     }
     rows(out, n_merged, c.projection_dim)
+}
+
+/// Muse Glimmer 1.5 vision tower (`muse-glimmer-1.5`): two-slab patch conv, bilinear-resized learned
+/// position embeddings, sparse block-diagonal window attention (every 4th and last layer global), 2D NORM RoPE,
+/// pixel-shuffle 2x2 merge, then the 3-layer `mm.0`/`mm.1`/`mm.2` adapter MLP with exact GELU.
+fn encode_muse_glimmer(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+    let c = &p.model.cfg;
+    anyhow::ensure!(c.n_merge > 0, "muse-glimmer: spatial_merge_size is 0");
+    anyhow::ensure!(img.width % c.patch_size == 0 && img.height % c.patch_size == 0,
+        "image {}x{} is not aligned to patch {}", img.width, img.height, c.patch_size);
+    let (grid_w, grid_h) = (img.width / c.patch_size, img.height / c.patch_size);
+    let n_tok = grid_w * grid_h;
+    let n_embd = c.n_embd;
+    let n_head = c.n_head;
+    let d_head = if n_head > 0 { n_embd / n_head } else { 0 };
+    anyhow::ensure!(n_head > 0 && n_embd % n_head == 0, "muse-glimmer: bad vision head shape {n_embd}/{n_head}");
+    let head_embd = n_head * d_head;
+    anyhow::ensure!(head_embd == n_embd, "muse-glimmer: vision head width mismatch");
+    let patch_area = c.patch_size * c.patch_size * 3;
+
+    // 1. patch convolution: both temporal slabs sum for a still image.
+    let w0 = rows_f32(&p.model.tensor_as("v.patch_embd.weight", Some(patch_area))?);
+    let w1 = rows_f32(&p.model.tensor_as("v.patch_embd.weight.1", Some(patch_area))?);
+    let mut x = vec![0f32; n_tok * n_embd];
+    x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
+        let (px, py) = (q % grid_w, q / grid_w);
+        let mut patch = vec![0f32; patch_area];
+        for ky in 0..c.patch_size {
+            for kx in 0..c.patch_size {
+                for ch in 0..3 {
+                    let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
+                    patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
+                }
+            }
+        }
+        for o in 0..n_embd {
+            let r0 = &w0[o * patch_area..(o + 1) * patch_area];
+            let r1 = &w1[o * patch_area..(o + 1) * patch_area];
+            xs[o] = crate::weights::dot(r0, &patch) + crate::weights::dot(r1, &patch);
+        }
+    });
+
+    // 2. learned 2D position embeddings, resized to the patch grid.
+    let pos = p.model.to_f32("v.position_embd.weight")?;
+    let n_per_side = ((pos.len() / n_embd) as f64).sqrt().round() as usize;
+    anyhow::ensure!(n_per_side * n_per_side * n_embd == pos.len(), "muse-glimmer: position_embd is not square");
+    let pos = resize_bilinear_f32(&pos, n_embd, n_per_side, n_per_side, grid_w, grid_h);
+    x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
+        for (o, v) in xs.iter_mut().enumerate() { *v += pos[o + n_embd * q]; }
+    });
+
+    // 3. window grouping permutation (rows of n_per_side x n_per_side patch windows) and positions.
+    let pgrid = n_per_side;
+    let win = pgrid;
+    let nwin_h = grid_h.div_ceil(win);
+    let nwin_w = grid_w.div_ceil(win);
+    let mut sp_perm = Vec::with_capacity(n_tok);
+    let mut sp_slens = Vec::new();
+    for wy in 0..nwin_h {
+        for wx in 0..nwin_w {
+            let start = sp_perm.len();
+            for hh in 0..win {
+                for ww in 0..win {
+                    let gy = wy * win + hh;
+                    let gx = wx * win + ww;
+                    if gy < grid_h && gx < grid_w { sp_perm.push(gy * grid_w + gx); }
+                }
+            }
+            if sp_perm.len() > start { sp_slens.push(sp_perm.len() - start); }
+        }
+    }
+    anyhow::ensure!(sp_perm.len() == n_tok, "muse-glimmer: bad window permutation");
+    let mut inv_perm = vec![0usize; n_tok];
+    let mut pos_w = vec![0i32; n_tok];
+    let mut pos_h = vec![0i32; n_tok];
+    for (i, &orig) in sp_perm.iter().enumerate() {
+        pos_w[i] = (orig % grid_w) as i32 + 1;
+        pos_h[i] = (orig / grid_w) as i32 + 1;
+        inv_perm[orig] = i;
+    }
+    let mut permuted = vec![0f32; n_tok * n_embd];
+    permuted.par_chunks_mut(n_embd).enumerate().for_each(|(i, dst)| {
+        let src = &x[sp_perm[i] * n_embd..(sp_perm[i] + 1) * n_embd];
+        dst.copy_from_slice(src);
+    });
+    let mut x = permuted;
+
+    // 4. pre-LayerNorm.
+    let pre_w = p.model.to_f32("v.pre_ln.weight")?;
+    let pre_b = p.model.to_f32("v.pre_ln.bias")?;
+    x = layer_norm_all(&x, n_embd, &pre_w, &pre_b, c.eps);
+
+    let scale = 1.0 / (d_head as f32).sqrt();
+    let sparse_factor = 4usize;
+    let mut group_ranges = Vec::with_capacity(sp_slens.len());
+    let mut off = 0usize;
+    for &len in &sp_slens { group_ranges.push((off, off + len)); off += len; }
+    for il in 0..c.n_layer {
+        let ln1w = p.model.to_f32(&format!("v.blk.{il}.ln1.weight"))?;
+        let ln1b = p.model.to_f32(&format!("v.blk.{il}.ln1.bias"))?;
+        let h = layer_norm_all(&x, n_embd, &ln1w, &ln1b, c.eps);
+        let mut q = vec![0f32; n_tok * n_embd];
+        matmul(&p.model.tensor(&format!("v.blk.{il}.attn_q.weight"))?, &h, n_tok, &mut q);
+        add_bias_rows(&mut q, &p.model.tensor(&format!("v.blk.{il}.attn_q.bias"))?, n_embd);
+        let mut k = vec![0f32; n_tok * n_embd];
+        matmul(&p.model.tensor(&format!("v.blk.{il}.attn_k.weight"))?, &h, n_tok, &mut k);
+        add_bias_rows(&mut k, &p.model.tensor(&format!("v.blk.{il}.attn_k.bias"))?, n_embd);
+        let mut v = vec![0f32; n_tok * n_embd];
+        matmul(&p.model.tensor(&format!("v.blk.{il}.attn_v.weight"))?, &h, n_tok, &mut v);
+        add_bias_rows(&mut v, &p.model.tensor(&format!("v.blk.{il}.attn_v.bias"))?, n_embd);
+        let apply_rope = |buf: &mut [f32]| {
+            buf.par_chunks_mut(n_embd).enumerate().for_each(|(t, row)| {
+                for head in row.chunks_exact_mut(d_head) {
+                    ops::rope_vision_norm(head, pos_w[t], pos_h[t], c.rope_theta);
+                }
+            });
+        };
+        apply_rope(&mut q);
+        apply_rope(&mut k);
+        let is_global = il == c.n_layer - 1 || (il + 1) % sparse_factor == 0;
+        let ranges: &[(usize, usize)] = if is_global || group_ranges.len() == 1 { &[(0, n_tok)] } else { &group_ranges };
+        let att = attention_groups(&q, &k, &v, n_tok, n_head, d_head, scale, ranges);
+        let mut ao = vec![0f32; n_tok * n_embd];
+        matmul(&p.model.tensor(&format!("v.blk.{il}.attn_out.weight"))?, &att, n_tok, &mut ao);
+        add_bias_rows(&mut ao, &p.model.tensor(&format!("v.blk.{il}.attn_out.bias"))?, n_embd);
+        for (a, b) in x.iter_mut().zip(&ao) { *a += *b; }
+
+        let ln2w = p.model.to_f32(&format!("v.blk.{il}.ln2.weight"))?;
+        let ln2b = p.model.to_f32(&format!("v.blk.{il}.ln2.bias"))?;
+        let h = layer_norm_all(&x, n_embd, &ln2w, &ln2b, c.eps);
+        let mut up = vec![0f32; n_tok * c.n_ff];
+        matmul(&p.model.tensor(&format!("v.blk.{il}.ffn_up.weight"))?, &h, n_tok, &mut up);
+        add_bias_rows(&mut up, &p.model.tensor(&format!("v.blk.{il}.ffn_up.bias"))?, c.n_ff);
+        up.par_iter_mut().for_each(|v| *v = activate(FfnKind::GeluErf, *v));
+        let mut down = vec![0f32; n_tok * n_embd];
+        matmul(&p.model.tensor(&format!("v.blk.{il}.ffn_down.weight"))?, &up, n_tok, &mut down);
+        add_bias_rows(&mut down, &p.model.tensor(&format!("v.blk.{il}.ffn_down.bias"))?, n_embd);
+        for (a, b) in x.iter_mut().zip(&down) { *a += *b; }
+    }
+
+    // 5. post-LayerNorm, un-permute to raster order.
+    let post_w = p.model.to_f32("v.post_ln.weight")?;
+    let post_b = p.model.to_f32("v.post_ln.bias")?;
+    let x = layer_norm_all(&x, n_embd, &post_w, &post_b, c.eps);
+    let mut raster = vec![0f32; n_tok * n_embd];
+    raster.par_chunks_mut(n_embd).enumerate().for_each(|(orig, dst)| {
+        let src = &x[inv_perm[orig] * n_embd..(inv_perm[orig] + 1) * n_embd];
+        dst.copy_from_slice(src);
+    });
+
+    // 6. pixel-shuffle: gather ds x ds spatial neighbours, channel-outer per output token.
+    let ds = c.n_merge;
+    anyhow::ensure!(grid_w % ds == 0 && grid_h % ds == 0, "muse-glimmer: grid {grid_w}x{grid_h} is not divisible by merge {ds}");
+    let (out_w, out_h) = (grid_w / ds, grid_h / ds);
+    let n_out = out_w * out_h;
+    let feat = n_embd * ds * ds;
+    let mut merged = vec![0f32; n_out * feat];
+    merged.par_chunks_mut(feat).enumerate().for_each(|(o, row)| {
+        let (ox, oy) = (o % out_w, o / out_w);
+        for ry in 0..ds {
+            for rx in 0..ds {
+                let s = ry * ds + rx;
+                let src_tok = (oy * ds + ry) * grid_w + (ox * ds + rx);
+                let src = &raster[src_tok * n_embd..(src_tok + 1) * n_embd];
+                for ch in 0..n_embd { row[ch * ds * ds + s] = src[ch]; }
+            }
+        }
+    });
+
+    // 7. adapter MLP: mm.0 -> GELU(erf) -> mm.1 -> GELU(erf) -> mm.2.
+    let mm0 = p.model.tensor("mm.0.weight")?;
+    let mut proj = vec![0f32; n_out * mm0.rows];
+    matmul(&mm0, &merged, n_out, &mut proj);
+    proj.par_iter_mut().for_each(|v| *v = activate(FfnKind::GeluErf, *v));
+    let mm1 = p.model.tensor("mm.1.weight")?;
+    let mut proj2 = vec![0f32; n_out * mm1.rows];
+    matmul(&mm1, &proj, n_out, &mut proj2);
+    proj2.par_iter_mut().for_each(|v| *v = activate(FfnKind::GeluErf, *v));
+    let mm2 = p.model.tensor("mm.2.weight")?;
+    let mut out = vec![0f32; n_out * c.projection_dim];
+    matmul(&mm2, &proj2, n_out, &mut out);
+    rows(out, n_out, c.projection_dim)
+}
+
+/// Attention over independent contiguous token groups (`(start, end)` ranges).
+fn attention_groups(q: &[f32], k: &[f32], v: &[f32], n_tok: usize, n_head: usize, d_head: usize, scale: f32, ranges: &[(usize, usize)]) -> Vec<f32> {
+    let e = n_head * d_head;
+    if ranges.len() == 1 && ranges[0] == (0, n_tok) {
+        return attention(q, k, v, n_tok, n_head, d_head, scale);
+    }
+    let mut out = vec![0f32; n_tok * e];
+    for &(a, b) in ranges {
+        if b <= a { continue; }
+        let part = attention(&q[a * e..b * e], &k[a * e..b * e], &v[a * e..b * e], b - a, n_head, d_head, scale);
+        out[a * e..b * e].copy_from_slice(&part);
+    }
+    out
 }
 
 fn rows(out: Vec<f32>, n: usize, dim: usize) -> anyhow::Result<Vec<Vec<f32>>> {
