@@ -582,7 +582,10 @@ impl GpuModel<'_> {
     /// prompt, `sys <= keep`) is stashed in host memory: a call whose history does not extend the saved one but
     /// starts with the same system prompt starts from there. A saved state that a call replaces is parked in host
     /// memory (up to `cache_ram`), and a later call that continues it takes it back, so a side request with another
-    /// prompt does not cost the main conversation its cache. Returns the logits and the tokens reused.
+    /// prompt does not cost the main conversation its cache. With `--ctx-checkpoints`, the state is also checkpointed
+    /// in host memory every `--checkpoint-min-step` tokens while the prompt is prefilled (at most that many per
+    /// slot): a call that keeps only an earlier part of the prompt starts from the last checkpoint inside that part.
+    /// Returns the logits and the tokens reused.
     pub fn prefill_cached(&mut self, tokens: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         self.prefill_cached_with(tokens, sys, keep, &mut |_| Ok(()))
     }
@@ -628,8 +631,9 @@ impl GpuModel<'_> {
         Ok((logits, reused))
     }
 
-    /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
-    /// continues, and return its length.
+    /// The start of `prefill_cached`: return to the longest state that `tokens[..keep]` continues — the saved one, the
+    /// `sys` stash, a context checkpoint or a parked state — and return its length. The checkpoints past it go: this
+    /// prompt rewrites their K/V rows.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
@@ -641,24 +645,38 @@ impl GpuModel<'_> {
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys().filter(|c| c.owner == own).map_or(0, |c| if tokens[..keep].starts_with(&c.ids) { c.n() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
+        // The longest context checkpoint of this owner that `tokens[..keep]` continues. Its K/V rows are in place:
+        // the slot's K/V was not rewritten since it was taken (`reset`, `unpark` and a sliding window drop them).
+        let (cki, ckn) = self.checkpoints.iter().enumerate()
+            .filter(|(_, c)| !c.sys && c.owner == own && tokens[..keep].starts_with(&c.ids))
+            .max_by_key(|(_, c)| c.n()).map_or((0, 0), |(i, c)| (i, c.n()));
+        // The longest state this prompt continues that needs no copy of K/V: a parked state has to be longer to win.
+        let local = if extends { hit.max(stashed).max(ckn) } else { stashed.max(ckn) };
         // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
-        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | parked {} {:?}",
-            tokens.len(), self.saved_owner, self.sys().map_or(0, |c| c.owner), self.parked.len(),
+        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | checkpoints {} {:?}, best {ckn} | parked {} {:?}",
+            tokens.len(), self.saved_owner, self.sys().map_or(0, |c| c.owner), self.checkpoints.len(),
+            self.checkpoints.iter().map(|c| (c.n(), c.owner, c.sys)).collect::<Vec<_>>(), self.parked.len(),
             self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
-            .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
+            .filter(|&(_, n)| n > local);
         let reused = if let Some((i, n)) = best {
             let copy = self.parked[i].sys.then(|| self.parked[i].clone());
             self.unpark(i)?;
             if let Some(c) = copy { self.insert_parked(c); }
             n
-        } else if extends {
+        } else if extends && hit >= stashed && hit >= ckn {
             self.restore_state()?;
             hit
+        } else if ckn > stashed {
+            // As the stash below: the state the slot holds (a history this prompt does not continue, unless it is a
+            // kept reply on the stash) is parked for its own conversation, then the checkpoint's state is taken back.
+            if !self.reply_on_stash() { self.park()?; }
+            self.restore_checkpoint(cki)?;
+            ckn
         } else if stashed > 0 {
             // A kept reply this prompt does not continue (its reasoning dropped, a regenerate): the prompt goes on
             // from the history before it, so the reply state is not worth a host copy of its KV.
@@ -674,9 +692,10 @@ impl GpuModel<'_> {
             0
         };
         self.reply_kept = false;
-        // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
-        // brings its own KV, which may have been computed in other chunks.
-        if best.is_some() || stashed == 0 && self.sys().is_some_and(|c| reused < c.n()) { self.checkpoints.retain(|c| !c.sys); }
+        // The checkpoints (the stash among them) stay valid while their K/V entries do: this prompt rewrites them
+        // only past `reused`. A parked state brings its own K/V, which may have been computed in other chunks
+        // (`unpark` dropped them).
+        self.checkpoints.retain(|c| c.n() <= reused);
         crate::detail!("cache_begin: reused {reused} of keep {keep}");
         Ok(reused)
     }

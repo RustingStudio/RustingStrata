@@ -2465,6 +2465,8 @@ impl<'a> GpuModel<'a> {
         let (cap, slack) = (self.kv_cap[s], self.kv_slack());
         ensure!(cap >= 2 * slack, "{e:#}; {cap} positions are too few for a sliding window of the rest");
         self.kv_win[s] = cap - slack;
+        // From here the rows slide: a checkpoint's rows are not the positions of its tokens any more.
+        self.checkpoints.clear();
         crate::say!("KV window: slot {s} keeps the last {} positions in {cap} rows from position {} on; older ones are dropped ({e:#})",
                     cap - slack, self.pos);
         self.gpu.graph_clear()
@@ -3772,6 +3774,8 @@ impl<'a> GpuModel<'a> {
         let p = self.parked.remove(i);
         // As `cache_begin`: park the history before a kept reply, not the reply.
         if self.reply_on_stash() { self.unstash()?; }
+        // The parked state's K/V rows replace the slot's: the checkpoints' rows are gone with the states they name.
+        self.checkpoints.clear();
         self.park()?;
         self.kv_need(self.cur, p.ids.len())?;
         // A slot that never saved has no buffers to take the state yet.
@@ -6540,6 +6544,92 @@ mod tests {
             assert!(l0 == l1, "the unparked slot computes other logits (max diff {diff})");
             assert_eq!(greedy(gm, &l1, 16), want);
             assert_eq!(gm.cache.as_ref().map(|c| c.resident_count()), resident, "experts were released: placement changed");
+        });
+    }
+
+    /// The positions of the slot's context checkpoints (the `sys` entry is not one).
+    fn checkpoints_at(gm: &GpuModel) -> Vec<usize> { gm.checkpoints.iter().filter(|c| !c.sys).map(super::Checkpoint::n).collect() }
+
+    /// A prompt that keeps only the first part of an earlier one starts from the context checkpoint inside that part
+    /// (before, it started over), and what it computes is what the same prompt computes on a slot that never saw the
+    /// earlier one: the logits are equal, and so are 16 greedy tokens.
+    #[test]
+    fn checkpoint_resume_is_a_fresh_prefill() {
+        with_growing_slot("checkpoint_resume_is_a_fresh_prefill", |gm| {
+            gm.cache_ram = 4 << 30;
+            gm.set_ctx_checkpoints(8, 200);
+            let (a, mut b) = (prompt(1500, 0), prompt(1500, 7));
+            b[..800].copy_from_slice(&a[..800]);
+            let (ka, kb) = (a.len() - 1, b.len() - 1);
+            let (_, reused) = gm.prefill_cached(&a, 0, ka).unwrap();
+            assert_eq!(reused, 0);
+            let at = checkpoints_at(gm);
+            let want = at.iter().copied().filter(|&n| n <= 800).max().unwrap_or_else(|| panic!("no checkpoint inside the first 800 tokens: {at:?}"));
+            let (l1, reused) = gm.prefill_cached(&b, 0, kb).unwrap();
+            assert_eq!(reused, want, "B did not start from its checkpoint");
+            assert!(gm.checkpoints.iter().all(|c| b.starts_with(&c.ids)), "a checkpoint B does not continue stayed: {:?}", checkpoints_at(gm));
+            let got = greedy(gm, &l1, 16);
+            // The same prompt on a slot that never saw A.
+            gm.reset().unwrap();
+            let (l0, reused) = gm.prefill_cached(&b, 0, kb).unwrap();
+            assert_eq!(reused, 0);
+            let diff = l0.iter().zip(&l1).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("checkpoint_resume_is_a_fresh_prefill: resumed at {want}, max |dlogit| of the fresh and the resumed prompt {diff}");
+            assert!(l0 == l1, "the prompt resumed from a checkpoint computes other logits (max diff {diff})");
+            assert_eq!(greedy(gm, &l0, 16), got);
+        });
+    }
+
+    /// The checkpoints go with the K/V rows they name: another conversation's prompt resets the slot (and parks the
+    /// first conversation's state), and taking that parked state back replaces the rows, so the checkpoints of the
+    /// conversation in between go too.
+    #[test]
+    fn checkpoints_go_with_the_kv_rows() {
+        with_growing_slot("checkpoints_go_with_the_kv_rows", |gm| {
+            gm.cache_ram = 4 << 30;
+            gm.set_ctx_checkpoints(8, 200);
+            let (a, c) = (prompt(1500, 0), prompt(1500, 9));
+            let k = a.len() - 1;
+            gm.prefill_cached(&a, 0, k).unwrap();
+            assert!(!checkpoints_at(gm).is_empty(), "A took no checkpoints");
+            let (_, reused) = gm.prefill_cached(&c, 0, k).unwrap();
+            assert_eq!(reused, 0);
+            assert!(gm.parked.iter().any(|p| p.ids == a[..k]), "A's state is not parked");
+            assert!(!checkpoints_at(gm).is_empty(), "C took no checkpoints");
+            let (_, reused) = gm.prefill_cached(&a, 0, k).unwrap();
+            assert_eq!(reused, k, "A's parked state was not taken back");
+            assert!(gm.checkpoints.is_empty(), "C's checkpoints survived the parked state's K/V rows: {:?}", checkpoints_at(gm));
+        });
+    }
+
+    /// At most `--ctx-checkpoints` per slot (the oldest goes); none without room in `cache_ram`, none with 0.
+    #[test]
+    fn checkpoints_cap_and_cache_ram() {
+        with_growing_slot("checkpoints_cap_and_cache_ram", |gm| {
+            let (a, k) = (prompt(1500, 0), 1500 - 1);
+            gm.cache_ram = 4 << 30;
+            gm.set_ctx_checkpoints(2, 200);
+            gm.prefill_cached(&a, 0, k).unwrap();
+            let at = checkpoints_at(gm);
+            assert!(at.len() == 2, "two checkpoints expected, {at:?}");
+            let one = gm.checkpoints.iter().filter(|c| !c.sys).map(super::Checkpoint::bytes).max().unwrap();
+            // A byte less than one checkpoint holds: none.
+            gm.set_ctx_checkpoints(8, 200);
+            gm.cache_ram = one - 1;
+            gm.reset().unwrap();
+            gm.prefill_cached(&a, 0, k).unwrap();
+            assert!(checkpoints_at(gm).is_empty(), "a checkpoint without room in cache_ram: {:?}", checkpoints_at(gm));
+            // Exactly one fits: the oldest goes for each new one.
+            gm.cache_ram = one;
+            gm.reset().unwrap();
+            gm.prefill_cached(&a, 0, k).unwrap();
+            assert!(checkpoints_at(gm).len() == 1, "one checkpoint expected, {:?}", checkpoints_at(gm));
+            // Off: none, and the slot holds nothing.
+            gm.set_ctx_checkpoints(0, 8192);
+            gm.cache_ram = 4 << 30;
+            gm.reset().unwrap();
+            gm.prefill_cached(&a, 0, k).unwrap();
+            assert!(gm.checkpoints.is_empty(), "checkpoints with --ctx-checkpoints 0: {:?}", checkpoints_at(gm));
         });
     }
 
