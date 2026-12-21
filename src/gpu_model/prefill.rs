@@ -704,7 +704,8 @@ impl GpuModel<'_> {
     /// tokens, sys, keep) for distinct slots, each prompt within the context. The rows of all prompts go through the
     /// batched forward in job order; `between` runs between two forwards (it may make another slot current, and an
     /// unshifted slot is made current again after it). Returns per job the logits and the tokens reused. On an error
-    /// the jobs' slots are reset.
+    /// the jobs' slots are reset. Context checkpoints (`--ctx-checkpoints`) are taken after a forward for each prompt
+    /// whose position passed its next one.
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         let r = self.prefill_slots_run(jobs, between);
@@ -721,13 +722,15 @@ impl GpuModel<'_> {
         // Rows of three phases: up to `sys`, up to `keep`, the rest. A model without recurrent state runs them as one
         // (a saved state is a position, and the forwards write its KV); else a phase's forwards end where the
         // states of its prompts are stashed or saved.
-        let (mut phases, mut reused) = ([vec![], vec![], vec![]], vec![]);
+        let (mut phases, mut reused, mut next) = ([vec![], vec![], vec![]], vec![], vec![]);
         for &(sl, owner, tokens, sys, keep) in jobs {
             anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
             self.use_slot(sl);
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
             let n = self.cache_begin(tokens, keep)?;
+            // Its next context checkpoint: the first multiple of the step past the position it resumed from.
+            next.push(if self.ck_max > 0 { (n / self.ck_step + 1) * self.ck_step } else { usize::MAX });
             if dense {
                 if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
                 if keep > n.max(sys) {
@@ -756,6 +759,22 @@ impl GpuModel<'_> {
                 }
                 first = false;
                 out.extend(self.batch_rows(ch, false)?);
+                if self.ck_max > 0 {
+                    // Each prompt whose position passed its next checkpoint in this forward gets it, on its own slot,
+                    // as `prefill_cached` does at a chunk boundary; not at `sys` or `keep`, where the phase's stash or
+                    // save follows.
+                    let cur = self.cur;
+                    for (j, &(sl, owner, tokens, sys, keep)) in jobs.iter().enumerate() {
+                        if !ch.iter().any(|r| r.0 == sl) { continue; }
+                        let pos = self.slot_position(sl);
+                        if pos < next[j] || pos == sys || pos == keep { continue; }
+                        next[j] = (pos / self.ck_step + 1) * self.ck_step;
+                        self.use_slot(sl);
+                        self.owner = owner;
+                        self.checkpoint(&tokens[..pos])?;
+                    }
+                    self.use_slot(cur);
+                }
             }
             if rows.is_empty() || p == 2 { continue; }
             for &(sl, owner, tokens, sys, keep) in jobs {
