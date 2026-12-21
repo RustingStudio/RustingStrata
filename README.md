@@ -7,7 +7,7 @@ that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs
 step and no ggml, and it has a chat page and an OpenAI-compatible server.
 
 Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, MiniCPM5, Recursive Flint, Gemma 4,
-DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4, NemoChonk Nano and Ternary Bonsai 2. The GGUF
+DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4, NemoChonk Nano, Kaze-T1 and Ternary Bonsai 2. The GGUF
 types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
 Version 1.8.6.
@@ -136,6 +136,7 @@ rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 
 Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
 usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
+[Kaze-T1](docs/MODELS.md#kaze-t1-10m-a7m) runs on the CPU without extra flags.
 
 ## Docs
 

@@ -373,7 +373,7 @@ pub const OWN_ARCHS: [&str; 11] = ["gemma4", "glm5-next", "deepseek41", crate::h
 
 /// Whether `serve` / `chat` / `generate` can load a model with this `general.architecture`.
 pub fn is_supported_arch(name: &str) -> bool {
-    arch(name).is_some() || OWN_ARCHS.contains(&name)
+    arch(name).is_some() || OWN_ARCHS.contains(&name) || name == crate::kazet::ARCH
 }
 
 impl ModelConfig {
