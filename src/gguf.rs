@@ -534,8 +534,8 @@ impl Gguf {
     /// Raw bytes for auxiliary metadata tensors whose GGML type is not in `GgmlType` (e.g. EAGLE3 `d2t` I32/I64).
     pub fn raw_bytes(&self, t: &TensorInfo, byte_len: usize) -> anyhow::Result<&[u8]> {
         let (mmap, data_offset) = &self.files[t.file];
-        let o = data_offset + t.offset as usize;
-        mmap.0.get(o..o + byte_len).context("GGUF tensor bytes out of range")
+        let o = data_offset.checked_add(usize::try_from(t.offset)?).context("GGUF tensor offset overflow")?;
+        mmap.0.get(o..).and_then(|b| b.get(..byte_len)).context("GGUF tensor bytes out of range")
     }
 }
 
