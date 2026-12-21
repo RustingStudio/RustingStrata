@@ -2606,4 +2606,36 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_same_prompt_toggle_isolates_cache() {
+        let path = write_tiny_mtp_gguf("cvec_same", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.set_cvec(&host_on).unwrap();
+
+        let prompt = [1u32, 2, 3, 4];
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 0);
+
+        gm.set_cvec_enabled(false).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 0, "cvec=false must not reuse cvec=true state for the same prompt");
+
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "repeated cvec=false same prompt should reuse its cached prefix");
+
+        gm.set_cvec_enabled(true).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "toggling back to cvec=true should reuse parked cvec=true state");
+
+        gm.set_cvec_enabled(false).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
+    }
 }
