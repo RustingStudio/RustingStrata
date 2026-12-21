@@ -2978,6 +2978,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
                     max_ctx,
                     sampler: engine.sampler(),
+                    seed: engine.seed,
                     thinking_budget: engine.thinking_budget,
                     think_default: engine.think_default,
                     mmproj: mmproj.clone(),
@@ -3461,6 +3462,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
                     max_ctx,
                     sampler: engine.sampler(),
+                    seed: engine.seed,
                     thinking_budget: engine.thinking_budget,
                     think_default: think,
                     mmproj: mmproj.clone(),
@@ -6379,7 +6381,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
-                max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
+                max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
         })
     } else {
