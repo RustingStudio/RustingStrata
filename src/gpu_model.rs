@@ -1008,6 +1008,10 @@ pub struct GpuModel<'a> {
     cvec: Option<crate::cvec::GpuCvec>,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
+    /// Context checkpoints per slot while a prompt is prefilled (`--ctx-checkpoints`; 0 = none), at least `ck_step`
+    /// tokens apart (`--checkpoint-min-step`). See `checkpoints` and `checkpoint`.
+    ck_max: usize,
+    ck_step: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
     /// Resolved K/V cache mode identifiers (`STRATA_KV_K`/`STRATA_KV_V`, e.g. `("q4", "turbo4")`): part of the cache
@@ -2410,7 +2414,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
-        Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], branches: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], branches: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: 0, ck_step: 8192, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), stream: dense_stream, ledger,
@@ -4036,6 +4040,20 @@ impl<'a> GpuModel<'a> {
             data: q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?,
             pos: q.saved_pos, ple_prev: q.saved_ple_prev,
         })).collect()
+    }
+
+    /// Enable context checkpoints while a prompt is prefilled: at most `n` per slot, at least `step` tokens apart
+    /// (`--ctx-checkpoints`, `--checkpoint-min-step`). None under `--rpc` (a worker's state has no host copy) and
+    /// none for a model without recurrent layers (its saved state is a position, which the K/V rows in place give).
+    pub fn set_ctx_checkpoints(&mut self, n: usize, step: usize) {
+        self.ck_step = step.max(1);
+        self.ck_max = if n > 0 && !self.rpc.is_empty() {
+            crate::say!("ctx-checkpoints: off, a worker's state has no host copy under --rpc");
+            0
+        } else if n > 0 && !self.has_delta() {
+            crate::say!("ctx-checkpoints: off, the model has no recurrent layers to save");
+            0
+        } else { n };
     }
 
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding

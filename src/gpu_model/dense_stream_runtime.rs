@@ -188,7 +188,7 @@ impl GpuModel<'_> {
         stream.in_operation = false;
         self.saved_pos = 0;
         self.saved_ids.clear();
-        self.sys = None;
+        self.checkpoints.clear();
         self.parked.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
