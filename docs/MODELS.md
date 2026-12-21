@@ -304,10 +304,19 @@ chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16
 On the same card with `--backend hip` (`--gpu --pp 512 --tg 64 --vram-margin 3000`, the `leo-ab` run
 `runs/nemochonk-hip/20261219-044627`): prefill 111 tokens/s and decode 14.85 tokens/s against Vulkan's 161.7 and 19.2.
 The HIP kernels are the same shapes as the Vulkan shaders (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`,
-`nemo_attn_chunk`, `nemo_gdp`, `nemo_conv_chunk`, `nemo_gdp_scan`, `nemo_gdp_norm`, `relu_sqr`). The gap is the
-expert budget: `hipMalloc` rounds every allocation up to 2 MiB, so HIP fits 3658 expert slots in 11861 MiB and leaves
-1927 MiB of the budget unused, against Vulkan's 4878 slots in 12049 MiB with 0 MiB left; the expert hit rate is 30.7%
-against 34.7%. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
+`nemo_attn_chunk`, `nemo_gdp`, `nemo_conv_chunk`, `nemo_gdp_scan`, `nemo_gdp_norm`, `relu_sqr`). The gap was the
+expert budget: `hipMalloc` rounds every allocation up to 2 MiB, so HIP fitted 3658 expert slots in 11861 MiB and left
+1927 MiB of the budget unused, against Vulkan's 4878 slots in 12049 MiB with 0 MiB left. A Q4_K expert matrix
+(1.69 MiB) took 2 MiB, a Q6_K one (2.46 MiB) took 4 MiB, the 428 dense matrices took 2576 MiB for 2091 MiB of data, and
+the ~480 small per-layer vectors of the recurrent and attention layers took ~870 MiB for 84 MiB. On HIP the expert cache, the
+dense matrices and those vectors now come from shared chunks (64 MiB, 64 MiB and 4 MiB; Vulkan is unchanged, and
+`STRATA_DS_ARENA=0` goes back to one allocation each on HIP). Same command with `STRATA_MLOCK_EXPERTS=1`, three reps,
+arenas off then on: 4110 expert slots with 1662 MiB of the budget unused, then 4812 slots with none unused; peak VRAM
+15026 then 13792 MiB; prefill 122 then 230 tokens/s and decode 19.3 then 26.5 (Vulkan, same file and flags: 186.7 and
+24.5 with 5070 slots). Prefill follows the unused budget rather than the slot count: with arenas off, `--vram-margin
+6000` fits only 3387 slots but prefills at 234 tokens/s, because none of the budget is left over; the cause is not
+found. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gives the same logit differences with
+them on and off, and the argmax of every checked token matches the host path. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
 --vram-margin 3000`, one run each) HIP prefills 85.1 tokens/s and decodes 15.8 against Vulkan's 176.3 and 18.9;
 `score` on the Rome prompt gives the same top token " Rome" on both (-0.0078 against -0.0074 and the CPU's -0.0087).
 
