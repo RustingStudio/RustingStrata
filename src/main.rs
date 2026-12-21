@@ -225,6 +225,15 @@ struct Engine {
     /// that continues one of them takes it back instead of prefilling it again. 0 keeps none.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
+    /// Context checkpoints per slot (GPU, models with recurrent layers): while a prompt is prefilled, its state is
+    /// saved to host memory every `--checkpoint-min-step` tokens at least, so a request that keeps only an earlier
+    /// part of a conversation resumes from there instead of from its system prompt. They share `--cache-ram` with
+    /// the parked conversation states. 0 keeps none.
+    #[arg(long, default_value_t = 0)]
+    ctx_checkpoints: usize,
+    /// Minimum spacing between context checkpoints, in tokens (`--ctx-checkpoints`).
+    #[arg(long, default_value_t = 8192, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    checkpoint_min_step: usize,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -1050,10 +1059,11 @@ impl Engine {
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
             };
-            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
+            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB, ctx-checkpoints {} (step {})",
             e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
-            threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
+            threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram,
+            e.ctx_checkpoints, e.checkpoint_min_step);
         };
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
@@ -1163,6 +1173,7 @@ impl Engine {
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
+        g.set_ctx_checkpoints(self.ctx_checkpoints, self.checkpoint_min_step);
         if let Some(p) = &self.prompt_cache {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
