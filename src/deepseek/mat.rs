@@ -2628,7 +2628,7 @@ impl<'a> Mat<'a> {
         let data = g.bytes(t);
         let scale = name.strip_suffix(".weight").and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
             .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
-        let gpu = if cpu || t.dims.len() != 2 { None } else { dev::get().and_then(|d| d.lock().unwrap().upload(data, ty, rows, cols, scale)) };
+        let gpu = if cpu || !crate::gguf::is_matrix(&t.dims) { None } else { dev::get().and_then(|d| d.lock().unwrap().upload(data, ty, rows, cols, scale)) };
         Ok(Mat { data, ty, rows, cols, cpu, gpu, scale })
     }
 

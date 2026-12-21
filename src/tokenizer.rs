@@ -93,7 +93,7 @@ fn pre_regexes(pre: &str) -> Option<&'static [&'static str]> {
         "flint" => &FLINT_RE,
         "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
         "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
-        "inkling2" | "gigachat4" => &[GPT4O_RE],
+        "inkling2" | "gigachat4" | "llama4" => &[GPT4O_RE],
         "raon" => &[RAON_RE],
         "tekken-num3" => &[TEKKEN_NUM3_RE],
         _ => return None,
@@ -297,6 +297,14 @@ mod tests {
         let ids = |merges| BPE::builder().vocab_and_merges(vocab.clone(), merges).build().unwrap()
             .tokenize("abcab").unwrap().into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(kept), ids(good));
+    }
+
+    /// llama.cpp maps `tokenizer.ggml.pre = llama4` (Muse Glimmer 1.5) to the GPT-4o split, the same one as `inkling2`.
+    #[test]
+    fn llama4_uses_the_gpt4o_split() {
+        assert_eq!(super::pre_regexes("llama4"), Some(&[super::GPT4O_RE][..]));
+        assert_eq!(super::pre_regexes("llama4"), super::pre_regexes("inkling2"));
+        assert!(super::pre_regexes("llama5").is_none());
     }
 
     /// Ids from llama.cpp `llama-tokenize --ids` (BOS first) for the NemoChonk-Nano GGUF, `tokenizer.ggml.pre = tekken-num3`.
