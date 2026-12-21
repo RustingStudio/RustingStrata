@@ -292,9 +292,14 @@ struct Engine {
     /// Sequences in GPU memory at once (`serve --parallel`).
     #[arg(skip)]
     parallel: usize,
-    /// `mtp_model` was found next to the model, not given: drafts stay at the calibrated count, else 0.
+    /// `mtp_model` was found next to the model, not given: drafts stay at the calibrated count, else the
+    /// `head_drafts` default.
     #[arg(skip)]
     mtp_auto: bool,
+    /// `serve` and `chat`: without `--mtp` or a calibration, a MoE model with an MTP head drafts with it
+    /// (`RESIDENT_DEFAULT_MTP`, capped by `cap_default_mtp`). `bench` and the others keep no drafts.
+    #[arg(skip)]
+    head_drafts: bool,
     /// Multimodal projector (mmproj) GGUF used by `--image` (default: an `mmproj*.gguf` next to the model; `none`
     /// loads no projector).
     #[arg(long)]
@@ -1012,7 +1017,7 @@ impl Engine {
         let auto_given = self.chunk == Some(ChunkArg::Dynamic);
         let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
-        let mut mtp_cal = false;
+        let (mut mtp_cal, mut head_default) = (false, false);
         self.chunk = Some(match self.chunk {
             Some(c) => c,
             None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
@@ -1032,7 +1037,9 @@ impl Engine {
         } else if ngram_cfg.is_enabled() && self.mtp.is_none() {
             self.mtp = Some(0);
         } else if self.mtp.is_none() {
-            self.mtp = Some(cal_mtp.unwrap_or(0));
+            head_default = cal_mtp.is_none() && self.head_drafts && self.gpu && self.parallel <= 1
+                && m.cfg.n_nextn > 0 && m.cfg.is_moe();
+            self.mtp = Some(cal_mtp.unwrap_or(if head_default { RESIDENT_DEFAULT_MTP } else { 0 }));
             mtp_cal = cal_mtp.is_some();
         }
         let short = self.short.unwrap_or_else(|| get("short").unwrap_or(32));
@@ -1147,13 +1154,14 @@ impl Engine {
             let k = g.set_rpc(remotes);
             if k < mtp { mtp = k; self.mtp = Some(mtp); }
         }
-        let post_capped = cap_default_mtp(mtp, mtp_given, mtp_cal, g.has_offloaded_experts());
+        let post_capped = cap_default_mtp(mtp, mtp_given, mtp_cal, g.has_offloaded_experts(), head_default);
         if post_capped < g.k {
             let actual = g.cap_k(post_capped);
             say!("--mtp: capping default {mtp} to {actual} (partially offloaded MoE; pass --mtp {mtp} to override)");
             mtp = actual;
             self.mtp = Some(mtp);
         }
+        if head_default && mtp > 0 { say!("--mtp {mtp}: the model's MTP head drafts by default (--mtp 0 turns it off)"); }
         if ngram_cfg.is_enabled() && self.parallel <= 1 {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
             g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
@@ -1847,8 +1855,16 @@ const LOAD_HINT: &str = "loading the model onto the GPU failed (if VRAM ran out:
 /// calibrated values intact (applies to MTP, DFlash, and standalone draft models).
 const PARTIAL_MOE_DEFAULT_MTP: usize = 3;
 
-fn cap_default_mtp(mtp: usize, mtp_given: bool, mtp_cal: bool, offloaded_moe: bool) -> usize {
-    if !mtp_given && !mtp_cal && offloaded_moe { mtp.min(PARTIAL_MOE_DEFAULT_MTP) } else { mtp }
+/// `serve` and `chat` draft this many tokens a step with a MoE model's own MTP head when neither `--mtp` nor a
+/// calibration sets the count; `cap_default_mtp` lowers it to `OFFLOADED_HEAD_DEFAULT_MTP` when experts are outside
+/// VRAM. Measured on Qwen4-35B-A3B and Qwen3.6-35B-A3B: with every expert in VRAM 2 drafts beat 1, and with 10% of
+/// them in VRAM 1 draft still beat none while 3 lost.
+const RESIDENT_DEFAULT_MTP: usize = 2;
+const OFFLOADED_HEAD_DEFAULT_MTP: usize = 1;
+
+fn cap_default_mtp(mtp: usize, mtp_given: bool, mtp_cal: bool, offloaded_moe: bool, head_default: bool) -> usize {
+    if mtp_given || mtp_cal || !offloaded_moe { return mtp; }
+    mtp.min(if head_default { OFFLOADED_HEAD_DEFAULT_MTP } else { PARTIAL_MOE_DEFAULT_MTP })
 }
 
 /// Settle the flag combinations that cannot all take effect: an invalid request (`--parallel` outside 1..=255) is an
@@ -3442,6 +3458,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             std::process::exit(cmd.status()?.code().unwrap_or(1));
         }
         Cmd::Chat { model, system, n, image, video, mut engine } => {
+            engine.head_drafts = true;
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let think = engine.think_default;
             let (interval, pretty, graph) = engine.status_options()?;
@@ -3666,6 +3683,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_FIXED_EXPERTS"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
             engine.parallel = host.parallel;
+            engine.head_drafts = true;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
             let dir = models_dir.unwrap_or_else(models_dir_default);
@@ -3676,6 +3694,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 for r in entries {
                     let mut e = r.engine.clone();
                     e.parallel = host.parallel;
+                    e.head_drafts = true;
                     let _ = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     let path = resolve_model(&r.model, file.parent().unwrap_or(Path::new("")), &dir).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     say!("router: {} = {}", r.alias, path.display());
@@ -9029,12 +9048,15 @@ mod effort_levels_tests {
 
     #[test]
     fn default_mtp_caps_partially_offloaded_moe_only_when_unset() {
-        assert_eq!(cap_default_mtp(7, false, false, true), 3);
-        assert_eq!(cap_default_mtp(4, false, false, true), 3);
-        assert_eq!(cap_default_mtp(2, false, false, true), 2);
-        assert_eq!(cap_default_mtp(7, true, false, true), 7);
-        assert_eq!(cap_default_mtp(7, false, true, true), 7);
-        assert_eq!(cap_default_mtp(7, false, false, false), 7);
+        assert_eq!(cap_default_mtp(7, false, false, true, false), 3);
+        assert_eq!(cap_default_mtp(4, false, false, true, false), 3);
+        assert_eq!(cap_default_mtp(2, false, false, true, false), 2);
+        assert_eq!(cap_default_mtp(7, true, false, true, false), 7);
+        assert_eq!(cap_default_mtp(7, false, true, true, false), 7);
+        assert_eq!(cap_default_mtp(7, false, false, false, false), 7);
+        // The head's own default: 2 with every expert in VRAM, 1 with some outside it.
+        assert_eq!(cap_default_mtp(RESIDENT_DEFAULT_MTP, false, false, false, true), 2);
+        assert_eq!(cap_default_mtp(RESIDENT_DEFAULT_MTP, false, false, true, true), 1);
     }
 }
 

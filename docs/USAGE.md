@@ -338,7 +338,7 @@ flags work with the Qwen-family models only.
 |---|---|---|
 | `--chunk N`, `--chunk dynamic` | calibrated, else 4096; `dynamic` rests at `STRATA_CHUNK_MIN` (256) | Prefill chunk in tokens (GPU). `dynamic` lets each prompt take the buffer it needs out of the expert arena. |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
-| `--mtp [N]` | calibrated, else 0 | Drafts N tokens a step with the model's MTP head. |
+| `--mtp [N]` | calibrated, else 2 for a MoE model with an MTP head in `serve` and `chat` (1 with experts outside VRAM), else 0 | Drafts N tokens a step with the model's MTP head. |
 | `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
 | `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
 | `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |
@@ -366,8 +366,9 @@ flags work with the Qwen-family models only.
   4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
-- Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
-  drafts.
+- Deeper drafts pay less as experts move to the CPU. Qwen4-35B-A3B UD-Q2_K_XL with 10% of its experts in VRAM (GTX
+  1660 SUPER) decoded 15% faster with `--mtp 1` than without drafts, 7% faster with `--mtp 2` and 3% slower with
+  `--mtp 3`. With every expert in VRAM (L4), `--mtp 2` decoded 59% faster. `--mtp 0` turns the default drafts off.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit
   bias runs without drafts.
 - `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It
