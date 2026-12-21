@@ -127,11 +127,62 @@ pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 
     }
 }
 
+// Each key serves all query heads. Pack one query once and vectorize across
+// heads, preserving the original accumulation order within each dot product.
+pub(crate) fn pack_heads<const H: usize>(q: &[f32], width: usize) -> Vec<[f32; H]> {
+    debug_assert_eq!(q.len(), width * H);
+    (0..width).map(|i| std::array::from_fn(|h| q[h * width + i])).collect()
+}
+
+#[inline]
+fn head_dots<const H: usize>(q: &[[f32; H]], key: &[f32]) -> [f32; H] {
+    debug_assert_eq!(q.len(), key.len());
+    let mut scores = [0.0; H];
+    for (row, &k) in q.iter().zip(key) {
+        for h in 0..H { scores[h] += row[h] * k; }
+    }
+    scores
+}
+
+// Four independent sums hide add latency and share the packed query.
+// Keep the original order of operations within each head.
+#[inline]
+fn four_keys<const H: usize>(q: &[[f32; H]], keys: [&[f32]; 4]) -> [[f32; H]; 4] {
+    let mut scores = [[0.0; H]; 4];
+    let [a, b, c, d] = keys;
+    for (row, (((&a, &b), &c), &d)) in q.iter().zip(a.iter().zip(b).zip(c).zip(d)) {
+        for (sum, k) in scores.iter_mut().zip([a, b, c, d]) {
+            for h in 0..H { sum[h] += row[h] * k; }
+        }
+    }
+    scores
+}
+
+#[inline]
+pub(crate) fn packed_dots<'a, const H: usize>(
+    q: &[[f32; H]], n: usize, key: impl Fn(usize) -> &'a [f32], mut emit: impl FnMut(usize, [f32; H]),
+) {
+    let mut i = 0;
+    while i + 4 <= n {
+        for row in four_keys(q, std::array::from_fn(|j| key(i + j))) {
+            emit(i, row);
+            i += 1;
+        }
+    }
+    for j in i..n { emit(j, head_dots(q, key(j))); }
+}
+
 /// Indices of the `k` largest values, descending; ties go to the lower index.
 pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
+    if k == 0 { return Vec::new(); }
     let mut idx: Vec<usize> = (0..p.len()).collect();
-    idx.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
-    idx.truncate(k);
+    // Break ties during selection too, so tied experts at the cutoff keep their original order.
+    let rank = |&a: &usize, &b: &usize| p[b].total_cmp(&p[a]).then(a.cmp(&b));
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k, rank);
+        idx.truncate(k);
+    }
+    idx.sort_unstable_by(rank);
     idx
 }
 
@@ -305,19 +356,7 @@ impl Sampler {
         let lo = m - 21.0 * self.temp;
         let mut c: Vec<(usize, f32)> = adj.drain(..).filter(|x| x.1 >= lo)
             .map(|(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
-        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        if self.top_k > 0 { c.truncate(self.top_k); }
-        let total: f32 = c.iter().map(|x| x.1).sum();
-        let (mut acc, mut n) = (0.0, c.len());
-        for (j, x) in c.iter().enumerate() {
-            acc += x.1;
-            if acc >= self.top_p * total { n = j + 1; break; }
-        }
-        c.truncate(n);
-        if self.min_p > 0.0 {
-            let w = self.min_p.powf(1.0 / self.temp);
-            c.retain(|x| x.1 >= w);
-        }
+        self.filter_candidates(&mut c);
         Some(c)
     }
 
@@ -503,8 +542,18 @@ impl Sampler {
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
         let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
             .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
-        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        if self.top_k > 0 { c.truncate(self.top_k); }
+        self.filter_candidates(&mut c);
+        c
+    }
+
+    // Full logits and GPU shortlists must use identical cutoff and tie rules.
+    fn filter_candidates(&self, c: &mut Vec<(usize, f32)>) {
+        let rank = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if self.top_k > 0 && self.top_k < c.len() {
+            c.select_nth_unstable_by(self.top_k, rank);
+            c.truncate(self.top_k);
+        }
+        c.sort_unstable_by(rank);
         let total: f32 = c.iter().map(|x| x.1).sum();
         let (mut acc, mut n) = (0.0, c.len());
         for (j, x) in c.iter().enumerate() {
@@ -518,7 +567,6 @@ impl Sampler {
             let w = self.min_p.powf(1.0 / self.temp);
             c.retain(|x| x.1 >= w);
         }
-        c
     }
 
     /// A token drawn from `c` in proportion to the weights.
@@ -545,6 +593,54 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_scores_match_scalar_attention_and_indexer() {
+        fn check<const H: usize>(width: usize) {
+            let query: Vec<_> = (0..H * width).map(|i| (i as f32 * 0.031).sin()).collect();
+            let packed = pack_heads::<H>(&query, width);
+            let key = |i: usize| &query[i..i + width];
+            for n in 0..12 {
+                let mut count = 0;
+                packed_dots(&packed, n, key, |i, row| {
+                    assert_eq!(i, count);
+                    count += 1;
+                    for (score, q) in row.iter().zip(query.chunks_exact(width)) {
+                        let want: f32 = q.iter().zip(key(i)).map(|(a, b)| a * b).sum();
+                        assert_eq!(score.to_bits(), want.to_bits());
+                    }
+                });
+                assert_eq!(count, n);
+            }
+        }
+        check::<4>(128);
+        check::<16>(256);
+    }
+
+    #[test]
+    fn top_k_matches_full_sort_at_the_cutoff() {
+        let special = [0.0, -0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.5, 0.5];
+        for n in [0, 1, 8, 128, 256, 4096] {
+            let p: Vec<_> = (0..n).map(|i| special[(i * 13) % special.len()]).collect();
+            let mut ids: Vec<_> = (0..n).collect();
+            ids.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+            for k in [0, 1, 8, 32, n / 2, n, n + 1] {
+                assert_eq!(top_k(&p, k), &ids[..k.min(n)]);
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_top_k_matches_sorted_weights() {
+        let logits: Vec<_> = (0..4096).map(|i| (i * 13 % 97) as f32 / 10.0).collect();
+        let mut sampler = Sampler { temp: 0.8, ..Sampler::greedy() };
+        let mut full = sampler.cands(&logits);
+        full.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for k in [1, 20, 64, 4096, 4097] {
+            sampler.top_k = k;
+            assert_eq!(sampler.cands(&logits), &full[..k.min(full.len())]);
+        }
+    }
 
     #[test]
     fn min_p_drops_the_unlikely_tokens() {

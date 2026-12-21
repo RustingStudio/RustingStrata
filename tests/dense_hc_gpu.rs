@@ -8,7 +8,7 @@ fn write_str(b: &mut Vec<u8>, s: &str) {
     b.extend_from_slice(s.as_bytes());
 }
 
-fn build_synthetic_dense_hc_qwen4(path: &std::path::Path) {
+fn build_synthetic_dense_hc_qwen4(path: &std::path::Path, qsa: bool) {
     let n_vocab = 32usize;
     let n_embd = 64usize;
     let n_ff = 128usize;
@@ -73,6 +73,12 @@ fn build_synthetic_dense_hc_qwen4(path: &std::path::Path) {
     kv_u32!("qwen4exp.hyper_connection.count", hc);
     kv_u32!("qwen4exp.hyper_connection.low_rank", hc_rank);
 
+    if qsa {
+        kv_u32!("qwen4exp.attention.indexer.head_count", 4);
+        kv_u32!("qwen4exp.attention.indexer.key_length", 128);
+        kv_u32!("qwen4exp.attention.indexer.top_k", 8);
+    }
+
     let mut tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
     let mut seed = 42u32;
     let mut add_t = |name: String, dims: Vec<u64>, scale: f32, bias: f32| {
@@ -113,6 +119,13 @@ fn build_synthetic_dense_hc_qwen4(path: &std::path::Path) {
             add_t(format!("blk.{il}.ssm_norm.weight"), vec![ssm_d_state as u64], 0.05, 1.0);
             add_t(format!("blk.{il}.ssm_out.weight"), vec![ssm_d_inner as u64, n_embd as u64], 0.1, 0.0);
         } else {
+            if qsa {
+                add_t(format!("blk.{il}.indexer.k_proj.weight"), vec![n_embd as u64, 128], 0.1, 0.0);
+                add_t(format!("blk.{il}.indexer.q_proj.weight"), vec![n_embd as u64, 512], 0.1, 0.0);
+                for name in ["k_norm", "q_norm"] {
+                    add_t(format!("blk.{il}.indexer.{name}.weight"), vec![128], 0.05, 1.0);
+                }
+            }
             // Full attention mixer (q_gate: 2 * n_head * head_dim)
             add_t(format!("blk.{il}.attn_q.weight"), vec![n_embd as u64, (2 * n_head * head_dim) as u64], 0.1, 0.0);
             add_t(format!("blk.{il}.attn_k.weight"), vec![n_embd as u64, (n_head_kv * head_dim) as u64], 0.1, 0.0);
@@ -155,10 +168,36 @@ fn build_synthetic_dense_hc_qwen4(path: &std::path::Path) {
 }
 
 #[test]
+fn qwen4_cpu_qsa_survives_partial_prefill_blocks() {
+    let path = std::env::temp_dir().join(format!("strata_qsa_{}.gguf", std::process::id()));
+    build_synthetic_dense_hc_qwen4(&path, true);
+    {
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert_eq!(m.cfg.idx_top_k, 8);
+        let mut single = State::new(&m.cfg);
+        let mut batch = State::new(&m.cfg);
+        let ids: Vec<u32> = (0..61).map(|i| (i * 7 + 3) % 32).collect();
+        // The first sparse query is at 12 tokens. Cross it with a single
+        // step, then alternate batched and single updates to partial blocks.
+        let mut start = 0;
+        for end in [5, 11, 12, 19, 20, 59, 60, 61] {
+            let chunk = &ids[start..end];
+            let mut want = Vec::new();
+            for &id in chunk { want = m.step(&mut single, id); }
+            let got = m.prefill(&mut batch, chunk, &mut |_| {});
+            assert_eq!(got, want, "after {end} tokens");
+            start = end;
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn dense_qwen4exp_hc_gpu_matches_cpu() {
     let _gpu = common::gpu_lock();
     let path = std::env::temp_dir().join(format!("strata_dense_hc_{}.gguf", std::process::id()));
-    build_synthetic_dense_hc_qwen4(&path);
+    build_synthetic_dense_hc_qwen4(&path, false);
     struct Rm(std::path::PathBuf);
     impl Drop for Rm { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
     let _rm = Rm(path.clone());
