@@ -2290,6 +2290,8 @@ function ctxUse(chat = cur, ctx = lastStats?.ctx) {
   return used && ctx ? { used, ctx, pct: 100 * used / ctx } : null;
 }
 const acPct = () => +$('acpct').value || 80;
+const acKeep = () => Math.max(0, Math.floor(+$('ackeep').value || 0));
+const canCompact = (p, keep) => view(p).msgs.length > keep;
 const autoDue = (u, on, pct) => !!(on && u && u.pct >= pct);
 function ctxShow() {
   const u = ctxUse(), b = $('ctxm'), at = acPct();
@@ -2302,17 +2304,19 @@ function ctxShow() {
 $('ctxm').onclick = () => cmd('context');
 // Sums up the chat on the active path (`extra`: more instructions). Returns whether a summary was made.
 async function compact(extra = '') {
-  const p = path(cur), keep = Math.max(0, Math.floor(+$('ackeep').value || 0));
+  const p = path(cur), keep = acKeep();
   if (busy) return false;
   if (!$('model').value) { status('Load a model first.', true); return false; }
-  if (view(p).msgs.length <= keep) { status('Nothing to compact yet.'); return false; }
+  if (!canCompact(p, keep)) { status('Nothing to compact yet.'); return false; }
   status('Summing up the chat…');
   await reply(false, 0, { ...runSet(), think: $('think').options[0]?.value || 'off' }, { extra: [$('acextra').value.trim(), extra].filter(Boolean).join('\n'), keep, before: ctxUse()?.used });
   return !!path(cur).at(-1)?.compact;
 }
 // Before a message goes: a summary first when auto compact is on and the chat is full enough.
 async function autoCompact() {
-  if (!autoDue(ctxUse(), $('acon').checked, acPct()) || path(cur).at(-1)?.compact) return true;
+  if (!autoDue(ctxUse(), $('acon').checked, acPct())) return true;
+  const p = path(cur);
+  if (p.at(-1)?.compact || !canCompact(p, acKeep())) return true;
   return compact();
 }
 // Goal and loop bars above the composer.
@@ -2997,6 +3001,11 @@ function selftest() {
     }],
     ['autocompact threshold', () => !autoDue(null, true, 80) && !autoDue({ pct: 79.9 }, true, 80) && autoDue({ pct: 80 }, true, 80) && !autoDue({ pct: 95 }, false, 80)
       && ctxUse({ nodes: [{ nid: 1, used: 500 }], leaf: 1 }, 1000).pct === 50 && ctxUse({ nodes: [{ nid: 1 }], leaf: 1 }, 1000) === null],
+    ['compact keep count', () => {
+      const p = [{ role: 'user' }, { role: 'assistant' }];
+      return !canCompact([], 0) && canCompact(p.slice(0, 1), 0) && !canCompact(p, 3) && !canCompact(p, 2) && canCompact(p, 1)
+        && !canCompact([...p, { compact: true }, ...p], 2);
+    }],
     ['load options', () => {
       const ids = ['emmproj', 'eple', 'ecache', 'emargin'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
       try {
