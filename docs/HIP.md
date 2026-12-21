@@ -45,7 +45,7 @@ output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)
 HIP runs everything the Vulkan backend runs.
 
 - Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), Qwen4-35B-A3B,
-  GigaChat 4 37B-A4B, Inkling 2 Mini and NemoChonk Nano (Q4_K_M; the MXFP4 file has no HIP kernels).
+  GigaChat 4 37B-A4B, Inkling 2 Mini and NemoChonk Nano (Q4_K_M and MXFP4).
 - `serve`, checked on Qwen3.5-9B: `GET /v1/models`, chat completions with and without `stream: true`, and the prompt
   cache across turns (`prompt_tokens_details.cached_tokens` on a follow-up request).
 

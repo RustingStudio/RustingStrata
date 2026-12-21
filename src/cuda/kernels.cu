@@ -1059,7 +1059,7 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
 }
 
 // A super-block read split in two for gemv_rows_q: load() issues the lane's loads only, dec() decodes the words
-// held. The default keeps QS<T>::get whole (dec does the loads); Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS split, so a warp's
+// held. The default keeps QS<T>::get whole (dec does the loads); Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS and MXFP4 split, so a warp's
 // NR rows of loads go out together. The decode is QI<T>::get's, bit for bit.
 template <int T> struct QR {
     static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (an unsplit Q6_K head: 1871 -> 2123 us)
@@ -1146,6 +1146,31 @@ template <> struct QR<23> {  // IQ4_XS: QI<23>::get's two 8-byte loads, the head
         lo = lut16h(w.x, sh, IQ4NL_T); hi = lut16h(w.y, sh, IQ4NL_T);
     }
 };
+// MXFP4: the scale byte and the lane's 8 code bytes as three aligned words, as Q6_K's ld8a2 (17-byte blocks start at
+// any byte). QI<39>::get reads the 8 bytewise. The decode is its, bit for bit.
+template <> struct QR<39> {
+    static constexpr bool SPLIT = true;
+    u32 l0, l1, l2, sh, e;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* b = p + 17 * (sub >> 2);
+        const u8* q = b + 1 + ((sub & 1) * 8);
+        // The word at a + 8 holds a byte the lane needs whenever off != 0, so the read stays in that word's 4 bytes.
+        size_t off = (size_t)q & 3;
+        const u8* a = q - off;
+        sh = (u32)off * 8;
+        e = b[0];
+        l0 = ldu32(a); l1 = ldu32(a + 4); l2 = ldu32(a + (off ? 8 : 4));
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float&) const {
+        u32 h = (sub & 2) ? 4 : 0;  // r = (sub & 3) * 8: the high nibbles for r >= 16
+        d = mxfp4_scale(e);
+        lo = lut16h(__funnelshift_r(l0, l1, sh), h, FP4_T); hi = lut16h(__funnelshift_r(l1, l2, sh), h, FP4_T);
+    }
+};
+
+// Whether gemv_ and moe_gemv take the multi-row path for rows of `cols` columns. MXFP4 only below 1024 columns: on the 9070 XT it took
+// moe_gemv 4096x768 from 45.9 to 39.1 us, but 768x4096 from 33.6 to 38.2 us and a 4096x3072 gemv from 411 to 335 GB/s.
+template <int T> __device__ __forceinline__ bool split_rows(int cols) { return QR<T>::SPLIT && (T != 39 || cols < 1024); }
 
 // gemv_row_q over NR rows of one warp at once (rows row, row + nw, ...; weights rowb bytes apart): every row's loads
 // of a super-block go out before any of them is used, so a warp keeps NR rows of reads in flight instead of one. A
@@ -1266,7 +1291,7 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
             for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
         }
 #define GEMVN_ROWS(T, SBB, P)                                                                                   \
-        if constexpr (QR<T>::SPLIT) {                                                                           \
+        if constexpr (QR<T>::SPLIT && T != 39) {  /* MXFP4: see split_rows; gemvn has no rows that short */         \
             size_t rb = ROWB(cols, SBB);                                                                        \
             if (nt == 2) GEMVN_ROWS_(T, SBB, P, 2) else if (nt == 3) GEMVN_ROWS_(T, SBB, P, 3) else if (nt == 4) GEMVN_ROWS_(T, SBB, P, 4) \
         }
@@ -1408,7 +1433,7 @@ FTYPES(DEF_FGEMV)
         /* Called once with the global xq and once with the shared sx, never with a pointer chosen between them: */ \
         /* that would be a generic pointer, read with flat loads on HIP. */                                     \
         auto run = [&](const signed char* xs, const float* xd) {                                                \
-            if (STRATA_HIP ? QR<T>::SPLIT : T == 143) {  /* as moe_gemv: a warp's rows read together (PTQ1_0 on CUDA: 23.9 -> 25.0 tok/s) */ \
+            if (STRATA_HIP ? split_rows<T>(cols) : T == 143) {  /* as moe_gemv: a warp's rows read together (PTQ1_0 on CUDA: 23.9 -> 25.0 tok/s) */ \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
             }                                                                                                   \
@@ -1431,7 +1456,7 @@ FTYPES(DEF_FGEMV)
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
             /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K and IQ4_XS */ \
             /* too: their split reads came later and no expert matrix of either has been timed with one. */     \
-            if (STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) {                                             \
+            if (STRATA_HIP && split_rows<T>(cols) && T != 14 && T != 23) {                                         \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             }                                                                                                   \
