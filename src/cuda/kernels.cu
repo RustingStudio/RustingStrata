@@ -2119,7 +2119,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 #define GEMMI_WMMA 0
 #endif
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A
-template <int T, int SBB, int BM, bool SM>
+template <int T, int SBB, int BM, bool SM, bool RP = false>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     // smem pitch in bytes: 64 int8 + 16 of padding, which keeps rows 16-byte aligned for the vector copies. The
@@ -2159,7 +2159,8 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     };
     // W: thread decodes the 16 weights (subs 2 wi, 2 wi + 1 of the step) of row wr_.
     int wr_ = tid >> 2, wi = tid & 3;
-    const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * ROWB(cols, SBB) : nullptr;
+    const size_t rp_stride = (size_t)(((cols + cols / 16 + cols / 128) + 15) & ~15);
+    const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * (RP ? rp_stride : ROWB(cols, SBB)) : nullptr;
     const bool v16 = ((size_t)tl.w & 15) == 0 && ROWB(cols, SBB) % 16 == 0;  // QI::get2's 16-byte loads
     float acc[2][4][4] = {};
 #if GEMMI_WMMA
@@ -2176,6 +2177,14 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         lo0 = hi0 = lo1 = hi1 = 0; wd0 = wm0 = 0.f;
         float d1, m1;
         if (wp) {
+            if constexpr (RP) {
+                // Repacked Q6_K row: cols int8, cols/16 int8 scales, cols/128 bytes of per-256 f16 d, padded to a
+                // 16-byte stride. The bytes are the QI<14>::get outputs; d*sc is the same product as unrepacked.
+                const u8* row = tl.w + (size_t)(n0 + wr_) * rp_stride;
+                const int4 q = *(const int4*)(row + kb * 64 + wi * 16);
+                lo0 = q.x; hi0 = q.y; lo1 = q.z; hi1 = q.w;
+                wd0 = ldh(row + cols + cols / 16 + 2 * (kb >> 2)) * (float)((const signed char*)(row + cols))[kb * 4 + wi];
+            } else {
             const u8* sbp = wp + (size_t)(kb >> 2) * SBB;
             int sub = (kb & 3) * 8 + 2 * wi;
             if constexpr (T == 12) {
@@ -2183,6 +2192,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
             }
             QI<T>::get(sbp, sub, lo0, hi0, wd0, wm0);
             QI<T>::get(sbp, sub + 1, lo1, hi1, d1, m1);
+            }
         }
     };
     auto stw = [&]() {
@@ -2689,6 +2699,40 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
         else gemmi_q<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);               \
     }
 ITYPES(DEF_GEMMI)
+
+// Dense Q6_K repack (STRATA_Q6K_REPACK=1): rows of int8 (the QI<14>::get bytes), cols/16 int8 scales and per-256
+// f16 d, padded to 16 bytes a row. gemmi_q6_k_r / gemmis_q6_k_r read this layout with the same fold as gemmi_q6_k.
+extern "C" __global__ void repack_q6k(const u8* w, int rows, int cols, u8* out) {
+    const size_t rb = (size_t)cols * 210 / 256;
+    const size_t stride = ((size_t)(cols + cols / 16 + cols / 128) + 15) & ~(size_t)15;
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const u8* b = w + (size_t)r * rb;
+    u8* o = out + (size_t)r * stride;
+    signed char* sc = (signed char*)(o + cols);
+    u16* dout = (u16*)(o + cols + cols / 16);
+    for (int e0 = threadIdx.x * 16; e0 < cols; e0 += blockDim.x * 16) {
+        const u8* sbp = b + (size_t)(e0 >> 8) * 210;
+        int sub = (e0 & 255) >> 3, l = (sub * 8) & 31, qt = ((sub * 8) & 127) >> 5;
+        int lo0, hi0, lo1, hi1; float d, m, d1, m1;
+        QI<14>::get(sbp, sub, lo0, hi0, d, m);
+        QI<14>::get(sbp, sub + 1, lo1, hi1, d1, m1);
+        *(int4*)(o + e0) = make_int4(lo0, hi0, lo1, hi1);
+        int n = (sub * 8) >> 7;
+        sc[e0 / 16] = (signed char)sbp[192 + 8 * n + (l >> 4) + 2 * qt];
+        if ((e0 & 255) == 0) dout[e0 >> 8] = (u16)ld16(sbp + 208);
+    }
+}
+#if GEMMI_WMMA
+extern "C" __global__ void __launch_bounds__(256, 2) gemmi_q6_k_r(const GemmTile* tiles, const u8* wd, int nd, const u8* x,
+        const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
+    gemmi_q<14, 210, 128, false, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);
+}
+extern "C" __global__ void __launch_bounds__(256) gemmis_q6_k_r(const GemmTile* tiles, const u8* wd, int nd, const u8* x,
+        const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
+    gemmi_q<14, 210, 128, true, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);
+}
+#endif
 #endif
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
