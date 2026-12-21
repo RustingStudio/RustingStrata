@@ -1484,21 +1484,33 @@ impl<'a> Model<'a> {
         vc.extend_from_slice(v);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
-        let mut sc = vec![0f32; cells.len()];
-        for i in 0..nh {
-            let g = i / (nh / nkv);
-            let qh = &q[i * hd..(i + 1) * hd];
-            for (&t, s) in cells.iter().zip(sc.iter_mut()) {
-                let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+        // Qwen4 has eight queries per KV head. Four at a time leaves four
+        // independent tasks and avoids a separate cache scan for every head.
+        if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64 {
+            out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
+                let start = group * 4 * hd;
+                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, kc, vc, cells.len(), scale,
+                    |i| (cells[i] * nkv + group / 2) * hd, ops::softmax);
+            });
+        } else {
+            let mut sc = vec![0f32; cells.len()];
+            for i in 0..nh {
+                let g = i / (nh / nkv);
+                let qh = &q[i * hd..(i + 1) * hd];
+                for (&t, s) in cells.iter().zip(sc.iter_mut()) {
+                    let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
+                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                }
+                ops::softmax_sink(&mut sc, sinks.get(i).copied());
+                let oh = &mut out[i * hd..(i + 1) * hd];
+                for (&t, p) in cells.iter().zip(&sc) {
+                    let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
+                    for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                }
             }
-            ops::softmax_sink(&mut sc, sinks.get(i).copied());
-            let oh = &mut out[i * hd..(i + 1) * hd];
-            for (&t, p) in cells.iter().zip(&sc) {
-                let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
-            }
-            if c.q_gate {
+        }
+        if c.q_gate {
+            for (i, oh) in out.chunks_exact_mut(hd).enumerate() {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];
                 for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
             }

@@ -172,6 +172,32 @@ pub(crate) fn packed_dots<'a, const H: usize>(
     for j in i..n { emit(j, head_dots(q, key(j))); }
 }
 
+/// A group of query heads sharing one KV head. The offset maps each visible
+/// position to its row in both caches, including sparse and interleaved rows.
+pub(crate) fn grouped_attention<const H: usize>(
+    query: &[f32], out: &mut [f32], k: &[f32], v: &[f32], n: usize, scale: f32,
+    offset: impl Fn(usize) -> usize, normalize: impl Fn(&mut [f32]),
+) {
+    let width = query.len() / H;
+    let packed = pack_heads::<H>(query, width);
+    let mut scores = vec![0.0; H * n];
+    packed_dots(&packed, n, |i| {
+        let start = offset(i);
+        &k[start..start + width]
+    }, |i, row| {
+        for (h, s) in row.into_iter().enumerate() { scores[h * n + i] = s * scale; }
+    });
+    for row in scores.chunks_exact_mut(n) { normalize(row); }
+    for i in 0..n {
+        let start = offset(i);
+        let value = &v[start..start + width];
+        for (h, row) in out.chunks_exact_mut(width).enumerate() {
+            let w = scores[h * n + i];
+            for (x, y) in row.iter_mut().zip(value) { *x += w * y; }
+        }
+    }
+}
+
 /// Indices of the `k` largest values, descending; ties go to the lower index.
 pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
     if k == 0 { return Vec::new(); }
@@ -593,6 +619,35 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_attention_matches_independent_heads() {
+        fn check<const H: usize>(width: usize) {
+            let make = |n, f: f32| (0..n).map(|i| (i as f32 * f).sin()).collect::<Vec<_>>();
+            let q = make(H * width, 0.031);
+            let k = make(256 * width, 0.023);
+            let v = make(256 * width, 0.017);
+            let scale = 1.0 / (width as f32).sqrt();
+            let offset = |i: usize| (i * 3 + 1) * width;
+            for n in [1, 3, 4, 64, 65, 66, 67] {
+                let mut out = vec![0.0; q.len()];
+                grouped_attention::<H>(&q, &mut out, &k, &v, n, scale, offset, softmax);
+                for (qh, got) in q.chunks_exact(width).zip(out.chunks_exact(width)) {
+                    let mut scores: Vec<_> = (0..n).map(|i| {
+                        qh.iter().zip(&k[offset(i)..]).map(|(x, y)| x * y).sum::<f32>() * scale
+                    }).collect();
+                    softmax(&mut scores);
+                    let mut want = vec![0.0; width];
+                    for (i, w) in scores.into_iter().enumerate() {
+                        for (x, y) in want.iter_mut().zip(&v[offset(i)..]) { *x += w * y; }
+                    }
+                    assert_eq!(got, want);
+                }
+            }
+        }
+        check::<4>(256);
+        check::<16>(256);
+    }
 
     #[test]
     fn packed_scores_match_scalar_attention_and_indexer() {

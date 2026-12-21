@@ -10,7 +10,7 @@ use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::hy4::forward::{sigmoid, silu};
-use crate::ops::{pack_heads, packed_dots};
+use crate::ops::{grouped_attention, pack_heads, packed_dots};
 use anyhow::Result;
 use half::f16;
 use rayon::prelude::*;
@@ -959,27 +959,32 @@ impl<'a> NemoModel<'a> {
         att.par_chunks_mut(nh * hd).zip(picks.into_par_iter()).enumerate().for_each(|(t, (out, picked))| {
             let keys = picked.unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
             let n = keys.len();
-            if nt >= 4 {
-                // A chunk has a task for every token; the heads share the keys, so each K and V row is read once for all of them.
-                let mut sc = vec![0f32; nh * n];
-                let query = &qp[t * nh * hd..(t + 1) * nh * hd];
-                let key = |i: usize| &kc[keys[i] as usize * hd..(keys[i] as usize + 1) * hd];
-                if nh == 16 {
-                    let packed = pack_heads::<16>(query, hd);
-                    packed_dots(&packed, n, key, |i, row| {
-                        for (h, v) in row.into_iter().enumerate() { sc[h * n + i] = v * scale; }
-                    });
+            let query = &qp[t * nh * hd..(t + 1) * nh * hd];
+            let normalize = |p: &mut [f32]| {
+                let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                let mut z = 0f32;
+                for s in p.iter_mut() { *s = (*s - mx).exp(); z += *s; }
+                for s in p.iter_mut() { *s /= z; }
+            };
+            if nh == 16 && n > 0 {
+                let offset = |i: usize| keys[i] as usize * hd;
+                if nt >= 4 {
+                    grouped_attention::<16>(query, out, kc, vc, n, scale, offset, normalize);
                 } else {
-                    for i in 0..n {
-                        for h in 0..nh { sc[h * n + i] = dot(&query[h * hd..(h + 1) * hd], key(i)) * scale; }
-                    }
+                    // For short chunks, parallelize across groups of heads sharing the same KV rows.
+                    out.par_chunks_mut(4 * hd).zip(query.par_chunks(4 * hd)).for_each(|(rows, q)| {
+                        grouped_attention::<4>(q, rows, kc, vc, n, scale, offset, normalize);
+                    });
                 }
-                for p in sc.chunks_exact_mut(n) {
-                    let mx = p.iter().cloned().fold(f32::MIN, f32::max);
-                    let mut z = 0f32;
-                    for s in p.iter_mut() { *s = (*s - mx).exp(); z += *s; }
-                    for s in p.iter_mut() { *s /= z; }
+                return;
+            }
+            if nt >= 4 {
+                let mut sc = vec![0f32; nh * n];
+                for (i, &k) in keys.iter().enumerate() {
+                    let key = &kc[k as usize * hd..(k as usize + 1) * hd];
+                    for h in 0..nh { sc[h * n + i] = dot(&query[h * hd..(h + 1) * hd], key) * scale; }
                 }
+                for p in sc.chunks_exact_mut(n) { normalize(p); }
                 for (i, &k) in keys.iter().enumerate() {
                     let vr = &vc[k as usize * hd..(k as usize + 1) * hd];
                     for h in 0..nh {
