@@ -287,16 +287,15 @@ struct Engine {
     /// NemoChonk Nano reads it too.
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
-    /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
-    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16). A "K-V" pair like f16-q8 sets the two
-    /// cache types independently.
+    /// KV cache format: f16 (default, CPU and GPU), f32 (CPU baseline), or GPU quantized modes q8, q5, q4, q2,
+    /// turbo4/3/2 (or a "K-V" pair like f16-q8).
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
-    /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    /// K cache type; overrides the K half of `--kv`. Supported: f16, f32 (CPU), q8, q5, q4, q2, turbo4, turbo3, turbo2.
+    #[arg(long, value_parser = ["f16", "f32", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
-    /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    /// V cache type; overrides the V half of `--kv`. Supported: f16, f32 (CPU), q8, q5, q4, q2, turbo4, turbo3, turbo2.
+    #[arg(long, value_parser = ["f16", "f32", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
     /// KV cache in host RAM: `all` for every attention layer, or N for the layers from block N on (counted from 0).
     /// The VRAM it frees holds expert slots (docs/USAGE.md, "KV cache in host RAM"). Overrides `STRATA_KV_HOST`.
@@ -343,9 +342,9 @@ struct Engine {
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
 fn parse_kv_arg(s: &str) -> Result<String, String> {
-    let valid = |x: &str| matches!(x, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
+    let valid = |x: &str| matches!(x, "f16" | "f32" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
     if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
-    else { Err(format!("unsupported --kv {s} (f16, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+    else { Err(format!("unsupported --kv {s} (f16, f32, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
 }
 
 fn parse_kv_host(s: &str) -> Result<String, String> {
@@ -378,7 +377,7 @@ mod kv_host_tests {
 }
 
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
-    let valid = |s: &str| matches!(s, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
+    let valid = |s: &str| matches!(s, "f16" | "f32" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
     fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
     let base = match kv {
         // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
@@ -404,6 +403,17 @@ fn set_kv_env(k: &str, v: &str) {
         else { std::env::remove_var("STRATA_KV"); }
         if k == "q8" || v == "q8" { std::env::set_var("STRATA_KV_Q8", "1"); }
         else { std::env::remove_var("STRATA_KV_Q8"); }
+    }
+}
+
+/// Resolve the CPU KV-cache precision (`f16` or `f32`); explicitly rejects GPU-only quantized or mixed modes so
+/// CPU execution never claims a precision it does not allocate.
+fn resolve_cpu_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<rusting_strata::model::CpuKvPrecision> {
+    let (kk, vv) = effective_kv(kv, k, v)?;
+    match (kk.as_str(), vv.as_str()) {
+        ("f16", "f16") => Ok(rusting_strata::model::CpuKvPrecision::F16),
+        ("f32", "f32") => Ok(rusting_strata::model::CpuKvPrecision::F32),
+        _ => anyhow::bail!("CPU KV cache supports f16 and f32 only (requested K={kk}, V={vv}); use --kv f16 or --kv f32"),
     }
 }
 
@@ -606,7 +616,7 @@ impl Runner<'_> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
             Runner::Spark(_) => anyhow::bail!("Spark V1 is text only"),
-            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Cpu(m, st) => { st.reset(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
@@ -630,7 +640,7 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Spark(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self { Runner::Spark(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { st.reset(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -1105,12 +1115,15 @@ impl Engine {
             if let Some(host) = m.cvec_host() {
                 say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
             }
+            let cpu_kv = resolve_cpu_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             for n in notes { say!("{n}"); }
             self.mtp = Some(mtp);
             settings(self, 0, mtp);
-            return Ok(Runner::Cpu(m, State::new(&m.cfg)));
+            return Ok(Runner::Cpu(m, State::new_with_kv(&m.cfg, cpu_kv)));
         };
+        let (kk, kv_v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        anyhow::ensure!(kk != "f32" && kv_v != "f32", "GPU KV cache does not support f32 (requested K={kk}, V={kv_v}); use f16, q8, q5, q4, q2, or turbo4/3/2");
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
         (self.parallel, self.mtp) = (parallel, Some(mtp));
@@ -7998,6 +8011,108 @@ mod preset_tests {
         assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         assert!(super::same_file(&d.join("a.gguf"), &sub.join("../a.gguf")));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cpu_kv_precision_entrypoint_contract() {
+        use rusting_strata::model::CpuKvPrecision;
+        let p = std::env::temp_dir().join(format!("strata-cpu-kv-cli-{}.gguf", std::process::id()));
+        write_tiny_qwen3_gguf(&p);
+        let g = rusting_strata::gguf::Gguf::open(&p).unwrap();
+        let m = rusting_strata::model::Model::load(&g).unwrap();
+
+        // Default `--kv` across CPU entry points (`generate`, `chat`, `bench`, `serve`) resolves to real F16 storage.
+        for argv in [
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi"],
+            vec!["rustingstrata", "chat", "--model", "m.gguf"],
+            vec!["rustingstrata", "bench", "--model", "m.gguf"],
+            vec!["rustingstrata", "serve", "--model", "m.gguf"],
+        ] {
+            let cli = <super::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+            let mut engine = match cli.cmd.unwrap() {
+                super::Cmd::Generate { engine, .. } | super::Cmd::Chat { engine, .. }
+                | super::Cmd::Bench { engine, .. } | super::Cmd::Serve { engine, .. } => engine,
+                _ => unreachable!(),
+            };
+            assert!(!engine.gpu);
+            let mut runner = engine.runner(&m, &p).unwrap();
+            let super::Runner::Cpu(_, ref st) = runner else { panic!("expected CPU runner") };
+            assert_eq!(st.kv_precision, CpuKvPrecision::F16);
+            runner.reset().unwrap();
+            let super::Runner::Cpu(_, ref st) = runner else { panic!("expected CPU runner") };
+            assert_eq!(st.kv_precision, CpuKvPrecision::F16);
+        }
+
+        // Explicit `--kv f32` selects real F32 storage.
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--kv", "f32",
+        ]).unwrap().cmd else { panic!() };
+        let super::Runner::Cpu(_, st) = engine.runner(&m, &p).unwrap() else { panic!("expected CPU runner") };
+        assert_eq!(st.kv_precision, CpuKvPrecision::F32);
+
+        // Unsupported GPU-only quantized or mixed modes fail explicitly on CPU rather than silently using F32.
+        for bad in ["--kv=q8", "--kv=q4", "--kv=f16-q8", "--kv=f16-f32"] {
+            let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+                "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", bad,
+            ]).unwrap().cmd else { panic!() };
+            let err = engine.runner(&m, &p).err().expect("unsupported CPU KV mode must fail");
+            assert!(format!("{err:#}").contains("CPU KV cache supports f16 and f32 only"), "{bad}: {err:#}");
+        }
+
+        // Explicit `--kv f32` on CPU fallback (`cpu_fallback = true`, `gpu = true`) still rejects unsupported GPU-only modes.
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "nonexistent-gpu", "--kv", "q8",
+        ]).unwrap().cmd else { panic!() };
+        engine.cpu_fallback = true;
+        let err = engine.runner(&m, &p).err().expect("unsupported CPU KV mode on fallback must fail");
+        assert!(format!("{err:#}").contains("CPU KV cache supports f16 and f32 only"), "{err:#}");
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn write_tiny_qwen3_gguf(path: &std::path::Path) {
+        let s = |b: &mut Vec<u8>, v: &str| { b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes()); };
+        let (mut kv, mut n_kv) = (Vec::new(), 0u64);
+        let mut put = |k: &str, t: u32, p: &[u8]| { s(&mut kv, k); kv.extend(t.to_le_bytes()); kv.extend(p); n_kv += 1; };
+        let mut arch = Vec::new(); s(&mut arch, "qwen3");
+        put("general.architecture", 8, &arch);
+        for (k, v) in [("block_count", 1u32), ("embedding_length", 8), ("attention.head_count", 2), ("attention.head_count_kv", 1),
+            ("attention.key_length", 4), ("feed_forward_length", 8), ("context_length", 32)] {
+            put(&format!("qwen3.{k}"), 4, &v.to_le_bytes());
+        }
+        put("qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+        put("qwen3.rope.freq_base", 6, &10000.0f32.to_le_bytes());
+        let tensors: Vec<(&str, Vec<u64>)> = vec![
+            ("token_embd.weight", vec![8, 8]), ("output_norm.weight", vec![8]), ("output.weight", vec![8, 8]),
+            ("blk.0.attn_norm.weight", vec![8]), ("blk.0.ffn_norm.weight", vec![8]),
+            ("blk.0.attn_q_norm.weight", vec![4]), ("blk.0.attn_k_norm.weight", vec![4]),
+            ("blk.0.attn_q.weight", vec![8, 8]), ("blk.0.attn_k.weight", vec![8, 4]),
+            ("blk.0.attn_v.weight", vec![8, 4]), ("blk.0.attn_output.weight", vec![8, 8]),
+            ("blk.0.ffn_gate.weight", vec![8, 8]), ("blk.0.ffn_up.weight", vec![8, 8]), ("blk.0.ffn_down.weight", vec![8, 8]),
+        ];
+        let mut g = b"GGUF".to_vec();
+        g.extend(3u32.to_le_bytes());
+        g.extend((tensors.len() as u64).to_le_bytes());
+        g.extend(n_kv.to_le_bytes());
+        g.extend(kv);
+        let mut off = 0u64;
+        let mut blobs = Vec::new();
+        for (name, dims) in &tensors {
+            s(&mut g, name);
+            g.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { g.extend(d.to_le_bytes()); }
+            g.extend(0u32.to_le_bytes());
+            g.extend(off.to_le_bytes());
+            let n = dims.iter().product::<u64>() as usize;
+            let val = if name.ends_with("_norm.weight") { 1.0f32 } else { 0.05f32 };
+            let mut blob: Vec<u8> = (0..n).flat_map(|_| val.to_le_bytes()).collect();
+            while blob.len() % 32 != 0 { blob.push(0); }
+            off += blob.len() as u64;
+            blobs.push(blob);
+        }
+        while g.len() % 32 != 0 { g.push(0); }
+        for b in blobs { g.extend(b); }
+        std::fs::write(path, g).unwrap();
     }
     #[test]
     fn router_switches_presets_on_the_same_file() {

@@ -122,12 +122,115 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
     if (pos + 1) % QSA_POOL == 0 { finish(block); }
 }
 
+/// Precision of CPU attention KV-cache storage (`State` / `LayerState::Attn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuKvPrecision {
+    F32,
+    F16,
+}
+
+impl CpuKvPrecision {
+    pub fn name(self) -> &'static str {
+        match self { Self::F32 => "f32", Self::F16 => "f16" }
+    }
+    pub fn elem_bytes(self) -> usize {
+        match self { Self::F32 => 4, Self::F16 => 2 }
+    }
+}
+
+/// Backing storage for one CPU attention K or V cache tensor (`F32` reference or `F16` compact storage).
+#[derive(Clone, Debug)]
+pub enum KvBuf {
+    F32(Vec<f32>),
+    F16(Vec<half::f16>),
+}
+
+impl KvBuf {
+    pub fn new(precision: CpuKvPrecision) -> Self {
+        match precision {
+            CpuKvPrecision::F32 => Self::F32(Vec::new()),
+            CpuKvPrecision::F16 => Self::F16(Vec::new()),
+        }
+    }
+
+    pub fn precision(&self) -> CpuKvPrecision {
+        match self { Self::F32(_) => CpuKvPrecision::F32, Self::F16(_) => CpuKvPrecision::F16 }
+    }
+
+    pub fn len(&self) -> usize {
+        match self { Self::F32(v) => v.len(), Self::F16(v) => v.len() }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn capacity(&self) -> usize {
+        match self { Self::F32(v) => v.capacity(), Self::F16(v) => v.capacity() }
+    }
+
+    pub fn logical_bytes(&self) -> usize {
+        self.len() * self.precision().elem_bytes()
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.capacity() * self.precision().elem_bytes()
+    }
+
+    pub fn push_f32(&mut self, row: &[f32]) {
+        match self {
+            Self::F32(v) => v.extend_from_slice(row),
+            Self::F16(v) => v.extend(row.iter().map(|&x| half::f16::from_f32(x))),
+        }
+    }
+
+    pub fn resize_zero(&mut self, new_len: usize) {
+        match self {
+            Self::F32(v) => v.resize(new_len, 0.0),
+            Self::F16(v) => v.resize(new_len, half::f16::ZERO),
+        }
+    }
+
+    pub fn set_f32(&mut self, index: usize, value: f32) {
+        match self {
+            Self::F32(v) => v[index] = value,
+            Self::F16(v) => v[index] = half::f16::from_f32(value),
+        }
+    }
+
+    pub fn row_to_f32(&self, offset: usize, len: usize) -> Vec<f32> {
+        match self {
+            Self::F32(v) => v[offset..offset + len].to_vec(),
+            Self::F16(v) => v[offset..offset + len].iter().map(|x| x.to_f32()).collect(),
+        }
+    }
+
+    /// Dot product of cached slice `self[offset..offset+q.len()]` with `q`, accumulated in F32.
+    pub fn dot_slice(&self, offset: usize, q: &[f32]) -> f32 {
+        match self {
+            Self::F32(v) => q.iter().zip(&v[offset..offset + q.len()]).map(|(a, b)| a * b).sum(),
+            Self::F16(v) => q.iter().zip(&v[offset..offset + q.len()]).map(|(a, b)| a * b.to_f32()).sum(),
+        }
+    }
+
+    /// Accumulate `weight * self[offset..offset+out.len()]` into `out` in F32.
+    pub fn axpy_slice(&self, offset: usize, weight: f32, out: &mut [f32]) {
+        let n = out.len();
+        match self {
+            Self::F32(v) => {
+                for (o, &vv) in out.iter_mut().zip(&v[offset..offset + n]) { *o += weight * vv; }
+            }
+            Self::F16(v) => {
+                for (o, &vv) in out.iter_mut().zip(&v[offset..offset + n]) { *o += weight * vv.to_f32(); }
+            }
+        }
+    }
+}
+
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: one rotated QSA key per full block
     /// followed by the running mean contribution of any incomplete block.
-    Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32> },
 }
 
 pub struct State {
@@ -135,6 +238,8 @@ pub struct State {
     pub pos: usize,
     /// M-RoPE positions for the next token: `[t, y, x, z]`. Text tokens use `pos` in all four slots.
     pub rope_pos: [i32; 4],
+    /// Precision used by `LayerState::Attn` K/V storage in this state.
+    pub kv_precision: CpuKvPrecision,
     /// qwen4exp PLE: the last PLE_HIST normalized rows (hc * n_embd each, oldest first), and the two previous
     /// tokens (newest first, -1 for none) for the n-gram hash.
     pub ple_hist: Vec<f32>,
@@ -142,7 +247,13 @@ pub struct State {
 }
 
 impl State {
+    /// F32 reference CPU state (preserved for bit-exact reference checks and existing unit tests).
     pub fn new(c: &ModelConfig) -> State {
+        Self::new_with_kv(c, CpuKvPrecision::F32)
+    }
+
+    /// CPU state with explicit K/V cache precision (`F16` or `F32`).
+    pub fn new_with_kv(c: &ModelConfig, kv_precision: CpuKvPrecision) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
         let layers = c.layers.iter()
             .map(|k| match k {
@@ -150,11 +261,36 @@ impl State {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
-                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                LayerKind::Attn => LayerState::Attn {
+                    k: KvBuf::new(kv_precision),
+                    v: KvBuf::new(kv_precision),
+                    ik: Vec::new(),
+                },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State { layers, pos: 0, rope_pos: [0; 4], kv_precision, ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+    }
+
+    /// Reset all layer caches and positions while preserving the configured KV precision.
+    pub fn reset(&mut self, c: &ModelConfig) {
+        *self = Self::new_with_kv(c, self.kv_precision);
+    }
+
+    /// Logical K/V payload bytes currently stored across all attention layers.
+    pub fn kv_logical_bytes(&self) -> usize {
+        self.layers.iter().map(|l| match l {
+            LayerState::Attn { k, v, .. } => k.logical_bytes() + v.logical_bytes(),
+            LayerState::Recurrent { .. } => 0,
+        }).sum()
+    }
+
+    /// Retained allocated K/V buffer bytes across all attention layers.
+    pub fn kv_allocated_bytes(&self) -> usize {
+        self.layers.iter().map(|l| match l {
+            LayerState::Attn { k, v, .. } => k.allocated_bytes() + v.allocated_bytes(),
+            LayerState::Recurrent { .. } => 0,
+        }).sum()
     }
 }
 
@@ -162,7 +298,12 @@ impl State {
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
 
 impl Default for Mtp {
-    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() }, pos: 0 } }
+    fn default() -> Mtp {
+        Mtp {
+            kv: LayerState::Attn { k: KvBuf::new(CpuKvPrecision::F32), v: KvBuf::new(CpuKvPrecision::F32), ik: Vec::new() },
+            pos: 0,
+        }
+    }
 }
 
 impl<'a> Model<'a> {
@@ -1540,7 +1681,7 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
@@ -1563,7 +1704,7 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1594,16 +1735,17 @@ impl<'a> Model<'a> {
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(kh, cs); }
             else if use_rope { self.rope(kh, pos, rope_pos); }
         }
-        kc.extend_from_slice(&k);
-        vc.extend_from_slice(v);
+        kc.push_f32(&k);
+        vc.push_f32(v);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
-        if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64 {
+        if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
+            && let (KvBuf::F32(keys), KvBuf::F32(values)) = (&*kc, &*vc) {
             out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
                 let start = group * 4 * hd;
-                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, kc, vc, cells.len(), scale,
+                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, keys, values, cells.len(), scale,
                     |i| (cells[i] * nkv + group / 2) * hd, ops::softmax);
             });
         } else {
@@ -1611,15 +1753,13 @@ impl<'a> Model<'a> {
             for i in 0..nh {
                 let g = i / (nh / nkv);
                 let qh = &q[i * hd..(i + 1) * hd];
-                for (&t, s) in cells.iter().zip(sc.iter_mut()) {
-                    let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                for (&t, score) in cells.iter().zip(sc.iter_mut()) {
+                    *score = kc.dot_slice((t * nkv + g) * hd, qh) * scale;
                 }
                 ops::softmax_sink(&mut sc, sinks.get(i).copied());
                 let oh = &mut out[i * hd..(i + 1) * hd];
                 for (&t, p) in cells.iter().zip(&sc) {
-                    let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                    for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                    vc.axpy_slice((t * nkv + g) * hd, *p, oh);
                 }
             }
         }
@@ -2894,5 +3034,77 @@ mod tests {
         assert_eq!(off_logits, base_logits, "cvec=off must match baseline exactly");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpu_kv_f16_and_f32_storage_and_roundtrip() {
+        let mut b32 = KvBuf::new(CpuKvPrecision::F32);
+        let mut b16 = KvBuf::new(CpuKvPrecision::F16);
+        let sample = [0.0f32, -0.0, 1.0, -1.5, 0.00012207031, 65504.0, 0.33333334, -42.25];
+        b32.push_f32(&sample);
+        b16.push_f32(&sample);
+        assert_eq!(b32.precision().elem_bytes(), 4);
+        assert_eq!(b16.precision().elem_bytes(), 2);
+        assert_eq!(b32.logical_bytes(), sample.len() * 4);
+        assert_eq!(b16.logical_bytes(), sample.len() * 2);
+        assert!(b16.allocated_bytes() >= b16.logical_bytes());
+        assert_eq!(b16.allocated_bytes() * 2, b32.allocated_bytes());
+
+        let rt = b16.row_to_f32(0, sample.len());
+        for (&orig, &got) in sample.iter().zip(&rt) {
+            let want = half::f16::from_f32(orig).to_f32();
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+        let q = [0.5f32, -0.25, 1.0, 0.125, -2.0, 0.001, 3.0, -0.5];
+        let dot16 = b16.dot_slice(0, &q);
+        let dot_ref: f32 = q.iter().zip(&rt).map(|(a, b)| a * b).sum();
+        assert_eq!(dot16.to_bits(), dot_ref.to_bits());
+        let mut out = vec![0.0f32; sample.len()];
+        b16.axpy_slice(0, 0.75, &mut out);
+        for (o, r) in out.iter().zip(&rt) {
+            assert_eq!(*o, 0.0 + 0.75 * r);
+        }
+    }
+
+    #[test]
+    fn cpu_kv_f16_matches_f32_within_tolerance_on_qwen3() {
+        let p = std::env::temp_dir().join(format!("strata-cpu-kv-qwen3-{}.gguf", std::process::id()));
+        make_qwen3(&p, 7);
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+        let prompt = [1u32, 2, 3, 4, 5, 6];
+        let mut st32 = State::new_with_kv(&m.cfg, CpuKvPrecision::F32);
+        let mut st16 = State::new_with_kv(&m.cfg, CpuKvPrecision::F16);
+
+        let l32_pf = m.prefill(&mut st32, &prompt, &mut |_| {});
+        let l16_pf = m.prefill(&mut st16, &prompt, &mut |_| {});
+        let row_elems = m.cfg.n_head_kv * m.cfg.head_dim;
+        let expected_f32 = 2 * m.cfg.n_layer * prompt.len() * row_elems * 4;
+        let expected_f16 = 2 * m.cfg.n_layer * prompt.len() * row_elems * 2;
+        assert_eq!(st32.kv_logical_bytes(), expected_f32);
+        assert_eq!(st16.kv_logical_bytes(), expected_f16);
+        assert!(st16.kv_allocated_bytes() < st32.kv_allocated_bytes());
+
+        let max_pf = l32_pf.iter().zip(&l16_pf).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_pf < 2e-3, "prefill F16 vs F32 max diff {max_pf}");
+
+        // Incremental decode after prefill.
+        let mut max_dec = 0.0f32;
+        for tok in [7u32, 8, 9] {
+            let a = m.step(&mut st32, tok);
+            let b = m.step(&mut st16, tok);
+            max_dec = max_dec.max(a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max));
+        }
+        assert!(max_dec < 2e-3, "decode F16 vs F32 max diff {max_dec}");
+        assert_eq!(st16.kv_logical_bytes(), 2 * m.cfg.n_layer * (prompt.len() + 3) * row_elems * 2);
+
+        // Reset preserves F16 precision and releases prior rows.
+        st16.reset(&m.cfg);
+        assert_eq!(st16.kv_precision, CpuKvPrecision::F16);
+        assert_eq!(st16.pos, 0);
+        assert_eq!(st16.kv_logical_bytes(), 0);
+        let l16_again = m.prefill(&mut st16, &prompt, &mut |_| {});
+        assert_eq!(l16_again, l16_pf);
+        let _ = std::fs::remove_file(&p);
     }
 }
