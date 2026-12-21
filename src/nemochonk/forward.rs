@@ -15,6 +15,8 @@ use anyhow::{Context, Result};
 use half::f16;
 use rayon::prelude::*;
 
+mod mtp;
+
 /// Weights of one residual-stream read and write.
 struct Hc {
     read: Vec<f32>,
@@ -74,6 +76,8 @@ pub struct Checkpoint {
     rec: Vec<Rec>,
     /// The decode caches on the device held the rows (`kv_dev`), not the host `kv`.
     kv_dev: bool,
+    /// The MTP head's place (`head_state`); its cache rows before that are never written again either.
+    head: Option<mtp::HeadAt>,
 }
 
 pub struct NemoModel<'a> {
@@ -129,6 +133,12 @@ pub struct NemoModel<'a> {
     lend: std::sync::Mutex<Option<Lend>>,
     /// Every routed expert lies in host memory the card copies from (`expert_homes`): a prompt may borrow the cache.
     homed: bool,
+    /// The MTP head and its state (`mtp.rs`), once `attach_mtp` has loaded it.
+    mtp: Option<mtp::Head<'a>>,
+    /// The head's input row of every token of the last forward, while a head is attached.
+    rows: Vec<Vec<f32>>,
+    /// The next forward returns the logits of every token, not the last one's.
+    all_logits: bool,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -662,6 +672,9 @@ impl<'a> NemoModel<'a> {
             chk_mid: vec![],
             id: MODELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             lend: Default::default(),
+            mtp: None,
+            rows: vec![],
+            all_logits: false,
             _repacked: packs.boxes,
             homed,
             _homes: homes,
@@ -681,6 +694,8 @@ impl<'a> NemoModel<'a> {
         self.prompt_total = 0;
         self.chunk_found.1 = 0;
         crate::deepseek::mat::forget_rows(&self.card_keys());
+        self.rows.clear();
+        if let Some(h) = &mut self.mtp { h.reset(); }
     }
 
     /// Snapshot the state after `toks` for `restore` (see `Checkpoint`): the recurrent states come from where they
@@ -694,7 +709,7 @@ impl<'a> NemoModel<'a> {
                 (rec[il].conv, rec[il].state) = d.nemo_gdp_get(g, rec[il].conv.len(), rec[il].state.len()).expect("nemochonk: read back a recurrent state");
             }
         }
-        Checkpoint { toks: self.toks.clone(), rec, kv_dev: self.kv_dev }
+        Checkpoint { toks: self.toks.clone(), rec, kv_dev: self.kv_dev, head: self.head_state() }
     }
 
     /// Roll the model back to `c`, taken since its last `reset`: the cache rows past it are dropped (the card's count
@@ -717,6 +732,7 @@ impl<'a> NemoModel<'a> {
         // The prompt the loan was planned for ends here.
         (self.prompt_end, self.prompt_total) = (n, 0);
         self.chunk_found.1 = 0;
+        if let Some(h) = &c.head { self.head_back(h); }
     }
 
     /// Where attention layer `il` keeps its rows on the card (`attention_prompt`): K and V (`j` 0) and the indexer
@@ -731,8 +747,10 @@ impl<'a> NemoModel<'a> {
         [(self.card_key(il, 1), 4 * cfg.idx_dim, false, n), (k, 2 * cfg.head_dim, false, n), (crate::deepseek::mat::dev::v_key(k), 2 * cfg.head_dim, false, n)]
     }
 
+    /// `layer_rows` of every attention layer, the MTP head's (the layer after the last) included: it never holds more rows
+    /// than the trunk, so room for the trunk's `n` is room for its own.
     fn trunk_rows(&self, n: usize) -> Vec<crate::deepseek::mat::dev::RowsAt> {
-        (0..self.cfg.n_layer).filter(|&il| !self.cfg.recurrent(il)).flat_map(|il| self.layer_rows(il, n)).collect()
+        (0..self.cfg.n_layer).filter(|&il| !self.cfg.recurrent(il)).chain(self.mtp.as_ref().map(|_| self.cfg.n_layer)).flat_map(|il| self.layer_rows(il, n)).collect()
     }
 
     /// For tests: the address, the rows with memory and the rows written of each of the trunk's caches on the card.
@@ -751,7 +769,11 @@ impl<'a> NemoModel<'a> {
         self.layers.iter().filter_map(|l| match &l.ffn {
             Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some(scr(Some((&up_exps.expert_host(0, ne), &down_exps.expert_host(0, ne), ne, cfg.n_used)))),
             _ => None,
-        }).max().unwrap_or_else(|| scr(None))
+        }).max().unwrap_or_else(|| scr(None)).max(match &self.mtp {
+            // The head runs after each chunk with its queries and output on the host.
+            Some(_) => crate::deepseek::mat::dev::Dev::attn_scratch(nt.min(MIN_CHUNK), keys, cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_top_k),
+            None => 0,
+        })
     }
 
     /// Before a prompt chunk (`nt` 0) or a decode step of `nt` tokens on the card changes anything, after Basalt's
@@ -1064,7 +1086,11 @@ impl<'a> NemoModel<'a> {
     }
 
     /// An error when the card has no room for the token's rows (`ensure_positions`); the model is as before it.
-    pub fn step(&mut self, tok: u32) -> Result<Vec<f32>> { self.forward(&[tok], true) }
+    pub fn step(&mut self, tok: u32) -> Result<Vec<f32>> {
+        let logits = self.forward(&[tok], true);
+        if logits.is_ok() { self.head_catch_up(); } else { self.head_undo(); }
+        logits
+    }
 
     /// Run `toks` through the model; logits only for the last one. They go in chunks of the size asked for (`Chunk`; a
     /// tensor dump without a fixed one takes the prompt whole). On the card's path a size that is not fixed is halved for
@@ -1094,6 +1120,7 @@ impl<'a> NemoModel<'a> {
             self.chunk_found = (limit, self.prompt_end);
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last)?;
+            self.head_catch_up();
             done += n;
             if last { self.hold_experts(); return Ok(out); }
             crate::term::prefilled(n);
@@ -1201,7 +1228,7 @@ impl<'a> NemoModel<'a> {
         // A matrix not in VRAM, or no device state for a layer: the recurrent layers of the chunk run on the CPU.
         if nt >= gpu_moe_min() && !dump && !self.force_host && self.gdev.is_empty()
             && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() && std::env::var_os("STRATA_NEMO_NOGDP").is_none() { cpu_fallback(REC); }
-        if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX {
+        if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX && self.mtp.is_none() {
             self.lend_end();
             self.chunk_found.1 = 0;
             self.rec_to_device();
@@ -1209,7 +1236,7 @@ impl<'a> NemoModel<'a> {
             return Ok(self.forward_dev(toks[0], want, p0, t0));
         }
         // A prompt chunk with every dense matrix in VRAM: the streams and activations stay on the card.
-        if gpu_chunk && self.ndev.is_some() && nt >= gpu_moe_min() && card_prompt() {
+        if gpu_chunk && self.ndev.is_some() && nt >= gpu_moe_min() && card_prompt() && !self.all_logits {
             self.chunk_ready(nt, p0)?;
             if let Some(l) = self.forward_chunk_dev(toks, want, p0, t0) { return Ok(l); }
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -1272,14 +1299,19 @@ impl<'a> NemoModel<'a> {
             if self.force_host { self.chk.push(xs[0].clone()); }
         }
         let mut logits = vec![];
+        // A head reads the normed trunk row of every token; else only the last one is needed, and only when `want`.
+        let all = self.mtp.is_some();
+        let hs = if all || want { self.read(if all { &xs[..] } else { &xs[nt - 1..] }, &self.head_read, &self.out_norm) } else { vec![] };
         if want {
-            let last = &xs[nt - 1..];
-            let mut cur = self.read(last, &self.head_read, &self.out_norm).pop().unwrap();
-            self.tr("result_norm", -1, &cur);
-            logits = vec![0f32; self.out_w.rows];
-            self.out_w.matvec(&cur, &mut logits);
-            cur.clear();
+            let from = if self.all_logits { 0 } else { hs.len() - 1 };
+            if let Some(cur) = hs.last() { self.tr("result_norm", -1, cur); }
+            for cur in &hs[from..] {
+                let at = logits.len();
+                logits.resize(at + self.out_w.rows, 0f32);
+                self.out_w.matvec(cur, &mut logits[at..]);
+            }
         }
+        self.rows = if all { hs } else { vec![] };
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF {nt} at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
@@ -1414,6 +1446,8 @@ impl<'a> NemoModel<'a> {
             t_ffn += t1.elapsed().as_secs_f64();
         }
         self.on_device = true;
+        // An MTP head reads the normed trunk row of every token.
+        self.rows = if self.mtp.is_some() { nd.chunk_rows(&lock(), &c, nt, cfg.eps).expect("nemochonk: chunk rows readback") } else { vec![] };
         let logits = if want { nd.head_at(&lock(), &self.out_w, c.row(n, nt - 1), cfg.eps).expect("nemochonk: head") } else {
             // The chunk's work must finish before the next one reuses the rows: a wait without a readback is a 1-float read.
             let d = lock();
@@ -1815,6 +1849,11 @@ impl<'a> NemoModel<'a> {
             &kv.k, &kv.v, qp, iq, &w, nh, hd, ih, id, cfg.idx_top_k)
     }
 
+    /// Layer `il`; the MTP head is the one after the last.
+    fn layer_at(&self, il: usize) -> &Layer<'a> {
+        if il < self.layers.len() { &self.layers[il] } else { &self.mtp.as_ref().expect("nemochonk: no MTP head").layer }
+    }
+
     fn dense(&self, up: &Mat, down: &Mat, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let mut y = matvec_rows(up, &rows_of(curs));
         y.par_iter_mut().for_each(|v| *v = relu_sqr(*v));
@@ -1933,7 +1972,7 @@ impl<'a> NemoModel<'a> {
     /// Attention layer: one K/V head, no positions, over the keys the indexer picks (all of them while the context is
     /// no longer than `top_k`).
     fn attention(&self, il: usize, curs: &[Vec<f32>], p0: usize, kv: &mut Kv) -> Vec<Vec<f32>> {
-        let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, .. } = &self.layers[il].mixer else { unreachable!() };
+        let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, .. } = &self.layer_at(il).mixer else { unreachable!() };
         let cfg = &self.cfg;
         let (nh, hd, nt) = (cfg.n_head, cfg.head_dim, curs.len());
         let xs = rows_of(curs);
@@ -1953,7 +1992,7 @@ impl<'a> NemoModel<'a> {
 
     /// The chunk's K, V and indexer-key rows (the keys layer-normed) into the cache `kv`, rounded to f16.
     fn kv_extend(&self, il: usize, kv: &mut Kv, kp: &[f32], vp: &[f32], ik: &[f32], nt: usize) {
-        let Mixer::Attn { k_norm, .. } = &self.layers[il].mixer else { unreachable!() };
+        let Mixer::Attn { k_norm, .. } = &self.layer_at(il).mixer else { unreachable!() };
         let cfg = &self.cfg;
         let (hd, id) = (cfg.head_dim, cfg.idx_dim);
         let mut nk = vec![0f32; id];
@@ -2296,7 +2335,7 @@ impl<'a> NemoModel<'a> {
 
     /// Latent MoE: routing on `routed`, experts on its 768-wide projection, the shared expert on `curs`.
     fn moe(&self, il: usize, curs: &[Vec<f32>], routed: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let Some((_, _, Ffn::Moe { gate_inp, lat_down, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let Some((_, _, Ffn::Moe { gate_inp, lat_down, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layer_at(il).ffn else { unreachable!() };
         let cfg = &self.cfg;
         let (nl, nt) = (cfg.latent, curs.len());
         let rs = rows_of(routed);
@@ -2360,8 +2399,9 @@ impl<'a> NemoModel<'a> {
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // The cache follows what the text routes to: the most used of the experts that missed may take the slots of
             // a less used resident one (`Dev::admit`, one expert a layer at most). `STRATA_NEMO_NOADMIT=1` and
-            // `--fixed-experts` turn it off.
-            if !self.fixed && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
+            // `--fixed-experts` turn it off. While a prompt borrows the cache (the MTP head runs then too) no slot may change
+            // hands: the loan's plan holds their addresses.
+            if !self.fixed && self.lend.lock().unwrap().is_none() && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
                 let mut d = d.lock().unwrap();
                 let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
                 let miss: Vec<usize> = (0..exs.len()).filter(|&i| !resident(&exs[i])).collect();
@@ -2471,7 +2511,7 @@ impl<'a> NemoModel<'a> {
     /// per expert its (token, slot) uses.
     #[allow(clippy::type_complexity)]
     fn select(&self, il: usize, logits: &[f32]) -> (Vec<Vec<(usize, f32)>>, std::collections::BTreeMap<usize, Vec<(usize, usize)>>) {
-        let Some((_, _, Ffn::Moe { bias, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let Some((_, _, Ffn::Moe { bias, .. })) = &self.layer_at(il).ffn else { unreachable!() };
         let cfg = &self.cfg;
         let ne = cfg.n_expert;
         let t_route = std::time::Instant::now();
@@ -2576,7 +2616,9 @@ impl<'a> NemoModel<'a> {
         };
         let scr = self.chunk_scratch(&d, nt, self.prompt_end);
         let kv = d.rows_growth(&self.trunk_rows(self.prompt_end));
-        let need = rows + gdp + scr + kv + MARGIN;
+        // The MTP head's experts off the card stream through the three slots (`relu2_stream`), beside the loan.
+        let head = if self.mtp.is_some() { 3 * dev::SLOT } else { 0 };
+        let need = rows + gdp + scr + kv + head + MARGIN;
         let maxr = res.iter().map(|v| v.len()).max().unwrap_or(0);
         let mut nearest = (usize::MAX, 0usize);  // the smallest shortfall, at which number of kept experts
         let plan = (0..=maxr).rev().find_map(|keep| {
@@ -2724,7 +2766,7 @@ impl<'a> NemoModel<'a> {
 
     /// The latent sums of a MoE layer: normed, projected back up, and the shared expert's rows added.
     fn moe_finish(&self, il: usize, sums: Vec<Vec<f32>>, shared: Vec<f32>, nt: usize) -> Vec<Vec<f32>> {
-        let Some((_, _, Ffn::Moe { lat_up, routed_norm, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let Some((_, _, Ffn::Moe { lat_up, routed_norm, down_sh, .. })) = &self.layer_at(il).ffn else { unreachable!() };
         let (cfg, nl) = (&self.cfg, self.cfg.latent);
         debug_assert_eq!(sums.len(), nt);
         let mut latent: Vec<Vec<f32>> = sums.iter().map(|sum| {

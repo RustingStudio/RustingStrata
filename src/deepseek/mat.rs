@@ -31,7 +31,7 @@ pub(crate) mod dev {
     /// Queries a piece of `Dev::idx_attn` that come from the host: its scratch grows with them.
     pub const PIECE: usize = 2048;
     /// A slot of `swiglu_chunk`'s streamed experts: three of them, so one uploads while one computes.
-    const SLOT: usize = 64 << 20;
+    pub(crate) const SLOT: usize = 64 << 20;
     /// Floats in each of the two activation scratch buffers of a GPU.
     pub const SCRATCH: usize = 5_000_000;
     /// Words at the end of each part's `y` scratch that `gemv_many` keeps for its ids.

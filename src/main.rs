@@ -1459,6 +1459,13 @@ impl Engine {
             }
             return;
         }
+        // NemoChonk drafts one token a step with the MTP head file of `--mtp-model`.
+        if arch == rusting_strata::nemochonk::ARCH {
+            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if self.mtp_model.is_none() && self.mtp.is_some_and(|n| n > 0) { say!("warning: '{arch}' drafts only with --mtp-model: --mtp is ignored without it"); }
+            if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with the MTP head: --draft-model and --spec-type are ignored"); }
+            return;
+        }
         // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
         if arch == rusting_strata::muse_glimmer::ARCH {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
@@ -3300,7 +3307,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler());
+                let aux_g = open_mtp_gguf(engine.aux_model_path())?;
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), aux_g.as_ref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -3869,7 +3877,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
+                let aux_g = open_mtp_gguf(engine.aux_model_path())?;
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, aux_g.as_ref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -6913,6 +6922,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
+        aux_g = if arch == rusting_strata::nemochonk::ARCH { open_mtp_gguf(engine.aux_model_path())? } else { None };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
@@ -6923,7 +6933,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref())?,
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
