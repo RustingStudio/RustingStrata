@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 layout(local_size_x = 256) in;
 #include "common.glsl"
 // One logical warp per causal key. Convert floats to monotonically increasing unsigned keys.

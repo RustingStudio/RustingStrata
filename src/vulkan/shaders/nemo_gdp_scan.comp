@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 layout(local_size_x = 32) in;
 #include "common.glsl"
 // NemoChonk recurrent layer, a chunk of nt tokens, step 2: per token the decay, the 3 Householder updates of the

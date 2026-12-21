@@ -20,8 +20,6 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) buffer U8 { uint8_t v[]; };
-// Host-mapped memory that the host reads or writes while kernels run (the CPU expert mailbox).
-layout(buffer_reference, std430, buffer_reference_align = 4) coherent volatile buffer MB { uint v[]; };
 
 // a / b and sqrt(x) refined to the IEEE (CUDA) result: GLSL's are a few ulp off. `precise` keeps fma fused. 1 / b
 // gets its own Newton step first: Vulkan allows it 2.5 ulp, and AMD's is rough enough that one step on the quotient

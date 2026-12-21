@@ -167,7 +167,10 @@ fn preflight_of_the_reference_model() {
 /// The committed SPIR-V is what `tools/gen_spirv.sh` makes from the shaders now.
 #[test]
 fn spirv_is_fresh() {
-    if std::process::Command::new("glslc").arg("--version").output().is_err() { return eprintln!("SKIP: no glslc"); }
+    let custom = std::env::var_os("GLSLC").is_some_and(|path| !path.is_empty());
+    if !custom && std::process::Command::new("glslc").arg("--version").output().is_err() {
+        return eprintln!("SKIP: no glslc");
+    }
     let tmp = std::env::temp_dir().join(format!("strata-spv-{}", std::process::id()));
     // Windows cannot launch a shell script directly. Use sh from Git for Windows or MSYS2.
     let st = match std::process::Command::new("sh").arg("tools/gen_spirv.sh").arg(&tmp).status() {
