@@ -2286,6 +2286,73 @@ mod tests {
         assert!(mag > 1e-3 && wg < 1e-4, "G {} step {step0} gate {gated} K/V {km}/{vm}: gather vs the fp32 reference: max |diff| = {wg}", nh / nkv);
     }
 
+    /// `attn_prefill_gather` against the masked tile sweep (`attn_prefill_m`) on the same Q/K/V and the same selected
+    /// cells, compared on the attention output itself (before the output projection and the following layers). One
+    /// block selection per row feeds both the sweep's block mask and the gather's cell list, with selected 4-cell
+    /// blocks on both sides of a 32-key tile boundary (blocks 7 and 8 around key 32) and of a 128-key mask word
+    /// boundary (blocks 31 and 32 around key 128); 128 queries starting at 96 cross the 64-query tile boundary.
+    /// Gather reduces in fp32 while the sweep rounds q and the softmax weights to f16, so the two agree only to that
+    /// rounding.
+    #[test]
+    fn attn_prefill_gather_matches_sweep_across_tile_boundary() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("skipping: no Vulkan device"); return };
+        let g: &dyn Backend = &vk;
+        let (km, vm) = (vk.0.kv_k_mode, vk.0.kv_v_mode);
+        assert!(km <= 3 && vm <= 3, "the gather test needs f16/q8/q4/q2 K/V, got {km}/{vm}");
+        let (hd, nh, nkv, step0, t) = (256usize, 24usize, 2usize, 96usize, 128usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 0x5eedu32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| 4.0 * rnd()).collect();
+        let qg: Vec<f32> = (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect();
+        let rows = (step0 + t) * nkv;
+        let mut kc = vec![0u16; rows * crate::cuda::kv_mode_words(km, hd, hd)];
+        let mut vc = vec![0u16; rows * crate::cuda::kv_mode_words(vm, hd, hd)];
+        fill_cache(&mut kc, rows, hd, km, &mut rnd);
+        fill_cache(&mut vc, rows, hd, vm, &mut rnd);
+        let (sst, mw) = (1 + 2052 + 4, (step0 + t).div_ceil(128) + 1);
+        let mrows = t.next_multiple_of(64);
+        let mut sel = vec![0i32; t * sst];
+        let mut mask = vec![0u32; mrows * mw];
+        let (mut cross32, mut cross128) = (0usize, 0usize);
+        for r in 0..t {
+            let p = step0 + r;
+            let blocks: Vec<usize> = (0..=p / 4)
+                .filter(|&b| 4 * b + 3 <= p && (b == 0 || b % 3 == 0 || matches!(b, 7 | 8 | 15 | 16 | 31 | 32))).collect();
+            if blocks.iter().any(|&b| 4 * b + 3 < 32) && blocks.iter().any(|&b| 4 * b >= 32) { cross32 += 1; }
+            if blocks.iter().any(|&b| 4 * b + 3 < 128) && blocks.iter().any(|&b| 4 * b >= 128) { cross128 += 1; }
+            let cells: Vec<i32> = blocks.iter().flat_map(|&b| [4 * b as i32, 4 * b as i32 + 1, 4 * b as i32 + 2, 4 * b as i32 + 3]).collect();
+            assert!(!cells.is_empty() && cells.len() < sst);
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+            for &b in &blocks { mask[r * mw + (b >> 5)] |= 1u32 << (b & 31); }
+        }
+        assert!(cross32 > 0 && cross128 > 0, "no row selects cells on both sides of the 32-key and 128-key boundaries");
+        let (gq, gk, gv, gg) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap(), g.alloc(4 * qg.len()).unwrap());
+        let (gm, gsel, gs) = (g.alloc(4 * mask.len()).unwrap(), g.alloc(4 * sel.len()).unwrap(), g.alloc(4).unwrap());
+        let (gom, gog) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&qg, &gg, 0).unwrap();
+        g.put(&mask, &gm, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[step0 as i32], &gs, 0).unwrap();
+        g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), gg.addr(), gom.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+        g.sync().unwrap();
+        let sweep: Vec<f32> = g.get(&gom, 0, q.len()).unwrap();
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), gg.addr(), gog.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&gog, 0, q.len()).unwrap();
+        assert!(sweep.iter().all(|v| v.is_finite()), "sweep output contains non-finite values");
+        assert!(gather.iter().all(|v| v.is_finite()), "gather output contains non-finite values");
+        let diff = gather.iter().zip(&sweep).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let mag = gather.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        eprintln!("gather vs sweep across the 32/128-key and 64-query tile boundaries: max |diff| {diff:e} (max |out| {mag:e})");
+        assert!(mag > 1e-3, "attention output is too small to compare: max |out| {mag:e}");
+        assert!(diff <= 5e-3 * mag.max(1e-3), "gather vs sweep across tile boundaries: max |diff| {diff:e} of max |out| {mag:e}");
+    }
+
     #[test]
     fn igpu_heaps_combines_vram_and_gtt_without_duplicates_or_uncached() {
         let mut m = vk::PhysicalDeviceMemoryProperties::default();
