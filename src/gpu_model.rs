@@ -802,11 +802,26 @@ fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, 
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, checkpoints: Vec<Checkpoint>, reply_kept: bool,
              ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
-/// See `GpuModel::sys`.
-type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
+/// A saved state of a slot in host memory (see `GpuModel::checkpoints`): the tokens behind it and whose request they
+/// belong to, and per pipeline part the buffers `save_state` fills (`slot`), with the position and the PLE tokens the
+/// state had. The K/V rows of its positions stay in the slot's cache and are not copied.
+/// `sys`: the state at the end of the system prompt (`stash`) or the history before a kept reply (`save_reply_state`);
+/// a slot keeps at most one of those. The others are context checkpoints taken while a prompt is prefilled
+/// (`checkpoint`).
+#[derive(Clone)]
+struct Checkpoint { ids: Vec<u32>, owner: u64, sys: bool, parts: Vec<CheckpointPart> }
+
+/// One pipeline part's share of a `Checkpoint`.
+#[derive(Clone)]
+struct CheckpointPart { data: Vec<Vec<u8>>, pos: usize, ple_prev: [i64; 2] }
+
+impl Checkpoint {
+    /// The position of the state: the number of tokens behind it.
+    fn n(&self) -> usize { self.ids.len() }
+}
 
 /// Maximum number of intermediate DeltaNet + conv state snapshots written during a multi-token verify pass.
 /// Any rollback with `keep <= SNAP_MAX` restores directly via `dtod`; `keep > SNAP_MAX` restores `snap[SNAP_MAX - 1]`
@@ -872,18 +887,20 @@ pub struct GpuModel<'a> {
     reply_mark: usize,
     /// The saved state is a reply `keep_reply` kept on top of the stash (the history before it). Swapped per slot.
     reply_kept: bool,
-    /// Host copy of the saved state at the end of the system prompt (`stash`): buffers, position, PLE tokens, the
-    /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
-    /// conversation) restarts from it.
-    sys: Option<Stash>,
+    /// Saved states of the current slot in host memory, by position (see `Checkpoint`; swapped per slot). One at most
+    /// has `sys`: the host copy of the state at the end of the system prompt (`stash`), which a request whose history
+    /// no longer extends the saved one (a rewritten or compacted conversation) restarts from. The others are the
+    /// context checkpoints of the prompts prefilled since (`checkpoint`, `--ctx-checkpoints`), which a request that
+    /// keeps only an earlier part of one resumes from. Their K/V rows stay in the slot's cache: they go when it is
+    /// rewritten (`reset`, `unpark`, a sliding window), and those past the state a prompt starts from go with it.
+    checkpoints: Vec<Checkpoint>,
     /// Saved states that a request with another history replaced, most recent first (`park`).
     parked: Vec<Parked>,
     /// Whose request `prefill_cached` serves (an API key's number): it reuses only states of the same owner, so one
     /// key cannot learn from the cached-token count or the response time what another key sent.
     pub owner: u64,
-    /// The owners of the saved and the stashed state.
+    /// The owner of the saved state.
     saved_owner: u64,
-    sys_owner: u64,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
@@ -2025,7 +2042,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2033,12 +2050,12 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
-        crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
+        crate::detail!("reset: slot {} drops {} saved ids and {} checkpoints", self.cur, self.saved_ids.len(), self.checkpoints.len());
         self.saved_ids.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
         self.reply_kept = false;
-        self.sys = None;
+        self.checkpoints.clear();
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
             h.short_oob.set(0); h.use_short.set(h.short.is_some());
@@ -2226,14 +2243,13 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// Drop the saved state and the stashes whose buffers an image prompt is about to change, so nothing is taken
+    /// Drop the saved state and the checkpoints whose buffers an image prompt is about to change, so nothing is taken
     /// back that no longer fits (`unstash` copies by position). The parked states stay: an image prompt takes the
     /// draft head aside, which changes its own buffers, but a parked state belongs to whichever conversation parked
     /// it, and `parked_fits` skips one whose buffers do not match rather than letting `unpark` fail the request.
     fn forget_saved(&mut self) {
         self.saved_ids.clear();
-        let mut p = Some(&mut *self);
-        while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+        self.checkpoints.clear();
     }
 
     /// Whether `parts` fits this model's buffers for a state of `n` tokens. `unpark` enforces this before it copies
@@ -2331,8 +2347,7 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.saved_pos, &mut q.saved_pos);
         std::mem::swap(&mut self.saved_ids, &mut q.saved_ids);
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
-        std::mem::swap(&mut self.sys, &mut q.sys);
-        std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
+        std::mem::swap(&mut self.checkpoints, &mut q.checkpoints);
         std::mem::swap(&mut self.reply_kept, &mut q.reply_kept);
         std::mem::swap(&mut self.ple_prev, &mut q.ple_prev);
         std::mem::swap(&mut self.saved_ple_prev, &mut q.saved_ple_prev);
@@ -2915,8 +2930,8 @@ impl<'a> GpuModel<'a> {
         // As `cache_begin`: a slot whose K/V slid starts over.
         if keys.is_empty() || self.windowed(self.cur) { return 0; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own)
-            .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
+        let stashed = self.sys().filter(|c| c.owner == own)
+            .map_or(0, |c| if keys.starts_with(&c.ids) { c.n() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && keys.starts_with(&self.saved_ids);
         let best = self.parked.iter().filter(|p| p.owner == own && keys.starts_with(&p.ids) && self.parked_fits(p))
             .map(|p| p.ids.len()).max()
@@ -3237,13 +3252,8 @@ impl<'a> GpuModel<'a> {
     fn save_reply_state(&mut self, row: usize) -> anyhow::Result<()> {
         if self.rpc.is_empty() && !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_owner == self.owner {
             let (ids, owner) = (self.saved_ids.clone(), self.saved_owner);
-            let mut p = Some(&mut *self);
-            while let Some(q) = p {
-                let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
-                q.sys = Some((data, q.saved_pos, q.saved_ple_prev, ids.clone()));
-                q.sys_owner = owner;
-                p = q.next.as_deref_mut();
-            }
+            let parts = self.read_parts()?;
+            self.set_sys(Checkpoint { ids, owner, sys: true, parts });
         }
         self.save_state()?;
         let t = self.tail();
@@ -3271,29 +3281,54 @@ impl<'a> GpuModel<'a> {
             .chain(self.slot()[2 * self.saved.len()..].iter().map(|b| b.len())).collect()
     }
 
+    /// The slot's `sys` checkpoint (see `Checkpoint`), if it has one.
+    fn sys(&self) -> Option<&Checkpoint> { self.checkpoints.iter().find(|c| c.sys) }
+
+    /// Make `c` the slot's `sys` checkpoint in place of the one it has.
+    fn set_sys(&mut self, c: Checkpoint) {
+        self.checkpoints.retain(|x| !x.sys);
+        self.insert_checkpoint(c);
+    }
+
+    /// Put `c` among the slot's checkpoints, in position order.
+    fn insert_checkpoint(&mut self, c: Checkpoint) {
+        let n = c.n();
+        let i = self.checkpoints.partition_point(|x| x.n() <= n);
+        self.checkpoints.insert(i, c);
+    }
+
+    /// A host copy of every part's saved state (`slot`): its buffers with the position and the PLE tokens `save_state`
+    /// recorded, one `CheckpointPart` per pipeline part.
+    fn read_parts(&self) -> anyhow::Result<Vec<CheckpointPart>> {
+        self.parts().map(|q| Ok(CheckpointPart {
+            data: q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?,
+            pos: q.saved_pos, ple_prev: q.saved_ple_prev,
+        })).collect()
+    }
+
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding
     /// window stashes nothing, as `snapshot_saved` parks nothing: its K/V rows are not the positions of `ids`.
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
         // ponytail: a worker's state has no host copy, so `--rpc` keeps no stash; the saved state is the prompt's.
         if !self.rpc.is_empty() {
-            (self.saved_ids, self.saved_owner, self.sys) = (ids.to_vec(), self.owner, None);
+            (self.saved_ids, self.saved_owner) = (ids.to_vec(), self.owner);
+            self.checkpoints.retain(|c| !c.sys);
             return Ok(());
         }
         if self.windowed(self.cur) {
             crate::detail!("stash: a windowed slot {} keeps no stash", self.cur);
-            let mut p = Some(&mut *self);
-            while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+            self.checkpoints.retain(|c| !c.sys);
             return Ok(());
         }
+        let parts = self.read_parts()?;
         let mut p = Some(&mut *self);
         while let Some(q) = p {
-            let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
             q.saved_ids = ids.to_vec();
-            q.sys = Some((data, q.saved_pos, q.saved_ple_prev, q.saved_ids.clone()));
-            (q.saved_owner, q.sys_owner) = (q.owner, q.owner);
+            q.saved_owner = q.owner;
             p = q.next.as_deref_mut();
         }
+        self.set_sys(Checkpoint { ids: ids.to_vec(), owner: self.owner, sys: true, parts });
         // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
         // two would otherwise read each from scratch.
         if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
@@ -3363,8 +3398,8 @@ impl<'a> GpuModel<'a> {
 
     /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
     pub(super) fn reply_on_stash(&self) -> bool {
-        self.reply_kept && self.sys.as_ref().is_some_and(|s| self.sys_owner == self.saved_owner
-            && s.3.len() < self.saved_ids.len() && self.saved_ids.starts_with(&s.3))
+        self.reply_kept && self.sys().is_some_and(|c| c.owner == self.saved_owner
+            && c.n() < self.saved_ids.len() && self.saved_ids.starts_with(&c.ids))
     }
 
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
@@ -3593,17 +3628,15 @@ impl<'a> GpuModel<'a> {
     /// state of its own: its KV rows are `pk`'s first ones. None when the saved state does not continue the stash.
     /// ponytail: a second state with its KV rows again; a stash-only record would be smaller.
     fn stash_parked(&self, pk: &Parked) -> anyhow::Result<Option<Parked>> {
-        let Some(s) = self.sys.as_ref().filter(|s| self.sys_owner == self.saved_owner && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3))
+        let Some(s) = self.sys().filter(|c| c.owner == self.saved_owner && c.n() < pk.ids.len() && pk.ids.starts_with(&c.ids))
             else { return Ok(None) };
-        let n = s.3.len();
-        let (mut parts, mut p) = (vec![], Some(self));
-        while let Some(q) = p {
-            let s = q.sys.as_ref().context("stash missing in a part")?;
-            let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
-            parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
-            p = q.next.as_deref();
-        }
-        Ok(Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false }))
+        let n = s.n();
+        ensure!(s.parts.len() == self.parts().count() && pk.parts.len() == s.parts.len(), "stash missing in a part");
+        let parts = s.parts.iter().zip(self.parts()).zip(&pk.parts).map(|((c, q), k)| {
+            let kv = k.kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
+            PartCopy { ple_prev: c.ple_prev, slot: c.data.clone(), kv }
+        }).collect();
+        Ok(Some(Parked { ids: s.ids.clone(), owner: pk.owner, parts, sys: false }))
     }
 
     /// Write slot `s`'s saved state (its cached prompt) to `path` (`serve --slot-save-path`); returns its tokens and
@@ -3634,15 +3667,10 @@ impl<'a> GpuModel<'a> {
         if let Err(e) = self.unpark(0) { self.reset()?; return Err(e); }
         // The history the saved state continues (`save_slot`) becomes the stash: its KV rows are in place. An
         // older stash is gone with the KV rows it named.
-        let mut q = Some(&mut *self);
-        while let Some(m) = q { m.sys = None; q = m.next.as_deref_mut(); }
+        self.checkpoints.retain(|c| !c.sys);
         if let Some(st) = states.next().filter(|st| st.ids.len() < n && self.saved_ids.starts_with(&st.ids) && st.parts.len() == self.parts().count()) {
-            let mut q = Some(&mut *self);
-            for c in st.parts {
-                let Some(m) = q else { break };
-                (m.sys, m.sys_owner) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner);
-                q = m.next.as_deref_mut();
-            }
+            self.set_sys(Checkpoint { ids: st.ids.clone(), owner, sys: true, parts: st.parts.iter()
+                .map(|c| CheckpointPart { data: c.slot.clone(), pos: st.ids.len(), ple_prev: c.ple_prev }).collect() });
         }
         Ok(n)
     }
@@ -3681,15 +3709,33 @@ impl<'a> GpuModel<'a> {
 
     /// Return to the state of the last `stash`, which also becomes the saved state.
     pub fn unstash(&mut self) -> anyhow::Result<()> {
-        let mut p = Some(&mut *self);
-        while let Some(q) = p {
-            let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
-            for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d, b, 0)?; }
-            (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
-            p = q.next.as_deref_mut();
-        }
+        let i = self.checkpoints.iter().position(|c| c.sys).ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
+        self.restore_checkpoint(i)
+    }
+
+    /// Return to the state of `checkpoints[i]`, which also becomes the saved state (`unstash`): the entry is copied,
+    /// not taken. Its K/V rows are in place; the caller has made sure of that.
+    fn restore_checkpoint(&mut self, i: usize) -> anyhow::Result<()> {
+        // The list is lent out for the copy, so the entry stays, as does the list when the copy fails.
+        let checkpoints = std::mem::take(&mut self.checkpoints);
+        let r = self.put_checkpoint(&checkpoints[i]);
+        self.checkpoints = checkpoints;
+        r?;
         self.reply_kept = false;
         self.restore_state()
+    }
+
+    /// Copy checkpoint `c` into every part's saved state (`slot`), with its position and PLE tokens; `restore_state`
+    /// takes it from there.
+    fn put_checkpoint(&mut self, c: &Checkpoint) -> anyhow::Result<()> {
+        let mut p = Some(&mut *self);
+        for part in &c.parts {
+            let Some(q) = p else { break };
+            for (b, d) in q.slot().iter().zip(&part.data) { q.gpu.put(d, b, 0)?; }
+            (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (part.pos, part.ple_prev, c.ids.clone(), c.owner);
+            p = q.next.as_deref_mut();
+        }
+        Ok(())
     }
 
     /// Whether the model has recurrent layers, on this part or not: every part, and an `rpc-worker`, then takes
@@ -6366,7 +6412,7 @@ mod tests {
             let lens: Vec<usize> = attn_kv(gm).iter().map(Vec::len).collect();
             gm.reset().unwrap();
             assert_eq!(gm.kv_cap[0], kv0);
-            assert!(gm.pos == 0 && gm.saved_ids.is_empty() && gm.sys.is_none());
+            assert!(gm.pos == 0 && gm.saved_ids.is_empty() && gm.checkpoints.is_empty());
             for (i, (b, n)) in attn_kv(gm).iter().zip(&lens).enumerate() {
                 assert_eq!(b.len(), n / grown * kv0, "buffer {i}");
                 assert!(b.iter().all(|&x| x == 0), "buffer {i} is not zeroed");
