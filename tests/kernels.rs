@@ -1948,6 +1948,7 @@ fn int8_gemm_dense_matches_reference() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
         for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::MXFP4] {
+            if !ty.gpu(bk) { continue; }  // MXFP4 has no CUDA kernel.
             if !gpu.int8_gemm(ty) { eprintln!("{bk} {}: f16 path, int8_gemm false", ty.name()); continue; }
             for cols in [640, 2560] {
                 if cols % ty.block_elems() != 0 || cols % 128 != 0 { continue; }
