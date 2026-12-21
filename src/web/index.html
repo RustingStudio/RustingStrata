@@ -2679,15 +2679,18 @@ $('key').addEventListener('change', () => { models(); stats(); mcpLoad(); });
 const dlnote = (t, bad) => { $('dlnote').textContent = t; $('dlnote').className = 'note' + (bad ? ' bad' : ''); };
 const repo = () => ($('repo').value.trim() || $('repo').placeholder).replace(/^https?:\/\/huggingface\.co\//, '').split(/[/?#]/).slice(0, 2).join('/');
 $('lookup').onclick = async () => {
+  const name = repo();
   $('lookup').disabled = true;
-  dlnote('Looking up ' + repo() + '…');
+  dlnote('Looking up ' + name + '…');
   try {
-    const j = await api('/api/hf/files', { repo: repo() });
+    const j = await api('/api/hf/files', { repo: name });
     hfFiles = j.files;
     const files = j.files.map(f => f.file);
     $('files').replaceChildren(...j.files.map(f => opt(f.file, `${hfLabel(f.file, files)}  ${gb(f.bytes)}`)));
     $('pick').hidden = !j.files.length;
-    dlnote(j.files.length ? 'Smaller files run faster, larger ones answer better. Q4_K_M is a good start.' : 'No .gguf files in ' + repo(), !j.files.length);
+    if (j.files.length) dlnote('Smaller files run faster, larger ones answer better. Q4_K_M is a good start.');
+    else if (j.incomplete) dlnote('No complete GGUF model in ' + name + '. Split models need all parts in the same folder. Check the model card for the missing parts.', true);
+    else dlnote('No .gguf files in ' + name, true);
   } catch (e) { dlnote(e.message, true); }
   $('lookup').disabled = false;
 };
