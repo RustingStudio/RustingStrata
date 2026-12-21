@@ -826,6 +826,12 @@ impl Checkpoint {
     fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| &p.data).map(Vec::len).sum::<usize>() + 4 * self.ids.len() }
 }
 
+// Design note, keeping checkpoints over a restart (not implemented): they would be a section after the `Parked`
+// records of the files `write_states` writes (`.stratapc`, slot files): per entry its tokens, per part the position,
+// the PLE tokens and the buffers, read back by `read_states` when they fit `slot_lens` as `parts_fit` checks a
+// parked state. Without their K/V rows they would only serve a prompt that re-prefills their prefix, as the saved
+// state does after `restore_slot`.
+
 /// Maximum number of intermediate DeltaNet + conv state snapshots written during a multi-token verify pass.
 /// Any rollback with `keep <= SNAP_MAX` restores directly via `dtod`; `keep > SNAP_MAX` restores `snap[SNAP_MAX - 1]`
 /// and replays the remaining `keep - SNAP_MAX` accepted tokens in one batch pass.
