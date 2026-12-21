@@ -34,7 +34,7 @@ Current builds add `int8 dot product` and `maxComputeSharedMemorySize` to the li
 | Symptom | What to do |
 |---|---|
 | Slow decode with experts on the CPU, and hundreds of `worker stalls` at the end of the run | Look for the `no VK_AMD_device_coherent_memory` warning at start. A few stalls on a busy CPU are normal. |
-| The GPU resets during a long prefill | Halve `STRATA_VK_ATTN_BUDGET`, or lower `--chunk`. amdgpu resets a job that runs past its `lockup_timeout` (2 s on recent kernels); `amdgpu.lockup_timeout=10000` on the kernel command line also helps. |
+| The GPU resets during a long prefill | Halve `STRATA_VK_ATTN_BUDGET`, or lower `--chunk`. amdgpu resets a job that runs past its `lockup_timeout` (2 s on recent kernels); `amdgpu.lockup_timeout=10000` on the kernel command line also helps. The default adaptive budget sizes slices to the card's own throughput, so this should not happen; the `vk attn adaptive` journal line shows the measured rate. |
 | `the forward pass produced NaN or infinite logits` | Rerun with `STRATA_NAN_TRACE=1` and attach the output. Seen once on Qwen3-Next 80B with a 15K prompt. |
 | A split over two cards (`--device 0,1`) is slower than expected | amdgpu clocks a waiting card down. The command below took one report from 44 to 57 tok/s decode. |
 | Load fails for lack of VRAM | Lower `--ctx`, use `--kv q8`, or lower `--chunk`. |
@@ -53,7 +53,8 @@ Environment variables. If one of them makes a problem go away, say which one in 
 | Variable | What it does |
 |---|---|
 | `STRATA_VK_NO_COOP` | No cooperative matrices. |
-| `STRATA_VK_ATTN_BUDGET=N` | Query-key pairs of prefill attention per submit. Default 268435456 with cooperative matrices, 33554432 without and for Inkling 2. `0` turns slicing off. |
+| `STRATA_VK_ATTN_ADAPTIVE=0` | Keeps the fixed budgets below. Default on: the first sliced prefill-attention dispatch times the card and later ones are sized to ~1 s of its work — inside the driver's job timeout at any depth. One journal line (`vk attn adaptive`) gives the measured rate. |
+| `STRATA_VK_ATTN_BUDGET=N` | Query-key pairs of prefill attention per submit. Always wins over the adaptive sizing above, and setting it skips the measurement and its journal line. `0` turns slicing off. Without adaptive sizing the defaults are 268435456 with cooperative matrices and 33554432 without; Inkling 2 always uses 33554432. |
 | `STRATA_VK_DP_OLD` | The old per-query prefill attention fallback instead of the tiled one. |
 | `STRATA_VK_NO_COND` | No conditional rendering. |
 | `STRATA_VK_DP4=0` or `1` | Float GEMM (`0`) or int8 dot-product GEMM (`1`) on a card without int8 cooperative matrices. |

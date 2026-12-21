@@ -269,6 +269,8 @@ struct Inner {
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
     /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
     dp_tile: bool,
+    /// Measured prefill-attention pair rate (pairs/s) sizing the adaptive slice budget; 0 = not yet timed.
+    attn_rate: std::sync::atomic::AtomicUsize,
     /// Int8 cooperative matrix K-dimension (`32` for NVIDIA `16x16x32`, `16` for AMD RDNA3/3.5 `16x16x16`, `0` = off).
     coop_i8: u32,
     /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
@@ -681,7 +683,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, attn_rate: Default::default(), coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1285,6 +1287,19 @@ impl Vk {
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
     }
+}
+
+/// `STRATA_VK_ATTN_ADAPTIVE=0` keeps the fixed one-card slice budget. Otherwise the prefill-attention
+/// slices are sized to ~1 s of this device's GPU work, measured from its first sliced dispatch.
+fn adaptive_on(raw: Option<String>) -> bool { raw.as_deref() != Some("0") }
+
+/// Slice budget (query-key pairs per dispatch): the manual `STRATA_VK_ATTN_BUDGET` override always wins
+/// (0 = slicing off), else the measured-rate budget (~1 s of GPU work — the rate itself) once the first
+/// slice has been timed, else the fixed default.
+fn attn_budget(over: Option<usize>, rate: usize, adaptive: bool, default: usize) -> usize {
+    if let Some(b) = over { return b; }
+    if adaptive && rate > 0 { return rate; }
+    default
 }
 
 /// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
@@ -2003,7 +2018,7 @@ impl Backend for Vk {
         let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", 256 => "attn_prefill_256",
             _ => anyhow::bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)") };
         if t == 0 { return Ok(()); }
-        // A chunk's prefill attention is t * (pos + t) query-key pairs, which can grow past amdgpu's 10 s job timeout
+        // A chunk's prefill attention is t * (pos + t) query-key pairs, which can grow past the driver's job timeout
         // at a long context. Cut it into query slices, each its own submit, so no one job runs that long. The budget
         // is query-key pairs per slice; STRATA_VK_ATTN_BUDGET overrides it (0 turns slicing off). 2^30 does not split
         // the reported chunk 4096 at position 131072, so the default is 2^28: about 0.45 s on the 3060, and about
@@ -2012,10 +2027,15 @@ impl Backend for Vk {
         // (attn_prefill_tile, Flash-Next, q8 KV), so 2^28 did not split chunk 4096 below position 61440 while one
         // job there already ran 2.5 s on the 3060 and past 10 s on RDNA2 (#42). Their default is 2^25, 0.44 s on
         // the 3060.
-        // ponytail: fixed budgets from one card; time the first slice and adapt if a slower device still resets.
+        // The fixed budgets came from one card: the adaptive sizing (on unless STRATA_VK_ATTN_ADAPTIVE=0)
+        // times the first sliced dispatch on this device and sizes later ones to ~1 s of its GPU work —
+        // inside the driver's job timeout at any depth (amdgpu lockup_timeout: 2 s on recent kernels).
         let pos = self.step_pos(step)?;
         let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
-        let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
+        let over = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok());
+        let adaptive = adaptive_on(std::env::var("STRATA_VK_ATTN_ADAPTIVE").ok());
+        let rate = self.0.attn_rate.load(std::sync::atomic::Ordering::Relaxed);
+        let budget = attn_budget(over, rate, adaptive, default);
         let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
         let sliced = per_slice < t;
         let coop_fits = self.0.coop
@@ -2043,11 +2063,27 @@ impl Backend for Vk {
             }
             self.run(name, &[], [n.div_ceil(64), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)])
         };
+        let mut measuring = over.is_none() && adaptive && rate == 0;
         for q_off in (0..t).step_by(per_slice) {
-            run(q_off, per_slice.min(t - q_off))?;
+            let n = per_slice.min(t - q_off);
+            run(q_off, n)?;
             if sliced {
                 let mut st = self.0.st();
-                self.0.submit(&mut st, None, false)?;
+                if measuring {
+                    // Time this dispatch — the fence wait also covers any backlog, so the first estimate
+                    // is conservative (smaller slices than optimal, never a reset risk) — and derive the
+                    // device's pair rate for the calls that follow.
+                    let t0 = std::time::Instant::now();
+                    self.0.submit(&mut st, None, true)?;
+                    let pairs = (n as f64) * ((pos + q_off + n) as f64);
+                    let secs = t0.elapsed().as_secs_f64().max(1e-6);
+                    let r = ((pairs / secs) as usize).max(1);
+                    self.0.attn_rate.store(r, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("vk attn adaptive: measured slice n={n} pos={pos} pairs={pairs:.3e} in {secs:.4}s -> {r} pairs/s");
+                    measuring = false;
+                } else {
+                    self.0.submit(&mut st, None, false)?;
+                }
             }
         }
         Ok(())
@@ -2396,5 +2432,22 @@ mod tests {
             let actual = &got[r * k..(r + 1) * k];
             assert_eq!(actual, expect, "row {r} mismatch");
         }
+    }
+
+    #[test]
+    fn attn_budget_prefers_the_manual_override_then_the_measured_rate() {
+        assert_eq!(attn_budget(Some(0), 1 << 30, true, 1 << 25), 0);         // 0 = slicing off, wins
+        assert_eq!(attn_budget(Some(123), 1 << 30, true, 1 << 25), 123);     // manual value wins
+        assert_eq!(attn_budget(None, 4_000_000, true, 1 << 25), 4_000_000);  // ~1 s of GPU work (the rate itself)
+        assert_eq!(attn_budget(None, 0, true, 1 << 25), 1 << 25);            // not measured yet
+        assert_eq!(attn_budget(None, 4_000_000, false, 1 << 25), 1 << 25);   // adaptive off
+    }
+
+    #[test]
+    fn adaptive_is_on_by_default_and_only_zero_disables() {
+        assert!(adaptive_on(None));                    // shipped default: on
+        assert!(adaptive_on(Some("1".into())));
+        assert!(!adaptive_on(Some("0".into())));       // explicit opt-out
+        assert!(adaptive_on(Some("true".into())));     // anything but 0 keeps it on
     }
 }
