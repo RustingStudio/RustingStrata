@@ -284,16 +284,24 @@ Both `check` and model loading reject files with `prism.hadamard.version`. Use a
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
-makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan, HIP
-and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA also supports MXFP4 experts.
-Use `STRATA_DS_GPU=0` to run on the CPU.
+makes from Mistral's weights (MXFP4 experts, the rest BF16; the MTP head is a separate `mtp-*.gguf`) runs on Vulkan, HIP
+and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA also
+supports MXFP4 experts. Use `STRATA_DS_GPU=0` to run on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
-- Text only: there is no vision and no MTP head; a request with images is refused.
+- Text only: there is no vision; a request with images is refused.
+- `--mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` drafts one token a step with the MTP head (an attention
+  layer and a MoE FFN of its own, llama.cpp PR 35052). The model checks the draft together with the token before it,
+  so an accepted draft costs no step of its own; the sampled token is compared with the draft, so any sampler and
+  grammar work. A rejected draft costs a second two-token pass. `timings` carry `draft_n` and `draft_n_accepted`. It is
+  off without the flag, and a plain decode token runs on the GPU streams (`dev.rs`), which the head's decode does not:
+  at a context under 2048 tokens it was slower than no head on Vulkan (15 against 20 tok/s at 58-67 % accepted), at
+  about 3000 tokens faster (14 against 11.5 tok/s, 77 %). `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one
+  at a time as well and prints the logits' relative error and argmax of both.
 - Tool calls: the template renders `tools`, earlier calls and `tool` messages as llama.cpp does; a reply's
   `[TOOL_CALLS]name[ARGS]{...}` goes out as OpenAI `tool_calls` (finish reason `tool_calls`), and a call that does not
   parse stays in `content` as the model wrote it. `tool_choice` `none` bans the call token; `required` makes the reply
