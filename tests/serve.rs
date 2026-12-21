@@ -2526,7 +2526,7 @@ fn write_tiny_qwen3(path: &std::path::Path) {
     std::fs::write(path, header).unwrap();
 }
 
-fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> String)) {
+fn with_tiny_server(test: impl FnOnce(&dyn Fn(&str, &str, &str) -> String)) {
     use serde_json::Value;
     use std::{fs, io::{self, ErrorKind, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, path::PathBuf,
         process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -2594,23 +2594,38 @@ fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> S
         panic!("test server on {addr} did not become healthy:\n{}", server_log());
     }).unwrap();
 
-    let post = |path: &str, body: &Value| {
-        let reply = request(addr, "POST", path, &body.to_string(), Duration::from_secs(15))
+    let send = |method: &str, path: &str, body: &str| {
+        let reply = request(addr, method, path, body, Duration::from_secs(15))
             .unwrap_or_else(|e| panic!("{path}: {e}\n{}", server_log()));
         let (head, body) = reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}: {reply:?}"));
         assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {}\n{body}", head.lines().next().unwrap_or_default());
         body.to_owned()
     };
-    test(&post);
+    test(&send);
+}
+
+#[test]
+fn serve_models_lists_reasoning_efforts_for_loaded_model() {
+    use serde_json::{Value, json};
+
+    with_tiny_server(|send| {
+        let body = send("GET", "/v1/models", "");
+        let list: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("/v1/models: {e}\n{body}"));
+        let model = list["data"].as_array().unwrap().iter()
+            .find(|m| m["id"] == "test").expect("loaded test model");
+        // llama-swap reads the top-level field. Keep the existing metadata in sync.
+        assert_eq!(model["reasoning_efforts"], json!(["none", "high"]));
+        assert_eq!(model["meta"]["reasoning_effort"], model["reasoning_efforts"]);
+    });
 }
 
 #[test]
 fn serve_messages_count_tokens_matches_assistant_prefill() {
     use serde_json::{Value, json};
 
-    with_messages_server(|post| {
+    with_tiny_server(|send| {
         let post_json = |path, q: &Value| -> Value {
-            let body = post(path, q);
+            let body = send("POST", path, &q.to_string());
             serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: {e}\n{body}"))
         };
         let user = json!({"role":"user","content":"Count to five."});
@@ -2637,12 +2652,12 @@ fn serve_messages_count_tokens_matches_assistant_prefill() {
 fn serve_messages_reports_matched_stop_sequence() {
     use serde_json::{Value, json};
 
-    with_messages_server(|post| {
+    with_tiny_server(|send| {
         let mut q = json!({"model":"test","max_tokens":4,"thinking":{"type":"disabled"},"stream":false,
             "stop_sequences":["NEXT","AA"],"messages":[{"role":"user","content":"Write A"}]});
         for stream in [false, true] {
             q["stream"] = json!(stream);
-            let body = post("/v1/messages", &q);
+            let body = send("POST", "/v1/messages", &q.to_string());
             let end: Value = if stream {
                 let mut events = body.lines().filter_map(|line| line.strip_prefix("data: "))
                     .map(|data| serde_json::from_str::<Value>(data).unwrap());
@@ -2666,7 +2681,7 @@ fn serve_messages_reports_matched_stop_sequence() {
 
         q["stream"] = json!(false);
         q["max_tokens"] = json!(1);
-        let end: Value = serde_json::from_str(&post("/v1/messages", &q)).unwrap();
+        let end: Value = serde_json::from_str(&send("POST", "/v1/messages", &q.to_string())).unwrap();
         assert_eq!(end["stop_reason"], "max_tokens");
         assert_eq!(end.get("stop_sequence"), Some(&Value::Null));
         assert_eq!(end["content"][0]["text"], "A");
