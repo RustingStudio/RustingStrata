@@ -636,14 +636,23 @@ fn hold_stops_before_a_stop_string() {
             if h.stopped { break; }
         }
         assert!(h.stopped, "step {step}");
+        assert_eq!(h.stop_sequence(), Some("4 5"), "step {step}");
         assert_eq!((sent.as_str(), h.text.as_str(), h.rest()), ("1 2 3 ", "1 2 3 ", ""), "step {step}");
     }
     // A partial match is held back, then sent when the text goes another way; multi-byte stops cut on a char boundary.
     let mut h = Hold::new(false, vec!["кіт!".into()]);
     assert_eq!(h.push("a кі"), "a ");
+    assert_eq!(h.stop_sequence(), None);
     assert_eq!(h.push("тя"), "кітя");
     assert_eq!(h.push(" кіт!b"), " ");
     assert!(h.stopped);
+    assert_eq!(h.stop_sequence(), Some("кіт!"));
+    // The earliest match wins, with list order breaking ties in the same piece.
+    for (first, second, want) in [("B", "AA", "AA"), ("AA", "A", "AA"), ("A", "AA", "A")] {
+        let mut h = Hold::new(false, vec![first.into(), second.into()]);
+        assert_eq!(h.push("xAAB"), "x");
+        assert_eq!(h.stop_sequence(), Some(want));
+    }
     // With the tag held too, a stop inside a held call still ends the reply.
     let mut h = Hold::new(true, vec!["</tool_call>".into()]);
     assert_eq!(h.push("x <tool_call>{}</tool_call>y"), "x ");
@@ -2517,9 +2526,8 @@ fn write_tiny_qwen3(path: &std::path::Path) {
     std::fs::write(path, header).unwrap();
 }
 
-#[test]
-fn serve_messages_count_tokens_matches_assistant_prefill() {
-    use serde_json::{Value, json};
+fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> String)) {
+    use serde_json::Value;
     use std::{fs, io::{self, ErrorKind, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, path::PathBuf,
         process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
@@ -2586,28 +2594,81 @@ fn serve_messages_count_tokens_matches_assistant_prefill() {
         panic!("test server on {addr} did not become healthy:\n{}", server_log());
     }).unwrap();
 
-    let post_json = |path, body: &Value| -> Value {
+    let post = |path: &str, body: &Value| {
         let reply = request(addr, "POST", path, &body.to_string(), Duration::from_secs(15))
             .unwrap_or_else(|e| panic!("{path}: {e}\n{}", server_log()));
         let (head, body) = reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}: {reply:?}"));
         assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {}\n{body}", head.lines().next().unwrap_or_default());
-        serde_json::from_str(body).unwrap_or_else(|e| panic!("{path}: {e}\n{body}"))
+        body.to_owned()
     };
-    let user = json!({"role":"user","content":"Count to five."});
-    let prefill = json!({"role":"assistant","content":"One, two,"});
-    let check = |case, messages: Vec<Value>| {
-        let q = json!({"model":"test","max_tokens":1,"thinking":{"type":"disabled"},"messages":messages});
-        let count = post_json("/v1/messages/count_tokens", &q);
-        let generated = post_json("/v1/messages", &q);
-        let usage = &generated["usage"];
-        let used: u64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].into_iter()
-            .map(|key| usage[key].as_u64().unwrap_or_else(|| panic!("{case}: invalid usage.{key}: {usage}"))).sum();
-        assert!(used > 0, "{case}: {usage}");
-        let counted = count["input_tokens"].as_u64().expect("count_tokens input_tokens");
-        assert_eq!(counted, used, "{case}: {count}; usage: {usage}");
-        used
-    };
-    let used_user = check("user-last", vec![user.clone()]);
-    let used_prefill = check("assistant prefill", vec![user, prefill]);
-    assert!(used_prefill > used_user, "user-last: {used_user}; assistant prefill: {used_prefill}");
+    test(&post);
+}
+
+#[test]
+fn serve_messages_count_tokens_matches_assistant_prefill() {
+    use serde_json::{Value, json};
+
+    with_messages_server(|post| {
+        let post_json = |path, q: &Value| -> Value {
+            let body = post(path, q);
+            serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: {e}\n{body}"))
+        };
+        let user = json!({"role":"user","content":"Count to five."});
+        let prefill = json!({"role":"assistant","content":"One, two,"});
+        let check = |case, messages: Vec<Value>| {
+            let q = json!({"model":"test","max_tokens":1,"thinking":{"type":"disabled"},"messages":messages});
+            let count = post_json("/v1/messages/count_tokens", &q);
+            let generated = post_json("/v1/messages", &q);
+            let usage = &generated["usage"];
+            let used: u64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].into_iter()
+                .map(|key| usage[key].as_u64().unwrap_or_else(|| panic!("{case}: invalid usage.{key}: {usage}"))).sum();
+            assert!(used > 0, "{case}: {usage}");
+            let counted = count["input_tokens"].as_u64().expect("count_tokens input_tokens");
+            assert_eq!(counted, used, "{case}: {count}; usage: {usage}");
+            used
+        };
+        let used_user = check("user-last", vec![user.clone()]);
+        let used_prefill = check("assistant prefill", vec![user, prefill]);
+        assert!(used_prefill > used_user, "user-last: {used_user}; assistant prefill: {used_prefill}");
+    });
+}
+
+#[test]
+fn serve_messages_reports_matched_stop_sequence() {
+    use serde_json::{Value, json};
+
+    with_messages_server(|post| {
+        let mut q = json!({"model":"test","max_tokens":4,"thinking":{"type":"disabled"},"stream":false,
+            "stop_sequences":["NEXT","AA"],"messages":[{"role":"user","content":"Write A"}]});
+        for stream in [false, true] {
+            q["stream"] = json!(stream);
+            let body = post("/v1/messages", &q);
+            let end: Value = if stream {
+                let mut events = body.lines().filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap());
+                let start = events.next().expect("missing message_start");
+                assert_eq!(start["type"], "message_start");
+                assert_eq!(start["message"].get("stop_reason"), Some(&Value::Null));
+                assert_eq!(start["message"].get("stop_sequence"), Some(&Value::Null));
+                let events: Vec<_> = events.collect();
+                for event in &events {
+                    if event["delta"]["type"] == "text_delta" { assert_eq!(event["delta"]["text"], ""); }
+                }
+                events.iter().find(|event| event["type"] == "message_delta").expect("missing message_delta")["delta"].clone()
+            } else {
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(reply["content"], json!([]));
+                reply
+            };
+            assert_eq!(end["stop_reason"], "stop_sequence", "stream={stream}");
+            assert_eq!(end["stop_sequence"], "AA", "stream={stream}");
+        }
+
+        q["stream"] = json!(false);
+        q["max_tokens"] = json!(1);
+        let end: Value = serde_json::from_str(&post("/v1/messages", &q)).unwrap();
+        assert_eq!(end["stop_reason"], "max_tokens");
+        assert_eq!(end.get("stop_sequence"), Some(&Value::Null));
+        assert_eq!(end["content"][0]["text"], "A");
+    });
 }
