@@ -243,6 +243,12 @@ impl NemoDev {
         be(d).nemo_read_rows(c.xs.addr(), f.hc.read(), Self::a(&f.norm), c.cur.addr(), self.n, eps, nt).ok()
     }
 
+    /// The normed trunk row of every token of the chunk (what the head reads), read back.
+    pub fn chunk_rows(&self, d: &Dev, c: &ChunkDev, nt: usize, eps: f32) -> Option<Vec<Vec<f32>>> {
+        be(d).nemo_read_rows(c.xs.addr(), Self::a(&self.head_read), Self::a(&self.out_norm), c.cur.addr(), self.n, eps, nt).ok()?;
+        ChunkDev::down(d, &c.cur, self.n, nt)
+    }
+
     /// The FFN's output `c.upd` into the streams.
     pub fn chunk_ffn_out(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize) -> Option<()> {
         let f = self.layers[il].ffn.as_ref()?;
