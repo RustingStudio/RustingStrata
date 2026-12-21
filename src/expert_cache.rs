@@ -492,6 +492,11 @@ impl ExpertCache {
 
     pub fn new_in(m: &Model, gpu: &dyn Backend, budget: usize, margin: usize, range: std::ops::Range<usize>, arena: Option<(&Buf, usize)>)
         -> anyhow::Result<ExpertCache> {
+        Self::new_with_addressing(m, gpu, budget, margin, range, arena, ExpertAddressing::from_env())
+    }
+
+    fn new_with_addressing(m: &Model, gpu: &dyn Backend, budget: usize, margin: usize, range: std::ops::Range<usize>,
+                           arena: Option<(&Buf, usize)>, requested_addr: ExpertAddressing) -> anyhow::Result<Self> {
         let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
@@ -537,7 +542,6 @@ impl ExpertCache {
         let host = if map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
         let mapped = host.is_some();
         if mapped { pool_specs.clear(); }
-        let requested_addr = ExpertAddressing::from_env();
         let addressing = if requested_addr == ExpertAddressing::Indirect {
             if mapped || arena.is_some() {
                 crate::say!("expert addressing: indirect mode is not used with mapped or arena-backed caches; keeping contiguous");
@@ -630,28 +634,50 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Quarantine cache after an unrecoverable metadata rollback failure: marks all experts as CPU misses (`-1`),
-    /// zeroes all host/device slot addresses, and prevents subsequent GPU execution with stale addresses.
-    fn quarantine(&mut self, gpu: &dyn Backend) {
+    /// Disable inference before attempting cleanup. Keep ownership of all allocations even if cleanup fails.
+    fn quarantine(&mut self, gpu: &dyn Backend, cause: anyhow::Error) -> anyhow::Error {
         self.poisoned = true;
+        let mut failures = Vec::new();
         for il in 0..self.layers.len() {
             if let Some(lx) = self.layers[il].as_mut() {
                 lx.table.fill(-1);
-                let _ = gpu.put(&lx.table, &lx.table_dev, 0);
+                if let Err(err) = self.sync_table(gpu, il) {
+                    failures.push(format!("clearing layer {il} expert table: {err:#}"));
+                }
             }
         }
         for p in 0..self.pools.len() {
             self.pools[p].owner.fill(None);
-            self.pools[p].slot_locs.fill(None);
             self.pools[p].slot_addrs.fill(0);
-            if let Some(dev) = self.pools[p].slot_addrs_dev.as_ref() {
-                let _ = gpu.put(&self.pools[p].slot_addrs, dev, 0);
+            if let Err(err) = sync_addr_table_at(&self.pools, gpu, p, &mut self.metadata_htod_bytes) {
+                failures.push(format!("clearing pool {p} slot addresses: {err:#}"));
             }
         }
-        let _ = gpu.graph_clear();
+        if let Err(err) = gpu.graph_clear() {
+            failures.push(format!("invalidating GPU graphs: {err:#}"));
+        }
+        let mut context = String::from("expert cache quarantined");
+        if !failures.is_empty() {
+            context.push_str(" (");
+            context.push_str(&failures.join(", "));
+            context.push(')');
+        }
+        cause.context(context)
     }
 
     pub fn is_poisoned(&self) -> bool { self.poisoned }
+
+    pub(crate) fn ensure_available(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.poisoned, "expert cache is quarantined after an unrecoverable GPU cache error");
+        Ok(())
+    }
+
+    fn rollback(&mut self, gpu: &dyn Backend, err: anyhow::Error, restored: anyhow::Result<()>) -> anyhow::Error {
+        match restored {
+            Ok(()) => err,
+            Err(rollback) => self.quarantine(gpu, err.context(format!("expert metadata rollback failed: {rollback:#}"))),
+        }
+    }
 
     /// Give the pools `budget` bytes, between one slot a pool and their size at the load.
     /// - Contiguous (default): full rebuild (existing upstream behavior).
@@ -659,7 +685,7 @@ impl ExpertCache {
     ///   budget enforcement (never silently exceeding `effective_budget`), transactional metadata updates, and
     ///   graph invalidation on any partial mutation.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
-        anyhow::ensure!(!self.poisoned, "expert cache is quarantined after an unrecoverable metadata error");
+        self.ensure_available()?;
         if self.mapped || self.arena { return Ok(false); }
         if self.indirect() {
             return self.resize_indirect(m, gpu, budget);
@@ -705,18 +731,29 @@ impl ExpertCache {
     fn resize_indirect(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
         let mut changed = false;
         let res = self.resize_indirect_inner(m, gpu, budget, &mut changed);
-        if res.is_err() && changed {
-            // Invalidate captured graphs whenever a partially completed resize moved or retired any address.
-            let _ = gpu.graph_clear();
+        if changed && !self.poisoned {
+            if let Err(err) = gpu.graph_clear() {
+                let err = err.context("invalidating GPU graphs after expert resize");
+                let cause = match res {
+                    Ok(_) => err,
+                    Err(resize) => resize.context(format!("{err:#}")),
+                };
+                return Err(self.quarantine(gpu, cause));
+            }
         }
         res
     }
 
     fn resize_indirect_inner(&mut self, m: &Model, gpu: &dyn Backend, budget: usize, changed: &mut bool) -> anyhow::Result<bool> {
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
-        let eff_budget = budget.min(self.full.0);
-        let frac = (eff_budget as f64 / total.max(1) as f64).min(1.0);
-        let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
+        let minimum: usize = self.specs.iter().map(|&(stride, _)| stride).sum();
+        let eff_budget = budget.min(self.full.0).max(minimum);
+        // Size each pool from its share of the budget left after reserving its one-slot floor.
+        let available = eff_budget - minimum;
+        let surplus = total - minimum;
+        let want: Vec<usize> = self.specs.iter().map(|&(_, k)| {
+            1 + ((available as u128 * (k - 1) as u128) / surplus.max(1) as u128) as usize
+        }).collect();
         let (w0, m0, d0) = (self.weight_htod_bytes, self.metadata_htod_bytes, self.dtod_bytes);
         let mut tel = ResizeTelemetry {
             requested_budget_bytes: budget as u64,
@@ -755,10 +792,10 @@ impl ExpertCache {
                     all_live.sort_by(|a, b| self.expert_score(b.1, b.2).total_cmp(&self.expert_score(a.1, a.2)).then(a.0.cmp(&b.0)));
                     let keep_n = target_slots.min(all_live.len());
                     if let Ok(compact_buf) = gpu.zeros::<u8>(target_slots * stride) {
-                        gpu.sync()?;
                         let new_seg_idx = self.pools[p].segments.len();
                         tel.allocated_gpu_bytes += compact_buf.len() as u64;
                         self.pools[p].segments.push(Segment { buf: compact_buf, slots: target_slots });
+                        gpu.sync()?;
                         for (k, &(slot, _, _)) in all_live.iter().take(keep_n).enumerate() {
                             let (src_seg, src_off) = self.pools[p].slot_locs[slot].unwrap();
                             let dst_off = k * stride;
@@ -773,7 +810,8 @@ impl ExpertCache {
                             if let Err(err) = sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes) {
                                 self.pools[p].slot_locs[slot] = Some((src_seg, src_off));
                                 self.pools[p].slot_addrs[slot] = old_addr;
-                                return Err(err);
+                                let restored = sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes);
+                                return Err(self.rollback(gpu, err, restored));
                             }
                             tel.relocated_experts += 1;
                             *changed = true;
@@ -842,7 +880,8 @@ impl ExpertCache {
                             if let Err(err) = sync_addr_entry(&self.pools, gpu, p, past_slot, &mut self.metadata_htod_bytes) {
                                 self.pools[p].slot_locs[past_slot] = Some((src_seg, src_off));
                                 self.pools[p].slot_addrs[past_slot] = old_addr;
-                                return Err(err);
+                                let restored = sync_addr_entry(&self.pools, gpu, p, past_slot, &mut self.metadata_htod_bytes);
+                                return Err(self.rollback(gpu, err, restored));
                             }
                             tel.relocated_experts += 1;
                             *changed = true;
@@ -853,6 +892,7 @@ impl ExpertCache {
                             low_idx += 1;
                             let (dst_seg, dst_off) = self.pools[p].slot_locs[cold_slot].unwrap();
                             self.invalidate_slot(gpu, p, cold_slot)?;
+                            *changed = true;
                             gpu.sync()?;
                             gpu.dtod(&self.pools[p].segments[src_seg].buf, src_off,
                                      &self.pools[p].segments[dst_seg].buf, dst_off, stride)?;
@@ -865,7 +905,8 @@ impl ExpertCache {
                             if let Err(err) = sync_addr_entry(&self.pools, gpu, p, past_slot, &mut self.metadata_htod_bytes) {
                                 self.pools[p].slot_locs[past_slot] = Some((src_seg, src_off));
                                 self.pools[p].slot_addrs[past_slot] = old_addr;
-                                return Err(err);
+                                let restored = sync_addr_entry(&self.pools, gpu, p, past_slot, &mut self.metadata_htod_bytes);
+                                return Err(self.rollback(gpu, err, restored));
                             }
                             tel.evicted_experts += 1;
                             tel.relocated_experts += 1;
@@ -902,13 +943,7 @@ impl ExpertCache {
                     let Some((slot, reused)) = self.pools[p].alloc_logical_slot() else { break };
                     self.pools[p].slot_locs[slot] = Some((seg_idx, off));
                     self.pools[p].owner[slot] = Some((il, e));
-                    if let Err(err) = self.admit_indirect_slot(m, gpu, p, il, e, slot) {
-                        self.pools[p].slot_locs[slot] = None;
-                        self.pools[p].slot_addrs[slot] = 0;
-                        self.pools[p].owner[slot] = None;
-                        if let Some(lx) = self.layers[il].as_mut() { lx.table[e] = -1; }
-                        return Err(err);
-                    }
+                    self.admit_indirect_slot(m, gpu, p, il, e, slot)?;
                     res_now += 1;
                     tel.admitted_experts += 1;
                     if reused { tel.reused_logical_slots += 1; }
@@ -939,21 +974,14 @@ impl ExpertCache {
                         let Some((slot, reused)) = self.pools[p].alloc_logical_slot() else { break };
                         self.pools[p].slot_locs[slot] = Some((seg_idx, k * stride));
                         self.pools[p].owner[slot] = Some((il, e));
-                        if let Err(err) = self.admit_indirect_slot(m, gpu, p, il, e, slot) {
-                            self.pools[p].slot_locs[slot] = None;
-                            self.pools[p].slot_addrs[slot] = 0;
-                            self.pools[p].owner[slot] = None;
-                            if let Some(lx) = self.layers[il].as_mut() { lx.table[e] = -1; }
-                            let _ = self.retire_unreferenced_segments(gpu);
-                            return Err(err);
-                        }
+                        self.admit_indirect_slot(m, gpu, p, il, e, slot)?;
                         filled_in_seg += 1;
                         tel.admitted_experts += 1;
                         if reused { tel.reused_logical_slots += 1; }
                         *changed = true;
                     }
                     if filled_in_seg == 0 {
-                        let _ = self.retire_unreferenced_segments(gpu);
+                        self.retire_unreferenced_segments(gpu)?;
                         break;
                     }
                     need_slots = need_slots.saturating_sub(filled_in_seg);
@@ -964,6 +992,8 @@ impl ExpertCache {
         let actual_alloc: u64 = self.pools.iter().map(|p| p.total_bytes() as u64).sum();
         let live_bytes: u64 = self.pools.iter().map(|p| (p.resident_count() * p.slot_bytes) as u64).sum();
         let w_delta = self.weight_htod_bytes - w0;
+        anyhow::ensure!(actual_alloc <= tel.effective_budget_bytes,
+            "expert resize budget exceeded: allocated {actual_alloc} bytes, budget {}", tel.effective_budget_bytes);
         tel.actual_allocated_bytes = actual_alloc;
         tel.weight_htod_bytes = w_delta;
         tel.metadata_htod_bytes = self.metadata_htod_bytes - m0;
@@ -975,12 +1005,22 @@ impl ExpertCache {
 
     fn admit_indirect_slot(&mut self, m: &Model, gpu: &dyn Backend, p: usize, il: usize, e: usize, slot: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
-        place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, slot, Pages::Cold, &mut self.weight_htod_bytes)?;
-        sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes)?;
-        if let Err(err) = sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes) {
+        let update = place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, slot, Pages::Cold, &mut self.weight_htod_bytes)
+            .and_then(|_| sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes))
+            .and_then(|_| sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes));
+        if let Err(err) = update {
+            self.layers[il].as_mut().unwrap().table[e] = -1;
             self.pools[p].slot_addrs[slot] = 0;
-            if sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes).is_err() {
-                self.quarantine(gpu);
+            let table = sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes);
+            let addr = sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes);
+            let err = self.rollback(gpu, err, table.and(addr));
+            if self.poisoned {
+                return Err(err);
+            }
+            self.pools[p].slot_locs[slot] = None;
+            self.pools[p].owner[slot] = None;
+            if let Err(retire) = self.retire_unreferenced_segments(gpu) {
+                return Err(err.context(format!("retiring unused expert segments: {retire:#}")));
             }
             return Err(err);
         }
@@ -1290,20 +1330,33 @@ impl ExpertCache {
         let (src_seg, src_off) = self.pools[pool_idx].slot_locs[slot]
             .ok_or_else(|| anyhow::anyhow!("slot {slot} has no backing segment to relocate"))?;
         let new_buf = gpu.zeros::<u8>(stride)?;
-        gpu.dtod(&self.pools[pool_idx].segments[src_seg].buf, src_off, &new_buf, 0, stride)?;
-        gpu.sync()?;
-        self.dtod_bytes += stride as u64;
         let new_addr = new_buf.addr();
-        let old_addr = self.pools[pool_idx].slot_addrs[slot];
         let new_seg_idx = self.pools[pool_idx].segments.len();
         self.pools[pool_idx].segments.push(Segment { buf: new_buf, slots: 1 });
+        let segments = &self.pools[pool_idx].segments;
+        let copy = gpu.dtod(&segments[src_seg].buf, src_off, &segments[new_seg_idx].buf, 0, stride)
+            .and_then(|_| gpu.sync());
+        if let Err(err) = copy {
+            if let Err(retire) = self.retire_unreferenced_segments(gpu) {
+                return Err(err.context(format!("retiring unused expert segments: {retire:#}")));
+            }
+            return Err(err);
+        }
+        self.dtod_bytes += stride as u64;
+        let old_addr = self.pools[pool_idx].slot_addrs[slot];
         self.pools[pool_idx].slot_locs[slot] = Some((new_seg_idx, 0));
         self.pools[pool_idx].slot_addrs[slot] = new_addr;
         if let Err(e) = sync_addr_entry(&self.pools, gpu, pool_idx, slot, &mut self.metadata_htod_bytes) {
             self.pools[pool_idx].slot_locs[slot] = Some((src_seg, src_off));
             self.pools[pool_idx].slot_addrs[slot] = old_addr;
-            self.pools[pool_idx].segments.pop();
-            return Err(e);
+            let restored = sync_addr_entry(&self.pools, gpu, pool_idx, slot, &mut self.metadata_htod_bytes);
+            let err = self.rollback(gpu, e, restored);
+            if !self.poisoned {
+                if let Err(retire) = self.retire_unreferenced_segments(gpu) {
+                    return Err(err.context(format!("retiring unused expert segments: {retire:#}")));
+                }
+            }
+            return Err(err);
         }
         Ok(new_addr)
     }
@@ -1325,7 +1378,8 @@ impl ExpertCache {
                     lx.table[e] = -1;
                     if let Err(err) = sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes) {
                         self.layers[il].as_mut().unwrap().table[e] = slot as i32;
-                        return Err(err);
+                        let restored = sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes);
+                        return Err(self.rollback(gpu, err, restored));
                     }
                 }
             }
@@ -1334,16 +1388,12 @@ impl ExpertCache {
         self.pools[pool_idx].slot_addrs[slot] = 0;
         if let Err(err) = sync_addr_entry(&self.pools, gpu, pool_idx, slot, &mut self.metadata_htod_bytes) {
             self.pools[pool_idx].slot_addrs[slot] = old_addr;
-            if let Some((il, e, prev)) = old_table_entry {
-                if let Some(lx) = self.layers[il].as_mut() {
-                    lx.table[e] = prev;
-                    if sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes).is_err() {
-                        // Rollback failed: host and device tables may diverge -> quarantine cache.
-                        self.quarantine(gpu);
-                    }
-                }
-            }
-            return Err(err);
+            let addr = sync_addr_entry(&self.pools, gpu, pool_idx, slot, &mut self.metadata_htod_bytes);
+            let table = if let Some((il, e, prev)) = old_table_entry {
+                self.layers[il].as_mut().unwrap().table[e] = prev;
+                sync_table_entry(&self.layers, gpu, il, e, &mut self.metadata_htod_bytes)
+            } else { Ok(()) };
+            return Err(self.rollback(gpu, err, addr.and(table)));
         }
 
         if let Some(o) = self.pools[pool_idx].owner.get_mut(slot) { *o = None; }
@@ -1355,6 +1405,7 @@ impl ExpertCache {
     /// Safety: `gpu.sync_freed()?` MUST succeed BEFORE detaching or dropping any `Segment.buf`, and post-drop
     /// `gpu.sync_freed()?` errors are propagated rather than ignored.
     pub fn retire_unreferenced_segments(&mut self, gpu: &dyn Backend) -> anyhow::Result<usize> {
+        self.ensure_available()?;
         if !self.indirect() { return Ok(0); }
         let mut any_unreferenced = false;
         for pool in &self.pools {
@@ -1436,6 +1487,7 @@ impl ExpertCache {
     /// `=0` off, `strict` swaps nothing. Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt, 128-token
     /// reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
     pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
+        self.ensure_available()?;
         if self.mapped { self.prompt.fill(0.0); return Ok(()); }
         let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
         if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
@@ -1502,6 +1554,7 @@ impl ExpertCache {
 
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+        self.ensure_available()?;
         if self.mapped { return Ok(()); }
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
@@ -1510,7 +1563,14 @@ impl ExpertCache {
     }
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
-        if self.poisoned { return Ok(()); }
+        let result = self.swap_inner(m, gpu, max_swaps);
+        if self.indirect() {
+            return result.map_err(|err| self.quarantine(gpu, err.context("swapping resident experts")));
+        }
+        result
+    }
+
+    fn swap_inner(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
         for p in 0..self.pools.len() {
             let mut hot: Vec<usize> = (0..self.counts.len())
@@ -2011,7 +2071,7 @@ pub(crate) mod tests {
 
     struct FaultState {
         next_addr: u64,
-        live_allocs: usize,
+        allocations: std::collections::HashMap<u64, Vec<u8>>,
         fail_alloc_on: Option<usize>,
         alloc_calls: usize,
         fail_htod_on: Vec<usize>,
@@ -2021,19 +2081,32 @@ pub(crate) mod tests {
         fail_sync_freed_on: Option<usize>,
         sync_freed_calls: usize,
         graph_clears: usize,
+        fail_graph_clear: bool,
+        captured_graph: bool,
+        graph_replays: usize,
+        expert_launches: usize,
         free_bytes: Option<usize>,
     }
 
+    #[derive(Clone)]
     struct FaultBackend {
-        state: std::sync::Mutex<FaultState>,
+        state: std::sync::Arc<std::sync::Mutex<FaultState>>,
+    }
+
+    struct FaultAllocation(FaultBackend, u64);
+
+    impl Drop for FaultAllocation {
+        fn drop(&mut self) {
+            self.0.state.lock().unwrap().allocations.remove(&self.1);
+        }
     }
 
     impl FaultBackend {
         fn new() -> Self {
             Self {
-                state: std::sync::Mutex::new(FaultState {
+                state: std::sync::Arc::new(std::sync::Mutex::new(FaultState {
                     next_addr: 0x1000_0000,
-                    live_allocs: 0,
+                    allocations: Default::default(),
                     fail_alloc_on: None,
                     alloc_calls: 0,
                     fail_htod_on: Vec::new(),
@@ -2043,8 +2116,12 @@ pub(crate) mod tests {
                     fail_sync_freed_on: None,
                     sync_freed_calls: 0,
                     graph_clears: 0,
+                    fail_graph_clear: false,
+                    captured_graph: false,
+                    graph_replays: 0,
+                    expert_launches: 0,
                     free_bytes: Some(512 << 20),
-                }),
+                })),
             }
         }
     }
@@ -2061,24 +2138,35 @@ pub(crate) mod tests {
             }
             let addr = st.next_addr;
             st.next_addr += bytes.max(64).next_multiple_of(64) as u64;
-            st.live_allocs += 1;
-            Ok(Buf::new(addr, bytes.max(1), ()))
+            st.allocations.insert(addr, vec![0; bytes.max(1)]);
+            Ok(Buf::new(addr, bytes.max(1), FaultAllocation(self.clone(), addr)))
         }
-        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> {
+        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
             let mut st = self.state.lock().unwrap();
             st.htod_calls += 1;
-            if st.fail_htod_on.contains(&st.htod_calls) {
+            let failed = st.fail_htod_on.contains(&st.htod_calls);
+            // A failed entry update may have reached the device. A failed table cleanup may leave stale entries.
+            if !failed || src.len() <= size_of::<u64>() {
+                st.allocations.get_mut(&dst.addr()).unwrap()[off..off + src.len()].copy_from_slice(src);
+            }
+            if failed {
                 anyhow::bail!("injected htod failure on call {}", st.htod_calls);
             }
             Ok(())
         }
-        fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
-        fn dtod(&self, _src: &Buf, _src_off: usize, _dst: &Buf, _dst_off: usize, _bytes: usize) -> anyhow::Result<()> {
+        fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+            let st = self.state.lock().unwrap();
+            dst.copy_from_slice(&st.allocations[&src.addr()][off..off + dst.len()]);
+            Ok(())
+        }
+        fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
             let mut st = self.state.lock().unwrap();
             st.dtod_calls += 1;
             if st.fail_dtod_on == Some(st.dtod_calls) {
                 anyhow::bail!("injected dtod failure on call {}", st.dtod_calls);
             }
+            let bytes = st.allocations[&src.addr()][src_off..src_off + bytes].to_vec();
+            st.allocations.get_mut(&dst.addr()).unwrap()[dst_off..dst_off + bytes.len()].copy_from_slice(&bytes);
             Ok(())
         }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
@@ -2096,7 +2184,10 @@ pub(crate) mod tests {
             Ok(())
         }
         fn graph_clear(&self) -> anyhow::Result<()> {
-            self.state.lock().unwrap().graph_clears += 1;
+            let mut st = self.state.lock().unwrap();
+            st.graph_clears += 1;
+            anyhow::ensure!(!st.fail_graph_clear, "injected graph invalidation failure");
+            st.captured_graph = false;
             Ok(())
         }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
@@ -2106,13 +2197,25 @@ pub(crate) mod tests {
         fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
         fn kv_rows(&self) -> bool { true }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
-        fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+        fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.captured_graph {
+                    st.graph_replays += 1;
+                    return Ok(());
+                }
+            }
+            f()
+        }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
         fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
         fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
         fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
-        fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
+        fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> {
+            self.state.lock().unwrap().expert_launches += 1;
+            Ok(())
+        }
         fn dequant(&self, _w: &crate::backend::GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
@@ -2142,14 +2245,11 @@ pub(crate) mod tests {
     }
 
     fn build_indirect_cache(m: &Model, gpu: &FaultBackend) -> ExpertCache {
-        let prev_addr = std::env::var_os("STRATA_EXPERT_ADDRESSING");
-        unsafe {
-            std::env::set_var("STRATA_EXPERT_ADDRESSING", "indirect");
-        }
-        let cache = ExpertCache::new(m, gpu, 256 << 20, 0, 0..m.cfg.n_layer).unwrap();
-        unsafe {
-            match prev_addr { Some(v) => std::env::set_var("STRATA_EXPERT_ADDRESSING", v), None => std::env::remove_var("STRATA_EXPERT_ADDRESSING") }
-        }
+        let mut cache = ExpertCache::new_with_addressing(m, gpu, 256 << 20, 0, 0..m.cfg.n_layer,
+                                                         None, ExpertAddressing::Indirect).unwrap();
+        cache.counts.fill(0.0);
+        cache.long.fill(0.0);
+        cache.profile = Some(PathBuf::new()); // Enable native adaptation without using a saved profile.
         assert!(cache.indirect());
         assert!(!cache.is_poisoned());
         cache
@@ -2251,6 +2351,7 @@ pub(crate) mod tests {
         assert_eq!(cache.slot(il0, e0), 0);
         assert_eq!(cache.expert_mat_addrs(il0, e0).unwrap()[0], addr0);
         assert_eq!(cache.resident_count(), 8);
+        assert_mapping(&cache, &gpu);
 
         // 2. Successful invalidate_slot decrements resident_count and flips fully_resident to false.
         {
@@ -2274,7 +2375,9 @@ pub(crate) mod tests {
             let mut st = gpu.state.lock().unwrap();
             st.fail_sync_freed_on = Some(st.sync_freed_calls + 1);
         }
+        let allocs = gpu.state.lock().unwrap().allocations.len();
         assert!(cache.retire_unreferenced_segments(&gpu).is_err());
+        assert_eq!(gpu.state.lock().unwrap().allocations.len(), allocs);
         assert_eq!(cache.segment_count(), segs_before, "segment ownership preserved on sync_freed error");
         {
             let mut st = gpu.state.lock().unwrap();
@@ -2303,7 +2406,7 @@ pub(crate) mod tests {
         {
             let mut st = gpu.state.lock().unwrap();
             let base = st.htod_calls;
-            // Fail the 2nd htod (table_dev update) AND the 3rd htod (addr_table rollback).
+            // Fail the address invalidation and its rollback.
             st.fail_htod_on = vec![base + 2, base + 3];
         }
         assert!(cache.invalidate_slot(&gpu, 0, live_slot).is_err());
@@ -2312,6 +2415,88 @@ pub(crate) mod tests {
         assert!(cache.resize(&m, &gpu, 8 * stride).is_err(), "quarantined cache rejects further resizes");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn poisoned_expert_cache_blocks_forward_and_graph_replay() {
+        let path = std::env::temp_dir().join(format!("strata-{}-poison-forward.gguf", std::process::id()));
+        write_standalone_qwen3moe_gguf(&path, 2, 4);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        for cleanup_failure in ["device table", "graph invalidation"] {
+            let gpu = FaultBackend::new();
+            let mut gm = crate::gpu_model::GpuModel::load(&m, Box::new(gpu.clone()), 32, 8, 0, 0).unwrap();
+            gm.short = 0;
+            gm.cache = Some(build_indirect_cache(&m, &gpu));
+            gpu.state.lock().unwrap().captured_graph = true;
+            gm.run_test_graph().unwrap();
+            {
+                let mut st = gpu.state.lock().unwrap();
+                let base = st.htod_calls;
+                st.fail_htod_on = vec![base + 2, base + 3];
+                if cleanup_failure == "device table" {
+                    st.fail_htod_on.push(base + 5);
+                } else {
+                    st.fail_graph_clear = true;
+                }
+            }
+            let cache = gm.cache.as_mut().unwrap();
+            let segments = cache.segment_count();
+            let err = cache.invalidate_slot(&gpu, 0, 0).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("rollback failed"), "{message}");
+            let expected = if cleanup_failure == "device table" { "clearing layer 0 expert table" }
+                           else { "invalidating GPU graphs" };
+            assert!(message.contains(expected), "{message}");
+            assert!(cache.is_poisoned());
+            assert!(cache.retire_unreferenced_segments(&gpu).is_err());
+            assert_eq!(cache.segment_count(), segments);
+            if cleanup_failure == "device table" {
+                let layer = cache.layers[0].as_ref().unwrap();
+                let table: Vec<i32> = (&gpu as &dyn Backend).get(&layer.table_dev, 0, layer.table.len()).unwrap();
+                assert!(table.iter().any(|&slot| slot >= 0), "failed cleanup leaves a device slot reachable");
+            }
+            assert!(cache.resize(&m, &gpu, 1 << 20).unwrap_err().to_string().contains("quarantined"));
+
+            assert!(gm.prefill(&[1, 2, 3]).unwrap_err().to_string().contains("quarantined"));
+            assert!(gm.step(4).unwrap_err().to_string().contains("quarantined"));
+            assert!(gm.run_test_graph().unwrap_err().to_string().contains("quarantined"));
+            let st = gpu.state.lock().unwrap();
+            assert_eq!(st.graph_replays, 1);
+            assert_eq!(st.expert_launches, 0);
+            assert_eq!(st.captured_graph, cleanup_failure == "graph invalidation");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn sub_segment_fallback_reuploads_only_retained_experts() {
+        let path = std::env::temp_dir().join(format!("strata-{}-indirect-fallback.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe_sized(&path, 2, 6);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu = FaultBackend::new();
+        let mut cache = build_indirect_cache(&m, &gpu);
+        let stride = cache.pools[0].slot_bytes;
+        for _ in 0..32 { cache.record(1, &[5]); }
+        let allocs_before = gpu.state.lock().unwrap().allocations.len();
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_alloc_on = Some(st.alloc_calls + 1);
+        }
+        cache.resize(&m, &gpu, 2 * stride).unwrap();
+        let shrink = cache.last_resize_telemetry();
+        assert_segments(&cache, stride, &[2]);
+        assert_eq!(shrink.actual_allocated_bytes, shrink.effective_budget_bytes);
+        assert_eq!(gpu.state.lock().unwrap().allocations.len(), allocs_before - 1);
+        assert!(cache.resident(1, 5));
+        assert_eq!(shrink.weight_htod_bytes, (2 * stride) as u64);
+        assert_eq!(shrink.dtod_bytes, 0);
+        assert_eq!(shrink.metadata_htod_bytes, (12 + 2) * 12);
+        assert_eq!(shrink.released_gpu_bytes, (12 * stride) as u64);
+        assert_mapping(&cache, &gpu);
+        eprintln!("mock tight-budget fallback: {shrink:?}");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2447,7 +2632,7 @@ pub(crate) mod tests {
     /// Self-contained synthetic `qwen3moe` GGUF with `attn_q_norm`/`attn_k_norm` so Vulkan `GpuModel::load`
     /// runs completely independently of `dense_stream.rs`.
     fn write_standalone_qwen3moe_gguf(path: &std::path::Path, layers: usize, n_expert: usize) {
-        const N: usize = 64;
+        const N: usize = 256;
         fn w_s(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
         fn w_kv(b: &mut Vec<u8>, k: &str, ty: u32, v: &[u8]) { w_s(b, k); b.extend(ty.to_le_bytes()); b.extend(v); }
         let mut kvs = Vec::new();
@@ -2516,67 +2701,210 @@ pub(crate) mod tests {
 
     #[test]
     fn vulkan_synthetic_moe_indirect_parity_and_relocation() {
-        let open_vk = || -> Option<Box<dyn Backend>> {
-            crate::vulkan::Vk::new(0).ok().map(|v| Box::new(v) as Box<dyn Backend>)
+        // Each addressing mode gets its own process. The parent environment stays intact even if a child fails.
+        let dir = std::env::temp_dir().join(format!("strata-{}-segmented-parity", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = RemoveDir(dir.clone());
+        write_standalone_qwen3moe_gguf(&dir.join("model.gguf"), 2, 4);
+        for mode in ["contiguous", "indirect"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "expert_cache::tests::synthetic_moe_segmented_child", "--nocapture"])
+                .env("STRATA_TEST_SEGMENTED_DIR", &dir)
+                .env("XDG_CACHE_HOME", &dir)
+                .env("STRATA_EXPERT_ADDRESSING", mode)
+                .env("STRATA_EXPERT_SEGMENT_MB", "3")
+                .env_remove("STRATA_MAP_EXPERTS")
+                .env_remove("STRATA_EXPERT_MB")
+                .env_remove("STRATA_FIXED_EXPERTS")
+                .status().unwrap();
+            assert!(status.success(), "{mode} synthetic inference failed: {status}");
+            if mode == "contiguous" {
+                if dir.join("skipped").exists() { return; }
+                assert!(dir.join("logits").is_file(), "contiguous child did not produce logits");
+            } else {
+                assert!(dir.join("verified").is_file(), "indirect child did not verify parity");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run by vulkan_synthetic_moe_indirect_parity_and_relocation with an isolated environment"]
+    fn synthetic_moe_segmented_child() {
+        let Some(dir) = std::env::var_os("STRATA_TEST_SEGMENTED_DIR").map(PathBuf::from) else { return };
+        let cuda = std::env::var("STRATA_TEST_BACKENDS").as_deref() == Ok("cuda");
+        let gpu: anyhow::Result<Box<dyn Backend>> = if cuda {
+            crate::cuda::Gpu::new(0).map(|g| Box::new(g) as Box<dyn Backend>)
+        } else {
+            crate::vulkan::Vk::new(0).map(|g| Box::new(g) as Box<dyn Backend>)
         };
-        let Some(vk_contig) = open_vk() else { return; };
-        if !vk_contig.moe_indirect_supported() { return; }
-        let path = std::env::temp_dir().join(format!("strata-{}-indirect-vk.gguf", std::process::id()));
-        write_standalone_qwen3moe_gguf(&path, 2, 4);
-        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let indirect = ExpertAddressing::from_env() == ExpertAddressing::Indirect;
+        let gpu = match gpu {
+            Ok(gpu) if gpu.moe_indirect_supported() => gpu,
+            Ok(gpu) if !indirect => {
+                eprintln!("SKIP: {} lacks indirect MoE addressing", gpu.device());
+                std::fs::write(dir.join("skipped"), []).unwrap();
+                return;
+            }
+            Err(err) if !indirect && matches!(err.to_string().as_str(), "Vulkan init" | "CUDA init") => {
+                eprintln!("SKIP: {err:#}");
+                std::fs::write(dir.join("skipped"), []).unwrap();
+                return;
+            }
+            Ok(_) => panic!("indirect addressing became unavailable after the contiguous run"),
+            Err(err) => panic!("{err:#}"),
+        };
+        eprintln!("synthetic segmented fixture: {} ({})", gpu.device(), gpu.name());
+        let g = crate::gguf::Gguf::open(&dir.join("model.gguf")).unwrap();
         let m = Model::load(&g).unwrap();
+        let mut gm = crate::gpu_model::GpuModel::load(&m, gpu, 32, 8, 64 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        gm.short = 0;
+        assert_eq!(gm.cache.as_ref().unwrap().indirect(), indirect);
+        assert!(gm.cache.as_ref().unwrap().fully_resident());
 
-        let prev_addr = std::env::var_os("STRATA_EXPERT_ADDRESSING");
-        let prev_seg = std::env::var_os("STRATA_EXPERT_SEGMENT_SLOTS");
-
-        // Reference contiguous run.
-        unsafe {
-            std::env::remove_var("STRATA_EXPERT_ADDRESSING");
-            std::env::remove_var("STRATA_EXPERT_SEGMENT_SLOTS");
-        }
-        let mut gm_contig = crate::gpu_model::GpuModel::load(&m, vk_contig, 32, 8, 64 << 20, 0).unwrap();
-        gm_contig.adapt_every = 0;
-        let ref_prefill = gm_contig.prefill(&[1, 2, 3]).unwrap();
-        let ref_decode = gm_contig.step(4).unwrap();
-        drop(gm_contig);
-
-        // Multi-segment indirect run (2 slots/segment => 4 independent allocations for 8 experts).
-        unsafe {
-            std::env::set_var("STRATA_EXPERT_ADDRESSING", "indirect");
-            std::env::set_var("STRATA_EXPERT_SEGMENT_SLOTS", "2");
-        }
-        let vk_ind = open_vk().unwrap();
-        let mut gm_ind = crate::gpu_model::GpuModel::load(&m, vk_ind, 32, 8, 64 << 20, 0).unwrap();
-        gm_ind.adapt_every = 0;
-        assert!(gm_ind.cache.as_ref().unwrap().indirect());
-        assert_eq!(gm_ind.cache.as_ref().unwrap().segment_count(), 2);
-        let ind_prefill = gm_ind.prefill(&[1, 2, 3]).unwrap();
-        let ind_decode = gm_ind.step(4).unwrap();
-
-        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        let logits = |gm: &mut crate::gpu_model::GpuModel<'_>| {
+            gm.reset().unwrap();
+            let prefill = gm.prefill(&[1, 2, 3]).unwrap();
+            let decode = gm.step(4).unwrap();
+            assert_eq!((prefill.len(), decode.len()), (8, 8));
+            assert!(prefill.iter().chain(&decode).all(|x| x.is_finite()));
+            assert_ne!(prefill, decode);
+            [prefill, decode].concat()
         };
-        assert!(max_diff(&ref_prefill, &ind_prefill) < 1e-5, "prefill parity");
-        assert!(max_diff(&ref_decode, &ind_decode) < 1e-5, "decode parity");
-
-        // Incremental shrink (8 -> 4 -> 8) + re-verify parity.
-        let stride = gm_ind.cache.as_ref().unwrap().pools[0].slot_bytes;
-        gm_ind.cache.as_mut().unwrap().resize(&m, gm_ind.gpu.as_ref(), 4 * stride).unwrap();
-        assert_eq!(gm_ind.cache.as_ref().unwrap().resident_count(), 4);
-        assert_eq!(gm_ind.cache.as_ref().unwrap().last_resize_telemetry().weight_htod_bytes, 0);
-        gm_ind.cache.as_mut().unwrap().resize(&m, gm_ind.gpu.as_ref(), 8 * stride).unwrap();
-        assert_eq!(gm_ind.cache.as_ref().unwrap().resident_count(), 8);
-        assert_eq!(gm_ind.cache.as_ref().unwrap().last_resize_telemetry().weight_htod_bytes, 4 * stride as u64);
-        gm_ind.reset().unwrap();
-        let post_prefill = gm_ind.prefill(&[1, 2, 3]).unwrap();
-        let post_decode = gm_ind.step(4).unwrap();
-        assert!(max_diff(&ref_prefill, &post_prefill) < 1e-5, "post-resize prefill parity");
-        assert!(max_diff(&ref_decode, &post_decode) < 1e-5, "post-resize decode parity");
-
-        unsafe {
-            match prev_addr { Some(v) => std::env::set_var("STRATA_EXPERT_ADDRESSING", v), None => std::env::remove_var("STRATA_EXPERT_ADDRESSING") }
-            match prev_seg { Some(v) => std::env::set_var("STRATA_EXPERT_SEGMENT_SLOTS", v), None => std::env::remove_var("STRATA_EXPERT_SEGMENT_SLOTS") }
+        let first = logits(&mut gm);
+        let reference = dir.join("logits");
+        if !indirect {
+            std::fs::write(reference, first.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            return;
         }
-        let _ = std::fs::remove_file(&path);
+        let reference: Vec<_> = std::fs::read(reference).unwrap().chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let check_parity = |actual: &[f32]| {
+            assert_eq!(reference.len(), actual.len());
+            for (stage, (expected, got)) in ["prefill", "decode"].iter().zip(reference.chunks(8).zip(actual.chunks(8))) {
+                let diff = expected.iter().zip(got).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                assert!(diff < 1e-5, "{stage} parity: max difference {diff}");
+            }
+        };
+        check_parity(&first);
+
+        let stride = 3 * 256 * 256 * size_of::<f32>();
+        let gpu = gm.gpu.as_ref();
+        let cache = gm.cache.as_mut().unwrap();
+        assert_segments(cache, stride, &[4, 4]);
+        // Promote an expert in the segment that shrink is about to retire.
+        let tail = cache.pools[0].owner[4].unwrap();
+        let before = cache.expert_mat_addrs(tail.0, tail.1).unwrap();
+        for _ in 0..32 { cache.record(tail.0, &[tail.1 as i32]); }
+        cache.resize(&m, gpu, 4 * stride).unwrap();
+        let shrink = cache.last_resize_telemetry();
+        assert_segments(cache, stride, &[4]);
+        assert_eq!(cache.slot(tail.0, tail.1), 4);
+        assert_ne!(cache.expert_mat_addrs(tail.0, tail.1).unwrap(), before);
+        assert_eq!(shrink.relocated_experts, 1);
+        assert_eq!(shrink.released_gpu_bytes, (4 * stride) as u64);
+        assert_eq!(shrink.dtod_bytes, stride as u64);
+        assert_eq!(shrink.weight_htod_bytes, 0);
+        cache.resize(&m, gpu, 8 * stride).unwrap();
+
+        for cycle in 0..3 {
+            let cache = gm.cache.as_mut().unwrap();
+            let gpu = gm.gpu.as_ref();
+            cache.counts.fill(0.0);
+            cache.long.fill(0.0);
+            cache.resize(&m, gpu, 2 * stride).unwrap();
+            let shrink = cache.last_resize_telemetry();
+            assert_segments(cache, stride, &[2]);
+            assert_eq!(shrink.actual_allocated_bytes, shrink.effective_budget_bytes);
+            assert_eq!(shrink.released_gpu_bytes, (if cycle == 0 { 8 } else { 6 } * stride) as u64);
+            if cycle == 0 && shrink.admitted_experts > 0 {
+                assert_eq!(shrink.admitted_experts, 2);
+                assert_eq!(shrink.weight_htod_bytes, (2 * stride) as u64);
+                assert_eq!(shrink.dtod_bytes, 0);
+                assert_eq!(shrink.metadata_htod_bytes, 120);
+            } else {
+                assert_eq!(shrink.weight_htod_bytes, 0);
+                assert_eq!(shrink.dtod_bytes, (if cycle == 0 { 2 } else { 0 } * stride) as u64);
+                assert_eq!(shrink.metadata_htod_bytes, if cycle == 0 { 88 } else { 72 });
+            }
+            assert_mapping(cache, gpu);
+
+            let live: Vec<_> = cache.pools[0].owner.iter().flatten().copied().collect();
+            let protected = live[0];
+            let replaced = live[1];
+            let addr = |c: &ExpertCache, (il, e)| c.expert_mat_addrs(il, e).unwrap();
+            let protected_addr = addr(cache, protected);
+            let reused_addr = addr(cache, replaced);
+            let reused_slot = cache.slot(replaced.0, replaced.1);
+            let hot = (0..2).flat_map(|il| (0..4).map(move |e| (il, e)))
+                .find(|&(il, e)| il != replaced.0 && !cache.resident(il, e)).unwrap();
+            for _ in 0..32 { cache.record(protected.0, &[protected.1 as i32]); }
+            for _ in 0..64 { cache.record(hot.0, &[hot.1 as i32]); }
+            let (w0, m0, d0) = (cache.weight_htod_bytes, cache.metadata_htod_bytes, cache.dtod_bytes);
+            let swaps = cache.swaps;
+            cache.adapt(&m, gpu, 1).unwrap();
+            assert_eq!(cache.swaps, swaps + 1);
+            assert_eq!(cache.slot(hot.0, hot.1), reused_slot);
+            assert!(!cache.resident(replaced.0, replaced.1));
+            assert_eq!(addr(cache, hot), reused_addr);
+            assert_eq!(addr(cache, protected), protected_addr);
+            assert_eq!(cache.resident_count(), 2);
+            assert_eq!(cache.weight_htod_bytes - w0, stride as u64);
+            assert_eq!(cache.metadata_htod_bytes - m0, 32);
+            assert_eq!(cache.dtod_bytes - d0, 0);
+            assert_mapping(cache, gpu);
+
+            cache.resize(&m, gpu, 8 * stride).unwrap();
+            let grow = cache.last_resize_telemetry();
+            assert_segments(cache, stride, &[2, 4, 2]);
+            assert_eq!(grow.actual_allocated_bytes, grow.effective_budget_bytes);
+            assert_eq!(grow.reused_logical_slots, 6);
+            assert_eq!(grow.weight_htod_bytes, (6 * stride) as u64);
+            assert_eq!(grow.metadata_htod_bytes, 72);
+            assert_eq!(grow.dtod_bytes, 0);
+            assert!(cache.fully_resident());
+            assert_eq!(addr(cache, hot), reused_addr);
+            assert_eq!(addr(cache, protected), protected_addr);
+            assert_mapping(cache, gpu);
+            eprintln!("cycle {cycle}: shrink {shrink:?}; swap H2D={stride} metadata=32 D2D=0; grow {grow:?}");
+            check_parity(&logits(&mut gm));
+        }
+        std::fs::write(dir.join("verified"), []).unwrap();
+    }
+
+    fn assert_segments(cache: &ExpertCache, stride: usize, slots: &[usize]) {
+        assert_eq!(cache.pools.len(), 1);
+        let pool = &cache.pools[0];
+        assert_eq!(pool.slot_bytes, stride);
+        assert_eq!(pool.segments.iter().map(|s| (s.slots, s.buf.len())).collect::<Vec<_>>(),
+                   slots.iter().map(|&n| (n, n * stride)).collect::<Vec<_>>());
+    }
+
+    fn assert_mapping(cache: &ExpertCache, gpu: &dyn Backend) {
+        let pool = &cache.pools[0];
+        let device: Vec<u64> = gpu.get(pool.slot_addrs_dev.as_ref().unwrap(), 0, pool.capacity).unwrap();
+        assert_eq!(device, pool.slot_addrs);
+        let mut occupied = std::collections::HashSet::new();
+        for (slot, (&owner, &loc)) in pool.owner.iter().zip(&pool.slot_locs).enumerate() {
+            if let Some((il, e)) = owner {
+                let (seg, offset) = loc.unwrap();
+                assert_eq!(cache.slot(il, e), slot as i32);
+                let buf = &pool.segments[seg].buf;
+                assert!(offset + pool.slot_bytes <= buf.len());
+                assert_eq!(device[slot], buf.addr() + offset as u64);
+                assert!(occupied.insert(device[slot]));
+            } else {
+                assert_eq!(loc, None);
+                assert_eq!(device[slot], 0);
+            }
+        }
+        for layer in cache.layers.iter().flatten() {
+            let device: Vec<i32> = gpu.get(&layer.table_dev, 0, layer.table.len()).unwrap();
+            assert_eq!(device, layer.table);
+        }
     }
 }

@@ -1825,23 +1825,35 @@ fn segmented_expert_cache_incremental_resize_and_parity() {
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
-    if !m.cfg.is_moe() { return; }
+    if !m.cfg.is_moe() { eprintln!("SKIP: segmented resize requires a MoE model"); return; }
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompt = tok.encode("The capital of France is Paris, and the capital of Germany is").unwrap();
 
     for (bk, gpu) in common::backends() {
-        if !gpu.moe_indirect_supported() { continue; }
+        if !gpu.moe_indirect_supported() { eprintln!("SKIP: {bk} lacks indirect MoE addressing"); continue; }
         let _addr = common::EnvVar::set(&_gpu, "STRATA_EXPERT_ADDRESSING", "indirect");
         let mut gm = GpuModel::load(&m, gpu, 256, 32, 256 << 20, 0).unwrap();
         gm.adapt_every = 0;
+        gm.short = 0;
         let cache = gm.cache.as_ref().expect("MoE cache");
         assert!(cache.indirect());
+        assert!(cache.fully_resident());
         let total = cache.total_experts();
         let stride = cache.slot_bytes_total() / cache.resident_count().max(1);
         let full_budget = total * stride;
         let partial_budget = (total * 2 / 5).max(1) * stride;
         let smaller_budget = (total / 5).max(1) * stride;
         let sub_seg_budget = 4 * stride;
+        let check_shrink = |t: rusting_strata::expert_cache::ResizeTelemetry| {
+            assert!(t.actual_allocated_bytes <= t.effective_budget_bytes, "{bk}: {t:?}");
+            assert_eq!(t.dtod_bytes, (t.relocated_experts * stride) as u64);
+            if t.admitted_experts > 0 {
+                assert!(t.weight_htod_bytes > 0);
+                assert!(t.weight_htod_bytes <= (t.admitted_experts * stride) as u64);
+            } else {
+                assert_eq!(t.weight_htod_bytes, 0);
+            }
+        };
 
         // Baseline full-residency logits.
         let ref_pre = gm.prefill(&prompt).unwrap();
@@ -1861,8 +1873,7 @@ fn segmented_expert_cache_incremental_resize_and_parity() {
             gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), partial_budget).unwrap();
             shrink_ms.push(t0.elapsed().as_secs_f64() * 1e3);
             last_shrink = gm.cache.as_ref().unwrap().last_resize_telemetry();
-            assert_eq!(last_shrink.weight_htod_bytes, 0, "{bk}: shrink must do 0 weight H2D");
-            assert!(last_shrink.actual_allocated_bytes <= last_shrink.effective_budget_bytes);
+            check_shrink(last_shrink);
 
             let t1 = std::time::Instant::now();
             gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), full_budget).unwrap();
@@ -1884,14 +1895,13 @@ fn segmented_expert_cache_incremental_resize_and_parity() {
         // Partial -> Smaller Partial -> Sub-segment (< 1 preferred segment) -> Full.
         gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), smaller_budget).unwrap();
         let t_p2 = gm.cache.as_ref().unwrap().last_resize_telemetry();
-        assert_eq!(t_p2.weight_htod_bytes, 0);
-        assert!(t_p2.actual_allocated_bytes <= t_p2.effective_budget_bytes);
+        check_shrink(t_p2);
 
         gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), sub_seg_budget).unwrap();
         let t_sub = gm.cache.as_ref().unwrap().last_resize_telemetry();
-        assert_eq!(t_sub.weight_htod_bytes, 0);
-        assert!(t_sub.actual_allocated_bytes <= t_sub.effective_budget_bytes,
-            "{bk}: sub-segment actual {} > effective {}", t_sub.actual_allocated_bytes, t_sub.effective_budget_bytes);
+        assert_eq!(t_sub.relocated_experts + t_sub.admitted_experts, 4);
+        check_shrink(t_sub);
+        eprintln!("{bk}: sub-segment shrink {t_sub:?}");
 
         gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), full_budget).unwrap();
         assert_eq!(gm.cache.as_ref().unwrap().resident_count(), total);
@@ -1905,11 +1915,13 @@ fn segmented_expert_cache_incremental_resize_and_parity() {
         assert_eq!(max_diff(&ref_dec, &post_dec), 0.0, "{bk}: decode parity after resize cycles");
         drop(gm);
         drop(_addr);
+        let _addr = common::EnvVar::set(&_gpu, "STRATA_EXPERT_ADDRESSING", "contiguous");
 
         // Contiguous baseline (5 reps after warm-up) for direct apples-to-apples comparison.
         let Some((_, gpu_c)) = common::backends().into_iter().find(|(b, _)| *b == bk) else { continue };
         let mut gm_c = GpuModel::load(&m, gpu_c, 256, 32, 256 << 20, 0).unwrap();
         gm_c.adapt_every = 0;
+        gm_c.short = 0;
         assert!(!gm_c.cache.as_ref().unwrap().indirect());
         gm_c.cache.as_mut().unwrap().resize(&m, gm_c.gpu.as_ref(), partial_budget).unwrap();
         gm_c.cache.as_mut().unwrap().resize(&m, gm_c.gpu.as_ref(), full_budget).unwrap();
@@ -1928,6 +1940,9 @@ fn segmented_expert_cache_incremental_resize_and_parity() {
             c_grow_ms.push(t1.elapsed().as_secs_f64() * 1e3);
             c_last_g = gm_c.cache.as_ref().unwrap().last_resize_telemetry();
         }
+        gm_c.reset().unwrap();
+        assert_eq!(max_diff(&ref_pre, &gm_c.prefill(&prompt).unwrap()), 0.0, "{bk}: contiguous prefill parity");
+        assert_eq!(max_diff(&ref_dec, &gm_c.step(tok0).unwrap()), 0.0, "{bk}: contiguous decode parity");
         c_shrink_ms.sort_by(|a, b| a.total_cmp(b));
         c_grow_ms.sort_by(|a, b| a.total_cmp(b));
         eprintln!(
