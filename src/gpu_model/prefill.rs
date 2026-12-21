@@ -37,6 +37,34 @@ static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| st
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 3;
 
+/// `STRATA_STAGE_EARLY=N`: stage up to N of the next layer's predicted missed experts while its mixer runs (HIP: on a
+/// copy queue of its own, see `hip::STAGE_EARLY`) instead of the three sections (48 experts). The sections past the first `STAGE_GROUPS` live in the slab,
+/// so `--chunk dynamic` lends expert slots for them only while a prompt's buffer is grown. Unset: as before.
+static STAGE_EARLY: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(||
+    std::env::var("STRATA_STAGE_EARLY").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0));
+
+/// `STRATA_STAGE_EARLY_SCALE=1`: N is the window at a 16384-token chunk and scales with the chunk's tokens, as the
+/// mixer's time does (a 4096-token chunk stages N / 4), so a short mixer is not left waiting on copies.
+static STAGE_EARLY_SCALE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+    std::env::var_os("STRATA_STAGE_EARLY_SCALE").is_some_and(|v| v != "0"));
+
+/// Chunks below this keep the three sections: a resting buffer does not pay slab bytes for the early window.
+const EARLY_MIN_CHUNK: usize = 1024;
+
+/// Experts the early window holds for a chunk of `t` tokens (`STRATA_STAGE_EARLY`), at least the three sections.
+fn early_window(n: usize, t: usize) -> usize {
+    let n = if *STAGE_EARLY_SCALE { n * t / 16384 } else { n };
+    n.max(STAGE_GROUPS * STAGE)
+}
+
+/// Staging sections for a buffer of `chunk` tokens.
+fn stage_groups(chunk: usize) -> usize {
+    match *STAGE_EARLY {
+        Some(n) if chunk >= EARLY_MIN_CHUNK => early_window(n, chunk).div_ceil(STAGE),
+        _ => STAGE_GROUPS,
+    }
+}
+
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
 /// weight transfer, and its CPU cost grows with the number of routed rows.
 fn split_cpu_experts(missed: &mut Vec<usize>, off: &[usize], early_ids: &[usize], frac: f64, fixed: bool, probe: bool) -> Vec<usize> {
@@ -102,10 +130,15 @@ pub(super) struct Scratch {
     /// ids | xrow | inv, `chunk * k` each.
     ints: Buf,
     tiles: Buf,
+    /// The first `STAGE_GROUPS` staging sections; sections past them (`STRATA_STAGE_EARLY`) are in the slab.
     staging: Buf,
+    /// Staging sections in all, the bytes of one, and the slab byte offset of section `STAGE_GROUPS`.
+    groups: usize,
+    sec: usize,
+    stage_off: usize,
 }
 
-struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize }
+struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize, groups: usize, sec: usize, stage_off: usize }
 
 fn plan(m: &Model, chunk: usize) -> Plan {
     let c = &m.cfg;
@@ -159,6 +192,11 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         total = at;
     }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+    let sec = STAGE * stage_bytes;
+    let groups = if c.is_moe() { stage_groups(chunk) } else { STAGE_GROUPS };
+    // The early window's sections past the first three, at the end of the slab on a 256-byte boundary.
+    let stage_off = 4 * total.next_multiple_of(64);
+    if groups > STAGE_GROUPS { total = (stage_off + (groups - STAGE_GROUPS) * sec).div_ceil(4); }
     Plan {
         lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
         total,
@@ -166,7 +204,8 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
         ints: 4 * chunk * k,
         tiles: 2 * n_tiles,
-        staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
+        staging: if c.is_moe() { STAGE_GROUPS * sec } else { 0 },
+        groups, sec, stage_off,
     }
 }
 
@@ -191,7 +230,13 @@ impl Scratch {
             dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
             ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
             staging: gpu.zeros::<u8>(p.staging)?,
+            groups: p.groups, sec: p.sec, stage_off: p.stage_off,
         })
+    }
+
+    /// Staging section `j` (< `groups`): its buffer and byte offset there.
+    fn section(&self, j: usize) -> (&Buf, usize) {
+        if j < STAGE_GROUPS { (&self.staging, j * self.sec) } else { (&self.slab, self.stage_off + (j - STAGE_GROUPS) * self.sec) }
     }
 
     pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
@@ -820,14 +865,17 @@ impl GpuModel<'_> {
             if cache.layer(il).is_none() { return Vec::new(); }
             let mut cold: Vec<_> = if predicted { cache.cold_experts(il) }
                 else { (0..c.n_expert).filter(|&e| cache.slot(il, e) < 0).collect() };
-            let window = (STAGE_GROUPS * STAGE) as f64 * utilization;
+            let window = STAGE_EARLY.map_or(pf.groups * STAGE, |n| early_window(n, t).min(pf.groups * STAGE)) as f64 * utilization;
             let gpu_share = cold.len() - (cold.len() as f64 * frac).round() as usize;
             cold.truncate(gpu_share.min(window.round() as usize));
             cold.sort_unstable();
             cold
         };
-        let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<()> {
-            let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
+        // Returns a copy mark per staged group when `STRATA_STAGE_EARLY` is set: the step that reads group j waits for
+        // mark j only, so the resident experts' GEMMs start while the later groups still copy.
+        let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<Vec<usize>> {
+            let mut marks = Vec::new();
+            let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(marks); };
             g.copy_beside(&mut || {
                 for (j, grp) in experts.chunks(STAGE).enumerate() {
                     for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -835,14 +883,17 @@ impl GpuModel<'_> {
                         let mut i = 0;
                         for run in grp.chunk_by(|a, b| *b == a + 1) {
                             let slice = &w.data[run[0] * mat.bytes..(run[0] + run.len()) * mat.bytes];
-                            g.htod(slice, &pf.staging, j * pf.staging.len() / STAGE_GROUPS + STAGE * mat.off + i * mat.bytes)?;
+                            let (buf, o) = pf.section(j);
+                            g.htod(slice, buf, o + STAGE * mat.off + i * mat.bytes)?;
                             crate::weights::cold(slice);
                             i += run.len();
                         }
                     }
+                    if STAGE_EARLY.is_some() { marks.push(g.copy_mark()?); }
                 }
                 Ok(())
-            })
+            })?;
+            Ok(marks)
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
@@ -854,14 +905,14 @@ impl GpuModel<'_> {
             };
             let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
-            let early = if let Some(experts) = ahead.take() {
-                experts
+            let (early, early_marks) = if let Some(ahead) = ahead.take() {
+                ahead
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
                 let experts = plan_early(cache, il, t, cpu_frac, early_utilization, false);
-                stage_early(cache, il, &experts)?;
-                experts
+                let marks = stage_early(cache, il, &experts)?;
+                (experts, marks)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             if il < c.n_layer {
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
@@ -1306,16 +1357,15 @@ impl GpuModel<'_> {
                         rs.retain(|&(p, n)| !anon.iter().any(|&(a, len)| p >= a && p + n <= a + len));
                         if !rs.is_empty() { pre.send(rs); }
                     }
-                    // Staged groups of at most STAGE missed experts, group j in staging section j % STAGE_GROUPS. Staging holds
+                    // Staged groups of at most STAGE missed experts, group j in staging section j % pf.groups. Staging holds
                     // each matrix in its own section (all gates, then ups, then downs), so experts with consecutive
                     // ids are contiguous there as in the weights and copy in one call.
-                    let sp = pf.staging.addr();
-                    let half = |j: usize| j % STAGE_GROUPS * pf.staging.len() / STAGE_GROUPS;  // section j's offset
+                    let half = |j: usize| pf.section(j % pf.groups);  // group j's section: buffer and offset
                     let ne0 = early_runs.len();
                     let npin: Option<Vec<u64>> = if *ZERO_COPY {
                         MATS.iter().map(|name| self.m.w.layer(il, name).ok().and_then(|w| g.host_ptr(w.data))).collect()
                     } else { None };
-                    let slot_at = |j: usize, i: usize| lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64);
+                    let slot_at = |j: usize, i: usize| { let (b, o) = half(j); lx.mats.each_ref().map(|m| b.addr() + (o + STAGE * m.off + i * m.bytes) as u64) };
                     // A run's expert addresses: its weights in the registered file (STRATA_ZERO_COPY_EXPERTS) or its
                     // staging slot. Only experts missed at this layer read in place; the early (pre-staged) ones stay
                     // in their slots.
@@ -1332,7 +1382,7 @@ impl GpuModel<'_> {
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
-                    // (into the section group s - STAGE_GROUPS used, done by step s - 1). A step waits only for the copies of the
+                    // (into the section group s - pf.groups used, done by step s - 1 or earlier). A step waits only for the copies of the
                     // step two before it (`beside`), so each copy has two steps of GEMMs to hide behind.
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
@@ -1392,7 +1442,8 @@ impl GpuModel<'_> {
                     // Groups the layer start staged already (`early`): their copies are not repeated.
                     let pre_staged = |j: usize| j < ne0;
                     // The routed GEMMs below read the early groups: wait for their copies (long done behind the mixer).
-                    if !early.is_empty() { g.copy_join()?; }
+                    // With per-group marks (`STRATA_STAGE_EARLY`) each step waits for its own early group instead.
+                    if !early.is_empty() && early_marks.is_empty() { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
                         if npin.is_some() { return Ok(()); }
                         let grp = &staged[j];
@@ -1402,7 +1453,8 @@ impl GpuModel<'_> {
                             for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
                                 let e = run[0].0;
                                 let slice = &w.data[e * mat.bytes..(e + run.len()) * mat.bytes];
-                                g.htod(slice, &pf.staging, half(j) + STAGE * mat.off + i * mat.bytes)?;
+                                let (buf, o) = half(j);
+                                g.htod(slice, buf, o + STAGE * mat.off + i * mat.bytes)?;
                                 // Release cold streamed prefill experts from OS page cache when the model exceeds RAM.
                                 crate::weights::cold(slice);
                                 i += run.len();
@@ -1426,7 +1478,12 @@ impl GpuModel<'_> {
                         }
                         let mut gate_flags = MOE_GATE_X;
                         pp.mark(&**g, pf_prof::MOE_SETUP)?;
-                        for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
+                        for (s, ((_, cp), (gu, downs))) in steps.iter().zip(&spans).enumerate() {
+                            // Step s runs staged group s - 2: an early one waits for its copy mark.
+                            if let Some(&m) = s.checked_sub(2).filter(|&j| j < ne0).and_then(|j| early_marks.get(j)) { g.copy_wait(m)?; }
+                            // A copy into a section whose early group was dropped as unused (past ne0) waits for that
+                            // early copy first, so the two queues never write one section at once.
+                            if let Some(&m) = cp.filter(|&j| !pre_staged(j)).map(|j| j % pf.groups).filter(|&k| k >= ne0).and_then(|k| early_marks.get(k)) { g.copy_wait(m)?; }
                             g.beside(&mut || {
                                 if gu[0].1 > 0 {
                                     g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
@@ -1483,8 +1540,8 @@ impl GpuModel<'_> {
                         && MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
                         let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
-                        stage_early(cache, il + 1, &experts)?;
-                        ahead = Some(experts);
+                        let marks = stage_early(cache, il + 1, &experts)?;
+                        ahead = Some((experts, marks));
                     }
                     // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows
                     // (expert -1 here) come from `expert_rows` with their delta added.
