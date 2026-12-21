@@ -688,11 +688,11 @@ impl GpuModel<'_> {
         let win = self.windowed(self.cur);
         if win { self.reset()?; }
         let (hit, own, cv) = (self.saved_ids.len(), self.owner, self.cvec_enabled());
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own && self.sys_cvec == cv).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
+        let stashed = self.sys().filter(|c| c.owner == own && c.cvec == cv).map_or(0, |c| if tokens[..keep].starts_with(&c.ids) { c.n() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && self.saved_cvec == cv && tokens[..keep].starts_with(&self.saved_ids);
         // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
-        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}, cvec {} vs {cv}) | stash {stashed} (owner {} vs {own}, cvec {} vs {cv}) | parked {} {:?}",
-            tokens.len(), self.saved_owner, self.saved_cvec, self.sys_owner, self.sys_cvec, self.parked.len(),
+        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}, cvec {} vs {cv}) | stash {stashed} | parked {} {:?}",
+            tokens.len(), self.saved_owner, self.saved_cvec, self.parked.len(),
             self.parked.iter().map(|p| (p.owner, p.cvec, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
@@ -729,7 +729,7 @@ impl GpuModel<'_> {
         self.reply_kept = false;
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
-        if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
+        if best.is_some() || stashed == 0 && self.sys().is_some_and(|c| reused < c.n()) { self.checkpoints.retain(|c| !c.sys); }
         crate::detail!("cache_begin: reused {reused} of keep {keep}");
         Ok(reused)
     }
