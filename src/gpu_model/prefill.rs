@@ -320,6 +320,13 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        self.prefill_with_ckpt(tokens, None, between)
+    }
+
+    /// `prefill_with` on `tokens`, which are `prompt[from..]`. With `prompt` (the whole prompt the slot is prefilled
+    /// with, from its current position on), a context checkpoint is taken at each chunk boundary whose position
+    /// reaches `ck_next` (`checkpoint_due`), before the chunk runs.
+    fn prefill_with_ckpt(&mut self, tokens: &[u32], prompt: Option<&[u32]>, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
@@ -362,6 +369,7 @@ impl GpuModel<'_> {
         } else {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
                 if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                if let Some(prompt) = prompt { self.checkpoint_due(prompt)?; }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
                 crate::term::prefilled(ch.len());
@@ -595,20 +603,23 @@ impl GpuModel<'_> {
         self.note_short_tokens(tokens);
         let reused = self.cache_begin(tokens, keep)?;
         crate::term::reused(reused);
+        // A context checkpoint from the first multiple of the step past the position the prompt resumed from; the
+        // ones before it are the slot's already (`cache_begin` keeps those it does not go past).
+        self.ck_next = (reused / self.ck_step + 1) * self.ck_step;
         if sys > reused {
-            self.prefill_with(&tokens[reused..sys], between)?;
+            self.prefill_with_ckpt(&tokens[reused..sys], Some(tokens), between)?;
             self.stash(&tokens[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            self.prefill_with(&tokens[from..keep], between)?;
+            self.prefill_with_ckpt(&tokens[from..keep], Some(tokens), between)?;
             self.save_state()?;
             (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), self.owner);
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        let logits = self.prefill_with(&tokens[keep..], between)?;
+        let logits = self.prefill_with_ckpt(&tokens[keep..], Some(tokens), between)?;
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
