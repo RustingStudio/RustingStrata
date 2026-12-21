@@ -108,8 +108,7 @@ impl MuseConfig {
     fn validate_shapes(&self, g: &Gguf) -> Result<()> {
         let check = |name: &str, dims: &[u64]| -> Result<()> {
             let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
-            let got = crate::gguf::logical_dims(&t.dims);
-            ensure!(got == dims, "{name}: expected {dims:?}, got {:?}", t.dims);
+            ensure!(shape_matches(&t.dims, dims), "{name}: expected {dims:?}, got {:?}", t.dims);
             Ok(())
         };
         let (n, v, f, d) = (self.n_embd as u64, self.n_vocab as u64, self.n_ff as u64, self.head_dim as u64);
@@ -134,6 +133,11 @@ impl MuseConfig {
         }
         Ok(())
     }
+}
+
+// Keep required singleton axes, ignoring only padding beyond the expected rank.
+fn shape_matches(stored: &[u64], expected: &[u64]) -> bool {
+    stored.strip_prefix(expected).is_some_and(|tail| tail.iter().all(|&d| d == 1))
 }
 
 struct Layer<'a> {
@@ -532,6 +536,10 @@ mod tests {
     #[test]
     fn trailing_unit_dims_match_but_real_mismatches_fail() {
         use crate::gguf::logical_dims;
+        assert!(super::shape_matches(&[64, 1], &[64, 1]));
+        assert!(super::shape_matches(&[64, 1, 1, 1], &[64, 1]));
+        assert!(!super::shape_matches(&[64], &[64, 1]));
+        assert!(!super::shape_matches(&[64, 1, 2], &[64, 1]));
         // PyTorch-style 4-D storage of a matrix and a vector.
         assert_eq!(logical_dims(&[6656, 202048, 1, 1]), &[6656, 202048]);
         assert_eq!(logical_dims(&[6656, 1, 1, 1]), &[6656]);
