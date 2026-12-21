@@ -236,6 +236,9 @@ impl Tokenizer {
         Ok(self.inner.encode(text, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec())
     }
 
+    /// The BOS id when the model asks for one in front of a prompt.
+    pub fn bos(&self) -> Option<u32> { self.bos }
+
     /// `encode` with the BOS token in front when `add_special` and the model asks for one (llama.cpp `/tokenize`).
     pub fn encode_special(&self, text: &str, add_special: bool) -> anyhow::Result<Vec<u32>> {
         let mut ids = self.encode(text)?;

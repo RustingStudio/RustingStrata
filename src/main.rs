@@ -1834,6 +1834,14 @@ fn log_probs(logits: &[f32], tok: u32, row: &mut Vec<u16>) -> f64 {
     (max + lse - logits[tok as usize]) as f64
 }
 
+/// A chunk as `perplexity` runs it: with a BOS id, BOS in place of its first token, as llama-perplexity does where the
+/// vocabulary asks for one.
+fn ppl_chunk(c: &[u32], bos: Option<u32>) -> Vec<u32> {
+    let mut c = c.to_vec();
+    if let (Some(b), Some(t)) = (bos, c.first_mut()) { *t = b; }
+    c
+}
+
 /// Whether a load failed for VRAM: the driver's out-of-memory error (CUDA, HIP, Vulkan) or `GpuModel::load`'s check
 /// that the loaded model leaves the margin free.
 fn vram_short(e: &anyhow::Error) -> bool {
@@ -3089,15 +3097,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, mut engine } => {
             let g = engine.open_model(&model)?;
             let tok = Tokenizer::from_gguf(&g)?;
-            // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not)
-            let ids = tok.encode(&std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?)?;
+            let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not).
+            // NemoChonk scores llama-perplexity's tokens: its vocabulary asks for BOS, so the text starts with BOS and each
+            // chunk runs with BOS in place of its first token, and `--kld-base` compares the same contexts as llama.cpp.
+            let bos = if arch == rusting_strata::nemochonk::ARCH { tok.bos() } else { None };
+            let text = std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?;
+            let ids = tok.encode_special(&text, bos.is_some())?;
             let n_chunk = (ids.len() / n).min(chunks.unwrap_or(usize::MAX));
             anyhow::ensure!(n >= 4 && n_chunk > 0, "{} tokens: need at least one chunk of --ctx-len {n} (>= 4)", ids.len());
             engine.ctx = engine.ctx.max(n);
-            // Inkling 2 and Muse Glimmer run their own forwards (`Model` does not load those architectures); they
-            // score the same way, so `--kld-base` compares them with another build the same as it compares
+            // Inkling 2, Muse Glimmer and NemoChonk run their own forwards (`Model` does not load those architectures);
+            // they score the same way, so `--kld-base` compares them with another build the same as it compares
             // llama.cpp with the others.
-            let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
             let mut ink = if rusting_strata::inkling2::is_arch(arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
@@ -3116,13 +3128,25 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let aux_g = if ink.is_none() && muse.is_none() { open_mtp_gguf(engine.aux_model_path())? } else { None };
-            let m = if ink.is_none() && muse.is_none() { Some(engine.load_text_model(&g, aux_g.as_ref())?) } else { None };
+            let mut nemo = if arch == rusting_strata::nemochonk::ARCH {
+                rusting_strata::nemochonk::chat::gpu_defaults();
+                engine.ds_env()?;
+                engine.own_reserve(&g);
+                let nm = rusting_strata::nemochonk::forward::NemoModel::new(&g)?;
+                anyhow::ensure!(n <= nm.cfg.n_ctx, "--ctx-len {n} is past the context of {} tokens (--ctx)", nm.cfg.n_ctx);
+                Some(nm)
+            } else {
+                None
+            };
+            let own = ink.is_some() || muse.is_some() || nemo.is_some();
+            let aux_g = if !own { open_mtp_gguf(engine.aux_model_path())? } else { None };
+            let m = if !own { Some(engine.load_text_model(&g, aux_g.as_ref())?) } else { None };
             let mut r = match &m { Some(m) => Some(engine.text_runner(m, &model)?), None => None };
-            let nv = match (&ink, &muse, &m) {
-                (Some(im), _, _) => im.cfg.n_vocab,
-                (_, Some(mu), _) => mu.cfg.n_vocab,
-                (_, _, Some(m)) => m.vocab(),
+            let nv = match (&ink, &muse, &nemo, &m) {
+                (Some(im), ..) => im.cfg.n_vocab,
+                (_, Some(mu), ..) => mu.cfg.n_vocab,
+                (_, _, Some(nm), _) => nm.cfg.n_vocab,
+                (.., Some(m)) => m.vocab(),
                 _ => unreachable!(),
             };
             let mut out = kld_base.map(|p| std::fs::File::create(p).map(std::io::BufWriter::new)).transpose()?;
@@ -3134,18 +3158,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (mut nll, mut count, mut row) = (0f64, 0usize, Vec::new());
             let first = n / 2;
             for c in ids.chunks_exact(n).take(n_chunk) {
-                let mut logits = match (&mut ink, &mut muse, &mut r) {
-                    (Some(im), _, _) => { im.reset(); im.prefill(&c[..=first]) }
-                    (_, Some(mu), _) => { mu.reset(); mu.prefill(&c[..=first]) }
-                    (_, _, Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
+                let c = &ppl_chunk(c, bos);
+                let mut logits = match (&mut ink, &mut muse, &mut nemo, &mut r) {
+                    (Some(im), ..) => { im.reset(); im.prefill(&c[..=first]) }
+                    (_, Some(mu), ..) => { mu.reset(); mu.prefill(&c[..=first]) }
+                    (_, _, Some(nm), _) => { nm.reset(); nm.prefill(&c[..=first]) }
+                    (.., Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
                     _ => unreachable!(),
                 };
                 for i in first..n - 1 {
                     if i > first {
-                        logits = match (&mut ink, &mut muse, &mut r) {
-                            (Some(im), _, _) => im.step(c[i]),
-                            (_, Some(mu), _) => mu.step(c[i]),
-                            (_, _, Some(run)) => run.step(c[i])?,
+                        logits = match (&mut ink, &mut muse, &mut nemo, &mut r) {
+                            (Some(im), ..) => im.step(c[i]),
+                            (_, Some(mu), ..) => mu.step(c[i]),
+                            (_, _, Some(nm), _) => nm.step(c[i]),
+                            (.., Some(run)) => run.step(c[i])?,
                             _ => unreachable!(),
                         };
                     }
@@ -6688,6 +6715,18 @@ fn reserve_action<T>(pending: &mut Option<T>, action: T) -> Result<(), T> {
 fn queue_action(next: &std::sync::Mutex<Option<Action>>, action: Action) {
     let mut pending = next.lock().unwrap();
     if let Err(action) = reserve_action(&mut pending, action) { drop(pending); reject_pending_action(action); }
+}
+
+#[cfg(test)]
+mod perplexity_tests {
+    use super::ppl_chunk;
+
+    #[test]
+    fn a_chunk_starts_with_bos_only_when_the_vocabulary_asks_for_one() {
+        assert_eq!(ppl_chunk(&[7, 8, 9], Some(1)), [1, 8, 9]);
+        assert_eq!(ppl_chunk(&[1, 8, 9], Some(1)), [1, 8, 9]);
+        assert_eq!(ppl_chunk(&[7, 8, 9], None), [7, 8, 9]);
+    }
 }
 
 #[cfg(test)]
