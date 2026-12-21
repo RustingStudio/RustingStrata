@@ -8590,6 +8590,10 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
 #if K_MODE == 0 && V_MODE == 0
         cp_async_wait<1>();  // sm_80+: this V tile, the next K tile may still be in flight; sm_70: already copied here
+#endif
+#if (K_MODE == 0 && V_MODE == 0) || GEMM_WMMA
+        // The P * V stores below overlay `st`, which another warp may still be reading its scores from: the block waits
+        // here whatever the cache type (a quantized cache has no async copy to wait on, but needs this barrier too).
         __syncthreads();
 #endif
 #if GEMM_WMMA
