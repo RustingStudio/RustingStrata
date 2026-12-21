@@ -4054,8 +4054,8 @@ fn synthetic_dequant_and_gemv_core_types() {
 #[test]
 fn metal_type_matrix() {
     let _lock = common::gpu_lock();
-    let types = all_types();
-    assert_eq!(types.len(), 31, "expected 31 GPU-supported GgmlType variants");
+    let types: Vec<GgmlType> = all_types().into_iter().filter(|t| t.gpu("metal")).collect();
+    assert_eq!(types.len(), 31, "expected 31 Metal GPU-supported GgmlType variants");
 
     let run_matrix = |label: &str, gpu: &dyn Backend| {
         let (rows, ne, cols, nt) = (40usize, 4usize, 256usize, 3usize);
