@@ -11,6 +11,8 @@ use std::io::{BufRead, Write};
 pub struct Inkling2Opts {
     pub max_ctx: usize,
     pub sampler: Sampler,
+    /// `serve` uses this seed for requests without one, or the clock if both are absent.
+    pub seed: Option<u64>,
     pub thinking_budget: usize,
     pub think_default: bool,
     pub mmproj: Option<std::path::PathBuf>,
@@ -23,6 +25,7 @@ impl Default for Inkling2Opts {
         Self {
             max_ctx: 0,
             sampler: Sampler::greedy(),
+            seed: None,
             thinking_budget: 0,
             think_default: true,
             mmproj: None,
@@ -566,20 +569,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         turn_ckpt = Some((m.checkpoint(), logits.clone()));
         let prefill_s = t.elapsed().as_secs_f64();
 
-        let mut smp = opts.sampler.clone();
-        if let Some(t) = q.temperature { smp.temp = t; }
-        if let Some(k) = q.top_k { smp.top_k = k; }
-        if let Some(p) = q.top_p { smp.top_p = p; }
-        if let Some(p) = q.min_p { smp.min_p = p; }
-        if let Some(p) = q.presence_penalty { smp.presence = p; }
-        if let Some(f) = q.frequency_penalty { smp.frequency = f; }
-        if let Some(rp) = q.repeat_penalty { smp.repeat = rp; }
-        if let Some(ln) = q.penalty_last_n { smp.last_n = ln; }
-        if let Some(dm) = q.dry_multiplier { smp.dry_mult = dm; }
-        if let Some(db) = q.dry_base { smp.dry_base = db; }
-        if let Some(da) = q.dry_allowed_length { smp.dry_allowed = da; }
-        if let Some(s) = q.seed { smp.rng = s.max(1); }
-        smp.limit = crate::grammar::Constraint::new(q, tok)?;
+        let mut smp = request_sampler(&opts.sampler, q, tok, opts.seed)?;
 
         let budget = q.thinking_budget.unwrap_or(opts.thinking_budget);
         let n = q.max_tokens.unwrap_or(usize::MAX).min(m.max_ctx - m.toks.len());
@@ -631,6 +621,46 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         }
         Ok(d)
     }))
+}
+
+/// Apply the request's sampling fields and grammar to a copy of the server's sampler.
+fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer, seed: Option<u64>) -> anyhow::Result<Sampler> {
+    let mut smp = smp.clone();
+    if let Some(t) = q.temperature { smp.temp = t; }
+    if let Some(k) = q.top_k { smp.top_k = k; }
+    if let Some(p) = q.top_p { smp.top_p = p; }
+    if let Some(p) = q.min_p { smp.min_p = p; }
+    if let Some(p) = q.presence_penalty { smp.presence = p; }
+    if let Some(f) = q.frequency_penalty { smp.frequency = f; }
+    if let Some(rp) = q.repeat_penalty { smp.repeat = rp; }
+    if let Some(ln) = q.penalty_last_n { smp.last_n = ln; }
+    if let Some(dm) = q.dry_multiplier { smp.dry_mult = dm; }
+    if let Some(db) = q.dry_base { smp.dry_base = db; }
+    if let Some(da) = q.dry_allowed_length { smp.dry_allowed = da; }
+    smp.rng = crate::ops::seed(q.seed.or(seed));
+    smp.limit = crate::grammar::Constraint::new(q, tok)?;
+    Ok(smp)
+}
+
+#[test]
+fn request_sampler_seed() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tekken-tokenizer.gguf");
+    let tok = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+    let base = Sampler { rng: 99, ..Sampler::greedy() };
+    let rng = |extra: &str, seed| {
+        let q = crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
+        request_sampler(&base, &q, &tok, seed).unwrap().rng
+    };
+    let first = rng("", None);
+    assert_ne!(first, 0);
+    assert_ne!(first, base.rng);
+    assert_eq!(rng(r#", "seed": 17"#, Some(29)), crate::ops::seed(Some(17)));
+    assert_eq!(rng(r#", "seed": 0"#, Some(29)), crate::ops::seed(Some(0)));
+    assert_eq!(rng("", Some(29)), crate::ops::seed(Some(29)));
+    assert_eq!(rng("", Some(29)), rng(r#", "seed": 29"#, None));
+    // Allow for clocks with coarse resolution.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_ne!(rng("", None), first);
 }
 
 #[test]
