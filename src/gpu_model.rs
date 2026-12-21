@@ -1896,7 +1896,9 @@ impl<'a> GpuModel<'a> {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
                     let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
-                    let base = gpu.mem_probe().filter(|&p| p > free1).unwrap_or(free1);
+                    // A probe grant is a single buffer at one instant and may be reclaimable memory; hold 64 MiB above the ceiling for the run's growth.
+                    let probed = gpu.mem_probe().map(|p| p.saturating_sub(64 << 20));
+                    let base = probed.map_or(free1, |p| p.max(free1));
                     if base > free1 {
                         crate::say!("vram probe: {} MB allocatable, the budget reports {} MB", base >> 20, free1 >> 20);
                     }
