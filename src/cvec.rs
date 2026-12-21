@@ -63,7 +63,7 @@ pub fn parse_cvec_dir(s: &str) -> Result<CvecDir, String> {
     if t.eq_ignore_ascii_case("per-layer") {
         return Ok(CvecDir::PerLayer);
     }
-    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("single:") {
+    if let Some(prefix) = t.get(..7) && prefix.eq_ignore_ascii_case("single:") {
         let rest = &t[7..];
         let l = rest
             .parse::<usize>()
@@ -666,6 +666,8 @@ mod tests {
         assert!(parse_cvec_dir("single:").is_err());
         assert!(parse_cvec_dir("single:abc").is_err());
         assert!(parse_cvec_dir("all").is_err());
+        assert!(parse_cvec_dir("éééé").is_err());
+        assert!(parse_cvec_dir("привет:1").is_err());
     }
 
     #[test]
