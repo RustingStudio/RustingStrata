@@ -1896,7 +1896,11 @@ impl<'a> GpuModel<'a> {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
                     let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
-                    free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
+                    let base = gpu.mem_probe().filter(|&p| p > free1).unwrap_or(free1);
+                    if base > free1 {
+                        crate::say!("vram probe: {} MB allocatable, the budget reports {} MB", base >> 20, free1 >> 20);
+                    }
+                    base.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
                 }
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
