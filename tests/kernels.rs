@@ -1687,7 +1687,7 @@ fn moe_mailbox_round_trip() {
             });
             if explicit {
                 assert_eq!(unsafe { at(DONE).read_volatile() }, seq as u32);
-                let cpu: Vec<f32> = (0..n * t).map(|i| f32::from_bits(unsafe { at(lay.y + i).read_volatile() })).collect();
+                let cpu: Vec<f32> = (0..n * t).map(|i| f32::from_bits(unsafe { at(lay.y() + i).read_volatile() })).collect();
                 let y = up(gpu, &cpu);
                 gpu.add(dx.addr(), y.addr(), n * t).unwrap();
                 gpu.sync().unwrap();
@@ -1787,7 +1787,7 @@ fn moe_mailbox_stress_10k() {
         );
         let (dids, slots) = (gpu.zeros::<i32>(k * t).unwrap(), gpu.zeros::<i32>(k * t).unwrap());
         let (dwts, wh) = (gpu.zeros::<f32>(k * t).unwrap(), gpu.zeros::<f32>(k * t).unwrap());
-        let (mb, host) = gpu.host_mailbox(lay.stride).unwrap();
+        let (mb, host) = gpu.host_mailbox(lay.stride()).unwrap();
         let step = gpu.zeros::<i32>(2).unwrap();
         let y_dev = gpu.zeros::<f32>(n * t).unwrap();
         let hp = host as usize;
@@ -1815,16 +1815,16 @@ fn moe_mailbox_stress_10k() {
                         for j in tk * k..(tk + 1) * k {
                             if (rd(IDS + 2 * k * t + j) as i32) < 0 {
                                 let wj = f32::from_bits(rd(IDS + k * t + j));
-                                for i in 0..n { dst[i] += wj * f32::from_bits(rd(lay.h + tk * n + i)); }
+                                for i in 0..n { dst[i] += wj * f32::from_bits(rd(lay.h() + tk * n + i)); }
                             }
                         }
                     }
                 });
-                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0).unwrap();
+                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h(), step.addr(), t, 0, false, 0, 0).unwrap();
                 let sig = gpu.kick_signal().unwrap();
                 *sig_val.lock().unwrap() = sig;
                 sig_seq.store(seq, std::sync::atomic::Ordering::Release);
-                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, step.addr(), slots.addr(), n, t).unwrap();
+                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y(), step.addr(), slots.addr(), n, t).unwrap();
                 gpu.sync().unwrap();
             });
             gpu.put(&cpu_y, &y_dev, 0).unwrap();
