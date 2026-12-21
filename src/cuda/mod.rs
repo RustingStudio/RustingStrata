@@ -983,7 +983,10 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
 
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
-        let (kv_k_mode, kv_v_mode) = (kv_k_mode(), kv_v_mode());
+        Self::with_kv_modes(device, kv_k_mode(), kv_v_mode())
+    }
+
+    fn with_kv_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Gpu> {
         // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once here; `Auto` resolves against the model's QSA top-k.
         let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
             std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
@@ -3205,38 +3208,18 @@ mod tests {
         }
     }
 
-    /// Restores STRATA_KV_K / STRATA_KV_V to their saved values on drop, so the turbo
-    /// test never leaves modified KV-mode env vars behind — not even when Gpu::new
-    /// fails or the test panics.
-    struct KvEnvRestore { saved_k: Option<String>, saved_v: Option<String> }
-    impl Drop for KvEnvRestore {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.saved_k { Some(v) => { let _ = std::env::set_var("STRATA_KV_K", v); }, None => { let _ = std::env::remove_var("STRATA_KV_K"); } }
-                match &self.saved_v { Some(v) => { let _ = std::env::set_var("STRATA_KV_V", v); }, None => { let _ = std::env::remove_var("STRATA_KV_V"); } }
-            }
-        }
-    }
-
-    /// Turbo gather vs masked for the mixed K/V pairs: store random values with the same kernel the model uses
-    /// (kv_store picks the turbo path from the env modes), then compare both attention paths within the established
-    /// tolerance. Each pair sets STRATA_KV_K/V before Gpu::new reads them; the guard above restores them on every
-    /// exit path. A missing CUDA driver skips, but a kernel compile error is a test failure.
+    /// Compare gathered and masked attention without changing the KV modes of concurrent tests.
     #[test]
     fn cuda_qsa_gather_turbo_pairs_match_masked_attention() {
         const HD: usize = 256; const NH: usize = 32; const NKV: usize = 4; const T: usize = 64;
         let scale = 1.0 / (HD as f32).sqrt();
-        let saved_k = std::env::var("STRATA_KV_K").ok();
-        let saved_v = std::env::var("STRATA_KV_V").ok();
-        let _guard = KvEnvRestore { saved_k, saved_v };
         if !unsafe { sys::is_culib_present() } {
             eprintln!("skipping turbo gather test: no CUDA driver");
             return;
         }
         for (k_name, v_name) in [("turbo4", "turbo4"), ("turbo4", "q8"), ("q8", "turbo4"), ("turbo3", "turbo3"), ("turbo2", "turbo2")] {
-            unsafe { std::env::set_var("STRATA_KV_K", k_name); std::env::set_var("STRATA_KV_V", v_name); }
-            // A kernel compile error here is a test failure, not a silent skip.
-            let gpu = Gpu::new(0).unwrap_or_else(|e| panic!("CUDA QSA gather turbo test: Gpu::new failed (kernel compile/init): {e:#}"));
+            let (k, v) = (super::parse_kv_mode(k_name), super::parse_kv_mode(v_name));
+            let gpu = Gpu::with_kv_modes(0, k, v).expect("CUDA QSA gather turbo test: kernel compile/init");
             let g: &dyn Backend = &gpu;
             // Sparse four-token cells plus the causal tail, as in the q8 test; 127 and 4095 are context boundaries.
             for step0 in [127usize, 4095usize] {
@@ -3248,8 +3231,8 @@ mod tests {
                 let q: Vec<f32> = (0..T * NH * HD).map(|_| random()).collect();
                 let qg: Vec<f32> = (0..T * NH * 2 * HD).map(|_| 2.0 * random()).collect();
                 let (kv_k, kv_v): (Vec<f32>, Vec<f32>) = ((0..total).map(|_| random()).collect(), (0..total).map(|_| random()).collect());
-                let kc = vec![0u16; super::kv_mode_words(super::parse_kv_mode(k_name), total, HD)];
-                let vc = vec![0u16; super::kv_mode_words(super::parse_kv_mode(v_name), total, HD)];
+                let kc = vec![0u16; super::kv_mode_words(k, total, HD)];
+                let vc = vec![0u16; super::kv_mode_words(v, total, HD)];
                 let top = 12usize;
                 let sst = 1 + top * 4 + 4;
                 let mw = (rows.div_ceil(4) + 1).div_ceil(32);
@@ -3297,7 +3280,6 @@ mod tests {
                 assert!(rel_rms < 0.02 && max_abs < 0.01, "CUDA gather diverges from masked attention for K={k_name}, V={v_name}: max_abs={max_abs}, rel_rms={rel_rms}");
             }
         }
-        // _guard drops here, restoring the original STRATA_KV_K / STRATA_KV_V.
     }
 
     #[test]
