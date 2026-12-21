@@ -222,6 +222,7 @@ float ldkv(U16 c, uint off, uint hd, uint mode) {
 }
 // q8/q4/q2 values off and off + 1 (off even) as one f16 pair word, from one load and one scale(+min).
 uint ldkv2(U16 c, uint off, uint hd, uint mode) {
+    if (mode == 0u) return uint(c.v[off]);
     if (mode == 3u) {
         uint w = off % hd, r = off / hd * (3u * hd / 8u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
         uint s = (b >> (2u * (w & 2u))) & 15u;
@@ -248,8 +249,13 @@ uint ldkv2(U16 c, uint off, uint hd, uint mode) {
     float d = unpackHalf2x16(uint(c.v[(r + hd) / 2 + w / 32])).x;
     return packHalf2x16(vec2(rh(float(int(b << 24) >> 24) * d), rh(float(int(b << 16) >> 24) * d)));
 }
-// q8/q4/q2 values off .. off + 3 (off % 4 == 0) as two f16 pair words using packed FP16 arithmetic.
+// f16/q8/q4/q2 values off .. off + 3 (off % 4 == 0) as two f16 pair words using packed FP16 arithmetic.
 uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
+    if (mode == 0u && (off & 3u) == 0u) {
+        // 16-bit loads: casting the 2-byte-aligned U16 reference to U32 misread hd=64 f16 KV on RADV.
+        return uvec2(packHalf2x16(vec2(uint16BitsToHalf(c.v[off]), uint16BitsToHalf(c.v[off + 1u]))),
+                     packHalf2x16(vec2(uint16BitsToHalf(c.v[off + 2u]), uint16BitsToHalf(c.v[off + 3u]))));
+    }
     if (mode == 3u) {
         uint w = off % hd, r = off / hd * (3u * hd / 8u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
         precise f16vec2 d2 = f16vec2(uint16BitsToHalf(c.v[(r + hd / 4u) / 2u + w / 32u]));
