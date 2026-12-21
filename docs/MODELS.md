@@ -291,7 +291,8 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
   recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the
   output projection, with the state staying on the GPU. The attention of a chunk runs on the GPU while the context is
   within the indexer's `top_k` (2048 keys). Beyond that it uses the CPU unless fast mode offloads sparse attention. The router, the latent projection and the shared
-  expert go in one round trip. The routed experts run in groups, the ones not in VRAM streamed up; the staged ones
+  expert go in one round trip. The routed experts run in one call, the ones not in VRAM streamed through three 64 MB
+  slots, and each token's slots are summed in their order whatever units the experts ran in; the staged ones
   that get at most `STRATA_NEMO_CPUMIN` tokens in the chunk run on the CPU instead, at the same time, so their
   weights do not cross PCIe.
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no

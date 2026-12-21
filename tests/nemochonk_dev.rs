@@ -326,3 +326,22 @@ fn nemo_gdp_narrow_value_width_matches_host() {
     assert!(got_s[h * dv * dk..].iter().all(|&x| x == 7.0), "{bk}: wrote past the state");
     }
 }
+
+#[test]
+fn relu_sqr_matches_host() {
+    let vals = [-1e30f32, -5e3, -16.0, -0.5, 0.0, 0.25, 3.0, 16.0, 200.0, 5e3, 1e30, f32::MAX];
+    let n = 65535 * 256 + 4099;
+    let x: Vec<f32> = (0..n).map(|i| vals[i % vals.len()]).collect();
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let g: &dyn Backend = &*gpu;
+        let b = common::up(g, &x);
+        g.relu_sqr(b.addr(), n, 16.0).unwrap();
+        let got: Vec<f32> = common::down(g, &b);
+        for (i, (x, y)) in x.iter().zip(&got).enumerate() {
+            let want = (16.0 * (x / 16.0).tanh()).max(0.0).powi(2);
+            assert!(y.is_finite() && (y - want).abs() <= 1e-4 * want.max(1.0),
+                "{bk}: relu_sqr({x}) at {i} = {y}, want {want}");
+        }
+    }
+}

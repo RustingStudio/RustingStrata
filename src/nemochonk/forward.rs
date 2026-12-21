@@ -180,6 +180,26 @@ pub(crate) fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == O
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 
+/// The prompt-chunk stages that fell back to the CPU, each said once (`cpu_fallback`).
+static FALLBACK: [std::sync::atomic::AtomicBool; 1] = [const { std::sync::atomic::AtomicBool::new(false) }; 1];
+const STAGES: [&str; 1] = ["routed experts"];
+const EXPERTS: usize = 0;
+
+/// A prompt chunk that should have run stage `i` of `STAGES` on the GPU runs it on the CPU: say so, once a stage. Only
+/// on Vulkan, the backend with the prompt-chunk kernels; on CUDA and HIP the CPU is the expected path for these stages.
+fn cpu_fallback(i: usize) {
+    let vulkan = crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan");
+    let first = !FALLBACK[i].swap(true, std::sync::atomic::Ordering::Relaxed);
+    if vulkan && first {
+        crate::say!("warning: nemochonk: the GPU could not take a prompt chunk's {}; it runs on the CPU", STAGES[i]);
+    }
+}
+
+/// The prompt-chunk stages that fell back to the CPU on Vulkan so far in this process (`cpu_fallback`).
+pub fn cpu_fallbacks() -> Vec<&'static str> {
+    STAGES.iter().zip(&FALLBACK).filter(|(_, f)| f.load(std::sync::atomic::Ordering::Relaxed)).map(|(s, _)| *s).collect()
+}
+
 fn hc(g: &Gguf, il: usize, what: &str) -> Result<Hc> {
     let v = |n: &str| vec_f32(g, &format!("blk.{il}.hc_{what}_{n}.weight"));
     Ok(Hc { read: v("read")?, write: v("write")?, mix: v("mix")? })
@@ -1014,8 +1034,9 @@ impl<'a> NemoModel<'a> {
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
     }
 
-    /// The routed experts of a prompt chunk on the GPU: every expert in VRAM or streamed up (`staged`), in groups that
-    /// bound the temporary VRAM, each group one `relu2_chunk` call; a group the GPU cannot take runs on the CPU.
+    /// The routed experts of a prompt chunk on the GPU: every expert in VRAM or streamed up (`staged`), all in one
+    /// `relu2_chunk` call that streams the staged ones through its slots; if the GPU cannot take them they run on the
+    /// CPU, as do the staged ones with at most `STRATA_NEMO_CPUMIN` uses.
     /// Returns the weighted sums of the experts' down rows per token, and the shared expert's down rows (`shared`
     /// when the device path already produced them, else computed from `sh_act`).
     #[allow(clippy::too_many_arguments)]
@@ -1063,63 +1084,55 @@ impl<'a> NemoModel<'a> {
             let line: Vec<String> = (0..NB).map(|i| format!("{}: {} ({:.1}%)", names[i], cnt[i], if tot > 0 { 100.0 * bts[i] as f64 / tot as f64 } else { 0.0 })).collect();
             eprintln!("CHUNK HIST staged experts {} ({} MiB): {}", cnt.iter().sum::<usize>(), tot >> 20, line.join("  "));
         }
-        // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU groups.
+        // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU call.
         let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::deepseek::mat::dev::STAGED);
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
-        let budget = 192usize << 20;
+        // All of them in one call: `relu2_chunk` streams the staged ones through its slots.
         let sums_gpu = || {
             let mut sums = vec![vec![0f32; nl]; nt];
-            let exs = &gpu_exs;
-            let mut i = 0;
-            while i < exs.len() {
-                let (mut j, mut bytes) = (i, 0usize);
-                while j < exs.len() && (j == i || bytes + exs[j].2.data.len() + exs[j].3.data.len() <= budget) {
-                    if exs[j].2.gpu == Some(crate::deepseek::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
-                    j += 1;
-                }
-                let g = &exs[i..j];
-                let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
-                let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
-                let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
-                let t_r2 = std::time::Instant::now();
-                let got = if self.device_moe {
-                    crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
-                } else { None };
-                R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                match got {
-                    Some(y) => {
-                        if std::env::var_os("STRATA_NEMO_CHECK").is_some() {
-                            // The same group on the CPU, to compare the GPU kernel with.
-                            let mut want = vec![0f32; nt * nl];
-                            for x in g {
-                                let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
-                                let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
-                                let mut h = matvec_rows(&up, &xs);
-                                h.iter_mut().for_each(|v| *v = relu_sqr(*v));
-                                let o = matvec_rows(&down, &h.chunks_exact(up.rows).collect::<Vec<_>>());
-                                for (&(t, kk), d) in x.1.iter().zip(o.chunks_exact(nl)) { for (a, b) in want[t * nl..(t + 1) * nl].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
-                            }
-                            let num: f32 = want.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum();
-                            let den: f32 = want.iter().map(|a| a * a).sum();
-                            eprintln!("CHECK group of {} experts: relu2_chunk vs CPU rel err {:.3e}", g.len(), (num / den).sqrt());
-                        }
-                        for (s, y) in sums.iter_mut().zip(y.chunks_exact(nl)) { for (a, b) in s.iter_mut().zip(y) { *a += b; } }
-                    }
-                    None => {
-                        let outs: Vec<Vec<f32>> = g.par_iter().map(|x| {
+            let g = &gpu_exs[..];
+            if g.is_empty() { return sums; }
+            let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
+            let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
+            let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
+            let t_r2 = std::time::Instant::now();
+            let got = if self.device_moe {
+                crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
+            } else { None };
+            R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            match got {
+                Some(y) => {
+                    if std::env::var_os("STRATA_NEMO_CHECK").is_some() {
+                        // The same experts on the CPU, to compare the GPU kernel with.
+                        let mut want = vec![0f32; nt * nl];
+                        for x in g {
                             let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
                             let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
-                            let mut y = matvec_rows(&up, &xs);
-                            y.iter_mut().for_each(|v| *v = relu_sqr(*v));
-                            matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
-                        }).collect();
-                        for (x, dy) in g.iter().zip(&outs) {
-                            for (&(t, kk), d) in x.1.iter().zip(dy.chunks_exact(nl)) { for (a, b) in sums[t].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
+                            let mut h = matvec_rows(&up, &xs);
+                            h.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                            let o = matvec_rows(&down, &h.chunks_exact(up.rows).collect::<Vec<_>>());
+                            for (&(t, kk), d) in x.1.iter().zip(o.chunks_exact(nl)) { for (a, b) in want[t * nl..(t + 1) * nl].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
                         }
+                        let num: f32 = want.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum();
+                        let den: f32 = want.iter().map(|a| a * a).sum();
+                        eprintln!("CHECK {} experts: relu2_chunk vs CPU rel err {:.3e}", g.len(), (num / den).sqrt());
+                    }
+                    for (s, y) in sums.iter_mut().zip(y.chunks_exact(nl)) { for (a, b) in s.iter_mut().zip(y) { *a += b; } }
+                }
+                None => {
+                    cpu_fallback(EXPERTS);
+                    let outs: Vec<Vec<f32>> = g.par_iter().map(|x| {
+                        let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
+                        let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
+                        let mut y = matvec_rows(&up, &xs);
+                        y.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                        matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
+                    }).collect();
+                    for (x, dy) in g.iter().zip(&outs) {
+                        for (&(t, kk), d) in x.1.iter().zip(dy.chunks_exact(nl)) { for (a, b) in sums[t].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
                     }
                 }
-                i = j;
             }
             sums
         };
@@ -1136,7 +1149,7 @@ impl<'a> NemoModel<'a> {
             r
         };
         let t_join = std::time::Instant::now();
-        // The GPU loop stays on this thread (its staging memcpy is the bottleneck and ran 10% slower on a pool worker);
+        // The GPU call stays on this thread (its staging memcpy is the bottleneck and ran 10% slower on a pool worker);
         // the CPU experts run on the pool from a helper thread.
         let (mut sums, cpu_outs) = std::thread::scope(|sc| {
             let h = sc.spawn(cpu_outs);
@@ -1144,7 +1157,7 @@ impl<'a> NemoModel<'a> {
             (sums, h.join().expect("nemochonk: CPU experts"))
         });
         JOIN_NS.fetch_add(t_join.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        // The CPU experts' contributions are added after the GPU groups.
+        // The CPU experts' contributions are added after the GPU call.
         for (x, dy) in cpu_exs.iter().zip(&cpu_outs) {
             for (&(t, kk), d) in x.1.iter().zip(dy.chunks_exact(nl)) {
                 let w = sels[t][kk].1;
