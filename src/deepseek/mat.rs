@@ -54,9 +54,10 @@ pub(crate) mod dev {
     const SMALL_MAX: usize = 1 << 20;
     const SMALL_CHUNK: usize = 4 << 20;
     /// The size of a new chunk for an expert of `len` bytes when `left` bytes of budget remain: `CHUNK`, or the 2 MiB
-    /// multiples left below it. None when the expert does not fit.
+    /// multiples left below it; an expert over `CHUNK` gets a chunk of its own, its size rounded up to 2 MiB. None
+    /// when the expert does not fit.
     fn chunk_size(left: usize, len: usize) -> Option<usize> {
-        let n = CHUNK.min(left / (2 << 20) * (2 << 20));
+        let n = CHUNK.max(len.next_multiple_of(2 << 20)).min(left / (2 << 20) * (2 << 20));
         (n >= len).then_some(n)
     }
     /// Whether `be` takes its buffers from shared chunks. Only HIP: it rounds every allocation up to 2 MiB, while
@@ -70,6 +71,11 @@ pub(crate) mod dev {
         assert_eq!(chunk_size(9 * mib, mib), Some(8 * mib));
         assert_eq!(chunk_size(3 * mib, 2 * mib + 1), None);
         assert_eq!(chunk_size(mib, 1000), None);
+        // An expert over a chunk takes a chunk of its own, as the plain path would allocate it.
+        assert_eq!(chunk_size(1 << 30, 70 * mib), Some(70 * mib));
+        assert_eq!(chunk_size(1 << 30, 70 * mib + 1), Some(72 * mib));
+        assert_eq!(chunk_size(71 * mib, 70 * mib), Some(70 * mib));
+        assert_eq!(chunk_size(69 * mib, 70 * mib), None);
     }
     /// The position a `pin` takes: the lowest hole a previous `unpin` gave back, else the end of `ts`.
     ///
@@ -1012,7 +1018,7 @@ pub(crate) mod dev {
         /// chunk, or no budget left for a chunk. A failed copy is also None, and the caller then retries on its own.
         #[allow(clippy::too_many_arguments)]
         fn upload_dense(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
-            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty { return None; }
+            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty || data.len() > CHUNK { return None; }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
