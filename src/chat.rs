@@ -1255,7 +1255,8 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
         let (k, x, bare) = xml_param_open(r, props)?;
         let (v, x) = xml_param_close(x, k, bare)?;
         r = x;
-        args.push((k.to_string(), xml_value(v, props.get(k))));
+        let schema = props.get(k);
+        args.push((k.to_string(), repair_json_schema(xml_value(v, schema), schema)));
     }
     Some((name.to_string(), Json::Obj(args).tool_args()))
 }
@@ -1266,6 +1267,45 @@ fn xml_value(v: &str, prop: &Json) -> Json {
     // The template prints earlier calls' booleans and null in Python spelling, and the model copies it.
     let py = |v: &str| match v.trim() { "True" => Some(Json::Bool(true)), "False" => Some(Json::Bool(false)), "None" => Some(Json::Null), _ => None };
     if prop.get("type").as_str() == Some("string") { Json::Str(v.into()) } else { serde_json::from_str(v).ok().or_else(|| py(v)).unwrap_or_else(|| Json::Str(v.into())) }
+}
+
+/// Repair unambiguous argument shapes against the declared parameter schema: XML tool
+/// calls carry scalar values as text, so string-encoded numbers are converted for
+/// number/integer parameters and nested object/array elements are checked recursively.
+/// Arrays are never mapped onto object properties (JSON Schema required keys do not
+/// define positional order, so positional mapping could swap fields); ambiguous arrays
+/// are left unchanged.
+fn repair_json_schema(v: Json, schema: &Json) -> Json {
+    let kind = schema.get("type").as_str().or_else(|| {
+        if !matches!(schema.get("properties"), Json::Null) { Some("object") }
+        else if !matches!(schema.get("items"), Json::Null) { Some("array") }
+        else { None }
+    });
+    match (kind, v) {
+        (Some("object"), Json::Obj(o)) => {
+            let props = schema.get("properties");
+            Json::Obj(o.into_iter().map(|(k, x)| {
+                let child = props.get(&k);
+                let x = repair_json_schema(x, child);
+                (k, x)
+            }).collect())
+        }
+        (Some("array"), Json::Arr(a)) => {
+            let items = schema.get("items");
+            if matches!(items, Json::Null) {
+                Json::Arr(a)
+            } else {
+                Json::Arr(a.into_iter().map(|x| repair_json_schema(x, items)).collect())
+            }
+        }
+        (Some("number" | "integer"), Json::Str(s)) => {
+            match serde_json::from_str::<Json>(s.trim()) {
+                Ok(n @ Json::Num(_)) => n,
+                _ => Json::Str(s),
+            }
+        }
+        (_, v) => v,
+    }
 }
 
 /// The open call of `partial_calls`: `r` is the text after its `<tool_call>`.
@@ -1279,7 +1319,9 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
         saw_param = true;
         let sep = if s.len() > 1 { ", " } else { "" };
         if let Some((v, x)) = xml_param_close(x, k, bare) {
-            s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).tool_args());
+            let schema = props.get(k);
+            let value = repair_json_schema(xml_value(v, schema), schema);
+            s += &format!("{sep}{}: {}", key(k), value.tool_args());
             r = x;
             continue;
         }
@@ -1447,6 +1489,53 @@ mod think_tests {
         assert!(grew);
         assert_eq!(Template::Xml.partial_calls(text, &tools), done);
         assert!(Template::Xml.partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools).is_empty());
+    }
+
+    /// Positional arrays for object schemas are left unchanged: required keys do not define positional order.
+    #[test]
+    fn xml_tool_arguments_leave_positional_arrays_unchanged() {
+        let schema = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "move",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "point": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } } }
+                }
+            }
+        }]);
+        let tools: Vec<Json> = serde_json::from_str(&schema.to_string()).unwrap();
+        let text = "<tool_call>\n<function=move>\n<parameter=point>\n[0.5, 1.5]\n</parameter>\n</function>\n</tool_call>";
+        let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+        let args: Json = serde_json::from_str(&done[0].1).unwrap();
+        assert_eq!(args.get("point").dump(), "[0.5, 1.5]");
+        assert_eq!(Template::Xml.partial_calls(text, &tools), done);
+    }
+
+    /// String-encoded numbers are repaired for number parameters, and arrays declared by the schema stay arrays.
+    #[test]
+    fn xml_tool_arguments_repair_numbers_and_keep_declared_arrays() {
+        let schema = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "key",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "count": { "type": "integer" },
+                        "chord": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            }
+        }]);
+        let tools: Vec<Json> = serde_json::from_str(&schema.to_string()).unwrap();
+        let text = "<tool_call>\n<function=key>\n<parameter=count>\n\"3\"\n</parameter>\n<parameter=chord>\n[\"Ctrl\", \"L\"]\n</parameter>\n</function>\n</tool_call>";
+        let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+        let args: Json = serde_json::from_str(&done[0].1).unwrap();
+        assert_eq!(args.get("count").dump(), "3");
+        let chord = args.get("chord");
+        assert!(matches!(chord, Json::Arr(a) if a.len() == 2));
+        assert_eq!(Template::Xml.partial_calls(text, &tools), done);
     }
 
     #[test]
