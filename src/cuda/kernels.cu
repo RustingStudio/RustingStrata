@@ -8898,8 +8898,8 @@ DEF_FA(64) DEF_FA(128) DEF_FA(256)
 // in depth instead of sweeping the tile range. The structure is attn_decode_t's sel consumption (cell-list loads
 // through ldkv, per-lane slices, warp-summed scores, online softmax in chunks of C cells) with attn_prefill_t's
 // geometry: each block is one KV head, all G = nh / nkv query heads of it. hd = 256 (PER = 8: 32 lanes x 8 dims).
-// K/V are dequantized by ldkv exactly as attn_decode_t does (q8 or f16; the rotated turbo layouts would need Q and
-// the output rotated, and the HIP backend does not offer them).
+// K/V are dequantized by ldkv exactly as attn_decode_t does; turbo modes rotate Q once into shared memory before
+// the dot products and inverse-rotate the merged output once before the gate, as attn_decode_t's epilogue does.
 template <int G>
 __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16* kc, const u16* vc, const float* qg,
                                                       float* out, const int* step, int nh, int nkv, float scale,
@@ -8920,6 +8920,20 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
     for (int i = tid; i < G * hd; i += 128) sq[i] = q[(size_t)qi * nh * hd + kvh * G * hd + i];
     if (tid < G) { sm[tid] = -INFINITY; sl[tid] = 0.0f; }
     __syncthreads();
+#if TURBO(K_MODE)
+    // Rotate Q into the stored K domain once, as attn_decode_t does: warp 0 walks every head and 128-value group.
+    if (w == 0) {
+        for (int i = 0; i < G; i++) {
+            for (int gg = 0; gg < hd / 128; gg++) {
+                int base = i * hd + gg * 128 + 4 * lane;
+                float4 v = make_float4(sq[base], sq[base+1], sq[base+2], sq[base+3]);
+                tq_wht4(v, lane, false);
+                sq[base]=v.x; sq[base+1]=v.y; sq[base+2]=v.z; sq[base+3]=v.w;
+            }
+        }
+    }
+    __syncthreads();
+#endif
     float acc[G][PER];
     for (int i = 0; i < G; i++)
         for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
@@ -8982,11 +8996,31 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
         for (int d = 0; d < PER; d++) sacc[w * hd + lane * PER + d] = acc[i][d];
         __syncthreads();
         float inv = sl[i] > 0.0f ? 1.0f / sl[i] : 0.0f;
+#if TURBO(V_MODE)
+        // Inverse-rotate the merged output once per 128-value group before the gate, as attn_decode_t's epilogue does.
+        for (int x = tid; x < hd; x += 128)
+            sq[x] = (sacc[x] + sacc[hd + x] + sacc[2 * hd + x] + sacc[3 * hd + x]) * inv;
+        __syncthreads();
+        if (w == 0) {
+            for (int gg = 0; gg < hd / 128; gg++) {
+                int base = gg * 128 + 4 * lane;
+                float4 v = make_float4(sq[base], sq[base+1], sq[base+2], sq[base+3]);
+                tq_wht4(v, lane, true);
+                sq[base]=v.x; sq[base+1]=v.y; sq[base+2]=v.z; sq[base+3]=v.w;
+            }
+        }
+        __syncthreads();
+        for (int x = tid; x < hd; x += 128) {
+            float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + i) * 2 * hd + hd + x]) : 1.0f;
+            out[(size_t)qi * nh * hd + (kvh * G + i) * hd + x] = sq[x] * gate;
+        }
+#else
         for (int x = tid; x < hd; x += 128) {
             float o = sacc[x] + sacc[hd + x] + sacc[2 * hd + x] + sacc[3 * hd + x];
             float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + i) * 2 * hd + hd + x]) : 1.0f;
             out[(size_t)qi * nh * hd + (kvh * G + i) * hd + x] = o * inv * gate;
         }
+#endif
         __syncthreads();
     }
 }
