@@ -108,7 +108,8 @@ impl MuseConfig {
     fn validate_shapes(&self, g: &Gguf) -> Result<()> {
         let check = |name: &str, dims: &[u64]| -> Result<()> {
             let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
-            ensure!(t.dims == dims, "{name}: expected {dims:?}, got {:?}", t.dims);
+            let got = crate::gguf::logical_dims(&t.dims);
+            ensure!(got == dims, "{name}: expected {dims:?}, got {:?}", t.dims);
             Ok(())
         };
         let (n, v, f, d) = (self.n_embd as u64, self.n_vocab as u64, self.n_ff as u64, self.head_dim as u64);
@@ -527,6 +528,25 @@ fn greedy_accepted_prefix(draft: &[u32], logits: &[Vec<f32>], eos: &[u32]) -> (V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_unit_dims_match_but_real_mismatches_fail() {
+        use crate::gguf::logical_dims;
+        // PyTorch-style 4-D storage of a matrix and a vector.
+        assert_eq!(logical_dims(&[6656, 202048, 1, 1]), &[6656, 202048]);
+        assert_eq!(logical_dims(&[6656, 1, 1, 1]), &[6656]);
+        assert_eq!(logical_dims(&[6656, 202048]), &[6656, 202048]);
+        assert_eq!(logical_dims(&[1, 1, 1, 1]), &[1]);
+        // A real extra dimension is kept, so a mismatch is still detected.
+        assert_eq!(logical_dims(&[6656, 202048, 2, 1]), &[6656, 202048, 2]);
+        assert_ne!(logical_dims(&[6656, 202047, 1, 1]), &[6656, 202048][..]);
+        assert_ne!(logical_dims(&[6656, 2, 1, 1]), &[6656][..]);
+        // GPU upload treats padded matrices as matrices, but not 3-D expert tensors.
+        assert!(crate::gguf::is_matrix(&[6656, 4096, 1, 1]));
+        assert!(crate::gguf::is_matrix(&[6656, 1]));
+        assert!(!crate::gguf::is_matrix(&[6656, 1, 1, 1]));
+        assert!(!crate::gguf::is_matrix(&[256, 512, 8]));
+    }
 
     #[test]
     fn rejected_draft_keeps_the_window_at_the_trim_boundary() {
