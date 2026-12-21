@@ -6936,6 +6936,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         Runner::Gpu(g) => g.cvec_info(),
                         Runner::Cpu(m, _) => m.cvec_info(),
                         Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                        Runner::KazeT(_) => None,
                     }).map(|mut v| {
                         v["enabled"] = json!(s.cvec_on.load(Relaxed));
                         v
@@ -6965,6 +6966,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
                 Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                Runner::KazeT(_) => None,
             })
             .map(|mut v| {
                 v["enabled"] = json!(s.cvec_on.load(Relaxed));
@@ -6980,6 +6982,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
                 Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                Runner::KazeT(_) => None,
             }) else {
                 return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
             };
@@ -7016,6 +7019,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Some(b) => { s.cvec_on.store(b, Relaxed); b }
                     None => !s.cvec_on.fetch_xor(true, std::sync::atomic::Ordering::AcqRel),
                 },
+                Runner::KazeT(_) => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
             };
             meta["enabled"] = json!(on);
             if matches!(l.r, Runner::Slot(_)) {
