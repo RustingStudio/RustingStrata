@@ -58,6 +58,28 @@ impl KvBuf {
         }
     }
 
+    pub fn reserve_exact(&mut self, additional: usize) {
+        match self {
+            Self::F32(v) => v.reserve_exact(additional),
+            Self::F16(v) => v.reserve_exact(additional),
+        }
+    }
+
+    pub fn write_slice_f32(&mut self, offset: usize, row: &[f32]) {
+        match self {
+            Self::F32(v) => v[offset..offset + row.len()].copy_from_slice(row),
+            Self::F16(v) => {
+                for (dst, &x) in v[offset..offset + row.len()].iter_mut().zip(row) {
+                    *dst = half::f16::from_f32(x);
+                }
+            }
+        }
+    }
+
+    pub fn write_row(&mut self, pos: usize, row: &[f32], window: usize) {
+        super::swa::write_row(self, pos, row, window);
+    }
+
     pub fn resize_zero(&mut self, new_len: usize) {
         match self {
             Self::F32(v) => v.resize(new_len, 0.0),

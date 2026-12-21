@@ -102,14 +102,15 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
 }
 
 mod cpu_kv;
+mod swa;
 pub use cpu_kv::{CpuKvPrecision, KvBuf};
 
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
-    /// k, v: pos x n_head_kv x head_dim; ik: one rotated QSA key per full block
+    /// k, v: ring-buffered for local attention; ik: one rotated QSA key per full block
     /// followed by the running mean contribution of any incomplete block.
-    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32> },
+    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32>, window: usize },
 }
 
 pub struct State {
@@ -134,8 +135,8 @@ impl State {
     /// CPU state with explicit K/V cache precision (`F16` or `F32`).
     pub fn new_with_kv(c: &ModelConfig, kv_precision: CpuKvPrecision) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
-        let layers = c.layers.iter()
-            .map(|k| match k {
+        let layers = c.layers.iter().enumerate()
+            .map(|(il, k)| match k {
                 LayerKind::Delta => LayerState::Recurrent {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
@@ -144,6 +145,7 @@ impl State {
                     k: KvBuf::new(kv_precision),
                     v: KvBuf::new(kv_precision),
                     ik: Vec::new(),
+                    window: if c.swa.get(il).copied().unwrap_or(false) { c.n_swa } else { 0 },
                 },
             })
             .collect();
@@ -179,7 +181,7 @@ pub struct Mtp { pub kv: LayerState, pub pos: usize }
 impl Default for Mtp {
     fn default() -> Mtp {
         Mtp {
-            kv: LayerState::Attn { k: KvBuf::new(CpuKvPrecision::F32), v: KvBuf::new(CpuKvPrecision::F32), ik: Vec::new() },
+            kv: LayerState::Attn { k: KvBuf::new(CpuKvPrecision::F32), v: KvBuf::new(CpuKvPrecision::F32), ik: Vec::new(), window: 0 },
             pos: 0,
         }
     }
@@ -326,14 +328,15 @@ impl<'a> Model<'a> {
                 let out = self.deltanet_mix_batch(il, &qkv, &z, &beta, &alpha, conv, s);
                 self.mm(&self.t(il, "ssm_out.weight"), &out, &OnceCell::new())
             }
-            LayerState::Attn { k, v, ik } => {
+            LayerState::Attn { k, v, ik, window } => {
+                let window = *window;
                 let sel = self.qsa_batch(il, hs, ik, pos, rope, &qh);
                 let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
                 let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
                 let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
                 let mut out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
-                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
+                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, window, &cells, pos + t, rope[t])
                 }).collect();
                 if self.cfg.arch == "minicpm5_moe" {
                     for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
@@ -851,7 +854,7 @@ impl<'a> Model<'a> {
             ops::rms_norm(&branch, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
             let attn_out = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s: dstate } => self.deltanet(il, &h, conv, dstate),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, kv_pos, rope_pos),
+                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, kv_pos, rope_pos),
             };
             Self::mhc_merge(&mut r, &attn_out, &post, &mix, s);
             let (branch_f, post_f, mix_f) = self.mhc_route(il, "mhc_ffn", &r, s);
@@ -949,7 +952,7 @@ impl<'a> Model<'a> {
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
             let mix = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, st.pos, rope_pos),
+                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, st.pos, rope_pos),
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
@@ -1179,7 +1182,7 @@ impl<'a> Model<'a> {
         ops::rms_norm(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
         let mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-            LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
+            LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, pos, rope_pos),
         };
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
         ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
@@ -1262,8 +1265,8 @@ impl<'a> Model<'a> {
         let proj = self.t(il, "nextn.eh_proj.weight");
         let mut r = self.project_streams(&proj, &e, &hn);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
-        let LayerState::Attn { k, v, ik } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
-        Self::hc_write(&mut r, &self.attention(il, &h, k, v, ik, ms.pos, [ms.pos as i32; 4]), &inj);
+        let LayerState::Attn { k, v, ik, window } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
+        Self::hc_write(&mut r, &self.attention(il, &h, k, v, *window, ik, ms.pos, [ms.pos as i32; 4]), &inj);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
         Self::hc_write(&mut r, &self.moe(il, &h), &inj);
         ms.pos += 1;
@@ -1542,7 +1545,7 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
@@ -1550,7 +1553,7 @@ impl<'a> Model<'a> {
         let qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
-        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
+        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, window, &cells, pos, rope_pos);
         if self.cfg.arch == "minicpm5_moe" {
             for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
         }
@@ -1565,7 +1568,7 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1586,8 +1589,8 @@ impl<'a> Model<'a> {
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
             if use_rope { self.rope(kh, pos, rope_pos); }
         }
-        kc.push_f32(&k);
-        vc.push_f32(v);
+        kc.write_row(pos, &k, window);
+        vc.write_row(pos, v, window);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
@@ -1597,7 +1600,7 @@ impl<'a> Model<'a> {
             out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
                 let start = group * 4 * hd;
                 ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, keys, values, cells.len(), scale,
-                    |i| (cells[i] * nkv + group / 2) * hd, ops::softmax);
+                    |i| (swa::ring_slot(cells[i], window) * nkv + group / 2) * hd, ops::softmax);
             });
         } else {
             let mut sc = vec![0f32; cells.len()];
@@ -1605,12 +1608,12 @@ impl<'a> Model<'a> {
                 let g = i / (nh / nkv);
                 let qh = &q[i * hd..(i + 1) * hd];
                 for (&t, score) in cells.iter().zip(sc.iter_mut()) {
-                    *score = kc.dot_slice((t * nkv + g) * hd, qh) * scale;
+                    *score = kc.dot_slice((swa::ring_slot(t, window) * nkv + g) * hd, qh) * scale;
                 }
                 ops::softmax_sink(&mut sc, sinks.get(i).copied());
                 let oh = &mut out[i * hd..(i + 1) * hd];
                 for (&t, p) in cells.iter().zip(&sc) {
-                    vc.axpy_slice((t * nkv + g) * hd, *p, oh);
+                    vc.axpy_slice((swa::ring_slot(t, window) * nkv + g) * hd, *p, oh);
                 }
             }
         }
@@ -2864,5 +2867,149 @@ mod tests {
         assert_eq!(off_logits, base_logits, "cvec=off must match baseline exactly");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpu_swa_ring_matches_unbounded_reference_f32_and_f16() {
+        let p = std::env::temp_dir().join(format!("strata-cpu-swa-ring-{}.gguf", std::process::id()));
+        // 2-layer Qwen3 with mixed local SWA (layer 0, W=4) and full attention (layer 1).
+        let w = 4usize;
+        {
+            let s = |b: &mut Vec<u8>, v: &str| { b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes()); };
+            let (mut kv, mut n_kv) = (Vec::new(), 0u64);
+            let mut put = |k: &str, t: u32, payload: &[u8]| { s(&mut kv, k); kv.extend(t.to_le_bytes()); kv.extend(payload); n_kv += 1; };
+            let mut arch = Vec::new(); s(&mut arch, "qwen3");
+            put("general.architecture", 8, &arch);
+            for (k, v) in [("block_count", 2u32), ("embedding_length", 16), ("attention.head_count", 2),
+                ("attention.head_count_kv", 1), ("attention.key_length", 8), ("feed_forward_length", 16),
+                ("context_length", 64), ("attention.sliding_window", w as u32)] {
+                put(&format!("qwen3.{k}"), 4, &v.to_le_bytes());
+            }
+            put("qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+            put("qwen3.rope.freq_base", 6, &10000.0f32.to_le_bytes());
+            let mut pat = 7u32.to_le_bytes().to_vec();
+            pat.extend(2u64.to_le_bytes());
+            pat.extend([1u8, 0u8]);
+            put("qwen3.attention.sliding_window_pattern", 9, &pat);
+            let mut tensors: Vec<(String, Vec<u64>)> = vec![
+                ("token_embd.weight".into(), vec![16, 32]), ("output_norm.weight".into(), vec![16]), ("output.weight".into(), vec![16, 32]),
+            ];
+            for il in 0..2 {
+                for (suf, dims) in [
+                    ("attn_norm", vec![16]), ("ffn_norm", vec![16]), ("attn_q_norm", vec![8]), ("attn_k_norm", vec![8]),
+                    ("attn_q", vec![16, 16]), ("attn_k", vec![16, 8]), ("attn_v", vec![16, 8]), ("attn_output", vec![16, 16]),
+                    ("ffn_gate", vec![16, 16]), ("ffn_up", vec![16, 16]), ("ffn_down", vec![16, 16]),
+                ] {
+                    tensors.push((format!("blk.{il}.{suf}.weight"), dims));
+                }
+            }
+            let mut g = b"GGUF".to_vec();
+            g.extend(3u32.to_le_bytes());
+            g.extend((tensors.len() as u64).to_le_bytes());
+            g.extend(n_kv.to_le_bytes());
+            g.extend(kv);
+            let (mut off, mut blobs, mut seed) = (0u64, Vec::new(), 17u32);
+            for (name, dims) in &tensors {
+                s(&mut g, name);
+                g.extend((dims.len() as u32).to_le_bytes());
+                for &d in dims { g.extend(d.to_le_bytes()); }
+                g.extend(0u32.to_le_bytes());
+                g.extend(off.to_le_bytes());
+                let n = dims.iter().product::<u64>() as usize;
+                let norm = name.ends_with("_norm.weight");
+                let mut blob = Vec::with_capacity(n * 4);
+                for _ in 0..n {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let v = if norm { 1.0f32 } else { (seed >> 8) as f32 / 134217728.0 - 0.0625 };
+                    blob.extend(v.to_le_bytes());
+                }
+                while blob.len() % 32 != 0 { blob.push(0); }
+                off += blob.len() as u64;
+                blobs.push(blob);
+            }
+            while g.len() % 32 != 0 { g.push(0); }
+            for b in blobs { g.extend(b); }
+            std::fs::write(&p, g).unwrap();
+        }
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert_eq!(m.cfg.n_layer, 2);
+        assert_eq!(m.cfg.swa, [true, false]);
+        assert_eq!(m.cfg.n_swa, w);
+        let row_elems = m.cfg.n_head_kv * m.cfg.head_dim;
+        // 14 tokens = 3*W + 2, crossing W-1 (3), W (4), W+1 (5), >2W (9), and repeated ring wraparound.
+        let tokens: Vec<u32> = (0..14).map(|i| (i * 5 + 1) % m.cfg.n_vocab as u32).collect();
+
+        let mut f32_unbounded_bytes = (0usize, 0usize);
+        let mut f16_bounded_bytes = (0usize, 0usize);
+        let mut last_f32 = Vec::new();
+        let mut last_f16 = Vec::new();
+        for prec in [CpuKvPrecision::F32, CpuKvPrecision::F16] {
+            let eb = prec.elem_bytes();
+            let mut bounded = State::new_with_kv(&m.cfg, prec);
+            // Identically masked unbounded reference: same `m.cfg.swa`/`n_swa`, but `window = 0` on all layers.
+            let mut unbounded = State::new_with_kv(&m.cfg, prec);
+            for l in &mut unbounded.layers {
+                if let LayerState::Attn { window, .. } = l { *window = 0; }
+            }
+
+            let mut last_step = Vec::new();
+            for (step_idx, &tok) in tokens.iter().enumerate() {
+                let got = m.step(&mut bounded, tok);
+                let want = m.step(&mut unbounded, tok);
+                assert_eq!(got, want, "bounded vs unbounded SWA mismatch at pos {step_idx} ({:?})", prec);
+                assert_eq!(bounded.pos, step_idx + 1);
+                assert_eq!(bounded.rope_pos, [(step_idx + 1) as i32; 4]);
+                for (il, l) in bounded.layers.iter().enumerate() {
+                    let LayerState::Attn { k, v, window, .. } = l else { unreachable!() };
+                    if il == 0 {
+                        assert_eq!(*window, w);
+                        let live = (step_idx + 1).min(w);
+                        assert_eq!(k.len(), live * row_elems);
+                        assert_eq!(v.len(), live * row_elems);
+                        assert!(k.allocated_bytes() <= w * row_elems * eb, "SWA K capacity exceeded window");
+                        assert!(v.allocated_bytes() <= w * row_elems * eb, "SWA V capacity exceeded window");
+                    } else {
+                        assert_eq!(*window, 0);
+                        assert_eq!(k.len(), (step_idx + 1) * row_elems);
+                        assert_eq!(v.len(), (step_idx + 1) * row_elems);
+                    }
+                }
+                last_step = got;
+            }
+            if prec == CpuKvPrecision::F32 {
+                f32_unbounded_bytes = (unbounded.kv_logical_bytes(), unbounded.kv_allocated_bytes());
+                last_f32 = last_step.clone();
+            } else {
+                f16_bounded_bytes = (bounded.kv_logical_bytes(), bounded.kv_allocated_bytes());
+                last_f16 = last_step.clone();
+            }
+
+            // Single chunk exceeding window (`tokens.len() = 14 > 3W`) must match incremental decode bit-for-bit.
+            let mut chunked = State::new_with_kv(&m.cfg, prec);
+            let got_chunk = m.prefill(&mut chunked, &tokens, &mut |_| {});
+            assert_eq!(got_chunk, last_step, "chunked prefill (>W) mismatch ({:?})", prec);
+            assert_eq!(chunked.pos, tokens.len());
+            assert_eq!(chunked.kv_logical_bytes(), bounded.kv_logical_bytes());
+
+            // Prefill-to-decode transition across wraparound: prefill 6 tokens (>W), then decode remaining 8.
+            let mut split = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut split, &tokens[..6], &mut |_| {});
+            let mut last_split = Vec::new();
+            for &tok in &tokens[6..] { last_split = m.step(&mut split, tok); }
+            assert_eq!(last_split, last_step, "prefill-to-decode mismatch ({:?})", prec);
+
+            // Reset clears storage and reproduces identical results on reuse.
+            bounded.reset(&m.cfg);
+            assert_eq!(bounded.kv_logical_bytes(), 0);
+            assert_eq!(m.prefill(&mut bounded, &tokens, &mut |_| {}), last_step);
+        }
+        let max_err = last_f32.iter().zip(&last_f16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!(
+            "qwen3-2L-swa (W={w}, T={}): unbounded F32 logical={}B alloc={}B | bounded F16 logical={}B alloc={}B | max |F16-F32|={max_err:.3e}",
+            tokens.len(), f32_unbounded_bytes.0, f32_unbounded_bytes.1, f16_bounded_bytes.0, f16_bounded_bytes.1
+        );
+        assert!(max_err < 2e-3, "F16 vs F32 SWA max logit diff {max_err}");
+        let _ = std::fs::remove_file(&p);
     }
 }
