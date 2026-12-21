@@ -3171,8 +3171,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let tok = Tokenizer::from_gguf(&g)?;
             let mut r = engine.runner(&m, &model)?;
             let mut results = Vec::with_capacity(pp.len());
-            for n in pp {
+            for (depth, n) in pp.into_iter().enumerate() {
                 let ids = prose(&tok, n)?;
+                // Match the model-specific benches. Keep first-use work out of the samples.
+                if depth == 0 {
+                    r.reset()?;
+                    r.prefill(&ids)?;
+                }
                 let (mut p, mut d) = (Vec::new(), Vec::new());
                 for _ in 0..reps {
                     r.reset()?;
