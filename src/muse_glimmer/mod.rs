@@ -463,8 +463,21 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
         let Some(rel) = text[i..].find(MESSAGE) else { break };
         let mpos = i + rel;
         let header = &text[i..mpos];
-        let Some(rp) = header.rfind(" to=") else { i = mpos + MESSAGE.len(); continue };
-        let recip_raw = header[rp + 4..].trim();
+        let recip = if let Some(rp) = header.rfind(" to=") {
+            &header[rp + 4..]
+        } else if let Some(rest) = header.trim_start().strip_prefix("to=") {
+            // The first header can start with to= and no leading space.
+            rest
+        } else {
+            // A header with no recipient (bare <|start|>assistant or assistant) is a final reply to the user,
+            // as in llama.cpp where " to=user" is optional.
+            let h = header.trim();
+            let h = h.strip_prefix(START).map_or(h, str::trim);
+            if !(h.is_empty() || h == "assistant") { i = mpos + MESSAGE.len(); continue }
+            // Only the last segment of a turn is the final reply; an earlier bare segment is reasoning.
+            if text[mpos + MESSAGE.len()..].contains(MESSAGE) { "self" } else { "user" }
+        };
+        let recip_raw = recip.trim();
         // Tolerate a stray retained <start|assistant prefix before the recipient.
         let recip = recip_raw.rsplit_once(START).map_or(recip_raw, |x| x.1);
         let recip = recip.strip_prefix("assistant").map_or(recip, str::trim);
@@ -788,5 +801,47 @@ mod tests {
         let p = parse_reply(raw, true);
         assert_eq!(p.calls.len(), 1);
         assert_eq!(p.calls[0].0, "write");
+    }
+
+    #[test]
+    fn parses_bare_assistant_final_reply_as_content() {
+        let raw = " to=self<|message|>plan<|eom|><|start|>assistant<|message|>Sliding window attention is local.<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "Sliding window attention is local."));
+        let raw = " to=self<|message|>plan<|eom|>assistant<|message|>hi<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "hi"));
+        let p = parse_reply("<|message|>hi<|eot|>", false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("", "hi"));
+        // A multi-turn reply can open with a bare <|message|> reasoning segment.
+        let raw = "<|message|>plan<|eom|><|start|>assistant<|message|>Mistral 7B uses it.<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "Mistral 7B uses it."));
+    }
+
+    #[test]
+    fn parses_unspaced_recipient_at_header_start() {
+        let raw = r#"to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>checking<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>
+<atem:invoke name="get_weather">
+<atem:parameter name="city">Denver</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|>"#;
+        let p = parse_reply(raw, true);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "checking"));
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].0, "get_weather");
+        assert_eq!(p.calls[0].1.dump(), r#"{"city": "Denver"}"#);
+    }
+
+    #[test]
+    fn keeps_existing_recipients_and_skips_unknown_bare_headers() {
+        let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>hi<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "hi"));
+        let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>note<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "note"));
+        let p = parse_reply("<|start|>user<|message|>not a reply<|eot|>", false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("", ""));
     }
 }
