@@ -1959,11 +1959,11 @@ fn calibration_fits(v: &serde_json::Value, gpu: &str) -> bool {
 /// caller skips names that are already present.
 /// OpenAI stream deltas for tool calls (issue 122): a call not sent yet goes out with its id and name, then the part
 /// of its arguments past what `sent` holds. Arguments that do not start with what was sent add nothing.
-fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>, i: impl std::fmt::Display) -> Vec<serde_json::Value> {
+fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>) -> Vec<serde_json::Value> {
     let mut v = Vec::new();
     for (k, (f, a)) in calls.iter().enumerate() {
         if k == sent.len() {
-            v.push(json!({"index": k, "id": format!("call_{i}_{k}"), "type": "function", "function": {"name": f, "arguments": ""}}));
+            v.push(json!({"index": k, "id": serve::call_id(), "type": "function", "function": {"name": f, "arguments": ""}}));
             sent.push(String::new());
         }
         if a.len() > sent[k].len() && a.starts_with(sent[k].as_str()) {
@@ -7211,7 +7211,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         }
                         if tools && !anth && let Some(at) = call_start(&hold.text)
                             && at <= hold.text.len() - hold.rest().len() {
-                            for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed, i) {
+                            for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed) {
                                 write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                                 last_stream_activity = Instant::now();
                             }
@@ -7294,7 +7294,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             s.stats.lock().unwrap().record(last);
             let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
                 let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-                    let mut c = json!({"id": format!("call_{i}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+                    let mut c = json!({"id": serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}});
                     if stream { c["index"] = k.into(); }
                     c
                 }).collect();
@@ -7345,7 +7345,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // If no call could be parsed, the held text still belongs in the reply.
                 finish_openai_text(&mut w, &chunk, &mut think, calls.is_none().then(|| hold.rest()))?;
                 if let Some(c) = &calls {
-                    for d in call_deltas(&c.1, &mut streamed, i) {
+                    for d in call_deltas(&c.1, &mut streamed) {
                         write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                     }
                 }
