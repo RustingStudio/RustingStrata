@@ -837,7 +837,7 @@ const act = (icon, label, title) => { const b = el('button', 'act' + (label ? ''
 // or `disabled` from code, call select.sync(); a change of the options is noticed without it.
 function drop(sel, row = o => esc(o.textContent)) {
   const box = el('div', 'drop'), btn = el('button', 'dropbtn'), list = el('div', 'droplist');
-  btn.type = 'button'; btn.setAttribute('aria-haspopup', 'listbox'); btn.setAttribute('aria-label', sel.getAttribute('aria-label'));
+  btn.type = 'button'; btn.setAttribute('aria-haspopup', 'listbox'); btn.setAttribute('aria-label', sel.getAttribute('aria-label') || sel.labels[0]?.textContent || '');
   list.setAttribute('role', 'listbox'); list.hidden = true;
   sel.hidden = true; sel.after(box); box.append(btn, list);
   const open = on => { list.hidden = !on; btn.setAttribute('aria-expanded', on); };
@@ -3010,6 +3010,7 @@ function selftest() {
       return !canCompact([], 0) && canCompact(p.slice(0, 1), 0) && !canCompact(p, 3) && !canCompact(p, 2) && canCompact(p, 1)
         && !canCompact([...p, { compact: true }, ...p], 2);
     }],
+    ['every menu has a name', () => [...document.querySelectorAll('.dropbtn')].every(b => !['', 'null'].includes(b.getAttribute('aria-label')))],
     ['load options', () => {
       const ids = ['emmproj', 'eple', 'ecache', 'emargin', 'eplerows'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
       try {

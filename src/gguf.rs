@@ -242,14 +242,11 @@ impl Gguf {
         }
         g.add_ple(path, ple)?;
         let defer = cfg!(target_os = "linux") && moe.defer_preload;
-        if let Some(t) = g.tensors.get(PLE_TENSOR) {
-            let (m, _) = &g.files[t.file];
-            if !m.2 && matches!(m.0, Bytes::File(_)) {
-                if defer {
-                    g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = Some((m.1.clone(), m.0.len()));
-                } else {
-                    g.ple_preload = preload_ple_page_cache(&m.1, m.0.len());
-                }
+        if let Some(m) = g.ple_file() {
+            if defer {
+                g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = Some((m.1.clone(), m.0.len()));
+            } else {
+                g.ple_preload = preload_ple_page_cache(&m.1, m.0.len());
             }
         }
         // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
@@ -286,6 +283,18 @@ impl Gguf {
             }
         }
         Ok(g)
+    }
+
+    /// The n-gram table's own mapped file, which `--ple-rows ram` reads into the page cache.
+    fn ple_file(&self) -> Option<&Map> {
+        let m = &self.files[self.tensors.get(PLE_TENSOR)?.file].0;
+        (!m.2 && matches!(m.0, Bytes::File(_))).then_some(m)
+    }
+
+    /// Whether `preload_ple_page_cache` reads the table in, also when `serve` starts that read only after the load.
+    pub fn preloads_ple(&self) -> bool {
+        self.ple_file().is_some_and(|m| preload_ple_should_start(preload_ple_enabled(), crate::weights::is_net_fs(&m.1),
+            crate::weights::mapped_bytes(), m.0.len() as u64, crate::weights::ram_budget().unwrap_or(0)))
     }
 
     /// Starts any background page-cache preloads that were deferred by `STRATA_PRELOAD_DEFER=1|2`.
@@ -1086,25 +1095,29 @@ thread_local! {
     static THREAD_PLE_PRELOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn preload_ple_enabled() -> bool {
+    std::env::var_os("STRATA_PRELOAD_PLE").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// `STRATA_PRELOAD_PLE=1`: opt-in sequential background read of a separate PLE shard into the evictable OS page cache
 /// (zero anonymous lock) only when the whole mapped model plus the PLE shard fit in the host RAM budget with 4 GiB
 /// to spare (otherwise PLE pages evict host-side experts from the page cache). Signalled to stop non-blockingly on drop.
 fn preload_ple_page_cache(path: &Path, len: usize) -> Option<PlePreload> {
-    let enabled = std::env::var_os("STRATA_PRELOAD_PLE").is_some_and(|v| !v.is_empty() && v != "0");
+    let enabled = preload_ple_enabled();
     if !enabled {
         return None;
     }
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("the PLE shard");
     let on_net_fs = crate::weights::is_net_fs(path);
     if on_net_fs {
-        crate::say!("STRATA_PRELOAD_PLE: {name} is on a network file system, skipped");
+        crate::say!("`--ple-rows ram`: {name} is on a network file system, not read in");
         return None;
     }
     let mapped = crate::weights::mapped_bytes();
     let budget = crate::weights::ram_budget().unwrap_or(0);
     if !preload_ple_should_start(enabled, on_net_fs, mapped, len as u64, budget) {
         crate::say!(
-            "STRATA_PRELOAD_PLE: {} MB model + {} MB of {name} do not fit in the {} MB RAM budget with 4 GB to spare, skipped",
+            "`--ple-rows ram`: {} MB model + {} MB of {name} do not fit in the {} MB RAM budget with 4 GB to spare, not read in",
             mapped >> 20, len >> 20, budget >> 20,
         );
         return None;
@@ -1125,11 +1138,11 @@ fn preload_ple_page_cache(path: &Path, len: usize) -> Option<PlePreload> {
     }) {
         Ok(th) => th,
         Err(e) => {
-            crate::say!("STRATA_PRELOAD_PLE: failed to spawn background reader for {name}: {e}");
+            crate::say!("`--ple-rows ram`: failed to spawn background reader for {name}: {e}");
             return None;
         }
     };
-    crate::say!("reading {} MB of {name} into the page cache in the background (STRATA_PRELOAD_PLE)", len >> 20);
+    crate::say!("reading {} MB of {name} into the page cache in the background (`--ple-rows ram`)", len >> 20);
     #[cfg(test)]
     THREAD_PLE_PRELOADS.with(|c| c.set(c.get() + 1));
     #[cfg(not(test))]
@@ -1514,7 +1527,7 @@ mod tests {
             let g = Gguf::open(&ple).unwrap();
             let p1 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
             assert_eq!(p1, p0, "STRATA_PRELOAD_PLE={off:?} must not start PLE preload");
-            assert!(g.ple_preload.is_none());
+            assert!(g.ple_preload.is_none() && !g.preloads_ple());
             drop(g);
         }
 
@@ -1530,6 +1543,7 @@ mod tests {
         assert_eq!((t1, r1, s1), (t0, r0, s0), "opt-in PLE preload must not call weights::preload");
         assert!(g.anon_spans().is_empty(), "opt-in PLE preload must stay file-backed (evictable page cache)");
         assert_eq!(p1 - p0, usize::from(g.ple_preload.is_some()), "spawn counter must match handle presence");
+        assert_eq!(g.preloads_ple(), g.ple_preload.is_some(), "preloads_ple must answer what the preload did");
         if let Some(p) = g.ple_preload.as_mut() {
             p.join();
             assert!(p.cancel.load(std::sync::atomic::Ordering::Relaxed));

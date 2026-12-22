@@ -979,7 +979,7 @@ impl Engine {
             e.graph = v["status_graph"].as_bool().context("status_graph must be true or false")?;
         }
         if !v["ple_rows"].is_null() {
-            // As `--ple-rows`; "" takes the server's own back (the flag, else the environment it started with).
+            // As `--ple-rows`; "" goes back to what the server started with: the `--router` section's, else the flag, else the environment.
             let r = v["ple_rows"].as_str().filter(|r| ["", "auto", "ram", "disk"].contains(r))
                 .context("ple_rows must be auto, ram, disk or \"\" (the server's own)")?;
             e.ple_rows = (!r.is_empty()).then(|| r.to_string());
@@ -4116,7 +4116,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                     // Where its rows are read: this load's `--ple-rows` (the page's, else its --router section's, else the
                     // command line's), else the variables the server started with.
-                    match engine.ple_rows.as_deref() {
+                    let own = target.route(&s.routed).and_then(|r| r.engine.ple_rows.as_deref());
+                    match engine.ple_rows.as_deref().or(own) {
                         Some(r) => set_ple_rows_env(r),
                         None => for (k, v) in &rows0 { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } },
                     }
