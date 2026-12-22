@@ -215,6 +215,7 @@ fn iq2xxs_prompt_path_matches_host() {
         std::env::set_var("STRATA_DS_BACKEND", bk);
         std::env::set_var("STRATA_NEMO_CHUNK", "1024");
         std::env::set_var("STRATA_NEMO_CPUMIN", "0");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
     }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_iq2xxs_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

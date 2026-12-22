@@ -272,7 +272,9 @@ The default keeps the original routing and activation behavior and skips unsuppo
 CUDA attention stays on the host by default.
 
 Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. Both favor prompt experts used
-more than four times when filling the GPU cache. During decode, resident experts use grouped
+more than four times when filling the GPU cache. A prompt chunk's experts run in one call instead of
+192 MB groups: the ones not in VRAM stream through three 64 MB slots, and each token's experts are
+summed in their order. During decode, resident experts use grouped
 matrix-vector products when their addresses fit the kernel. CUDA also enables expert fusion and
 keeps the recurrent state on the GPU when its weights fit. `STRATA_NEMO_NOGDP=1` keeps that state on
 the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
@@ -296,8 +298,7 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
   recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the
   output projection, with the state staying on the GPU. The attention of a chunk runs on the GPU while the context is
   within the indexer's `top_k` (2048 keys). Beyond that it uses the CPU unless fast mode offloads sparse attention. The router, the latent projection and the shared
-  expert go in one round trip. The routed experts run in one call, the ones not in VRAM streamed through three 64 MB
-  slots, and each token's slots are summed in their order whatever units the experts ran in; the staged ones
+  expert go in one round trip. The routed experts run in groups, the ones not in VRAM streamed up; the staged ones
   that get at most `STRATA_NEMO_CPUMIN` tokens in the chunk run on the CPU instead, at the same time, so their
   weights do not cross PCIe.
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no

@@ -1,10 +1,10 @@
-//! The routed experts of a NemoChonk prompt chunk (`relu2_chunk`) against the host: resident experts in units of at
+//! The routed experts of a NemoChonk prompt chunk (`relu2_stream`) against the host: resident experts in units of at
 //! most 8192 pairs, an expert with more split, staged ones streamed through the three staging slots (once more with
 //! the copies on RADV's transfer queue), F32, the model's MXFP4 and four common quantizations (Q8_0, Q4_0, Q4K,
 //! IQ2_XXS), and the refusal under a small shared-memory limit. Its own test binary: it opens the process-wide GPU path through the environment. The default backend is Vulkan;
 //! `NEMO_TEST_BACKEND=hip` runs the same tests on HIP.
 use rusting_strata::backend::Backend;
-use rusting_strata::deepseek::mat::{Mat, relu2_chunk};
+use rusting_strata::deepseek::mat::{Mat, relu2_stream};
 use rusting_strata::quant::{GgmlType, dequant_row};
 
 fn rand(n: usize, seed: &mut u64, scale: f32) -> Vec<f32> {
@@ -58,9 +58,9 @@ fn weights(ty: GgmlType, rows: usize, cols: usize, seed: &mut u64, scale: f32) -
     (bytes, f)
 }
 
-/// `relu2_chunk` on `ne` experts of type `ty` (the first `resident` with VRAM slots, the others staged) for `nt`
+/// `relu2_stream` on `ne` experts of type `ty` (the first `resident` with VRAM slots, the others staged) for `nt`
 /// tokens, token t's slot j going to expert `pick(t, j)`; returns the relative error against the host, None when
-/// `relu2_chunk` refuses the chunk.
+/// `relu2_stream` refuses the chunk.
 fn relu2_try(ty: GgmlType, (nf, nl): (usize, usize), ne: usize, resident: usize, nt: usize, k: usize, pick: impl Fn(usize, usize) -> usize + Sync) -> Option<f64> {
     let lim = 16.0f32;
     let mut s = 5;
@@ -77,7 +77,7 @@ fn relu2_try(ty: GgmlType, (nf, nl): (usize, usize), ne: usize, resident: usize,
     let mut pairs: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; ne];
     for t in 0..nt { for j in 0..k { pairs[pick(t, j)].push((t, j, wts[t * k + j])); } }
     let used: Vec<usize> = (0..ne).filter(|&e| !pairs[e].is_empty()).collect();
-    let got = relu2_chunk(&used.iter().map(|&e| ups[e]).collect::<Vec<_>>(), &used.iter().map(|&e| downs[e]).collect::<Vec<_>>(),
+    let got = relu2_stream(&used.iter().map(|&e| ups[e]).collect::<Vec<_>>(), &used.iter().map(|&e| downs[e]).collect::<Vec<_>>(),
                           &used.iter().map(|&e| pairs[e].clone()).collect::<Vec<_>>(), &x, k, lim)?;
     use rayon::prelude::*;
     let want: Vec<f32> = (0..nt).into_par_iter().flat_map_iter(|t| {
@@ -94,36 +94,36 @@ fn relu2_try(ty: GgmlType, (nf, nl): (usize, usize), ne: usize, resident: usize,
     }).collect();
     let (n, d) = got.iter().zip(&want).fold((0f64, 0f64), |(n, d), (a, b)| (n + ((a - b) as f64).powi(2), d + (*b as f64).powi(2)));
     let rel = (n / d).sqrt();
-    eprintln!("relu2_chunk {}: {} experts ({resident} resident), {} pairs, rel err {rel:e}", ty.name(), used.len(), nt * k);
+    eprintln!("relu2_stream {}: {} experts ({resident} resident), {} pairs, rel err {rel:e}", ty.name(), used.len(), nt * k);
     Some(rel)
 }
 
 /// `relu2_try` that must not be refused.
 fn relu2_rel(ty: GgmlType, shape: (usize, usize), ne: usize, resident: usize, nt: usize, k: usize, pick: impl Fn(usize, usize) -> usize + Sync) -> f64 {
-    relu2_try(ty, shape, ne, resident, nt, k, pick).expect("relu2_chunk refused the chunk")
+    relu2_try(ty, shape, ne, resident, nt, k, pick).expect("relu2_stream refused the chunk")
 }
 
 /// 320 F32 experts, 20 resident, 4000 tokens of 8: four resident and four staged experts a token, so the staged ones
 /// fill five slot groups and a slot is reused.
 #[test]
-fn relu2_chunk_streams_staged_experts() {
+fn relu2_stream_streams_staged_experts() {
     if !open() { return; }
     let resident = 20;
     let tq = if backend_name() == "vulkan" { rusting_strata::vulkan::Vk::new(0).is_ok_and(|v| v.beside_overlaps()) } else { true };
     eprintln!("backend {} copies beside the GEMMs: {tq}", backend_name());
     let rel = relu2_rel(GgmlType::F32, (512, 256), 320, resident, 4000, 8,
         |t, j| if j < 4 { (t * 7 + j * 5) % resident } else { resident + (t * 13 + j * 71) % (320 - resident) });
-    assert!(rel < 5e-3, "relu2_chunk rel err {rel:e}");
+    assert!(rel < 5e-3, "relu2_stream rel err {rel:e}");
 }
 
 /// The same with the copies on RADV's transfer queue (`RADV_EXPERIMENTAL=transfer_queue`), in a child process: the
 /// queue is chosen when the device opens. Where the driver offers no such queue the child runs the plain path.
 #[test]
-fn relu2_chunk_streams_staged_experts_on_the_transfer_queue() {
+fn relu2_stream_streams_staged_experts_on_the_transfer_queue() {
     if backend_name() != "vulkan" { return eprintln!("SKIP: RADV transfer-queue child test is Vulkan only"); }
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "relu2_chunk_streams_staged_experts", "--nocapture", "--test-threads=1"])
+        .args(["--exact", "relu2_stream_streams_staged_experts", "--nocapture", "--test-threads=1"])
         .env("RADV_EXPERIMENTAL", "transfer_queue").output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     eprintln!("{err}");
@@ -135,31 +135,31 @@ fn relu2_chunk_streams_staged_experts_on_the_transfer_queue() {
 /// Their grouped int8 GEMM (`gemmi_16`) needs 40 KB of shared memory: under a smaller `STRATA_VK_SMEM_LIMIT` the
 /// chunk must be refused (the experts then run on the CPU), not computed wrong.
 #[test]
-fn relu2_chunk_runs_quantized_experts() {
+fn relu2_stream_runs_quantized_experts() {
     if !open() { return; }
     let small = backend_name() == "vulkan" && std::env::var("STRATA_VK_SMEM_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|l| l < 40960);
     for ty in [GgmlType::MXFP4, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4K, GgmlType::IQ2XXS] {
         let got = relu2_try(ty, (512, 768), 64, 8, 1000, 4, |t, j| (t * 5 + j * 17) % 64);
-        if small { assert!(got.is_none(), "relu2_chunk {} ran with a shared-memory limit gemmi_16 does not fit", ty.name()); continue; }
-        let rel = got.expect("relu2_chunk refused the chunk");
-        assert!(rel < 2e-2, "relu2_chunk {} rel err {rel:e}", ty.name());
+        if small { assert!(got.is_none(), "relu2_stream {} ran with a shared-memory limit gemmi_16 does not fit", ty.name()); continue; }
+        let rel = got.expect("relu2_stream refused the chunk");
+        assert!(rel < 2e-2, "relu2_stream {} rel err {rel:e}", ty.name());
     }
 }
 
 /// IQ2_XXS experts with more than 8192 pairs in the call (120 experts, 8 resident, 1200 tokens of 8), so the pairs
 /// span two units whose down rows are summed in slot order.
 #[test]
-fn relu2_chunk_iq2xxs_multi_unit() {
+fn relu2_stream_iq2xxs_multi_unit() {
     if !open() { return; }
     let rel = relu2_rel(GgmlType::IQ2XXS, (512, 768), 120, 8, 1200, 8, |t, j| (t * 5 + j * 17) % 120);
-    assert!(rel < 2e-2, "relu2_chunk IQ2_XXS multi-unit rel err {rel:e}");
+    assert!(rel < 2e-2, "relu2_stream IQ2_XXS multi-unit rel err {rel:e}");
 }
 
 /// Two experts used by all 9000 tokens, more than the 8192 pairs of a unit: each is split into runs, the resident one
 /// and the staged one.
 #[test]
-fn relu2_chunk_splits_an_expert_past_8192_uses() {
+fn relu2_stream_splits_an_expert_past_8192_uses() {
     if !open() { return; }
     let rel = relu2_rel(GgmlType::F32, (64, 64), 2, 1, 9000, 2, |_, j| j);
-    assert!(rel < 5e-3, "relu2_chunk rel err {rel:e}");
+    assert!(rel < 5e-3, "relu2_stream rel err {rel:e}");
 }

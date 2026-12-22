@@ -1076,9 +1076,9 @@ impl<'a> NemoModel<'a> {
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
     }
 
-    /// The routed experts of a prompt chunk on the GPU: every expert in VRAM or streamed up (`staged`), all in one
-    /// `relu2_chunk` call that streams the staged ones through its slots; if the GPU cannot take them they run on the
-    /// CPU, as do the staged ones with at most `STRATA_NEMO_CPUMIN` uses.
+    /// The routed experts of a prompt chunk on the GPU: every expert in VRAM or streamed up (`staged`), in groups that
+    /// bound the temporary VRAM, each group one `relu2_chunk` call; a group the GPU cannot take runs on the CPU. Fast
+    /// mode runs all of them in one `relu2_stream` call.
     /// Returns the weighted sums of the experts' down rows per token, and the shared expert's down rows (`shared`
     /// when the device path already produced them, else computed from `sh_act`).
     #[allow(clippy::too_many_arguments)]
@@ -1126,13 +1126,14 @@ impl<'a> NemoModel<'a> {
             let line: Vec<String> = (0..NB).map(|i| format!("{}: {} ({:.1}%)", names[i], cnt[i], if tot > 0 { 100.0 * bts[i] as f64 / tot as f64 } else { 0.0 })).collect();
             eprintln!("CHUNK HIST staged experts {} ({} MiB): {}", cnt.iter().sum::<usize>(), tot >> 20, line.join("  "));
         }
-        // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU call.
+        // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU groups.
         let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::deepseek::mat::dev::STAGED);
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
-        // `relu2_chunk` streams the staged experts through its slots, so it takes all of them in one call. The exact IQ
-        // rows and the CPU keep groups that bound the temporary VRAM.
-        let budget = if self.device_moe { usize::MAX } else { 192usize << 20 };
+        // Fast mode takes every expert in one call: `relu2_stream` moves the staged ones through its slots. The default
+        // runs groups that bound the temporary VRAM, and its sums depend on that split.
+        let one_call = speed && nt > 1;
+        let budget = if one_call { usize::MAX } else { 192usize << 20 };
         // Match the AVX2 Q8_K dots. Keep the CPU activation and combine, including
         // the original order of small staged experts at the end of the sum.
         use crate::quant::GgmlType::{IQ1S, IQ2S, IQ2XS, IQ2XXS};
@@ -1157,7 +1158,8 @@ impl<'a> NemoModel<'a> {
                 let t_r2 = std::time::Instant::now();
                 let got = if self.device_moe {
                     let pairs: Vec<Vec<_>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
-                    crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
+                    let run = if one_call { crate::deepseek::mat::relu2_stream } else { crate::deepseek::mat::relu2_chunk };
+                    run(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
                 } else { None };
                 let iq_rows = || {
                     let dev = crate::deepseek::mat::dev::get()?;
@@ -1228,7 +1230,7 @@ impl<'a> NemoModel<'a> {
             r
         };
         let t_join = std::time::Instant::now();
-        // The GPU call stays on this thread (its staging memcpy is the bottleneck and ran 10% slower on a pool worker);
+        // The GPU loop stays on this thread (its staging memcpy is the bottleneck and ran 10% slower on a pool worker);
         // the CPU experts run on the pool from a helper thread.
         let (mut sums, cpu_outs) = std::thread::scope(|sc| {
             let h = sc.spawn(cpu_outs);
@@ -1236,7 +1238,7 @@ impl<'a> NemoModel<'a> {
             (sums, h.join().expect("nemochonk: CPU experts"))
         });
         JOIN_NS.fetch_add(t_join.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        // The CPU experts' contributions are added after the GPU call.
+        // The CPU experts' contributions are added after the GPU groups.
         for (x, dy) in cpu_exs.iter().zip(&cpu_outs) {
             for (&(t, kk), d) in x.1.iter().zip(dy.chunks_exact(nl)) {
                 let w = sels[t][kk].1;
