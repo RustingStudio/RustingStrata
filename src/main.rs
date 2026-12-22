@@ -827,8 +827,11 @@ impl Engine {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
-            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
+        // NemoChonk drafts only when `--mtp` asks for it, on the CPU too.
+        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+        let looks = if arch == rusting_strata::nemochonk::ARCH { self.mtp.is_some_and(|n| n > 0) && !has_nextn_block(&g) }
+            else { self.gpu && self.mtp != Some(0) && !model_has_mtp(&g, false) && !arch.is_empty() && !rusting_strata::config::OWN_ARCHS.contains(&arch) };
+        if looks && self.aux_model_path().is_none()
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -1411,6 +1414,11 @@ impl Engine {
     fn ple_rows(&self) -> Option<PleRows> {
         self.ple_rows.as_deref().map(|r| match r { "ram" => PleRows::Ram, "disk" => PleRows::Disk, _ => PleRows::Auto })
     }
+    /// The file NemoChonk takes its MTP head from: the `--mtp-model` file (`open_model` sets it to the head next to a
+    /// model without one), else the main file when `--mtp` asks for drafts and the file holds the head.
+    fn nemo_head<'a>(&self, g: &'a Gguf, aux: &'a Option<Gguf>) -> Option<&'a Gguf> {
+        aux.as_ref().or_else(|| (self.mtp.is_some_and(|n| n > 0) && has_nextn_block(g)).then_some(g))
+    }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -1459,10 +1467,12 @@ impl Engine {
             }
             return;
         }
-        // NemoChonk drafts one token a step with the MTP head file of `--mtp-model`.
+        // NemoChonk drafts one token a step with the MTP head of `--mtp-model`, or of the main file with `--mtp`.
         if arch == rusting_strata::nemochonk::ARCH {
             if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
-            if self.mtp_model.is_none() && self.mtp.is_some_and(|n| n > 0) { say!("warning: '{arch}' drafts only with --mtp-model: --mtp is ignored without it"); }
+            if self.mtp_model.is_none() && self.mtp.is_some_and(|n| n > 0) && !has_nextn_block(g) {
+                say!("warning: '{arch}' drafts only with an MTP head: there is none in the file or next to it, so --mtp is ignored");
+            }
             if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with the MTP head: --draft-model and --spec-type are ignored"); }
             return;
         }
@@ -3308,7 +3318,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 let aux_g = open_mtp_gguf(engine.aux_model_path())?;
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), aux_g.as_ref());
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), engine.nemo_head(&g, &aux_g));
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -3878,7 +3888,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
                 let aux_g = open_mtp_gguf(engine.aux_model_path())?;
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, aux_g.as_ref());
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, engine.nemo_head(&g, &aux_g));
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -5185,6 +5195,9 @@ fn model_has_mtp(g: &Gguf, aux: bool) -> bool {
     let nextn = g.get(&format!("{arch}.nextn_predict_layers")).ok().and_then(|v| v.as_u64()).unwrap_or(0);
     nextn > 0 || g.meta.keys().any(|k| k.starts_with("dflash.") || k.starts_with("eagle3."))
 }
+
+/// Whether the file itself holds the tensors of an MTP block; `nextn_predict_layers` alone does not say so.
+fn has_nextn_block(g: &Gguf) -> bool { g.tensors.keys().any(|k| k.ends_with(".nextn.eh_proj.weight")) }
 
 /// An MTP head GGUF (`Gguf::is_mtp_head`) next to `model` that fits its architecture and width: `mtp-<model file
 /// name>` first, else the only head in the folder. Several heads and none named for the model: none is taken.
@@ -6933,7 +6946,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref())?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, engine.nemo_head(&g, &aux_g))?,
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,

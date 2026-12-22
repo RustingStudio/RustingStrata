@@ -294,11 +294,12 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
 ```
 
 - Text only: there is no vision; a request with images is refused.
-- `--mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` drafts one token a step with the MTP head (an attention
-  layer and a MoE FFN of its own, llama.cpp PR 35052). The model checks the draft together with the token before it,
+- `--mtp 1` drafts with the MTP head in the main file (block `blk.40`). A file without one takes
+  `mtp-<model file name>` from its folder, or the only MTP head there; `--mtp-model PATH` names another head file and
+  wins over both. The head drafts one token a step (an attention layer and a MoE FFN of its own, llama.cpp PR 35052). The model checks the draft together with the token before it,
   so an accepted draft costs no step of its own; the sampled token is compared with the draft, so any sampler and
   grammar work. A rejected draft costs a second two-token pass. `timings` carry `draft_n` and `draft_n_accepted`. It is
-  off without the flag, and a plain decode token runs on the GPU streams (`dev.rs`), which the head's decode does not:
+  off without either flag, and a plain decode token runs on the GPU streams (`dev.rs`), which the head's decode does not:
   at a context under 2048 tokens it was slower than no head on Vulkan (15 against 20 tok/s at 58-67 % accepted), at
   about 3000 tokens faster (14 against 11.5 tok/s, 77 %). `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one
   at a time as well and prints the logits' relative error and argmax of both.
