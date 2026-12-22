@@ -310,7 +310,7 @@ struct Engine {
     /// NemoChonk Nano reads it too.
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
-    /// KV cache format: f32 (CPU default), f16 (GPU default), f32 (CPU only), or GPU quantized modes q8, q5, q4, q2,
+    /// KV cache format: f32 (CPU default), f16 (GPU default), or GPU quantized modes q8, q5, q4, q2,
     /// turbo4/3/2 (or a "K-V" pair like f16-q8).
     #[arg(long, default_value = "auto", value_parser = parse_kv_arg)]
     kv: String,
@@ -3619,7 +3619,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     model: &model,
                     ctx: engine.ctx,
                     chunk: engine.chunk(),
-                    kv: &engine.kv,
+                    kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
                     mtp: engine.mtp(),
                     tg,
                     reps,
@@ -4631,7 +4631,7 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         model,
         ctx: engine.ctx,
         chunk: 1,
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: 0,
         tg,
         reps,
@@ -4686,7 +4686,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         model,
         ctx: engine.ctx,
         chunk: 1,
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: $mtp,
         tg,
         reps,
@@ -4746,7 +4746,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
         ctx: engine.ctx,
         // The chunk bench_sample applied through STRATA_G4_CHUNK, not the old token-at-a-time placeholder.
         chunk: gemma_bench_chunk(std::env::var("STRATA_G4_CHUNK").ok().as_deref()),
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: 0,
         tg,
         reps,
@@ -4828,7 +4828,7 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         model,
         ctx: engine.ctx,
         chunk: 1,
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: 0,
         tg,
         reps,
@@ -4872,7 +4872,7 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
         model,
         ctx: engine.ctx,
         chunk,
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: 0,
         tg,
         reps,
@@ -5809,7 +5809,7 @@ fn serve_calib_settings(model: &Path, engine: &Engine, margins_mb: &[usize]) -> 
     let mut s = CalibSettings::new(model.to_path_buf());
     s.aux = engine.calib_aux();
     s.ctx = engine.ctx;
-    s.kv = engine.kv.clone();
+    s.kv = if engine.kv == "auto" { "f16".into() } else { engine.kv.clone() };
     s.extra = engine.calib_setup().args();
     s.backend = engine.backend.clone();
     s.device = engine.device.clone();
@@ -8321,7 +8321,7 @@ mod preset_tests {
             assert!(format!("{err:#}").contains("CPU KV cache supports f16 and f32 only"), "{bad}: {err:#}");
         }
 
-        // Explicit `--kv f32` on CPU fallback (`cpu_fallback = true`, `gpu = true`) still rejects unsupported GPU-only modes.
+        // Unsupported GPU-only modes are also rejected on CPU fallback.
         let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
             "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "nonexistent-gpu", "--kv", "q8",
         ]).unwrap().cmd else { panic!() };
