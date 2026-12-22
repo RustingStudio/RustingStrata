@@ -1041,7 +1041,7 @@ impl Engine {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
             r => r?,
         };
-        if self.kv == "auto" { self.kv = if bk.is_some() { "f16" } else { "f32" }.into(); }
+        let default_kv = if bk.is_some() { "f16" } else { "f32" };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
         let mut v = read_calibration(model, &path, true);
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
@@ -1099,7 +1099,7 @@ impl Engine {
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
             // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
-            let kv = match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
+            let kv = match effective_kv(if e.kv == "auto" { default_kv } else { &e.kv }, e.k.as_deref(), e.v.as_deref()) {
                 Ok((k, v)) if k == v => k,
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
@@ -3476,7 +3476,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     model: &model,
                     ctx: engine.ctx,
                     chunk: engine.chunk(),
-                    kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
+                    kv: if engine.kv == "auto" { if r.backend_name() == "cpu" { "f32" } else { "f16" } } else { &engine.kv },
                     mtp: engine.mtp(),
                     tg,
                     reps,
