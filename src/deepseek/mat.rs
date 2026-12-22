@@ -2096,15 +2096,27 @@ pub(crate) mod dev {
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on
         /// another GPU, or the chunk does not fit the scratch buffers.
-        pub fn rows_sets(&self, ms: &[(Mat, usize)], x: &[f32], n: usize) -> Option<Vec<f32>> {
+        pub fn rows_sets(&self, ms: &[(Mat, usize)], x: &[f32], n: usize, verify: bool) -> Option<Vec<f32>> {
             let (d, cols) = (self.part_of(&ms.first()?.0)?, ms[0].0.cols);
             if ms.iter().any(|(m, j)| self.part_of(m) != Some(d) || m.gpu == Some(STAGED) || m.cols != cols || (j + 1) * n * cols > x.len()) { return None; }
             let p = &self.parts[d];
-            if n <= 4 || x.len() > p.x.len() / 4 || ms.iter().map(|m| n * m.0.rows).sum::<usize>() > p.y.len() / 4 { return None; }
+            if (!verify && n <= 4) || x.len() > p.x.len() / 4 || ms.iter().map(|m| n * m.0.rows).sum::<usize>() > p.y.len() / 4 { return None; }
             p.be.put(x, &p.x, 0).ok()?;
             let mut yo = 0;
             for (m, j) in ms {
-                p.be.gemm_dense(self.tensor(m.gpu?), n, p.x.addr() + (4 * j * n * cols) as u64, cols, p.y.addr() + 4 * yo as u64, m.rows, 0).ok()?;
+                let w = self.tensor(m.gpu?);
+                let src = p.x.addr() + (4 * j * n * cols) as u64;
+                let dst = p.y.addr() + 4 * yo as u64;
+                if verify {
+                    // Preserve decode arithmetic across speculative widths, including
+                    // backends whose multi-vector kernel accepts at most four rows.
+                    for t in (0..n).step_by(4) {
+                        p.be.gemvn(w, src + (4 * t * cols) as u64, cols,
+                            dst + (4 * t * m.rows) as u64, m.rows, (n - t).min(4)).ok()?;
+                    }
+                } else {
+                    p.be.gemm_dense(w, n, src, cols, dst, m.rows, 0).ok()?;
+                }
                 yo += n * m.rows;
             }
             trip();
@@ -2633,7 +2645,7 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
 /// `matvec_rows` of several matrices on one chunk of `n` tokens: matrix i reads input set `ms[i].1` of `x` (set after
 /// set, a row a token). Outputs concatenated. On the GPU the sets go up once and the outputs come back in one copy.
 pub fn matvec_rows_sets(ms: &[(Mat, usize)], x: &[f32], n: usize) -> Vec<f32> {
-    if let Some(y) = dev::get().filter(|_| ms.iter().all(|m| m.0.gpu.is_some())).and_then(|d| d.lock().unwrap().rows_sets(ms, x, n)) { return y; }
+    if let Some(y) = dev::get().filter(|_| ms.iter().all(|m| m.0.gpu.is_some())).and_then(|d| d.lock().unwrap().rows_sets(ms, x, n, false)) { return y; }
     let w = n * ms[0].0.cols;
     ms.iter().flat_map(|(m, j)| matvec_rows(m, &x[j * w..(j + 1) * w].chunks_exact(m.cols).collect::<Vec<_>>())).collect()
 }
