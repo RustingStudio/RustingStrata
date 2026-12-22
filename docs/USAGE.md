@@ -638,6 +638,9 @@ checkpoints.
   a parked conversation last. `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
 - The checkpoints of a slot go with the K/V rows they name: when the slot is reset, when a parked conversation is
   taken back, and when a K/V window starts. Those past the position a request starts from go with it.
+- Under `--parallel`, a request goes to the slot whose state it continues the furthest, a checkpoint included, so a
+  rewritten or compacted request lands on its conversation's slot. Checkpoints are taken at chunk boundaries: a
+  `--checkpoint-min-step` below `--chunk` gives one every chunk.
 - Not with `--rpc`, a K/V window, image prompts, or a model split over two devices under `--parallel 1` (that
   pipelined prefill takes none). Not saved to disk (`--prompt-cache`, slot files) yet.
 

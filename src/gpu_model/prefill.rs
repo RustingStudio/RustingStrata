@@ -2081,6 +2081,35 @@ mod tests {
         assert_eq!(*gm.slot_pos(2), p2.len() + 1);
     }
 
+    /// A prompt that keeps only an earlier part of a conversation goes to the slot holding that conversation's
+    /// context checkpoints (`--ctx-checkpoints` on); with them off a slot counts its saved state only, and the
+    /// choice is exactly what it was.
+    #[test]
+    fn slot_match_counts_checkpoints_only_when_on() {
+        let path = write_tiny_qwen3_gguf("slot_match");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 5).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        // Slot 1: a checkpoint after 40 of these tokens. Slot 2: a saved state after 60 that `ids` extend.
+        gm.use_slot(1);
+        gm.checkpoints.push(super::super::Checkpoint { ids: ids[..40].to_vec(), owner: 7, sys: false, parts: vec![] });
+        gm.use_slot(2);
+        (gm.saved_ids, gm.saved_owner) = (ids[..60].to_vec(), 7);
+        gm.use_slot(0);
+        assert_eq!((gm.slot_match(1, &ids, 50, 7), gm.slot_match(0, &ids, 50, 7)), (0, 0), "off: a checkpoint must not count");
+        assert_eq!(gm.slot_match(2, &ids, 60, 7), 60, "off: the saved state counts, as before");
+        assert_eq!(gm.slot_match(2, &ids, 50, 7), 0, "off: a saved state the prompt does not extend counts for nothing");
+        gm.ck_max = 8;
+        assert_eq!(gm.slot_match(1, &ids, 50, 7), 40, "on: the checkpoint the prompt continues");
+        assert_eq!(gm.slot_match(1, &ids, 50, 8), 0, "another owner's checkpoint counts for nothing");
+        assert_eq!(gm.slot_match(1, &ids, 30, 7), 0, "a checkpoint past keep counts for nothing");
+        assert_eq!(gm.slot_match(2, &ids, 60, 7), 60, "the saved state still counts");
+        // The current slot's checkpoints count too.
+        gm.use_slot(1);
+        assert_eq!(gm.slot_match(1, &ids, 50, 7), 40);
+    }
+
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };

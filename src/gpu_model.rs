@@ -2388,6 +2388,21 @@ impl<'a> GpuModel<'a> {
         if s == self.cur { (&self.saved_ids, self.saved_owner) } else { (&self.seqs[s].saved_ids, self.seqs[s].saved_owner) }
     }
 
+    /// How far slot `s` lets a request start into `tokens[..keep]` of `owner`: its saved state when `tokens` extend
+    /// it (as `slot_saved` lets a caller tell), and with context checkpoints on (`ck_max`) the longest of its
+    /// checkpoints that `tokens` continue besides — a checkpoint needs this very slot, its K/V rows are in it, so a
+    /// request that keeps an earlier part of a conversation goes to that conversation's slot. With checkpoints off
+    /// only the saved state counts, and a slot is chosen exactly as before.
+    pub fn slot_match(&self, s: usize, tokens: &[u32], keep: usize, owner: u64) -> usize {
+        let (sv, o) = self.slot_saved(s);
+        let saved = if o == owner && tokens[..keep].starts_with(sv) { sv.len() } else { 0 };
+        if self.ck_max == 0 { return saved; }
+        let checkpoints = if s == self.cur { &self.checkpoints } else { &self.seqs[s].checkpoints };
+        checkpoints.iter()
+            .filter(|c| !c.sys && c.owner == owner && tokens[..keep].starts_with(&c.ids))
+            .map(Checkpoint::n).max().unwrap_or(0).max(saved)
+    }
+
     /// The most rows `step_batch` takes (0: this model has no batched decode).
     /// Most tokens of one `verify` forward on this backend (4 on HIP, `TMAX` on CUDA and Vulkan).
     pub fn tmax(&self) -> usize { self.gpu.verify_rows() }

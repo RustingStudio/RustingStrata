@@ -6174,8 +6174,8 @@ impl Serving {
                     if !adm.is_empty() && !(fits(&s.chats[j]) && fits(&adm[0].1)) { break; }
                     let Job::Chat { ids, keep, owner, .. } = &s.chats[j] else { break };
                     let Some(sl) = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
-                        let (sv, o) = g.slot_saved(i);
-                        (if o == *owner && ids[..*keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                        // The saved state the prompt extends, or with `--ctx-checkpoints` a checkpoint it continues.
+                        (g.slot_match(i, ids, *keep, *owner), std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // Held while the rest are chosen, so that `next_chat` counts it against its key.
                     (s.held[sl], s.who[sl]) = (true, *owner);
