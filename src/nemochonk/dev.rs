@@ -2,8 +2,9 @@
 //! attention) chained on the device without a readback. The host steps in once a layer, for the FFN: the block input and
 //! the router input come back in one readback, the host runs the FFN (`moe` or `dense`), and its output goes back up
 //! with the stream write queued behind it.
-//! Valid for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps every key, so
-//! the attention needs no selection.
+//! The attention runs here for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps
+//! every key, so it needs no selection. Past that an attention layer reads its input back and runs from the host's caches
+//! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
 use crate::backend::Buf;
 use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
@@ -97,6 +98,22 @@ impl NemoDev {
         for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?; }
         run()?;
         for t in 0..nt { be(d).nemo_write(Self::row(&self.xs, t, 3 * n), l.attn_hc.mix(), l.attn_hc.write(), Self::row(&self.upd, t, n), n).ok()?; }
+        Some(())
+    }
+
+    /// The mixer's block inputs of layer `il`, read back: for an attention layer that runs from the host's caches.
+    pub fn mixer_in(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<Vec<Vec<f32>>> {
+        let (l, n) = (&self.layers[il], self.n);
+        for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?; }
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        Some(be(d).get::<f32>(&self.cur, 0, nt * n).ok()?.chunks_exact(n).map(|c| c.to_vec()).collect())
+    }
+
+    /// The mixer outputs of layer `il` go up and into the streams (queued): the other half of `mixer_in`.
+    pub fn mixer_out(&self, d: &Dev, il: usize, upd: &[Vec<f32>]) -> Option<()> {
+        let (l, n) = (&self.layers[il], self.n);
+        be(d).put(&upd.concat(), &self.upd, 0).ok()?;
+        for t in 0..upd.len() { be(d).nemo_write(Self::row(&self.xs, t, 3 * n), l.attn_hc.mix(), l.attn_hc.write(), Self::row(&self.upd, t, n), n).ok()?; }
         Some(())
     }
 
