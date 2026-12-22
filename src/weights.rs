@@ -649,7 +649,7 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 /// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
 /// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
-/// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
+/// does not fit in RAM (when it fits, the preload keeps the table in the page cache). `--ple-rows` sets the variable.
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
@@ -673,7 +673,7 @@ impl DirectRows {
                 else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
             match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
                 Ok(f) => {
-                    crate::say!("reading rows of {} with O_DIRECT (STRATA_DIRECT_ROWS=0 maps them)", path.display());
+                    crate::say!("reading rows of {} with O_DIRECT (`--ple-rows ram` maps them)", path.display());
                     return Some(DirectRows { f, at, row });
                 }
                 Err(e) => crate::say!("O_DIRECT open of {}: {e}; its rows are read through the map", path.display()),

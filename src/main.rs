@@ -214,6 +214,14 @@ struct Engine {
     /// a table from `--ple`, one missing shard of a split model (the one that held the old table) is skipped.
     #[arg(long)]
     ple: Option<PathBuf>,
+    /// Where the rows of the n-gram table (Qwen4's last shard, Qwen3.8 Flash-Next's `--ple`) are read from. `ram`: the
+    /// table is read into the page cache in the background at load (when the model and the table fit in RAM with 4 GB
+    /// to spare) and rows come from there (`STRATA_DIRECT_ROWS=0`, `STRATA_PRELOAD_PLE=1`). `disk`: every row is read
+    /// from the drive with O_DIRECT, so the table takes no RAM and leaves it to other programs, for slower decoding
+    /// (`STRATA_DIRECT_ROWS=1`; Linux only, elsewhere rows go through the page cache). `auto`: the page cache keeps what
+    /// fits (O_DIRECT on ZFS when the model does not fit in RAM). Without the flag those two variables decide.
+    #[arg(long, value_name = "auto|ram|disk", value_parser = ["auto", "ram", "disk"])]
+    ple_rows: Option<String>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
     /// (baked tensors, LoRA factors, `--cache-ram`); the mmapped model is evictable page cache and is not counted.
     #[arg(long, default_value_t = 512)]
@@ -380,6 +388,23 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     Ok(())
 }
 
+/// The variables a `--ple-rows` mode stands for: `STRATA_DIRECT_ROWS` (read when the n-gram table opens) and
+/// `STRATA_PRELOAD_PLE` (read by `Gguf::open`). `None` removes one: `auto` is the default of both.
+fn ple_rows_env(mode: &str) -> [(&'static str, Option<&'static str>); 2] {
+    match mode {
+        "ram" => [("STRATA_DIRECT_ROWS", Some("0")), ("STRATA_PRELOAD_PLE", Some("1"))],
+        "disk" => [("STRATA_DIRECT_ROWS", Some("1")), ("STRATA_PRELOAD_PLE", None)],
+        _ => [("STRATA_DIRECT_ROWS", None), ("STRATA_PRELOAD_PLE", None)],
+    }
+}
+
+/// Publish a `--ple-rows` mode. At the start of a command or between loads, as `set_kv_env`.
+fn set_ple_rows_env(mode: &str) {
+    for (k, v) in ple_rows_env(mode) {
+        match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } }
+    }
+}
+
 /// Flags of the other commands that `calibrate` hands to every measurement, so it tunes the run that is used later.
 #[derive(clap::Args, Clone, Debug, Default)]
 struct CalibSetup {
@@ -395,6 +420,9 @@ struct CalibSetup {
     /// The GGUF with the n-gram table, or the shard that is in another folder, as `--ple` of the other commands.
     #[arg(long)]
     ple: Option<PathBuf>,
+    /// Where the n-gram table's rows are read from, as `--ple-rows` of the other commands.
+    #[arg(long, value_name = "auto|ram|disk", value_parser = ["auto", "ram", "disk"])]
+    ple_rows: Option<String>,
     /// CPU threads for expert work, as `--threads` of the other commands.
     #[arg(long)]
     threads: Option<usize>,
@@ -425,7 +453,8 @@ struct CalibSetup {
 }
 
 impl CalibSetup {
-    /// The flags as `bench` takes them. `--ple` is not here: the measurements inherit `STRATA_PLE`.
+    /// The flags as `bench` takes them. `--ple` and `--ple-rows` are not here: the measurements inherit `STRATA_PLE`
+    /// and the variables `--ple-rows` sets.
     fn args(&self) -> Vec<String> {
         let mut a = vec![];
         let mut val = |flag: &str, v: Option<String>| if let Some(v) = v { a.extend([flag.to_string(), v]); };
@@ -901,7 +930,7 @@ impl Engine {
     /// Fills settings not given on the command line from the model's calibration file, else built-in defaults.
     fn ram_cap(&self) -> Option<u64> { memory::ram_cap((self.ram_margin as u64) << 20, (self.max_ram as u64) << 20) }
     /// A copy with the load options of an `/api/load` body applied (`ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`,
-    /// `chunk`); a field that is absent or null keeps its value. `vram_margin` takes a number of MB for every device,
+    /// `chunk`, `ple_rows`); a field that is absent or null keeps its value. `vram_margin` takes a number of MB for every device,
     /// as before, or the flag's per-device string (`512,256`, `0:512,1:256`).
     fn with(&self, v: &serde_json::Value) -> anyhow::Result<Engine> {
         let num = |k: &str, lo: u64, hi: u64| -> anyhow::Result<Option<usize>> {
@@ -948,6 +977,12 @@ impl Engine {
         } else if !v["status_graph"].is_null() {
             // Accept the old key in API load bodies for existing clients.
             e.graph = v["status_graph"].as_bool().context("status_graph must be true or false")?;
+        }
+        if !v["ple_rows"].is_null() {
+            // As `--ple-rows`; "" takes the server's own back (the flag, else the environment it started with).
+            let r = v["ple_rows"].as_str().filter(|r| ["", "auto", "ram", "disk"].contains(r))
+                .context("ple_rows must be auto, ram, disk or \"\" (the server's own)")?;
+            e.ple_rows = (!r.is_empty()).then(|| r.to_string());
         }
         Ok(e)
     }
@@ -1275,6 +1310,7 @@ impl Engine {
             v: self.v.clone(),
             kv_host: self.kv_host.clone(),
             ple: None, // `serve` sets `STRATA_PLE` before calibrating; `CalibSetup::args` does not emit `--ple`
+            ple_rows: None, // likewise the variables of `--ple-rows`
             threads: self.threads,
             cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
             ram_margin: (self.ram_margin != 512).then_some(self.ram_margin),
@@ -2793,6 +2829,11 @@ fn start() -> anyhow::Result<()> {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var("STRATA_PLE", p) };
     }
+    // `--ple-rows`: read when the n-gram table opens, as `--ple` above; `serve` sets it again for each load.
+    if let Some((_, sm)) = m.subcommand()
+        && let Some(r) = [Some(sm), sm.subcommand().map(|x| x.1)].into_iter().flatten().find_map(|a| a.try_get_one::<String>("ple_rows").ok().flatten()) {
+        set_ple_rows_env(r);
+    }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
         let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
@@ -4009,6 +4050,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
             // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
             let ple0 = std::env::var_os("STRATA_PLE");
+            // Likewise the user's STRATA_DIRECT_ROWS and STRATA_PRELOAD_PLE (or `--ple-rows`): a load with no `--ple-rows` takes them back.
+            let rows0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DIRECT_ROWS", "STRATA_PRELOAD_PLE"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
             let threads0 = engine.threads;
             // `--router`: `--ctx` as given on the command line or above the first section.
@@ -4070,6 +4113,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     match engine.ple_for(p).map(Path::as_os_str).or(ple0.as_deref()) {
                         Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
                         None => unsafe { std::env::remove_var("STRATA_PLE") },
+                    }
+                    // Where its rows are read: this load's `--ple-rows` (the page's, else its --router section's, else the
+                    // command line's), else the variables the server started with.
+                    match engine.ple_rows.as_deref() {
+                        Some(r) => set_ple_rows_env(r),
+                        None => for (k, v) in &rows0 { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } },
                     }
                 }
                 // The page's calibrate button: measure with no model loaded, then load with the measured chunk and MTP
@@ -6782,6 +6831,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // projector it uses.
                 "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),
                 "ple": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.1.as_ref()).map_or(String::new(), |p| p.display().to_string()),
+                "ple_rows": e.ple_rows.as_deref().unwrap_or(""),
                 "threads": e.threads.unwrap_or(0),
                 "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.target.path)).map(|p| p.display().to_string()),
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
@@ -7927,6 +7977,43 @@ mod flag_tests {
     }
 
     #[test]
+    fn ple_rows_modes_set_the_table_readers_variables() {
+        // `DirectRows::open` maps on "0" and reads with O_DIRECT on any other value; the preload runs on a value other than "" and "0".
+        assert_eq!(super::ple_rows_env("ram"), [("STRATA_DIRECT_ROWS", Some("0")), ("STRATA_PRELOAD_PLE", Some("1"))]);
+        assert_eq!(super::ple_rows_env("disk"), [("STRATA_DIRECT_ROWS", Some("1")), ("STRATA_PRELOAD_PLE", None)]);
+        assert_eq!(super::ple_rows_env("auto"), [("STRATA_DIRECT_ROWS", None), ("STRATA_PRELOAD_PLE", None)]);
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        assert_eq!(<T as clap::Parser>::parse_from(["t"]).e.ple_rows, None, "no flag: the environment decides");
+        for m in ["auto", "ram", "disk"] {
+            assert_eq!(<T as clap::Parser>::try_parse_from(["t", "--ple-rows", m]).unwrap().e.ple_rows.as_deref(), Some(m));
+        }
+        assert!(<T as clap::Parser>::try_parse_from(["t", "--ple-rows", "ssd"]).is_err());
+    }
+
+    #[test]
+    fn load_options_set_and_clear_ple_rows() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let e = <T as clap::Parser>::parse_from(["t", "--ple-rows", "ram"]).e;
+        assert_eq!(e.with(&serde_json::json!({})).unwrap().ple_rows.as_deref(), Some("ram"), "absent keeps the flag's");
+        assert_eq!(e.with(&serde_json::json!({"ple_rows": "disk"})).unwrap().ple_rows.as_deref(), Some("disk"));
+        assert_eq!(e.with(&serde_json::json!({"ple_rows": ""})).unwrap().ple_rows, None, "\"\" takes the server's own back");
+        for bad in [serde_json::json!({"ple_rows": "ssd"}), serde_json::json!({"ple_rows": true})] { assert!(e.with(&bad).is_err(), "{bad}"); }
+    }
+
+    #[test]
+    fn a_router_section_sets_ple_rows_for_its_model_only() {
+        let p = std::env::temp_dir().join(format!("strata-router-ple-rows-{}.toml", std::process::id()));
+        std::fs::write(&p, "ple-rows = \"ram\"\n\n[a]\nmodel = \"a.gguf\"\nple-rows = \"disk\"\n\n[b]\nmodel = \"b.gguf\"\n").unwrap();
+        let args = ["rustingstrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec();
+        let e = super::expand_router(args).unwrap().1.unwrap().entries;
+        assert_eq!((e[0].engine.ple_rows.as_deref(), e[1].engine.ple_rows.as_deref()), (Some("disk"), Some("ram")),
+            "a section's own, else the shared one");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
     fn load_margin_parses_the_flag_forms() {
         let spec = |v: serde_json::Value| super::load_margin(&v, &[0, 1]);
         let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -8398,11 +8485,12 @@ mod calibrate_cli_tests {
     fn calibrate_takes_the_setup_flags_of_the_runs_and_hands_them_to_bench() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "calibrate", "--model", "m.gguf", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--ple", "t.gguf",
-            "--threads", "6", "--cache-ram", "0", "--arena", "--host-share", "4",
+            "--ple-rows", "disk", "--threads", "6", "--cache-ram", "0", "--arena", "--host-share", "4",
         ]).unwrap();
         let Some(Cmd::Calibrate { kv, setup, .. }) = cli.cmd else { panic!("wrong command") };
         assert_eq!(kv, "turbo4-3");
         assert_eq!(setup.ple, Some(PathBuf::from("t.gguf")));
+        assert_eq!(setup.ple_rows.as_deref(), Some("disk"), "the measurements inherit its variables, so `args` leaves it out");
         let args = setup.args();
         assert_eq!(args, ["--k", "q8", "--v", "f16", "--threads", "6", "--cache-ram", "0", "--host-share", "4", "--arena"]);
         // `bench` must take every one of them, with the flags calibrate always passes.

@@ -135,7 +135,9 @@ rustingstrata chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
 rustingstrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
 ```
 
-- Pass the `-00001-of-00002` file. The second shard holds the 14.3 GiB n-gram table, which stays in RAM.
+- Pass the `-00001-of-00002` file. The second shard holds the 14.3 GiB n-gram table, read through the page cache.
+  `--ple-rows disk` reads its rows from the drive instead, which leaves the RAM to other programs. See
+  [Page cache](USAGE.md#page-cache).
 - The file does not fit in 12 GB of VRAM. The most used experts stay on the card. The rest run on the CPU.
 - `--mtp N` drafts N tokens a step with the MTP layer of the file. See [USAGE.md](USAGE.md).
 - `serve --parallel N` works.

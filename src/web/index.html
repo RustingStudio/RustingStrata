@@ -739,6 +739,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <div class="row">
       <div><label for="emmproj">image projector (mmproj): full path, or none</label><input id="emmproj" placeholder="next to the model" autocomplete="off" spellcheck="false"></div>
       <div><label for="eple">n-gram table (PLE): full path</label><input id="eple" placeholder="next to the model" autocomplete="off" spellcheck="false"></div>
+      <div><label for="eplerows">n-gram table rows read from</label><select id="eplerows"><option value="">server default</option><option value="auto">auto (RAM as it fits)</option><option value="ram">RAM (read in at load)</option><option value="disk">drive (keeps RAM free)</option></select></div>
     </div>
     <div class="row" id="ecal" hidden style="margin-top:8px;align-items:center"><p class="note" style="flex:1">This model is not calibrated on this computer. Calibration measures the best prefill chunk and MTP drafts once (a few minutes) and later loads use them.</p><button id="ecalb" class="primary" type="button">calibrate</button></div>
     <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="enote" style="flex:1">Changes apply when a model loads and stay until the server restarts.</p><button id="eapply" class="primary" type="button" data-ic="check">apply and reload</button></div>
@@ -2561,13 +2562,13 @@ drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? 
 drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles), hfLabel(f.file, hfFiles.map(x => x.file))) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
 // The projector and n-gram table are kept per model: they go with the model that loads next, "" for the default.
-const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload', ethreads: 'threads', emmproj: 'mmproj', eple: 'ple' };
-const EO_TEXT = ['ekv', 'emargin', 'edevice', 'emmproj', 'eple'];
-drop($('ekv'));
+const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload', ethreads: 'threads', emmproj: 'mmproj', eple: 'ple', eplerows: 'ple_rows' };
+const EO_TEXT = ['ekv', 'emargin', 'edevice', 'emmproj', 'eple', 'eplerows'];
+drop($('ekv')); drop($('eplerows'));
 for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
 function engineOpts() {
   const o = {};
-  for (const id in EO) if ($(id).dataset.dirty && ($(id).value.trim() !== '' || id === 'emmproj' || id === 'eple'))
+  for (const id in EO) if ($(id).dataset.dirty && ($(id).value.trim() !== '' || id === 'emmproj' || id === 'eple' || id === 'eplerows'))
     o[EO[id]] = EO_TEXT.includes(id) ? $(id).value.trim().replace(/^"(.*)"$/, '$1') : Number($(id).value);
   return o;
 }
@@ -2576,7 +2577,7 @@ function showOpts(o) {
   if (o.ctx_train) $('ectx').max = Math.max(o.ctx_train, o.ctx);
   for (const id in EO) if (!$(id).dataset.dirty) setv(id, o[EO[id]] ?? '');
   $('emmproj').placeholder = o.mmproj_used ? 'now ' + o.mmproj_used : 'next to the model';
-  $('ekv').sync();
+  $('ekv').sync(); $('eplerows').sync();
   $('ecal').hidden = o.calibrated !== false;
   $('enote').textContent = (o.gpu ? '' : 'Running on the CPU: only context and CPU threads apply. ') + 'Changes apply when a model loads and stay until the server restarts.';
 }
@@ -3010,14 +3011,17 @@ function selftest() {
         && !canCompact([...p, { compact: true }, ...p], 2);
     }],
     ['load options', () => {
-      const ids = ['emmproj', 'eple', 'ecache', 'emargin'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
+      const ids = ['emmproj', 'eple', 'ecache', 'emargin', 'eplerows'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
       try {
         setv('emargin', '512,256');
         const shown = $('emargin').type === 'text' && $('emargin').value === '512,256';
         $('emmproj').value = ' "/m/mmproj.gguf" '; $('eple').value = ''; $('ecache').value = ''; $('emargin').value = ' 0:512,1:256 ';
+        $('eplerows').value = 'disk';
         for (const i of ids) $(i).dataset.dirty = 1;
         const o = engineOpts();
-        return shown && o.mmproj === '/m/mmproj.gguf' && o.ple === '' && !('cache_ram' in o) && o.vram_margin === '0:512,1:256';
+        $('eplerows').value = '';
+        const back = engineOpts().ple_rows === '';   // "server default" is sent, so a page choice can be undone
+        return shown && o.mmproj === '/m/mmproj.gguf' && o.ple === '' && !('cache_ram' in o) && o.vram_margin === '0:512,1:256' && o.ple_rows === 'disk' && back;
       } finally { ids.forEach((i, k) => { $(i).value = was[k][0]; if (was[k][1]) $(i).dataset.dirty = was[k][1]; else delete $(i).dataset.dirty; }); }
     }],
     ['max tokens cut notice', () => {
