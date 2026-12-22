@@ -2934,6 +2934,12 @@ mod tests {
         }
         let g = Gguf::open(&p).unwrap();
         let m = Model::load(&g).unwrap();
+        let mut qsa_cfg = m.cfg.clone();
+        qsa_cfg.idx_top_k = 4;
+        let qsa_state = State::new(&qsa_cfg);
+        let LayerState::Attn { window, .. } = &qsa_state.layers[0] else { panic!("attention layer") };
+        assert_eq!(*window, 0, "QSA may select cells outside the local window");
+
         assert_eq!(m.cfg.n_layer, 2);
         assert_eq!(m.cfg.swa, [true, false]);
         assert_eq!(m.cfg.n_swa, w);
