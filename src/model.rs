@@ -145,7 +145,8 @@ impl State {
                     k: KvBuf::new(kv_precision),
                     v: KvBuf::new(kv_precision),
                     ik: Vec::new(),
-                    window: if c.swa.get(il).copied().unwrap_or(false) { c.n_swa } else { 0 },
+                    // QSA can select old cells independently of the sliding-window mask.
+                    window: if c.idx_top_k == 0 && c.swa.get(il).copied().unwrap_or(false) { c.n_swa } else { 0 },
                 },
             })
             .collect();

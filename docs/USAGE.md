@@ -213,7 +213,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   `half::f16` K/V storage with F32 accumulation and can cause normal rounding differences. GPU-only quantized or
   mixed modes are rejected on CPU, and `f32` is rejected on GPU.
 - On CPU, sliding-window attention layers use ring-buffer storage capped at the configured window;
-  full-attention layers keep their full history.
+  full-attention layers and models using QSA retain their full history.
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
