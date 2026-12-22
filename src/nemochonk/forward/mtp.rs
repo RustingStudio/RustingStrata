@@ -6,7 +6,8 @@
 //! trunk row of the last fed token waits in `hs` until `draft` gets that token.
 //!
 //! A draft is checked by feeding the trunk the token and the draft together (`verify`). The recurrent state cannot be
-//! cut back, so `verify` keeps a copy of it; `rollback` restores it and feeds the tokens that stay.
+//! cut back, so a copy of it after the token is kept, on the device when the trunk runs there. `rollback` goes back to
+//! that copy and feeds the token that takes the draft's place.
 use super::*;
 
 /// Weights and cache of the head, a layer index after the trunk's last.
@@ -22,17 +23,21 @@ pub(super) struct Head<'a> {
     done: usize,
     /// Trunk rows of positions `done..` (the last fed token's is the last).
     hs: Vec<Vec<f32>>,
-    /// State before a `verify`: the recurrent layers, the position and the first token fed.
     snap: Option<Snap>,
     /// The head before the last `draft`, until the trunk is fed (`head_undo`).
     undo: Option<HeadAt>,
     /// Drafts checked and accepted.
     pub drafts: (usize, usize),
+    /// Trunk tokens seen before drafting starts (`STRATA_NEMO_MTP_MIN_CTX`, default 0).
+    min_ctx: usize,
+    /// The least probability of a draft worth checking (`STRATA_NEMO_MTP_MIN_P`, default 0.7).
+    min_p: f32,
     /// Heap bytes of MXFP8 repacks the head's `Mat`s point into.
     _repacked: Vec<Box<[u8]>>,
 }
 
-struct Snap { rec: Vec<Rec>, p0: usize, first: u32 }
+/// The trunk after the first token of a `verify`: its position, and the recurrent layers unless the device keeps them.
+struct Snap { p: usize, rec: Option<Vec<Rec>> }
 
 /// Where the head stands: the rows it has run and its pending trunk rows (`Head::done`, `Head::hs`).
 #[derive(Clone)]
@@ -73,6 +78,8 @@ impl<'a> NemoModel<'a> {
                 up_sh: m("ffn_up_shexp")?, down_sh: m("ffn_down_shexp")?,
             })),
         };
+        let min_ctx = std::env::var("STRATA_NEMO_MTP_MIN_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let min_p = std::env::var("STRATA_NEMO_MTP_MIN_P").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
         let head = Head {
             layer,
             eh_proj: m("nextn.eh_proj")?,
@@ -80,6 +87,7 @@ impl<'a> NemoModel<'a> {
             hnorm: v("nextn.hnorm.weight")?,
             shared_norm: v("nextn.shared_head_norm.weight")?,
             kv: Kv::default(), done: 0, hs: vec![], snap: None, undo: None, drafts: (0, 0),
+            min_ctx, min_p,
             _repacked: packs.into_inner().boxes,
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
@@ -90,6 +98,11 @@ impl<'a> NemoModel<'a> {
     }
 
     pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
+
+    /// Whether the trunk has seen enough tokens for the head to draft (`STRATA_NEMO_MTP_MIN_CTX`).
+    pub fn mtp_ready(&self) -> bool {
+        self.mtp.as_ref().is_some_and(|h| self.toks.len() >= h.min_ctx)
+    }
 
     /// Drafts checked and accepted so far.
     pub fn drafts(&self) -> (usize, usize) { self.mtp.as_ref().map_or((0, 0), |h| h.drafts) }
@@ -177,17 +190,21 @@ impl<'a> NemoModel<'a> {
         self.mtp.as_mut().unwrap().hs.push(last);
     }
 
-    /// The head's greedy guess at the token after `next`, which the trunk has not been fed. None without a head.
+    /// The head's greedy guess at the token after `next`, which the trunk has not been fed. None without a head, or
+    /// when the head gives its guess less than `min_p`: checking a draft that fails costs most of a step.
     pub fn draft(&mut self, next: u32) -> Option<u32> {
         let at = self.head_state()?;
         self.mtp.as_mut()?.undo = Some(at);
         let logits = self.head_run(next, true);
-        Some(crate::ops::argmax(&logits) as u32)
+        let best = crate::ops::argmax(&logits);
+        // The probability of the guess, by the head's own logits.
+        let p = 1.0 / logits.iter().map(|&x| (x - logits[best]).exp()).sum::<f32>();
+        (p >= self.mtp.as_ref()?.min_p).then_some(best as u32)
     }
 
-    /// Feed the trunk `first` and the draft `d` together, remembering the state before. Returns the logits after `first`
-    /// and after `d`. `accept` or `rollback` must follow. An error when the card has no room for both tokens' rows: the
-    /// model is as before the `draft`.
+    /// Feed the trunk `first` and the draft `d` together, remembering the state after `first`. Returns the logits after
+    /// `first` and after `d`. `accept` or `rollback` must follow. An error when the card has no room for both tokens' rows:
+    /// the model is as before the `draft`.
     pub fn verify(&mut self, first: u32, d: u32) -> Result<(Vec<f32>, Vec<f32>)> {
         let r = self.verify_pair(first, d);
         self.all_logits = false;
@@ -196,22 +213,27 @@ impl<'a> NemoModel<'a> {
     }
 
     fn verify_pair(&mut self, first: u32, d: u32) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.rec_to_host();
-        self.kv_to_host();
-        let snap = Snap { rec: self.rec.clone(), p0: self.toks.len(), first };
-        // `STRATA_NEMO_CHECK_MTP`: the same two tokens one at a time from this state, to compare the chunk with.
+        let p0 = self.toks.len();
+        // `STRATA_NEMO_CHECK_MTP`: the same two tokens one at a time from this state, to compare the pair with.
         let want = if std::env::var_os("STRATA_NEMO_CHECK_MTP").is_some() {
+            self.rec_to_host();
+            self.kv_to_host();
+            let pre = self.rec.clone();
             let a = self.forward_inner(&[first], true)?;
             let b = self.forward_inner(&[d], true);
-            self.cut_back(&snap);
             self.rows.clear();
+            // The host caches still hold the rows before the pair: nothing on the device is needed.
+            self.kv_dev = false;
+            self.cut_back(p0, Some(pre));
             Some((a, b?))
         } else { None };
         self.all_logits = true;
-        let mut both = self.forward_inner(&[first, d], true)?;
+        let mut mid = vec![Rec::default(); self.cfg.n_layer];
+        let mut both = self.forward_pair(&[first, d], true, &mut mid)?;
         self.head_take_rows();
+        let rec = (!self.on_device).then_some(mid);
         let mt = self.mtp.as_mut().unwrap();
-        mt.snap = Some(snap);
+        mt.snap = Some(Snap { p: p0 + 1, rec });
         mt.drafts.0 += 1;
         let l1 = both.split_off(self.out_w.rows);
         if let Some((a, b)) = want {
@@ -219,48 +241,48 @@ impl<'a> NemoModel<'a> {
                 let (n, d) = x.iter().zip(y).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*q as f64).powi(2)));
                 (n / d.max(1e-30)).sqrt()
             };
-            let top = |v: &[f32]| crate::ops::argmax(v);
-            eprintln!("CHECK mtp at {}: after first rel err {:.2e} (argmax {} vs {}), after draft {:.2e} (argmax {} vs {})",
-                self.toks.len() - 2, rel(&both, &a), top(&both), top(&a), rel(&l1, &b), top(&l1), top(&b));
+            let am = crate::ops::argmax;
+            eprintln!("CHECK verify at {p0}: rel err {:.2e} (argmax {} vs {}), {:.2e} (argmax {} vs {})", rel(&both, &a), am(&both), am(&a), rel(&l1, &b), am(&l1), am(&b));
         }
         Ok((both, l1))
     }
 
-    /// The trunk as it was at `snap`: recurrent state, token list and attention caches.
-    fn cut_back(&mut self, snap: &Snap) {
-        self.rec = snap.rec.clone();
-        self.on_device = false;
-        self.toks.truncate(snap.p0);
+    /// The trunk goes back to its first `p` tokens: the token list, the attention caches where they are, and the recurrent
+    /// state to `rec`, or to the device's copy.
+    fn cut_back(&mut self, p: usize, rec: Option<Vec<Rec>>) {
+        match rec {
+            Some(rec) => (self.rec, self.on_device) = (rec, false),
+            None => self.rec_restore(),
+        }
+        self.toks.truncate(p);
         // As in `restore`: what the card counts as written past here is the draft's.
-        crate::deepseek::mat::rows_cut(&self.card_keys(), snap.p0);
+        crate::deepseek::mat::rows_cut(&self.card_keys(), p);
+        if self.kv_dev { self.dev_rows = p; return; }
         let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
-        for (l, kv) in self.layers.iter().zip(&mut self.kv) {
-            if matches!(l.mixer, Mixer::Attn { .. }) {
-                kv.k.truncate(snap.p0 * hd);
-                kv.v.truncate(snap.p0 * hd);
-                kv.idx.truncate(snap.p0 * id);
-                kv.sparse = None;
-            }
+        for kv in &mut self.kv {
+            kv.k.truncate(p * hd);
+            kv.v.truncate(p * hd);
+            kv.idx.truncate(p * id);
+            if let Some(s) = &mut kv.sparse { s.truncate(p); }
         }
     }
 
-    /// The draft was right: the trunk keeps it.
+    /// The draft was the token taken.
     pub fn accept(&mut self) {
         if let Some(mt) = &mut self.mtp { mt.snap = None; mt.drafts.1 += 1; }
     }
 
-    /// The draft was wrong, or the reply ends: the trunk goes back to before `verify` and is fed `then` instead of the
-    /// draft (`first` is fed again either way). Returns the logits after the last token fed.
-    /// An error when the card has no room for them: the model holds what came before `first`.
+    /// The draft was wrong, or the reply ends: the trunk goes back to after `verify`'s first token and is fed `then` instead
+    /// of the draft. Returns the logits after `then` (none without it). An error when the card has no room for `then`: the
+    /// model holds what came before it.
     pub fn rollback(&mut self, then: Option<u32>) -> Result<Vec<f32>> {
         let mt = self.mtp.as_mut().unwrap();
         let snap = mt.snap.take().expect("nemochonk: rollback without verify");
-        let rows = mt.hs.len();
-        // The head has run nothing since: its pending rows are the two the verify added.
-        mt.hs.truncate(rows.saturating_sub(2));
-        self.cut_back(&snap);
-        let toks: Vec<u32> = std::iter::once(snap.first).chain(then).collect();
-        let logits = self.forward_inner(&toks, then.is_some())?;
+        // The head has run nothing since: its last pending row is the draft's.
+        mt.hs.pop();
+        self.cut_back(snap.p, snap.rec);
+        let Some(t) = then else { return Ok(vec![]) };
+        let logits = self.forward_inner(&[t], true)?;
         self.head_take_rows();
         Ok(logits)
     }

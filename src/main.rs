@@ -4703,7 +4703,48 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_cascade, rusting_strata::cascade::Cascade);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel);
+/// `strata bench` for NemoChonk: with `--mtp` or `--mtp-model` the decode drafts with the head, and the drafts accepted are printed
+/// after each prompt length.
+fn bench_nemochonk(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
+    use rusting_strata::nemochonk::{chat, forward::NemoModel};
+    rusting_strata::deepseek::chat::gpu_defaults();
+    let tok = Tokenizer::from_gguf(g)?;
+    let aux = open_mtp_gguf(engine.aux_model_path())?;
+    let mut m = NemoModel::new(g)?;
+    let head = engine.nemo_head(g, &aux);
+    if let Some(h) = head { m.attach_mtp(h)?; }
+    let eos = tok.eos_ids();
+    let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first (page cache cold is load time, not prefill speed).
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?)?; }
+    for &n in pp {
+        let ids = prose(&tok, n)?;
+        let (mut p, mut d) = (Vec::new(), Vec::new());
+        let d0 = m.drafts();
+        for _ in 0..reps {
+            m.reset();
+            let t = Instant::now();
+            let logits = m.prefill(&ids)?;
+            p.push(n as f64 / t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            let k = chat::decode_greedy(&mut m, logits, &eos, tg)?;
+            d.push(k as f64 / t.elapsed().as_secs_f64());
+        }
+        let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
+        let d1 = m.drafts();
+        let acc = if d1.0 > d0.0 { format!(" | drafts accepted {}/{}", d1.1 - d0.1, d1.0 - d0.0) } else { String::new() };
+        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s{acc}", prefill.text(), decode_stat.text());
+        results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
+    }
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let meta = BenchMeta {
+        backend, backend_arg: engine.backend.as_deref(),
+        device: if backend == "cpu" { &[] } else { &engine.device },
+        model, ctx: engine.ctx, chunk: 1, kv: &engine.kv, mtp: usize::from(head.is_some()), tg, reps,
+    };
+    write_bench_json(json_out, &meta, &results, expert.as_ref())
+}
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
     let mut k = 0;
     m.drafts = (0, 0);

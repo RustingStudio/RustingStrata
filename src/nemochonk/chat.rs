@@ -272,7 +272,7 @@ fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &m
         let was = parts.part;
         if !parts.push(tok, next, &mut piece) { return (out, false, None); }
         steer.took(next, was, parts.part, smp);
-        if i + 1 < n { match feed(m, next, i + 2 < n && m.has_mtp(), carry) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
+        if i + 1 < n { match feed(m, next, i + 2 < n && m.mtp_ready(), carry) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
     }
     (out, false, None)
 }
@@ -292,6 +292,21 @@ fn feed(m: &mut NemoModel, next: u32, draft: bool, carry: &mut Option<(u32, Vec<
         return Ok(now);
     }
     m.step(next)
+}
+
+/// Greedy decode of up to `n` tokens after `logits` for `bench`, drafting with the head when one is attached (the same
+/// steps as `decode_steps`). Returns the tokens taken; the model ends with no draft pending.
+pub fn decode_greedy(m: &mut NemoModel, logits: Vec<f32>, eos: &[u32], n: usize) -> Result<usize> {
+    let (mut logits, mut carry, mut k) = (logits, None, 0);
+    for i in 0..n {
+        let next = crate::ops::argmax(&logits) as u32;
+        if eos.contains(&next) { break; }
+        k += 1;
+        if i + 1 == n { break; }
+        logits = feed(m, next, i + 2 < n && m.mtp_ready(), &mut carry)?;
+    }
+    if carry.is_some() { m.rollback(None)?; }
+    Ok(k)
 }
 
 fn show(s: &str) -> bool {

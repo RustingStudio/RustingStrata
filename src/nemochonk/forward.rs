@@ -928,12 +928,14 @@ impl<'a> NemoModel<'a> {
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
-        let work = cfg.n_embd + 2 * ch + h + r * h + 2 * h * dv + cfg.n_embd;
+        // With an MTP head the layer takes a token and its draft together and keeps the state between them.
+        let pair = self.mtp.is_some();
+        let work = (cfg.n_embd + 2 * ch + h + r * h + 2 * h * dv + cfg.n_embd) * if pair { super::dev::ROWS } else { 1 };
         let mut out = vec![];
         for (il, l) in self.layers.iter().enumerate() {
             let Mixer::Gdp { q, k, v, o, gate, alpha, beta, conv, a, dt_b, norm } = &l.mixer else { out.push(None); continue };
             if [q, k, v, o, gate, alpha, beta].iter().any(|m| d.part_of(m) != Some(0) || m.gpu == Some(crate::deepseek::mat::dev::STAGED)) { return; }
-            match d.nemo_gdp_new(conv, a, dt_b, norm, self.rec[il].conv.len(), self.rec[il].state.len(), work) {
+            match d.nemo_gdp_new(conv, a, dt_b, norm, self.rec[il].conv.len(), self.rec[il].state.len(), work, pair) {
                 Some(g) => out.push(Some(g)),
                 None => return,
             }
@@ -973,10 +975,11 @@ impl<'a> NemoModel<'a> {
             };
             layers.push(DevLayer { attn_norm: nd::upload(d, &l.attn_norm)?, attn_hc: nd::hc_buf(d, &l.hc_attn.read, &l.hc_attn.write, &l.hc_attn.mix)?, ffn, kv });
         }
+        let nt = if self.mtp.is_some() { nd::ROWS } else { 1 };
         Some(nd::NemoDev {
-            n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
-            q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
-            att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: nd::zeros(d, cfg.n_vocab)?,
+            n, xs: nd::zeros(d, 3 * n * nt)?, cur: nd::zeros(d, n * nt)?, fin: nd::zeros(d, 2 * n * nt)?, upd: nd::zeros(d, n * nt)?,
+            q: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, k: nd::zeros(d, cfg.head_dim * nt)?, v: nd::zeros(d, cfg.head_dim * nt)?, ik: nd::zeros(d, cfg.idx_dim * nt)?,
+            att: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, logits: nd::zeros(d, cfg.n_vocab * nt)?,
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, layers,
         })
     }
@@ -1053,12 +1056,23 @@ impl<'a> NemoModel<'a> {
     }
 
     /// One token through recurrent layer `il` on the GPU, one round trip.
-    fn gdp_gpu(&self, il: usize, cur: &[f32]) -> Vec<f32> {
+    fn gdp_gpu(&self, il: usize, cur: &[f32]) -> Vec<f32> { self.gdp_step_gpu(il, cur, 1) }
+
+    /// `nt` tokens (rows of `cur`) through recurrent layer `il` on the GPU, one round trip. Two: the state after the first
+    /// is kept (`rec_restore`).
+    fn gdp_step_gpu(&self, il: usize, cur: &[f32], nt: usize) -> Vec<f32> {
         let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
-        d.nemo_gdp_step(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, cur, cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, 1e-6, cfg.decay_min)
+        d.nemo_gdp_step(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, cur, nt, nt > 1, cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, 1e-6, cfg.decay_min)
             .expect("nemochonk: recurrent layer on the GPU")
+    }
+
+    /// The device's recurrent states go back to after the first token of the last pair.
+    fn rec_restore(&mut self) {
+        debug_assert!(self.on_device);
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        for g in self.gdev.iter().flatten() { d.nemo_gdp_restore(g).expect("nemochonk: restore a recurrent state"); }
     }
 
     /// A chunk of tokens through recurrent layer `il` on the GPU, a round trip per `MIN_CHUNK` tokens (state and conv
@@ -1244,15 +1258,25 @@ impl<'a> NemoModel<'a> {
         self.forward_inner(toks, want)
     }
 
-    /// `forward_at`; an error leaves `toks` as they were, like everything else.
     fn forward_inner(&mut self, toks: &[u32], want: bool) -> Result<Vec<f32>> {
+        self.forward_impl(toks, want, None)
+    }
+
+    /// `forward_inner` of a token and its draft, keeping the recurrent state after the first: on the device when it runs there
+    /// (`rec_restore`), else in `mid`.
+    fn forward_pair(&mut self, toks: &[u32], want: bool, mid: &mut Vec<Rec>) -> Result<Vec<f32>> {
+        self.forward_impl(toks, want, Some(mid))
+    }
+
+    /// `forward_at`; an error leaves `toks` as they were, like everything else.
+    fn forward_impl(&mut self, toks: &[u32], want: bool, mid: Option<&mut Vec<Rec>>) -> Result<Vec<f32>> {
         let p0 = self.toks.len();
-        let out = self.forward_at(toks, want);
+        let out = self.forward_at(toks, want, mid);
         if out.is_err() { self.toks.truncate(p0); }
         out
     }
 
-    fn forward_at(&mut self, toks: &[u32], want: bool) -> Result<Vec<f32>> {
+    fn forward_at(&mut self, toks: &[u32], want: bool, mut mid: Option<&mut Vec<Rec>>) -> Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let (n, nt) = (self.cfg.n_embd, toks.len());
         let p0 = self.toks.len();
@@ -1267,12 +1291,13 @@ impl<'a> NemoModel<'a> {
         // A matrix not in VRAM, or no device state for a layer: the recurrent layers of the chunk run on the CPU.
         if nt >= gpu_moe_min() && !dump && !self.force_host && self.gdev.is_empty()
             && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() && std::env::var_os("STRATA_NEMO_NOGDP").is_none() { cpu_fallback(REC); }
-        if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX && self.mtp.is_none() {
+        let pair = gpu_chunk && mid.is_some();
+        if (gpu_gdp || pair) && self.ndev.is_some() && p0 + nt <= super::dev::CTX {
             self.lend_end();
             self.chunk_found.1 = 0;
             self.rec_to_device();
             self.kv_to_device(p0);
-            return Ok(self.forward_dev(toks[0], want, p0, t0));
+            return Ok(self.forward_dev(toks, want, p0, t0));
         }
         // A prompt chunk with every dense matrix in VRAM: the streams and activations stay on the card.
         if gpu_chunk && self.ndev.is_some() && nt >= gpu_moe_min() && card_prompt() && !self.all_logits {
@@ -1300,7 +1325,21 @@ impl<'a> NemoModel<'a> {
             // The router reads the streams as they are before the mixer, with its own weights.
             let routed = match &l.ffn { Some((_, _, Ffn::Moe { read_route, pre_norm, .. })) => Some(self.read(&xs, read_route, pre_norm)), _ => None };
             if dump { self.tr("attn_norm", il as i32, &curs.concat()); }
+            let slot = mid.as_deref_mut().map(|m| &mut m[il]);
             let upd = match &l.mixer {
+                Mixer::Gdp { .. } if slot.is_some() => {
+                    if gpu_chunk {
+                        self.gdp_step_gpu(il, &curs.concat(), curs.len()).chunks_exact(n).map(|c| c.to_vec()).collect()
+                    } else {
+                        let save = slot.unwrap();
+                        let mut rec = std::mem::take(&mut self.rec[il]);
+                        let mut out = self.gdp(il, &curs[..1], &mut rec);
+                        *save = rec.clone();
+                        out.extend(self.gdp(il, &curs[1..], &mut rec));
+                        self.rec[il] = rec;
+                        out
+                    }
+                }
                 Mixer::Gdp { .. } if gpu_gdp && std::env::var_os("STRATA_NEMO_CHECK_GDP").is_some() => self.gdp_checked(il, &curs),
                 Mixer::Gdp { .. } if gpu_gdp => vec![self.gdp_gpu(il, &curs[0])],
                 Mixer::Gdp { .. } if gpu_chunk && std::env::var_os("STRATA_NEMO_CHECK_GDP").is_some() => self.gdp_chunk_checked(il, &curs),
@@ -1805,17 +1844,20 @@ impl<'a> NemoModel<'a> {
         true
     }
 
-    /// One token with the streams on the GPU (`dev.rs`): the mixers queue without a readback; each layer's FFN runs on the host
+    /// One token, or a token and its draft, with the streams on the GPU (`dev.rs`): the mixers queue without a readback; each layer's FFN runs on the host
     /// from one readback of its block input and router input.
-    fn forward_dev(&mut self, tok: u32, want: bool, p0: usize, t0: std::time::Instant) -> Vec<f32> {
+    fn forward_dev(&mut self, toks: &[u32], want: bool, p0: usize, t0: std::time::Instant) -> Vec<f32> {
         use crate::deepseek::mat::dev;
         let cfg = &self.cfg;
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
-        let mut emb = vec![0f32; cfg.n_embd];
-        self.tok_embd.row_into(tok as usize, &mut emb);
+        let nt = toks.len();
         let nd = self.ndev.as_ref().unwrap();
         let lock = || dev::get().unwrap().lock().unwrap();
-        nd.embed(&lock(), &emb).expect("nemochonk: embed");
+        for (t, &tok) in toks.iter().enumerate() {
+            let mut emb = vec![0f32; cfg.n_embd];
+            self.tok_embd.row_into(tok as usize, &mut emb);
+            nd.embed(&lock(), t, &emb).expect("nemochonk: embed");
+        }
         let (mut t_mix, mut t_ffn, mut t_rb) = (0f64, 0f64, 0f64);
         for il in 0..cfg.n_layer {
             let t1 = std::time::Instant::now();
@@ -1823,16 +1865,16 @@ impl<'a> NemoModel<'a> {
             // The device lock is held for the queued ops and the readback only: the host FFN takes it for its own GPU work.
             let fin = {
                 let d = lock();
-                if matches!(&l.ffn, Some((_, _, Ffn::Moe { .. }))) { nd.route_read(&d, il, cfg.eps).expect("nemochonk: router input"); }
+                if matches!(&l.ffn, Some((_, _, Ffn::Moe { .. }))) { nd.route_read(&d, il, nt, cfg.eps).expect("nemochonk: router input"); }
                 match &l.mixer {
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
-                        nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, (h, dk, dv, r), cfg.eps, cfg.decay_min),
+                        nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, nt, nt > 1, (h, dk, dv, r), cfg.eps, cfg.decay_min),
                     Mixer::Attn { q, k, v, o, idx_k, .. } =>
-                        nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps),
+                        nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, nt, cfg.eps),
                 }.expect("nemochonk: mixer on the GPU");
                 t_mix += t1.elapsed().as_secs_f64();
                 let t_r = std::time::Instant::now();
-                let r = l.ffn.as_ref().map(|_| nd.ffn_in(&d, il, cfg.eps).expect("nemochonk: FFN input"));
+                let r = l.ffn.as_ref().map(|_| nd.ffn_in(&d, il, nt, cfg.eps).expect("nemochonk: FFN input"));
                 t_rb += t_r.elapsed().as_secs_f64();
                 r
             };
@@ -1843,12 +1885,11 @@ impl<'a> NemoModel<'a> {
             }
             let t1 = std::time::Instant::now();
             if let (Some((_, _, ffn)), Some((curs, routed))) = (&l.ffn, fin) {
-                let curs = vec![curs];
                 let upd = match ffn {
                     Ffn::Dense { up, down } => self.dense(up, down, &curs),
-                    Ffn::Moe { .. } => self.moe(il, &curs, &[routed.unwrap()]),
+                    Ffn::Moe { .. } => self.moe(il, &curs, &routed),
                 };
-                nd.ffn_out(&lock(), il, &upd[0]).expect("nemochonk: FFN output");
+                nd.ffn_out(&lock(), il, &upd).expect("nemochonk: FFN output");
             }
             t_ffn += t1.elapsed().as_secs_f64();
             if let Some(want) = self.chk.get(il) {
@@ -1857,11 +1898,15 @@ impl<'a> NemoModel<'a> {
                 eprintln!("CHECK dev layer {il} ({}): streams rel err {:.2e}", if matches!(l.mixer, Mixer::Gdp { .. }) { "gdp" } else { "attn" }, (num / den.max(1e-30)).sqrt());
             }
         }
-        self.dev_rows = p0 + 1;
-        let logits = if want { nd.head(&lock(), &self.out_w, cfg.eps).expect("nemochonk: head") } else { vec![] };
+        self.dev_rows = p0 + nt;
+        let from = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
+        // An MTP head reads the normed trunk row of every token.
+        let all = self.mtp.is_some();
+        let (logits, hs) = if want || all { nd.head(&lock(), &self.out_w, nt, from, all, cfg.eps).expect("nemochonk: head") } else { (vec![], vec![]) };
+        self.rows = hs;
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
-            eprintln!("PROF 1 at {p0}: {:.0} ms (mixers {:.0} queued + {:.0} waited, ffn {:.0}), {} GPU round trips [device streams]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_rb * 1e3, t_ffn * 1e3,
+            eprintln!("PROF {nt} at {p0}: {:.0} ms (mixers {:.0} queued + {:.0} waited, ffn {:.0}), {} GPU round trips [device streams]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_rb * 1e3, t_ffn * 1e3,
                 crate::deepseek::mat::TRIPS.swap(0, Relaxed));
             { let t = &crate::deepseek::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
             eprintln!("  moe: join {:.1} ms (cpu experts {:.1}, gpu side {:.1}), host routing {:.1} ms", JOIN_NS.swap(0, Relaxed) as f64 / 1e6, CPU_NS.swap(0, Relaxed) as f64 / 1e6, GPUS_NS.swap(0, Relaxed) as f64 / 1e6, ROUTE_NS.swap(0, Relaxed) as f64 / 1e6);

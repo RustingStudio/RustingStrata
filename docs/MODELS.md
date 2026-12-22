@@ -296,13 +296,16 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
 - Text only: there is no vision; a request with images is refused.
 - `--mtp 1` drafts with the MTP head in the main file (block `blk.40`). A file without one takes
   `mtp-<model file name>` from its folder, or the only MTP head there; `--mtp-model PATH` names another head file and
-  wins over both. The head drafts one token a step (an attention layer and a MoE FFN of its own, llama.cpp PR 35052). The model checks the draft together with the token before it,
-  so an accepted draft costs no step of its own; the sampled token is compared with the draft, so any sampler and
-  grammar work. A rejected draft costs a second two-token pass. `timings` carry `draft_n` and `draft_n_accepted`. It is
-  off without either flag, and a plain decode token runs on the GPU streams (`dev.rs`), which the head's decode does not:
-  at a context under 2048 tokens it was slower than no head on Vulkan (15 against 20 tok/s at 58-67 % accepted), at
-  about 3000 tokens faster (14 against 11.5 tok/s, 77 %). `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one
-  at a time as well and prints the logits' relative error and argmax of both.
+  wins over both. Without either flag nothing is drafted. The head drafts one token a step (an attention layer and a
+  MoE FFN of its own, llama.cpp PR 35052). The model checks the draft together
+  with the token before it, so an accepted draft costs no step of its own; the sampled token is compared with the draft,
+  so any sampler and grammar work. On Vulkan and HIP the check runs on the GPU streams (`dev.rs`), and a rejected draft
+  goes back to a copy of the recurrent state on the card and feeds one token. `timings` carry `draft_n` and
+  `draft_n_accepted`.
+  - A guess the head gives less than `STRATA_NEMO_MTP_MIN_P` (default 0.7) is not checked: a failed check costs most of
+    a step. `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
+  - `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one at a time as well and prints the logits' relative
+    error and argmax of both.
 - After a prompt the expert cache takes the experts the prompt used most, before the first reply token (0.1 to 0.9 s
   on an RX 9070 XT). `STRATA_NEMO_RESEED=N` caps the experts copied, 0 turns it off, as does
   `STRATA_NEMO_NOADMIT=1`.
