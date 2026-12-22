@@ -455,6 +455,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let mut m = NemoModel::new(g)?;
     crate::serve::warm_up(tok, |ids| { if let Err(e) = m.prefill(ids) { crate::say!("warm-up: {e:#}"); } m.reset(); })?;
     m.hold_experts();
+    super::forward::LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
     let max_ctx = m.cfg.n_ctx;
     // The number of the request, which its checkpoints keep (`Ckpts::add`).
     let mut req = 0u64;
