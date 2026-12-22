@@ -119,6 +119,7 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 /// bytes go to `packs`.
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
+    let src = m.data;
     let heap = if let Some(b) = repack_fp8(name, &m) {
         let mut p = packs.borrow_mut();
         (p.bf16, p.fp8) = (p.bf16 + m.data.len(), p.fp8 + b.len());
@@ -136,7 +137,7 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Resul
     if !name.contains("_exps") {
         m.gpu = crate::deepseek::mat::dev::get().and_then(|d| {
             let mut d = d.lock().unwrap();
-            if heap { d.upload_heap(m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
+            if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
         });
     }
     Ok(m)
