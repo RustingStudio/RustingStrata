@@ -278,9 +278,9 @@ struct Engine {
     /// NemoChonk Nano reads it too.
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
-    /// KV cache format: f16 (default, CPU and GPU), f32 (CPU baseline), or GPU quantized modes q8, q5, q4, q2,
+    /// KV cache format: f32 (CPU default), f16 (GPU default), f32 (CPU only), or GPU quantized modes q8, q5, q4, q2,
     /// turbo4/3/2 (or a "K-V" pair like f16-q8).
-    #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
+    #[arg(long, default_value = "auto", value_parser = parse_kv_arg)]
     kv: String,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, f32 (CPU), q8, q5, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "f32", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
@@ -334,7 +334,7 @@ struct Engine {
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
 fn parse_kv_arg(s: &str) -> Result<String, String> {
     let valid = |x: &str| matches!(x, "f16" | "f32" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
-    if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
+    if s == "auto" || valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
     else { Err(format!("unsupported --kv {s} (f16, f32, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
 }
 
@@ -370,7 +370,7 @@ mod kv_host_tests {
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
     let valid = |s: &str| matches!(s, "f16" | "f32" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
     fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
-    let base = match kv {
+    let base = match if kv == "auto" { "f16" } else { kv } {
         // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
         s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (canon(s), canon(s)) },
     };
@@ -400,7 +400,7 @@ fn set_kv_env(k: &str, v: &str) {
 /// Resolve the CPU KV-cache precision (`f16` or `f32`); explicitly rejects GPU-only quantized or mixed modes so
 /// CPU execution never claims a precision it does not allocate.
 fn resolve_cpu_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<rusting_strata::model::CpuKvPrecision> {
-    let (kk, vv) = effective_kv(kv, k, v)?;
+    let (kk, vv) = effective_kv(if kv == "auto" { "f32" } else { kv }, k, v)?;
     match (kk.as_str(), vv.as_str()) {
         ("f16", "f16") => Ok(rusting_strata::model::CpuKvPrecision::F16),
         ("f32", "f32") => Ok(rusting_strata::model::CpuKvPrecision::F32),
@@ -850,7 +850,7 @@ impl Engine {
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
         // mixed layout silently degrades to plain f16.
-        if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
+        if (self.kv != "auto" && self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
             set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
         }
         self.own_margin()
@@ -1022,6 +1022,7 @@ impl Engine {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
             r => r?,
         };
+        if self.kv == "auto" { self.kv = if bk.is_some() { "f16" } else { "f32" }.into(); }
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
         let mut v = read_calibration(model, &path, true);
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
@@ -7958,7 +7959,7 @@ mod preset_tests {
         let g = rusting_strata::gguf::Gguf::open(&p).unwrap();
         let m = rusting_strata::model::Model::load(&g).unwrap();
 
-        // Default `--kv` across CPU entry points (`generate`, `chat`, `bench`, `serve`) resolves to real F16 storage.
+        // Default `--kv` across CPU entry points resolves to real F32 storage.
         for argv in [
             vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi"],
             vec!["rustingstrata", "chat", "--model", "m.gguf"],
@@ -7974,18 +7975,18 @@ mod preset_tests {
             assert!(!engine.gpu);
             let mut runner = engine.runner(&m, &p).unwrap();
             let super::Runner::Cpu(_, ref st) = runner else { panic!("expected CPU runner") };
-            assert_eq!(st.kv_precision, CpuKvPrecision::F16);
+            assert_eq!(st.kv_precision, CpuKvPrecision::F32);
             runner.reset().unwrap();
             let super::Runner::Cpu(_, ref st) = runner else { panic!("expected CPU runner") };
-            assert_eq!(st.kv_precision, CpuKvPrecision::F16);
+            assert_eq!(st.kv_precision, CpuKvPrecision::F32);
         }
 
-        // Explicit `--kv f32` selects real F32 storage.
+        // Explicit `--kv f16` selects real F16 storage.
         let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
-            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--kv", "f32",
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--kv", "f16",
         ]).unwrap().cmd else { panic!() };
         let super::Runner::Cpu(_, st) = engine.runner(&m, &p).unwrap() else { panic!("expected CPU runner") };
-        assert_eq!(st.kv_precision, CpuKvPrecision::F32);
+        assert_eq!(st.kv_precision, CpuKvPrecision::F16);
 
         // Unsupported GPU-only quantized or mixed modes fail explicitly on CPU rather than silently using F32.
         for bad in ["--kv=q8", "--kv=q4", "--kv=f16-q8", "--kv=f16-f32"] {

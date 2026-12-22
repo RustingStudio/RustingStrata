@@ -206,15 +206,12 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--kv TYPE` | `f16` | CPU: `f16` or `f32`. GPU: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
+| `--kv TYPE` | CPU: `f32`; GPU: `f16` | CPU: `f16` or `f32`. GPU: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
 | `--k TYPE`, `--v TYPE` | from `--kv` | CUDA/Vulkan: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. CPU accepts only matching `f16` or `f32`. |
 
-- On CPU, `--kv f16` (the default) now allocates 16-bit `half::f16` K/V storage with F32 accumulation instead of the
-  legacy implicit F32 history. This can cause normal F16 rounding differences relative to legacy CPU runs; pass
-  `--kv f32` for the legacy F32 precision baseline. GPU-only quantized or mixed modes are rejected explicitly on CPU,
-  and `f32` is rejected on GPU.
-- On CPU, sliding-window attention layers use bounded ring-buffer storage capped at the layer's configured window;
-  full-attention layers keep their full history.
+- On CPU, the default `--kv f32` preserves the legacy F32 history. Explicit `--kv f16` allocates 16-bit
+  `half::f16` K/V storage with F32 accumulation and can cause normal rounding differences. GPU-only quantized or
+  mixed modes are rejected on CPU, and `f32` is rejected on GPU.
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
