@@ -86,10 +86,22 @@ const PLE_HIST: usize = (PLE_KERNEL - 1) * PLE_NGRAM;
 /// QSA: cells per pooled indexer key.
 const QSA_POOL: usize = 4;
 
+// A completed block never changes. Keep its normalized, rotated key for later
+// queries. The last partial block stays invisible to selection until complete.
+fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(&mut [f32])) {
+    let d = raw.len();
+    let start = pos / QSA_POOL * d;
+    if pos % QSA_POOL == 0 { ik.resize(start + d, 0.0); }
+    let block = &mut ik[start..start + d];
+    for (m, x) in block.iter_mut().zip(raw) { *m += x / QSA_POOL as f32; }
+    if (pos + 1) % QSA_POOL == 0 { finish(block); }
+}
+
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
-    /// k, v: pos x n_head_kv x head_dim; ik: pos x idx_head_dim raw QSA indexer keys (empty without an indexer).
+    /// k, v: pos x n_head_kv x head_dim; ik: one rotated QSA key per full block
+    /// followed by the running mean contribution of any incomplete block.
     Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
 }
 
@@ -1360,6 +1372,15 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn qsa_append(&self, il: usize, ik: &mut Vec<f32>, raw: &[f32], pos: usize) {
+        push_qsa_key(ik, raw, pos, |block| {
+            let start = pos + 1 - QSA_POOL;
+            let mean = block.to_vec();
+            ops::rms_norm(&mean, &self.f(il, "indexer.k_norm.weight"), self.cfg.eps, block);
+            self.rope(block, start, [start as i32; 4]);
+        });
+    }
+
     /// QSA (qwen4exp sparse attention): the cells row `pos` attends to, or None for all of them. Keys are pooled
     /// in blocks of QSA_POOL cells: mean of the raw indexer keys, RMS-normed and rotated to the block's first
     /// position. Each complete block scores sum over heads of relu(q_h . k) / sqrt(head_dim); the top
@@ -1368,7 +1389,7 @@ impl<'a> Model<'a> {
     fn qsa(&self, il: usize, h: &[f32], ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4]) -> Option<Vec<usize>> {
         let c = &self.cfg;
         if c.idx_top_k == 0 || il >= c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err() { return None; }
-        ik.extend_from_slice(&self.mv(&self.t(il, "indexer.k_proj.weight"), h));
+        self.qsa_append(il, ik, &self.mv(&self.t(il, "indexer.k_proj.weight"), h), pos);
         if (pos + 1) / QSA_POOL <= c.idx_top_k / QSA_POOL { return None; }
         Some(self.qsa_select(il, &self.mv(&self.t(il, "indexer.q_proj.weight"), h), ik, pos, rope_pos))
     }
@@ -1382,7 +1403,7 @@ impl<'a> Model<'a> {
         let top = c.idx_top_k / QSA_POOL;
         let qp = if (pos + hs.len()) / QSA_POOL > top { self.mm(&self.t(il, "indexer.q_proj.weight"), hs, q) } else { Vec::new() };
         kp.iter().enumerate().map(|(t, k)| {
-            ik.extend_from_slice(k);
+            self.qsa_append(il, ik, k, pos + t);
             ((pos + t + 1) / QSA_POOL > top).then(|| self.qsa_select(il, &qp[t], ik, pos + t, rope[t]))
         }).collect()
     }
@@ -1392,23 +1413,23 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let (nh, d) = (c.idx_n_head, c.idx_head_dim);
         let (nb, top) = ((pos + 1) / QSA_POOL, c.idx_top_k / QSA_POOL);
-        let (qn, kn) = (self.f(il, "indexer.q_norm.weight"), self.f(il, "indexer.k_norm.weight"));
+        let qn = self.f(il, "indexer.q_norm.weight");
         let mut q = vec![0f32; nh * d];
         for i in 0..nh {
             ops::rms_norm(&qr[i * d..(i + 1) * d], &qn, c.eps, &mut q[i * d..(i + 1) * d]);
             self.rope(&mut q[i * d..(i + 1) * d], pos, rope_pos);
         }
         let mut score = vec![0f32; nb];
-        let (mut mean, mut k) = (vec![0f32; d], vec![0f32; d]);
-        for (b, s) in score.iter_mut().enumerate() {
-            mean.fill(0.0);
-            for t in b * QSA_POOL..(b + 1) * QSA_POOL {
-                for (m, x) in mean.iter_mut().zip(&ik[t * d..(t + 1) * d]) { *m += x / QSA_POOL as f32; }
+        let scale = (d as f32).sqrt();
+        if nh == 4 {
+            let packed = ops::pack_heads::<4>(&q, d);
+            ops::packed_dots(&packed, nb, |b| &ik[b * d..(b + 1) * d], |b, row| {
+                score[b] = row.into_iter().map(|x| x.max(0.0)).sum::<f32>() / scale;
+            });
+        } else {
+            for (s, k) in score.iter_mut().zip(ik.chunks_exact(d)) {
+                *s = q.chunks(d).map(|qh| qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>().max(0.0)).sum::<f32>() / scale;
             }
-            ops::rms_norm(&mean, &kn, c.eps, &mut k);
-            self.rope(&mut k, b * QSA_POOL, [(b * QSA_POOL) as i32; 4]);
-            *s = q.chunks(d).map(|qh| qh.iter().zip(&k).map(|(a, b)| a * b).sum::<f32>().max(0.0)).sum::<f32>()
-                / (d as f32).sqrt();
         }
         let mut blocks = ops::top_k(&score, top);
         blocks.sort_unstable();
@@ -1463,21 +1484,33 @@ impl<'a> Model<'a> {
         vc.extend_from_slice(v);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
-        let mut sc = vec![0f32; cells.len()];
-        for i in 0..nh {
-            let g = i / (nh / nkv);
-            let qh = &q[i * hd..(i + 1) * hd];
-            for (&t, s) in cells.iter().zip(sc.iter_mut()) {
-                let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+        // Qwen4 has eight queries per KV head. Four at a time leaves four
+        // independent tasks and avoids a separate cache scan for every head.
+        if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64 {
+            out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
+                let start = group * 4 * hd;
+                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, kc, vc, cells.len(), scale,
+                    |i| (cells[i] * nkv + group / 2) * hd, ops::softmax);
+            });
+        } else {
+            let mut sc = vec![0f32; cells.len()];
+            for i in 0..nh {
+                let g = i / (nh / nkv);
+                let qh = &q[i * hd..(i + 1) * hd];
+                for (&t, s) in cells.iter().zip(sc.iter_mut()) {
+                    let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
+                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                }
+                ops::softmax_sink(&mut sc, sinks.get(i).copied());
+                let oh = &mut out[i * hd..(i + 1) * hd];
+                for (&t, p) in cells.iter().zip(&sc) {
+                    let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
+                    for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                }
             }
-            ops::softmax_sink(&mut sc, sinks.get(i).copied());
-            let oh = &mut out[i * hd..(i + 1) * hd];
-            for (&t, p) in cells.iter().zip(&sc) {
-                let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
-            }
-            if c.q_gate {
+        }
+        if c.q_gate {
+            for (i, oh) in out.chunks_exact_mut(hd).enumerate() {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];
                 for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
             }
@@ -1616,6 +1649,27 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
 mod tests {
     use super::*;
     use crate::testutil::make_qwen3;
+
+    #[test]
+    fn qsa_pools_once_per_complete_block() {
+        let raw: Vec<_> = (0..43).map(|i| [(i as f32).sin(), -(i as f32)]).collect();
+        let mut keys = Vec::new();
+        let mut count = 0;
+        for (pos, row) in raw.iter().enumerate() {
+            push_qsa_key(&mut keys, row, pos, |block| {
+                count += 1;
+                block[0] *= count as f32;
+            });
+            assert_eq!(count, (pos + 1) / QSA_POOL);
+            assert_eq!(keys.len(), (pos + 1).div_ceil(QSA_POOL) * 2);
+            for (b, rows) in raw[..=pos].chunks_exact(QSA_POOL).enumerate() {
+                let mut mean = [0.0; 2];
+                for x in rows { for j in 0..2 { mean[j] += x[j] / QSA_POOL as f32; } }
+                mean[0] *= (b + 1) as f32;
+                assert_eq!(keys[2 * b..2 * b + 2], mean);
+            }
+        }
+    }
 
     #[test]
     fn minicpm5_selection_bias_does_not_change_expert_weights() {

@@ -578,6 +578,12 @@ pub trait Backend: Send {
     fn nemo_attn_chunk(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _p0: usize, _nt: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_attn_chunk not implemented", self.name())
     }
+    /// Nemo prompt experts with the CPU Q8_K reduction order. Each tile holds a weight
+    /// address, a first output row and a count of up to four input rows.
+    fn nemo_iq(&self, _ty: GgmlType, _tiles: u64, _ntiles: usize, _ids: u64, _x: u64, _q: u64,
+               _out: u64, _rows: usize, _cols: usize, _nx: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_iq not implemented", self.name())
+    }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }

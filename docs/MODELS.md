@@ -216,9 +216,14 @@ rustingstrata generate --backend cuda --model Muse-Glimmer-1.5-30B-INT4-Q4_K.ggu
 rustingstrata serve --backend vulkan --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
-Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input and DFlash2 are experimental and unverified.
-For images, add a matching `--mmproj`. For speculative decoding, pass the matching DFlash2 GGUF
-with `--draft-model`. The target does not have an MTP head. Use the chat completions endpoint for serving.
+Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input is experimental and needs a matching `--mmproj`.
+Use the chat completions endpoint for serving.
+
+For speculative decoding, add `--draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`.
+The target has no MTP head. DFlash2 starts with a block of four tokens including the anchor.
+A full match doubles the block up to the drafter's limit. When most proposals miss, a wide block drops back to four. A further miss can reduce it to two.
+If the single proposal at that width misses, the target generates four tokens before trying again.
+Set `STRATA_DFLASH_BLOCK=4` for the previous fixed width without pauses. Omit the draft model for ordinary greedy decoding.
 
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 
