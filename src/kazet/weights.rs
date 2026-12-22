@@ -11,7 +11,7 @@ pub(super) struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
-    pub fn new(g: &'a Gguf) -> Result<Self> {
+    pub fn new(g: &'a Gguf, ctx: usize) -> Result<Self> {
         ensure!(is(g), "expected a KazeT GGUF");
         let string = |k: &str| {
             g.meta
@@ -38,13 +38,18 @@ impl<'a> Loader<'a> {
         // These are the dimensions and operations of the Kaze-T1 forward below.
         // Optimizer fields and the optional Base MTP head don't affect next-token logits.
         let cfg = &model["config"];
+        let limit = g
+            .get("kazet.context_length")?
+            .as_u64()
+            .context("invalid KazeT context length")?;
+        check_context(limit, ctx)?;
         let expected = json!({
             "vocab_size":VOCAB,"d_model":256,"n_layers":6,"n_heads":4,"n_kv_heads":4,"head_dim":64,
             "d_ff":640,"moe_d_ff":256,"num_experts":8,"experts_per_token":2,"moe_layers":[2,3],
             "mixers":["GatedDelta","Mla","GatedDelta","Attention","GatedDelta","Mla"],
             "mla":{"n_heads":4,"content_dim":32,"rope_dim":32,"value_dim":64,"kv_rank":64},
             "gated_delta":{"n_heads":4,"key_dim":32,"value_dim":96,"conv_size":4,"gate_rank":16,"chunk":64},
-            "shared_expert":true,"max_seq_len":MAX_CTX,"rope_base":500000.0,"rope_scaling":null,
+            "shared_expert":true,"max_seq_len":limit,"rope_base":500000.0,"rope_scaling":null,
             "rmsnorm_eps":1e-6,"tie_embeddings":true,"causal":true,"lora":null,
             "looping":{"start":2,"len":2,"count":3},"moe_passes":3,
             "features":{"qk_norm":false,"attention_gate":null,"value_residual":false,"logit_softcap":null,"ngram":null},
@@ -186,9 +191,32 @@ impl Tensor<'_> {
     }
 }
 
+fn check_context(limit: u64, ctx: usize) -> Result<()> {
+    ensure!(
+        limit == 2048 || limit == MAX_CTX as u64,
+        "unsupported KazeT context length {limit}"
+    );
+    ensure!(
+        (1..=limit as usize).contains(&ctx),
+        "KazeT context must be 1..={limit}"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_context_limits() {
+        for limit in [2048, 32768] {
+            assert!(check_context(limit, 0).is_err());
+            assert!(check_context(limit, limit as usize).is_ok());
+            assert!(check_context(limit, limit as usize + 1).is_err());
+        }
+        assert!(check_context(32768, 32000).is_ok());
+        assert!(check_context(2048, 32000).is_err());
+    }
 
     #[test]
     fn packed_memory_crosses_block_boundary() {
