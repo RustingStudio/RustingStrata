@@ -8312,6 +8312,19 @@ mod preset_tests {
         let super::Runner::Cpu(_, st) = engine.runner(&m, &p).unwrap() else { panic!("expected CPU runner") };
         assert_eq!(st.kv_precision, CpuKvPrecision::F16);
 
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--kv", "f32",
+        ]).unwrap().cmd else { panic!() };
+        let super::Runner::Cpu(_, st) = engine.runner(&m, &p).unwrap() else { panic!("expected CPU runner") };
+        assert_eq!(st.kv_precision, CpuKvPrecision::F32);
+
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "nonexistent-gpu",
+        ]).unwrap().cmd else { panic!() };
+        engine.cpu_fallback = true;
+        let super::Runner::Cpu(_, st) = engine.runner(&m, &p).unwrap() else { panic!("expected CPU fallback") };
+        assert_eq!(st.kv_precision, CpuKvPrecision::F32);
+
         // Unsupported GPU-only quantized or mixed modes fail explicitly on CPU rather than silently using F32.
         for bad in ["--kv=q8", "--kv=q4", "--kv=f16-q8", "--kv=f16-f32"] {
             let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
