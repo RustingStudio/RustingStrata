@@ -1,5 +1,8 @@
 //! `--kv q8`: the KV cache stores q8_0 blocks. Its own process, since the kernel module is compiled per KV format.
 mod common;
+#[path = "../src/testutil.rs"]
+#[allow(dead_code)]
+mod testutil;
 use common::{down, up};
 use rusting_strata::backend::Backend;
 use rusting_strata::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
@@ -273,4 +276,32 @@ fn q8_multi_slot_matches_single() {
             assert_eq!(g, w, "q8 slot {s} step {k}");
         }
     }
+}
+
+/// `STRATA_KV_HOST` with K and V of different types (`--k f16 --v q8` and the reverse): prefill copies each cache with
+/// its own row size, so a prompt that nearly fills the context gives the logits of the same caches in VRAM.
+#[test]
+fn host_kv_prefill_with_split_types_matches_vram() {
+    use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::Model};
+    let gpu = common::gpu_lock();
+    let path = std::env::temp_dir().join(format!("strata_kv_host_split_{}.gguf", std::process::id()));
+    testutil::make_qwen3(&path, 0);
+    let g = Gguf::open(&path).unwrap();
+    let m = Model::load(&g).unwrap();
+    let ids: Vec<u32> = (0..1900).map(|i| i * 5 % 7 + 1).collect();
+    for (k, v) in [("f16", "q8"), ("q8", "f16")] {
+        let _k = common::EnvVar::set(&gpu, "STRATA_KV_K", k);
+        let _v = common::EnvVar::set(&gpu, "STRATA_KV_V", v);
+        let run = |host: &str| -> Vec<(&'static str, Vec<f32>)> {
+            let _h = common::EnvVar::set(&gpu, "STRATA_KV_HOST", host);
+            common::backends().into_iter().map(|(bk, dev)| {
+                let mut gm = GpuModel::load(&m, dev, 2048, 256, 0, 0).unwrap();
+                gm.short = 0;
+                (bk, gm.prefill(&ids).unwrap_or_else(|e| panic!("{bk}, K {k}, V {v}, host KV {host:?}: {e:#}")))
+            }).collect()
+        };
+        let want = run("");
+        for ((bk, got), (_, want)) in run("all").into_iter().zip(want) { assert_eq!(got, want, "{bk}: K {k}, V {v}"); }
+    }
+    std::fs::remove_file(&path).ok();
 }
