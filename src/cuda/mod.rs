@@ -1034,7 +1034,7 @@ impl Gpu {
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
         for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
-            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2439,6 +2439,20 @@ impl Backend for Gpu {
         launch!(self, "nemo_scan", cfg(((h * dv / 4) as u32, 1), 32, 0), mixed, al, be, gt, dtb, a, s, o,
             h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or_default(), dmin.is_some() as i32);
         launch!(self, "nemo_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_iq(&self, ty: GgmlType, tiles: u64, ntiles: usize, ids: u64, x: u64, q: u64,
+               out: u64, rows: usize, cols: usize, nx: usize) -> anyhow::Result<()> {
+        let kind = match ty {
+            GgmlType::IQ2XXS => 16i32, GgmlType::IQ2XS => 17, GgmlType::IQ1S => 19, GgmlType::IQ2S => 22,
+            _ => bail!("unsupported Nemo expert type"),
+        };
+        anyhow::ensure!(cols % 256 == 0 && rows % 16 == 0 && ntiles <= 65535, "invalid Nemo expert shape");
+        let blocks = i32::try_from(nx * (cols / 256))?;
+        launch!(self, "nemo_q8k", cfg(((blocks as u32).div_ceil(8), 1), 256, 0), x, q, blocks);
+        launch!(self, "nemo_iq", cfg(((rows / 16) as u32, ntiles as u32), 128, 0),
+            kind, tiles, ids, q, out, rows as i32, (cols / 256) as i32, blocks);
         Ok(())
     }
 

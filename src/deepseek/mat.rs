@@ -1375,6 +1375,62 @@ pub(crate) mod dev {
             sides.iter().flat_map(|s| s.iter()).filter(|m| m.gpu == Some(STAGED))
                 .map(|m| m.data.len().next_multiple_of(64)).sum()
         }
+        /// The large recurrent projections share one prompt. Upload it once and
+        /// read each output directly into its final vector, even past SCRATCH.
+        pub(crate) fn nemo_projections(&self, ms: &[&Mat], xs: &[&[f32]]) -> Option<Vec<Vec<f32>>> {
+            let d = self.part_of(ms.first()?)?;
+            let p = &self.parts[d];
+            let (cols, n) = (ms[0].cols, xs.len());
+            if p.be.name() != "cuda" || xs.iter().any(|x| x.len() != cols)
+                || ms.iter().any(|m| m.cols != cols || m.gpu == Some(STAGED) || self.part_of(m) != Some(d)) { return None; }
+            let mut sizes = vec![4 * cols * n];
+            sizes.extend(ms.iter().map(|m| 4 * m.rows * n));
+            let (buf, off) = sections(p, &sizes)?;
+            p.be.put(&xs.concat(), &buf, 0).ok()?;
+            for (m, &at) in ms.iter().zip(&off[1..]) {
+                p.be.gemm_dense(self.tensor(m.gpu?), n, buf.addr(), cols, buf.addr() + at as u64, m.rows, 0).ok()?;
+            }
+            trip();
+            ms.iter().zip(&off[1..]).map(|(m, &at)| p.be.get(&buf, at / 4, n * m.rows).ok()).collect()
+        }
+
+        /// One projection of a group of Nemo experts. Preserve expert-major pair order
+        /// so that the host can use the same tanh and weighted sum as the CPU path.
+        pub(crate) fn nemo_iq_rows(&self, mats: &[Mat], counts: &[usize], ids: Option<&[i32]>, x: &[f32]) -> Option<Vec<f32>> {
+            let first = mats.first()?;
+            let d = self.part_of(first)?;
+            let p = &self.parts[d];
+            let (ty, rows, cols) = (first.ty, first.rows, first.cols);
+            if p.be.name() != "cuda" || mats.len() != counts.len() || rows == 0 || cols == 0 || x.len() % cols != 0
+                || rows % 16 != 0 || cols % 256 != 0 || first.int_dot().is_none()
+                || mats.iter().any(|m| self.part_of(m) != Some(d) || m.scale != 1.0
+                    || (m.ty, m.rows, m.cols) != (ty, rows, cols)) { return None; }
+            let nx = x.len() / cols;
+            let np = counts.iter().sum::<usize>();
+            if np == 0 || ids.map_or(nx != np, |v| v.len() != np || v.iter().any(|&i| i as usize >= nx)) { return None; }
+            let nt = counts.iter().map(|n| n.div_ceil(4)).sum::<usize>();
+            // Output, float inputs, Q8_K bytes plus one f32 scale per block,
+            // tile descriptors, optional source indices and staged weights.
+            let (b, off) = sections(p, &[4 * np * rows, 4 * x.len(), 260 * (x.len() / 256),
+                16 * nt, 4 * ids.map_or(0, |v| v.len()), Self::stage_bytes(&[mats])])?;
+            let ptrs = self.stage_weights(p, &[mats], &b, off[5])?;
+            let mut tiles = Vec::with_capacity(2 * nt);
+            let mut start = 0;
+            for (ptr, &count) in ptrs.into_iter().zip(counts) {
+                for j in (0..count).step_by(4) {
+                    tiles.extend([ptr, (start + j) as u64 | ((count - j).min(4) as u64) << 32]);
+                }
+                start += count;
+            }
+            p.be.htod(bytes_of(&tiles), &b, off[3]).ok()?;
+            p.be.htod(bytes_of(x), &b, off[1]).ok()?;
+            let at = |i: usize| b.addr() + off[i] as u64;
+            let index = if let Some(ids) = ids { p.be.htod(bytes_of(ids), &b, off[4]).ok()?; at(4) } else { 0 };
+            p.be.nemo_iq(ty, at(3), nt, index, at(1), at(2), b.addr(), rows, cols, nx).ok()?;
+            trip();
+            p.be.get(&b, 0, np * rows).ok()
+        }
+
         fn stage_weights(&self, p: &Part, sides: &[&[Mat]], b: &Buf, mut off: usize) -> Option<Vec<u64>> {
             sides.iter().flat_map(|s| s.iter()).map(|m| Some(match m.gpu? {
                 STAGED => {

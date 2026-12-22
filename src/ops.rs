@@ -135,7 +135,7 @@ pub(crate) fn pack_heads<const H: usize>(q: &[f32], width: usize) -> Vec<[f32; H
 }
 
 #[inline]
-fn head_dots<const H: usize>(q: &[[f32; H]], key: &[f32]) -> [f32; H] {
+pub(crate) fn head_dots<const H: usize>(q: &[[f32; H]], key: &[f32]) -> [f32; H] {
     debug_assert_eq!(q.len(), key.len());
     let mut scores = [0.0; H];
     for (row, &k) in q.iter().zip(key) {

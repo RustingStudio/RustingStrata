@@ -3490,6 +3490,109 @@ extern "C" __global__ void nemo_norm(float* out, const float* norm, int h, int d
 }
 
 // NemoChonk's shared and routed experts. Keep the intermediate on the device.
+#if !STRATA_HIP
+// Match cpu_moe::quantize_q8k even when the regular GEMM uses per-32 scales.
+// One warp quantizes one 256-element block, with ties going to the first value.
+extern "C" __global__ void nemo_q8k(const float* x, int* q, int blocks) {
+    int b = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (b >= blocks) return;
+    float v[8], peak = 0.f;
+    int pos = 256;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int i = lane + 32*j;
+        v[j] = x[b*256+i];
+        if (fabsf(v[j]) > fabsf(peak)) { peak = v[j]; pos = i; }
+    }
+    float d, id;
+    q8k_scale(peak, pos, d, id);
+    if (!lane) q[blocks*64+b] = __float_as_int(d);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        ((signed char*)q)[b*256+lane+32*j] = (signed char)__float2int_rn(v[j]*id);
+}
+
+// Each group of eight lanes mirrors one AVX2 accumulator. Reuse the decoded
+// weights across up to four routed tokens. IQ1_S keeps its delta sum separate.
+template<int T>
+__device__ void nemo_iq_dot(const u64* tiles, const int* ids, const int* q, float* out,
+                            int rows, int nb, int blocks) {
+    int lane = threadIdx.x % 8, row = blockIdx.x*16 + threadIdx.x/8;
+    const u64* tile = tiles + 2*blockIdx.y;
+    int first = (int)tile[1], count = tile[1] >> 32;
+    const int bytes = T == 16 ? 66 : T == 17 ? 74 : T == 22 ? 82 : 50;
+    const u8* w = (const u8*)tile[0] + row*nb*bytes;
+    int src[4];
+    float sum[4] = {}, delta[4] = {};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int i = first + (j < count ? j : 0);
+        src[j] = (ids ? ids[i] : i)*nb;
+    }
+    for (int i = 0; i < nb; ++i) {
+        const u8* b = w + i*bytes;
+        int acc[4] = {}, bias[4] = {};
+        #pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            int l = lane/2, scale, sign = 0;
+            u64 grid;
+            if (T == 19) {
+                int h = ld16(b + 34 + 2*ib);
+                grid = iq1s_grid[b[2+4*ib+l] | (((h >> (3*l)) & 7) << 8)];
+                scale = 2*((h >> 12) & 7)+1;
+                sign = (h & 32768) ? -scale : scale;
+            } else if (T == 16) {
+                u32 h = ld16(b+6+8*ib) | (ld16(b+8+8*ib)<<16);
+                grid = iq2xxs_grid[b[2+8*ib+l]];
+                scale = 2*(h >> 28)+1;
+                sign = ksigns_iq2xs[(h >> (7*l)) & 127];
+            } else if (T == 17) {
+                int h = ld16(b+2+8*ib+2*l);
+                grid = iq2xs_grid[h & 511];
+                scale = 2*((b[66+ib] >> (4*(l/2))) & 15)+1;
+                sign = ksigns_iq2xs[h >> 9];
+            } else {
+                grid = iq2s_grid[b[2+4*ib+l] | ((b[66+ib] << (8-2*l)) & 768)];
+                scale = 2*((b[74+ib] >> (4*(l/2))) & 15)+1;
+                sign = b[34+4*ib+l];
+            }
+            int g = (int)(grid >> (32*(lane & 1)));
+            if (T != 19) g = apply_signs(g, (sign >> (4*(lane & 1))) & 15);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int x = q[(src[j]+i)*64+ib*8+lane];
+                acc[j] += scale*__dp4a(g, x, 0);
+                if (T == 19) bias[j] += sign*__dp4a(0x01010101, x, 0);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float d = ldh(b)*__int_as_float(q[blocks*64+src[j]+i]);
+            sum[j] = fmaf(d, (float)acc[j], sum[j]);
+            if (T == 19) {
+                int z = bias[j];
+                for (int step = 4; step; step >>= 1) z += __shfl_xor_sync(0xffffffff, z, step, 8);
+                delta[j] = __fadd_rn(delta[j], __fmul_rn(d*0.125f, (float)z));
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float s = sum[j];
+        for (int step = 4; step; step >>= 1) s += __shfl_xor_sync(0xffffffff, s, step, 8);
+        if (!lane && j < count) out[(first+j)*rows+row] = T == 19 ? s+delta[j] : s*0.125f;
+    }
+}
+
+extern "C" __global__ void nemo_iq(int ty, const u64* tiles, const int* ids, const int* q,
+                                   float* out, int rows, int nb, int blocks) {
+    if (ty == 16) nemo_iq_dot<16>(tiles, ids, q, out, rows, nb, blocks);
+    if (ty == 17) nemo_iq_dot<17>(tiles, ids, q, out, rows, nb, blocks);
+    if (ty == 19) nemo_iq_dot<19>(tiles, ids, q, out, rows, nb, blocks);
+    if (ty == 22) nemo_iq_dot<22>(tiles, ids, q, out, rows, nb, blocks);
+}
+#endif
+
 extern "C" __global__ void nemo_relu_sqr(float* x, int n, float lim) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
