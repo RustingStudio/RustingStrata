@@ -303,6 +303,14 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
   at a context under 2048 tokens it was slower than no head on Vulkan (15 against 20 tok/s at 58-67 % accepted), at
   about 3000 tokens faster (14 against 11.5 tok/s, 77 %). `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one
   at a time as well and prints the logits' relative error and argmax of both.
+- After a prompt the expert cache takes the experts the prompt used most, before the first reply token (0.1 to 0.9 s
+  on an RX 9070 XT). `STRATA_NEMO_RESEED=N` caps the experts copied, 0 turns it off, as does
+  `STRATA_NEMO_NOADMIT=1`.
+- `--vram-margin` caps the weight budget, which is `STRATA_DS_GPU_FRACTION` (default 0.8) of the free VRAM; in fast mode
+  on Vulkan a prompt's buffers leave the margin free too.
+  A fraction of 0.95 on a 16 GB card slowed long prompts by a third to a half and decode gained 2-3 % at most.
+  `--kv-host` has no effect: the K/V is on the card up to 2048 tokens and on the host past that, in fast mode on Vulkan
+  on the card there too.
 - Tool calls: the template renders `tools`, earlier calls and `tool` messages as llama.cpp does; a reply's
   `[TOOL_CALLS]name[ARGS]{...}` goes out as OpenAI `tool_calls` (finish reason `tool_calls`), and a call that does not
   parse stays in `content` as the model wrote it. `tool_choice` `none` bans the call token; `required` makes the reply

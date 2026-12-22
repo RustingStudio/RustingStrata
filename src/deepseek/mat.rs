@@ -2330,7 +2330,53 @@ pub(crate) mod dev {
             }
             Some(i)
         }
-
+        /// Refill the expert cache from use counts: every expert of the model as its two matrices `(data, type, rows, cols,
+        /// scale)` and how often a decode token is expected to use it. The most used ones that are not in VRAM take the
+        /// slots of the least used ones that are, while that gains more than `gain` uses a token, `max` experts at most.
+        /// The counts `admit` compares start from the same figures. The caller has synchronised the queue. Returns the
+        /// number of experts copied.
+        #[allow(clippy::type_complexity)]
+        pub fn reseed(&mut self, experts: &[([(&[u8], GgmlType, usize, usize, f32); 2], f32)], gain: f32, max: usize) -> usize {
+            // A prompt that borrows the cache holds the slots' addresses.
+            if self.lending { return 0; }
+            self.reclaim();
+            self.placed_lru = None;
+            // What a use every token adds up to under the halving every 4096 lookups, at some 560 lookups a token.
+            const STEADY: f32 = 14.0;
+            let key = |m: &(&[u8], GgmlType, usize, usize, f32)| m.0.as_ptr() as usize;
+            let (mut held, mut missing) = (vec![], vec![]);
+            for (i, (ms, n)) in experts.iter().enumerate() {
+                let slot = |m| self.ex.get(&key(m)).copied().filter(|&p| !self.pending.contains(&self.exs[p].0) && !self.pinned.contains(&self.exs[p].1));
+                match (slot(&ms[0]), slot(&ms[1])) {
+                    (Some(a), Some(b)) => {
+                        for p in [a, b] { self.exs[p].3 = n * STEADY; }
+                        if gpu_of(self.exs[a].0) == gpu_of(self.exs[b].0) { held.push((*n, i, [a, b])); }
+                    }
+                    (None, None) => { self.seen.insert(key(&ms[0]), n * STEADY); missing.push((*n, i)); }
+                    _ => {}
+                }
+            }
+            held.sort_by(|a, b| a.0.total_cmp(&b.0));
+            missing.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut done = 0;
+            for (&(n, i), &(old_n, old, slots)) in missing.iter().zip(&held).take(max) {
+                if n <= old_n + gain { break; }
+                let (new, was) = (&experts[i].0, &experts[old].0);
+                if (0..2).any(|j| (new[j].1, new[j].2, new[j].3) != (was[j].1, was[j].2, was[j].3)) { continue; }
+                for j in 0..2 {
+                    let (id, _, _, _) = self.exs[slots[j]];
+                    // A failed copy leaves the slot's bytes unknown: no expert may be found there.
+                    self.ex.remove(&key(&was[j]));
+                    if !self.refill(id, new[j].0, new[j].4) { self.exs[slots[j]] = (id, 0, 0, 0.0); return done; }
+                    self.ex.insert(key(&new[j]), slots[j]);
+                    self.exs[slots[j]] = (id, key(&new[j]), self.now, n * STEADY);
+                }
+                self.seen.remove(&key(&new[0]));
+                self.seen.insert(key(&was[0]), old_n * STEADY);
+                done += 1;
+            }
+            done
+        }
         /// Make the matrix at `data` resident as a view of VRAM at `addr` that the caller owns (an expert pool slot),
         /// so lookups such as a prompt chunk's find it. Not counted against the budget, never evicted here; `unpin`
         /// before the slot changes. Nothing changes when the matrix already has an entry.

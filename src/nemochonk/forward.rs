@@ -139,6 +139,11 @@ pub struct NemoModel<'a> {
     rows: Vec<Vec<f32>>,
     /// The next forward returns the logits of every token, not the last one's.
     all_logits: bool,
+    /// How often the prompt's chunks used each expert (`[layer][expert]`, the MTP head's layer last), in tokens, and the
+    /// tokens counted; older chunks count half (`reseed_experts`).
+    uses: std::sync::Mutex<(Vec<f32>, f32)>,
+    /// The prompt that was read still borrows the expert cache: `reseed_experts` runs when the loan ends.
+    reseed_due: bool,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -675,6 +680,8 @@ impl<'a> NemoModel<'a> {
             mtp: None,
             rows: vec![],
             all_logits: false,
+            uses: Default::default(),
+            reseed_due: false,
             _repacked: packs.boxes,
             homed,
             _homes: homes,
@@ -696,6 +703,7 @@ impl<'a> NemoModel<'a> {
         crate::deepseek::mat::forget_rows(&self.card_keys());
         self.rows.clear();
         if let Some(h) = &mut self.mtp { h.reset(); }
+        *self.uses.lock().unwrap() = Default::default();
     }
 
     /// Snapshot the state after `toks` for `restore` (see `Checkpoint`): the recurrent states come from where they
@@ -1101,6 +1109,7 @@ impl<'a> NemoModel<'a> {
         let asked = chunk_asked();
         let (mut limit, min) = if self.dumping() && !matches!(asked, Chunk::Fixed(_)) { (usize::MAX, usize::MAX) } else { asked.sizes(card) };
         let mut done = 0;
+        self.reseed_due = false;
         self.prompt_end = (self.toks.len() + toks.len()).max(self.prompt_total);
         if self.toks.len() + toks.len() >= self.prompt_total { self.prompt_total = 0; }
         // A server's next piece of the same prompt keeps the size found for the one before.
@@ -1122,7 +1131,16 @@ impl<'a> NemoModel<'a> {
             let out = self.forward(&toks[done..done + n], last)?;
             self.head_catch_up();
             done += n;
-            if last { self.hold_experts(); return Ok(out); }
+            if last {
+                // A server's prompt goes on in its next piece, and one that borrows the cache first gives the slots back
+                // (`lend_end`).
+                if self.prompt_total == 0 {
+                    self.reseed_due = self.lend.lock().unwrap().is_some();
+                    if !self.reseed_due { self.reseed_experts(); }
+                }
+                self.hold_experts();
+                return Ok(out);
+            }
             crate::term::prefilled(n);
         }
         Ok(vec![])
@@ -1173,6 +1191,27 @@ impl<'a> NemoModel<'a> {
             if !resident { return (up, down); }
         }
         (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))
+    }
+
+    /// After a prompt: the expert cache takes the experts the prompt used most (`Dev::reseed`), so decode starts with
+    /// them instead of whatever the first chunk touched first. A prompt that borrowed the cache does so once it is given
+    /// back, with the first token of the reply. `STRATA_NEMO_RESEED` caps the experts copied (0: off);
+    /// `STRATA_NEMO_NOADMIT` and `--fixed-experts` keep the cache as it is.
+    fn reseed_experts(&self) {
+        let max: usize = std::env::var("STRATA_NEMO_RESEED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        let (uses, nt) = std::mem::take(&mut *self.uses.lock().unwrap());
+        if self.fixed || max == 0 || nt < 64.0 || std::env::var_os("STRATA_NEMO_NOADMIT").is_some() { return; }
+        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let (t0, ne) = (std::time::Instant::now(), self.cfg.n_expert);
+        let mut all = vec![];
+        for il in 0..uses.len() / ne {
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layer_at(il).ffn else { continue };
+            let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
+            for e in 0..ne { all.push(([mat(up_exps.expert_host(e, ne)), mat(down_exps.expert_host(e, ne))], uses[il * ne + e] / nt)); }
+        }
+        // A swap costs about one CPU expert run a few times over: it must save a use in some 50 tokens.
+        let n = d.lock().unwrap().reseed(&all, 0.02, max);
+        if std::env::var_os("STRATA_DS_PROF").is_some() { eprintln!("PROF reseed: {n} experts in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3); }
     }
 
     /// `STRATA_NEMO_CHECK_DEV=1`: each all-device decode token is also run on the host path from the same state, and
@@ -1632,6 +1671,7 @@ impl<'a> NemoModel<'a> {
             };
             self.select(il, &logits)
         };
+        self.count_uses(il, nt, &by_e);
         M_PROJ_NS.fetch_add(t_m.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // With the expert cache lent to the prompt (`Lend`), every expert has its weights on the card when its layer
         // runs: in its VRAM slot or in the staging its layer's copy filled. Otherwise the staged ones stream through
@@ -2389,6 +2429,7 @@ impl<'a> NemoModel<'a> {
         if self.dumping() && nt == 1 { self.tr("ffn_moe_logits", il as i32, &logits); }
         let (sels, by_e) = self.select(il, &logits);
         let big = nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
+        if big { self.count_uses(il, nt, &by_e); }
         let (sums, shared): (Vec<Vec<f32>>, Vec<f32>) = if big {
             self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh, pre_shared)
         } else {
@@ -2537,6 +2578,20 @@ impl<'a> NemoModel<'a> {
         let by_e = Self::by_expert(&sels);
         ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         (sels, by_e)
+    }
+
+    /// Adds a prompt chunk's uses of layer `il`'s experts to `uses`.
+    fn count_uses(&self, il: usize, nt: usize, by_e: &std::collections::BTreeMap<usize, Vec<(usize, usize)>>) {
+        let ne = self.cfg.n_expert;
+        let mut u = self.uses.lock().unwrap();
+        let (uses, total) = &mut *u;
+        uses.resize((self.layers.len() + self.mtp.is_some() as usize) * ne, 0.0);
+        // The first layer with experts starts a chunk.
+        if (0..il).all(|l| !matches!(self.layers[l].ffn, Some((_, _, Ffn::Moe { .. })))) {
+            uses.iter_mut().for_each(|x| *x *= 0.5);
+            *total = 0.5 * *total + nt as f32;
+        }
+        for (&e, t) in by_e { uses[il * ne + e] += t.len() as f32; }
     }
 
     /// Per expert its (token, slot) uses, in token order.
@@ -2765,6 +2820,8 @@ impl<'a> NemoModel<'a> {
             }
         }
         crate::detail!("nemochonk: the expert cache takes back its slots after the prompt: {:.2} GiB copied in, {:.0} ms", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f64() * 1e3);
+        drop(d);
+        if std::mem::take(&mut self.reseed_due) { self.reseed_experts(); }
     }
 
     /// The latent sums of a MoE layer: normed, projected back up, and the shared expert's rows added.
