@@ -226,7 +226,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   (rounded up to 128) as a sliding window and drops the older rows, instead of failing with "no VRAM to grow a slot's
   KV cache". A line says where the window starts. Greedy output equals a full cache attending through the same window.
   The window drops BOS and the system prompt once it passes them, so it is off by default. With `--mtp`, and for a QSA
-  model on Vulkan, the error stays.
+  model on Vulkan, the error stays. With the window on, `serve` and `chat` do not draft by default.
 
 #### KV cache in host RAM
 
@@ -338,7 +338,7 @@ flags work with the Qwen-family models only.
 |---|---|---|
 | `--chunk N`, `--chunk dynamic` | calibrated, else 4096; `dynamic` rests at `STRATA_CHUNK_MIN` (256) | Prefill chunk in tokens (GPU). `dynamic` lets each prompt take the buffer it needs out of the expert arena. |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
-| `--mtp [N]` | calibrated, else 2 for a MoE model with an MTP head in `serve` and `chat` (1 with experts outside VRAM), else 0 | Drafts N tokens a step with the model's MTP head. |
+| `--mtp [N]` | calibrated, else 2 for a Qwen-family MoE model with its own MTP head in `serve` and `chat` (1 with experts outside VRAM), else 0 | Drafts N tokens a step with the model's MTP head. |
 | `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
 | `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
 | `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |
@@ -369,6 +369,8 @@ flags work with the Qwen-family models only.
 - Deeper drafts pay less as experts move to the CPU. Qwen4-35B-A3B UD-Q2_K_XL with 10% of its experts in VRAM (GTX
   1660 SUPER) decoded 15% faster with `--mtp 1` than without drafts, 7% faster with `--mtp 2` and 3% slower with
   `--mtp 3`. With every expert in VRAM (L4), `--mtp 2` decoded 59% faster. `--mtp 0` turns the default drafts off.
+- An MTP head file next to the model drafts only with `--mtp N`. Qwen3.8-Flash-Next IQ2_XS on a 12 GB card, with CPU
+  experts on most tokens, decodes slower with `--mtp 1` than without drafts.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit
   bias runs without drafts.
 - `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It
@@ -620,7 +622,8 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
-  by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  by the same model layout, `--kv`, device split and drafts on or off; an incompatible or unreadable existing file is
+  left untouched, and nothing is saved to it until you move it away.
   With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 

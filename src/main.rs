@@ -292,12 +292,11 @@ struct Engine {
     /// Sequences in GPU memory at once (`serve --parallel`).
     #[arg(skip)]
     parallel: usize,
-    /// `mtp_model` was found next to the model, not given: drafts stay at the calibrated count, else the
-    /// `head_drafts` default.
+    /// `mtp_model` was found next to the model, not given: drafts stay at the calibrated count, else 0.
     #[arg(skip)]
     mtp_auto: bool,
-    /// `serve` and `chat`: without `--mtp` or a calibration, a MoE model with an MTP head drafts with it
-    /// (`RESIDENT_DEFAULT_MTP`, capped by `cap_default_mtp`). `bench` and the others keep no drafts.
+    /// `serve` and `chat`: without `--mtp` or a calibration, a MoE model with its own MTP head drafts with it
+    /// (`Engine::drafts_by_default`). `bench` and the others keep no drafts.
     #[arg(skip)]
     head_drafts: bool,
     /// Multimodal projector (mmproj) GGUF used by `--image` (default: an `mmproj*.gguf` next to the model; `none`
@@ -1037,8 +1036,9 @@ impl Engine {
         } else if ngram_cfg.is_enabled() && self.mtp.is_none() {
             self.mtp = Some(0);
         } else if self.mtp.is_none() {
-            head_default = cal_mtp.is_none() && self.head_drafts && self.gpu && self.parallel <= 1
-                && m.cfg.n_nextn > 0 && m.cfg.is_moe();
+            let kv_window = std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
+            head_default = cal_mtp.is_none() && bk.is_some() && m.cfg.n_nextn > 0 && m.cfg.is_moe()
+                && self.drafts_by_default(&m.cfg.arch, kv_window);
             self.mtp = Some(cal_mtp.unwrap_or(if head_default { RESIDENT_DEFAULT_MTP } else { 0 }));
             mtp_cal = cal_mtp.is_some();
         }
@@ -1177,7 +1177,7 @@ impl Engine {
             }
             let path = prompt_cache_path(p, model);
             if let Err(e) = g.load_prompt_cache(&path) {
-                say!("warning: could not load prompt cache {}: {e:#}", path.display());
+                say!("warning: could not load prompt cache {}: {e:#}. It stays as it is and this run saves nothing to it: move it away to start a new one", path.display());
             }
         }
         Ok(Runner::Gpu(Box::new(g)))
@@ -1269,6 +1269,13 @@ impl Engine {
         }
     }
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
+
+    /// Whether a MoE model's MTP head drafts without `--mtp` or a calibration. Not with a head file found next to the
+    /// model (Qwen3.8-Flash-Next with most experts on the CPU decodes slower with it), not with `STRATA_KV_WINDOW` (a
+    /// loaded head keeps the window from opening), and not for MiniCPM5, whose load refuses MTP drafts.
+    fn drafts_by_default(&self, arch: &str, kv_window: bool) -> bool {
+        self.head_drafts && !self.mtp_auto && self.parallel <= 1 && !kv_window && arch != "minicpm5_moe"
+    }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -1857,8 +1864,8 @@ const PARTIAL_MOE_DEFAULT_MTP: usize = 3;
 
 /// `serve` and `chat` draft this many tokens a step with a MoE model's own MTP head when neither `--mtp` nor a
 /// calibration sets the count; `cap_default_mtp` lowers it to `OFFLOADED_HEAD_DEFAULT_MTP` when experts are outside
-/// VRAM. Measured on Qwen4-35B-A3B and Qwen3.6-35B-A3B: with every expert in VRAM 2 drafts beat 1, and with 10% of
-/// them in VRAM 1 draft still beat none while 3 lost.
+/// VRAM. Measured on Qwen4-35B-A3B: with every expert in VRAM 2 drafts beat 1, and with 10% of them in VRAM 1 draft
+/// still beat none while 3 lost.
 const RESIDENT_DEFAULT_MTP: usize = 2;
 const OFFLOADED_HEAD_DEFAULT_MTP: usize = 1;
 
@@ -9044,6 +9051,18 @@ mod effort_levels_tests {
         assert!(c.get(4).is_none());
         assert_eq!(c.get(1).unwrap().0, (2, 2));
         assert_eq!(c.get(3).unwrap().0, (4, 4));
+    }
+
+    #[test]
+    fn only_a_models_own_head_drafts_by_default() {
+        let Some(Cmd::Serve { engine, .. }) = Cli::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        assert!(!engine.drafts_by_default("qwen35moe", false), "bench and the others");
+        let e = Engine { head_drafts: true, ..engine };
+        assert!(e.drafts_by_default("qwen35moe", false));
+        assert!(!e.drafts_by_default("qwen35moe", true), "a loaded head keeps the K/V window from opening");
+        assert!(!e.drafts_by_default("minicpm5_moe", false), "its load refuses MTP drafts");
+        assert!(!Engine { mtp_auto: true, ..e.clone() }.drafts_by_default("qwen4exp", false), "a head file next to the model");
+        assert!(!Engine { parallel: 2, ..e }.drafts_by_default("qwen35moe", false));
     }
 
     #[test]
