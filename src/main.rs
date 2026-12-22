@@ -3539,7 +3539,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                     Some(load_images(mmproj, &image)?)
                 };
-                let _live = term::Live::start();
                 return match &input {
                     Some(i) => rusting_strata::inkling2::chat::chat_image_opts(&g, system, n, Some((&i.grids, &i.embeddings)), opts),
                     None => rusting_strata::inkling2::chat::chat_opts(&g, system, n, opts),
@@ -3651,7 +3650,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         format!(", expert hit rate {:.1}%", 100.0 * (b.hits - a.hits) as f64 / (b.hits + b.misses - a.hits - a.misses) as f64),
                     _ => String::new(),
                 };
-                say!("decode: {:.1} tok/s, {} tok{hit}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len());
+                let decode_elapsed = t0.elapsed();
+                drop(_live);
+                term::completed_turn(None, (out.len(), decode_elapsed), &hit);
                 msgs.push(Msg::new("assistant", &answer(&tok.decode(&out)?)));
             }
             r.finish()?;
