@@ -1134,7 +1134,7 @@ fn get(b: &dyn Backend, buf: &crate::backend::Buf, out: &mut [f32]) -> anyhow::R
 /// needs them too.
 fn upload_weight(b: &dyn Backend, w: &Tensor) -> anyhow::Result<(GpuTensor, usize)> {
     let cols = w.cols.next_multiple_of(64);
-    Ok(if w.cols % 64 == 0 { (b.upload(w)?, w.cols) } else if matches!(w.ty, GgmlType::BF16 | GgmlType::F32) {
+    Ok(if w.cols % 64 == 0 { (b.upload_with_use(w, crate::backend::WeightUse::Matrix)?, w.cols) } else if matches!(w.ty, GgmlType::BF16 | GgmlType::F32) {
         let (rb, pb) = (w.data.len() / w.rows, w.data.len() / w.rows / w.cols * cols);
         let mut raw = vec![0u8; w.rows * pb];
         for (d, s) in raw.chunks_exact_mut(pb).zip(w.data.chunks_exact(rb)) { d[..rb].copy_from_slice(s); }

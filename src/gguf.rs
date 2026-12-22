@@ -544,10 +544,37 @@ fn is_expert(name: &str) -> bool {
     ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().any(|s| name.ends_with(s))
 }
 
-/// The page range `start..end` that covers `at..at + n`, rounded outward to 4096-byte pages (`mlock` rounds to pages
-/// itself, so this only makes the accounting in `mlock_experts` exact).
+/// System virtual-memory page size in bytes (`sysconf(_SC_PAGESIZE)` on Unix, `4096` fallback).
+pub fn sys_page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            const SC_PAGESIZE: std::ffi::c_int = if cfg!(target_os = "macos") { 29 } else { 30 };
+            unsafe extern "C" {
+                fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+            }
+            let p = unsafe { sysconf(SC_PAGESIZE) };
+            if p > 0 && (p as usize).is_power_of_two() {
+                return p as usize;
+            }
+        }
+        4096
+    })
+}
+
+/// The page range `start..end` that covers `at..at + n`, rounded outward to `page`-byte boundaries (power of two).
+fn page_range_with(at: usize, n: usize, page: usize) -> (usize, usize) {
+    debug_assert!(page.is_power_of_two());
+    let mask = page - 1;
+    let start = at & !mask;
+    let end = at.checked_add(n).and_then(|e| e.checked_add(mask)).map_or(usize::MAX & !mask, |e| e & !mask);
+    (start, end)
+}
+
+/// The page range `start..end` that covers `at..at + n`, rounded outward to the OS page size.
 fn page_range(at: usize, n: usize) -> (usize, usize) {
-    (at & !4095, (at + n + 4095) & !4095)
+    page_range_with(at, n, sys_page_size())
 }
 
 /// Merges the (file, start, len) ranges that touch or overlap, sorted by file and start. Two expert tensors can share
@@ -1327,9 +1354,15 @@ mod tests {
     /// Page ranges round outward and overlapping ones merge into one that covers each byte once.
     #[test]
     fn page_ranges_merge_once() {
-        assert_eq!(page_range(0, 1), (0, 4096));
-        assert_eq!(page_range(4096, 4096), (4096, 8192));
-        assert_eq!(page_range(1, 8192), (0, 12288));
+        assert_eq!(page_range_with(0, 1, 4096), (0, 4096));
+        assert_eq!(page_range_with(4096, 4096, 4096), (4096, 8192));
+        assert_eq!(page_range_with(1, 8192, 4096), (0, 12288));
+        assert_eq!(page_range_with(0, 1, 16384), (0, 16384));
+        assert_eq!(page_range_with(16384, 16384, 16384), (16384, 32768));
+        assert_eq!(page_range_with(1, 32768, 16384), (0, 49152));
+        let p = sys_page_size();
+        assert!(p >= 4096 && p.is_power_of_two());
+        assert_eq!(page_range(1, p), (0, 2 * p));
         let m = merge_ranges(vec![(0, 8192, 4096), (0, 0, 8192), (1, 0, 4096), (1, 0, 4096), (0, 12288, 4096), (0, 20000, 32)]);
         assert_eq!(m, vec![(0, 0, 16384), (0, 20000, 32), (1, 0, 4096)]);
         let sum: usize = m.iter().map(|r| r.2).sum();
@@ -1341,9 +1374,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn expert_ranges_cover_the_expert_tensors() {
+        let ps = sys_page_size();
         let p = std::env::temp_dir().join(format!("strata-{}-experts.gguf", std::process::id()));
-        write_gguf(&p, &[("blk.0.ffn_gate.weight", 4096), ("blk.0.ffn_gate_exps.weight", 4096), ("blk.0.ffn_up_exps.weight", 4096),
-            ("per_layer_token_embd.weight", 8192), ("blk.1.ffn_down_exps.weight", 4096)]);
+        write_gguf(&p, &[
+            ("blk.0.ffn_gate.weight", ps),
+            ("blk.0.ffn_gate_exps.weight", ps),
+            ("blk.0.ffn_up_exps.weight", ps),
+            ("per_layer_token_embd.weight", 2 * ps),
+            ("blk.1.ffn_down_exps.weight", ps),
+        ]);
         let g = Gguf::open(&p).unwrap();
         let r = g.expert_ranges();
         assert_eq!(r.len(), 2, "{r:?}");
@@ -1351,9 +1390,12 @@ mod tests {
         let base = mmap.0.as_ptr() as usize;
         // The first two experts are adjacent: one page-aligned range starting at the first expert's data.
         let first = base + g.files[0].1 + g.tensors["blk.0.ffn_gate_exps.weight"].offset as usize;
-        assert_eq!(r[0], (0, first & !4095, (first + 8192 + 4095 & !4095) - (first & !4095)));
+        let mask = ps - 1;
+        let start = first & !mask;
+        let end = (first + 2 * ps + mask) & !mask;
+        assert_eq!(r[0], (0, start, end - start));
         assert!(r[1].1 > base, "second range is in the mapped file");
-        assert!(r.iter().all(|&(_, s, _)| s % 4096 == 0));
+        assert!(r.iter().all(|&(_, s, _)| s % ps == 0));
         let want: usize = r.iter().map(|x| x.2).sum();
         assert_eq!(g.mlock_experts(), want, "every range locks, and returns its bytes");
         drop(g);

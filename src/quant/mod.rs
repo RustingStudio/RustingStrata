@@ -33,9 +33,9 @@ impl GgmlType {
             }
         })
     }
-    /// A GPU matvec of this type reads its input as floats, not as int8: the float types (F16 is uploaded as F32)
+    /// A GPU matvec of this type reads its input as floats, not as int8: float types (including native F16 on Metal)
     /// and the trellis types, whose codebook is not on an int8 grid (as int8 its values are 0.8% off).
-    pub fn float_x(self) -> bool { matches!(self, F32 | BF16 | F8E4M3 | MXFP8 | TQ2T | TQK6 | TQK7) }
+    pub fn float_x(self) -> bool { matches!(self, F32 | F16 | BF16 | F8E4M3 | MXFP8 | TQ2T | TQK6 | TQK7) }
     pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 | MXFP8 => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | PTQ1R | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
     pub const fn block_bytes(self) -> usize {
         match self {
@@ -43,9 +43,15 @@ impl GgmlType {
             IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 => 17, NVFP4 => 36, MXFP8 => 33,
         }
     }
-    /// Backend `backend` ("cuda", "hip" or "vulkan") has kernels for this type. F16 has none: `Backend::upload` converts
-    /// it to F32, which holds its values exactly. MXFP4 has kernels on Vulkan and HIP; MXFP8 on Vulkan only.
-    pub fn gpu(self, backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K) && (!matches!(self, MXFP4) || matches!(backend, "vulkan" | "hip")) && (self != MXFP8 || backend == "vulkan") }
+    /// Backend `backend` ("cuda", "vulkan", "hip" or "metal") has kernels for this type.
+    /// F16 is converted to F32 on CUDA/Vulkan/HIP, while Metal supports native F16 matrix storage.
+    /// MXFP4 has kernels on Vulkan and HIP; MXFP8 on Vulkan only.
+    pub fn gpu(self, backend: &str) -> bool {
+        !matches!(self, Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K)
+            && (self != F16 || backend == "metal")
+            && (self != MXFP4 || matches!(backend, "vulkan" | "hip"))
+            && (self != MXFP8 || backend == "vulkan")
+    }
     pub fn row_bytes(self, n: u64) -> usize { n as usize / self.block_elems() * self.block_bytes() }
     pub fn name(self) -> &'static str {
         match self {

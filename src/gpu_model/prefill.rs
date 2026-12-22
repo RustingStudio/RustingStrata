@@ -382,6 +382,7 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
+        s.add_output_lora(h, 1, s.logits.addr())?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
@@ -561,7 +562,9 @@ impl GpuModel<'_> {
         while let Some(q) = p {
             let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() {
+                    super::finish_cache_update(&*q.gpu, cache.settle(q.m, &*q.gpu, keep))?;
+                }
             }
             p = q.next.as_deref_mut();
         }
@@ -1296,6 +1299,7 @@ impl GpuModel<'_> {
                     }
                     let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                     let cache = self.cache.as_mut().unwrap();
+                    anyhow::ensure!(!cache.poisoned(), "expert cache is poisoned; cannot run MoE forward");
                     cache.record_prompt(il, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
                     let mut off = vec![0usize; c.n_expert + 1];
@@ -1787,6 +1791,7 @@ impl GpuModel<'_> {
             else { for (j, &r) in heads.iter().enumerate() { g.rms_norm(at(r * ne), ne, on, at(l.a + j * ne), ne, ne, 1, eps)?; } }
             let hx = tl.dense_head(at(l.a), nr)?;
             g.gemm_dense(tl.output.as_ref().unwrap(), nr, hx, ne, bt.logits.addr(), nvoc, BATCHED)?;
+            tl.add_output_lora(hx, nr, bt.logits.addr())?;
             g.argmax_rows(bt.logits.addr(), nvoc, nr, bt.amax.addr())?;
             let am = g.get::<i32>(&bt.amax, 0, nr)?;
             heads.iter().zip(am).enumerate()

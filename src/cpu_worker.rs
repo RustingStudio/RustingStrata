@@ -6,7 +6,7 @@
 //! a host-published submission before reading the mailbox, and the host adds the CPU result after DONE.
 
 use crate::model::Model;
-use crate::backend::{Backend, Buf, HostSignal};
+use crate::backend::{Backend, Buf, HostSignal, MoeSync};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -83,27 +83,84 @@ pub fn tail_skip_report() -> Option<String> {
     (picks > 0).then(|| format!("tail skip: {dropped} of {picks} CPU expert picks dropped ({:.1}%)", 100.0 * dropped as f64 / picks as f64))
 }
 
+/// Upper bound on configured MoE layers (strictly `< 65535`) matching the 16-bit MoE event ordinal
+/// field in [`MoeSync::make_ev_64`].
+const MAX_CONFIGURED_LAYERS: usize = 65535;
+
 /// Per layer: ids, weights and slots for up to TMAX tokens of `k` entries (token t at t * k; the three arrays are
 /// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`.
-pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mailbox {
+    k: usize,
+    n: usize,
+    h: usize,
+    y: usize,
+    stride: usize,
+}
 
 impl Mailbox {
+    pub fn try_new(k: usize, n: usize) -> anyhow::Result<Mailbox> {
+        let route_words = 3usize
+            .checked_mul(TMAX)
+            .and_then(|v| v.checked_mul(k))
+            .and_then(|v| IDS.checked_add(v))
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: routing words (k={k})"))?;
+        let h = route_words
+            .checked_next_multiple_of(16)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: h alignment (k={k})"))?;
+        let act_words = TMAX
+            .checked_mul(n)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: activation words (n={n})"))?;
+        let y = h
+            .checked_add(act_words)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: y offset (k={k}, n={n})"))?;
+        let end = y
+            .checked_add(act_words)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: total words (k={k}, n={n})"))?;
+        let stride = end
+            .checked_next_multiple_of(16)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: stride alignment (k={k}, n={n})"))?;
+        stride
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: stride bytes (stride={stride})"))?;
+        Ok(Mailbox { k, n, h, y, stride })
+    }
+
     pub fn new(k: usize, n: usize) -> Mailbox {
-        let h = (IDS + 3 * TMAX * k).next_multiple_of(16);
-        Mailbox { k, n, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
+        Self::try_new(k, n).expect("mailbox layout overflow")
+    }
+
+    pub fn k(&self) -> usize { self.k }
+    pub fn n(&self) -> usize { self.n }
+    pub fn h(&self) -> usize { self.h }
+    pub fn y(&self) -> usize { self.y }
+    pub fn stride(&self) -> usize { self.stride }
+
+    pub(crate) fn layer_word_offset(&self, il: usize) -> anyhow::Result<usize> {
+        il.checked_mul(self.stride)
+            .ok_or_else(|| anyhow::anyhow!("mailbox word offset overflow for layer {il} (stride={})", self.stride))
+    }
+
+    pub(crate) fn layer_byte_offset(&self, il: usize) -> anyhow::Result<usize> {
+        self.layer_word_offset(il)?
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("mailbox byte offset overflow for layer {il} (stride={})", self.stride))
     }
 }
 
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
-    /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride`).
-    pub dev: u64,
-    pub layout: Mailbox,
+    /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride()`).
+    dev: u64,
+    layout: Mailbox,
     seq: u32,
     timeout: Duration,
+    ev_gen: u64,
     layers: Vec<usize>,
-    tx: Option<mpsc::Sender<u32>>,
+    tx: Option<mpsc::Sender<(u32, u64, Vec<usize>)>>,
+    moe_sync: Option<Arc<dyn MoeSync>>,
+    latest_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     busy_ns: Arc<AtomicU64>,
     route_seq: Arc<Vec<AtomicU32>>,
@@ -115,18 +172,81 @@ pub struct CpuWorker {
     thread: Option<JoinHandle<()>>,
 }
 
-impl CpuWorker {
-    /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
-    pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
-        let c = &m.cfg;
-        let layout = Mailbox::new(c.n_expert_used, c.n_embd);
-        let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
-        let (mem, host) = gpu.host_mailbox(len)?;
-        let (host, dev) = (host as usize, mem.addr());
+fn validate_configured_layers(moe_layers: &[usize], max_layers: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        moe_layers.len() < MAX_CONFIGURED_LAYERS,
+        "CpuWorker: {} configured MoE layers exceeds the 16-bit event ordinal limit (< {MAX_CONFIGURED_LAYERS})",
+        moe_layers.len()
+    );
+    anyhow::ensure!(
+        moe_layers.windows(2).all(|w| w[0] < w[1]),
+        "CpuWorker: configured MoE layers {moe_layers:?} must be strictly ascending without duplicates"
+    );
+    for &il in moe_layers {
+        anyhow::ensure!(
+            il < max_layers,
+            "CpuWorker: configured MoE layer {il} is out of bounds (must be < {max_layers})"
+        );
+    }
+    Ok(())
+}
 
-        let (tx, rx) = mpsc::channel::<u32>();
-        let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
-        let (st, bn) = (stop.clone(), busy_ns.clone());
+fn validate_active_layers(configured: &[usize], active: &[usize]) -> bool {
+    active.windows(2).all(|w| w[0] < w[1])
+        && active.iter().all(|il| configured.binary_search(il).is_ok())
+}
+
+impl CpuWorker {
+    /// Mailboxes cover layers up to the largest of `moe_layers`.
+    ///
+    /// # Safety
+    /// The spawned worker thread stores a raw pointer to `*m` and dereferences it until `CpuWorker`
+    /// is dropped (which signals stop and joins the thread). Callers must keep `*m` alive and
+    /// pinned at a stable memory address for the entire lifetime of the returned `CpuWorker`, and
+    /// must drop the `CpuWorker` (never leak it via `mem::forget`) before `*m` is moved or dropped.
+    pub(crate) unsafe fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
+        let c = &m.cfg;
+        let max_layers = c.n_layer.checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("CpuWorker: n_layer overflow ({})", c.n_layer))?;
+        validate_configured_layers(&moe_layers, max_layers)?;
+        let layout = Mailbox::try_new(c.n_expert_used, c.n_embd)?;
+        let n_slots = moe_layers.last().map_or(0, |&il| il + 1);
+        let len = layout.stride.checked_mul(n_slots)
+            .ok_or_else(|| anyhow::anyhow!("CpuWorker: mailbox word count overflow (stride={}, slots={n_slots})", layout.stride))?;
+        let total_bytes = len.checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("CpuWorker: mailbox byte size overflow (words={len})"))?;
+        let (mem, host) = gpu.host_mailbox(len)?;
+        anyhow::ensure!(
+            mem.len() >= total_bytes,
+            "CpuWorker: backend returned {} byte mailbox, need at least {total_bytes}",
+            mem.len()
+        );
+        let (host, dev) = (host as usize, mem.addr());
+        anyhow::ensure!(
+            host != 0 && host % 16 == 0,
+            "CpuWorker: mailbox host pointer {host:#x} must be non-null and 16-byte aligned"
+        );
+        anyhow::ensure!(
+            host.checked_add(total_bytes).is_some(),
+            "CpuWorker: mailbox host address range overflow"
+        );
+        anyhow::ensure!(
+            dev.checked_add(total_bytes as u64).is_some(),
+            "CpuWorker: mailbox device address range overflow"
+        );
+        struct DetachOnDrop(Option<Arc<dyn MoeSync>>);
+        impl Drop for DetachOnDrop {
+            fn drop(&mut self) {
+                if let Some(sync) = &self.0 {
+                    sync.detach();
+                }
+            }
+        }
+        let mut moe_sync_guard = DetachOnDrop(gpu.moe_sync_for(dev, mem.len()));
+
+        let (tx, rx) = mpsc::channel::<(u32, u64, Vec<usize>)>();
+        let (stop, busy_ns, latest_gen) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (st, bn, lg) = (stop.clone(), busy_ns.clone(), latest_gen.clone());
         let route_waiter = if gpu.moe_explicit_handoff() {
             Some(gpu.signal_waiter().ok_or_else(|| anyhow::anyhow!("missing route signal waiter"))?)
         } else { None };
@@ -135,8 +255,9 @@ impl CpuWorker {
         let route_signal = Arc::new(Mutex::new(None));
         let wait_error = Arc::new(Mutex::new(None));
         let (rseq_w, signal_w, error_w) = (route_seq.clone(), route_signal.clone(), wait_error.clone());
+        let sync_w = moe_sync_guard.0.clone();
         let mp = m as *const Model as usize;
-        let lay = Mailbox::new(c.n_expert_used, c.n_embd);
+        let lay = layout;
         let layers = moe_layers.clone();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
@@ -170,41 +291,60 @@ impl CpuWorker {
             let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(TMAX);
             let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(TMAX);
             let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);
-            let w = |i: usize| host as *mut u32 as usize + 4 * i;
+            let w = |i: usize| {
+                let byte_off = i.checked_mul(std::mem::size_of::<u32>()).expect("mailbox byte offset overflow");
+                host.checked_add(byte_off).expect("mailbox host address overflow")
+            };
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
-            let first_il = moe_layers.first().copied().unwrap_or(0);
-            let first = first_il * lay.stride;
-            while let Ok(seq) = rx.recv() {
-                for &il in &moe_layers {
-                    let b = il * lay.stride;
-                    let at = |o: usize| (w(b + o)) as *mut u32;
-                    // Skip the layer on its skip flag, or on a newer seq on it or on the first MoE layer (the GPU
-                    // already moved on to the next token, so it did not wait for this one). Waiting for the old seq
-                    // would hang: a forward that failed after `begin` raised none of its layers.
-                    let Some(r) = (if let Some(waiter) = &route_waiter {
+            while let Ok((seq, ev_gen, active_layers)) = rx.recv() {
+                let first_il = active_layers.first().copied().unwrap_or(0);
+                let first = active_layers.first().map_or(0, |&il| lay.layer_word_offset(il).expect("mailbox layer offset overflow"));
+                for (ord, &il) in active_layers.iter().enumerate() {
+                    let b = lay.layer_word_offset(il).expect("mailbox layer offset overflow");
+                    let at = |o: usize| (w(b.checked_add(o).expect("mailbox field offset overflow"))) as *mut u32;
+                    let mut ev_val = 0u64;
+                    if let Some(sync) = &sync_w {
+                        ev_val = sync.make_ev_64(ev_gen, ord as u32);
+                        let abort_val = sync.make_ev_64(ev_gen + 1, 0);
+                        if !sync.wait_gpu(ev_val, abort_val, &st) {
+                            if st.load(Ordering::Relaxed) { return; }
+                            break;
+                        }
+                        fence(Ordering::Acquire);
+                        if unsafe { at(REQ).read_volatile() } != seq {
+                            sync.signal_gpu(ev_val);
+                            continue;
+                        }
+                    } else if let Some(waiter) = &route_waiter {
                         let req = || rseq_w[il].load(Ordering::Acquire);
                         let skip = || skip_word(seq, 0, rseq_w[first_il].load(Ordering::Acquire), 0);
-                        let res = wait_req_hot(seq, req, skip, &st);
-                        if res == Some(seq) {
-                            let signal = signal_w.lock().unwrap().take().expect("published route");
-                            if let Err(e) = waiter(signal) {
-                                *error_w.lock().unwrap() = Some(e);
-                                return;
-                            }
+                        let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
+                        if r != seq { continue; }
+                        let signal = signal_w.lock().unwrap().take().expect("published route");
+                        if let Err(e) = waiter(signal) {
+                            *error_w.lock().unwrap() = Some(e);
+                            return;
                         }
-                        res
+                        fence(Ordering::SeqCst);
                     } else {
+                        if lg.load(Ordering::Acquire) > ev_gen { break; }
+                        // Skip the layer on its skip flag, on a newer seq on it or on the first MoE layer, or when a
+                        // newer forward generation was started (recovering even if `first` dropped out of the new
+                        // active subset).
                         let req = || unsafe { at(REQ).read_volatile() };
                         let skip = || unsafe {
                             let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
-                            skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
+                            skip_word_gen(seq, ev_gen, &lg, at(SKIP).read_volatile(), f(REQ), f(SKIP))
                         };
-                        wait_req_hot(seq, req, skip, &st)
-                    }) else { return };
-                    if r != seq { continue; }
-                    // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
-                    // acquire fence (no instruction on x86) would not keep them after the REQ load.
-                    fence(Ordering::SeqCst);
+                        let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
+                        if r != seq {
+                            if lg.load(Ordering::Acquire) > ev_gen { break; }
+                            continue;
+                        }
+                        // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
+                        // acquire fence (no instruction on x86) would not keep them after the REQ load.
+                        fence(Ordering::SeqCst);
+                    }
                     let t0 = Instant::now();
                     let rd = |o: usize| unsafe { at(o).read_volatile() };
                     let nt = (rd(NTOK) as usize).clamp(1, TMAX);
@@ -286,14 +426,18 @@ impl CpuWorker {
                     fence(Ordering::SeqCst);
                     unsafe { AtomicU32::from_ptr(at(DONE)) }.store(seq, Ordering::Release);
                     fence(Ordering::SeqCst);
+                    if let Some(sync) = &sync_w {
+                        sync.signal_gpu(ev_val);
+                    }
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
                 }
             }
         }))?;
         let timeout = if gpu.moe_explicit_handoff() { wait_timeout() } else { Duration::MAX };
+        let moe_sync = moe_sync_guard.0.take();
         Ok(CpuWorker {
-            _mem: mem, host, dev, layout, seq: 0, timeout, layers, tx: Some(tx), stop, busy_ns,
+            _mem: mem, host, dev, layout, seq: 0, timeout, ev_gen: 0, layers, tx: Some(tx), moe_sync, latest_gen, stop, busy_ns,
             route_seq, route_pending: AtomicBool::new(false), route_signal, wait_error, thread: Some(thread),
         })
     }
@@ -313,16 +457,51 @@ impl CpuWorker {
         Ok(())
     }
 
-    /// Start a new token: returns the sequence number the GPU must publish with.
+    /// Read-only mailbox geometry allocated for this worker.
+    pub fn layout(&self) -> &Mailbox { &self.layout }
+
+    /// Base device address of the worker's mailbox allocation.
+    pub fn dev(&self) -> u64 { self.dev }
+
+    /// Device address of layer `il`'s mailbox.
+    pub fn mb(&self, il: usize) -> u64 {
+        assert!(
+            self.layers.binary_search(&il).is_ok(),
+            "CpuWorker::mb: layer {il} is not in configured layers {:?}",
+            self.layers
+        );
+        let byte_off = self.layout.layer_byte_offset(il).expect("CpuWorker::mb: mailbox byte offset overflow");
+        self.dev.checked_add(byte_off as u64).expect("CpuWorker::mb: device address overflow")
+    }
+
+    /// Start a new token across all configured MoE layers: returns the sequence number the GPU must publish with.
     pub fn begin(&mut self) -> u32 {
+        let layers = self.layers.clone();
+        self.begin_layers(layers)
+    }
+
+    /// Start a new token for a specific subset of active (partially resident) MoE layers.
+    pub(crate) fn begin_layers(&mut self, active_layers: Vec<usize>) -> u32 {
+        assert!(
+            validate_active_layers(&self.layers, &active_layers),
+            "CpuWorker::begin_layers: active_layers {active_layers:?} must be strictly ascending and a subset of {:?}",
+            self.layers
+        );
         self.seq = self.seq.wrapping_add(1).max(1);
-        let _ = self.tx.as_ref().unwrap().send(self.seq);
+        self.ev_gen += 1;
+        self.latest_gen.store(self.ev_gen, Ordering::Release);
+        let _ = self.tx.as_ref().unwrap().send((self.seq, self.ev_gen, active_layers));
         self.seq
     }
 
     /// Routing of layer `il` from the last finished request, all its tokens: (expert id, routed weight, slot or -1).
     pub fn routing(&self, il: usize) -> Vec<(i32, f32, i32)> {
-        let b = il * self.layout.stride;
+        assert!(
+            self.layers.binary_search(&il).is_ok(),
+            "CpuWorker::routing: layer {il} is not in configured layers {:?}",
+            self.layers
+        );
+        let b = self.layout.layer_word_offset(il).expect("CpuWorker::routing: mailbox offset overflow");
         let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
         let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
         // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
@@ -333,12 +512,20 @@ impl CpuWorker {
 
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
     pub fn stalled_layer(&self) -> Option<usize> {
-        self.layers.iter().copied().find(|&il| unsafe { (self.host as *const u32).add(il * self.layout.stride + VERDICT).read_volatile() } == 2)
+        self.layers.iter().copied().find(|&il| {
+            let b = self.layout.layer_word_offset(il).expect("CpuWorker::stalled_layer: mailbox offset overflow");
+            unsafe { (self.host as *const u32).add(b + VERDICT).read_volatile() == 2 }
+        })
     }
 
     /// Wait until the worker has answered layer `il` of the current request, then reopen the layer's verdict so its
     /// combine can run again. Fails cleanly if the worker stops or exceeds the bounded wait timeout.
     pub fn wait_done(&self, il: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.layers.binary_search(&il).is_ok(),
+            "CpuWorker::wait_done: layer {il} is not in configured layers {:?}",
+            self.layers
+        );
         wait_done_with_timeout(
             self.host as *mut u32,
             &self.layout,
@@ -485,6 +672,15 @@ fn skip_word(seq: u32, own: u32, first_req: u32, first_skip: u32) -> u32 {
     if newer(first_req) { first_req } else if newer(first_skip) { first_skip } else { own }
 }
 
+/// Like [`skip_word`], also aborting immediately when a newer forward generation (`latest_gen > ev_gen`) has been
+/// queued — even if the abandoned forward's first active layer is no longer in the next forward's active subset.
+fn skip_word_gen(seq: u32, ev_gen: u64, latest_gen: &AtomicU64, own: u32, first_req: u32, first_skip: u32) -> u32 {
+    if latest_gen.load(Ordering::Acquire) > ev_gen {
+        return seq.wrapping_add(1).max(1);
+    }
+    skip_word(seq, own, first_req, first_skip)
+}
+
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let t0 = Instant::now();
@@ -531,7 +727,11 @@ pub(crate) unsafe fn read_wc(p: *const u32, out: &mut [u32]) {
 
 impl Drop for CpuWorker {
     fn drop(&mut self) {
+        self.latest_gen.fetch_add(1, Ordering::Release);
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(sync) = &self.moe_sync {
+            sync.detach();
+        }
         self.tx = None;
         if let Some(t) = self.thread.take() { let _ = t.join(); }
     }
@@ -720,5 +920,80 @@ mod tests {
         assert_eq!(out.capacity(), cap_out);
         assert_eq!(route_words.as_ptr(), ptr_route);
         assert_eq!(out.as_ptr(), ptr_out);
+    }
+
+    #[test]
+    fn validate_active_layers_enforces_strict_ascending_subset() {
+        let cfg = [1, 3, 5, 9];
+        assert!(validate_active_layers(&cfg, &[]));
+        assert!(validate_active_layers(&cfg, &[3]));
+        assert!(validate_active_layers(&cfg, &[1, 5, 9]));
+        assert!(!validate_active_layers(&cfg, &[3, 3]), "duplicates rejected");
+        assert!(!validate_active_layers(&cfg, &[5, 1]), "unsorted rejected");
+        assert!(!validate_active_layers(&cfg, &[1, 4]), "unconfigured layer rejected");
+        assert!(!validate_active_layers(&cfg, &[10]), "out-of-range layer rejected");
+    }
+
+    #[test]
+    fn abandoned_forward_recovers_when_active_layers_change() {
+        // Forward gen=1 waited on layer 1 (which never got raised); forward gen=2 only activates layer 3.
+        // Advancing `latest_gen` wakes `wait_req` immediately even though layer 1's mailbox words stay 0.
+        let stop = AtomicBool::new(false);
+        let latest_gen = Arc::new(AtomicU64::new(1));
+        let lg = latest_gen.clone();
+        let res = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                wait_req(7, || 0, || skip_word_gen(7, 1, &lg, 0, 0, 0), &stop)
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            latest_gen.store(2, Ordering::Release);
+            h.join().unwrap()
+        });
+        assert_eq!(res, Some(0), "abandoned forward wakes immediately without matching seq");
+    }
+
+    #[test]
+    fn moe_sync_ev_gen_is_monotonic_across_u32_rollover() {
+        struct DummySync;
+        impl MoeSync for DummySync {
+            fn wait_gpu(&self, _: u64, _: u64, _: &AtomicBool) -> bool { true }
+            fn signal_gpu(&self, _: u64) {}
+            fn detach(&self) {}
+        }
+        let sync = DummySync;
+        let gen_before = u64::from(u32::MAX);
+        let gen_after = gen_before + 1;
+        let ev_before = sync.make_ev_64(gen_before, 7);
+        let abort_before = sync.make_ev_64(gen_before + 1, 0);
+        let ev_after = sync.make_ev_64(gen_after, 0);
+        assert!(ev_before < abort_before, "abort_val must exceed all ords of gen_before");
+        assert_eq!(abort_before, ev_after, "next gen ord 0 matches previous gen abort_val");
+        assert!(ev_after > ev_before, "64-bit event value stays strictly monotonic past u32::MAX");
+    }
+
+    #[test]
+    fn mailbox_try_new_checks_arithmetic_overflow() {
+        let lay = Mailbox::try_new(8, 2048).unwrap();
+        assert_eq!((lay.k(), lay.n()), (8, 2048));
+        assert!(lay.h() >= IDS + 3 * TMAX * 8 && lay.h() % 16 == 0);
+        assert_eq!(lay.y(), lay.h() + TMAX * 2048);
+        assert!(lay.stride() >= lay.y() + TMAX * 2048 && lay.stride() % 16 == 0);
+        assert!(Mailbox::try_new(usize::MAX, 16).is_err(), "k overflow rejected");
+        assert!(Mailbox::try_new(8, usize::MAX).is_err(), "n overflow rejected");
+        assert!(Mailbox::try_new(8, usize::MAX / (2 * TMAX)).is_err(), "stride*4 byte overflow rejected");
+    }
+
+    #[test]
+    fn validate_configured_layers_enforces_bounds_order_and_ordinal_limit() {
+        // n_layer = 4 -> max_layers = 5 (covers main 0..4 and MTP layer 4).
+        assert!(validate_configured_layers(&[], 5).is_ok());
+        assert!(validate_configured_layers(&[0, 2, 4], 5).is_ok());
+        assert!(validate_configured_layers(&[4], 5).is_ok());
+        assert!(validate_configured_layers(&[5], 5).is_err(), "layer == n_layer + 1 rejected");
+        assert!(validate_configured_layers(&[2, 2], 5).is_err(), "duplicate layer rejected");
+        assert!(validate_configured_layers(&[3, 1], 5).is_err(), "unsorted layers rejected");
+        let too_many: Vec<usize> = (0..MAX_CONFIGURED_LAYERS).collect();
+        assert!(validate_configured_layers(&too_many, MAX_CONFIGURED_LAYERS + 1).is_err(), "65535 layers rejected");
+        assert!(validate_configured_layers(&too_many[..MAX_CONFIGURED_LAYERS - 1], MAX_CONFIGURED_LAYERS + 1).is_ok());
     }
 }

@@ -2042,7 +2042,7 @@ impl Device {
         let dn_sc = pl.dn_scale.as_ref().map_or(0, |b| b.addr());
         let gsc_a = if gu_sc != 0 { s.ids + f(2 * k) } else { 0 };
         be.ink_route(s.rlogits, pl.bias.addr(), s.ids, s.wc, gu_sc, dn_sc, gsc_a, c.n_expert, k, c.exp_scale, 1)?;
-        be.ink_slots(s.ids, s.wc, pl.table_dev.addr(), slots, s.wh, s.hn, mb, n, pool.worker.layout.h, s.step, k)?;
+        be.ink_slots(s.ids, s.wc, pl.table_dev.addr(), slots, s.wh, s.hn, mb, n, pool.worker.layout().h(), s.step, k)?;
         let ((gt, gr, gc), (dt, dr, dc)) = (pl.gu, pl.dn);
         be.moe_gemv(gt, gr, gc, base, stride, slots, k, s.hn, n, k, s.y, None, s.xh)?;
         if dt.float_x() {
@@ -2052,7 +2052,7 @@ impl Device {
             be.situ_q(s.y, nf, k, gsc_a, c.situ_beta, c.situ_linear_beta, s.xq)?;
             be.moe_gemv(dt, dr, dc, base + pl.dn_off as u64, stride, slots, k, s.y, 2 * nf, 1, s.d, None, s.xq)?;
         }
-        be.ink_ffn_sum_mb(s.acc, s.d, s.wh, k, n, mb, pool.worker.layout.y, s.step, slots)?;
+        be.ink_ffn_sum_mb(s.acc, s.d, s.wh, k, n, mb, pool.worker.layout().y(), s.step, slots)?;
         be.ink_conv(s.acc, self.layers[ip].convs[3].addr(), 0, hist3, s.acc, n, nc, hd)?;
         be.add(s.x, s.acc, n)?;
         (self.s.cur, self.s.x) = (s.x, s.cur);

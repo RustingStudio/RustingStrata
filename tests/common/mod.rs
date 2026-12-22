@@ -103,12 +103,51 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     } else {
         eprintln!("SKIP: hip (filtered)");
     }
+    #[cfg(target_os = "macos")]
+    if wanted("metal") {
+        match rusting_strata::metal::Metal::new(0) {
+            Ok(g) => v.push(("metal", Box::new(g))),
+            Err(e) if is_metal_init_skip(&e) => eprintln!("SKIP: metal: {e:#}"),
+            Err(e) => panic!("{e:#}"),
+        }
+    } else {
+        eprintln!("SKIP: metal (filtered)");
+    }
     if let Some(sel) = sel {
-        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip")) {
+        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip" | "metal")) {
             eprintln!("SKIP: {name} (filtered)");
         }
     }
     v
+}
+
+#[cfg(target_os = "macos")]
+fn is_metal_init_skip(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        let s = c.to_string().to_ascii_lowercase();
+        s.contains("no metal device")
+            || s.contains("mtlcreatesystemdefaultdevice")
+            || s.contains("does not report unified memory")
+    })
+}
+
+/// Open Metal with an explicit `force_xq` override (no process-wide env mutation), honoring `STRATA_TEST_BACKENDS`
+/// and skipping genuine missing/non-unified Metal device errors while panicking on real init/compile errors.
+#[cfg(target_os = "macos")]
+pub fn metal_with_xq(force_xq: bool) -> Option<rusting_strata::metal::Metal> {
+    let sel = selected_backends();
+    if !sel.as_ref().is_none_or(|s| s.iter().any(|n| n == "metal")) {
+        eprintln!("SKIP: metal (filtered)");
+        return None;
+    }
+    match rusting_strata::metal::Metal::new_with_xq(0, force_xq) {
+        Ok(g) => Some(g),
+        Err(e) if is_metal_init_skip(&e) => {
+            eprintln!("SKIP: metal: {e:#}");
+            None
+        }
+        Err(e) => panic!("{e:#}"),
+    }
 }
 
 /// `Vk::new(0)`, one at a time: with every test thread creating a Vulkan device at once, the NVIDIA driver failed some
