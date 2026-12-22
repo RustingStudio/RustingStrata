@@ -6713,7 +6713,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     engine.vision_gpu()?;
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(arch));
     #[cfg(feature = "cvec")]
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
@@ -6847,29 +6847,33 @@ fn checkpoint_profiles(g: &GpuModel) {
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
-        Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
+        Runner::Own(_) => {
+            s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2);
+            s.experts = rusting_strata::nemochonk::forward::expert_hits_opt().map(|(h, t)| (h, t - h));
+        }
         _ => {}
     }
 }
 
 /// What a model outside the main engine leaves in the process: the GPUs of `deepseek::mat` and the `STRATA_*`
 /// defaults its architecture set. Dropping it frees the GPUs and puts the variables back, so the next model (of any
-/// architecture) starts clean.
-struct OwnState(Vec<(&'static str, Option<std::ffi::OsString>)>);
+/// architecture) starts clean. The flag marks nemochonk, whose expert counters start clean with it.
+struct OwnState(bool, Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl OwnState {
     /// Called before a model of its own forward opens the GPUs (`Engine::own_margin` has set its `--vram-margin`);
     /// remembers the environment to restore on drop.
-    fn new() -> OwnState {
-        OwnState(["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
+    fn new(arch: &str) -> OwnState {
+        OwnState(arch == rusting_strata::nemochonk::ARCH, ["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
     }
 }
 
 impl Drop for OwnState {
     fn drop(&mut self) {
+        if self.0 { rusting_strata::nemochonk::forward::reset(); }
         // `dev_free` clears the margin too.
         rusting_strata::deepseek::mat::dev_free();
-        for (k, v) in &self.0 {
+        for (k, v) in &self.1 {
             unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
         }
     }
@@ -6993,6 +6997,11 @@ fn format_done_line(key_name: &str, last: &serve::Last, experts: &str, drafts: &
         decode {decode_tps:.1} tok/s, prefill {prefill_tps:.1} tok/s{experts}{drafts}, finish={}",
         last.model, last.prompt_tokens, last.cached_tokens, last.completion_tokens, last.finish
     )
+}
+
+/// The done line's expert suffix from two `expert_hits` snapshots: empty when nothing was routed in between.
+fn hit_rate_suffix(before: (u64, u64), after: (u64, u64)) -> String {
+    if after.1 > before.1 { format!(", expert hit rate {:.1}%", 100.0 * (after.0 - before.0) as f64 / (after.1 - before.1) as f64) } else { String::new() }
 }
 
 fn llama_timings(l: &serve::Last, drafts: Option<(usize, usize)>) -> serde_json::Value {
@@ -7458,6 +7467,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
                 let t = Instant::now();
+                let hits0 = rusting_strata::nemochonk::forward::expert_hits();
                 let res = chat(&mut w, &req);
                 let total_ms = t.elapsed().as_secs_f64() * 1e3;
                 let mut st = s.stats.lock().unwrap();
@@ -7470,9 +7480,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                             st.add_drafts(kind, proposed as u64, accepted as u64);
                         }
                         let drafts = serve::format_drafts_suffix(d.drafts);
+                        let experts = hit_rate_suffix(hits0, rusting_strata::nemochonk::forward::expert_hits());
                         let last = serve::Last { at: created, model: name.into(), system_tokens: 0, cached_tokens: d.cached, prompt_tokens: d.prompt,
                             completion_tokens: d.completion, prefill_ms: d.prefill_s * 1e3, decode_ms: (total_ms - d.prefill_s * 1e3).max(0.0), finish: d.finish.into() };
-                        log(&last, "", &drafts);
+                        log(&last, &experts, &drafts);
                         st.record(last);
                         Ok(())
                     }
@@ -8756,7 +8767,7 @@ mod bench_tests {
     fn own_state_restores_the_environment() {
         // Safety: no other test reads this variable.
         unsafe { std::env::remove_var("STRATA_GLM_PREFETCH") };
-        let st = super::OwnState::new();
+        let st = super::OwnState::new("glm5-next");
         unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
         drop(st);
         assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
@@ -9380,6 +9391,14 @@ mod calibrate_cli_tests {
         let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
         assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
         assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
+    }
+
+    #[test]
+    fn hit_rate_suffix_reports_the_delta_and_stays_empty_without_routing() {
+        assert_eq!(hit_rate_suffix((0, 0), (25, 100)), ", expert hit rate 25.0%");
+        assert_eq!(hit_rate_suffix((10, 40), (30, 80)), ", expert hit rate 50.0%");
+        assert_eq!(hit_rate_suffix((7, 9), (7, 9)), "");
+        assert_eq!(hit_rate_suffix((9, 9), (0, 0)), "");
     }
 }
 
