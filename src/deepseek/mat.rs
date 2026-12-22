@@ -264,6 +264,17 @@ pub(crate) mod dev {
         }
         on.unwrap().then(|| &*DEV)
     }
+    /// `Backend::unpin_host` on the first device, when it is open. Unlike `get` this never opens the device: a model's
+    /// drop calls it, and after `free` the registrations went with the `Gpu`.
+    pub fn unpin_host(data: &[u8]) {
+        let on = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if *on != Some(true) { return; }
+        if let Some(p) = DEV.lock().unwrap_or_else(|e| e.into_inner()).parts.first() {
+            // A queued copy may still read the pages.
+            let _ = p.be.sync();
+            p.be.unpin_host(data);
+        }
+    }
     /// Keep `margins[i]` bytes of the i-th device free beyond the weight budget (`--vram-margin`, set by
     /// `Engine::own_margin` for every model on this path). Set before the GPUs open: `open` caps the budget with it and
     /// hands it to the backend (`Backend::set_vram_margin`), which keeps it free for every later allocation. Empty or a

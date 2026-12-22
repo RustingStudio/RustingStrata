@@ -461,6 +461,10 @@ found. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gi
 them on and off, and the argmax of every checked token matches the host path. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
 --vram-margin 3000`, one run each) HIP prefills 85.1 tokens/s and decodes 15.8 against Vulkan's 176.3 and 18.9;
 `score` on the Rome prompt gives the same top token " Rome" on both (-0.0078 against -0.0074 and the CPU's -0.0087).
+With `STRATA_MLOCK_EXPERTS=1` and a model that fits in RAM, HIP also registers NemoChonk's expert pages with the device at
+load (2 s for 46 GB), so an expert is copied to the card from the mapped file and not through a host buffer. On the RX
+9070 XT (ggml-org MXFP4 file with its MTP head, `STRATA_NEMO_CHUNK=2048 STRATA_NEMO_FAST=1 STRATA_NEMO_CPUMIN=24`, two texts, mean of
+three runs) decode after 512 tokens rose from 26 to 28-29 tokens/s and prefill of 3000 tokens from 210-218 to 229-231.
 
 Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
 random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older
