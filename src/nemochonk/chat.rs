@@ -623,6 +623,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let mut m = open_model(g, mtp)?;
     crate::serve::warm_up(tok, |ids| { if let Err(e) = m.prefill(ids) { crate::say!("warm-up: {e:#}"); } m.reset(); })?;
     m.hold_experts();
+    super::forward::LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
     let max_ctx = m.cfg.n_ctx;
     let mut images = Images::open(mmproj, &m)?;
     if let Some(p) = &images.projector { p.prepare(); }
