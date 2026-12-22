@@ -675,9 +675,10 @@ impl GpuModel<'_> {
             // As the stash below: the state the slot holds (a history this prompt does not continue, unless it is a
             // kept reply on the stash) is parked for its own conversation, then the checkpoint's state is taken back.
             // Parking may drop the oldest checkpoints to fit `cache_ram`: the chosen one may have moved or gone, so
-            // it is found again by its position; without it the prompt goes on from the stash, or starts over.
+            // it is found again by its position, owner and tokens; without it the prompt goes on from the stash, or
+            // starts over.
             if !self.reply_on_stash() { self.park()?; }
-            match self.checkpoints.iter().position(|c| !c.sys && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
+            match self.checkpoints.iter().position(|c| !c.sys && c.owner == own && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
                 Some(i) => { self.restore_checkpoint(i)?; ckn }
                 None if stashed > 0 => { self.unstash()?; stashed }
                 None => { self.reset()?; 0 }
