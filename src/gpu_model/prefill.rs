@@ -647,9 +647,9 @@ impl GpuModel<'_> {
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
         // The longest context checkpoint of this owner that `tokens[..keep]` continues. Its K/V rows are in place:
         // the slot's K/V was not rewritten since it was taken (`reset`, `unpark` and a sliding window drop them).
-        let (cki, ckn) = self.checkpoints.iter().enumerate()
-            .filter(|(_, c)| !c.sys && c.owner == own && tokens[..keep].starts_with(&c.ids))
-            .max_by_key(|(_, c)| c.n()).map_or((0, 0), |(i, c)| (i, c.n()));
+        let ckn = self.checkpoints.iter()
+            .filter(|c| !c.sys && c.owner == own && tokens[..keep].starts_with(&c.ids))
+            .map(|c| c.n()).max().unwrap_or(0);
         // The longest state this prompt continues that needs no copy of K/V: a parked state has to be longer to win.
         let local = if extends { hit.max(stashed).max(ckn) } else { stashed.max(ckn) };
         // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
@@ -674,9 +674,14 @@ impl GpuModel<'_> {
         } else if ckn > stashed {
             // As the stash below: the state the slot holds (a history this prompt does not continue, unless it is a
             // kept reply on the stash) is parked for its own conversation, then the checkpoint's state is taken back.
+            // Parking may drop the oldest checkpoints to fit `cache_ram`: the chosen one may have moved or gone, so
+            // it is found again by its position; without it the prompt goes on from the stash, or starts over.
             if !self.reply_on_stash() { self.park()?; }
-            self.restore_checkpoint(cki)?;
-            ckn
+            match self.checkpoints.iter().position(|c| !c.sys && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
+                Some(i) => { self.restore_checkpoint(i)?; ckn }
+                None if stashed > 0 => { self.unstash()?; stashed }
+                None => { self.reset()?; 0 }
+            }
         } else if stashed > 0 {
             // A kept reply this prompt does not continue (its reasoning dropped, a regenerate): the prompt goes on
             // from the history before it, so the reply state is not worth a host copy of its KV.
@@ -2108,6 +2113,39 @@ mod tests {
         // The current slot's checkpoints count too.
         gm.use_slot(1);
         assert_eq!(gm.slot_match(1, &ids, 50, 7), 40);
+    }
+
+    /// Taking a checkpoint back parks the state the slot holds first, and that may drop the oldest checkpoints to
+    /// fit `cache_ram` (`insert_parked`): the checkpoint the prompt continues is then found again by its position,
+    /// not restored through an index that has moved; without it the prompt starts over.
+    #[test]
+    fn checkpoint_is_found_again_after_parking_drops_one() {
+        let path = write_tiny_qwen3_gguf("park_then_checkpoint");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        let ck = |n: usize| super::super::Checkpoint {
+            ids: ids[..n].to_vec(), owner: 0, sys: false,
+            parts: vec![super::super::CheckpointPart { data: vec![], pos: n, ple_prev: [-1, -1] }],
+        };
+        // Two checkpoints after 20 and 40 tokens, and a saved state of 60 tokens that a prompt of 50 does not extend.
+        gm.checkpoints = vec![ck(20), ck(40)];
+        (gm.saved_ids, gm.saved_owner, gm.saved_pos) = (ids[..60].to_vec(), 0, 60);
+        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>();
+        // Room for the parked state and the checkpoint at 40, not for the one at 20: parking drops the latter.
+        gm.cache_ram = parked + gm.checkpoints[1].bytes();
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40, "the prompt resumes from the checkpoint at 40");
+        assert_eq!((gm.saved_ids.clone(), gm.pos), (ids[..40].to_vec(), 40));
+        let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [40], "the oldest checkpoint went for the parked state");
+        assert_eq!(gm.parked.len(), 1);
+        // Room for the parked state only: both checkpoints go, and the prompt starts over.
+        gm.checkpoints = vec![ck(20), ck(40)];
+        (gm.saved_ids, gm.saved_pos) = (ids[..60].to_vec(), 60);
+        gm.cache_ram = parked;
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 0, "without its checkpoint the prompt starts over");
+        assert!(gm.checkpoints.is_empty() && gm.pos == 0);
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
