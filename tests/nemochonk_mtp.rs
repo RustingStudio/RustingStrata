@@ -1,6 +1,6 @@
-//! NemoChonk MTP drafting (`--mtp-model`): a model that drafted, was rejected and rolled back, or stopped with a draft
-//! pending, must give the logits of a model that never drafted. On the real files, whose folder `STRATA_NEMOCHONK_DIR` names;
-//! skipped without it.
+//! NemoChonk MTP drafting: a model that drafted, was rejected and rolled back, or stopped with a draft
+//! pending, must give the logits of a model that never drafted. On a real model, the GGUF
+//! `STRATA_NEMOCHONK_GGUF` names; skipped without it. The head is the one in that file, else `mtp-<file name>` next to it.
 use rusting_strata::gguf::Gguf;
 use rusting_strata::nemochonk::forward::NemoModel;
 use rusting_strata::ops::argmax;
@@ -8,11 +8,15 @@ use rusting_strata::tokenizer::Tokenizer;
 
 const TEXT: &str = "The capital of Germany is Berlin. The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is";
 
-fn paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let Some(dir) = std::env::var_os("STRATA_NEMOCHONK_DIR").map(std::path::PathBuf::from) else { eprintln!("SKIP: STRATA_NEMOCHONK_DIR is unset"); return None };
-    let main = dir.join("NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf");
-    let head = dir.join("mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf");
-    if main.exists() && head.exists() { Some((main, head)) } else { eprintln!("SKIP: NemoChonk MXFP4 and its MTP head are not in {}", dir.display()); None }
+/// The model, and its head file when the model does not hold the head itself (as `--mtp 1` looks for it).
+fn files() -> Option<(Gguf, Option<Gguf>)> {
+    let Some(main) = std::env::var_os("STRATA_NEMOCHONK_GGUF").map(std::path::PathBuf::from) else { eprintln!("SKIP: STRATA_NEMOCHONK_GGUF is unset"); return None };
+    let g = Gguf::open(&main).unwrap();
+    if g.tensors.keys().any(|k| k.ends_with(".nextn.eh_proj.weight")) { eprintln!("the head is in the main file"); return Some((g, None)); }
+    let head = main.with_file_name(format!("mtp-{}", main.file_name().unwrap().to_str().unwrap()));
+    assert!(head.exists(), "no MTP head in {} and no {}", main.display(), head.display());
+    eprintln!("the head is in {}", head.display());
+    Some((g, Some(Gguf::open(&head).unwrap())))
 }
 
 /// `STRATA_DS_GPU=1 STRATA_DS_BACKEND=vulkan` runs the model on the card (VRAM margin `STRATA_TEST_MARGIN_MB`, 3000
@@ -45,9 +49,9 @@ fn fed<'a>(g: &'a Gguf, h: &'a Gguf, ids: &[u32]) -> (NemoModel<'a>, Vec<f32>) {
 /// and the next step), must be those of a model fed `first` and `then` and never asked to draft.
 #[test]
 fn forced_rejection_then_a_token_matches_a_run_without_drafting() {
-    let Some((main, head)) = paths() else { return };
+    let Some((g, head)) = files() else { return };
+    let h = head.as_ref().unwrap_or(&g);
     let tol = setup();
-    let (g, h) = (Gguf::open(&main).unwrap(), Gguf::open(&head).unwrap());
     let text = Tokenizer::from_gguf(&g).unwrap().encode_special(TEXT, true).unwrap();
     // On the card also around the 2048 keys where the attention leaves the device caches: the pair just before, across
     // and after it. The host has one path for all lengths, and takes minutes for these.
@@ -56,7 +60,7 @@ fn forced_rejection_then_a_token_matches_a_run_without_drafting() {
         eprintln!("prompt of {n} tokens");
         // The start of the text is cut, not its end, so that every length asks the same question.
         let ids: Vec<u32> = text.iter().copied().cycle().take(n.next_multiple_of(text.len())).skip(n.next_multiple_of(text.len()) - n).collect();
-        forced_rejection(&g, &h, &ids, tol);
+        forced_rejection(&g, h, &ids, tol);
     }
 }
 
@@ -98,14 +102,14 @@ fn forced_rejection(g: &Gguf, h: &Gguf, ids: &[u32], tol: f64) {
 /// of a fresh model prefilled with the whole request.
 #[test]
 fn stopping_with_a_draft_pending_then_reusing_the_prefix() {
-    let Some((main, head)) = paths() else { return };
+    let Some((g, head)) = files() else { return };
+    let h = head.as_ref().unwrap_or(&g);
     let tol = setup();
-    let (g, h) = (Gguf::open(&main).unwrap(), Gguf::open(&head).unwrap());
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode_special(TEXT, true).unwrap();
     let more = tok.encode_special(" Madrid. The capital of Portugal is", false).unwrap();
 
-    let (mut a, la) = fed(&g, &h, &ids);
+    let (mut a, la) = fed(&g, h, &ids);
     let first = argmax(&la) as u32;
     let d = a.draft(first).unwrap();
     a.verify(first, d).unwrap();
@@ -118,7 +122,7 @@ fn stopping_with_a_draft_pending_then_reusing_the_prefix() {
     assert!(full.starts_with(&a.toks));
     let got = a.prefill(&full[keep..]).unwrap();
 
-    let (mut b, want) = fed(&g, &h, &full);
+    let (mut b, want) = fed(&g, h, &full);
     let e = rel(&got, &want);
     eprintln!("reused prefix of {keep} of {}: rel err {e:.2e}, argmax {} / {}", full.len(), argmax(&got), argmax(&want));
     assert!(e < tol.max(1e-4), "logits after reusing the prefix differ from a fresh prefill: {e}");
@@ -131,9 +135,9 @@ fn stopping_with_a_draft_pending_then_reusing_the_prefix() {
 /// trunk. What follows must match a model that never read past the checkpoint.
 #[test]
 fn a_restored_checkpoint_takes_the_head_back_too() {
-    let Some((main, head)) = paths() else { return };
+    let Some((g, head)) = files() else { return };
+    let h = head.as_ref().unwrap_or(&g);
     let tol = setup();
-    let (g, h) = (Gguf::open(&main).unwrap(), Gguf::open(&head).unwrap());
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let text = tok.encode_special(TEXT, true).unwrap();
     let more = tok.encode_special(" a country in the south of Europe. Its capital is", false).unwrap();
@@ -141,7 +145,7 @@ fn a_restored_checkpoint_takes_the_head_back_too() {
     let long: &[usize] = if tol > 1e-5 { &[2300] } else { &[] };
     for n in std::iter::once(text.len()).chain(long.iter().copied()) {
         let ids: Vec<u32> = text.iter().copied().cycle().take(n).collect();
-        let (mut a, la) = fed(&g, &h, &ids);
+        let (mut a, la) = fed(&g, h, &ids);
         let at = a.checkpoint();
         let first = argmax(&la) as u32;
         let (mut x, mut drafts) = (first, vec![]);
@@ -160,7 +164,7 @@ fn a_restored_checkpoint_takes_the_head_back_too() {
 
         a.restore(&at);
         let got = a.prefill(&more).unwrap();
-        let (mut b, _) = fed(&g, &h, &ids);
+        let (mut b, _) = fed(&g, h, &ids);
         let want = b.prefill(&more).unwrap();
         let e = rel(&got, &want);
         eprintln!("restored at {n}: rel err {e:.2e}, argmax {} / {}", argmax(&got), argmax(&want));
