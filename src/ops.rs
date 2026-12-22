@@ -44,6 +44,31 @@ pub fn rope_neox(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
     }
 }
 
+/// Text-model NORM rope: adjacent pairs `(2i, 2i + 1)`, matching `ggml_rope_ext` with `GGML_ROPE_TYPE_NORMAL`.
+pub fn rope_norm(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
+    for i in 0..n_rot / 2 {
+        let theta = pos as f64 * (base as f64).powf(-2.0 * i as f64 / n_rot as f64);
+        let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+        let (a, b) = (x[2 * i], x[2 * i + 1]);
+        x[2 * i] = a * c - b * s;
+        x[2 * i + 1] = a * s + b * c;
+    }
+}
+
+/// Muse Glimmer vision 2D NORM rope: adjacent pairs in the first half use `pos_w`, the second half `pos_h`.
+pub fn rope_vision_norm(x: &mut [f32], pos_w: i32, pos_h: i32, base: f32) {
+    let half = x.len() / 2;
+    for (off, pos) in [(0usize, pos_w), (half, pos_h)] {
+        for i in 0..half / 2 {
+            let theta = pos as f64 * (base as f64).powf(-2.0 * i as f64 / half as f64);
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let (a, b) = (x[off + 2 * i], x[off + 2 * i + 1]);
+            x[off + 2 * i] = a * c - b * s;
+            x[off + 2 * i + 1] = a * s + b * c;
+        }
+    }
+}
+
 /// LayerNorm over one row (`ggml_norm`, not RMS): mean/variance over all features, then `w`/`b`.
 pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
@@ -80,16 +105,20 @@ pub fn rope_vision(x: &mut [f32], y: i32, x_pos: i32, base: f32) {
     }
 }
 
-/// Text-model M-RoPE: pairs `(i, i + n_rot/2)`, the section only selects the position; the theta exponent is
-/// global `i`, matching `ggml_rope_multi` for `GGML_ROPE_TYPE_MROPE`.
+/// Qwen interleaves time, height and width. A missing axis slot uses the fourth position.
+pub(crate) fn imrope_axis(i: usize, sections: [usize; 4]) -> usize {
+    let period = sections.iter().copied().sum::<usize>();
+    let j = if period == 0 { i } else { i % period };
+    let axis = j % 3;
+    if j / 3 < sections[axis] { axis } else { 3 }
+}
+
+/// Interleaved M-RoPE keeps the global frequency index for each pair.
 pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 4], base: f32) {
     let half = n_rot / 2;
     let theta_scale = base.powf(-2.0 / n_rot as f32);
-    let mut ends = [0usize; 4];
-    let mut acc = 0;
-    for i in 0..4 { acc += sections[i]; ends[i] = acc; }
     for i in 0..half {
-        let sec = if i < ends[0] { 0 } else if i < ends[1] { 1 } else if i < ends[2] { 2 } else { 3 };
+        let sec = imrope_axis(i, sections);
         let theta = pos[sec] as f32 * theta_scale.powi(i as i32);
         let (s, c) = (theta.sin(), theta.cos());
         let (a, b) = (x[i], x[i + half]);
@@ -161,6 +190,25 @@ pub struct Sampler {
 /// DRY looks back this many reply tokens, and matches at most this long.
 const DRY_WINDOW: usize = 4096;
 const DRY_MAX_MATCH: usize = 64;
+
+/// A nonzero xorshift state from `s`, or from the clock.
+pub fn seed(s: Option<u64>) -> u64 {
+    s.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1
+}
+
+/// Which tokens end a DRY match: those whose text has a newline, colon, double quote or asterisk (llama.cpp's
+/// default breakers). Built once per model, as decoding the whole vocabulary takes a moment.
+pub fn dry_breakers(tok: &crate::tokenizer::Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
+    static CACHE: std::sync::Mutex<Option<(String, std::sync::Arc<Vec<bool>>)>> = std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((m, b)) = c.as_ref() { if m == model { return b.clone(); } }
+    let b: Vec<bool> = (0..tok.vocab_size() as u32)
+        .map(|i| tok.decode(&[i]).is_ok_and(|s| s.contains(['\n', ':', '"', '*']))).collect();
+    let b = std::sync::Arc::new(b);
+    *c = Some((model.to_owned(), b.clone()));
+    b
+}
 
 impl Sampler {
     pub fn greedy() -> Self {
@@ -527,6 +575,18 @@ mod tests {
         assert_eq!(s.phase_temp(false, 0.2), 0.6);
         s.think_temp = None;
         assert_eq!(s.phase_temp(true, 0.2), 0.2);
+    }
+
+    #[test]
+    fn image_axes_match_qwen_interleaving() {
+        let mut x = [0.0; 64];
+        x[..32].fill(1.0);
+        rope_mrope(&mut x, 64, [1, 2, 3, 4], [11, 11, 10, 0], 1.0);
+        for i in 0..32 {
+            let angle = (1 + i % 3) as f32;
+            assert_eq!((x[i], x[32 + i]), (angle.cos(), angle.sin()));
+        }
+        assert_eq!((0..6).map(|i| imrope_axis(i, [1, 2, 1, 2])).collect::<Vec<_>>(), [0, 1, 2, 3, 1, 3]);
     }
 
     #[test]

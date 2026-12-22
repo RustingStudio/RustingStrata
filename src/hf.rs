@@ -61,6 +61,9 @@ fn files(repo: &str) -> anyhow::Result<Vec<(String, u64)>> {
 /// The models of `repo` as (file, bytes over all shards); see `serve::models`.
 pub fn list(repo: &str) -> anyhow::Result<Vec<(String, u64)>> { Ok(models(&files(repo)?)) }
 
+/// The chat page also needs to know why the file picker is empty.
+pub fn list_for_web(repo: &str) -> anyhow::Result<serde_json::Value> { Ok(crate::serve::hf_choices(&files(repo)?)) }
+
 /// Downloads `file` of `repo` (with the other shards of a split model) into `dir/<owner>`, without the repo's
 /// folders, so the model list shows where it came from. A file already in `dir` itself (saved there before) stays.
 /// Each file goes through a `.part` file that a later attempt resumes. `p` tracks the bytes; `p.cancel` stops it.

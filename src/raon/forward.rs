@@ -1388,10 +1388,12 @@ impl<'a> RaonModel<'a> {
         if chunk > 1 && !self.trace {
             for c in head.chunks(chunk) {
                 self.prefill_chunk(c);
+                crate::term::prefilled(c.len());
             }
         } else {
             for &t in head {
                 self.step_opt(t, false);
+                crate::term::prefilled(1);
             }
         }
         self.step_opt(last, true)

@@ -1,2 +1,7 @@
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+# Unoptimized clap derive code needs over 1 MiB of stack, the Windows default, so debug builds overflowed on startup.
+# These flags replace the ones of [build] instead of adding to them: keep target-cpu in both.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-cpu=native", "-C", "link-arg=/STACK:8388608"]

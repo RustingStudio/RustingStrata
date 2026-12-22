@@ -28,10 +28,13 @@ fn gpu_encode_matches_cpu() {
     for ((p, i), want) in projs.iter().zip(&pre).zip(&cpu) {
         let got = p.encode(i).unwrap();
         assert_eq!(got.len(), want.len());
-        let worst = got.iter().zip(want).map(|(a, b)| {
+        let worst = got.iter().zip(want).enumerate().map(|(row, (a, b))| {
+            assert_eq!(a.len(), b.len());
             let dot: f64 = a.iter().zip(b).map(|(x, y)| (*x as f64) * (*y as f64)).sum();
             let n = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-            dot / (n(a) * n(b))
+            let cosine = dot / (n(a) * n(b));
+            assert!(cosine.is_finite(), "{}: non-finite cosine at token {row}", p.cfg().projector_type);
+            cosine
         }).fold(1f64, f64::min);
         eprintln!("{}: {} tokens, lowest cosine {worst:.6}", p.cfg().projector_type, got.len());
         assert!(worst > 0.999, "{}: GPU token cosine {worst} vs the CPU", p.cfg().projector_type);

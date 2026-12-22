@@ -1440,6 +1440,7 @@ impl<'a> Inkling2Model<'a> {
                             for (i, c) in seq[done..].chunks(512).enumerate() {
                                 let want = done + (i + 1) * 512 >= seq.len();
                                 logits = self.run_seq(c, want);
+                                crate::term::prefilled(c.len());
                             }
                             if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
                             return logits;

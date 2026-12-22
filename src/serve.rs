@@ -266,6 +266,80 @@ pub fn warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32])) 
 /// through a long prompt (`f` must not write to `c`).
 pub fn alive<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce() -> T) -> T { alive_every(c, stream.then_some(KEEP), f) }
 
+/// `alive` for a stream that asked for `return_progress`: while `f` runs, `chunk` (a `chat.completion.chunk`) goes
+/// out with llama.cpp's `prompt_progress` each time more of the `total` prompt tokens have been read, the last one
+/// with `processed == total` when `f` succeeds (`Prefilled`). When it fails, the last count that was really read
+/// stays. Comments keep a quiet stream open as in `alive` (`f` must not write to `c`).
+pub fn alive_progress<T: Prefilled>(c: &std::net::TcpStream, total: usize, mut chunk: Value, f: impl FnOnce() -> T) -> T {
+    use std::io::Write;
+    use std::sync::mpsc::RecvTimeoutError;
+    crate::term::reuse_reset();
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut c = c;
+            let start = std::time::Instant::now();
+            let (mut wrote, mut sent) = (start, None);
+            loop {
+                // `f` returned (or panicked: disconnected). One more look, so the final count goes out.
+                let msg = rx.recv_timeout(std::time::Duration::from_millis(100));
+                let done = msg != Err(RecvTimeoutError::Timeout);
+                // A prompt that was read whole is complete: not every model's prefill loop counts its last token.
+                // After a failure the count stays what was really read.
+                let whole = msg == Ok(true);
+                let now = crate::term::reuse_progress()
+                    .map(|(cache, read)| (cache, if whole { total } else { (cache + read).min(total) }));
+                let ok = if let Some((cache, processed)) = now.filter(|_| now != sent) {
+                    sent = now;
+                    wrote = std::time::Instant::now();
+                    chunk["prompt_progress"] = serde_json::json!({"total": total, "cache": cache,
+                        "processed": processed, "time_ms": start.elapsed().as_millis() as u64});
+                    write!(c, "data: {chunk}\n\n").is_ok()
+                } else if !done && wrote.elapsed() >= KEEP {
+                    wrote = std::time::Instant::now();
+                    c.write_all(b": keep-alive\n\n").is_ok()
+                } else {
+                    true
+                };
+                if done || !ok { break; }
+            }
+        });
+        let r = f();
+        let _ = tx.send(r.read_whole());
+        r
+    })
+}
+
+/// What `alive_progress` needs to know of a finished prompt phase: whether all of the prompt was read.
+pub trait Prefilled {
+    fn read_whole(&self) -> bool;
+}
+
+impl<T, E> Prefilled for Result<T, E> {
+    fn read_whole(&self) -> bool { self.is_ok() }
+}
+
+// Prefill that cannot fail returns its logits (a failure there panics, which `alive_progress` takes as a failed read).
+impl Prefilled for Vec<f32> {
+    fn read_whole(&self) -> bool { true }
+}
+
+impl Prefilled for (usize, Vec<f32>) {
+    fn read_whole(&self) -> bool { true }
+}
+
+/// The prompt phase of a model with its own chat (`Own`): `alive_progress` if the request asked for it, else `alive`.
+/// `f` says how much it takes from the cache with `term::reused`, before it reads the rest.
+pub fn alive_prompt<T: Prefilled>(c: &std::net::TcpStream, q: &ChatRequest, model: &str, total: usize, f: impl FnOnce() -> T) -> T {
+    if q.stream && q.return_progress {
+        let first = serde_json::json!({"object": "chat.completion.chunk", "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null}]});
+        alive_progress(c, total, first, f)
+    } else {
+        alive(c, q.stream, f)
+    }
+}
+
 /// A streamed chat in the queue of a model that answers one request at a time (a model outside the main engine,
 /// such as Inkling 2). After `QUEUE_HEAD` in the queue its response head goes out, then `: keep-alive` every 15 s,
 /// so a client with a time limit for the head (OpenCode) waits for its turn instead of giving up. `take` ends that
@@ -413,7 +487,7 @@ impl Done {
     /// The llama-server `timings` block of this reply; `t` is when its prefill started.
     pub fn timings(&self, t: std::time::Instant) -> Value {
         let decode_ms = (t.elapsed().as_secs_f64() - self.prefill_s).max(0.0) * 1e3;
-        timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, decode_ms)
+        timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, decode_ms, self.drafts.map(|(_, proposed, accepted)| (proposed, accepted)))
     }
 }
 
@@ -466,12 +540,13 @@ pub fn format_drafts_suffix(drafts: Option<(&str, usize, usize)>) -> String {
 
 /// The `timings` block llama-server puts in its responses. llama-swap and other OpenAI-compatible clients read it for
 /// prefill/decode rates. `prompt_n` is the uncached part of the prompt and `cache_n` the part served from cache, as in
-/// llama-server.
-pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64, decode_ms: f64) -> Value {
+/// llama-server. `drafts` is `(proposed, accepted)` when the reply proposed speculative drafts; it is then reported as
+/// `draft_n` and `draft_n_accepted`, the names llama-server uses for the same counters.
+pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64, decode_ms: f64, drafts: Option<(usize, usize)>) -> Value {
     let prompt_n = prompt.saturating_sub(cached);
     let per_token_ms = |ms: f64, n: usize| if n == 0 { 0.0 } else { ms / n as f64 };
     let per_second = |ms: f64, n: usize| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "prompt_n": prompt_n,
         "prompt_ms": prefill_ms,
         "prompt_per_token_ms": per_token_ms(prefill_ms, prompt_n),
@@ -481,7 +556,12 @@ pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64,
         "predicted_per_token_ms": per_token_ms(decode_ms, completion),
         "predicted_per_second": per_second(decode_ms, completion),
         "cache_n": cached,
-    })
+    });
+    if let Some((proposed, accepted)) = drafts {
+        v["draft_n"] = proposed.into();
+        v["draft_n_accepted"] = accepted.into();
+    }
+    v
 }
 
 /// Writes one response with a body.
@@ -588,19 +668,23 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
     out
 }
 
-/// Whether the GGUF at `p` is a model to load, not a file that only `--lora` (`general.type` "adapter") or
-/// `--draft-model` (a DFlash drafter) or `--mtp-model` (an MTP head) takes: the list leaves those out (issue #211).
+/// Whether the GGUF at `p` is a supported model to load, not a file that only `--lora` (`general.type` "adapter"),
+/// `--mmproj` (`general.type` "mmproj"), `--draft-model` (a DFlash drafter), or `--mtp-model` (an MTP head) takes,
+/// nor an architecture or tokenizer `serve` cannot load (issues #211, #473).
 /// A file whose header does not read stays listed, so loading it says why.
 fn loads(p: &Path) -> bool {
     let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
     let s = |k| g.meta.get(k).and_then(|v| v.as_str());
-    s("general.type") != Some("adapter") && s("general.architecture") != Some("dflash") && !g.is_mtp_head()
+    g.meta.get("general.type").is_none_or(|v| v.as_str() == Some("model"))
+        && s("general.architecture").is_some_and(crate::config::is_supported_arch)
+        && crate::tokenizer::Tokenizer::supports_gguf(&g)
+        && !g.is_mtp_head()
 }
 
 /// GGUF models that the Hugging Face hub cache (`hf download`, `huggingface_hub`, llama.cpp `-hf`) and llama.cpp's
 /// own cache already hold, so the page offers them without a second download. Hub repos appear as
-/// `hf/<org>/<repo>/<file>` from the snapshot that `refs/main` names (else the newest one); llama.cpp's cache as
-/// `llama.cpp/<file>`.
+/// `hf/<org>/<repo>/<file>` preferring `refs/main` and falling through newer snapshots so files downloaded across
+/// commits are all offered once each; llama.cpp's cache appears as `llama.cpp/<file>`.
 pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = env("HOME").or_else(|| env("USERPROFILE")).unwrap_or_default();
@@ -613,17 +697,42 @@ pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
 }
 
 /// The models of a Hugging Face hub cache folder (`cached_models`).
+/// Scans `refs/main` first when valid, then remaining snapshot directories newest-first by mtime, keeping
+/// the first complete, loadable model seen for each relative file path so incomplete or multi-commit
+/// snapshots neither hide nor duplicate cached models (issue #473).
 pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
     for repo in std::fs::read_dir(hub).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("models--")) else { continue };
         let snaps = repo.join("snapshots");
-        let snap = std::fs::read_to_string(repo.join("refs/main")).ok().map(|h| snaps.join(h.trim())).filter(|p| p.is_dir())
-            .or_else(|| std::fs::read_dir(&snaps).ok()?.flatten().map(|e| e.path())
-                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()));
-        let Some(snap) = snap else { continue };
-        out.extend(list_models(&snap).into_iter().map(|(id, p, n)| (format!("hf/{}/{id}", name.replacen("--", "/", 1)), p, n)));
+        let main = std::fs::read_to_string(repo.join("refs/main")).ok()
+            .and_then(|h| {
+                let h = h.trim();
+                let mut cs = Path::new(h).components();
+                matches!((cs.next(), cs.next()), (Some(std::path::Component::Normal(_)), None)).then(|| snaps.join(h))
+            })
+            .filter(|p| p.is_dir());
+        let mut dirs: Vec<_> = std::fs::read_dir(&snaps).into_iter().flatten().flatten()
+            .map(|e| e.path()).filter(|p| p.is_dir() && main.as_ref() != Some(p))
+            .collect();
+        dirs.sort_by(|a, b| {
+            let mt = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            mt(b).cmp(&mt(a)).then_with(|| b.file_name().cmp(&a.file_name()))
+        });
+        let prefix = name.replacen("--", "/", 1);
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        for snap in main.into_iter().chain(dirs) {
+            for (id, p, n) in list_models(&snap) {
+                if seen.insert(id.clone()) {
+                    found.push((format!("hf/{prefix}/{id}"), p, n));
+                }
+            }
+        }
+        found.sort();
+        out.extend(found);
     }
+    out.sort();
     out
 }
 
@@ -680,6 +789,34 @@ pub fn models(files: &[(String, u64)]) -> Vec<(String, u64)> {
         }).collect()
 }
 
+/// The chat page's /api/hf/files response.
+pub(crate) fn hf_choices(files: &[(String, u64)]) -> Value {
+    let choices = models(files);
+    // A repository can have GGUF shards but no complete model to offer for download.
+    if choices.is_empty() && files.iter().any(|(name, _)| {
+        !is_mmproj_name(name.rsplit('/').next().unwrap_or(name))
+            && matches!(shard_parts(name), Some((_, i, n)) if n > 1 && (1..=n).contains(&i))
+    }) {
+        return serde_json::json!({"files": [], "incomplete": true});
+    }
+    let files: Vec<_> = choices.iter().map(|(file, bytes)| serde_json::json!({"file": file, "bytes": bytes})).collect();
+    serde_json::json!({"files": files})
+}
+
+#[test]
+fn hf_choices_explain_incomplete_splits() {
+    use serde_json::json;
+    let first = ("q/model-00001-of-00002.gguf".into(), 10);
+    let second = ("q/model-00002-of-00002.gguf".into(), 20);
+    let incomplete = json!({"files": [], "incomplete": true});
+    assert_eq!(hf_choices(&[]), json!({"files": []}));
+    assert_eq!(hf_choices(std::slice::from_ref(&first)), incomplete);
+    assert_eq!(hf_choices(std::slice::from_ref(&second)), incomplete);
+    assert_eq!(hf_choices(&[("readme.md".into(), 1), ("q/mmproj-00001-of-00002.gguf".into(), 2)]), json!({"files": []}));
+    assert_eq!(hf_choices(&[first.clone(), ("ok.gguf".into(), 7)]), json!({"files": [{"file": "ok.gguf", "bytes": 7}]}));
+    assert_eq!(hf_choices(&[first, second]), json!({"files": [{"file": "q/model-00001-of-00002.gguf", "bytes": 30}]}));
+}
+
 /// "dir/name-00002-of-00003.gguf" gives ("dir/name", 2).
 pub fn shard(n: &str) -> Option<(&str, u32)> {
     shard_parts(n).map(|(stem, i, _)| (stem, i))
@@ -700,11 +837,20 @@ pub struct ChatRequest {
     /// Tool definitions as the template prints them (`chat::tool_def`).
     pub tools: Vec<Json>,
     /// Whether to look for tool calls in the reply (`tool_choice` other than "none"). "required" and a named
-    /// function are not enforced: the model may still answer in text.
+    /// function are enforced only by the families that read `tool_required` (NemoChonk Nano); the others may still
+    /// answer in text.
     pub tool_calls: bool,
+    /// `tool_choice` "required" or a named function, and that function's name: the families that enforce it make the
+    /// reply a tool call.
+    pub tool_required: bool,
+    pub tool_name: Option<String>,
+    /// `parallel_tool_calls` (default true); false keeps the first call of a reply (the families that read it).
+    pub parallel_tool_calls: bool,
     pub max_tokens: Option<usize>,
     pub stream: bool,
     pub include_usage: bool,
+    /// llama.cpp's `return_progress`: a stream reports `prompt_progress` while the prompt is read.
+    pub return_progress: bool,
     pub think: Option<bool>,
     /// Optional reasoning effort (`"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"` or float in `[0.0, 0.99]`).
     pub reasoning_effort: Option<String>,
@@ -756,6 +902,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("function") => true,
         _ => bail!("tool_choice must be \"auto\", \"required\", \"none\" or a function"),
     };
+    let tool_required = v["tool_choice"].as_str() == Some("required") || v["tool_choice"].is_object();
+    let tool_name = v["tool_choice"]["function"]["name"].as_str().map(str::to_string);
     // Optional fields: absent or null means the default, anything else must be valid.
     let int = |k: &str, min: u64| match &v[k] {
         Value::Null => Ok(None),
@@ -819,7 +967,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
-    Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
+    Ok(ChatRequest { messages, tools, tool_calls, tool_required, tool_name, parallel_tool_calls: v["parallel_tool_calls"].as_bool().unwrap_or(true), max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage,
+        return_progress: v["return_progress"].as_bool().unwrap_or(false), think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
         temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
@@ -891,7 +1040,7 @@ pub fn slots_for(mut v: serde_json::Value, who: Option<&Who>) -> serde_json::Val
     v
 }
 
-/// Inline `GET /slots` answer from the model thread's last snapshot (used at `--parallel 1` on the connection thread
+/// Inline `GET /slots` answer from the model thread's last snapshot (used on the connection thread
 /// so polling does not queue behind an active reply). Matches `handle()`'s status codes: 503 while no model is loaded,
 /// loading or auto-unloaded, 501 when a loaded CPU/own-backend model exposes no slot state, and 200 otherwise.
 pub fn inline_slots_reply(st: &Stats, who: Option<&Who>) -> (&'static str, Value) {
@@ -901,9 +1050,7 @@ pub fn inline_slots_reply(st: &Stats, who: Option<&Who>) -> (&'static str, Value
     if st.slot_list.is_empty() {
         return ("501 Not Implemented", serde_json::json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}}));
     }
-    let mut slots = st.slot_list.clone();
-    // One slot at `--parallel 1`: busy while a reply runs.
-    if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
+    let slots = &st.slot_list;
     ("200 OK", slots_for(serde_json::json!({"slots": slots, "n_slots": slots.len()}), who))
 }
 
@@ -915,11 +1062,30 @@ pub struct SlotSnapshot {
     pub id: usize,
     pub n_ctx: usize,
     pub is_processing: bool,
+    pub n_prompt_tokens: usize,
+    pub n_prompt_tokens_processed: usize,
     pub n_ctx_processed: usize,
     pub n_cache_tokens: usize,
     pub owner: u64,
     pub search_start: u64,
     pub n_evaluated_tokens: u64,
+}
+
+impl SlotSnapshot {
+    pub fn begin(&mut self, owner: u64, total: usize) {
+        // A new key must not see the previous user's cache length.
+        if self.owner != owner { self.n_cache_tokens = 0; }
+        self.owner = owner;
+        self.is_processing = true;
+        self.n_prompt_tokens = total;
+        self.n_prompt_tokens_processed = 0;
+        self.n_ctx_processed = 0;
+    }
+
+    pub fn advance(&mut self, position: usize) {
+        self.n_prompt_tokens_processed = self.n_prompt_tokens_processed.max(position.min(self.n_prompt_tokens));
+        self.n_ctx_processed = self.n_prompt_tokens_processed;
+    }
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
@@ -1050,14 +1216,16 @@ impl Usage {
     }
 
     /// Adds one request to `path` (written to a temporary file and renamed, so a crash leaves the old totals).
-    // ponytail: read-modify-write per request under a process lock; two servers sharing the file can lose counts.
     pub fn add(path: &Path, key: &str, l: &Last) -> anyhow::Result<()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+        // Servers sharing a data directory must lock the same file across renames of usage.json.
+        let lock = std::fs::File::options().write(true).create(true).truncate(false).open(path.with_extension("json.lock"))?;
+        lock.lock()?;
         let mut u = Usage::load(path)?;
         u.models.entry(l.model.clone()).or_default().add(l);
         u.keys.entry(key.to_string()).or_default().add(l);
-        if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&u)?)?;
         Ok(std::fs::rename(&tmp, path)?)
@@ -1134,6 +1302,32 @@ mod usage_tests {
     use super::{Last, Usage, date};
 
     #[test]
+    fn usage_from_two_servers() {
+        use std::{env, fs, process};
+        const N: u64 = 64;
+        if let Some(path) = env::var_os("STRATA_TEST_USAGE_PATH") {
+            let last = Last { model: "tiny".into(), prompt_tokens: 3, ..Default::default() };
+            for _ in 0..N { Usage::add(path.as_ref(), "open", &last).unwrap(); }
+            return;
+        }
+
+        // Each server has its own process mutex and shares the same data directory.
+        let dir = env::temp_dir().join(format!("strata-servers-{}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("usage.json");
+        let servers = [(); 2].map(|_| process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "serve::usage_tests::usage_from_two_servers"])
+            .env("STRATA_TEST_USAGE_PATH", &path).spawn().unwrap());
+        let results = servers.map(|mut s| s.wait().unwrap());
+        let usage = Usage::load(&path);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(results.iter().all(|s| s.success()));
+        let u = usage.unwrap();
+        assert_eq!(u.models["tiny"].requests, 2 * N);
+        assert_eq!(u.keys["open"].prompt_tokens, 2 * N * 3);
+    }
+
+    #[test]
     fn usage_adds_and_persists() {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(1795728053), "2026-11-26");
@@ -1147,6 +1341,7 @@ mod usage_tests {
         Usage::add(&p, "bob", &l(30, "b")).unwrap();
         let u = Usage::load(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(p.with_extension("json.lock")).unwrap();
         let a = &u.models["a"];
         assert_eq!((a.requests, a.prompt_tokens, a.cached_tokens, a.completion_tokens, a.first, a.last), (2, 200, 80, 40, 10, 20));
         assert_eq!((u.keys["open"].requests, u.keys["bob"].requests, u.models["b"].first), (2, 1, 30));
@@ -1259,6 +1454,14 @@ impl Stats {
         if let Some((h, x)) = self.experts {
             m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
             m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
+        }
+        // Auto-unload keeps the name and context so the next chat can reload the model.
+        if let Some(name) = &self.model && !self.loading && !self.unloaded {
+            if self.ctx != 0 {
+                m("context_limit_tokens", "gauge", "Context limit of the loaded model in tokens.", self.ctx as u64);
+            }
+            let name = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+            s += &format!("# HELP strata_model_info The loaded model by its public name.\n# TYPE strata_model_info gauge\nstrata_model_info{{model=\"{name}\"}} 1\n");
         }
         s
     }
@@ -1516,6 +1719,7 @@ mod messages_tests {
             assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(false)));
             assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, true).unwrap(), "0");
             assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "none");
+            assert_eq!(crate::nemochonk::chat::effort(q.think, q.reasoning_effort.as_deref()), "low");
         }
 
         // Request explicitly turns thinking on: server default none/off/0 must not force thinking back off.
@@ -1530,6 +1734,7 @@ mod messages_tests {
                 assert_eq!(q4_think, Some(true), "Qwen4 with server default {srv}");
                 assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, false).unwrap(), "0.9", "Inkling 2 with server default {srv}");
                 assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "Kolibri with server default {srv}");
+                assert_eq!(crate::nemochonk::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "NemoChonk with server default {srv}");
             }
         }
 
@@ -1788,5 +1993,75 @@ mod phase_request_tests {
         assert_eq!((q.think_temperature, q.answer_temperature), (Some(0.9), Some(0.6)));
         let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
         assert_eq!((q.think_temperature, q.answer_temperature), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use std::io::Read;
+    use std::time::Duration;
+
+    // `term`'s counters are server-wide, so these tests run one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Runs `f` as the prompt phase of a 100-token prompt with 40 tokens cached, and returns the `prompt_progress`
+    /// chunks it wrote.
+    fn progress_of(f: impl FnOnce() -> anyhow::Result<()>) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let server = l.accept().unwrap().0;
+        let r = super::alive_progress(&server, 100, serde_json::json!({}), f);
+        drop(server);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        let chunks = out.split("\n\n").filter_map(|m| m.strip_prefix("data: ")).map(|m| serde_json::from_str(m).unwrap()).collect();
+        (r, chunks)
+    }
+
+    fn counts(c: &serde_json::Value) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let p = &c["prompt_progress"];
+        (p["total"].as_u64(), p["cache"].as_u64(), p["processed"].as_u64())
+    }
+
+    #[test]
+    fn prompt_progress_ends_at_total() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, chunks) = progress_of(|| {
+            crate::term::reused(40);
+            for _ in 0..2 {
+                std::thread::sleep(Duration::from_millis(150));
+                crate::term::prefilled(20);
+            }
+            // Only 80 of the 100 tokens were counted, like the prefill loops that leave the last one out.
+            Ok(())
+        });
+        assert!(r.is_ok());
+        assert_eq!(chunks.first().map(counts), Some((Some(100), Some(40), Some(40))), "{chunks:?}");
+        assert_eq!(chunks.last().map(counts), Some((Some(100), Some(40), Some(100))), "{chunks:?}");
+        assert!(super::chat_request(br#"{"messages":[{"role":"user","content":"a"}],"return_progress":true}"#).unwrap().return_progress);
+    }
+
+    #[test]
+    fn failed_prefill_keeps_the_count_it_really_read() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, chunks) = progress_of(|| {
+            crate::term::reused(40);
+            std::thread::sleep(Duration::from_millis(150));
+            crate::term::prefilled(20);
+            std::thread::sleep(Duration::from_millis(150));
+            anyhow::bail!("out of memory")
+        });
+        assert!(r.is_err());
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|c| counts(c).2 < Some(100)), "a failed prompt must not report all of it read: {chunks:?}");
+        assert_eq!(chunks.last().map(counts), Some((Some(100), Some(40), Some(60))), "{chunks:?}");
+    }
+
+    #[test]
+    fn failure_before_anything_was_read_writes_no_progress() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, chunks) = progress_of(|| anyhow::bail!("cache lookup failed"));
+        assert!(r.is_err());
+        assert!(chunks.is_empty(), "{chunks:?}");
     }
 }

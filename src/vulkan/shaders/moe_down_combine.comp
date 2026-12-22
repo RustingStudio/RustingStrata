@@ -6,6 +6,7 @@
 // sums in shared memory, then invocation i combines row r0 + i as moe_combine does (same order, same result).
 layout(local_size_x = 256) in;
 #include "common.glsl"
+#include "mailbox.glsl"
 #define SHARED_TABLES
 #include "deq.glsl"
 #extension GL_EXT_integer_dot_product : require

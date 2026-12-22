@@ -1,3 +1,4 @@
 #version 460
+#pragma use_vulkan_memory_model
 #define COOP 0
 #include "gemmi.glsl"

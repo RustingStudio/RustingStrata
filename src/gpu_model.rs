@@ -146,6 +146,44 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 #[derive(Clone, Copy)]
 struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
 
+/// The PLE gates and normalized conv input for `nt` rows at `x` with PLE input `emb`, into `a.pk`..`pn`.
+fn ple_prep(g: &dyn Backend, c: &crate::config::ModelConfig, pl: &Ple, x: u64, emb: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
+    let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
+    let hmv = |w: &GpuTensor, xs: u64, xstr: usize, y: u64, ys: usize| -> anyhow::Result<()> {
+        if a.gemm { g.gemm_dense(w, nt, xs, xstr, y, ys, 0) } else if nt == 1 { g.gemv(w, xs, y) } else { g.gemvn(w, xs, xstr, y, ys, nt) }
+    };
+    hmv(&pl.key, emb, ne, a.xn, d)?;
+    g.rms_norm_streams(a.xn, pl.norm_key.ptr, a.pk, ne, hc, nt, c.eps, 0)?;
+    g.rms_norm_streams(x, pl.norm_query.ptr, a.pq, ne, hc, nt, c.eps, 0)?;
+    hmv(&pl.value, emb, ne, a.pv, ne)?;
+    g.ple_gate(a.pk, a.pq, a.pv, a.pg, ne, hc, nt)?;
+    g.rms_norm_streams(a.pg, pl.norm_conv.ptr, a.pn, ne, hc, nt, c.eps, 0)?;
+    Ok(())
+}
+
+/// The PLE block for `nt` rows at `x`, PLE input `emb`, conv ring `ring`. `step` holds the position of row 0. `tile` > 0
+/// runs `tile` rows a slice from position `pos0`, so `a.pk`..`pv` need only `tile` rows.
+#[allow(clippy::too_many_arguments)]
+fn ple_block(g: &dyn Backend, c: &crate::config::ModelConfig, pl: &Ple, x: u64, emb: u64, ring: u64, step: u64,
+             ple_step: &Buf, pos0: i32, nt: usize, tile: usize, a: &HcAt) -> anyhow::Result<()> {
+    let (ne, d) = (c.n_embd, c.hc_n * c.n_embd);
+    if tile > 0 && tile < nt {
+        // Tiled: the PLE temporaries (`pk`..`pv`) hold `tile` rows, so the block runs `tile` rows at a time in place.
+        // The conv ring carries across slices as it does across chunks; the per-row math is unchanged.
+        for r0 in (0..nt).step_by(tile) {
+            let cnt = tile.min(nt - r0);
+            let (xs, es) = (x + 4 * (r0 * d) as u64, emb + 4 * (r0 * ne) as u64);
+            g.put(&[pos0 + r0 as i32, 0], ple_step, 0)?;
+            ple_prep(g, c, pl, xs, es, cnt, a)?;
+            g.ple_conv(xs, a.pg, a.pn, pl.conv.ptr, ring, ple_step.addr(), d, cnt)?;
+        }
+        return Ok(());
+    }
+    ple_prep(g, c, pl, x, emb, nt, a)?;
+    g.ple_conv(x, a.pg, a.pn, pl.conv.ptr, ring, step, d, nt)
+}
+
+
 enum Mixer {
     Delta {
         qkv: GpuTensor, gate: GpuTensor, beta: GpuTensor, alpha: GpuTensor, dt_bias: GpuTensor, a: GpuTensor,
@@ -552,7 +590,7 @@ struct DFlashGpu {
     /// Number of verified target rows (`0..=TMAX`) in `th` waiting to be committed to `layers[*].kc/vc`.
     pend_ctx: usize,
     short: Option<Shortlist>,
-    short_oob: std::cell::Cell<usize>,
+    short_oob: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
     cur_block: std::cell::Cell<usize>,
     low_streak: std::cell::Cell<u8>,
@@ -686,7 +724,7 @@ struct MtpHead {
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
     /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
-    short_oob: std::cell::Cell<usize>,
+    short_oob: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
 }
 
@@ -810,6 +848,8 @@ pub struct GpuModel<'a> {
     slots: Buf,
     /// [position, CPU worker seq] for the current token, read by kernels so the graph can replay.
     step_buf: Buf,
+    /// One [position, 0] pair for a PLE slice of a prefill chunk (`STRATA_PLE_TILE`).
+    ple_step: Buf,
     /// [RoPE position, seq] for the current token when the RoPE position differs from the KV row (image prompts).
     rope_buf: Buf,
     /// RoPE position minus KV row for the next token (0 for text-only).
@@ -880,6 +920,9 @@ pub struct GpuModel<'a> {
     hc_cnt: Option<Buf>,
     /// Time the CPU worker spent computing missed experts (overlaps GPU work).
     pub cpu_time: Duration,
+    /// Reusable host buffers for explicit MoE CPU-handoff (avoid per-layer heap allocations).
+    handoff_route_scratch: std::cell::RefCell<Vec<u32>>,
+    handoff_cpu_y: std::cell::RefCell<Vec<f32>>,
     /// Forwards run again from a MoE combine that gave up waiting for the CPU worker (`finish`).
     pub resumed: std::cell::Cell<usize>,
     /// LoRA overlays already added to the current forward's residual state (one entry per layer).
@@ -1040,6 +1083,26 @@ fn after_cache_shrink<T>(ready: anyhow::Result<()>, run: impl FnOnce() -> anyhow
 fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
     if draft_head { return &[]; }
     &tokens[..keep.min(tokens.len().saturating_sub(1))]
+}
+
+/// Updates the shortlist out-of-vocabulary sliding window and returns `(new_window, keep_shortlist)`.
+/// - Long prompts (`tokens.len() > 64`): only disable when `> 4` AND `> 5%` of tokens fall outside the shortlist
+///   (disables immediately for CJK/non-Latin prompts without false-triggering on Unicode symbols in 25K-128K code prompts).
+/// - Decode / short sequences (`tokens.len() <= 64`): 64-token rolling bitmask — disables within 5 OOB tokens in a
+///   64-token window without false-triggering on scattered Unicode comments over a long reply.
+fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool) {
+    if tokens.len() > 64 {
+        let oob = tokens.iter().filter(|&&tok| !in_set.get(tok as usize).copied().unwrap_or(false)).count();
+        return (win, !(oob > 4 && oob * 20 > tokens.len()));
+    }
+    for &tok in tokens {
+        let miss = !in_set.get(tok as usize).copied().unwrap_or(false);
+        win = (win << 1) | u64::from(miss);
+        if win.count_ones() > 4 {
+            return (win, false);
+        }
+    }
+    (win, true)
 }
 
 impl<'a> GpuModel<'a> {
@@ -1207,7 +1270,6 @@ impl<'a> GpuModel<'a> {
             Ok(HcRead { norm: t("norm")?, down: t("down")?, up: t("up")?, inject: t("inject").ok() })
         };
         let hcn = c.hc_n.max(1);
-        if c.hc_n > 0 && !c.is_moe() { bail!("hyper-connections without MoE are not supported on the GPU"); }
         let (free0, _) = gpu.mem_info()?;
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let channels = c.ssm_d_inner + 2 * nk * dk;
@@ -1642,6 +1704,7 @@ impl<'a> GpuModel<'a> {
         let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
         let amax = gpu.zeros::<i32>(TMAX)?;
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
+        let ple_step = gpu.zeros::<i32>(2)?;
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         let pf_min = chunk.min(ctx);
@@ -1963,7 +2026,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2062,24 +2125,16 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn note_short_tokens(&self, tokens: &[u32]) {
-        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<usize>, use_c: &std::cell::Cell<bool>| {
+        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<u64>, use_c: &std::cell::Cell<bool>| {
             if !use_c.get() { return; }
             let Some(sl) = short else { return };
-            let mut oob = oob_c.get();
-            for &tok in tokens {
-                if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
-                    oob += 1;
-                    if oob > 4 {
-                        use_c.set(false);
-                        break;
-                    }
-                }
-            }
-            oob_c.set(oob);
+            let (win, keep) = update_short_oob(&sl.in_set, oob_c.get(), tokens);
+            oob_c.set(win);
+            if !keep { use_c.set(false); }
         };
         let t = self.tail();
         if let Some(h) = &t.mtp { track(&h.short, &h.short_oob, &h.use_short); }
-        if let Some(df) = &t.dflash { track(&df.short, &df.short_oob, &df.use_short); }
+        if let Some(d) = &t.dflash { track(&d.short, &d.short_oob, &d.use_short); }
     }
 
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
@@ -2137,6 +2192,7 @@ impl<'a> GpuModel<'a> {
         // `sys` counts the rows before the first image, which are plain text ids, so their cache keys are the ids.
         let sys = if keep > 0 && sys <= keep && p.images.first().map_or(true, |s| s.start >= sys) { sys } else { 0 };
         let reused = self.cache_begin(&keys, keep)?;
+        crate::term::reused(reused);
         if sys > reused {
             self.prefill_image_range(p, embs, reused, sys, between)?;
             self.stash(&keys[..sys])?;
@@ -2290,6 +2346,11 @@ impl<'a> GpuModel<'a> {
     /// (its rows are offset from its positions): `step_rows` and `step_batch` do not take it.
     pub fn slot_shifted(&self, s: usize) -> bool {
         (if s == self.cur { self.rope_offset != 0 } else { self.seqs[s].rope != 0 }) || self.windowed(s)
+    }
+
+    /// Current position, including any prefix reused for this prompt.
+    pub fn slot_position(&self, s: usize) -> usize {
+        if s == self.cur { self.pos } else { self.seqs[s].pos }
     }
 
     /// The tokens behind slot `s`'s saved state and their owner (see `prefill_cached`).
@@ -2544,7 +2605,7 @@ impl<'a> GpuModel<'a> {
         let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
         let n = self.row_keys.len() as u64;
         let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n);
-        if !self.lora_host { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        if self.forward_graph_allowed() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         self.finish(nt, 0, None)?;
@@ -2651,7 +2712,7 @@ impl<'a> GpuModel<'a> {
             if let (Some(arena), Some(cache)) = (q.pf_arena.as_ref(), q.cache.as_mut()) {
                 let end = arena.addr() + arena.len() as u64;
                 let limit = end.saturating_sub(prefill::Scratch::slab_bytes(q.m, chunk) as u64) & !15;
-                let (pools_end, moved) = match cache.fit_below(&*q.gpu, limit) {
+                let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, limit) {
                     Ok(v) => v,
                     Err(e) => { let _ = q.gpu.graph_clear(); return Err(e) }
                 };
@@ -2684,7 +2745,7 @@ impl<'a> GpuModel<'a> {
                         None => return Err(e).with_context(|| format!("prefill buffer of {chunk} tokens")),
                         Some(old) => {
                             let want = prefill::Scratch::slab_bytes(q.m, old);
-                            let (pools_end, moved) = match cache.fit_below(&*q.gpu, end.saturating_sub(want as u64) & !15) {
+                            let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, end.saturating_sub(want as u64) & !15) {
                                 Ok(v) => v,
                                 Err(e2) => { let _ = q.gpu.graph_clear(); return Err(e2) }
                             };
@@ -3792,10 +3853,15 @@ impl<'a> GpuModel<'a> {
         self.qsa.as_ref().is_some_and(|b| n >= self.gpu.qsa_par_min().max(4 * (b.top + 1)))
     }
 
+    // Explicit handoff submits a route and waits on the host during the forward.
+    fn forward_graph_allowed(&self) -> bool {
+        !self.lora_host && !(self.worker.is_some() && !self.expert_fast_path() && self.gpu.moe_explicit_handoff())
+    }
+
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
-        if !self.lora_host {
+        if self.forward_graph_allowed() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | (self.qsa_par(nt) as u64) << 52, &mut || self.forward(nt, gq, None))
@@ -3882,12 +3948,6 @@ impl<'a> GpuModel<'a> {
         }
     }
 
-    /// Per-stream RMSNorm of nt stacks (rows of hc * n_embd) at `x` with the hc * n_embd gamma `w` into `out`.
-    fn gnorm(&self, x: u64, w: u64, out: u64, nt: usize) -> anyhow::Result<()> {
-        let c = &self.m.cfg;
-        self.gpu.rms_norm_streams(x, w, out, c.n_embd, c.hc_n, nt, c.eps, 0)
-    }
-
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
         HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
@@ -3937,7 +3997,7 @@ impl<'a> GpuModel<'a> {
                 // Pre-quantize wide multi-token `xn` once into unused `a.hg` (4*nt*d bytes >= 9/8*nt*d bytes)
                 // so gemvn runs with 0 dynamic smem instead of re-quantizing across every block.
                 let xq = if xq == 0 && nt >= 2 && d >= 4096 && d % 32 == 0
-                    && !matches!(hr.down.ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F8E4M3 | GgmlType::TQ2T | GgmlType::TQK6 | GgmlType::TQK7)
+                    && !hr.down.ty.float_x()
                 {
                     g.quant_xq(a.xn, d, d, nt, a.hg)?;
                     a.hg
@@ -3951,7 +4011,7 @@ impl<'a> GpuModel<'a> {
             // Pre-quantize multi-token `a.lo` once into unused `a.hq` (written on the next line by hc_mix_q)
             // so gemvn skips redundant per-block quantizations and barriers on `hr.up`.
             if !a.gemm && nt >= 2 && a.hq != 0 && c.hc_rank <= ne && c.hc_rank % 32 == 0
-                && !matches!(hr.up.ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F8E4M3 | GgmlType::TQ2T | GgmlType::TQK6 | GgmlType::TQK7)
+                && !hr.up.ty.float_x()
             {
                 g.quant_xq(a.lo, c.hc_rank, c.hc_rank, nt, a.hq)?;
                 g.gemvq(&hr.up, a.lo, c.hc_rank, a.hq, a.hg, d, nt)?;
@@ -3964,17 +4024,16 @@ impl<'a> GpuModel<'a> {
     }
 
     /// The PLE block (see `Model::ple`) on the stacks at `x`, PLE input in `a.emb`.
-    fn ple(&self, pl: &Ple, x: u64, step: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
-        let (c, g) = (&self.m.cfg, &self.gpu);
-        let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
-        self.hmv(a, &pl.key, a.emb, ne, a.xn, d, nt)?;
-        self.gnorm(a.xn, pl.norm_key.ptr, a.pk, nt)?;
-        self.gnorm(x, pl.norm_query.ptr, a.pq, nt)?;
-        self.hmv(a, &pl.value, a.emb, ne, a.pv, ne, nt)?;
-        g.ple_gate(a.pk, a.pq, a.pv, a.pg, ne, hc, nt)?;
-        self.gnorm(a.pg, pl.norm_conv.ptr, a.pn, nt)?;
+    /// `tile`: rows a PLE slice (`STRATA_PLE_TILE`, 0: the whole chunk, the untiled layout).
+    fn ple(&self, pl: &Ple, x: u64, step: u64, nt: usize, a: &HcAt, tile: usize) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let g = self.gpu.as_ref();
         let ring = self.ple_ring.as_ref().unwrap();
-        if self.rows.is_empty() { return g.ple_conv(x, a.pg, a.pn, pl.conv.ptr, ring[self.cur].0.addr(), step, d, nt); }
+        if self.rows.is_empty() {
+            return ple_block(g, c, pl, x, a.emb, ring[self.cur].0.addr(), step, &self.ple_step, if tile > 0 { self.kv_row(self.pos) as i32 } else { 0 }, nt, tile, a);
+        }
+        ple_prep(g, c, pl, x, a.emb, nt, a)?;
+        let d = c.hc_n * c.n_embd;
         // `step_rows`: each row convolves over its own slot's ring.
         for (r, &(sl, _)) in self.rows.iter().enumerate() {
             let o = (4 * r * d) as u64;
@@ -4937,7 +4996,8 @@ impl<'a> GpuModel<'a> {
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        let handoff = h.worker.is_some() && !fast && g.moe_explicit_handoff();
+        if !self.lora_host && !handoff { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
@@ -5152,7 +5212,7 @@ impl<'a> GpuModel<'a> {
                 g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?;
             }
             let pre = pre.filter(|_| l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
-            if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; }
+            if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha, 0)?; }
             if let Some((mk, mhc_a, _)) = &l.mhc {
                 let s = c.mhc_streams;
                 let d = s * ne;
@@ -5443,6 +5503,10 @@ impl<'a> GpuModel<'a> {
                         }
                         return Ok(0);
                     }
+                    if l.hc.is_some() {
+                        g.hc_write(x, p("ye"), p("inj"), ne, c.hc_n, nt, false)?;
+                        return Ok(0);
+                    }
                     return Ok(p("ye"));
                 }
                 Ffn::Moe { router, shared, bias } => {
@@ -5457,9 +5521,9 @@ impl<'a> GpuModel<'a> {
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();
                     // Fully resident (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
-                    // kernels skip every mailbox store and the combine never waits (R2). Vulkan reads the mailbox
-                    // unconditionally, so `moe_mailbox_optional` keeps its behaviour unchanged.
+                    // kernels skip every mailbox store and the combine never waits (R2).
                     let fast = cache.fully_resident() && g.moe_mailbox_optional();
+                    let explicit_handoff = !fast && g.moe_explicit_handoff();
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
                         "the fast path needs every expert of layer {il} in VRAM");
                     let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
@@ -5510,7 +5574,14 @@ impl<'a> GpuModel<'a> {
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
                     // Gyro decode 33.6 -> 33.9 tok/s (6 alternated runs, all 6 won).
                     if !fast {
+                        if explicit_handoff { w.check_route_idle()?; }
                         route()?;
+                        if explicit_handoff {
+                            // Submit `moe_route` asynchronously (with its HOST_READ barrier) and publish its
+                            // timeline token so `CpuWorker` waits on `vkWaitSemaphores` before reading `BAR`.
+                            let sig = g.kick_signal()?.ok_or_else(|| anyhow::anyhow!("missing route completion signal"))?;
+                            w.publish_route(il, sig)?;
+                        }
                         if !sh_gemm && let Some(s) = shared { mv2(&s.gate, &s.up, "shg", "shu")?; }
                     }
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
@@ -5563,15 +5634,30 @@ impl<'a> GpuModel<'a> {
                     if let Some((hid, _, hl)) = hs {
                         g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
                     }
-                    if self.dense_pf.is_some() && mb != 0 && nt <= 4 {
+                    let combine_mb = if explicit_handoff { 0 } else { mb };
+                    if self.dense_pf.is_some() && combine_mb != 0 && nt <= 4 {
                         // `moe_down_combine`'s two halves (the trait default, which HIP uses), with the prefetch between
                         // them: the resident experts' down GEMV stays ahead of it and overlaps the CPU worker.
                         g.moe_gemv(md.ty, md.rows, md.cols, wd, sd, slots, kt, p("ge"), md.cols, 1, p("ye"), None, dq)?;
-                        self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?;
-                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
+                        self.dense_prefetch_next(il, &**g, combine_mb, slots, kt, step)?;
+                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, combine_mb, w.layout.y, step, slots, md.rows, nt)?;
                     } else {
                         g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ge"), p("ye"), dq,
-                                            fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
+                                            fx, p("wh"), sh, sg, combine_mb, w.layout.y, step, nt)?;
+                    }
+                    if explicit_handoff {
+                        // Submit GPU-resident gate/up/down/combine work to overlap with `CpuWorker`, then wait
+                        // only for missed CPU expert results before accumulating into `fx`.
+                        // Phase separation is architecturally inspired by `Engine::moe()` / `Engine::moe_add()`
+                        // by `@VecSzn` in `https://github.com/simplexai-labs/PolyStrata` (commit `1be15a41`,
+                        // PR #357); no PolyStrata source code is reused.
+                        g.kick()?;
+                        let mut route_scratch = self.handoff_route_scratch.borrow_mut();
+                        let mut cpu_y = self.handoff_cpu_y.borrow_mut();
+                        if w.read_missed_y(il, nt, &mut route_scratch, &mut cpu_y)? {
+                            g.put(&cpu_y, &self.bufs["ye"], 0)?;
+                            g.add(fx, p("ye"), nt * ne)?;
+                        }
                     }
                     // The CPU worker adds the deltas of its experts (slot -1); these are the resident ones.
                     for d in self.lora_down.get(&il).into_iter().flatten().filter(|_| !self.lora_host_deltas) {
@@ -5774,8 +5860,82 @@ mod tests {
         adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
+    use crate::backend::GpuTensor;
     use crate::gguf::Gguf;
     use crate::model::Model;
+    use crate::quant::GgmlType;
+
+    /// PLE tiled in slices (`STRATA_PLE_TILE`) gives the bits of the untiled block on the same input, and the conv
+    /// ring state carries across the slice boundary.
+    #[test]
+    fn ple_tiled_matches_untiled_bits() {
+        let dir = std::env::temp_dir().join(format!("strata_ple_tile_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let gg = Gguf::open(&path).unwrap();
+        let mut m = Model::load(&gg).unwrap();
+        m.cfg.hc_n = 4;
+        m.cfg.hc_rank = 16;
+        let c = &m.cfg;
+        let (ne, hc) = (c.n_embd, c.hc_n);
+        let d = hc * ne;
+        let devs: Vec<Box<dyn crate::backend::Backend>> =
+            [crate::hip::Gpu::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>),
+             crate::cuda::Gpu::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>),
+             crate::vulkan::Vk::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>)].into_iter().flatten().collect();
+        if devs.is_empty() { eprintln!("SKIP: no GPU backend"); return; }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let vals = |n: usize, seed: f32| -> Vec<f32> { (0..n).map(|i| (((i as f32 * 0.7548777 + seed).fract()) - 0.5) * 2.0).collect() };
+        for gpu in devs {
+            let g = gpu.as_ref();
+            let mk = |ty: GgmlType, rows: usize, cols: usize, v: Vec<f32>| -> GpuTensor {
+                let b = g.zeros::<f32>(v.len()).unwrap();
+                g.put(&v, &b, 0).unwrap();
+                GpuTensor::new(ty, rows, cols, b)
+            };
+            let pl = super::Ple {
+                key: mk(GgmlType::F32, d, ne, vals(d * ne, 0.1)),
+                value: mk(GgmlType::F32, ne, ne, vals(ne * ne, 0.2)),
+                norm_key: mk(GgmlType::F32, d, 1, vals(d, 0.3).into_iter().map(|v| v + 1.0).collect()),
+                norm_query: mk(GgmlType::F32, d, 1, vals(d, 0.4).into_iter().map(|v| v + 1.0).collect()),
+                norm_conv: mk(GgmlType::F32, d, 1, vals(d, 0.5).into_iter().map(|v| v + 1.0).collect()),
+                conv: mk(GgmlType::F32, d, 4, vals(d * 4, 0.6)),
+            };
+            let nt = 2048;
+            let x0 = vals(nt * d, 0.7);
+            let e0 = vals(nt * ne, 0.8);
+            let run = |tile: usize| -> (Vec<f32>, Vec<f32>) {
+                let xb = g.zeros::<f32>(nt * d).unwrap();
+                let eb = g.zeros::<f32>(nt * ne).unwrap();
+                g.put(&x0, &xb, 0).unwrap();
+                g.put(&e0, &eb, 0).unwrap();
+                let ring = g.zeros::<f32>(16 * d).unwrap();
+                let ple_step = g.zeros::<i32>(2).unwrap();
+                let pt = if tile == 0 { nt } else { tile.min(nt).max(1) };
+                let mut off = 0usize;
+                let mut take = |n: usize| { let o = off; off += n; o };
+                let (xn, lo, hg, h, pk, pq, pg, pn, pv) = (take(d * nt), take(m.cfg.hc_rank * nt), take(d * nt), take(d * nt),
+                    take(d * pt), take(d * pt), take(d * pt), take(d * pt), take(ne * pt));
+                let slab = g.zeros::<f32>(off).unwrap();
+                let sb = slab.addr();
+                let a = super::HcAt { xn: sb + 4 * xn as u64, xnq: 0, lo: sb + 4 * lo as u64, hg: sb + 4 * hg as u64, inj: 0,
+                    h: sb + 4 * h as u64, hq: 0, emb: eb.addr(), pk: sb + 4 * pk as u64, pq: sb + 4 * pq as u64,
+                    pg: sb + 4 * pg as u64, pn: sb + 4 * pn as u64, pv: sb + 4 * pv as u64, gemm: true };
+                g.put(&[0i32, 0], &ple_step, 0).unwrap();
+                super::ple_block(g, c, &pl, xb.addr(), eb.addr(), ring.addr(), ple_step.addr(), &ple_step, 0, nt, tile, &a).unwrap();
+                (g.get::<f32>(&xb, 0, nt * d).unwrap(), g.get::<f32>(&ring, 0, 16 * d).unwrap())
+            };
+            let (xw, rw) = run(0);
+            for tile in [1024usize, 333, 1] {
+                let (xt, rt) = run(tile);
+                assert!(bits(&xw) == bits(&xt), "PLE tiled in {tile} rows differs from the untiled block");
+                assert!(bits(&rw) == bits(&rt), "PLE ring after tiling in {tile} rows differs");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn dflash_shortens_after_misses_and_recovers_within_cap() {
@@ -6166,6 +6326,33 @@ mod tests {
             gm.reset().unwrap();
         });
     }
+
+    #[test]
+    fn shortlist_oob_sliding_window_and_prompt_ratio() {
+        use super::update_short_oob;
+        let mut in_set = vec![true; 100];
+        in_set[99] = false; // OOB token (e.g. CJK or rare symbol)
+        // 1. Long 25K code prompt with 30 scattered Unicode/OOB tokens (< 5%): stays enabled.
+        let mut long_code = vec![10u32; 25_000];
+        for i in 0..30 { long_code[i * 800] = 99; }
+        assert!(update_short_oob(&in_set, 0, &long_code).1);
+        // 2. Long CJK prompt (20% OOB > 5%): disables immediately.
+        let mut long_cjk = vec![10u32; 1000];
+        for i in (0..1000).step_by(5) { long_cjk[i] = 99; }
+        assert!(!update_short_oob(&in_set, 0, &long_cjk).1);
+        // 3. 20K code decode with 1 OOB symbol every 200 tokens: never triggers > 4 in 64-tok window.
+        let mut win = 0u64;
+        for step in 0..5000 {
+            let toks = if step % 50 == 0 { [99, 10, 11, 12] } else { [10, 11, 12, 13] };
+            let (nw, keep) = update_short_oob(&in_set, win, &toks);
+            assert!(keep, "scattered symbol at step {step} falsely disabled shortlist");
+            win = nw;
+        }
+        // 4. Model switches to CJK during decode: disables within 5 OOB tokens.
+        let (_, keep) = update_short_oob(&in_set, win, &[99, 99, 99, 99, 99]);
+        assert!(!keep);
+    }
+
 
     /// `reset` gives a grown slot's K/V back: the caches return to `kv0` positions and read zero, and the same prompt
     /// after it computes the bits it did before the shrink (also the control that the next test's bitwise

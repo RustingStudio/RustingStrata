@@ -41,6 +41,25 @@ fn host_cache_gpu_reads_round_trip() {
     }
 }
 
+/// A memset of more than 4 GiB clears its last bytes too. On RADV one vkCmdFillBuffer of that size stopped at 4 GiB,
+/// so under --chunk dynamic the 16384-token prefill slab (4240 MB in the expert arena) kept old expert bytes past it,
+/// and the combine added them into the zero-expected `mo` rows from 14304 on (NaN logits). The buffer is above
+/// maxBufferSize, as the arena is; skips when under ~4.6 GB is free or the allocation is refused.
+#[test]
+fn memset_clears_past_4_gib() {
+    let _g = common::gpu_lock();
+    for (bk, g) in common::backends() {
+        let bytes = (4usize << 30) + (2 << 20);
+        if g.mem_info().is_ok_and(|(free, _)| free < bytes + (512 << 20)) { eprintln!("SKIP {bk}: too little free memory"); continue; }
+        let a = match g.zeros::<u8>(bytes) { Ok(a) => a, Err(e) => { eprintln!("SKIP {bk}: {e:#}"); continue } };
+        // A slice from byte 256, as the slab sits inside the arena: its end lies past 4 GiB from its start.
+        g.put(&[0x7fu8; 1 << 20], &a, bytes - (1 << 20)).unwrap();
+        g.memset(&rusting_strata::backend::Buf::new(a.addr() + 256, bytes - 256, a.clone())).unwrap();
+        let tail = g.get::<u8>(&a, bytes - (1 << 20), 1 << 20).unwrap();
+        assert!(tail.iter().all(|&b| b == 0), "{bk}: {} of the last 1 MiB not cleared", tail.iter().filter(|&&b| b != 0).count());
+    }
+}
+
 /// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
 /// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
 #[test]
@@ -148,9 +167,16 @@ fn preflight_of_the_reference_model() {
 /// The committed SPIR-V is what `tools/gen_spirv.sh` makes from the shaders now.
 #[test]
 fn spirv_is_fresh() {
-    if std::process::Command::new("glslc").arg("--version").output().is_err() { return eprintln!("SKIP: no glslc"); }
+    let custom = std::env::var_os("GLSLC").is_some_and(|path| !path.is_empty());
+    if !custom && std::process::Command::new("glslc").arg("--version").output().is_err() {
+        return eprintln!("SKIP: no glslc");
+    }
     let tmp = std::env::temp_dir().join(format!("strata-spv-{}", std::process::id()));
-    let st = std::process::Command::new("tools/gen_spirv.sh").arg(&tmp).status().unwrap();
+    // Windows cannot launch a shell script directly. Use sh from Git for Windows or MSYS2.
+    let st = match std::process::Command::new("sh").arg("tools/gen_spirv.sh").arg(&tmp).status() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return eprintln!("SKIP: no sh for tools/gen_spirv.sh"),
+        result => result.expect("run sh tools/gen_spirv.sh"),
+    };
     assert!(st.success());
     let names = |d: &std::path::Path| { let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect(); v.sort(); v };
     let committed = std::path::Path::new("src/vulkan/spv");

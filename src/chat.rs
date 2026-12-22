@@ -22,21 +22,27 @@ impl Json {
     /// Jinja's `tojson` as llama.cpp prints it: `", "` and `": "` separators, non-ASCII kept, floats as C `%g`.
     pub fn dump(&self) -> String {
         let mut s = String::new();
-        self.dump_to(&mut s);
+        self.write_json(&mut s, num);
         s
     }
-    fn dump_to(&self, s: &mut String) {
+    /// Reply arguments keep the parsed numbers at full precision, unlike the template's `%g`.
+    pub(crate) fn tool_args(&self) -> String {
+        let mut s = String::new();
+        self.write_json(&mut s, ToString::to_string);
+        s
+    }
+    fn write_json(&self, s: &mut String, number: fn(&serde_json::Number) -> String) {
         let key = |k: &str| serde_json::to_string(k).unwrap();
         match self {
             Json::Null => s.push_str("null"),
             Json::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
-            Json::Num(n) => s.push_str(&num(n)),
+            Json::Num(n) => s.push_str(&number(n)),
             Json::Str(x) => s.push_str(&key(x)),
             Json::Arr(a) => {
                 s.push('[');
                 for (i, v) in a.iter().enumerate() {
                     if i > 0 { s.push_str(", "); }
-                    v.dump_to(s);
+                    v.write_json(s, number);
                 }
                 s.push(']');
             }
@@ -46,7 +52,7 @@ impl Json {
                     if i > 0 { s.push_str(", "); }
                     s.push_str(&key(k));
                     s.push_str(": ");
-                    v.dump_to(s);
+                    v.write_json(s, number);
                 }
                 s.push('}');
             }
@@ -139,16 +145,17 @@ fn video_entry(p: &Json, key: &str) -> Option<String> {
 pub fn image_mark(prompt: &str) -> &'static str { if prompt.contains(IMAGE_MARK) { IMAGE_MARK } else { "<image>" } }
 
 /// One chat message. `content` is already text (content parts joined with newlines, as llama.cpp does), with one
-/// `IMAGE_MARK` per image in `images`.
+/// `IMAGE_MARK` per image in `images`. `texts` holds the text parts one by one when the content was a list of parts,
+/// for a template that joins them its own way.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String> }
+pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String>, pub texts: Option<Vec<String>> }
 
 /// A tool call in an assistant message; `args` is the parsed arguments object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call { pub name: String, pub args: Json }
 
 impl Msg {
-    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![] } }
+    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![], texts: None } }
 
     /// Parses one OpenAI message. Roles are limited to the ones the templates know, because the role goes into the
     /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (#136).
@@ -157,6 +164,10 @@ impl Msg {
         let role = if role == "developer" { "system" } else { role };
         if !["system", "user", "assistant", "tool"].contains(&role) { bail!("unknown role {role:?}"); }
         let mut images = vec![];
+        let texts = match m.get("content") {
+            Json::Arr(parts) => Some(parts.iter().filter(|p| p.get("type").as_str() == Some("text")).map(|p| p.get("text").as_str().unwrap_or("").to_string()).collect()),
+            _ => None,
+        };
         let content = match m.get("content") {
             Json::Str(s) => s.clone(),
             Json::Arr(parts) => {
@@ -220,7 +231,7 @@ impl Msg {
             }).collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
-        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().or_else(|| m.get("reasoning").as_str()).map(Into::into), calls, images })
+        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().or_else(|| m.get("reasoning").as_str()).map(Into::into), calls, images, texts })
     }
 }
 
@@ -641,7 +652,7 @@ fn parse_minicpm5_call<'a>(text: &'a str, tools: &[Json]) -> Option<((String, St
     loop {
         rest = rest.trim_start();
         if let Some(after) = rest.strip_prefix("</function>") {
-            return Some(((name.to_string(), Json::Obj(args).dump()), after));
+            return Some(((name.to_string(), Json::Obj(args).tool_args()), after));
         }
         let (key, raw) = rest.strip_prefix("<param name=\"")?.split_once("\">")?;
         if key.is_empty() || key.contains(['<', '>', '"', '\r', '\n']) { return None; }
@@ -870,6 +881,14 @@ impl Template {
         let s = self.prompt(Some(j), &marked, tools, think, preserve, false)?;
         let end = s.rfind(MARK).ok_or_else(|| anyhow::anyhow!("the chat template drops the assistant prefill"))?;
         Ok(Some(s[..end].to_string()))
+    }
+
+    /// Prompt for generation, continuing the last assistant message when it is a prefill.
+    pub fn generation_prompt(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> anyhow::Result<(bool, String)> {
+        match self.prompt_open(j, msgs, tools, think, preserve)? {
+            Some(p) => Ok((true, p)),
+            None => Ok((false, self.prompt(j, msgs, tools, think, preserve, true)?)),
+        }
     }
 
     /// The text that starts a tool call in a reply.
@@ -1126,7 +1145,7 @@ pub fn markup_calls(text: &str, p: &str, block: &str) -> Option<(String, Vec<(St
                 r = x;
                 args.push((k.to_string(), if string == "true" { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
             }
-            calls.push((name.to_string(), Json::Obj(args).dump()));
+            calls.push((name.to_string(), Json::Obj(args).tool_args()));
         }
         Some((start, end, (text[..start].trim_end().to_string(), calls)))
     })
@@ -1141,7 +1160,7 @@ fn json_call_value(v: &Json) -> Option<(String, String)> {
         a => a.clone(),
     };
     let Json::Obj(_) = args else { return None };
-    Some((name.to_string(), args.dump()))
+    Some((name.to_string(), args.tool_args()))
 }
 
 fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(String, String)>)> {
@@ -1238,7 +1257,7 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
         r = x;
         args.push((k.to_string(), xml_value(v, props.get(k))));
     }
-    Some((name.to_string(), Json::Obj(args).dump()))
+    Some((name.to_string(), Json::Obj(args).tool_args()))
 }
 
 fn xml_value(v: &str, prop: &Json) -> Json {
@@ -1260,7 +1279,7 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
         saw_param = true;
         let sep = if s.len() > 1 { ", " } else { "" };
         if let Some((v, x)) = xml_param_close(x, k, bare) {
-            s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
+            s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).tool_args());
             r = x;
             continue;
         }
@@ -1295,7 +1314,7 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
 /// Streams reply text but holds back everything from a `<tool_call>` tag on (unless `no_tag`), so a call is never
 /// sent as content, and ends the reply before the first of the `stops` strings.
 #[derive(Default)]
-pub struct Hold { pub text: String, sent: usize, held: bool, no_tag: bool, tag: &'static str, stops: Vec<String>, pub stopped: bool }
+pub struct Hold { pub text: String, sent: usize, held: bool, no_tag: bool, tag: &'static str, stops: Vec<String>, matched: Option<usize>, pub stopped: bool }
 
 impl Hold {
     pub fn new(tag: bool, stops: Vec<String>) -> Hold { Hold { no_tag: !tag, stops, ..Hold::default() } }
@@ -1307,8 +1326,11 @@ impl Hold {
         if self.stopped { return ""; }
         self.text += piece;
         // A stop string starts in the unsent text: a tail that could start one is never sent.
-        if let Some(p) = self.stops.iter().filter_map(|s| self.text[from..].find(s.as_str())).min() {
+        if let Some((p, i)) = self.stops.iter().enumerate()
+            .filter_map(|(i, s)| self.text[from..].find(s.as_str()).map(|p| (p, i))).min()
+        {
             self.text.truncate(from + p);
+            self.matched = Some(i);
             self.stopped = true;
         }
         if !self.held {
@@ -1320,6 +1342,8 @@ impl Hold {
         }
         &self.text[from..self.sent]
     }
+    /// The stop sequence that ended the reply, if any.
+    pub fn stop_sequence(&self) -> Option<&str> { self.matched.map(|i| self.stops[i].as_str()) }
     fn tag(&self) -> &'static str { if self.tag.is_empty() { TAG } else { self.tag } }
     /// The longest end of the text that could be the start of the tag or of a stop string.
     fn tail(&self) -> usize {

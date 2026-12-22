@@ -205,6 +205,55 @@ fn parses_tool_calls() {
 }
 
 #[test]
+fn tool_call_numbers_keep_precision() {
+    // The prompt still uses llama.cpp's six significant digits.
+    assert_eq!(serde_json::from_str::<Json>(r#"{"lat":37.7749295}"#).unwrap().dump(), r#"{"lat": 37.7749}"#);
+    let tools: Vec<Json> = serde_json::from_str(r#"[{"function":{"name":"locate","parameters":{"properties":
+        {"lat":{"type":"number"},"data":{"type":"array"},"code":{"type":"string"}}}}}]"#).unwrap();
+    let data = r#"[-122.4194155, {"scale":1.23456789e-8}, 3, 18446744073709551615]"#;
+    let args = format!(r#"{{"lat":37.7749295,"data":{data},"code":"123"}}"#);
+    let json = |a: &str| format!(r#"<tool_call>{{"name":"locate","arguments":{a}}}</tool_call>"#);
+    let xml = format!("<tool_call>\n<function=locate>\n<parameter=lat>\n37.7749295\n</parameter>\n\
+        <parameter=data>\n{data}\n</parameter>\n<parameter=code>\n123\n</parameter>\n</function>\n</tool_call>");
+    let js = Template::Json { reasoning: true, hybrid: false };
+    for (tpl, text) in [(js, json(&args)), (js, json(&serde_json::to_string(&args).unwrap())),
+                        (Template::Xml, xml.clone()), (Template::Qwen4 { effort: None }, xml)] {
+        let (_, calls) = tpl.parse_calls(&text, &tools).unwrap();
+        let a: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(a["lat"].as_f64(), Some(37.7749295), "{tpl:?}");
+        assert_eq!(a["data"][0].as_f64(), Some(-122.4194155));
+        assert_eq!(a["data"][1]["scale"].as_f64(), Some(1.23456789e-8));
+        assert_eq!(a["data"][2].as_f64(), Some(3.0));
+        assert_eq!(a["data"][3].as_u64(), Some(u64::MAX));
+        assert_eq!(a["code"], "123");
+
+        assert_eq!(tpl.partial_calls(&text, &tools), calls);
+        // Only XML streams arguments before the call closes.
+        if matches!(tpl, Template::Json { .. }) { continue; }
+        let mut sent = String::new();
+        for (p, _) in text.char_indices() {
+            for (name, part) in tpl.partial_calls(&text[..p], &tools) {
+                assert_eq!(name, calls[0].0);
+                assert!(part.starts_with(&sent) && calls[0].1.starts_with(&part), "at {p}: {part}");
+                sent = part;
+            }
+        }
+        assert!(sent.contains("code"));
+    }
+}
+
+#[test]
+fn tool_call_numbers_in_named_parameters() {
+    let mini = r#"<function name="f"><param name="x">37.7749295</param></function>"#;
+    let ds = r#"<｜DSML｜ calls><｜DSML｜ invoke name="f"><｜DSML｜ parameter name="x" string="false">37.7749295</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#;
+    for (tpl, text) in [(Template::MiniCpm5, mini), (Template::Ds, ds)] {
+        let (_, calls) = tpl.parse_calls(text, &[]).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["x"].as_f64(), Some(37.7749295), "{tpl:?}");
+    }
+}
+
+#[test]
 fn parses_tool_calls_think_and_unclosed_tags() {
     // 1. Literal </think> (or </think:opensource>) inside a tool argument must not hide calls.
     let ds = "<think>plan</think>ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"code\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
@@ -511,7 +560,8 @@ fn parses_request() {
     let r = read_request(&mut raw.as_bytes()).unwrap();
     assert_eq!((r.method.as_str(), r.path.as_str(), r.host.as_str(), r.json), ("POST", "/v1/chat/completions", "x", true));
     let q = chat_request(&r.body).unwrap();
-    assert_eq!(q.messages, vec![Msg::new("user", "a\nb")]);
+    // the text parts are kept apart too, for the templates that join them differently
+    assert_eq!(q.messages, vec![Msg { texts: Some(vec!["a".into(), "b".into()]), ..Msg::new("user", "a\nb") }]);
     assert!(q.stream && q.think.is_none());
     assert_eq!(q.max_tokens, Some(7));
     assert_eq!((q.temperature, q.top_k, q.top_p, q.seed), (Some(0.7), None, Some(0.8), Some(5)));
@@ -586,14 +636,23 @@ fn hold_stops_before_a_stop_string() {
             if h.stopped { break; }
         }
         assert!(h.stopped, "step {step}");
+        assert_eq!(h.stop_sequence(), Some("4 5"), "step {step}");
         assert_eq!((sent.as_str(), h.text.as_str(), h.rest()), ("1 2 3 ", "1 2 3 ", ""), "step {step}");
     }
     // A partial match is held back, then sent when the text goes another way; multi-byte stops cut on a char boundary.
     let mut h = Hold::new(false, vec!["кіт!".into()]);
     assert_eq!(h.push("a кі"), "a ");
+    assert_eq!(h.stop_sequence(), None);
     assert_eq!(h.push("тя"), "кітя");
     assert_eq!(h.push(" кіт!b"), " ");
     assert!(h.stopped);
+    assert_eq!(h.stop_sequence(), Some("кіт!"));
+    // The earliest match wins, with list order breaking ties in the same piece.
+    for (first, second, want) in [("B", "AA", "AA"), ("AA", "A", "AA"), ("A", "AA", "A")] {
+        let mut h = Hold::new(false, vec![first.into(), second.into()]);
+        assert_eq!(h.push("xAAB"), "x");
+        assert_eq!(h.stop_sequence(), Some(want));
+    }
     // With the tag held too, a stop inside a held call still ends the reply.
     let mut h = Hold::new(true, vec!["</tool_call>".into()]);
     assert_eq!(h.push("x <tool_call>{}</tool_call>y"), "x ");
@@ -675,10 +734,17 @@ fn lists_hub_cache_models_from_main_snapshot() {
     let d = std::env::temp_dir().join(format!("strata-hub-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let r = d.join("models--unsloth--Big-GGUF");
-    for f in ["snapshots/new/Q2/big-00001-of-00002.gguf", "snapshots/new/Q2/big-00002-of-00002.gguf", "snapshots/new/mmproj-BF16.gguf",
-        "snapshots/old/small.gguf", "snapshots/other.gguf"] {
+    for (f, sz) in [
+        ("snapshots/new/Q2/big-00001-of-00002.gguf", 2usize),
+        ("snapshots/new/Q2/big-00002-of-00002.gguf", 2),
+        ("snapshots/new/mmproj-BF16.gguf", 2),
+        ("snapshots/old/Q2/big-00001-of-00002.gguf", 9),
+        ("snapshots/old/Q2/big-00002-of-00002.gguf", 9),
+        ("snapshots/old/small.gguf", 2),
+        ("snapshots/other.gguf", 2),
+    ] {
         std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
-        std::fs::write(r.join(f), [0u8; 2]).unwrap();
+        std::fs::write(r.join(f), vec![0u8; sz]).unwrap();
     }
     std::fs::create_dir_all(r.join("refs")).unwrap();
     std::fs::write(r.join("refs/main"), "new").unwrap();
@@ -686,8 +752,149 @@ fn lists_hub_cache_models_from_main_snapshot() {
     std::fs::write(d.join("datasets--x--y/snapshots/a/d.gguf"), [0u8; 2]).unwrap();
     let l: Vec<_> = hub_models(&d).into_iter().map(|(id, p, n)| (id, p.strip_prefix(&d).unwrap().to_path_buf(), n)).collect();
     std::fs::remove_dir_all(&d).unwrap();
-    assert_eq!(l, [("hf/unsloth/Big-GGUF/Q2/big-00001-of-00002.gguf".into(),
-        "models--unsloth--Big-GGUF/snapshots/new/Q2/big-00001-of-00002.gguf".into(), 4)]);
+    assert_eq!(l, [
+        ("hf/unsloth/Big-GGUF/Q2/big-00001-of-00002.gguf".into(),
+            "models--unsloth--Big-GGUF/snapshots/new/Q2/big-00001-of-00002.gguf".into(), 4),
+        ("hf/unsloth/Big-GGUF/small.gguf".into(),
+            "models--unsloth--Big-GGUF/snapshots/old/small.gguf".into(), 2),
+    ]);
+}
+
+/// Issue #473: unsupported architectures (e.g. speech-to-text, llama, mmproj) and unsupported
+/// tokenizer models/pre-tokenizers (`bpe`, unknown `pre`) must be omitted from the model list,
+/// while supported architectures and tokenizers remain listed.
+#[test]
+fn list_leaves_out_unsupported_architectures_and_tokenizers() {
+    let d = std::env::temp_dir().join(format!("strata-list-supported-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let write_gguf = |name: &str, kvs: &[(&str, &str)]| {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes()); // tensors
+        b.extend((kvs.len() as u64).to_le_bytes());
+        for (k, v) in kvs {
+            b.extend((k.len() as u64).to_le_bytes());
+            b.extend(k.as_bytes());
+            b.extend(8u32.to_le_bytes()); // string
+            b.extend((v.len() as u64).to_le_bytes());
+            b.extend(v.as_bytes());
+        }
+        std::fs::write(d.join(name), b).unwrap();
+    };
+
+    // Supported models that must remain listed:
+    write_gguf("qwen4.gguf", &[("general.type", "model"), ("general.architecture", "qwen4exp"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen4")]);
+    write_gguf("gemma4.gguf", &[("general.architecture", "gemma4"), ("tokenizer.ggml.model", "gemma4")]);
+    write_gguf("deepseek.gguf", &[("general.architecture", "deepseek41"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")]);
+    write_gguf("nemo.gguf", &[("general.architecture", "nemochonk"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "tekken-num3")]);
+
+    // Unsupported models / non-models that must be omitted:
+    write_gguf("cohere-transcribe.gguf", &[("general.architecture", "cohere_transcribe"), ("tokenizer.ggml.model", "bpe")]);
+    write_gguf("qwen3-bpe.gguf", &[("general.architecture", "qwen3"), ("tokenizer.ggml.model", "bpe")]);
+    write_gguf("qwen3-bad-pre.gguf", &[("general.architecture", "qwen3"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "llama-bpe")]);
+    write_gguf("llama3.gguf", &[("general.architecture", "llama"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")]);
+    write_gguf("projector.gguf", &[("general.type", "mmproj"), ("general.architecture", "qwen3")]);
+    write_gguf("no-arch.gguf", &[("general.name", "misc")]);
+
+    let l: Vec<_> = list_models(&d).into_iter().map(|m| m.0).collect();
+    std::fs::remove_dir_all(&d).unwrap();
+    assert_eq!(l, ["deepseek.gguf", "gemma4.gguf", "nemo.gguf", "qwen4.gguf"]);
+}
+
+/// Issue #473: Hugging Face hub caches spread downloaded files across per-commit snapshots.
+/// If `refs/main` holds only a partial split shard or mmproj, complete models in other snapshots
+/// must still be listed (deduplicated once per relative model path, with `refs/main` winning).
+#[test]
+fn hub_models_recovers_complete_models_across_snapshots_and_deduplicates() {
+    let d = std::env::temp_dir().join(format!("strata-hub-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+
+    // Repo 1 (issue #473 `nokeepai` layout): refs/main has only shard 2/2, another snapshot has
+    // only shard 1/2, and two older snapshots each hold the complete 2-shard model.
+    let r1 = d.join("models--nokeepai--Qwen4-35B-A3B-Unbound-GGUF");
+    for (f, sz) in [
+        ("snapshots/snap_part2/Q8_0/model-00002-of-00002.gguf", 2usize),
+        ("snapshots/snap_part1/Q8_0/model-00001-of-00002.gguf", 2),
+        ("snapshots/snap_complete_a/Q8_0/model-00001-of-00002.gguf", 3),
+        ("snapshots/snap_complete_a/Q8_0/model-00002-of-00002.gguf", 4),
+        ("snapshots/snap_complete_b/Q8_0/model-00001-of-00002.gguf", 5),
+        ("snapshots/snap_complete_b/Q8_0/model-00002-of-00002.gguf", 6),
+    ] {
+        std::fs::create_dir_all(r1.join(f).parent().unwrap()).unwrap();
+        std::fs::write(r1.join(f), vec![0u8; sz]).unwrap();
+    }
+    std::fs::create_dir_all(r1.join("refs")).unwrap();
+    std::fs::write(r1.join("refs/main"), "snap_part2\n").unwrap();
+
+    // Repo 2 (`unsloth` layout): refs/main holds Q4_K_M + Q4_K_XL, older snapshot holds a duplicate
+    // Q4_K_XL (refs/main must win) plus a distinct Q4_0 quant (must also be included).
+    let r2 = d.join("models--unsloth--Qwen3.8-27B-GGUF");
+    for (f, sz) in [
+        ("snapshots/rev_main/Q4_K_M.gguf", 10usize),
+        ("snapshots/rev_main/Q4_K_XL.gguf", 20),
+        ("snapshots/rev_old/Q4_K_XL.gguf", 99),
+        ("snapshots/rev_old/Q4_0.gguf", 30),
+    ] {
+        std::fs::create_dir_all(r2.join(f).parent().unwrap()).unwrap();
+        std::fs::write(r2.join(f), vec![0u8; sz]).unwrap();
+    }
+    std::fs::create_dir_all(r2.join("refs")).unwrap();
+    std::fs::write(r2.join("refs/main"), "rev_main").unwrap();
+
+    // Repo 3: refs/main is empty or holds only mmproj -> falls back to older snapshot without traversing `snapshots/` itself.
+    let r3 = d.join("models--unsloth--Qwen4-35B-A3B-GGUF");
+    for (f, sz) in [
+        ("snapshots/rev_mmproj/mmproj-BF16.gguf", 8usize),
+        ("snapshots/rev_full/Q8_0/qwen4-00001-of-00002.gguf", 11),
+        ("snapshots/rev_full/Q8_0/qwen4-00002-of-00002.gguf", 12),
+    ] {
+        std::fs::create_dir_all(r3.join(f).parent().unwrap()).unwrap();
+        std::fs::write(r3.join(f), vec![0u8; sz]).unwrap();
+    }
+    std::fs::create_dir_all(r3.join("refs")).unwrap();
+    std::fs::write(r3.join("refs/main"), "rev_mmproj").unwrap();
+
+    // Repo 4: malformed / empty refs/main must not treat `snapshots/` itself as a snapshot dir.
+    let r4 = d.join("models--org--EmptyRef-GGUF");
+    for f in ["snapshots/stray.gguf", "snapshots/rev_a/good.gguf"] {
+        std::fs::create_dir_all(r4.join(f).parent().unwrap()).unwrap();
+        std::fs::write(r4.join(f), [0u8; 4]).unwrap();
+    }
+    std::fs::create_dir_all(r4.join("refs")).unwrap();
+    std::fs::write(r4.join("refs/main"), "  \n").unwrap();
+
+    let l: Vec<_> = hub_models(&d).into_iter()
+        .map(|(id, p, n)| (id, p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/"), n))
+        .collect();
+    std::fs::remove_dir_all(&d).unwrap();
+
+    // Repo 1: complete split model listed once (not dropped, not duplicated).
+    let r1_entries: Vec<_> = l.iter().filter(|(id, _, _)| id.starts_with("hf/nokeepai/")).collect();
+    assert_eq!(r1_entries.len(), 1, "complete split model must appear exactly once: {r1_entries:?}");
+    assert_eq!(r1_entries[0].0, "hf/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/Q8_0/model-00001-of-00002.gguf");
+    assert!(r1_entries[0].1.contains("snap_complete_"), "must point to a complete snapshot: {}", r1_entries[0].1);
+
+    // Repo 2: all 3 distinct quants listed once each, with Q4_K_XL coming from refs/main (size 20, not 99).
+    let r2_entries: Vec<_> = l.iter().filter(|(id, _, _)| id.starts_with("hf/unsloth/Qwen3.8-27B-GGUF/")).cloned().collect();
+    assert_eq!(r2_entries, vec![
+        ("hf/unsloth/Qwen3.8-27B-GGUF/Q4_0.gguf".into(), "models--unsloth--Qwen3.8-27B-GGUF/snapshots/rev_old/Q4_0.gguf".into(), 30),
+        ("hf/unsloth/Qwen3.8-27B-GGUF/Q4_K_M.gguf".into(), "models--unsloth--Qwen3.8-27B-GGUF/snapshots/rev_main/Q4_K_M.gguf".into(), 10),
+        ("hf/unsloth/Qwen3.8-27B-GGUF/Q4_K_XL.gguf".into(), "models--unsloth--Qwen3.8-27B-GGUF/snapshots/rev_main/Q4_K_XL.gguf".into(), 20),
+    ]);
+
+    // Repo 3: mmproj-only refs/main falls through to complete snapshot.
+    let r3_entries: Vec<_> = l.iter().filter(|(id, _, _)| id.starts_with("hf/unsloth/Qwen4-35B-A3B-GGUF/")).cloned().collect();
+    assert_eq!(r3_entries, vec![
+        ("hf/unsloth/Qwen4-35B-A3B-GGUF/Q8_0/qwen4-00001-of-00002.gguf".into(),
+            "models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/rev_full/Q8_0/qwen4-00001-of-00002.gguf".into(), 23),
+    ]);
+
+    // Repo 4: empty refs/main ignores stray.gguf directly inside snapshots/ and lists rev_a/good.gguf.
+    let r4_entries: Vec<_> = l.iter().filter(|(id, _, _)| id.starts_with("hf/org/EmptyRef-GGUF/")).cloned().collect();
+    assert_eq!(r4_entries, vec![
+        ("hf/org/EmptyRef-GGUF/good.gguf".into(), "models--org--EmptyRef-GGUF/snapshots/rev_a/good.gguf".into(), 4),
+    ]);
 }
 
 #[test]
@@ -741,6 +948,34 @@ fn stats_keep_totals_across_loads() {
         assert!(p.contains(l), "{l:?} missing from\n{p}");
     }
     assert!(!p.contains("vram") && !p.contains("expert"));
+}
+
+#[test]
+fn prometheus_identifies_only_the_loaded_model() {
+    use rusting_strata::serve::Stats;
+    let mut s = Stats::default();
+    let absent = |s: &Stats| {
+        let p = s.prometheus(0, 1);
+        assert!(!p.contains("strata_model_info") && !p.contains("strata_context_limit_tokens"), "{p}");
+    };
+    absent(&s);
+    s.unload(Some("a\\b\"c\nd".into()));
+    s.file = "hidden-file".into();
+    s.ctx = 4096;
+    absent(&s); // still loading
+
+    s.loading = false;
+    let p = s.prometheus(0, 1);
+    assert!(p.contains("# TYPE strata_model_info gauge\nstrata_model_info{model=\"a\\\\b\\\"c\\nd\"} 1\n"), "{p}");
+    assert!(p.contains("# TYPE strata_context_limit_tokens gauge\nstrata_context_limit_tokens 4096\n"), "{p}");
+    assert!(!p.contains("hidden-file"));
+
+    s.unloaded = true; // auto-unload keeps the name for the next chat
+    absent(&s);
+    s.unload(Some("next".into()));
+    s.loading = false;
+    let p = s.prometheus(0, 1);
+    assert!(p.contains("strata_model_info{model=\"next\"} 1\n") && !p.contains("strata_context_limit_tokens"), "{p}");
 }
 
 #[test]
@@ -1098,7 +1333,7 @@ fn serve_slot_save_restore() {
             let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("chat A: {first}"))?;
             // The slot that took A saves it; the others hold no prompt.
             let slots = parallel.parse::<usize>().unwrap();
-            // GET /slots: llama-server's list, answered inline at --parallel 1 and by the model thread above it.
+            // GET /slots: llama-server's list, answered inline from the model thread snapshot.
             let list = {
                 let mut c = std::net::TcpStream::connect(&addr).unwrap();
                 write!(c, "GET /slots HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
@@ -1247,6 +1482,38 @@ fn assistant_last_message_is_continued() {
     assert!(xml.ends_with("<think>\nEasy.\n</think>\n\nOne, two,"), "{xml}");
     // A user-last request is not a continuation.
     assert_eq!(Template::Xml.render_open(&m[..1], &[], false, false), None);
+}
+
+#[test]
+fn generation_prompt_selects_prefill_or_new_turn() {
+    use rusting_strata::chat::Call;
+    let tpl = Template::Xml;
+    let m = [Msg::new("user", "Count to five."), Msg::new("assistant", "One, two,")];
+    let mut with_call = m.clone();
+    with_call[1].calls.push(Call { name: "f".into(), args: Json::Obj(vec![]) });
+    for think in [false, true] {
+        let open = tpl.render_open(&m, &[], think, false).unwrap();
+        assert_eq!(tpl.generation_prompt(None, &m, &[], think, false).unwrap(), (true, open));
+        let fresh = tpl.render(&m[..1], &[], think, false, true);
+        assert_eq!(tpl.generation_prompt(None, &m[..1], &[], think, false).unwrap(), (false, fresh));
+    }
+    let fresh = tpl.render(&with_call, &[], false, false, true);
+    assert_eq!(tpl.generation_prompt(None, &with_call, &[], false, false).unwrap(), (false, fresh));
+
+    let j = Jinja::new("base.jinja", include_str!("fixtures/chat/base.jinja").into(), "<s>", "</s>", true).unwrap();
+    let (open, prompt) = tpl.generation_prompt(Some(&j), &m, &[], false, false).unwrap();
+    assert!(open, "{prompt}");
+    assert_eq!(prompt, "<s>User: Count to five.\nBot: One, two,");
+    for msgs in [&m[..1], &with_call[..]] {
+        let fresh = tpl.prompt(Some(&j), msgs, &[], false, false, true).unwrap();
+        assert!(fresh.ends_with("Bot:"), "{fresh}");
+        assert_eq!(tpl.generation_prompt(Some(&j), msgs, &[], false, false).unwrap(), (false, fresh));
+    }
+    let bad = [Msg::new("user", "hi"), Msg::new("tool", "x"), Msg::new("assistant", "ok")];
+    for msgs in [&bad[..2], &bad[..]] {
+        let err = tpl.generation_prompt(Some(&j), msgs, &[], false, false).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown role tool"), "{err:#}");
+    }
 }
 
 #[test]
@@ -1958,9 +2225,8 @@ fn parses_vram_reserve() {
     }
 }
 
-/// `serve --router`: duplicate sections pointing to the same file via dot segments are refused, `/api/models`
-/// deduplicates routed models and reports each model's own `image` flag, and `/api/load` validates options against the
-/// target section's engine without registering a rejected `path`.
+/// `serve --router`: aliases of one file each keep their settings, while the folder copy stays hidden.
+/// `/api/load` validates against the selected section without registering a rejected `path`.
 #[test]
 fn serve_router_dedup_per_model_image_and_load_validation() {
     use std::io::{Read, Write};
@@ -1970,23 +2236,18 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     std::fs::create_dir_all(&cfg).unwrap();
     for f in ["a.gguf", "b.gguf", "c.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
 
-    // Duplicate-file check must catch `..` aliases for the same file on disk.
-    let dup = cfg.join("dup.toml");
-    std::fs::write(&dup, "[one]\nmodel = '../a.gguf'\n[two]\nmodel = '../cfg/../a.gguf'\n").unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--router"]).arg(&dup).arg("--models-dir").arg(&dir).output().unwrap();
-    assert!(!out.status.success(), "duplicate router file should be refused");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("one section per model file"), "{stderr}");
-
+    let cache = dir.join("rusting_strata");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("strata-a-vulkan-dev0-1.json"), "{}").unwrap();
     let router = cfg.join("router.toml");
     std::fs::write(&router, format!(
-        "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
+        "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[text]\nmodel = '../cfg/../a.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
         dir.join("mmproj-fake.gguf").display()
     )).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let key = "root-0123456789abcdef";
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .env("XDG_CACHE_HOME", &dir)
         .args(["serve", "--router"]).arg(&router)
         .args(["--addr", &addr, "--api-key", key, "--models-dir"]).arg(&dir)
         .arg("--mcp").arg(dir.join("mcp.json"))
@@ -2004,11 +2265,21 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
         let (st, v) = req("GET", "/api/models", "");
         assert!(st.contains("200"), "{st} {v}");
         let models = v["models"].as_array().unwrap();
+        assert_eq!(models[0]["calibrations"], serde_json::json!([]));
+        assert_eq!(models[1]["calibrations"], serde_json::json!(["vulkan"]));
         let got: Vec<(&str, bool)> = models.iter()
-            .filter(|m| matches!(m["id"].as_str(), Some("vision" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
+            .filter(|m| matches!(m["id"].as_str(), Some("vision" | "text" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
             .map(|m| (m["id"].as_str().unwrap(), m["image"].as_bool().unwrap()))
             .collect();
-        assert_eq!(got, [("vision", true), ("big", false), ("c.gguf", false)], "routed files deduplicated with per-model image flag");
+        assert_eq!(got, [("vision", true), ("text", false), ("big", false), ("c.gguf", false)], "routed files deduplicated with per-model image flag");
+
+        let (_, list) = req("GET", "/v1/models", "");
+        let ids: Vec<_> = list["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(ids.starts_with(&["vision", "text", "big"]), "{ids:?}");
+
+        // Same GGUF as vision, but this section accepts two margins and gets as far as opening the file.
+        let (st, v) = req("POST", "/api/load", r#"{"model":"text","options":{"vram_margin":"512,256"}}"#);
+        assert!(st.contains("500"), "expected text to use its own two-device engine, got {st} {v}");
 
         // Loading `big` (`device = [0, 1]`) with a 2-device `vram_margin` must validate against `big`'s engine
         // (proceeding to the GGUF open -> 500, not 400 for 1 device).
@@ -2164,9 +2435,15 @@ fn inline_slots_reply_matches_model_state_and_owner_filter() {
     gpu.busy = 1;
     gpu.slot_list = vec![SlotSnapshot {
         id: 0, n_ctx: 4096, is_processing: false, n_ctx_processed: 42,
-        n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
+        n_prompt_tokens: 0, n_prompt_tokens_processed: 0, n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
     }];
+    gpu.slot_list[0].begin(7, 512);
+    gpu.slot_list[0].advance(128);
+    gpu.slot_list[0].advance(64);
     let (st, v) = inline_slots_reply(&gpu, Some(&admin));
+    assert_eq!(v["slots"][0]["n_prompt_tokens"], 512);
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 128);
+    assert_eq!(v["slots"][0]["n_ctx_processed"], 128);
     assert_eq!(st, "200 OK");
     assert_eq!(v["n_slots"], 1);
     assert_eq!(v["slots"][0]["is_processing"], true);
@@ -2179,4 +2456,219 @@ fn inline_slots_reply_matches_model_state_and_owner_filter() {
     let (st, v) = inline_slots_reply(&gpu, Some(&owner9));
     assert_eq!(st, "200 OK");
     assert!(v["slots"].as_array().unwrap().is_empty());
+
+    let mut second = gpu.slot_list[0].clone();
+    second.id = 1;
+    second.begin(9, 25);
+    second.advance(1024);
+    gpu.slot_list.push(second);
+    let (_, v) = inline_slots_reply(&gpu, Some(&owner9));
+    assert_eq!(v["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(v["slots"][0]["n_cache_tokens"], 0);
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 25);
+    let (_, v) = inline_slots_reply(&gpu, Some(&owner7));
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 128);
+}
+
+// A one-layer CPU Qwen3 model that emits A on every step, with no external weights.
+fn write_tiny_qwen3(path: &std::path::Path) {
+    fn string(out: &mut Vec<u8>, s: &str) {
+        out.extend((s.len() as u64).to_le_bytes());
+        out.extend(s.as_bytes());
+    }
+    let tokens: Vec<String> = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"].into_iter().map(str::to_owned)
+        .chain((b'!'..=b'~').map(|b| char::from(b).to_string()))
+        .chain(["\u{120}".into(), "\u{10a}".into()]).collect(); // byte-level space and newline
+    let mut kv = Vec::new();
+    for (key, value) in [("general.architecture", "qwen3"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")] {
+        string(&mut kv, key);
+        kv.extend(8u32.to_le_bytes());
+        string(&mut kv, value);
+    }
+    for (key, value) in [("tokenizer.ggml.eos_token_id", 1u32), ("qwen3.block_count", 1), ("qwen3.embedding_length", 64),
+        ("qwen3.feed_forward_length", 64), ("qwen3.attention.head_count", 1), ("qwen3.attention.head_count_kv", 1), ("qwen3.context_length", 4096)] {
+        string(&mut kv, key);
+        kv.extend(4u32.to_le_bytes());
+        kv.extend(value.to_le_bytes());
+    }
+    string(&mut kv, "qwen3.attention.layer_norm_rms_epsilon");
+    kv.extend(6u32.to_le_bytes());
+    kv.extend(1e-5f32.to_le_bytes());
+    for (key, ty, len) in [("tokens", 8u32, tokens.len()), ("token_type", 4, tokens.len()), ("merges", 8, 0)] {
+        string(&mut kv, &format!("tokenizer.ggml.{key}"));
+        kv.extend(9u32.to_le_bytes()); kv.extend(ty.to_le_bytes()); kv.extend((len as u64).to_le_bytes());
+        for (i, token) in tokens.iter().take(len).enumerate() {
+            if ty == 8 { string(&mut kv, token); } else { kv.extend((if i < 4 { 3u32 } else { 1 }).to_le_bytes()); }
+        }
+    }
+    let tensors = [("token_embd", tokens.len()), ("output_norm", 0), ("output", tokens.len()), ("blk.0.attn_norm", 0),
+        ("blk.0.ffn_norm", 0), ("blk.0.attn_q_norm", 0), ("blk.0.attn_k_norm", 0), ("blk.0.attn_q", 64), ("blk.0.attn_k", 64),
+        ("blk.0.attn_v", 64), ("blk.0.attn_output", 64), ("blk.0.ffn_up", 64), ("blk.0.ffn_gate", 64), ("blk.0.ffn_down", 64)];
+    let mut header = b"GGUF".to_vec();
+    header.extend(3u32.to_le_bytes());
+    header.extend((tensors.len() as u64).to_le_bytes());
+    header.extend(14u64.to_le_bytes());
+    header.extend(kv);
+    let mut data = Vec::new();
+    let a = tokens.iter().position(|t| t == "A").unwrap();
+    for (name, rows) in tensors {
+        string(&mut header, &format!("{name}.weight"));
+        header.extend((if rows == 0 { 1u32 } else { 2 }).to_le_bytes()); header.extend(64u64.to_le_bytes());
+        if rows != 0 { header.extend((rows as u64).to_le_bytes()); }
+        header.extend(0u32.to_le_bytes()); header.extend((data.len() as u64).to_le_bytes());
+        for i in 0..64 * rows.max(1) {
+            let v = if name == "output" && i == 64 * a { 12.0f32 } else if rows == 0 || name == "token_embd" { 1.0 } else { 0.0 };
+            data.extend(v.to_le_bytes());
+        }
+    }
+    header.resize(header.len().next_multiple_of(32), 0);
+    header.extend(data);
+    std::fs::write(path, header).unwrap();
+}
+
+fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> String)) {
+    use serde_json::Value;
+    use std::{fs, io::{self, ErrorKind, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, path::PathBuf,
+        process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            for n in 0..100 {
+                let path = std::env::temp_dir().join(format!("strata-messages-{}-{now}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create {}: {e}", path.display()),
+                }
+            }
+            panic!("could not allocate a test directory");
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    struct TestChild(Child);
+    impl Drop for TestChild {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+
+    fn request(addr: SocketAddr, method: &str, path: &str, body: &str, timeout: Duration) -> io::Result<String> {
+        let mut c = TcpStream::connect_timeout(&addr, timeout)?;
+        c.set_read_timeout(Some(timeout))?;
+        c.set_write_timeout(Some(timeout))?;
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+        let mut reply = String::new();
+        c.read_to_string(&mut reply)?;
+        Ok(reply)
+    }
+
+    let dir = TestDir::new();
+    write_tiny_qwen3(&dir.0.join("test.gguf"));
+    let log = dir.0.join("server.log");
+    let server_log = || fs::read_to_string(&log).unwrap_or_default();
+    let (addr, _child) = (1..=3).find_map(|attempt| {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut child = TestChild(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model", "test.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2"])
+            .current_dir(&dir.0).env("XDG_DATA_HOME", &dir.0).env("XDG_CACHE_HOME", &dir.0).env("RAYON_NUM_THREADS", "2")
+            .env_remove("STRATA_API_KEY").env("NO_COLOR", "1").stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(attempt < 3, "test server exited with {status}:\n{}", server_log());
+                return None;
+            }
+            if let Ok(reply) = request(addr, "GET", "/health", "", Duration::from_millis(250))
+                && let Some((head, body)) = reply.split_once("\r\n\r\n")
+                && head.starts_with("HTTP/1.1 200 ")
+                && let Ok(v) = serde_json::from_str::<Value>(body)
+                && v["service"] == "rustingstrata" && v["model"] == "test"
+                && child.0.try_wait().unwrap().is_none()
+            { return Some((addr, child)); }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(child);
+        panic!("test server on {addr} did not become healthy:\n{}", server_log());
+    }).unwrap();
+
+    let post = |path: &str, body: &Value| {
+        let reply = request(addr, "POST", path, &body.to_string(), Duration::from_secs(15))
+            .unwrap_or_else(|e| panic!("{path}: {e}\n{}", server_log()));
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}: {reply:?}"));
+        assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {}\n{body}", head.lines().next().unwrap_or_default());
+        body.to_owned()
+    };
+    test(&post);
+}
+
+#[test]
+fn serve_messages_count_tokens_matches_assistant_prefill() {
+    use serde_json::{Value, json};
+
+    with_messages_server(|post| {
+        let post_json = |path, q: &Value| -> Value {
+            let body = post(path, q);
+            serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: {e}\n{body}"))
+        };
+        let user = json!({"role":"user","content":"Count to five."});
+        let prefill = json!({"role":"assistant","content":"One, two,"});
+        let check = |case, messages: Vec<Value>| {
+            let q = json!({"model":"test","max_tokens":1,"thinking":{"type":"disabled"},"messages":messages});
+            let count = post_json("/v1/messages/count_tokens", &q);
+            let generated = post_json("/v1/messages", &q);
+            let usage = &generated["usage"];
+            let used: u64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].into_iter()
+                .map(|key| usage[key].as_u64().unwrap_or_else(|| panic!("{case}: invalid usage.{key}: {usage}"))).sum();
+            assert!(used > 0, "{case}: {usage}");
+            let counted = count["input_tokens"].as_u64().expect("count_tokens input_tokens");
+            assert_eq!(counted, used, "{case}: {count}; usage: {usage}");
+            used
+        };
+        let used_user = check("user-last", vec![user.clone()]);
+        let used_prefill = check("assistant prefill", vec![user, prefill]);
+        assert!(used_prefill > used_user, "user-last: {used_user}; assistant prefill: {used_prefill}");
+    });
+}
+
+#[test]
+fn serve_messages_reports_matched_stop_sequence() {
+    use serde_json::{Value, json};
+
+    with_messages_server(|post| {
+        let mut q = json!({"model":"test","max_tokens":4,"thinking":{"type":"disabled"},"stream":false,
+            "stop_sequences":["NEXT","AA"],"messages":[{"role":"user","content":"Write A"}]});
+        for stream in [false, true] {
+            q["stream"] = json!(stream);
+            let body = post("/v1/messages", &q);
+            let end: Value = if stream {
+                let mut events = body.lines().filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap());
+                let start = events.next().expect("missing message_start");
+                assert_eq!(start["type"], "message_start");
+                assert_eq!(start["message"].get("stop_reason"), Some(&Value::Null));
+                assert_eq!(start["message"].get("stop_sequence"), Some(&Value::Null));
+                let events: Vec<_> = events.collect();
+                for event in &events {
+                    if event["delta"]["type"] == "text_delta" { assert_eq!(event["delta"]["text"], ""); }
+                }
+                events.iter().find(|event| event["type"] == "message_delta").expect("missing message_delta")["delta"].clone()
+            } else {
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(reply["content"], json!([]));
+                reply
+            };
+            assert_eq!(end["stop_reason"], "stop_sequence", "stream={stream}");
+            assert_eq!(end["stop_sequence"], "AA", "stream={stream}");
+        }
+
+        q["stream"] = json!(false);
+        q["max_tokens"] = json!(1);
+        let end: Value = serde_json::from_str(&post("/v1/messages", &q)).unwrap();
+        assert_eq!(end["stop_reason"], "max_tokens");
+        assert_eq!(end.get("stop_sequence"), Some(&Value::Null));
+        assert_eq!(end["content"][0]["text"], "A");
+    });
 }

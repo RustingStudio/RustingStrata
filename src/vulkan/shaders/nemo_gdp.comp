@@ -1,0 +1,49 @@
+#version 460
+layout(local_size_x = 64) in;
+#include "common.glsl"
+// NemoChonk recurrent layer, one token: gates, three Householder updates of the delta-net state, the read, the output
+// gate and the per-head RMS norm. Workgroup = one head; invocation j = state row j of that head (dk floats).
+// `mixed` is the conv output of one token: q [h * dk], k [r * h * dk] (update-major), v [r * h * dv]. q and k are
+// l2-normalized here (x / sqrt(sum x^2 + 1e-6)). The decay is applied before the first update only.
+// al [h], be [r * h] and gt [h * dv] are the raw alpha, beta and gate projections.
+layout(push_constant) uniform P { F32 mixed; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 norm; F32 state; F32 o;
+                                  uint h; uint dk; uint dv; uint r; float scale; float eps; float dmin; uint has_min; } p;
+shared float qs[128];
+shared float ks[3][128];
+void main() {
+    uint hd = gl_WorkGroupID.x, j = gl_LocalInvocationID.x, dk = p.dk, h = p.h, dv = p.dv, r = p.r;
+    // The 1 + r vectors of this head, normalized: invocation j loads dk / 64 elements of each.
+    for (uint v = 0; v <= r; v++) {
+        float s = 0.0;
+        uint base = v == 0 ? hd * dk : h * dk + (v - 1) * h * dk + hd * dk;
+        for (uint i = j; i < dk; i += 64) { float x = p.mixed.v[base + i]; s += x * x; }
+        float inv = fdiv(1.0, sqrt_(block_sum(s) + 1e-6));
+        for (uint i = j; i < dk; i += 64) {
+            float x = p.mixed.v[base + i] * inv;
+            if (v == 0) qs[i] = x; else ks[v - 1][i] = x;
+        }
+    }
+    barrier();
+    float g = softplus(p.al.v[hd] + p.dtb.v[hd]) * p.a.v[hd];
+    if (p.has_min != 0) g = clamp(g, p.dmin, 0.0);
+    float e = expf_(g);
+    // dv < 64: invocations j >= dv own no state row; they only join the block sums with zero.
+    bool on = j < dv;
+    uint row = (hd * dv + (on ? j : 0)) * dk;
+    float st[128];
+    if (on) for (uint i = 0; i < dk; i++) st[i] = p.state.v[row + i] * e;
+    for (uint step = 0; step < r && on; step++) {
+        float d = 0.0;
+        for (uint i = 0; i < dk; i++) d += st[i] * ks[step][i];
+        float vv = p.mixed.v[h * dk * (1 + r) + step * h * dv + hd * dv + j];
+        float delta = (vv - d) * sigmoid(p.be.v[step * h + hd]);
+        for (uint i = 0; i < dk; i++) st[i] += delta * ks[step][i];
+    }
+    float res = 0.0;
+    if (on) for (uint i = 0; i < dk; i++) { res += st[i] * qs[i]; p.state.v[row + i] = st[i]; }
+    res *= p.scale;
+    // Gate first, then the RMS norm over the head's value width and its weight.
+    if (on) res *= silu(p.gt.v[hd * dv + j]);
+    float ms = block_sum(res * res) / float(dv);
+    if (on) p.o.v[hd * dv + j] = res * fdiv(1.0, sqrt_(ms + p.eps)) * p.norm.v[hd * dv + j];
+}

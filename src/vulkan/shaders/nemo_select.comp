@@ -1,0 +1,62 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Find the 2048th greatest score by descending bytes. Count strict winners
+// and ties in contiguous ranges so the earliest positions win equal scores.
+layout(push_constant) uniform P { U32 scores; U32 ids; uint nt; uint nk; } p;
+shared uint hist[256], ties[256], threshold, rank;
+void main() {
+    uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x, n = p.nk - p.nt + t + 1;
+    if (n <= 2048) {
+        for (uint j = i; j < n; j += 256) p.ids.v[t*2048+j] = j;
+        return;
+    }
+    if (i == 0) { threshold = 0; rank = 2048; }
+    barrier();
+    uint mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[i] = 0;
+        barrier();
+        for (uint j = i; j < n; j += 256) {
+            uint v = p.scores.v[t*p.nk+j];
+            if ((v & mask) == threshold) atomicAdd(hist[(v >> shift) & 255], 1u);
+        }
+        barrier();
+        if (i == 0) {
+            uint r = rank;
+            for (int b = 255; b >= 0; --b) {
+                if (r <= hist[b]) { threshold |= uint(b) << shift; rank = r; break; }
+                r -= hist[b];
+            }
+        }
+        mask |= 255u << shift;
+        barrier();
+    }
+    uint start = n*i/256, end = n*(i+1)/256;
+    uint gt = 0, eq = 0;
+    for (uint j = start; j < end; ++j) {
+        uint v = p.scores.v[t*p.nk+j];
+        gt += uint(v > threshold);
+        eq += uint(v == threshold);
+    }
+    hist[i] = gt; ties[i] = eq;
+    barrier();
+    if (i == 0) {
+        uint at = 0, left = rank;
+        for (int b = 0; b < 256; ++b) {
+            uint take = min(left, ties[b]), count = hist[b] + take;
+            hist[b] = at; ties[b] = take;
+            at += count; left -= take;
+        }
+    }
+    barrier();
+    uint pos = hist[i], left = ties[i];
+    for (uint j = start; j < end; ++j) {
+        uint v = p.scores.v[t*p.nk+j];
+        if (v > threshold || (v == threshold && left > 0)) {
+            p.ids.v[t*2048+pos++] = j;
+            if (v == threshold) --left;
+        }
+    }
+}

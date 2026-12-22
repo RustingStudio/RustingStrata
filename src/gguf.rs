@@ -33,6 +33,21 @@ impl Value {
     pub fn as_arr(&self) -> Option<&[Value]> { if let Value::Arr(a) = self { Some(a) } else { None } }
 }
 
+/// A tensor's dimensions without trailing unit dimensions. Some converters (for example PyTorch exports written
+/// with 4 dimensions) store [6656, 202048, 1, 1] for a matrix and [6656, 1, 1, 1] for a vector; ggml itself
+/// drops those, so shape checks compare against this view. At least one dimension is kept.
+pub fn logical_dims(dims: &[u64]) -> &[u64] {
+    let mut n = dims.len();
+    while n > 1 && dims[n - 1] == 1 { n -= 1; }
+    &dims[..n]
+}
+
+/// Whether a tensor is a matrix, possibly stored with trailing unit dimensions ([cols, rows, 1, 1]).
+/// A plain 2-D tensor counts even when its row count is 1.
+pub fn is_matrix(dims: &[u64]) -> bool {
+    dims.len() == 2 || logical_dims(dims).len() == 2
+}
+
 #[derive(Clone, Debug)]
 pub struct TensorInfo { pub name: String, pub dims: Vec<u64>, pub ty: u32, pub offset: u64, /** Shard index. */ pub file: usize }
 
@@ -519,8 +534,8 @@ impl Gguf {
     /// Raw bytes for auxiliary metadata tensors whose GGML type is not in `GgmlType` (e.g. EAGLE3 `d2t` I32/I64).
     pub fn raw_bytes(&self, t: &TensorInfo, byte_len: usize) -> anyhow::Result<&[u8]> {
         let (mmap, data_offset) = &self.files[t.file];
-        let o = data_offset + t.offset as usize;
-        mmap.0.get(o..o + byte_len).context("GGUF tensor bytes out of range")
+        let o = data_offset.checked_add(usize::try_from(t.offset)?).context("GGUF tensor offset overflow")?;
+        mmap.0.get(o..).and_then(|b| b.get(..byte_len)).context("GGUF tensor bytes out of range")
     }
 }
 

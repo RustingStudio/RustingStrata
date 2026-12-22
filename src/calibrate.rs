@@ -242,6 +242,7 @@ where F: FnMut(&Knobs, &[Workload]) -> Result<Vec<Measurement>>
         let (measurements, error) = match measure(knobs, subset) {
             Ok(ms) if ms.iter().any(|m| m.valid()) => (ms, None),
             Ok(ms) => (ms, Some("no valid measurement (all rates were zero or non-finite)".to_string())),
+            Err(e) if crate::serve::gpu_dead(&e) => return Err(e),
             Err(e) => (vec![], Some(format!("{e:#}"))),
         };
         let score = if error.is_some() { 0.0 } else { aggregate_score(&measurements, &baselines, obj) };
@@ -447,6 +448,18 @@ mod tests {
         }).unwrap();
         assert_ne!(r.best.knobs.i("mtp"), Some(1), "the short-prompt-only gain must not win");
         assert_eq!(r.best.measurements.len(), 2);
+    }
+
+    #[test]
+    fn lost_device_stops_before_another_sample() {
+        let cfg = SearchConfig { samples: 8, coarse: 4, starts: 1, patience: 1, seed: 2, deadline: None };
+        let mut calls = 0;
+        let result = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |_, _| {
+            calls += 1;
+            Err(anyhow::Error::new(crate::serve::GpuLost))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
     }
 
     #[test]

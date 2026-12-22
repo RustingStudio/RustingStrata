@@ -337,7 +337,7 @@ fn parse_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Strin
                 args.push((k.to_string(), if string { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
             }
             if !a.is_empty() { return None; }
-            calls.push((name.to_string(), Json::Obj(args).dump()));
+            calls.push((name.to_string(), Json::Obj(args).tool_args()));
         }
         (!calls.is_empty()).then(|| (start, end, (text[..start].trim_end().to_string(), calls)))
     })
@@ -432,7 +432,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -506,11 +506,14 @@ mod chat_tests {
 
     #[test]
     fn parses_calls() {
-        let t = r#"[{"type":"function","function":{"name":"f","parameters":{"properties":{"s":{"type":"string"}}}}}]"#;
+        let t = r#"[{"type":"function","function":{"name":"f","parameters":{"properties":{"s":{"type":"string"},"lat":{"type":"number"}}}}}]"#;
         let tools: Vec<crate::chat::Json> = serde_json::from_str(t).unwrap();
         let (txt, c) = parse_calls("<think>a <tool_call> b</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>12</arg_value><arg_key>n</arg_key><arg_value>[1, 2]</arg_value></tool_call>", &tools).unwrap();
         assert_eq!(txt, "<think>a <tool_call> b</think>ok");
         assert_eq!(c, vec![("f".to_string(), r#"{"s": "12", "n": [1, 2]}"#.to_string())]);
+        let (_, calls) = parse_calls("<tool_call>f<arg_key>lat</arg_key><arg_value>37.7749295</arg_value></tool_call>", &tools).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["lat"].as_f64(), Some(37.7749295));
         assert!(parse_calls("plain", &tools).is_none());
         // Literal </think> inside an argument must not drop the call, while unclosed <think> must not fire calls.
         let with_close = "<think>plan</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call>";

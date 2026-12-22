@@ -1,0 +1,29 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// NemoChonk recurrent layer, a chunk of nt tokens, step 1: the causal conv (4 taps) and SiLU over [3 state rows, the
+// chunk's rows], then the l2 norm of the first `nn` groups of 128 channels (q, then the r updates of k), as nemo_gdp
+// does for one token: x / sqrt(sum x^2 + 1e-6). qkv and y are [nt][ch]; the state is [3][ch], oldest row first.
+// mode 0: y = conv(qkv). Workgroup (x, t) = channels 128 * x.., token t. Reads the state only.
+// mode 1: the state becomes the last three input rows. Run after mode 0; workgroup x = channels.
+layout(push_constant) uniform P { F32 qkv; F32 state; F32 w; F32 y; uint ch; uint nt; uint nn; uint mode; } p;
+float inp(uint i, uint c) { return i < 3 ? p.state.v[i * p.ch + c] : p.qkv.v[(i - 3) * p.ch + c]; }
+void main() {
+    uint c = gl_GlobalInvocationID.x, ch = p.ch;
+    if (p.mode == 1) {
+        if (c >= ch) return;
+        float a = inp(p.nt, c), b = inp(p.nt + 1, c), d = inp(p.nt + 2, c);
+        p.state.v[c] = a; p.state.v[ch + c] = b; p.state.v[2 * ch + c] = d;
+        return;
+    }
+    uint t = gl_WorkGroupID.y;
+    float v = 0.0;
+    if (c < ch) {
+        float acc = 0.0;
+        for (uint k = 0; k < 4; k++) acc += p.w.v[c * 4 + k] * inp(t + k, c);
+        v = silu(acc);
+    }
+    if (gl_WorkGroupID.x < p.nn) v *= fdiv(1.0, sqrt_(block_sum(v * v) + 1e-6));
+    if (c < ch) p.y.v[t * ch + c] = v;
+}

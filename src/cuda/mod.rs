@@ -172,6 +172,10 @@ pub struct Gpu {
     pub kv_mode: u32,
     pub kv_k_mode: u32,
     pub kv_v_mode: u32,
+    /// `STRATA_CUDA_QSA_GATHER`, parsed once at creation; `Auto` resolves against the model's QSA top-k at first use.
+    qsa_policy: QsaGatherPolicy,
+    /// The resolved auto threshold (or its reason), logged once at first resolution.
+    qsa_auto_log: std::sync::OnceLock<Option<String>>,
     /// The environment's kernel-choice flags, read once at creation.
     flags: InkFlags,
     /// The GPU has int8 tensor-core mma (sm_80+). Turing runs the prefill GEMM on the f16 path instead.
@@ -200,6 +204,8 @@ pub struct Gpu {
     marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
     /// Recorded by `wait`.
     done: CudaEvent,
+    /// Host wait policy for `Gpu::wait` (`STRATA_CUDA_WAIT=spin|blocking|adaptive`, default `spin`).
+    wait_policy: WaitPolicy,
     /// The side stream after the last `beside`'s copies; the next `beside` makes the stream wait for it.
     lag: std::sync::Mutex<Option<CudaEvent>>,
     /// rope_freq tables by (base bits, n_rot), and the ones a graph capture asked for (see `rope_fr`).
@@ -218,6 +224,37 @@ const RING: usize = 64 << 20;
 
 /// Smaller copies take the driver's pageable path (staged before the call returns).
 const RING_MIN: usize = 256 << 10;
+
+/// Spin rounds in `WaitPolicy::Adaptive` before falling back to `CU_EVENT_BLOCKING_SYNC` wait.
+const ADAPTIVE_SPIN_ROUNDS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitPolicy {
+    Spin,
+    Blocking,
+    Adaptive,
+}
+
+impl WaitPolicy {
+    fn parse(v: Option<&str>) -> Self {
+        match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("blocking") => Self::Blocking,
+            Some("adaptive") => Self::Adaptive,
+            _ => Self::Spin,
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("STRATA_CUDA_WAIT").ok().as_deref())
+    }
+
+    fn event_flags(self) -> Option<sys::CUevent_flags> {
+        match self {
+            Self::Spin => None,
+            Self::Blocking | Self::Adaptive => Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC),
+        }
+    }
+}
 /// `nb` inside `beside`: launches stay on the main stream, copies go to the side stream.
 const BESIDE: usize = usize::MAX - 1;
 /// `gemmd_*` splits the columns of a matrix of at most this many rows between blocks. Measured on an RTX 3060
@@ -469,13 +506,63 @@ pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool
     hd == 256 && nkv > 0 && nh % nkv == 0 && matches!(nh / nkv, 1 | 2 | 4 | 8 | 12 | 16)
 }
 
-/// Whether `attn_prefill_gather` reads a cache of these K/V modes: f16, q8, q4 and q2 (0 to 3) as stored. The turbo
-/// modes (4 to 6) hold rotated rows that attention meets with a rotated Q, which the gather does not do.
-pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { (k_mode < 4 || k_mode == 7) && (v_mode < 4 || v_mode == 7) }
+/// Whether `attn_prefill_gather` reads a cache of these K/V modes: every stored format (0 to 7). The turbo modes
+/// (4 to 6) hold rotated rows; the kernel rotates Q for the K dot product and inverse-transforms the V output.
+pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k_mode <= 7 && v_mode <= 7 }
 
-fn cuda_qsa_gather_threshold(value: Option<&str>, supported_kv: bool) -> Option<usize> {
-    let min = value?.trim().parse::<usize>().ok()?;
-    (min > 0 && supported_kv).then_some(min)
+/// `STRATA_CUDA_QSA_GATHER`: unset and `0` keep gather disabled, a positive integer is the exact prompt-position
+/// threshold, `auto` opts into the `idx_top_k * factor` formula, and anything invalid fails closed with one diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum QsaGatherPolicy {
+    Disabled,
+    Threshold(usize),
+    Auto { factor: usize },
+}
+
+/// Default starting factor for `auto`; a heuristic suggested by Ampere/Qwen4 measurements, not a cross-GPU law.
+const QSA_GATHER_AUTO_FACTOR_DEFAULT: usize = 50;
+
+/// Pure parse of `STRATA_CUDA_QSA_GATHER` and `STRATA_CUDA_QSA_GATHER_FACTOR`. The second is read only in `auto`
+/// mode; a numeric threshold keeps precedence over any factor setting. Invalid input fails closed to disabled.
+fn parse_qsa_gather_policy(value: Option<&str>, factor: Option<&str>) -> (QsaGatherPolicy, Option<String>) {
+    let value = value.map(str::trim);
+    match value {
+        None => (QsaGatherPolicy::Disabled, None),
+        Some(v) if v.is_empty() => (QsaGatherPolicy::Disabled, Some(
+            "STRATA_CUDA_QSA_GATHER is empty; CUDA QSA gather stays disabled".to_string())),
+        Some("0") => (QsaGatherPolicy::Disabled, None),
+        Some("auto") => {
+            match factor.map(str::trim).filter(|v| !v.is_empty()) {
+                None => (QsaGatherPolicy::Auto { factor: QSA_GATHER_AUTO_FACTOR_DEFAULT }, None),
+                Some(f) => match f.parse::<usize>() {
+                    Ok(n) if n > 0 => (QsaGatherPolicy::Auto { factor: n }, None),
+                    Ok(_) => (QsaGatherPolicy::Disabled, Some(format!(
+                        "STRATA_CUDA_QSA_GATHER_FACTOR={f}: factor must be a positive integer; CUDA QSA gather stays disabled"))),
+                    Err(_) => (QsaGatherPolicy::Disabled, Some(format!(
+                        "STRATA_CUDA_QSA_GATHER_FACTOR={f}: not a positive integer; CUDA QSA gather stays disabled"))),
+                },
+            }
+        }
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => (QsaGatherPolicy::Threshold(n), None),
+            Ok(_) => (QsaGatherPolicy::Disabled, Some(format!(
+                "STRATA_CUDA_QSA_GATHER={v}: threshold must be positive; CUDA QSA gather stays disabled"))),
+            Err(_) => (QsaGatherPolicy::Disabled, Some(format!(
+                "STRATA_CUDA_QSA_GATHER={v}: not a positive integer or `auto`; CUDA QSA gather stays disabled"))),
+        },
+    }
+}
+
+/// Resolve the policy to a threshold: `Threshold` is exact, `Auto` multiplies the model's real QSA `idx_top_k` with
+/// checked arithmetic, and an unsupported cache shape or a missing top-k keeps gather off. `idx_top_k == 0` means
+/// the model has no QSA metadata to resolve against.
+fn resolve_qsa_gather(policy: QsaGatherPolicy, idx_top_k: usize, supported: bool) -> Option<usize> {
+    if !supported { return None; }
+    match policy {
+        QsaGatherPolicy::Disabled => None,
+        QsaGatherPolicy::Threshold(n) => Some(n),
+        QsaGatherPolicy::Auto { factor } => idx_top_k.checked_mul(factor).filter(|&t| t > 0),
+    }
 }
 
 /// Shared memory one `attn_prefill_gather` launch requests: `G * hd` query values, four warp partials of `hd`, the
@@ -540,6 +627,19 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
     (cc >= (6, 1) && cc < (7, 0)) || (cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name)))
 }
 
+// Keep the extra kernel out of the common CUDA/HIP name list. The actual
+// backend parts are checked again at dispatch, before building any key lists.
+fn chain_requested(flag: Option<&str>) -> bool { flag == Some("1") }
+
+#[test]
+fn prefill_chain_requires_explicit_opt_in() {
+    for flag in [None, Some("0"), Some("true")] {
+        assert!(!chain_requested(flag));
+    }
+    assert!(chain_requested(Some("1")));
+    assert!(!kernel_names_with(false, true).iter().any(|n| n == "ds_transpose"));
+}
+
 /// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
 /// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
 fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
@@ -559,6 +659,8 @@ fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 /// `usize::MAX` for `gemvn_*` whose request depends on the tensor shape (`xq_smem * nt`, `gemv_cfg`), and `None`
 /// for every kernel that never asks for more than the 48 KiB default (`attn_decode_*`, `attn_merge`, the rest).
 pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
+    // attn_prefill_gather_wmma (HIP) keeps its tiles in static shared memory and launches with none dynamic.
+    if name == "attn_prefill_gather_wmma" { return None }
     let family = if name.starts_with("attn_prefill_gather") { "attn_prefill_gather" }
         else if name.starts_with("attn_prefill") { "attn_prefill_*" }
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }
@@ -881,7 +983,15 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
 
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
-        let (kv_k_mode, kv_v_mode) = (kv_k_mode(), kv_v_mode());
+        Self::with_kv_modes(device, kv_k_mode(), kv_v_mode())
+    }
+
+    fn with_kv_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Gpu> {
+        // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once here; `Auto` resolves against the model's QSA top-k.
+        let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
+            std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
+            std::env::var("STRATA_CUDA_QSA_GATHER_FACTOR").ok().as_deref());
+        if let Some(diag) = qsa_diag { crate::say!("{diag}"); }
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
         if !unsafe { sys::is_culib_present() } {
             return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
@@ -906,6 +1016,8 @@ impl Gpu {
         let stream = ctx.new_stream()?;
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
+        let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
+        let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
@@ -921,7 +1033,8 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
+            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -954,6 +1067,9 @@ impl Gpu {
             fns.insert(n, f);
         }
         for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
+        if chain {
+            fns.insert("ds_transpose".to_string(), module.load_function("ds_transpose").context("kernel ds_transpose")?);
+        }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
@@ -962,9 +1078,10 @@ impl Gpu {
         let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
-        let done = ctx.new_event(None)?;
+        let wait_policy = WaitPolicy::from_env();
+        let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1364,14 +1481,30 @@ impl Gpu {
         Ok(())
     }
 
-    /// Stream sync that polls an event with long pauses between queries. The driver's own sync (and the sync inside
-    /// a copy to pageable memory) queries in a tight loop, which slows the CPU expert threads (+2% decode with many
-    /// expert misses, 35B on a 7600X; blocking gains 4% but adds its wake-up latency to every token and prefill layer).
+    /// Stream sync using `WaitPolicy` (`STRATA_CUDA_WAIT=spin|blocking|adaptive`, default `spin`).
+    /// `spin` polls `self.done` with pauses between queries (`7f3bb303`); `blocking` calls `synchronize()` on a
+    /// `CU_EVENT_BLOCKING_SYNC` event; `adaptive` polls briefly before falling back to `synchronize()`.
     fn wait(&self) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
         self.done.record(&self.stream)?;
-        while !self.done.try_is_complete()? {
-            for _ in 0..256 { std::hint::spin_loop(); }
+        match self.wait_policy {
+            WaitPolicy::Spin => {
+                while !self.done.try_is_complete()? {
+                    for _ in 0..256 { std::hint::spin_loop(); }
+                }
+            }
+            WaitPolicy::Blocking => {
+                self.done.synchronize()?;
+            }
+            WaitPolicy::Adaptive => {
+                for _ in 0..ADAPTIVE_SPIN_ROUNDS {
+                    if self.done.try_is_complete()? {
+                        return Ok(());
+                    }
+                    for _ in 0..256 { std::hint::spin_loop(); }
+                }
+                self.done.synchronize()?;
+            }
         }
         Ok(())
     }
@@ -1598,7 +1731,8 @@ impl Backend for Gpu {
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
-        let done = self.ctx.new_event(None)?;
+        let wait_policy = self.wait_policy;
+        let done = self.ctx.new_event(wait_policy.event_flags())?;
         let g = Gpu {
             ctx: self.ctx.clone(),
             side: self.stream.fork()?,
@@ -1623,6 +1757,8 @@ impl Backend for Gpu {
             flags: self.flags,
             kv_k_mode: self.kv_k_mode,
             kv_v_mode: self.kv_v_mode,
+            qsa_policy: self.qsa_policy,
+            qsa_auto_log: std::sync::OnceLock::new(),
             int8_mma: self.int8_mma,
             turing: self.turing,
             pascal: self.pascal,
@@ -1636,6 +1772,7 @@ impl Backend for Gpu {
             ring,
             marks: Default::default(),
             done,
+            wait_policy,
             lag: Default::default(),
             fr: Default::default(),
             cs: Default::default(),
@@ -2213,7 +2350,14 @@ impl Backend for Gpu {
     }
 
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
-        launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, step, base, lo as i32, hi as i32);
+        launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, step, base, lo as i32, hi as i32, 0u32, 0u32, 0u32, 0u32, 0u32);
+        Ok(())
+    }
+    fn rope_interleaved(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        let [t, y, z, _] = sections.map(|n| n as u32);
+        let period = sections.iter().sum::<usize>() as u32;
+        let mask = inc.iter().enumerate().fold(0u32, |m, (i, &v)| m | ((v as u32) << i));
+        launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, pos, base, 0i32, (n_rot / 2) as i32, t, y, z, period, mask);
         Ok(())
     }
 
@@ -2257,6 +2401,54 @@ impl Backend for Gpu {
         self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
     }
 
+    fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        launch!(self, "nemo_select", cfg((nt as u32, 1), 256, 0), scratch, ids, nt as i32, nk as i32);
+        Ok(())
+    }
+
+    fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_attend", cfg((nh as u32, nt as u32), 256, 0), q, k, v, ids, out, p0 as i32, nh as i32, scale);
+        Ok(())
+    }
+
+    fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(nn * 128 <= ch && nt <= 65535, "invalid Nano convolution shape");
+        launch!(self, "conv_seq", Self::grid(nt * ch), qkv, st, w, y, ch as i32, 4i32, nt as i32);
+        launch!(self, "nemo_l2", cfg((nn as u32, nt as u32), 128, 0), y, ch as i32);
+        Ok(())
+    }
+
+    fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "conv_state", Self::grid(ch), qkv, st, ch as i32, 4i32, nt as i32, 0u64, 0i32);
+        Ok(())
+    }
+
+    fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && r == 3, "unsupported Nano key width or update count");
+        let ch = h * (4 * dk + 3 * dv);
+        launch!(self, "nemo_l2", cfg(((4 * h) as u32, 1), 128, 0), mixed, ch as i32);
+        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, 1, ch, scale, eps, dmin)
+    }
+
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && r == 3 && (4..=64).contains(&dv) && dv % 4 == 0 && ch == h * (4 * dk + 3 * dv)
+            && (1..=65535).contains(&nt), "unsupported Nano scan shape");
+        launch!(self, "nemo_scan", cfg(((h * dv / 4) as u32, 1), 32, 0), mixed, al, be, gt, dtb, a, s, o,
+            h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or_default(), dmin.is_some() as i32);
+        launch!(self, "nemo_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
+        Ok(())
+    }
+
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        if n == 0 { return Ok(()); }
+        let count = i32::try_from(n)?;
+        launch!(self, "nemo_relu_sqr", Self::grid(n), x, count, lim);
+        Ok(())
+    }
+
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "add", Self::grid(n), x, y, n as i32);
         Ok(())
@@ -2268,6 +2460,13 @@ impl Backend for Gpu {
     }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
+        Ok(())
+    }
+    fn ds_prefill_chain(&self) -> bool { self.fns.contains_key("ds_transpose") }
+    fn ds_transpose(&self, x: u64, y: u64, outer: usize, inner: usize, width: usize) -> anyhow::Result<()> {
+        let n = outer.checked_mul(inner).and_then(|x| x.checked_mul(width)).unwrap_or(0);
+        anyhow::ensure!(n > 0 && n <= i32::MAX as usize, "ds_transpose: bad shape");
+        launch!(self, "ds_transpose", Self::grid(n), x, y, outer as i32, inner as i32, width as i32);
         Ok(())
     }
     fn ds_rope(&self, x: u64, xs: usize, y: u64, ys: usize, rows: usize, nh: usize, hd: usize, ow: usize, n_rot: usize, cs: u64, inverse: bool, scale: f32, sink: usize) -> anyhow::Result<()> {
@@ -2503,8 +2702,6 @@ impl Backend for Gpu {
 
     fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
                            hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode),
-                        "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
         anyhow::ensure!(attn_prefill_gather_fits(nh, nkv, hd),
                         "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
         let smem = attn_prefill_gather_smem(nh / nkv, hd);
@@ -2515,16 +2712,30 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    /// Gather consumes the stored f16/Q8/Q4/Q2 KV layout; Turbo KV stores rotated rows and stays on masked attention.
+    /// Gather consumes every stored KV format; turbo rows are rotated and inverse-transformed inside the kernel.
     fn has_qsa_gather(&self) -> bool {
         attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode)
     }
 
-    /// CUDA gather is experimental and opt-in. The numeric value is the prompt-position threshold; zero disables it.
-    /// The 64K default measured for Qwen4 is intentionally not implicit so the upstream default remains unchanged.
-    fn qsa_gather_min(&self) -> Option<usize> {
-        let value = std::env::var("STRATA_CUDA_QSA_GATHER").ok();
-        cuda_qsa_gather_threshold(value.as_deref(), self.has_qsa_gather())
+    /// CUDA gather is experimental and opt-in: the numeric `STRATA_CUDA_QSA_GATHER` is the exact prompt-position
+    /// threshold, `auto` resolves `idx_top_k * factor` with checked arithmetic and logs the result once (or its
+    /// reason). Unset or `0` keeps gather disabled; the factor is a heuristic, not a cross-GPU law.
+    fn qsa_gather_min(&self, idx_top_k: usize) -> Option<usize> {
+        let resolved = resolve_qsa_gather(self.qsa_policy, idx_top_k, self.has_qsa_gather());
+        if let QsaGatherPolicy::Auto { .. } = self.qsa_policy {
+            let line = match resolved {
+                Some(t) => format!(
+                    "CUDA QSA gather auto: threshold {t} = idx_top_k {idx_top_k} x factor (heuristic, not a cross-GPU law)"),
+                None if idx_top_k == 0 => "CUDA QSA gather auto: the model has no QSA idx_top_k; gather stays disabled".to_string(),
+                None => format!("CUDA QSA gather auto: idx_top_k {idx_top_k} x factor overflows; gather stays disabled"),
+            };
+            // Log only on the first successful `set`: `qsa_gather_min` runs per chunk, so a later re-resolve must
+            // not repeat the stored line. OnceLock::set returns Err after the first call.
+            if self.qsa_auto_log.set(Some(line.clone())).is_ok() {
+                crate::say!("{line}");
+            }
+        }
+        resolved
     }
 
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
@@ -2557,6 +2768,10 @@ impl Backend for Gpu {
             launch!(self, "mla_attn", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32);
         }
         if nsp > 1 { launch!(self, "mla_combine", cfg(((nt * nh) as u32, 1), 128, 0), pa, out, vd as i32, nsp as i32); }
+        if nt > 1 && std::env::var_os("STRATA_DS_PROF").is_some() {
+            let kernel = if tc { "mla_attn_tc" } else { "mla_attn" };
+            eprintln!("DS_MLA kernel={kernel} nt={nt} nh={nh} hd={hd} vd={vd} splits={nsp}");
+        }
         Ok(())
     }
 
@@ -2826,22 +3041,94 @@ mod tests {
         assert!(!super::attn_prefill_gather_fits(16, 0, 256));
     }
 
-    /// The gather takes the caches it reads as stored and leaves every turbo mode (rotated rows) to the tile sweep.
+    /// Gather takes every stored cache format, turbo modes included; the kernel rotates and inverse-transforms them.
     #[test]
-    fn gather_gate_leaves_turbo_kv_to_the_sweep() {
-        for (k, v) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 0)] { assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
-        for (k, v) in [(4, 4), (5, 5), (6, 6), (4, 5), (4, 6), (0, 4), (4, 0)] { assert!(!super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
-        for name in ["turbo4", "turbo3", "turbo2"] { assert!(!super::attn_prefill_gather_reads_kv(super::parse_kv_mode(name), super::parse_kv_mode(name)), "{name}"); }
+    fn gather_gate_accepts_every_stored_kv_mode() {
+        for k in 0..=7u32 {
+            for v in 0..=7u32 {
+                assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}");
+            }
+        }
+        assert!(!super::attn_prefill_gather_reads_kv(8, 0));
+        assert!(!super::attn_prefill_gather_reads_kv(0, 8));
+    }
+
+    /// `STRATA_CUDA_QSA_GATHER` parsing: unset and `0` stay silently disabled, a positive number is the exact
+    /// threshold, `auto` takes the factor, and anything invalid fails closed with one diagnostic.
+    #[test]
+    fn wait_policy_parses_env_and_preserves_spin_default() {
+        assert_eq!(WaitPolicy::parse(None), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("spin")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("SPIN")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("unknown")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("blocking")), WaitPolicy::Blocking);
+        assert_eq!(WaitPolicy::parse(Some(" Blocking ")), WaitPolicy::Blocking);
+        assert_eq!(WaitPolicy::parse(Some("adaptive")), WaitPolicy::Adaptive);
+        assert_eq!(WaitPolicy::parse(Some("ADAPTIVE")), WaitPolicy::Adaptive);
+
+        assert_eq!(WaitPolicy::Spin.event_flags(), None);
+        assert_eq!(WaitPolicy::Blocking.event_flags(), Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC));
+        assert_eq!(WaitPolicy::Adaptive.event_flags(), Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC));
     }
 
     #[test]
-    fn cuda_qsa_gather_requires_a_positive_explicit_threshold() {
-        assert_eq!(super::cuda_qsa_gather_threshold(None, true), None);
-        assert_eq!(super::cuda_qsa_gather_threshold(Some("0"), true), None);
-        assert_eq!(super::cuda_qsa_gather_threshold(Some("no"), true), None);
-        assert_eq!(super::cuda_qsa_gather_threshold(Some("65536"), true), Some(65536));
-        assert_eq!(super::cuda_qsa_gather_threshold(Some("65536"), false), None);
+    fn wait_policy_gpu_sync_and_dtoh_smoke() {
+        let gpu = match Gpu::new(0) {
+            Ok(gpu) => gpu,
+            Err(e) => { eprintln!("skipping CUDA wait policy test: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &gpu;
+        let src = g.alloc(16).unwrap();
+        g.put(&[1.0f32, 2.0, 3.0, 4.0], &src, 0).unwrap();
+        g.sync().unwrap();
+        let got = g.get::<f32>(&src, 0, 4).unwrap();
+        assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0]);
     }
+
+    #[test]
+    fn qsa_gather_policy_parsing() {
+        assert_eq!(super::parse_qsa_gather_policy(None, None).0, QsaGatherPolicy::Disabled);
+        let (_, d) = super::parse_qsa_gather_policy(None, None); assert!(d.is_none());
+        let (p, d) = super::parse_qsa_gather_policy(Some("0"), None);
+        assert_eq!(p, QsaGatherPolicy::Disabled); assert!(d.is_none());
+        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), None);
+        assert_eq!(p, QsaGatherPolicy::Threshold(65536)); assert!(d.is_none());
+        let (p, _) = super::parse_qsa_gather_policy(Some(" 4096 "), None);
+        assert_eq!(p, QsaGatherPolicy::Threshold(4096));
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None);
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 50 }); assert!(d.is_none());
+        let (p, _) = super::parse_qsa_gather_policy(Some("auto"), Some("64"));
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 64 });
+        // A numeric threshold keeps precedence over the factor setting.
+        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), Some("garbage"));
+        assert_eq!(p, QsaGatherPolicy::Threshold(65536)); assert!(d.is_none());
+        for bad in ["", "-1", "no", "1.5", "99999999999999999999999999"] {
+            let (p, d) = super::parse_qsa_gather_policy(Some(bad), None);
+            assert_eq!(p, QsaGatherPolicy::Disabled, "{bad:?}");
+            assert!(d.is_some(), "{bad:?} gets a diagnostic");
+        }
+        for bad in ["0", "-3", "abc", "99999999999999999999999999"] {
+            let (p, d) = super::parse_qsa_gather_policy(Some("auto"), Some(bad));
+            assert_eq!(p, QsaGatherPolicy::Disabled, "factor {bad:?}");
+            assert!(d.is_some(), "factor {bad:?} gets a diagnostic");
+        }
+    }
+
+    /// Resolution: the numeric threshold is exact, `auto` multiplies the model's real top-k with checked arithmetic,
+    /// and an unsupported cache shape or a missing top-k keeps gather off.
+    #[test]
+    fn qsa_gather_resolution() {
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Threshold(65536), 2048, true), Some(65536));
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Threshold(65536), 2048, false), None);
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Disabled, 2048, true), None);
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, 2048, true), Some(102_400));
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 1 }, 1, true), Some(1));
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, 0, true), None);
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, usize::MAX, true), None);
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: usize::MAX }, 2, true), None);
+    }
+
 
     #[test]
     fn cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries() {
@@ -2925,6 +3212,80 @@ mod tests {
             let rel_rms = (diff_sq / ref_sq.max(1e-30)).sqrt();
             eprintln!("CUDA QSA gather vs masked: Q8={q8}, ctx={}..{}, max_abs={max_abs:.6e}, rel_rms={rel_rms:.6e}", step0, step0 + t);
             assert!(rel_rms < 0.02 && max_abs < 0.01, "CUDA gather diverges from masked attention: max_abs={max_abs}, rel_rms={rel_rms}");
+        }
+    }
+
+    /// Compare gathered and masked attention without changing the KV modes of concurrent tests.
+    #[test]
+    fn cuda_qsa_gather_turbo_pairs_match_masked_attention() {
+        const HD: usize = 256; const NH: usize = 32; const NKV: usize = 4; const T: usize = 64;
+        let scale = 1.0 / (HD as f32).sqrt();
+        if !unsafe { sys::is_culib_present() } {
+            eprintln!("skipping turbo gather test: no CUDA driver");
+            return;
+        }
+        for (k_name, v_name) in [("turbo4", "turbo4"), ("turbo4", "q8"), ("q8", "turbo4"), ("turbo3", "turbo3"), ("turbo2", "turbo2")] {
+            let (k, v) = (super::parse_kv_mode(k_name), super::parse_kv_mode(v_name));
+            let gpu = Gpu::with_kv_modes(0, k, v).expect("CUDA QSA gather turbo test: kernel compile/init");
+            let g: &dyn Backend = &gpu;
+            // Sparse four-token cells plus the causal tail, as in the q8 test; 127 and 4095 are context boundaries.
+            for step0 in [127usize, 4095usize] {
+                let rows = step0 + T;
+                let n = NKV * HD;  // values per token row
+                let total = rows * n;
+                let mut seed = 0x5eed_u32;
+                let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 - 0.5 };
+                let q: Vec<f32> = (0..T * NH * HD).map(|_| random()).collect();
+                let qg: Vec<f32> = (0..T * NH * 2 * HD).map(|_| 2.0 * random()).collect();
+                let (kv_k, kv_v): (Vec<f32>, Vec<f32>) = ((0..total).map(|_| random()).collect(), (0..total).map(|_| random()).collect());
+                let kc = vec![0u16; super::kv_mode_words(k, total, HD)];
+                let vc = vec![0u16; super::kv_mode_words(v, total, HD)];
+                let top = 12usize;
+                let sst = 1 + top * 4 + 4;
+                let mw = (rows.div_ceil(4) + 1).div_ceil(32);
+                let mut sel = vec![0i32; T * sst];
+                let mut mask = vec![0u32; T * mw];
+                for r in 0..T {
+                    let pos = step0 + r;
+                    let complete = pos / 4;
+                    let chosen: Vec<usize> = (0..=complete).filter(|b| *b == 0 || b % 3 == r % 3).rev().take(top).collect();
+                    let mut cells = Vec::new();
+                    for block in chosen.into_iter().rev() {
+                        for key in block * 4..(block * 4 + 4).min(pos + 1) { cells.push(key); }
+                    }
+                    for key in complete * 4..=pos { cells.push(key); }
+                    cells.sort_unstable(); cells.dedup();
+                    sel[r * sst] = cells.len() as i32;
+                    for (i, key) in cells.iter().copied().enumerate() {
+                        sel[r * sst + 1 + i] = key as i32;
+                        mask[r * mw + (key >> 7)] |= 1u32 << ((key >> 2) & 31);
+                    }
+                }
+                let (gq, gqg, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * qg.len()).unwrap(), g.alloc(4 * kv_k.len()).unwrap(), g.alloc(4 * kv_v.len()).unwrap());
+                let (ck, cv) = (g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+                let (gsel, gm, gs, gather_out, masked_out) = (g.alloc(4 * sel.len()).unwrap(), g.alloc(4 * mask.len()).unwrap(), g.alloc(4).unwrap(), g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+                g.put(&q, &gq, 0).unwrap(); g.put(&qg, &gqg, 0).unwrap();
+                g.put(&kv_k, &gk, 0).unwrap(); g.put(&kv_v, &gv, 0).unwrap();
+                g.put(&sel, &gsel, 0).unwrap(); g.put(&mask, &gm, 0).unwrap(); g.put(&[step0 as i32], &gs, 0).unwrap();
+                // kv_store's step is the first row to store; kv_k/kv_v already hold every row 0..rows-1 so start at 0.
+                // gather/masked use step0 as the context start (pos0) for the causal boundary — a different step.
+                let gz = g.alloc(4).unwrap(); g.put(&[0i32], &gz, 0).unwrap();
+                g.kv_store(gk.addr(), gv.addr(), ck.addr(), cv.addr(), n, rows, gz.addr(), HD).unwrap();
+                g.attn_prefill_gather(gq.addr(), ck.addr(), cv.addr(), gqg.addr(), gather_out.addr(), gs.addr(), T, NH, NKV, HD, scale, gsel.addr(), sst).unwrap();
+                g.attn_prefill_m(gq.addr(), ck.addr(), cv.addr(), gqg.addr(), masked_out.addr(), gs.addr(), T, NH, NKV, HD, scale, gm.addr(), mw, 0, 0).unwrap();
+                g.sync().unwrap();
+                let gather: Vec<f32> = g.get(&gather_out, 0, q.len()).unwrap();
+                let masked: Vec<f32> = g.get(&masked_out, 0, q.len()).unwrap();
+                let (mut max_abs, mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
+                for (a, b) in gather.iter().zip(&masked) {
+                    assert!(a.is_finite() && b.is_finite(), "non-finite QSA attention result");
+                    let d = (*a as f64) - (*b as f64);
+                    max_abs = max_abs.max(d.abs()); diff_sq += d * d; ref_sq += (*b as f64) * (*b as f64);
+                }
+                let rel_rms = (diff_sq / ref_sq.max(1e-30)).sqrt();
+                eprintln!("CUDA turbo gather vs masked: K={k_name}, V={v_name}, ctx={step0}..{rows}, max_abs={max_abs:.6e}, rel_rms={rel_rms:.6e}");
+                assert!(rel_rms < 0.02 && max_abs < 0.01, "CUDA gather diverges from masked attention for K={k_name}, V={v_name}: max_abs={max_abs}, rel_rms={rel_rms}");
+            }
         }
     }
 

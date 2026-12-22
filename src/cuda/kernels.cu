@@ -85,6 +85,17 @@ __device__ float block_sum(float v) {
 
 // ---- dequant: 8 values [8*sub, 8*sub+8) of a 256-element super-block ----
 
+// Max over the whole block; every thread gets the result. blockDim.x must be a multiple of 32.
+__device__ float block_max(float v) {
+    __shared__ float s[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_max(v);
+    __syncthreads();
+    if (lane == 0) s[w] = v;
+    __syncthreads();
+    return warp_max(lane < nw ? s[lane] : -3.0e38f);
+}
+
 template <int T> __device__ void deq8(const u8* b, int sub, float* o);
 
 template <> __device__ __forceinline__ void deq8<0>(const u8* b, int sub, float* o) {  // F32
@@ -495,6 +506,9 @@ __device__ __forceinline__ float ue4m3(u32 x) {
     u32 e = (x >> 3) & 15, m = x & 7;
     return x == 0x7F ? 0.0f : e ? __uint_as_float((e + 119) << 23 | m << 20) : (float)m * 0x1p-10f;
 }
+// E8M0 scale halved for the doubled E2M1 table (quant::mxfp4_scale): 2^(e - 128), with e 0 and 1 as the f32
+// subnormals 2^-128 and 2^-127.
+__device__ __forceinline__ float mxfp4_scale(u32 e) { return __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23); }
 // 8 bytes at 2-aligned p from the three 4-byte words that cover them, shifted when p is not 4-aligned (so the 2
 // bytes after p + 8 must be readable). No branch, so the loads of unrolled superblocks can be issued together.
 __device__ __forceinline__ uint2 ld8a2(const u8* p) {
@@ -818,6 +832,25 @@ template <> __device__ __forceinline__ void deq8<40>(const u8* b, int sub, float
     QI<40>::get(b, sub, lo, hi, d, m);
     for (int i = 0; i < 8; i++) o[i] = d * (float)(signed char)((i < 4 ? lo : hi) >> (8 * (i & 3)));
 }
+template <> struct QI<39> {  // MXFP4, 8 blocks of 17: an E8M0 scale, then 16 code bytes; byte 1 + j holds values j and 16 + j
+    static constexpr bool MIN = false;
+    __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        // Blocks start at any byte, so the codes are read bytewise.
+        const u8* p = b + 17 * (sub >> 2);
+        int r = (sub & 3) * 8;
+        d = mxfp4_scale(p[0]);
+        const u8* q = p + 1 + (r & 15);
+        u32 sh = r < 16 ? 0 : 4;
+        u32 a = (u32)q[0] | (u32)q[1] << 8 | (u32)q[2] << 16 | (u32)q[3] << 24;
+        u32 c = (u32)q[4] | (u32)q[5] << 8 | (u32)q[6] << 16 | (u32)q[7] << 24;
+        lo = lut16h(a, sh, FP4_T); hi = lut16h(c, sh, FP4_T);
+    }
+};
+template <> __device__ __forceinline__ void deq8<39>(const u8* b, int sub, float* o) {
+    int lo, hi; float d, m;
+    QI<39>::get(b, sub, lo, hi, d, m);
+    for (int i = 0; i < 8; i++) o[i] = d * (float)(signed char)((i < 4 ? lo : hi) >> (8 * (i & 3)));
+}
 template <> struct QI<20> {  // IQ4_NL, 8 blocks of 18 (2-byte aligned: ld16 only)
     static constexpr bool MIN = false;
     __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
@@ -1026,7 +1059,7 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
 }
 
 // A super-block read split in two for gemv_rows_q: load() issues the lane's loads only, dec() decodes the words
-// held. The default keeps QS<T>::get whole (dec does the loads); Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS split, so a warp's
+// held. The default keeps QS<T>::get whole (dec does the loads); Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS and MXFP4 split, so a warp's
 // NR rows of loads go out together. The decode is QI<T>::get's, bit for bit.
 template <int T> struct QR {
     static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (an unsplit Q6_K head: 1871 -> 2123 us)
@@ -1113,6 +1146,31 @@ template <> struct QR<23> {  // IQ4_XS: QI<23>::get's two 8-byte loads, the head
         lo = lut16h(w.x, sh, IQ4NL_T); hi = lut16h(w.y, sh, IQ4NL_T);
     }
 };
+// MXFP4: the scale byte and the lane's 8 code bytes as three aligned words, as Q6_K's ld8a2 (17-byte blocks start at
+// any byte). QI<39>::get reads the 8 bytewise. The decode is its, bit for bit.
+template <> struct QR<39> {
+    static constexpr bool SPLIT = true;
+    u32 l0, l1, l2, sh, e;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* b = p + 17 * (sub >> 2);
+        const u8* q = b + 1 + ((sub & 1) * 8);
+        // The word at a + 8 holds a byte the lane needs whenever off != 0, so the read stays in that word's 4 bytes.
+        size_t off = (size_t)q & 3;
+        const u8* a = q - off;
+        sh = (u32)off * 8;
+        e = b[0];
+        l0 = ldu32(a); l1 = ldu32(a + 4); l2 = ldu32(a + (off ? 8 : 4));
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float&) const {
+        u32 h = (sub & 2) ? 4 : 0;  // r = (sub & 3) * 8: the high nibbles for r >= 16
+        d = mxfp4_scale(e);
+        lo = lut16h(__funnelshift_r(l0, l1, sh), h, FP4_T); hi = lut16h(__funnelshift_r(l1, l2, sh), h, FP4_T);
+    }
+};
+
+// Whether gemv_ and moe_gemv take the multi-row path for rows of `cols` columns. MXFP4 only below 1024 columns: on the 9070 XT it took
+// moe_gemv 4096x768 from 45.9 to 39.1 us, but 768x4096 from 33.6 to 38.2 us and a 4096x3072 gemv from 411 to 335 GB/s.
+template <int T> __device__ __forceinline__ bool split_rows(int cols) { return QR<T>::SPLIT && (T != 39 || cols < 1024); }
 
 // gemv_row_q over NR rows of one warp at once (rows row, row + nw, ...; weights rowb bytes apart): every row's loads
 // of a super-block go out before any of them is used, so a warp keeps NR rows of reads in flight instead of one. A
@@ -1233,7 +1291,7 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
             for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
         }
 #define GEMVN_ROWS(T, SBB, P)                                                                                   \
-        if constexpr (QR<T>::SPLIT) {                                                                           \
+        if constexpr (QR<T>::SPLIT && T != 39) {  /* MXFP4: see split_rows; gemvn has no rows that short */         \
             size_t rb = ROWB(cols, SBB);                                                                        \
             if (nt == 2) GEMVN_ROWS_(T, SBB, P, 2) else if (nt == 3) GEMVN_ROWS_(T, SBB, P, 3) else if (nt == 4) GEMVN_ROWS_(T, SBB, P, 4) \
         }
@@ -1242,9 +1300,14 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 #endif
 
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
+#if STRATA_HIP
+#define ITYPES_EXTRA(X) X(39, mxfp4, 136)
+#else
+#define ITYPES_EXTRA(X)
+#endif
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
-    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144)
+    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144) ITYPES_EXTRA(X)
 #define QTYPES(X) FTYPES(X) ITYPES(X)
 
 #define DEF_DEQUANT(T, NAME, SBB)                                                                                 \
@@ -1370,7 +1433,7 @@ FTYPES(DEF_FGEMV)
         /* Called once with the global xq and once with the shared sx, never with a pointer chosen between them: */ \
         /* that would be a generic pointer, read with flat loads on HIP. */                                     \
         auto run = [&](const signed char* xs, const float* xd) {                                                \
-            if (STRATA_HIP ? QR<T>::SPLIT : T == 143) {  /* as moe_gemv: a warp's rows read together (PTQ1_0 on CUDA: 23.9 -> 25.0 tok/s) */ \
+            if (STRATA_HIP ? split_rows<T>(cols) : T == 143) {  /* as moe_gemv: a warp's rows read together (PTQ1_0 on CUDA: 23.9 -> 25.0 tok/s) */ \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
             }                                                                                                   \
@@ -1393,7 +1456,7 @@ FTYPES(DEF_FGEMV)
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
             /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K and IQ4_XS */ \
             /* too: their split reads came later and no expert matrix of either has been timed with one. */     \
-            if (STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) {                                             \
+            if (STRATA_HIP && split_rows<T>(cols) && T != 14 && T != 23) {                                         \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             }                                                                                                   \
@@ -2033,7 +2096,7 @@ __device__ __forceinline__ void mma_s8_16832_b(int* d, u32 a0, u32 a1, u32 a2, u
 }
 #endif  // __CUDA_ARCH__ >= 800
 // Weight types whose scale (and min) is constant over 32 weights: one 32-deep mma per scale.
-template <int T> __host__ __device__ constexpr bool scale32() { return T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23; }
+template <int T> __host__ __device__ constexpr bool scale32() { return T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 || T == 39; }
 // Volta (sm_70) has no cp.async (sm_80+). There the copy is a synchronous typed load/store by the same thread,
 // which is also why the "wait" sites need no thread barrier (see the audit at attn_decode_t / attn_prefill_t).
 // Zero fill: with `ok == false` the source is not read at all (cp.async's size operand 0 contract) and `dst`
@@ -2108,7 +2171,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 #define GEMMI_WMMA 0
 #endif
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A
-template <int T, int SBB, int BM, bool SM>
+template <int T, int SBB, int BM, bool SM, bool RP = false>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     // smem pitch in bytes: 64 int8 + 16 of padding, which keeps rows 16-byte aligned for the vector copies. The
@@ -2148,7 +2211,8 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     };
     // W: thread decodes the 16 weights (subs 2 wi, 2 wi + 1 of the step) of row wr_.
     int wr_ = tid >> 2, wi = tid & 3;
-    const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * ROWB(cols, SBB) : nullptr;
+    const size_t rp_stride = (size_t)(((cols + cols / 16 + cols / 128) + 15) & ~15);
+    const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * (RP ? rp_stride : ROWB(cols, SBB)) : nullptr;
     const bool v16 = ((size_t)tl.w & 15) == 0 && ROWB(cols, SBB) % 16 == 0;  // QI::get2's 16-byte loads
     float acc[2][4][4] = {};
 #if GEMMI_WMMA
@@ -2165,6 +2229,14 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         lo0 = hi0 = lo1 = hi1 = 0; wd0 = wm0 = 0.f;
         float d1, m1;
         if (wp) {
+            if constexpr (RP) {
+                // Repacked Q6_K row: cols int8, cols/16 int8 scales, cols/128 bytes of per-256 f16 d, padded to a
+                // 16-byte stride. The bytes are the QI<14>::get outputs; d*sc is the same product as unrepacked.
+                const u8* row = tl.w + (size_t)(n0 + wr_) * rp_stride;
+                const int4 q = *(const int4*)(row + kb * 64 + wi * 16);
+                lo0 = q.x; hi0 = q.y; lo1 = q.z; hi1 = q.w;
+                wd0 = ldh(row + cols + cols / 16 + 2 * (kb >> 2)) * (float)((const signed char*)(row + cols))[kb * 4 + wi];
+            } else {
             const u8* sbp = wp + (size_t)(kb >> 2) * SBB;
             int sub = (kb & 3) * 8 + 2 * wi;
             if constexpr (T == 12) {
@@ -2172,6 +2244,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
             }
             QI<T>::get(sbp, sub, lo0, hi0, wd0, wm0);
             QI<T>::get(sbp, sub + 1, lo1, hi1, d1, m1);
+            }
         }
     };
     auto stw = [&]() {
@@ -2678,6 +2751,40 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
         else gemmi_q<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);               \
     }
 ITYPES(DEF_GEMMI)
+
+// Dense Q6_K repack (STRATA_Q6K_REPACK=1): rows of int8 (the QI<14>::get bytes), cols/16 int8 scales and per-256
+// f16 d, padded to 16 bytes a row. gemmi_q6_k_r / gemmis_q6_k_r read this layout with the same fold as gemmi_q6_k.
+extern "C" __global__ void repack_q6k(const u8* w, int rows, int cols, u8* out) {
+    const size_t rb = (size_t)cols * 210 / 256;
+    const size_t stride = ((size_t)(cols + cols / 16 + cols / 128) + 15) & ~(size_t)15;
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const u8* b = w + (size_t)r * rb;
+    u8* o = out + (size_t)r * stride;
+    signed char* sc = (signed char*)(o + cols);
+    u16* dout = (u16*)(o + cols + cols / 16);
+    for (int e0 = threadIdx.x * 16; e0 < cols; e0 += blockDim.x * 16) {
+        const u8* sbp = b + (size_t)(e0 >> 8) * 210;
+        int sub = (e0 & 255) >> 3, l = (sub * 8) & 31, qt = ((sub * 8) & 127) >> 5;
+        int lo0, hi0, lo1, hi1; float d, m, d1, m1;
+        QI<14>::get(sbp, sub, lo0, hi0, d, m);
+        QI<14>::get(sbp, sub + 1, lo1, hi1, d1, m1);
+        *(int4*)(o + e0) = make_int4(lo0, hi0, lo1, hi1);
+        int n = (sub * 8) >> 7;
+        sc[e0 / 16] = (signed char)sbp[192 + 8 * n + (l >> 4) + 2 * qt];
+        if ((e0 & 255) == 0) dout[e0 >> 8] = (u16)ld16(sbp + 208);
+    }
+}
+#if GEMMI_WMMA
+extern "C" __global__ void __launch_bounds__(256, 2) gemmi_q6_k_r(const GemmTile* tiles, const u8* wd, int nd, const u8* x,
+        const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
+    gemmi_q<14, 210, 128, false, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);
+}
+extern "C" __global__ void __launch_bounds__(256) gemmis_q6_k_r(const GemmTile* tiles, const u8* wd, int nd, const u8* x,
+        const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
+    gemmi_q<14, 210, 128, true, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);
+}
+#endif
 #endif
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -3199,8 +3306,14 @@ extern "C" __global__ void l2_norm(float* x, int n, int per, int stride, float e
 
 // grid = tokens (each rotates its per heads), block = n_rot / 2. NEOX pairs (i, i + n_rot/2), only lo <= i < hi (M-RoPE
 // rotates each section of pairs by its own position). Token t sits at position step[0] + t.
-extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, const int* step, float base, int lo, int hi) {
+extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, const int* step, float base, int lo, int hi,
+                                     unsigned nt, unsigned ny, unsigned nx, unsigned period, unsigned mask) {
     int pos = step[0] + blockIdx.x;
+    if (period) {
+        unsigned j = threadIdx.x % period, axis = j % 3;
+        if (j / 3 >= (axis == 0 ? nt : axis == 1 ? ny : nx)) axis = 3;
+        pos = step[2 * axis] + (((mask >> axis) & 1) ? blockIdx.x : 0);
+    }
     int i = threadIdx.x, half = n_rot / 2;
     if (i < lo || i >= hi) return;
     double theta = (double)pos * pow((double)base, -2.0 * i / n_rot);  // f64 is slow: once per token, not per head
@@ -3211,6 +3324,179 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
         h[i] = a * c - b * s;
         h[i + half] = a * s + b * c;
     }
+}
+
+#if !STRATA_HIP
+// Nano's four index heads share each 128-wide key. One warp scores a
+// query/key pair. Only the causal prefix is consumed by nemo_select.
+extern "C" __global__ void nemo_scores(const float* q, const float* w, const float* k,
+                                        unsigned* scores, int nt, int nk, float scale) {
+    int t = blockIdx.y, j = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (j > nk - nt + t) return;
+    float sum = 0;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float s = 0;
+        #pragma unroll
+        for (int i = lane; i < 128; i += 32) s += q[(t*4+h)*128+i] * k[j*128+i];
+        sum += fmaxf(0.0f, warp_sum(s)) * w[t*4+h] * scale;
+    }
+    unsigned u = __float_as_uint(sum);
+    if (!lane) scores[t*nk+j] = u ^ (u >> 31 ? 0xffffffffu : 0x80000000u);
+}
+
+// One block per query. Find the 2048th greatest score by descending bytes.
+// Emit in position order, admitting earlier positions first on threshold ties.
+extern "C" __global__ void nemo_select(const unsigned* scores, unsigned* ids, int nt, int nk) {
+    int t = blockIdx.x, i = threadIdx.x, n = nk - nt + t + 1;
+    ids += t * 2048;
+    if (n <= 2048) {
+        for (int j = i; j < n; j += 256) ids[j] = j;
+        return;
+    }
+    scores += t * nk;
+    __shared__ unsigned hist[256], ties[256], threshold, rank;
+    if (i == 0) { threshold = 0; rank = 2048; }
+    __syncthreads();
+    unsigned mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[i] = 0;
+        __syncthreads();
+        for (int j = i; j < n; j += 256) {
+            unsigned v = scores[j];
+            if ((v & mask) == threshold) atomicAdd(&hist[(v >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (i == 0) {
+            unsigned r = rank;
+            for (int b = 255; b >= 0; --b) {
+                if (r <= hist[b]) { threshold |= (unsigned)b << shift; rank = r; break; }
+                r -= hist[b];
+            }
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    int begin = n*i/256, end = n*(i+1)/256;
+    unsigned gt = 0, eq = 0;
+    for (int j = begin; j < end; ++j) {
+        gt += scores[j] > threshold;
+        eq += scores[j] == threshold;
+    }
+    hist[i] = gt; ties[i] = eq;
+    __syncthreads();
+    if (i == 0) {
+        unsigned at = 0, left = rank;
+        for (int b = 0; b < 256; ++b) {
+            unsigned take = min(left, ties[b]), count = hist[b] + take;
+            hist[b] = at; ties[b] = take;
+            at += count; left -= take;
+        }
+    }
+    __syncthreads();
+    unsigned pos = hist[i], left = ties[i];
+    for (int j = begin; j < end; ++j) {
+        unsigned v = scores[j];
+        if (v > threshold || (v == threshold && left)) {
+            ids[pos++] = j;
+            if (v == threshold) --left;
+        }
+    }
+}
+
+extern "C" __global__ void nemo_attend(const float* q, const float* k, const float* v,
+    const unsigned* ids, float* out, int p0, int nh, float scale) {
+    int t = blockIdx.y, at = (t*nh + blockIdx.x)*256, i = threadIdx.x;
+    int n = min(p0 + t + 1, 2048);
+    __shared__ float sc[2048];
+    __shared__ unsigned sel[2048];
+    for (int j = i; j < n; j += 256) sel[j] = ids[t*2048+j];
+    __syncthreads();
+    for (int j = i/32; j < n; j += 8) {
+        float s = 0;
+        #pragma unroll
+        for (int d = i%32; d < 256; d += 32) s += q[at+d] * k[sel[j]*256+d];
+        s = warp_sum(s);
+        if (i%32 == 0) sc[j] = s * scale;
+    }
+    __syncthreads();
+    float mx = -3.4e38f;
+    for (int j = i; j < n; j += 256) mx = fmaxf(mx, sc[j]);
+    mx = block_max(mx);
+    float z = 0;
+    for (int j = i; j < n; j += 256) { sc[j] = expf(sc[j]-mx); z += sc[j]; }
+    z = block_sum(z);
+    __syncthreads();
+    float acc = 0;
+    #pragma unroll 8
+    for (int j = 0; j < n; ++j) acc += sc[j] * v[sel[j]*256+i];
+    out[at+i] = acc/z;
+}
+#endif
+
+// Q and the three keys use sqrt(sum(x*x) + eps), unlike conv_silu's floor.
+extern "C" __global__ void nemo_l2(float* mixed, int ch) {
+    float* p = mixed + (size_t)blockIdx.y * ch + 128 * blockIdx.x + threadIdx.x;
+    float x = *p;
+    *p = x / sqrtf(block_sum(x * x) + 1e-6f);
+}
+
+// Eight lanes own a 128-element state row across the entire sequence.
+// Only the first update decays the state. Read after the third update.
+extern "C" __global__ void nemo_scan(const float* mixed, const float* al, const float* be, const float* gt,
+    const float* dtb, const float* a, float* state, float* out, int h, int dv, int nt, int ch,
+    float scale, float dmin, int clamp_decay) {
+    int lane = threadIdx.x % 8;
+    int row = blockIdx.x * 4 + threadIdx.x / 8;
+    int head = row / dv;
+    float s[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) s[i] = state[row * 128 + lane + 8*i];
+    for (int t = 0; t < nt; ++t) {
+        const float* x = mixed + (size_t)t * ch;
+        float g = softplus(al[t*h + head] + dtb[head]) * a[head];
+        float decay = expf(clamp_decay ? fminf(0.0f, fmaxf(dmin, g)) : g);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) s[i] *= decay;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float* k = x + ((j == 3 ? 0 : j+1) * h + head) * 128 + lane;
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) dot += s[i] * k[8*i];
+            #pragma unroll
+            for (int m = 1; m < 8; m *= 2) dot += __shfl_xor_sync(0xffffffff, dot, m, 8);
+            if (j < 3) {
+                float v = x[4*h*128 + j*h*dv + row];
+                float delta = (v - dot) * sigmoid(be[(3*t+j)*h + head]);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) s[i] += delta * k[8*i];
+            } else if (lane == 0) {
+                int at = t*h*dv + row;
+                out[at] = dot * scale * silu(gt[at]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) state[row * 128 + lane + 8*i] = s[i];
+}
+
+extern "C" __global__ void nemo_norm(float* out, const float* norm, int h, int dv, float eps) {
+    int i = blockIdx.x * dv + threadIdx.x;
+    int at = blockIdx.y * h * dv + i;
+    float x = threadIdx.x < dv ? out[at] : 0.0f;
+    float ms = block_sum(x*x) / dv;
+    if (threadIdx.x < dv) out[at] = x / sqrtf(ms + eps) * norm[i];
+}
+
+// NemoChonk's shared and routed experts. Keep the intermediate on the device.
+extern "C" __global__ void nemo_relu_sqr(float* x, int n, float lim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    if (lim > 0.0f) v = lim * tanhf(v / lim);
+    v = fmaxf(v, 0.0f);
+    x[i] = v * v;
 }
 
 extern "C" __global__ void add(float* x, const float* y, int n) {
@@ -3229,6 +3515,16 @@ extern "C" __global__ void swiglu_clamp(float* g, const float* u, int n, float l
     if (i < n) g[i] = silu(fminf(g[i], lim)) * fminf(fmaxf(u[i], -lim), lim);
 }
 
+#if !STRATA_HIP && defined(STRATA_DS_PREFILL_CHAIN)
+// Swap token and output-group axes, preserving every payload bit.
+extern "C" __global__ void ds_transpose(const u32* x, u32* y, int outer, int inner, int width) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= outer * inner * width) return;
+    int row = i / width;
+    y[i] = x[((row % outer) * inner + row / outer) * width + i % width];
+}
+#endif
+
 // DeepSeek-V4.1 query/output rows for `mla_attn`: row r of x (hd floats, xs apart) times `scale` into row r of y
 // (ow floats, ys apart), its last n_rot dims rotated in adjacent pairs by cs (cos, sin of each pair; `inverse`
 // de-ropes), dims hd..ow zero but dim sink + r % nh, which is 1 (sink 0: no sink dims).
@@ -3243,6 +3539,20 @@ extern "C" __global__ void ds_rope(const float* x, int xs, float* y, int ys, int
     else if (j < off) v = xr[j] * scale;
     else {
         int p = (j - off) / 2;
+#if !STRATA_HIP && defined(STRATA_DS_PREFILL_CHAIN)
+        // Prefill uses host Rope::cs per token. Match the separate CPU products
+        // and add/subtract before scaling. Decode keeps its original expression.
+        if (rows > nh) {
+            const float* pair = cs + (r / nh) * n_rot + 2 * p;
+            float a = xr[off + 2 * p], b = xr[off + 2 * p + 1];
+            float sign = inverse ? -1.f : 1.f;
+            float val = (j - off) % 2 == 0
+                ? __fsub_rn(__fmul_rn(a, pair[0]), __fmul_rn(__fmul_rn(sign, b), pair[1]))
+                : __fadd_rn(__fmul_rn(__fmul_rn(a, pair[1]), sign), __fmul_rn(b, pair[0]));
+            y[(size_t)r * ys + j] = __fmul_rn(val, scale);
+            return;
+        }
+#endif
         float c = cs[2 * p], s = inverse ? -cs[2 * p + 1] : cs[2 * p + 1], a = xr[off + 2 * p], b = xr[off + 2 * p + 1];
         v = ((j - off) % 2 == 0 ? a * c - b * s : a * s + b * c) * scale;
     }
@@ -3309,17 +3619,6 @@ extern "C" __global__ void softcap(float* x, int n, float cap) {
 }
 
 // ---- Inkling 2's decode token on the device (inkling2::device); the host math is in src/inkling2/forward.rs ----
-
-// Max over the whole block; every thread gets the result. blockDim.x must be a multiple of 32.
-__device__ float block_max(float v) {
-    __shared__ float s[32];
-    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    v = warp_max(v);
-    __syncthreads();
-    if (lane == 0) s[w] = v;
-    __syncthreads();
-    return warp_max(lane < nw ? s[lane] : -3.0e38f);
-}
 
 // Depth mix, one block of 256 per (query row, token): softmax-weighted sum of the RMS-normed states (the nb blocks
 // of shape [nb][nt][n], then cur [nt][n]; at most 5), scored by state . query / sqrt(n).
@@ -8701,8 +9000,8 @@ DEF_FA(64) DEF_FA(128) DEF_FA(256)
 // in depth instead of sweeping the tile range. The structure is attn_decode_t's sel consumption (cell-list loads
 // through ldkv, per-lane slices, warp-summed scores, online softmax in chunks of C cells) with attn_prefill_t's
 // geometry: each block is one KV head, all G = nh / nkv query heads of it. hd = 256 (PER = 8: 32 lanes x 8 dims).
-// K/V are dequantized by ldkv exactly as attn_decode_t does (q8 or f16; the rotated turbo layouts would need Q and
-// the output rotated, and the HIP backend does not offer them).
+// K/V are dequantized by ldkv exactly as attn_decode_t does; turbo modes rotate Q once into shared memory before
+// the dot products and inverse-rotate the merged output once before the gate, as attn_decode_t's epilogue does.
 template <int G>
 __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16* kc, const u16* vc, const float* qg,
                                                       float* out, const int* step, int nh, int nkv, float scale,
@@ -8723,6 +9022,20 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
     for (int i = tid; i < G * hd; i += 128) sq[i] = q[(size_t)qi * nh * hd + kvh * G * hd + i];
     if (tid < G) { sm[tid] = -INFINITY; sl[tid] = 0.0f; }
     __syncthreads();
+#if TURBO(K_MODE)
+    // Rotate Q into the stored K domain once, as attn_decode_t does: warp 0 walks every head and 128-value group.
+    if (w == 0) {
+        for (int i = 0; i < G; i++) {
+            for (int gg = 0; gg < hd / 128; gg++) {
+                int base = i * hd + gg * 128 + 4 * lane;
+                float4 v = make_float4(sq[base], sq[base+1], sq[base+2], sq[base+3]);
+                tq_wht4(v, lane, false);
+                sq[base]=v.x; sq[base+1]=v.y; sq[base+2]=v.z; sq[base+3]=v.w;
+            }
+        }
+    }
+    __syncthreads();
+#endif
     float acc[G][PER];
     for (int i = 0; i < G; i++)
         for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
@@ -8785,11 +9098,31 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
         for (int d = 0; d < PER; d++) sacc[w * hd + lane * PER + d] = acc[i][d];
         __syncthreads();
         float inv = sl[i] > 0.0f ? 1.0f / sl[i] : 0.0f;
+#if TURBO(V_MODE)
+        // Inverse-rotate the merged output once per 128-value group before the gate, as attn_decode_t's epilogue does.
+        for (int x = tid; x < hd; x += 128)
+            sq[x] = (sacc[x] + sacc[hd + x] + sacc[2 * hd + x] + sacc[3 * hd + x]) * inv;
+        __syncthreads();
+        if (w == 0) {
+            for (int gg = 0; gg < hd / 128; gg++) {
+                int base = gg * 128 + 4 * lane;
+                float4 v = make_float4(sq[base], sq[base+1], sq[base+2], sq[base+3]);
+                tq_wht4(v, lane, true);
+                sq[base]=v.x; sq[base+1]=v.y; sq[base+2]=v.z; sq[base+3]=v.w;
+            }
+        }
+        __syncthreads();
+        for (int x = tid; x < hd; x += 128) {
+            float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + i) * 2 * hd + hd + x]) : 1.0f;
+            out[(size_t)qi * nh * hd + (kvh * G + i) * hd + x] = sq[x] * gate;
+        }
+#else
         for (int x = tid; x < hd; x += 128) {
             float o = sacc[x] + sacc[hd + x] + sacc[2 * hd + x] + sacc[3 * hd + x];
             float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + i) * 2 * hd + hd + x]) : 1.0f;
             out[(size_t)qi * nh * hd + (kvh * G + i) * hd + x] = o * inv * gate;
         }
+#endif
         __syncthreads();
     }
 }
@@ -8809,6 +9142,176 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
     }
 }
 
+#if STRATA_HIP
+// A pair of signed q8 bytes (low byte first, the cache's even-then-odd order) times one block scale, as two f16
+// values: q * d rounded once to f16, which is ldkv's M == 1 result.
+__device__ __forceinline__ u32 q8_h2(u32 x, float s) {
+    return (u32)f2h((float)(signed char)(x & 0xffu) * s) | ((u32)f2h((float)(signed char)((x >> 8) & 0xffu) * s) << 16);
+}
+// `attn_prefill_gather` on the WMMA matrix cores (HIP gfx12, opt-in with STRATA_QSA_GATHER_WMMA=1; the design of hipfire's
+// indexed_attention_gathered_wmma_f16_gfx1201, Apache-2.0). f16 or q8 K and V caches (K_MODE/V_MODE 0/1, any mix), hd
+// 256, G = nh / nkv <= 16 only; the launcher keeps everything else on the scalar kernel. Same grid (T, nkv), block 128
+// (4 waves). The G query heads are the 16 rows of the WMMA M side (zero rows past G). Per tile of TK = 64 selected cells:
+//   S: wave w takes cells 16 w .. +16: S[head][cell] = Q K^T, Q as f16 fragments in registers, K rows straight from the
+//      cache (one lane a cell; a q8 row dequantized to f16 fragments in registers before the WMMA), 16 WMMA over hd;
+//      scaled and written to shared memory (-inf past the list's end).
+//   softmax: 8 lanes a head, fp32 online softmax (running max and sum in registers); P goes to shared memory as f16.
+//   O += P V: the tile's V rows are staged through shared memory ([cell][hd + 8]) as f16 (a q8 row dequantized while
+//      staged) and read as the transposed B operand; wave w owns dims 64 w .. +64 (4 accumulator tiles). Products are
+//      f16, sums f32; the sum of the weights is f32.
+extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather_wmma(const float* q, const u16* kc, const u16* vc,
+                                                                          const float* qg, float* out, const int* step, int T,
+                                                                          int nh, int nkv, float scale, const int* sel, int sst) {
+#if GEMM_WMMA && K_MODE <= 1 && V_MODE <= 1
+    constexpr int hd = 256, TK = 64, VS = hd + 8, PP = TK + 8, SS = TK + 1;
+    constexpr int KB = hd + hd / 16;            // bytes of a q8 cache row (256 int8 + eight f16 block scales)
+    __shared__ __align__(16) u16 vs[TK * VS];   // the tile's V rows
+    __shared__ __align__(16) u16 ps[16 * PP];   // P, 16 heads x TK cells, f16
+    __shared__ float ss[16 * SS];               // scaled scores
+    __shared__ float al[16], sl[16];            // rescale of the tile, final sums
+    const float ninf = __int_as_float(0xff800000);
+    const int qi = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15;
+    const int w0 = STRATA_WMMA_K0(lane), G = nh / nkv;
+    const int* s = sel + (size_t)qi * sst;
+    int n = s[0];
+    const bool dense = n < 0;
+    if (dense) n = step[0] + qi + 1;
+    strata_hip::strata_hk qa[16];
+    {
+        const float* qp = q + (size_t)qi * nh * hd + (size_t)(kvh * G + l16) * hd + w0;
+#pragma unroll
+        for (int k = 0; k < 16; k++)
+#pragma unroll
+            for (int e = 0; e < STRATA_WMMA_K; e++) qa[k][e] = (_Float16)(l16 < G ? qp[16 * k + e] : 0.0f);
+    }
+    strata_hip::strata_f8 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[j][i] = 0.0f;
+    const int h = tid >> 3, sub = tid & 7;
+    float m = ninf, l = 0.0f;
+    for (int c0 = 0; c0 < n; c0 += TK) {
+        __syncthreads();
+        if constexpr (V_MODE == 0) {
+            for (int i = tid; i < TK * 32; i += 128) {
+                const int r = i >> 5, c = i & 31, t = c0 + r;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (t < n) v = *(const uint4*)(vc + ((size_t)(dense ? t : s[1 + t]) * nkv + kvh) * hd + 8 * c);
+                *(uint4*)(vs + r * VS + 8 * c) = v;
+            }
+        } else {
+            // Two threads a q8 row, four 32-value blocks each: read the block's bytes and scale, write the f16 values.
+            const int r = tid >> 1, b0 = (tid & 1) * (hd / 64), t = c0 + r;
+            const u16* dst = vs + r * VS + 32 * b0;
+            if (t < n) {
+                const unsigned char* row = (const unsigned char*)(vc + ((size_t)(dense ? t : s[1 + t]) * nkv + kvh) * (KB / 2));
+#pragma unroll
+                for (int b = 0; b < hd / 64; b++) {
+                    const float sc = h2f(*(const u16*)(row + hd + 2 * (b0 + b)));
+                    const unsigned char* src = row + 32 * (b0 + b);
+                    u32* out = (u32*)(dst + 32 * b);
+#pragma unroll
+                    for (int u = 0; u < 4; u++) {
+                        // 8-byte loads: a q8 row is 136 B, so a row starts 8- but not 16-byte aligned.
+                        const uint2 x = *(const uint2*)(src + 8 * u);
+                        out[4 * u] = q8_h2(x.x, sc);
+                        out[4 * u + 1] = q8_h2(x.x >> 16, sc);
+                        out[4 * u + 2] = q8_h2(x.y, sc);
+                        out[4 * u + 3] = q8_h2(x.y >> 16, sc);
+                    }
+                }
+            } else {
+                for (int u = 0; u < 32 * hd / 64 / 8; u++) *(uint4*)(dst + 8 * u) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        {
+            const int t = c0 + 16 * w + l16;
+            const bool ok = t < n;
+            const size_t row = (size_t)(ok ? (dense ? t : s[1 + t]) : 0) * nkv + kvh;
+            if constexpr (K_MODE == 0) {
+                const u16* kr = kc + row * hd + w0;
+                strata_hip::strata_f8 c;
+#pragma unroll
+                for (int i = 0; i < 8; i++) c[i] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 16; k++) c = strata_hip::strata_wmma(qa[k], strata_hip::strata_ld_wmma(kr + 16 * k), c);
+#pragma unroll
+                for (int i = 0; i < 8; i++) ss[STRATA_WMMA_ROW(lane, i) * SS + 16 * w + l16] = ok ? c[i] * scale : ninf;
+            } else {
+                // A q8 K row: the f16 fragments are dequantized from the row's 128 bytes + 8 scales into registers.
+                const unsigned char* row8 = (const unsigned char*)(kc + row * (KB / 2));
+                strata_hip::strata_f8 c;
+#pragma unroll
+                for (int i = 0; i < 8; i++) c[i] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 16; k++) {
+                    // The fragment's STRATA_WMMA_K dims start at 16 k + w0 (8- or 16-aligned), inside one 32-value block.
+                    const int d0 = 16 * k + w0;
+                    const float sc = h2f(*(const u16*)(row8 + hd + 2 * (d0 >> 5)));
+                    unsigned w4[STRATA_WMMA_K / 4];
+#pragma unroll
+                    for (int i = 0; i < STRATA_WMMA_K / 4; i++) w4[i] = *(const unsigned*)(row8 + d0 + 4 * i);
+                    strata_hip::strata_hk kb;
+#pragma unroll
+                    for (int i = 0; i < STRATA_WMMA_K / 4; i++)
+#pragma unroll
+                        for (int b = 0; b < 4; b++)
+                            kb[4 * i + b] = (_Float16)((float)(signed char)((w4[i] >> (8 * b)) & 0xffu) * sc);
+                    c = strata_hip::strata_wmma(qa[k], kb, c);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; i++) ss[STRATA_WMMA_ROW(lane, i) * SS + 16 * w + l16] = ok ? c[i] * scale : ninf;
+            }
+        }
+        __syncthreads();
+        {
+            float x[8], mx = ninf;
+#pragma unroll
+            for (int j = 0; j < 8; j++) { x[j] = ss[h * SS + sub * 8 + j]; mx = fmaxf(mx, x[j]); }
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            const float mn = fmaxf(m, mx), a = m == ninf ? 0.0f : expf(m - mn);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) { float p = expf(x[j] - mn); sum += p; ps[h * PP + sub * 8 + j] = f2h(p); }
+            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+            l = l * a + sum;
+            m = mn;
+            if (sub == 0) al[h] = a;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float a = al[STRATA_WMMA_ROW(lane, i)];
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j][i] *= a;
+        }
+#pragma unroll
+        for (int k0 = 0; k0 < TK; k0 += 16) {
+            const strata_hip::strata_hk pa = strata_hip::strata_ld_wmma(ps + l16 * PP + k0 + w0);
+            const u16* vb = vs + (k0 + w0) * VS + w * 64 + l16;
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j] = strata_hip::strata_wmma(pa, strata_hip::strata_ld_wmma_t(vb + 16 * j, VS), acc[j]);
+        }
+    }
+    if (sub == 0) sl[h] = l;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int r = STRATA_WMMA_ROW(lane, i);
+        if (r >= G) continue;
+        const float inv = sl[r] > 0.0f ? 1.0f / sl[r] : 0.0f;
+        const size_t hh = (size_t)qi * nh + kvh * G + r;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int d = w * 64 + 16 * j + l16;
+            const float gate = qg ? sigmoid(qg[hh * 2 * hd + hd + d]) : 1.0f;
+            out[hh * hd + d] = acc[j][i] * inv * gate;
+        }
+    }
+#endif
+}
+#endif
 
 // ---- QSA sparse attention indexer (qwen4exp, see Model::qsa) ----
 // Raw indexer keys (128 dims) are pooled per block of 4 positions: mean, rms norm, NEOX rope at the block's first
@@ -9132,3 +9635,259 @@ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* s
     }
     __threadfence_system();
 }
+
+#if STRATA_HIP
+// ---- NemoChonk: the HIP port of the Vulkan shaders src/vulkan/shaders/nemo_*.comp and relu_sqr.comp ----
+// Same inputs and math as the shaders: warp_sum/warp_max are the shader's subgroupShuffleXor sums, block_sum/block_max
+// the workgroup reductions, nemo_r16 the f16 round of nemo_kv.comp. HIP only: the Vulkan path keeps its shaders.
+
+// x = relu(lim * tanh(x / lim))^2 (lim <= 0: no clamp).
+extern "C" __global__ void relu_sqr(float* x, int n, float lim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    if (lim > 0.0f) v = lim * tanhf(v / lim);
+    v = fmaxf(v, 0.0f);
+    x[i] = v * v;
+}
+
+// NemoChonk block input, one token: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
+// x[s * n ..]. One workgroup, 256 threads.
+extern "C" __global__ void nemo_read(const float* x, const float* w, const float* norm, float* o, int n, float eps) {
+    float w0 = w[0], w1 = w[1], w2 = w[2];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += 256) { float v = w0 * x[i] + w1 * x[n + i] + w2 * x[2 * n + i]; s += v * v; }
+    float inv = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += 256) { float v = w0 * x[i] + w1 * x[n + i] + w2 * x[2 * n + i]; o[i] = v * inv * norm[i]; }
+}
+
+// NemoChonk block output, one token: x'[o] = sum_i mix[o * 3 + i] x[i] + wr[o] u, per element, on the three streams in place.
+extern "C" __global__ void nemo_write(float* x, const float* mix, const float* wr, const float* u, int n) {
+    int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    float old0 = x[e], old1 = x[n + e], old2 = x[2 * n + e], uu = u[e];
+    for (int o = 0; o < 3; o++) {
+        float m = mix[o * 3] * old0 + mix[o * 3 + 1] * old1 + mix[o * 3 + 2] * old2;
+        x[o * n + e] = m + wr[o] * uu;
+    }
+}
+
+// x rounded to the nearest f16 value, ties to even (the shader's r16).
+__device__ __forceinline__ float nemo_r16(float x) {
+    unsigned u = __float_as_uint(x), sign = u & 0x80000000u, a = u & 0x7fffffffu;
+    if (a >= 0x7f800000u) return x;
+    if (a >= 0x477ff000u) return __uint_as_float(sign | 0x7f800000u);
+    if (a < 0x38800000u) return rintf(x * 16777216.0f) * 5.9604645e-8f;
+    return __uint_as_float(sign | ((a + 0x0fffu + ((a >> 13) & 1u)) & 0xffffe000u));
+}
+
+// NemoChonk attention layer, one token: row `pos` of the K, V and indexer-key caches. K and V are rounded to f16 and
+// stored as f32; the indexer key goes through a layer norm with weight and bias first, then the same rounding.
+extern "C" __global__ void nemo_kv(const float* k, const float* v, const float* ik, const float* nw, const float* nb,
+                                   float* kc, float* vc, float* ic, int pos, int hd, int id, float eps) {
+    int t = threadIdx.x;
+    for (int i = t; i < hd; i += 256) { kc[(size_t)pos * hd + i] = nemo_r16(k[i]); vc[(size_t)pos * hd + i] = nemo_r16(v[i]); }
+    float x = t < id ? ik[t] : 0.0f;
+    float mean = block_sum(x) / (float)id;
+    float d = t < id ? x - mean : 0.0f;
+    float inv = 1.0f / sqrtf(block_sum(d * d) / (float)id + eps);
+    if (t < id) ic[(size_t)pos * id + t] = nemo_r16(d * inv * nw[t] + nb[t]);
+}
+
+// NemoChonk attention, one token: block = query head. One K/V head, no positions, softmax over the n cached keys
+// (n <= 2048). q [nh * hd], caches [n * hd] (f16-rounded f32), o [nh * hd].
+extern "C" __global__ void nemo_attn(const float* q, const float* kc, const float* vc, float* o, int n, int hd, float scale) {
+    __shared__ float sc[2048];
+    int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5, nw = blockDim.x >> 5;
+    const float* qh = q + (size_t)h * hd;
+    // Scores: a warp takes every nw-th key, its lanes the head's elements.
+    for (int j = warp; j < n; j += nw) {
+        float s = 0.0f;
+        for (int e = lane; e < hd; e += 32) s += qh[e] * kc[(size_t)j * hd + e];
+        s = warp_sum(s);
+        if (lane == 0) sc[j] = s * scale;
+    }
+    __syncthreads();
+    float m = -3.0e38f;
+    for (int j = t; j < n; j += 256) m = fmaxf(m, sc[j]);
+    m = block_max(m);
+    float z = 0.0f;
+    for (int j = t; j < n; j += 256) { float e = expf(sc[j] - m); sc[j] = e; z += e; }
+    z = block_sum(z);
+    __syncthreads();
+    if (t < hd) {
+        float acc = 0.0f;
+        for (int j = 0; j < n; j++) acc += (sc[j] / z) * vc[(size_t)j * hd + t];
+        o[(size_t)h * hd + t] = acc;
+    }
+}
+
+// NemoChonk attention, a chunk of queries: block (query head h, token t) attends keys 0 .. p0 + t (n = p0 + t + 1,
+// plain causal attention over all preceding keys). q [(t * nh + h) * hd], caches [n * hd], o [(t * nh + h) * hd].
+// n <= 2048, hd <= 256.
+extern "C" __global__ void nemo_attn_chunk(const float* q, const float* kc, const float* vc, float* o,
+                                           int p0, int nh, int hd, float scale) {
+    __shared__ float sc[2048];
+    int h = blockIdx.x, t = blockIdx.y, n = p0 + t + 1, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    size_t qa = ((size_t)t * nh + h) * hd;
+    const float* qh = q + qa;
+    for (int j = warp; j < n; j += nw) {
+        float s = 0.0f;
+        for (int e = lane; e < hd; e += 32) s += qh[e] * kc[(size_t)j * hd + e];
+        s = warp_sum(s);
+        if (lane == 0) sc[j] = s * scale;
+    }
+    __syncthreads();
+    float m = -3.0e38f;
+    for (int j = tid; j < n; j += 256) m = fmaxf(m, sc[j]);
+    m = block_max(m);
+    float z = 0.0f;
+    for (int j = tid; j < n; j += 256) { float e = expf(sc[j] - m); sc[j] = e; z += e; }
+    z = block_sum(z);
+    __syncthreads();
+    for (int j = tid; j < n; j += 256) sc[j] = sc[j] / z;
+    __syncthreads();
+    for (int d = tid; d < hd; d += 256) {
+        float acc = 0.0f;
+        for (int j = 0; j < n; j++) acc += sc[j] * vc[(size_t)j * hd + d];
+        o[qa + d] = acc;
+    }
+}
+
+// Sum over the 8 lanes of a sub-group: the shader's lsum (xor 1, 2, 4 in order, each on the running value).
+__device__ __forceinline__ float nemo_lsum8(float v) {
+    v += xor_lanes<1>(v);
+    v += xor_lanes<2>(v);
+    v += xor_lanes<4>(v);
+    return v;
+}
+
+// NemoChonk recurrent layer, one token: gates, r Householder updates of the delta-net state, the read, the output
+// gate and the per-head RMS norm. Block = one head, 64 threads; thread j = state row j of that head (dk floats).
+// `mixed` is the conv output of one token: q [h * dk], k [r * h * dk] (update-major), v [r * h * dv]. q and k are
+// l2-normalized here (x / sqrt(sum x^2 + 1e-6)). The decay is applied before the first update only.
+extern "C" __global__ void nemo_gdp(const float* mixed, const float* al, const float* be, const float* gt, const float* dtb,
+                                    const float* a, const float* norm, float* state, float* o,
+                                    int h, int dk, int dv, int r, float scale, float eps, float dmin, int has_min) {
+    __shared__ float qs[128];
+    __shared__ float ks[3][128];
+    int hd = blockIdx.x, j = threadIdx.x;
+    for (int v = 0; v <= r; v++) {
+        float s = 0.0f;
+        int base = v == 0 ? hd * dk : h * dk + (v - 1) * h * dk + hd * dk;
+        for (int i = j; i < dk; i += 64) { float x = mixed[base + i]; s += x * x; }
+        float inv = 1.0f / sqrtf(block_sum(s) + 1e-6f);
+        for (int i = j; i < dk; i += 64) {
+            float x = mixed[base + i] * inv;
+            if (v == 0) qs[i] = x; else ks[v - 1][i] = x;
+        }
+    }
+    __syncthreads();
+    float g = softplus(al[hd] + dtb[hd]) * a[hd];
+    if (has_min) g = fminf(fmaxf(g, dmin), 0.0f);
+    float e = expf(g);
+    // dv < 64: threads j >= dv own no state row; they only join the block sums with zero.
+    bool on = j < dv;
+    size_t row = ((size_t)hd * dv + (on ? j : 0)) * dk;
+    float st[128];
+    if (on) for (int i = 0; i < dk; i++) st[i] = state[row + i] * e;
+    for (int step = 0; step < r && on; step++) {
+        float d = 0.0f;
+        for (int i = 0; i < dk; i++) d += st[i] * ks[step][i];
+        float vv = mixed[h * dk * (1 + r) + step * h * dv + hd * dv + j];
+        float delta = (vv - d) * sigmoid(be[step * h + hd]);
+        for (int i = 0; i < dk; i++) st[i] += delta * ks[step][i];
+    }
+    float res = 0.0f;
+    if (on) for (int i = 0; i < dk; i++) { res += st[i] * qs[i]; state[row + i] = st[i]; }
+    res *= scale;
+    // Gate first, then the RMS norm over the head's value width and its weight.
+    if (on) res *= silu(gt[hd * dv + j]);
+    float ms = block_sum(res * res) / (float)dv;
+    if (on) o[hd * dv + j] = res * (1.0f / sqrtf(ms + eps)) * norm[hd * dv + j];
+}
+
+// NemoChonk recurrent layer, a chunk of nt tokens, step 1: the causal conv (4 taps) and SiLU over [3 state rows, the
+// chunk's rows], then the l2 norm of the first `nn` groups of 128 channels (q, then the r updates of k), as nemo_gdp
+// does for one token: x / sqrt(sum x^2 + 1e-6). qkv and y are [nt][ch]; st is [3][ch], oldest row first.
+// mode 0: y = conv(qkv), grid (ceil(ch/128), nt); mode 1: st = last 3 input rows, grid (ceil(ch/128), 1).
+extern "C" __global__ void nemo_conv_chunk(const float* qkv, float* st, const float* w, float* y,
+                                           int ch, int nt, int nn, int mode) {
+    int c = blockIdx.x * 128 + threadIdx.x;
+    if (mode == 1) {
+        if (c >= ch) return;
+        float a = (nt + 0 < 3) ? st[(nt + 0) * ch + c] : qkv[(size_t)(nt + 0 - 3) * ch + c];
+        float b = (nt + 1 < 3) ? st[(nt + 1) * ch + c] : qkv[(size_t)(nt + 1 - 3) * ch + c];
+        float d = (nt + 2 < 3) ? st[(nt + 2) * ch + c] : qkv[(size_t)(nt + 2 - 3) * ch + c];
+        st[c] = a; st[ch + c] = b; st[2 * ch + c] = d;
+        return;
+    }
+    int t = blockIdx.y;
+    float v = 0.0f;
+    if (c < ch) {
+        float acc = 0.0f;
+        for (int k = 0; k < 4; k++) acc += w[c * 4 + k] * (t + k < 3 ? st[(t + k) * ch + c] : qkv[(size_t)(t + k - 3) * ch + c]);
+        v = silu(acc);
+    }
+    if ((int)blockIdx.x < nn) v *= 1.0f / sqrtf(block_sum(v * v) + 1e-6f);
+    if (c < ch) y[(size_t)t * ch + c] = v;
+}
+
+// NemoChonk recurrent layer, a chunk of nt tokens, step 2: per token the decay, the r Householder updates of the
+// delta-net state, the read and the output gate, as nemo_gdp does for one token (the per-head RMS norm is
+// nemo_gdp_norm's). `mixed` is nemo_conv_chunk's output [nt][ch] with q and k already normalized. al [nt][h], be [nt][r * h]
+// and gt [nt][h * dv] are the raw alpha, beta and gate projections; o is [nt][h * dv].
+// A state row (dk = 128 floats) lives in 8 lanes, 16 floats each (element sub + 8 m); a workgroup is one wave of 4 rows of
+// one head, so the token loop has no barrier. Grid = h * dv / 4 blocks of 32.
+extern "C" __global__ void nemo_gdp_scan(const float* mixed, const float* al, const float* be, const float* gt,
+                                         const float* dtb, const float* a, float* state, float* o,
+                                         int h, int dv, int nt, int ch, float scale, float dmin, int has_min) {
+    const int DK = 128, EPL = 16;
+    int lane = threadIdx.x, sub = lane & 7;
+    int row = blockIdx.x * 4 + (lane >> 3);
+    int hd = row / dv, j = row % dv;
+    float st[EPL], q[EPL], k0[EPL], k1[EPL], k2[EPL];
+    for (int m = 0; m < EPL; m++) st[m] = state[(size_t)row * DK + sub + 8 * m];
+    for (int t = 0; t < nt; t++) {
+        int tb = t * ch;
+        for (int m = 0; m < EPL; m++) {
+            int i = hd * DK + sub + 8 * m;
+            q[m] = mixed[tb + i];
+            k0[m] = mixed[tb + h * DK + i];
+            k1[m] = mixed[tb + 2 * h * DK + i];
+            k2[m] = mixed[tb + 3 * h * DK + i];
+        }
+        float g = softplus(al[t * h + hd] + dtb[hd]) * a[hd];
+        if (has_min) g = fminf(fmaxf(g, dmin), 0.0f);
+        float e = expf(g);
+        int vb = tb + 4 * h * DK + hd * dv + j;
+        float v0 = mixed[vb], v1 = mixed[vb + h * dv], v2 = mixed[vb + 2 * h * dv];
+        float b0 = sigmoid(be[(t * 3) * h + hd]), b1 = sigmoid(be[(t * 3 + 1) * h + hd]), b2 = sigmoid(be[(t * 3 + 2) * h + hd]);
+        float d = 0.0f;
+        for (int m = 0; m < EPL; m++) { st[m] *= e; d += st[m] * k0[m]; }
+        float delta = (v0 - nemo_lsum8(d)) * b0;
+        d = 0.0f;
+        for (int m = 0; m < EPL; m++) { st[m] += delta * k0[m]; d += st[m] * k1[m]; }
+        delta = (v1 - nemo_lsum8(d)) * b1;
+        d = 0.0f;
+        for (int m = 0; m < EPL; m++) { st[m] += delta * k1[m]; d += st[m] * k2[m]; }
+        delta = (v2 - nemo_lsum8(d)) * b2;
+        d = 0.0f;
+        for (int m = 0; m < EPL; m++) { st[m] += delta * k2[m]; d += st[m] * q[m]; }
+        float res = nemo_lsum8(d) * scale;
+        res *= silu(gt[(t * h + hd) * dv + j]);
+        if (sub == 0) o[(t * h + hd) * dv + j] = res;
+    }
+    for (int m = 0; m < EPL; m++) state[(size_t)row * DK + sub + 8 * m] = st[m];
+}
+
+// NemoChonk recurrent layer, a chunk: the per-head RMS norm over the value width of nemo_gdp_scan's gated read, in place.
+// Block (head, token), 64 threads; thread j = value row j.
+extern "C" __global__ void nemo_gdp_norm(float* o, const float* norm, int h, int dv, float eps) {
+    int hd = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    size_t at = ((size_t)t * h + hd) * dv + j;
+    float res = j < dv ? o[at] : 0.0f;
+    float ms = block_sum(res * res) / (float)dv;
+    if (j < dv) o[at] = res * (1.0f / sqrtf(ms + eps)) * norm[hd * dv + j];
+}
+#endif

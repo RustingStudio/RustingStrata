@@ -1,0 +1,46 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// NemoChonk attention, a chunk of queries: workgroup (query head h, token t) attends keys 0 .. p0 + t (n = p0 + t + 1,
+// plain causal attention over all preceding keys). q [(t * nh + h) * hd], caches [n * hd] (f16-rounded f32), o
+// [(t * nh + h) * hd]. n <= 2048, hd <= 256.
+layout(push_constant) uniform P { F32 q; F32 kc; F32 vc; F32 o; uint p0; uint nh; uint hd; float scale; } p;
+shared float sc[2048];
+shared float red[32];
+float block_max(float v) {
+    for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o));
+    barrier();
+    if (LANE == 0) red[WARP] = v;
+    barrier();
+    float m = -3.0e38;
+    for (uint i = 0; i < NWARPS; i++) m = max(m, red[i]);
+    return m;
+}
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, hd = p.hd, n = p.p0 + t + 1;
+    uint qa = (t * p.nh + h) * hd, tid = gl_LocalInvocationID.x;
+    uint lane = LANE, warp = WARP, nw = NWARPS;
+    // Scores: a warp takes every nw-th key, its lanes the head's elements.
+    for (uint j = warp; j < n; j += nw) {
+        float s = 0.0;
+        for (uint e = lane; e < hd; e += 32) s += p.q.v[qa + e] * p.kc.v[j * hd + e];
+        s = warp_sum(s);
+        if (lane == 0) sc[j] = s * p.scale;
+    }
+    barrier();
+    float m = -3.0e38;
+    for (uint j = tid; j < n; j += 256) m = max(m, sc[j]);
+    m = block_max(m);
+    float z = 0.0;
+    for (uint j = tid; j < n; j += 256) { float e = expf_(sc[j] - m); sc[j] = e; z += e; }
+    z = block_sum(z);
+    barrier();
+    for (uint j = tid; j < n; j += 256) sc[j] = fdiv(sc[j], z);
+    barrier();
+    for (uint d = tid; d < hd; d += 256) {
+        float acc = 0.0;
+        for (uint j = 0; j < n; j++) acc += sc[j] * p.vc.v[j * hd + d];
+        p.o.v[qa + d] = acc;
+    }
+}

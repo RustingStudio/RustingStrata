@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 // Prefill GEMM on int8 dot products with a small per-invocation tile, after llama.cpp's mul_mmq: a 128 position x 64 row
 // workgroup tile of 512 invocations, each computing 4 positions x 4 rows (16 accumulators; gemmi_dp's 32x32 a subgroup
 // keeps ~900 values live and spills on Intel Arc, whose 128 GRFs a lane leave 64 floats at SIMD16, 128 at SIMD8).

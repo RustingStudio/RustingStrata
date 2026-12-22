@@ -251,6 +251,31 @@ fn feed(m: &mut forward::Gemma4Model, seq: &[(u32, Option<&[f32]>)]) -> anyhow::
     Ok(logits)
 }
 
+const VISUAL_CACHE_BYTES: usize = 64 * 1024 * 1024;
+type VisualRows = Vec<(usize, Vec<f32>)>;
+
+fn visual_rows<'a>(seq: &'a [(u32, Option<&'a [f32]>)]) -> impl Iterator<Item = (usize, &'a [f32])> {
+    seq.iter().enumerate().filter_map(|(i, (_, row))| row.map(|r| (i, r)))
+}
+
+fn visual_snapshot(seq: &[(u32, Option<&[f32]>)]) -> Option<VisualRows> {
+    let bytes = visual_rows(seq).fold(0usize, |acc, (_, row)| acc.saturating_add(std::mem::size_of_val(row)));
+    if bytes > VISUAL_CACHE_BYTES { return None; }
+    Some(visual_rows(seq).map(|(i, row)| (i, row.to_vec())).collect())
+}
+
+fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)]) -> bool {
+    if cached.len() >= ids.len() || !ids.starts_with(cached) { return false; }
+    let Some(old) = visual else { return false };
+    // Different images can have identical soft token IDs.
+    let mut rows = visual_rows(&seq[..cached.len()]);
+    for (pos, saved) in old {
+        let Some((i, row)) = rows.next() else { return false };
+        if *pos != i || !saved.iter().map(|v| v.to_bits()).eq(row.iter().map(|v| v.to_bits())) { return false; }
+    }
+    rows.next().is_none()
+}
+
 /// `rustingstrata chat` for gemma4: greedy, KV kept across turns while the history extends it.
 /// `images` are encoded once by the caller and placed at the first `<image>` marker (or before the first user
 /// turn when the marker is absent).
@@ -322,6 +347,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     // `STRATA_VIDEO_MAX_TOKENS` of the context (half of it by default): a longer video gets a lower rate.
     let video_fps = std::env::var("STRATA_VIDEO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::vision::video::DEFAULT_FPS);
     let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
+    let mut visual = Some(vec![]);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
@@ -354,13 +380,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
         anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq) { m.toks.len() } else { m.reset(); 0 };
         // A failed feed leaves part of the prompt in the cache, so the next request starts over.
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = match crate::serve::alive(c, q.stream, || feed(&mut m, &seq[keep..])) {
+        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
             Ok(l) => l,
             Err(e) => {
                 m.reset();
+                visual = None;
                 // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
                 if !q.stream { return Err(e); }
                 crate::say!("request: {e:#}");
@@ -368,6 +395,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
                 return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "error", drafts: None });
             }
         };
+        visual = visual_snapshot(&seq);
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let stream = q.stream;
@@ -468,7 +496,54 @@ fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut l
 
 #[cfg(test)]
 mod chat_tests {
-    use super::chat_prompt;
+    use super::{VISUAL_CACHE_BYTES, chat_prompt, reusable_prefix, visual_snapshot};
+
+    #[test]
+    fn prefix_reuse_checks_image_rows() {
+        let red = [1.0, 0.0];
+        let blue = [0.0, 1.0];
+        let cached = [2, 3, 3, 4];
+        let ids = [2, 3, 3, 4, 5];
+        let seq = [(2, None), (3, Some(&red[..])), (3, Some(&red[..])), (4, None), (5, None)];
+        let visual = visual_snapshot(&seq[..cached.len()]);
+        assert!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq));
+
+        let mut changed = seq;
+        changed[2].1 = Some(&blue);
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &changed));
+
+        let mut missing = seq;
+        missing[2].1 = None;
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &missing));
+
+        let mut extra = seq;
+        extra[3].1 = Some(&blue);
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &extra));
+
+        let shifted = [(2, None), (3, None), (3, Some(&red[..])), (4, Some(&red[..])), (5, None)];
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &shifted));
+
+        assert!(!reusable_prefix(&cached, None, &ids, &seq));
+
+        let mut appended = seq;
+        appended[4] = (3, Some(&blue));
+        assert!(reusable_prefix(&cached, visual.as_ref(), &[2, 3, 3, 4, 3], &appended));
+    }
+
+    #[test]
+    fn visual_snapshot_drops_when_over_budget() {
+        let row = vec![0.0f32; 1024];
+        let count = VISUAL_CACHE_BYTES / std::mem::size_of_val(row.as_slice()) + 1;
+        let seq: Vec<(u32, Option<&[f32]>)> = (0..count).map(|_| (3, Some(row.as_slice()))).collect();
+        assert!(visual_snapshot(&seq).is_none());
+    }
+
+    #[test]
+    fn text_prefix_reuse() {
+        let seq = [(2, None), (3, None), (4, None)];
+        let visual = visual_snapshot(&seq[..2]);
+        assert!(reusable_prefix(&[2, 3], visual.as_ref(), &[2, 3, 4], &seq));
+    }
 
     #[test]
     fn prompt_matches_template() {

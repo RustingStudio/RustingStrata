@@ -2,6 +2,9 @@
 //! (ported from llama.cpp `ggml_vec_dot_*_q8_K_generic`, MIT License, ggml authors). Types without an integer
 //! kernel fall back to f32 dequantization.
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(crate) mod mxfp4;
+
 use crate::model::Model;
 use crate::ops;
 use crate::quant::{GgmlType, KVALUES_FP4, tables::*};
@@ -363,6 +366,8 @@ pub(crate) fn affine_block_elems(ty: GgmlType) -> Option<usize> {
 }
 
 fn affine_dot1<const SIMD: bool>(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
+    #[cfg(target_feature = "avx2")]
+    if SIMD && ty == GgmlType::MXFP4 { return Some(|row, x| avx2::dotn_mxfp4(row, [x])[0]); }
     macro_rules! uniform {
         ($kind:ident, $unpack:ident) => {
             Some(|row, x| affine_dot::<1, { GgmlType::$kind.block_bytes() }, { GgmlType::$kind.block_elems() }, SIMD>(row, [x], crate::quant::$unpack)[0])
@@ -384,6 +389,8 @@ fn affine_dot1<const SIMD: bool>(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f3
 }
 
 fn affine_kernel<const N: usize, const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<N>> {
+    #[cfg(target_feature = "avx2")]
+    if SIMD && ty == GgmlType::MXFP4 { return Some(avx2::dotn_mxfp4); }
     macro_rules! uniform {
         ($kind:ident, $unpack:ident) => {
             Some(|row, xs| affine_dot::<N, { GgmlType::$kind.block_bytes() }, { GgmlType::$kind.block_elems() }, SIMD>(row, xs, crate::quant::$unpack))
@@ -916,6 +923,51 @@ mod avx2 {
     use crate::quant::GgmlType;
     use crate::quant::tables::*;
     use std::arch::x86_64::*;
+
+    // Decode both nibbles by shuffle once for all N tokens. Move the activation
+    // sign to the weights so that -128 stays representable as unsigned 128.
+    pub(super) fn dotn_mxfp4<const N: usize>(row: &[u8], xs: [&[Q8K]; N]) -> [f32; N] {
+        let mut out = [0.0; N];
+        // Eight 17-byte blocks per Q8K. Each load skips the exponent byte.
+        unsafe {
+            let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast()));
+            for (i, b) in row.chunks(136).enumerate() {
+                let decode = |j: usize| {
+                    let packed = _mm_loadu_si128(b[j * 17 + 1..][..16].as_ptr().cast());
+                    let codes = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
+                    _mm256_shuffle_epi8(lut, _mm256_and_si256(codes, _mm256_set1_epi8(15)))
+                };
+                let dot = |w, y: &Q8K, j: usize| {
+                    let q = _mm256_loadu_si256(y.qs[j * 32..][..32].as_ptr().cast());
+                    let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(w, q));
+                    _mm256_madd_epi16(pairs, _mm256_set1_epi16(1))
+                };
+                if b.len() < 136 {
+                    for j in 0..b.len() / 17 {
+                        let w = decode(j);
+                        let d = crate::quant::mxfp4_scale(b[j * 17]);
+                        for (sum, x) in out.iter_mut().zip(xs) {
+                            *sum += x[i].d * (d * hsum_i32(dot(w, &x[i], j)) as f32);
+                        }
+                    }
+                    break;
+                }
+                let w: [_; 8] = std::array::from_fn(decode);
+                let scales: [_; 8] = std::array::from_fn(|j| crate::quant::mxfp4_scale(b[j * 17]));
+                let d = _mm256_loadu_ps(scales.as_ptr());
+                for (sum, x) in out.iter_mut().zip(xs) {
+                    let y = &x[i];
+                    let dots = hsum8(std::array::from_fn(|j| dot(w[j], y, j)));
+                    let v = _mm256_mul_ps(_mm256_set1_ps(y.d), _mm256_mul_ps(d, _mm256_cvtepi32_ps(dots)));
+                    // Preserve the scalar order across all blocks.
+                    let mut terms = [0.0; 8];
+                    _mm256_storeu_ps(terms.as_mut_ptr(), v);
+                    for t in terms { *sum += t; }
+                }
+            }
+        }
+        out
+    }
 
     #[inline(always)]
     unsafe fn hsum(v: __m256) -> f32 { unsafe {
@@ -3526,10 +3578,26 @@ fn dot_f8_e4m3(row: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// MXFP8 row (blocks of an E8M0 scale and 32 E4M3 bytes) times x: eight partial sums a block through the E4M3 LUT,
+/// then the block's power-of-two scale.
+fn dot_mxfp8(row: &[u8], x: &[f32]) -> f32 {
+    let lut = &crate::quant::F8_E4M3_LUT;
+    let mut sum = 0f32;
+    for (b, xb) in row.chunks_exact(33).zip(x.chunks_exact(32)) {
+        let mut acc = [0f32; 8];
+        for (q, xs) in b[1..].chunks_exact(8).zip(xb.chunks_exact(8)) {
+            for i in 0..8 { acc[i] += lut[q[i] as usize] * xs[i]; }
+        }
+        sum += crate::quant::e8m0_to_f32(b[0]) * acc.iter().sum::<f32>();
+    }
+    sum
+}
+
 /// The f32 kernel of a type that has no integer one but is too slow through `Tensor::row`.
 pub fn float_dot(ty: GgmlType) -> Option<fn(&[u8], &[f32]) -> f32> {
     match ty {
         GgmlType::F8E4M3 => Some(dot_f8_e4m3),
+        GgmlType::MXFP8 => Some(dot_mxfp8),
         GgmlType::TQ2T => Some(dot_tq::<34>),
         GgmlType::TQK6 => Some(dot_tq::<26>),
         GgmlType::TQK7 => Some(dot_tq::<30>),
@@ -5827,6 +5895,25 @@ mod tests {
         }
     }
 
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn mxfp4_extreme_activations_and_partial_q8k() {
+        let mut row = [0u8; 17 * 17];
+        for (i, b) in row.chunks_exact_mut(17).enumerate() {
+            b[0] = if i < 2 { i as u8 } else { 120 + i as u8 };
+            for j in 0..16 { b[1+j] = (16*i+j) as u8; }
+        }
+        let mut x = quantize_q8k(&[1.0; 544]);
+        for y in &mut x {
+            for (i, q) in y.qs.iter_mut().enumerate() { *q = [-128, 127, 0, -1, 23][i % 5]; }
+        }
+        let reference = affine_dot1::<false>(GgmlType::MXFP4).unwrap();
+        for n in 1..=17 {
+            let r = &row[..17*n];
+            assert_eq!(avx2::dotn_mxfp4(r, [x.as_slice(); 4]), [reference(r, &x); 4]);
+        }
+    }
+
     #[test]
     fn shared_integer_layouts_match_dequant_and_batch() {
         let types = [
@@ -5993,6 +6080,27 @@ mod tests {
         let xq = quantize_q8k(&(0..n).map(|i| ((i * 13) % 97) as f32 * 0.37 - 17.0).collect::<Vec<_>>());
         let (old, new) = (int_dot(GgmlType::PTQ1_0).unwrap()(&src, &xq), int_dot(GgmlType::PTQ1R).unwrap()(&dst, &xq));
         assert!(((old - new) / old.abs().max(1e-3)).abs() < 1e-5, "{old} vs {new}");
+    }
+
+    #[test]
+    fn mxfp8_dot_and_scale_match_dequant() {
+        let mut r = 0x517CC1B727220A95u64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
+        let (rows, cols) = (37usize, 320usize);
+        let mut data: Vec<u8> = (0..rows * cols / 32 * 33).map(|_| rnd()).collect();
+        for b in data.chunks_exact_mut(33) { b[0] = 117 + b[0] % 16; }
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
+        let t = Tensor { ty: GgmlType::MXFP8, cols, rows, data: &data, scale: 0.5 };
+        let mut got = vec![0.0f32; rows];
+        matvec(&t, &x, &mut got);
+        // Against an f64 sum of the dequantised row, within f32 rounding of the summed magnitudes (rows cancel).
+        let mut w = vec![0f32; cols];
+        for (i, &g) in got.iter().enumerate() {
+            t.row(i, &mut w);
+            let want: f64 = w.iter().zip(&x).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>();
+            let l1: f64 = w.iter().zip(&x).map(|(&a, &b)| (a as f64 * b as f64).abs()).sum::<f64>();
+            assert!((g as f64 - want).abs() <= 1e-6 * l1, "row {i}: {g} vs {want} (l1 {l1})");
+        }
     }
 
     #[test]
