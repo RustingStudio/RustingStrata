@@ -1,62 +1,73 @@
 #version 460
 #pragma use_vulkan_memory_model
-layout(local_size_x = 256) in;
+layout(local_size_x = 1024) in;
 #include "common.glsl"
-// Find the 2048th greatest score by descending bytes. Count strict winners
-// and ties in contiguous ranges so the earliest positions win equal scores.
+// nemo_select in kernels.cu: query t keeps the 2048 greatest of its n = nk - nt + t + 1 score keys (ties to the earlier
+// position) and writes their positions in order; n <= 2048 keeps all. The keys and their order are kernels.cu's (thr and
+// kk below do not depend on the digit widths); the passes over the row are not:
+// - the radix select takes digits of 11, 11 and 10 bits (3 passes over the row instead of 4), and a subgroup whose
+//   counted keys all fall in one bin (most of them in the first pass: the keys share their top bits) adds them with one
+//   shared atomic instead of one each;
+// - the ordered compaction walks the row in coalesced tiles of 1024 keys with a running count (one pass instead of a
+//   count and a write pass over a contiguous range a thread).
 layout(push_constant) uniform P { U32 scores; U32 ids; uint nt; uint nk; } p;
-shared uint hist[256], ties[256], threshold, rank;
+shared uint hist[2048], sthr, skk, ws[32];
+
+// Exclusive prefix sum over the workgroup; tot gets the total. Call in uniform control flow.
+uint block_scan(uint v, out uint tot) {
+    uint x = W64 ? warp_scan(v) : subgroupInclusiveAdd(v), w = WARP;
+    barrier();
+    if (LANE == 31) ws[w] = x;
+    barrier();
+    if (w == 0) ws[LANE] = W64 ? warp_scan(ws[LANE]) : subgroupInclusiveAdd(ws[LANE]);
+    barrier();
+    tot = ws[31];
+    return x - v + (w > 0 ? ws[w - 1] : 0);
+}
+
 void main() {
-    uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x, n = p.nk - p.nt + t + 1;
+    uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x, n = p.nk - p.nt + t + 1, o = t * p.nk;
     if (n <= 2048) {
-        for (uint j = i; j < n; j += 256) p.ids.v[t*2048+j] = j;
+        for (uint j = i; j < n; j += 1024) p.ids.v[t*2048+j] = j;
         return;
     }
-    if (i == 0) { threshold = 0; rank = 2048; }
-    barrier();
-    uint mask = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[i] = 0;
+    // thr = the 2048th greatest key, kk = how many keys equal to it to take.
+    uint thr = 0, hi = 0, kk = 2048;
+    for (uint d = 0; d < 3; d++) {
+        uint sh = d == 0 ? 21 : d == 1 ? 10 : 0, nbin = d == 2 ? 1024 : 2048;
+        for (uint j = i; j < 2048; j += 1024) hist[j] = 0;
         barrier();
-        for (uint j = i; j < n; j += 256) {
-            uint v = p.scores.v[t*p.nk+j];
-            if ((v & mask) == threshold) atomicAdd(hist[(v >> shift) & 255], 1u);
+        for (uint j0 = 0; j0 < n; j0 += 1024) {  // the same trip count for every thread: the subgroup sees all lanes
+            uint j = j0 + i, u = j < n ? p.scores.v[o + j] : 0;
+            bool m = j < n && (u & hi) == thr;
+            uint bin = (u >> sh) & (nbin - 1), lo = subgroupMin(m ? bin : ~0u);
+            if (subgroupMin(!m || bin == lo ? 1u : 0u) == 1u) {
+                uint c = subgroupAdd(m ? 1u : 0u);
+                if (gl_SubgroupInvocationID == 0 && c > 0) atomicAdd(hist[lo], c);
+            } else if (m) atomicAdd(hist[bin], 1);
         }
         barrier();
-        if (i == 0) {
-            uint r = rank;
-            for (int b = 255; b >= 0; --b) {
-                if (r <= hist[b]) { threshold |= uint(b) << shift; rank = r; break; }
-                r -= hist[b];
-            }
+        // The highest bin whose count, with the bins above it, reaches kk (kernels.cu's walk down from the top bin):
+        // thread i sums bins nbin-1-2i and nbin-2-2i, the scan adds the bins above them.
+        bool own = 2 * i < nbin;
+        uint hb = nbin - 1 - 2 * min(i, nbin / 2 - 1), h1 = own ? hist[hb] : 0, h0 = own ? hist[hb - 1] : 0, tot;
+        uint e = block_scan(h1 + h0, tot);
+        if (own && e < kk && e + h1 + h0 >= kk) {
+            bool first = e + h1 >= kk;
+            sthr = thr | (first ? hb : hb - 1) << sh; skk = kk - (first ? e : e + h1);
         }
-        mask |= 255u << shift;
+        barrier();
+        thr = sthr; kk = skk; hi |= (nbin - 1) << sh;
         barrier();
     }
-    uint start = n*i/256, end = n*(i+1)/256;
-    uint gt = 0, eq = 0;
-    for (uint j = start; j < end; ++j) {
-        uint v = p.scores.v[t*p.nk+j];
-        gt += uint(v > threshold);
-        eq += uint(v == threshold);
-    }
-    hist[i] = gt; ties[i] = eq;
-    barrier();
-    if (i == 0) {
-        uint at = 0, left = rank;
-        for (int b = 0; b < 256; ++b) {
-            uint take = min(left, ties[b]), count = hist[b] + take;
-            hist[b] = at; ties[b] = take;
-            at += count; left -= take;
-        }
-    }
-    barrier();
-    uint pos = hist[i], left = ties[i];
-    for (uint j = start; j < end; ++j) {
-        uint v = p.scores.v[t*p.nk+j];
-        if (v > threshold || (v == threshold && left > 0)) {
-            p.ids.v[t*2048+pos++] = j;
-            if (v == threshold) --left;
-        }
+    // Ordered compaction: every key above thr and the first kk equal to it, each at its rank among those.
+    uint bg = 0, be = 0;
+    for (uint j0 = 0; j0 < n; j0 += 1024) {
+        uint j = j0 + i, u = j < n ? p.scores.v[o + j] : 0;
+        uint g = j < n && u > thr ? 1 : 0, e = j < n && u == thr ? 1 : 0, tot;
+        uint x = block_scan(g << 16 | e, tot);  // a tile's counts fit in 16 bits each
+        uint gt = bg + (x >> 16), eq = be + (x & 0xffffu);
+        if (g == 1 || (e == 1 && eq < kk)) p.ids.v[t*2048 + gt + min(eq, kk)] = j;
+        bg += tot >> 16; be += tot & 0xffffu;
     }
 }

@@ -279,6 +279,59 @@ fn nemo_sparse_keys_and_attention_match_host() {
     }
 }
 
+/// `nemo_select`'s positions against a CPU selection from the score keys the GPU wrote: for query t, the 2048 greatest
+/// of its n = nk - nt + t + 1 keys (ties to the earlier position) in position order, or all n when n <= 2048. Rows
+/// past 64K keys (many 1024-key tiles and a partial last one), rows at 1025 keys, across 2048 (2049 keys: the smallest
+/// row that selects) and across 3072, random scores of both signs, scores tied in groups, scores a few ulp apart (keys
+/// that share all but the last digit), and a threshold of exactly 0 with its ties spread over the row. The output starts
+/// poisoned: a row writes exactly its first min(n, 2048) entries.
+#[test]
+fn nemo_select_matches_reference() {
+    let top = 2048usize;
+    for (name, gpu) in common::backends_except(&["hip"]) {
+        let g = &*gpu;
+        // (case, keys nk, queries nt)
+        for (case, nk, nt) in [("random", 65536 + 37, 3), ("random", 2050, 4), ("random", 1027, 3), ("random", 3075, 4),
+                               ("tied", 8193, 4), ("ulps", 65536 + 5, 2), ("zero threshold", 20000, 2)] {
+            let mut seed = 7 + nk as u64;
+            let (mut q, mut w, mut k) = (rand(nt * 512, &mut seed, 1.0), rand(nt * 4, &mut seed, 1.0), rand(nk * 128, &mut seed, 1.0));
+            match case {
+                "tied" => {
+                    q.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 128 == 0 { 1.0 } else { 0.0 });
+                    k.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 128 == 0 { ((i / 128) % 50) as f32 } else { 0.0 });
+                }
+                "ulps" => {
+                    q.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 512 == 0 { 1.0 } else { 0.0 });
+                    w.iter_mut().for_each(|x| *x = 1.0);
+                    k.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 128 == 0 { 1.0 + ((i / 128 * 7919) % 3000) as f32 * f32::EPSILON } else { 0.0 });
+                }
+                "zero threshold" => {
+                    // One key in 30 scores above 0, the rest exactly 0 (a negative dot product, through the relu).
+                    q.iter_mut().for_each(|x| *x = 1.0);
+                    w.iter_mut().for_each(|x| *x = x.abs());
+                    k.iter_mut().enumerate().for_each(|(i, x)| *x = if (i / 128) % 30 == 4 { 1.0 } else { -1.0 });
+                }
+                _ => {}
+            }
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (scratch, ids) = (g.zeros::<u32>(nt * nk).unwrap(), common::up(g, &vec![u32::MAX; nt * top]));
+            g.nemo_select(qb.addr(), wb.addr(), kb.addr(), scratch.addr(), ids.addr(), nt, nk, 0.5).unwrap();
+            let (keys, got): (Vec<u32>, Vec<u32>) = (common::down(g, &scratch), common::down(g, &ids));
+            for t in 0..nt {
+                let n = nk - nt + t + 1;
+                let u = &keys[t * nk..t * nk + n];
+                let mut want: Vec<u32> = (0..n as u32).collect();
+                want.sort_by_key(|&j| (std::cmp::Reverse(u[j as usize]), j));
+                want.truncate(top);
+                want.sort_unstable();
+                let (got, rest) = got[t * top..(t + 1) * top].split_at(want.len());
+                assert!(got == want, "{name}: {case} nk={nk} t={t}: first mismatch at {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
+                assert!(rest.iter().all(|&x| x == u32::MAX), "{name}: {case} nk={nk} t={t}: wrote past its {} positions", want.len());
+            }
+        }
+    }
+}
+
 /// `nemo_gdp` (one token) with a value width under the 64 invocations of a head: the extra invocations must not touch
 /// the next head's rows, the RMS norm or the memory after `o` and the state.
 #[test]
