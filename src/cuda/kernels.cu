@@ -3321,7 +3321,6 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
     }
 }
 
-#if !STRATA_HIP
 // Nano's four index heads share each 128-wide key. One warp scores a
 // query/key pair. Only the causal prefix is consumed by nemo_select.
 extern "C" __global__ void nemo_scores(const float* q, const float* w, const float* k,
@@ -3427,7 +3426,6 @@ extern "C" __global__ void nemo_attend(const float* q, const float* k, const flo
     for (int j = 0; j < n; ++j) acc += sc[j] * v[sel[j]*256+i];
     out[at+i] = acc/z;
 }
-#endif
 
 // Q and the three keys use sqrt(sum(x*x) + eps), unlike conv_silu's floor.
 extern "C" __global__ void nemo_l2(float* mixed, int ch) {

@@ -992,6 +992,212 @@ pub(crate) mod dev {
         }
         Some(Dev { parts, deepseek: layer_bytes.is_some(), ..Default::default() })
     }
+    /// `nemo_sparse` batches its queries when a chunk outgrows the scratch bound, re-basing each batch's causal
+    /// window and position; a shape the old single launch rejected (`nt > 1024`) must equal one launch over all
+    /// queries. The index weights make every selection score grow with the key position by far more than f32 noise
+    /// (a ramp in `ik[:, 0]` against a dominant positive `iq[t, 0, 0]`), so the reference's top-2048 set is provably
+    /// the kernel's; q, k and v are random and exercise the attention itself.
+    #[test]
+    fn nemo_sparse_matches_reference() {
+        use rayon::prelude::*;
+        let Ok(be) = crate::backend::open(Some("hip"), 0).or_else(|_| crate::backend::open(None, 0)) else { eprintln!("skipping: no GPU backend"); return };
+        let d = Dev { parts: vec![Part {
+            index: 0, be, ts: vec![], x: Buf::new(0, 0, ()), y: Buf::new(0, 0, ()), stage: Buf::new(0, 0, ()),
+            bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())),
+            free_ts: FreeTs::new(), arena: vec![], dense: None,
+        }], ..Default::default() };
+        let mut st = 13u64;
+        let mut rnd = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((st >> 33) as f32 / (1u64 << 31) as f32) - 0.5 };
+        for (nt, n) in [(512usize, 2560usize), (1025, 2560), (2100, 2560), (1025, 20480)] {
+            let k: Vec<f32> = (0..n * 256).map(|_| 2.0 * rnd()).collect();
+            let v: Vec<f32> = (0..n * 256).map(|_| 2.0 * rnd()).collect();
+            let mut ik: Vec<f32> = (0..n * 128).map(|_| 2.0 * rnd()).collect();
+            for j in 0..n { ik[j * 128] = j as f32; }
+            let q: Vec<f32> = (0..nt * 4096).map(|_| 2.0 * rnd()).collect();
+            let mut iq = vec![0f32; nt * 512];
+            for t in 0..nt { iq[t * 512] = 32.0 + (t % 7) as f32; }
+            let mut iw = vec![0f32; nt * 4];
+            for t in 0..nt { iw[t * 4] = 1.0; }
+            // The scores are (32 + t % 7) * j / sqrt(512), increasing in j: a query's top min(2048, valid) keys are
+            // its last ones, and attend is the softmax of q . k / 16 over those keys' v rows.
+            let want: Vec<f32> = (0..nt).into_par_iter().flat_map(|t| {
+                let valid = n - nt + t + 1;
+                let first = valid.saturating_sub(2048);
+                let mut row = vec![0f32; 4096];
+                for head in 0..16 {
+                    let at = head * 256;
+                    let mut sc: Vec<f64> = (first..valid).map(|j| (0..256).map(|i| q[(t * 16 + head) * 256 + i] as f64 * k[j * 256 + i] as f64).sum::<f64>() / 16.0).collect();
+                    let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+                    for x in &mut sc { *x = (*x - mx).exp(); }
+                    let z: f64 = sc.iter().sum();
+                    let mut acc = [0f64; 256];
+                    for (jj, &x) in sc.iter().enumerate() {
+                        let j = first + jj;
+                        for i in 0..256 { acc[i] += x * v[j * 256 + i] as f64; }
+                    }
+                    for i in 0..256 { row[at + i] = (acc[i] / z) as f32; }
+                }
+                row
+            }).collect();
+            let mut cache = None;
+            for round in 0..2 {
+                let got = d.nemo_sparse(&mut cache, &k, &v, &ik, &q, &iq, &iw, nt, n).unwrap_or_else(|| panic!("nt {nt} n {n} round {round}: nemo_sparse returned None"));
+                let mut worst = 0f64;
+                for (i, &g) in got.iter().enumerate() { worst = worst.max((g as f64 - want[i] as f64).abs()); }
+                eprintln!("nt {nt} n {n} round {round}: max |diff| {worst:e}");
+                assert!(worst <= 1e-5, "nt {nt} n {n} round {round}: max |diff| {worst:e}");
+            }
+        }
+    }
+
+    /// Timing decomposition of the GPU sparse path at prefill shapes against a CPU picks replica on identical data;
+    /// asserts only that the GPU path returns Some. `total` includes the per-call cache re-allocation and the full
+    /// k/v/ik upload it forces (the 2048-row headroom is below an 8192 chunk); `suffix` is what enough headroom
+    /// would upload. The replica reads each key row once per query like the packed production dots, in plain code.
+    #[test]
+    fn nemo_sparse_prefill_cost() {
+        use rayon::prelude::*;
+        let Ok(be) = crate::backend::open(Some("hip"), 0).or_else(|_| crate::backend::open(None, 0)) else { eprintln!("skipping: no GPU backend"); return };
+        if !matches!(be.name(), "cuda" | "hip" | "vulkan") { eprintln!("skipping: backend {}", be.name()); return; }
+        let d = Dev { parts: vec![Part {
+            index: 0, be, ts: vec![], x: Buf::new(0, 0, ()), y: Buf::new(0, 0, ()), stage: Buf::new(0, 0, ()),
+            bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())),
+            free_ts: FreeTs::new(), arena: vec![], dense: None,
+        }], ..Default::default() };
+        let mut st = 13u64;
+        let mut rnd = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((st >> 33) as f32 / (1u64 << 31) as f32) - 0.5 };
+        eprintln!("total = nemo_sparse end to end (min of 3, incl. cache re-alloc + full k/v/ik upload); stage = host puts, drain = DMA wait;");
+        eprintln!("suffix = nt-row k/v/ik only (what enough headroom would upload), kern = select+attend+sync, down = out readback, cpu = picks+attention replica; GB/s effective");
+        for (nt, n) in [(8192usize, 8192usize), (8192, 16384), (8192, 24576), (8192, 32768)] {
+            let p0 = n - nt;
+            let k: Vec<f32> = (0..n * 256).map(|_| 2.0 * rnd()).collect();
+            let v: Vec<f32> = (0..n * 256).map(|_| 2.0 * rnd()).collect();
+            let ik: Vec<f32> = (0..n * 128).map(|_| 2.0 * rnd()).collect();
+            let q: Vec<f32> = (0..nt * 4096).map(|_| 2.0 * rnd()).collect();
+            let iq: Vec<f32> = (0..nt * 512).map(|_| 2.0 * rnd()).collect();
+            let iw: Vec<f32> = (0..nt * 4).map(|_| 2.0 * rnd()).collect();
+            let mut cache = None;
+            let _ = d.nemo_sparse(&mut cache, &k, &v, &ik, &q, &iq, &iw, nt, n);
+            let mut total = f64::MAX;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                let got = d.nemo_sparse(&mut cache, &k, &v, &ik, &q, &iq, &iw, nt, n);
+                total = total.min(t0.elapsed().as_secs_f64() * 1e3);
+                assert!(got.is_some(), "nt {nt} n {n}: nemo_sparse returned None");
+            }
+            let part = &d.parts[0];
+            let be = &*part.be;
+            let capacity = (n + 128).next_multiple_of(2048).min(32768);
+            let m = capacity * 256;
+            let cb = be.alloc(4 * capacity * 640).expect("cache alloc");
+            let b = (16 * 1024 * 1024 / n).min(1024);
+            let (scr, off) = sections(part, &[4 * q.len(), 4 * iq.len(), 4 * iw.len(), 4 * b * n, 4 * b * 2048, 4 * q.len()]).expect("sections");
+            let addr = |i: usize| scr.addr() + off[i] as u64;
+            let (ka, va, ia) = (cb.addr(), cb.addr() + (4 * m) as u64, cb.addr() + (8 * m) as u64);
+            let mut suffix = f64::MAX;
+            for _ in 0..2 {
+                let t0 = std::time::Instant::now();
+                be.put(&k[..nt * 256], &cb, 0).expect("put k");
+                be.put(&v[..nt * 256], &cb, m).expect("put v");
+                be.put(&ik[..nt * 128], &cb, 2 * m).expect("put ik");
+                be.sync().expect("sync");
+                suffix = suffix.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let (mut stage, mut drain) = (f64::MAX, f64::MAX);
+            for _ in 0..2 {
+                let t0 = std::time::Instant::now();
+                be.put(&k, &cb, 0).expect("put k");
+                be.put(&v, &cb, m).expect("put v");
+                be.put(&ik, &cb, 2 * m).expect("put ik");
+                be.put(&q, &scr, off[0] / 4).expect("put q");
+                be.put(&iq, &scr, off[1] / 4).expect("put iq");
+                be.put(&iw, &scr, off[2] / 4).expect("put iw");
+                let t1 = std::time::Instant::now();
+                be.sync().expect("sync");
+                let t2 = std::time::Instant::now();
+                stage = stage.min(t1.duration_since(t0).as_secs_f64() * 1e3);
+                drain = drain.min(t2.duration_since(t1).as_secs_f64() * 1e3);
+            }
+            let mut kern = f64::MAX;
+            for _ in 0..2 {
+                let t0 = std::time::Instant::now();
+                let mut start = 0;
+                while start < nt {
+                    let len = b.min(nt - start);
+                    let bp0 = n - nt + start;
+                    be.nemo_select(addr(1) + (start * 512 * 4) as u64, addr(2) + (start * 4 * 4) as u64, ia, addr(3), addr(4), len, bp0 + len, 1.0 / 512f32.sqrt()).expect("select");
+                    be.nemo_attend(addr(0) + (start * 4096 * 4) as u64, ka, va, addr(4), addr(5) + (start * 4096 * 4) as u64, bp0, len, 16, 1.0 / 16.0).expect("attend");
+                    start += len;
+                }
+                be.sync().expect("sync");
+                kern = kern.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut down = f64::MAX;
+            for _ in 0..2 {
+                let t0 = std::time::Instant::now();
+                be.get::<f32>(&scr, off[5] / 4, q.len()).expect("get out");
+                down = down.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let wscale = 1.0 / 512f32.sqrt();
+            let scale = 1.0 / 16.0;
+            let t0 = std::time::Instant::now();
+            let picks: Vec<Option<Vec<u32>>> = (0..nt).into_par_iter().map(|t| {
+                let valid = p0 + t + 1;
+                (valid > 2048).then(|| {
+                    let qs = &iq[t * 512..(t + 1) * 512];
+                    let ws = &iw[t * 4..(t + 1) * 4];
+                    let mut scored: Vec<(f32, u32)> = (0..valid).map(|p| {
+                        let key = &ik[p * 128..(p + 1) * 128];
+                        let mut acc = [0f32; 4];
+                        for j in 0..128 { let x = key[j]; for h in 0..4 { acc[h] += qs[h * 128 + j] * x; } }
+                        let s: f32 = acc.iter().zip(ws).map(|(&a, &w)| a.max(0.0) * w * wscale).sum();
+                        (s, p as u32)
+                    }).collect();
+                    scored.select_nth_unstable_by(2047, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    scored.truncate(2048);
+                    let mut p: Vec<u32> = scored.into_iter().map(|s| s.1).collect();
+                    p.sort_unstable();
+                    p
+                })
+            }).collect();
+            let mut att = vec![0f32; nt * 4096];
+            att.par_chunks_mut(4096).zip(picks.into_par_iter()).enumerate().for_each(|(t, (out, picked))| {
+                let valid = p0 + t + 1;
+                let keys: Vec<u32> = match picked { Some(p) => p, None => (0..valid as u32).collect() };
+                let nk = keys.len();
+                let qr = &q[t * 4096..(t + 1) * 4096];
+                let mut sc = vec![0f32; 16 * nk];
+                for (i, &key) in keys.iter().enumerate() {
+                    let kr = &k[key as usize * 256..(key as usize + 1) * 256];
+                    let mut acc = [0f32; 16];
+                    for j in 0..256 { let x = kr[j]; for h in 0..16 { acc[h] += qr[h * 256 + j] * x; } }
+                    for h in 0..16 { sc[h * nk + i] = acc[h] * scale; }
+                }
+                for p in sc.chunks_exact_mut(nk) {
+                    let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                    let mut z = 0f32;
+                    for s in p.iter_mut() { *s = (*s - mx).exp(); z += *s; }
+                    for s in p.iter_mut() { *s /= z; }
+                }
+                for (i, &key) in keys.iter().enumerate() {
+                    let vr = &v[key as usize * 256..(key as usize + 1) * 256];
+                    for h in 0..16 {
+                        let w = sc[h * nk + i];
+                        for (x, vv) in out[h * 256..(h + 1) * 256].iter_mut().zip(vr) { *x += w * vv; }
+                    }
+                }
+            });
+            let cpu = t0.elapsed().as_secs_f64() * 1e3;
+            let up_bytes = ((n * 640 + nt * 4612) * 4) as f64;
+            let down_bytes = (q.len() * 4) as f64;
+            let sum = stage + drain + kern + down;
+            eprintln!("nt {nt} n {n}: total {total:.1} ms | stage {stage:.1} + drain {drain:.1} ({:.1} GB/s up) | suffix {suffix:.1} | kern {kern:.1} | down {down:.1} ({:.1} GB/s) | phases {sum:.1} | cpu {cpu:.1} ms | gpu/cpu {:.2}",
+                up_bytes / ((stage + drain).max(1e-9) * 1e-3) / 1e9, down_bytes / (down.max(1e-9) * 1e-3) / 1e9, total / cpu);
+        }
+    }
+
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
     /// The calls run one at a time under the `Dev` lock, and each reads its results back before returning.
@@ -2296,11 +2502,12 @@ pub(crate) mod dev {
                                   q: &[f32], iq: &[f32], iw: &[f32], nt: usize, n: usize) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
             let be = &*p.be;
-            // Bound temporary memory and use the CPU path for larger shapes.
-            if !matches!(be.name(), "cuda" | "vulkan") || n > 32768 || nt == 0 || nt > n
-                || nt > 1024 || nt * n > 16 * 1024 * 1024
+            // Bound temporary memory and use the CPU path for larger shapes. The queries run in batches of at most
+            // `b`, so the score scratch stays under 16M floats however long the chunk is.
+            if !matches!(be.name(), "cuda" | "hip" | "vulkan") || n > 32768 || nt == 0 || nt > n
                 || k.len() != n * 256 || v.len() != k.len() || ik.len() != n * 128
                 || q.len() != nt * 4096 || iq.len() != nt * 512 || iw.len() != nt * 4 { return None; }
+            let b = (16 * 1024 * 1024 / n).min(1024);
             if cache.as_ref().is_none_or(|c| c.capacity < n || c.rows > n - nt) {
                 *cache = None;
                 // Leave room for decode even at exact prompt chunk boundaries.
@@ -2313,14 +2520,22 @@ pub(crate) mod dev {
             be.put(&v[c.rows * 256..], &c.buf, m + c.rows * 256).ok()?;
             be.put(&ik[c.rows * 128..], &c.buf, 2 * m + c.rows * 128).ok()?;
             c.rows = n;
-            let (tmp, off) = sections(p, &[4*q.len(), 4*iq.len(), 4*iw.len(), 4*nt*n, 4*nt*2048, 4*q.len()])?;
+            let (tmp, off) = sections(p, &[4*q.len(), 4*iq.len(), 4*iw.len(), 4*b*n, 4*b*2048, 4*q.len()])?;
             let addr = |i: usize| tmp.addr() + off[i] as u64;
             for (i, src) in [q, iq, iw].into_iter().enumerate() { be.put(src, &tmp, off[i] / 4).ok()?; }
             let ka = c.buf.addr();
             let va = ka + (4 * m) as u64;
             let ia = ka + (8 * m) as u64;
-            be.nemo_select(addr(1), addr(2), ia, addr(3), addr(4), nt, n, 1.0 / 512f32.sqrt()).ok()?;
-            be.nemo_attend(addr(0), ka, va, addr(4), addr(5), n - nt, nt, 16, 1.0 / 16.0).ok()?;
+            // Each batch re-bases the causal window (nk = p0 + len) and the position (p0), so the launches together
+            // are exactly one launch over all nt queries.
+            let mut start = 0;
+            while start < nt {
+                let len = b.min(nt - start);
+                let p0 = n - nt + start;
+                be.nemo_select(addr(1) + (start * 512 * 4) as u64, addr(2) + (start * 4 * 4) as u64, ia, addr(3), addr(4), len, p0 + len, 1.0 / 512f32.sqrt()).ok()?;
+                be.nemo_attend(addr(0) + (start * 4096 * 4) as u64, ka, va, addr(4), addr(5) + (start * 4096 * 4) as u64, p0, len, 16, 1.0 / 16.0).ok()?;
+                start += len;
+            }
             trip();
             be.get(&tmp, off[5] / 4, q.len()).ok()
         }

@@ -1266,13 +1266,14 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 
 /// The kernel names to load: `cuda::kernel_names_with(false, true)` has the int8 GEMM (`gemmi_*`/`gemmis_*`), which
 /// this backend runs on the RDNA int8 dot (compat.h's `dp4a`) and load as the TU11x dp4a path does (no `gemmd_*`),
-/// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
+/// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`, and the NemoChonk sparse-attention kernels, which
+/// CUDA loads through its own chain.
 fn kernel_names(wmma: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
-              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
+              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_scores", "nemo_select", "nemo_attend", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
 }
 
@@ -1968,6 +1969,17 @@ impl Backend for Gpu {
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
         launch!(self, "nemo_attn_chunk", cfg((nh as u32, nt as u32), 256, 0), q, kc, vc, o, p0 as i32, nh as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        launch!(self, "nemo_select", cfg((nt as u32, 1), 256, 0), scratch, ids, nt as i32, nk as i32);
+        Ok(())
+    }
+
+    fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_attend", cfg((nh as u32, nt as u32), 256, 0), q, k, v, ids, out, p0 as i32, nh as i32, scale);
         Ok(())
     }
 
@@ -2930,6 +2942,86 @@ mod tests {
             }
             eprintln!("nt {nt} nk {nk}: max |diff| {worst:e} of max |score| {scale:e}");
             assert!(worst <= tol * scale, "nt {nt} nk {nk}: max |diff| {worst} of {scale}");
+        }
+    }
+
+    /// The NemoChonk beyond-window chain (`nemo_scores`, `nemo_select`, `nemo_attend`) on random data: a short `nk`
+    /// takes select's positional branch, a long one its radix top-2048. Selection is checked against a float64
+    /// reference with a boundary tolerance, because f32 rounding can swap near-equal scores at the 2048th place.
+    /// attend is compared over the kernel's own selection, so it tests attention and not the ranking.
+    #[test]
+    fn nemo_sparse_matches_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nt, nh) = (3usize, 16usize);
+        let mut st = 7u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        for nk in [100usize, 3000] {
+            let iq: Vec<f32> = (0..nt * 4 * 128).map(|_| 2.0 * rnd()).collect();
+            let iw: Vec<f32> = (0..nt * 4).map(|_| rnd() / 8.0).collect();
+            let ik: Vec<f32> = (0..nk * 128).map(|_| 2.0 * rnd()).collect();
+            let q: Vec<f32> = (0..nt * nh * 256).map(|_| 2.0 * rnd()).collect();
+            let k: Vec<f32> = (0..nk * 256).map(|_| 2.0 * rnd()).collect();
+            let v: Vec<f32> = (0..nk * 256).map(|_| 2.0 * rnd()).collect();
+            let (giq, giw, gik) = (g.alloc(4 * iq.len()).unwrap(), g.alloc(4 * iw.len()).unwrap(), g.alloc(4 * ik.len()).unwrap());
+            let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * k.len()).unwrap(), g.alloc(4 * v.len()).unwrap());
+            let (gsc, gid, go) = (g.alloc(4 * nt * nk).unwrap(), g.alloc(4 * nt * 2048).unwrap(), g.alloc(4 * q.len()).unwrap());
+            g.put(&iq, &giq, 0).unwrap();
+            g.put(&iw, &giw, 0).unwrap();
+            g.put(&ik, &gik, 0).unwrap();
+            g.put(&q, &gq, 0).unwrap();
+            g.put(&k, &gk, 0).unwrap();
+            g.put(&v, &gv, 0).unwrap();
+            let scale = 1.0 / 512f32.sqrt();
+            g.nemo_select(giq.addr(), giw.addr(), gik.addr(), gsc.addr(), gid.addr(), nt, nk, scale).unwrap();
+            let p0 = nk - nt;
+            g.nemo_attend(gq.addr(), gk.addr(), gv.addr(), gid.addr(), go.addr(), p0, nt, nh, 1.0 / 16.0).unwrap();
+            g.sync().unwrap();
+            let ids: Vec<u32> = g.get(&gid, 0, nt * 2048).unwrap();
+            let out: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+            let score = |t: usize, j: usize| -> f64 {
+                (0..4).map(|h| {
+                    let d: f64 = (0..128).map(|i| iq[(t * 4 + h) * 128 + i] as f64 * ik[j * 128 + i] as f64).sum();
+                    d.max(0.0) * iw[t * 4 + h] as f64 * scale as f64
+                }).sum()
+            };
+            let mut worst_att = 0f64;
+            for t in 0..nt {
+                let n = nk - nt + t + 1;
+                if n <= 2048 {
+                    let want: Vec<u32> = (0..n).map(|j| j as u32).collect();
+                    assert_eq!(&ids[t * 2048..t * 2048 + n], &want[..], "nk {nk}: query {t} did not take the positional branch");
+                } else {
+                    let mut s: Vec<f64> = (0..n).map(|j| score(t, j)).collect();
+                    s.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                    let thresh = s[2047];
+                    let sel: Vec<u32> = ids[t * 2048..t * 2048 + 2048].to_vec();
+                    for &j in &sel {
+                        assert!((j as usize) < n, "nk {nk}: query {t} selected key {j} past its causal window");
+                        assert!(score(t, j as usize) >= thresh - 1e-5, "nk {nk}: query {t} selected key {j} far below the boundary");
+                    }
+                    for j in 0..n {
+                        assert!(score(t, j) <= thresh + 1e-5 || sel.contains(&(j as u32)), "nk {nk}: query {t} missed key {j} above the boundary");
+                    }
+                }
+                let na = (p0 + t + 1).min(2048);
+                let sel: Vec<usize> = ids[t * 2048..t * 2048 + na].iter().map(|&j| j as usize).collect();
+                for head in 0..nh {
+                    let at = (t * nh + head) * 256;
+                    let mut sc: Vec<f64> = sel.iter().map(|&j| (0..256).map(|d| q[at + d] as f64 * k[j * 256 + d] as f64).sum::<f64>() / 16.0).collect();
+                    let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+                    for x in &mut sc { *x = (*x - mx).exp(); }
+                    let z: f64 = sc.iter().sum();
+                    let mut worst = 0f64;
+                    for i in 0..256 {
+                        let want: f64 = sel.iter().zip(&sc).map(|(&j, &x)| x * v[j * 256 + i] as f64).sum::<f64>() / z;
+                        worst = worst.max((out[at + i] as f64 - want).abs());
+                    }
+                    worst_att = worst_att.max(worst);
+                    assert!(worst <= 5e-4, "nk {nk}: query {t} head {head}: max |diff| {worst:e}");
+                }
+            }
+            eprintln!("nk {nk}: max |diff| {worst_att:e}");
         }
     }
 
