@@ -1416,6 +1416,7 @@ impl Backend for Vk {
     /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
+    fn alloc_host_mapped(&self, bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> { Ok(Some(self.buf(bytes, HOST)?)) }
 
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());

@@ -363,6 +363,9 @@ pub trait Backend: Send {
     /// Zeroed host memory of `words` u32 that kernels read and write at the `Buf` address. The host pointer is
     /// valid while the `Buf` lives.
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)>;
+    /// Zeroed host memory of `bytes` that kernels and `dtod` write and the host reads fast (cached), with its host pointer,
+    /// valid while the `Buf` lives: read it after a `kick_signal`. `None` where the backend has none.
+    fn alloc_host_mapped(&self, _bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> { Ok(None) }
     /// Host memory of `bytes` that `dtod`, `get` and `put` reach, for state the device copies in and out rarely (the
     /// saved state of each `--parallel` slot), so that it takes RAM instead of VRAM. `None` where the backend has
     /// none; the caller then allocates VRAM.

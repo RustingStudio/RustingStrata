@@ -473,7 +473,7 @@ impl<'a> NemoModel<'a> {
             n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: nd::zeros(d, cfg.n_vocab)?,
-            head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, layers,
+            head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, ahead: nd::Ahead::new(d, cfg.n_expert + cfg.latent + n), layers,
         })
     }
 
@@ -727,6 +727,9 @@ impl<'a> NemoModel<'a> {
     /// from one readback of its block input and router input.
     fn forward_dev(&mut self, tok: u32, want: bool, p0: usize, t0: std::time::Instant) -> Vec<f32> {
         use crate::deepseek::mat::dev;
+        // What the host FFN starts from: the block input and the router input, or the signals of a MoE layer's router logits
+        // and latent (up before the mixer has run) and of its shared expert's row.
+        enum FfnIn { None, Host(Vec<f32>, Option<Vec<f32>>), Ahead(crate::backend::HostSignal, crate::backend::HostSignal) }
         let cfg = &self.cfg;
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let mut emb = vec![0f32; cfg.n_embd];
@@ -735,13 +738,20 @@ impl<'a> NemoModel<'a> {
         let lock = || dev::get().unwrap().lock().unwrap();
         nd.embed(&lock(), &emb).expect("nemochonk: embed");
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
+        // The conditions of `moe` for its device path of one token.
+        let ahead = nd.ahead.as_ref().filter(|_| self.device_moe && 1 < gpu_moe_min() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none());
         for il in 0..cfg.n_layer {
             let t1 = std::time::Instant::now();
             let l = &self.layers[il];
+            let mut early = None;
             // The device lock is held for the queued ops and the readback only: the host FFN takes it for its own GPU work.
             let fin = {
                 let d = lock();
                 if matches!(&l.ffn, Some((_, _, Ffn::Moe { .. }))) { nd.route_read(&d, il, cfg.eps).expect("nemochonk: router input"); }
+                // The router reads the streams before the mixer: its logits and the latent come back while the mixer runs.
+                if let (Some(_), Some((_, _, Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, .. }))) = (ahead, &l.ffn) {
+                    early = nd.moe_route_ahead(&d, [gate_inp, lat_down, up_sh, down_sh]).map(|s| (s, up_sh, down_sh));
+                }
                 match &l.mixer {
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
                         nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, (h, dk, dv, r), cfg.eps, cfg.decay_min),
@@ -749,7 +759,10 @@ impl<'a> NemoModel<'a> {
                         nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps),
                 }.expect("nemochonk: mixer on the GPU");
                 t_mix += t1.elapsed().as_secs_f64();
-                l.ffn.as_ref().map(|_| nd.ffn_in(&d, il, cfg.eps).expect("nemochonk: FFN input"))
+                match early {
+                    Some((s, up_sh, down_sh)) => FfnIn::Ahead(s, nd.moe_shared_ahead(&d, il, up_sh, down_sh, cfg.n_expert + cfg.latent, RELU_CLAMP, cfg.eps).expect("nemochonk: shared expert")),
+                    None => l.ffn.as_ref().map_or(FfnIn::None, |_| { let (c, r) = nd.ffn_in(&d, il, cfg.eps).expect("nemochonk: FFN input"); FfnIn::Host(c, r) }),
+                }
             };
             if let Some(want) = self.chk_mid.get(il) {
                 let got = nd.streams(&lock()).unwrap();
@@ -757,14 +770,19 @@ impl<'a> NemoModel<'a> {
                 eprintln!("CHECK dev layer {il} mixer: streams rel err {:.2e}", (num / den.max(1e-30)).sqrt());
             }
             let t1 = std::time::Instant::now();
-            if let (Some((_, _, ffn)), Some((curs, routed))) = (&l.ffn, fin) {
-                let curs = vec![curs];
-                let upd = match ffn {
-                    Ffn::Dense { up, down } => self.dense(up, down, &curs),
-                    Ffn::Moe { .. } => self.moe(il, &curs, &[routed.unwrap()]),
-                };
-                nd.ffn_out(&lock(), il, &upd[0]).expect("nemochonk: FFN output");
-            }
+            let upd = match (&l.ffn, fin) {
+                (Some((_, _, Ffn::Dense { up, down })), FfnIn::Host(cur, _)) => Some(self.dense(up, down, &[cur])),
+                (Some(_), FfnIn::Host(cur, routed)) => Some(self.moe(il, &[cur], &[routed.unwrap()])),
+                (Some(_), FfnIn::Ahead(route, shared)) => {
+                    let (a, ng, nl) = (ahead.unwrap(), cfg.n_expert, cfg.latent);
+                    let mut logits = a.take(route, 0, ng + nl).expect("nemochonk: router logits and latent");
+                    let lat = logits.split_off(ng);
+                    let shared = Box::new(|| a.take(shared, ng + nl, cfg.n_embd).expect("nemochonk: shared expert"));
+                    Some(self.moe_routed(il, &logits, &lat, &[], Some(shared), 1))
+                }
+                _ => None,
+            };
+            if let Some(upd) = upd { nd.ffn_out(&lock(), il, &upd[0]).expect("nemochonk: FFN output"); }
             t_ffn += t1.elapsed().as_secs_f64();
             if let Some(want) = self.chk.get(il) {
                 let got = nd.streams(&lock()).unwrap();
@@ -1225,9 +1243,8 @@ impl<'a> NemoModel<'a> {
 
     /// Latent MoE: routing on `routed`, experts on its 768-wide projection, the shared expert on `curs`.
     fn moe(&self, il: usize, curs: &[Vec<f32>], routed: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let Some((_, _, Ffn::Moe { gate_inp, bias, lat_down, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
-        let cfg = &self.cfg;
-        let (ne, nl, nt) = (cfg.n_expert, cfg.latent, curs.len());
+        let Some((_, _, Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let nt = curs.len();
         let rs = rows_of(routed);
         // The router, the latent projection and the shared expert's up read inputs that are all ready: one round trip.
         let t_m = std::time::Instant::now();
@@ -1271,7 +1288,16 @@ impl<'a> NemoModel<'a> {
             }
         };
         M_PROJ_NS.fetch_add(t_m.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        if self.dumping() && nt == 1 { self.tr("ffn_moe_logits", il as i32, &logits); }
+        self.moe_routed(il, &logits, &lat, &sh_act, pre_shared.map(|s| Box::new(move || s) as Box<dyn FnOnce() -> Vec<f32>>), nt)
+    }
+
+    /// `moe` from the router logits and the latent on. The shared expert's rows come from `shared`, called once the routed
+    /// experts are done, or without it from its activations `sh_act`.
+    fn moe_routed(&self, il: usize, logits: &[f32], lat: &[f32], sh_act: &[f32], shared: Option<Box<dyn FnOnce() -> Vec<f32> + '_>>, nt: usize) -> Vec<Vec<f32>> {
+        let Some((_, _, Ffn::Moe { bias, up_exps, down_exps, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let cfg = &self.cfg;
+        let (ne, nl) = (cfg.n_expert, cfg.latent);
+        if self.dumping() && nt == 1 { self.tr("ffn_moe_logits", il as i32, logits); }
         // Per token: the experts with the best sigmoid score plus bias, weighted by the plain score.
         let t_route = std::time::Instant::now();
         let sels: Vec<Vec<(usize, f32)>> = logits.par_chunks_exact(ne).map(|lg| {
@@ -1297,7 +1323,7 @@ impl<'a> NemoModel<'a> {
         ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let big = nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
         let (sums, shared): (Vec<Vec<f32>>, Vec<f32>) = if big {
-            self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh, pre_shared)
+            self.moe_experts_chunk(&by_e, &sels, lat, sh_act, up_exps, down_exps, down_sh, shared.map(|s| s()))
         } else {
             // Where each expert runs: the ones in VRAM on the GPU (one round trip for the ups, one for the downs), the
             // others on the CPU from the mapped file, both at once. `expert_opt(.., false)` fills free expert-cache room
@@ -1321,7 +1347,7 @@ impl<'a> NemoModel<'a> {
                 }
             }
             let gather = |uses: &Vec<(usize, usize)>| -> Vec<f32> { uses.iter().flat_map(|&(t, _)| lat[t * nl..(t + 1) * nl].iter().copied()).collect() };
-            if let Some(shared) = pre_shared {
+            if let Some(shared) = shared {
                 // The experts in VRAM run as one grouped pair of GEMMs, the others on the CPU at the same time.
                 let g: Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)> = exs.iter().filter(|x| resident(x)).collect();
                 let c: Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)> = exs.iter().filter(|x| !resident(x)).collect();
@@ -1339,7 +1365,7 @@ impl<'a> NemoModel<'a> {
                 let t_join = std::time::Instant::now();
                 let (gsum, cpu_out) = rayon::join(|| {
                     let t = std::time::Instant::now();
-                    let r = if g.is_empty() { Some(vec![0f32; nt * nl]) } else { crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, &lat, cfg.n_used, RELU_CLAMP) };
+                    let r = if g.is_empty() { Some(vec![0f32; nt * nl]) } else { crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, cfg.n_used, RELU_CLAMP) };
                     GPUS_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     r
                 }, || { let t = std::time::Instant::now(); let r = cpu_run(&c); CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); r });
@@ -1360,7 +1386,7 @@ impl<'a> NemoModel<'a> {
                     a.sort_by_key(|x| x.0);
                     for &(k, d) in a.iter() { let w = sels[t][k].1; for j in 0..nl { sums[t][j] += w * d[j]; } }
                 }
-                return self.moe_finish(il, sums, shared, nt);
+                return self.moe_finish(il, sums, shared(), nt);
             }
             // The shared expert's down rides in the round trip of the routed downs.
             let gpu_side = || -> (Vec<Vec<f32>>, Vec<f32>) {
@@ -1370,7 +1396,7 @@ impl<'a> NemoModel<'a> {
                 let x: Vec<f32> = g.iter().flat_map(|x| gather(x.1)).collect();
                 let mut y = if g.is_empty() { vec![] } else { matvec_rows_many(&g.iter().map(|x| (x.2, x.1.len())).collect::<Vec<_>>(), &x) };
                 y.iter_mut().for_each(|v| *v = relu_sqr(*v));
-                y.extend_from_slice(&sh_act);
+                y.extend_from_slice(sh_act);
                 let mut jobs: Vec<(Mat, usize)> = g.iter().map(|x| (x.3, x.1.len())).collect();
                 jobs.push((*down_sh, nt));
                 let d = matvec_rows_many(&jobs, &y);

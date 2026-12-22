@@ -375,3 +375,29 @@ fn cuda_nemo_iq_matches_host_expert_rows() {
         }
     }
 }
+
+/// What the decode reads ahead of a layer's mixer: a copy into `alloc_host_mapped` memory is there once its `kick_signal`
+/// is up, with more work queued behind it. Backends that cannot signal have no such memory to test.
+#[test]
+fn host_mapped_copy_is_there_once_its_signal_is_up() {
+    for (bk, gpu) in common::backends() {
+        let g: &dyn Backend = &*gpu;
+        let (Some(wait), Some((host, p))) = (g.signal_waiter(), g.alloc_host_mapped(4 * 4096).unwrap()) else { eprintln!("SKIP {bk}: no host signal"); continue };
+        let mut s = 5;
+        for round in 0..8 {
+            let v = rand(4096, &mut s, 2.0);
+            let b = common::up(g, &v);
+            // The second half of the memory gets the next copy while the first is read.
+            g.dtod(&b, 0, &host, 0, 4 * 2048).unwrap();
+            let first = g.kick_signal().unwrap().unwrap();
+            g.dtod(&b, 4 * 2048, &host, 4 * 2048, 4 * 2048).unwrap();
+            let second = g.kick_signal().unwrap().unwrap();
+            for (signal, at) in [(first, 0), (second, 2048)] {
+                wait(signal).unwrap();
+                // SAFETY: inside the mapping `host` owns, and nothing queued writes this half any more.
+                let got = unsafe { std::slice::from_raw_parts(p.cast::<f32>().add(at), 2048) };
+                assert_eq!(got, &v[at..at + 2048], "{bk}, round {round}, half at {at}");
+            }
+        }
+    }
+}
