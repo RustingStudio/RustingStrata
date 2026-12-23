@@ -181,6 +181,11 @@ impl State {
         rollback::rollback(self, start, keep)
     }
 
+    /// Explicitly accept the current verified state and release the rollback undo journal.
+    pub fn commit_rollback(&mut self) {
+        rollback::commit_rollback(self)
+    }
+
     /// Logical K/V bytes retained in the partial-rollback undo journal (0 during ordinary inference).
     pub fn rollback_kv_bytes(&self) -> usize {
         self.undo.as_ref().map_or(0, |u| u.kv_logical_bytes())
@@ -325,6 +330,9 @@ impl<'a> Model<'a> {
     /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
     /// `done(n)` after every n tokens fed.
     pub fn prefill(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize)) -> Vec<f32> {
+        if !tokens.is_empty() {
+            rollback::commit_rollback(st);
+        }
         if tokens.len() < 2 || !self.batched_prefill() {
             return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
@@ -878,7 +886,18 @@ impl<'a> Model<'a> {
         self.step_embed_h(st, x, rope_pos, token).0
     }
 
-    pub fn step_embed_h(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
+    /// Run one token without clearing the active rollback journal (internal replay/verify helper).
+    fn step_raw(&self, st: &mut State, token: u32) -> Vec<f32> {
+        let rope_pos = st.rope_pos;
+        self.step_embed_h_raw(st, self.embed(token), rope_pos, token).0
+    }
+
+    pub fn step_embed_h(&self, st: &mut State, x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
+        rollback::commit_rollback(st);
+        self.step_embed_h_raw(st, x, rope_pos, token)
+    }
+
+    fn step_embed_h_raw(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
@@ -3236,12 +3255,14 @@ mod tests {
                 );
             }
 
-            // Check rollback_tokens replay path when keep exceeds captured snapshot count.
+            // Check rollback_tokens replay path when keep exceeds captured snapshot count (and releases journal).
             let mut rt = State::new_with_kv(&m.cfg, prec);
             m.prefill(&mut rt, &prefix, &mut |_| {});
             let start = rt.pos;
             m.verify_with_rollback(&mut rt, &verify_toks[..3]).unwrap();
             m.rollback_tokens(&mut rt, start, 7, &verify_toks).unwrap();
+            assert_eq!(rt.rollback_total_bytes(), 0, "journal must be released after replay past nsnap");
+            assert!(rt.rollback(start, 1).is_err(), "stale rollback after replay past nsnap must fail");
             let mut ref_rt = State::new_with_kv(&m.cfg, prec);
             m.prefill(&mut ref_rt, &prefix, &mut |_| {});
             for &tok in &verify_toks[..7] {
@@ -3253,6 +3274,201 @@ mod tests {
                 "rollback_tokens replay mismatch ({:?})",
                 prec
             );
+
+            // Lifecycle: verify -> ordinary step invalidates journal -> stale rollback rejected.
+            let mut life = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut life, &prefix, &mut |_| {});
+            let lstart = life.pos;
+            m.verify_with_rollback(&mut life, &verify_toks[..4]).unwrap();
+            assert!(life.rollback_total_bytes() > 0);
+            let _ = m.step(&mut life, cont_tok);
+            assert_eq!(life.rollback_total_bytes(), 0, "ordinary step must release rollback journal");
+            assert!(life.rollback(lstart, 2).is_err(), "stale rollback after ordinary step must fail");
+            assert!(m.rollback_tokens(&mut life, lstart, 2, &verify_toks[..4]).is_err());
+
+            // Lifecycle: repeated rollback (6 -> 3 -> 1) on the same journal.
+            let mut rep = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut rep, &prefix, &mut |_| {});
+            let rstart = rep.pos;
+            m.verify_with_rollback(&mut rep, &verify_toks).unwrap();
+            rep.rollback(rstart, 6).unwrap();
+            assert_eq!(rep.pos, rstart + 6);
+            assert_eq!(rep.rollback_kv_bytes(), 6 * 2 * row_elems * eb);
+            rep.rollback(rstart, 3).unwrap();
+            assert_eq!(rep.pos, rstart + 3);
+            assert_eq!(rep.rollback_kv_bytes(), 3 * 2 * row_elems * eb);
+            rep.rollback(rstart, 1).unwrap();
+            assert_eq!(rep.pos, rstart + 1);
+            assert_eq!(rep.rollback_kv_bytes(), 2 * row_elems * eb);
+            let mut ref_rep = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut ref_rep, &prefix, &mut |_| {});
+            let _ = m.step(&mut ref_rep, verify_toks[0]);
+            assert_eq!(m.step(&mut rep, cont_tok), m.step(&mut ref_rep, cont_tok), "repeated rollback mismatch ({:?})", prec);
+
+            // Lifecycle: explicit commit releases journal without modifying state.
+            let mut com = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut com, &prefix, &mut |_| {});
+            let cstart = com.pos;
+            m.verify_with_rollback(&mut com, &verify_toks[..4]).unwrap();
+            com.commit_rollback();
+            assert_eq!(com.rollback_total_bytes(), 0);
+            assert_eq!(com.pos, cstart + 4);
+            assert!(com.rollback(cstart, 2).is_err(), "rollback after commit must fail");
+
+            // Lifecycle: rollback past a saved checkpoint permanently invalidates it.
+            let mut inv = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut inv, &prefix, &mut |_| {});
+            let istart = inv.pos;
+            m.verify_with_rollback(&mut inv, &verify_toks[..6]).unwrap();
+            // Save checkpoint at pos = istart + 6, then roll back to istart + 2 (< saved pos).
+            inv.save_state().unwrap();
+            assert!(inv.saved_state_bytes() > 0);
+            inv.rollback(istart, 2).unwrap();
+            assert_eq!(inv.saved_state_bytes(), 0, "rewinding past saved checkpoint must invalidate it");
+            assert!(inv.restore_state().is_err(), "restore of invalidated checkpoint must fail");
+            // Even after advancing back to istart + 6, the invalidated checkpoint stays gone.
+            for &tok in &verify_toks[2..6] { let _ = m.step(&mut inv, tok); }
+            assert!(inv.restore_state().is_err(), "restore must remain rejected after re-advancing");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn cpu_hybrid_deltanet_rollback_replay_matches_sequential() {
+        let p = std::env::temp_dir().join(format!("strata-cpu-hybrid-rollback-{}.gguf", std::process::id()));
+        let (vocab, emb, ff, nh, nkv, hd, d_state, n_group, dt_rank, conv_k) =
+            (16u64, 16u64, 32u64, 2u64, 1u64, 8u64, 4u64, 1u64, 2u64, 3u64);
+        let d_inner = dt_rank * d_state;
+        let qkv_ch = d_inner + 2 * n_group * d_state;
+        let dv = d_inner / dt_rank;
+        {
+            let mut g = Vec::new();
+            let s = |b: &mut Vec<u8>, x: &str| { b.extend((x.len() as u64).to_le_bytes()); b.extend(x.as_bytes()); };
+            let kv_u32 = |b: &mut Vec<u8>, k: &str, v: u32| { s(b, k); b.extend(4u32.to_le_bytes()); b.extend(v.to_le_bytes()); };
+            let kv_f32 = |b: &mut Vec<u8>, k: &str, v: f32| { s(b, k); b.extend(6u32.to_le_bytes()); b.extend(v.to_le_bytes()); };
+            let kv_str = |b: &mut Vec<u8>, k: &str, v: &str| { s(b, k); b.extend(8u32.to_le_bytes()); s(b, v); };
+            let mut tensors = vec![
+                ("token_embd.weight".to_string(), vec![emb, vocab]),
+                ("output_norm.weight".to_string(), vec![emb]),
+                ("output.weight".to_string(), vec![emb, vocab]),
+            ];
+            // Layer 0: DeltaNet
+            for (name, dims) in [
+                ("attn_norm.weight", vec![emb]),
+                ("attn_qkv.weight", vec![emb, qkv_ch]),
+                ("attn_gate.weight", vec![emb, d_inner]),
+                ("ssm_beta.weight", vec![emb, dt_rank]),
+                ("ssm_alpha.weight", vec![emb, dt_rank]),
+                ("ssm_dt.bias", vec![dt_rank]),
+                ("ssm_a", vec![dt_rank]),
+                ("ssm_conv1d.weight", vec![conv_k, qkv_ch]),
+                ("ssm_norm.weight", vec![dv]),
+                ("ssm_out.weight", vec![d_inner, emb]),
+                ("post_attention_norm.weight", vec![emb]),
+                ("ffn_gate.weight", vec![emb, ff]),
+                ("ffn_up.weight", vec![emb, ff]),
+                ("ffn_down.weight", vec![ff, emb]),
+            ] { tensors.push((format!("blk.0.{name}"), dims)); }
+            // Layer 1: full attention (qwen35 has q_gate => attn_q outputs 2 * nh * hd)
+            for (name, dims) in [
+                ("attn_norm.weight", vec![emb]),
+                ("attn_q_norm.weight", vec![hd]),
+                ("attn_k_norm.weight", vec![hd]),
+                ("attn_q.weight", vec![emb, 2 * nh * hd]),
+                ("attn_k.weight", vec![emb, nkv * hd]),
+                ("attn_v.weight", vec![emb, nkv * hd]),
+                ("attn_output.weight", vec![nh * hd, emb]),
+                ("post_attention_norm.weight", vec![emb]),
+                ("ffn_gate.weight", vec![emb, ff]),
+                ("ffn_up.weight", vec![emb, ff]),
+                ("ffn_down.weight", vec![ff, emb]),
+            ] { tensors.push((format!("blk.1.{name}"), dims)); }
+
+            g.extend(b"GGUF"); g.extend(3u32.to_le_bytes()); g.extend((tensors.len() as u64).to_le_bytes()); g.extend(14u64.to_le_bytes());
+            kv_str(&mut g, "general.architecture", "qwen35");
+            kv_u32(&mut g, "qwen35.block_count", 2);
+            kv_u32(&mut g, "qwen35.embedding_length", emb as u32);
+            kv_u32(&mut g, "qwen35.feed_forward_length", ff as u32);
+            kv_u32(&mut g, "qwen35.attention.head_count", nh as u32);
+            kv_u32(&mut g, "qwen35.attention.head_count_kv", nkv as u32);
+            kv_u32(&mut g, "qwen35.attention.key_length", hd as u32);
+            kv_f32(&mut g, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+            kv_u32(&mut g, "qwen35.full_attention_interval", 2);
+            kv_u32(&mut g, "qwen35.ssm.conv_kernel", conv_k as u32);
+            kv_u32(&mut g, "qwen35.ssm.state_size", d_state as u32);
+            kv_u32(&mut g, "qwen35.ssm.group_count", n_group as u32);
+            kv_u32(&mut g, "qwen35.ssm.time_step_rank", dt_rank as u32);
+            kv_u32(&mut g, "qwen35.ssm.inner_size", d_inner as u32);
+
+            let mut off = 0u64;
+            let mut blobs = Vec::new();
+            let mut seed = 0x71b5_0003u32;
+            for (name, dims) in &tensors {
+                s(&mut g, name);
+                g.extend((dims.len() as u32).to_le_bytes());
+                for &d in dims { g.extend(d.to_le_bytes()); }
+                g.extend(0u32.to_le_bytes());
+                g.extend(off.to_le_bytes());
+                let n = dims.iter().product::<u64>() as usize;
+                let norm = name.ends_with("_norm.weight");
+                let neg_a = name.ends_with("ssm_a");
+                let mut blob = Vec::with_capacity(n * 4);
+                for _ in 0..n {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let v = if norm { 1.0f32 } else if neg_a { -0.5f32 } else { (seed >> 8) as f32 / 134217728.0 - 0.0625 };
+                    blob.extend(v.to_le_bytes());
+                }
+                while blob.len() % 32 != 0 { blob.push(0); }
+                off += blob.len() as u64;
+                blobs.push(blob);
+            }
+            while g.len() % 32 != 0 { g.push(0); }
+            for b in blobs { g.extend(b); }
+            std::fs::write(&p, g).unwrap();
+        }
+
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert_eq!(m.cfg.layers, vec![LayerKind::Delta, LayerKind::Attn]);
+        let prefix: Vec<u32> = vec![1, 4, 7];
+        let verify_toks: Vec<u32> = vec![2, 5, 8, 11, 14, 3, 6, 9];
+        let cont_tok = 12u32;
+        let single_delta_bytes =
+            ((conv_k - 1) * qkv_ch + dt_rank * dv * d_state) as usize * std::mem::size_of::<f32>();
+
+        for prec in [CpuKvPrecision::F32, CpuKvPrecision::F16] {
+            let mut st = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut st, &prefix, &mut |_| {});
+            let start = st.pos;
+            m.verify_with_rollback(&mut st, &verify_toks).unwrap();
+            // Total retained rollback memory holds ONE DeltaNet checkpoint (not R copies) and 0 full-attn KV bytes.
+            assert_eq!(st.rollback_kv_bytes(), 0);
+            assert_eq!(st.rollback_total_bytes(), single_delta_bytes);
+            if prec == CpuKvPrecision::F32 {
+                eprintln!(
+                    "hybrid-deltanet-rollback-mem (R={}): per-token={}B -> single-cp={}B ({}x smaller)",
+                    verify_toks.len(),
+                    verify_toks.len() * single_delta_bytes,
+                    st.rollback_total_bytes(),
+                    verify_toks.len()
+                );
+            }
+            // Direct State::rollback on DeltaNet state must refuse instead of leaving recurrent state stale.
+            assert!(st.rollback(start, 3).is_err());
+
+            // Repeated rollback_tokens across 6 -> 3 -> 1 on the same journal.
+            m.rollback_tokens(&mut st, start, 6, &verify_toks).unwrap();
+            m.rollback_tokens(&mut st, start, 3, &verify_toks).unwrap();
+            let mut ref_st = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut ref_st, &prefix, &mut |_| {});
+            for &tok in &verify_toks[..3] { let _ = m.step(&mut ref_st, tok); }
+            assert_eq!(
+                m.step(&mut st, cont_tok),
+                m.step(&mut ref_st, cont_tok),
+                "hybrid DeltaNet rollback_tokens continuation mismatch ({:?})",
+                prec
+            );
+            assert_eq!(st.rollback_total_bytes(), 0);
         }
         let _ = std::fs::remove_file(&p);
     }
