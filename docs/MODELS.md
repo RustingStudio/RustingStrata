@@ -324,6 +324,10 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
   expert go in one round trip. The routed experts run in groups, the ones not in VRAM streamed up; the staged ones
   that get at most `STRATA_NEMO_CPUMIN` tokens in the chunk run on the CPU instead, at the same time, so their
   weights do not cross PCIe.
+- `--arena` on a discrete card moves the routed experts at load into host memory the GPU copies from directly, layer by
+  layer while 6 GB of RAM stay free and the driver has room. The MXFP4 file needs 48 GB for it, and all of them fit with
+  64 GB of RAM. The file does not have to fit: experts without room are read from the mapped file as without the flag.
+  The output does not change. On RADV the GTT size is a limit too, half of the RAM by default (`ttm.pages_limit`).
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);

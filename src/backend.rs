@@ -246,6 +246,10 @@ pub trait Backend: Send {
     /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
     /// to read from the GPU; the default is `alloc_host`.
     fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
+    /// `bytes` of host RAM, with its host address, that the host reads at full speed and that a `htod` copies from in
+    /// place, without the staging buffer: a home for experts outside VRAM (`--arena`). Not zeroed. Its bytes must not
+    /// change while a copy from it may be queued. Ok(None): the backend has no such memory (the default) or no room.
+    fn alloc_host_mapped(&self, _bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> { Ok(None) }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }

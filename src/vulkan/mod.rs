@@ -372,6 +372,8 @@ struct State {
     copied: (usize, usize),
     /// Live buffers by start address: (buffer, bytes).
     bufs: BTreeMap<u64, (vk::Buffer, usize)>,
+    /// The buffers of `alloc_host_mapped` by host address: `htod` copies from them in place.
+    hosts: BTreeMap<usize, (vk::Buffer, usize)>,
     /// Host-mapped words: the error that `moe_combine` sets when it gives up waiting for the CPU worker, then the
     /// polls the combines spent waiting since the last wait here (see mb_wait.glsl). Buffer, memory, host pointer,
     /// device address.
@@ -385,14 +387,16 @@ struct State {
     step_pos: Option<(u64, usize)>,
 }
 
-/// Owner of one `Buf`: the buffer and its memory, freed on drop.
-struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize }
+/// Owner of one `Buf`: the buffer and its memory, freed on drop. `host`: its host address when it came from
+/// `alloc_host_mapped`, else 0.
+struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize, host: usize }
 
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
+        if self.host != 0 { st.hosts.remove(&self.host); crate::weights::driver_memory(self.host, 0); }
         // Host buffers are mapped in `buf` (`device_bytes` 0): unmapping precedes the free.
         if self.device_bytes == 0 { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
@@ -674,7 +678,7 @@ impl Vk {
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
-            pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
+            pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
@@ -1197,17 +1201,24 @@ impl Vk {
     }
 
     /// A zeroed buffer of `bytes` in memory `wants`; unless `DEVICE`, mapped, with its host pointer.
-    fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> {
+    fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> { self.buf_as(bytes, wants, false) }
+
+    /// `buf`; `home`: host memory for `alloc_host_mapped`, which is not zeroed and which `htod` finds by its host address.
+    fn buf_as(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], home: bool) -> anyhow::Result<(Buf, *mut u8)> {
         let (buf, mem) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes } };
+        let mut owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes }, host: 0 };
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes));
         let mut ptr = std::ptr::null_mut();
         if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
-            unsafe { ptr.write_bytes(0, bytes) };
+            if home {
+                owner.host = ptr as usize;
+                st.hosts.insert(ptr as usize, (buf, bytes));
+                crate::weights::driver_memory(ptr as usize, bytes);
+            } else { unsafe { ptr.write_bytes(0, bytes) }; }
         } else {
             // Outside any graph being recorded: zeroing is done once, now.
             let cb = self.0.open_cb(&mut st)?;
@@ -1225,6 +1236,13 @@ impl State {
         let (&a, &(b, len)) = self.bufs.range(..=addr).next_back().with_context(|| format!("{addr:#x} is not a device buffer"))?;
         ensure!(addr - a + bytes as u64 <= len as u64, "{bytes} bytes at {addr:#x} pass the end of its buffer");
         Ok((b, addr - a))
+    }
+
+    /// The `alloc_host_mapped` buffer that holds all of `src`, and the offset of `src` in it.
+    fn home_of(&self, src: &[u8]) -> Option<(vk::Buffer, u64)> {
+        let p = src.as_ptr() as usize;
+        let (&a, &(b, len)) = self.hosts.range(..=p).next_back()?;
+        (p - a + src.len() <= len).then_some((b, (p - a) as u64))
     }
 }
 
@@ -1426,6 +1444,22 @@ impl Backend for Vk {
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
 
+    /// Cached host memory only (`HOST[0]`): the CPU experts read it too. None on an iGPU, whose device memory is that
+    /// RAM already, and when the heap's budget would keep less than 1 GiB for the driver's own host allocations.
+    fn alloc_host_mapped(&self, bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> {
+        let m = &self.0.mem;
+        let ty = m.memory_types[..m.memory_type_count as usize].iter().find(|t| mem_type_ok(t.property_flags, HOST[0], false));
+        let Some(heap) = ty.map(|t| t.heap_index as usize).filter(|_| !self.0.igpu) else { return Ok(None) };
+        if self.0.budget {
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+            unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+            let _ = p;
+            if b.heap_budget[heap].saturating_sub(b.heap_usage[heap]) < bytes as u64 + (1 << 30) { return Ok(None); }
+        }
+        self.buf_as(bytes, &HOST[..1], true).map(Some)
+    }
+
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();
@@ -1445,6 +1479,30 @@ impl Backend for Vk {
         // Larger copies fill `staging` front to back and wait only when it is full, so a run of uploads (experts
         // streamed in prefill) overlaps each copy on the GPU with the host filling the next.
         ensure!(st.rec.is_none(), "a host copy while recording a graph");
+        // From `alloc_host_mapped` memory the device copies in place: no host copy, no staging, no wait.
+        if let Some((s, so)) = st.home_of(src) {
+            let (b, o) = st.find(dst.addr() + off as u64, src.len())?;
+            let r = [vk::BufferCopy::default().src_offset(so).dst_offset(o).size(src.len() as u64)];
+            if st.beside {
+                let cb = self.0.topen(&mut st)?;
+                unsafe { self.0.dev.cmd_copy_buffer(cb, s, b, &r) };
+                st.tbytes += src.len();
+                if st.tbytes >= SUBMIT_BYTES { self.0.tsubmit(&mut st)?; }
+            } else {
+                // Submitted as the copies through `staging` below: before new work piles up behind them, and as soon as
+                // a few MB are queued. Else a run of cache swaps waits for the next decode step, which then pays for it.
+                if st.cur.is_some() && st.ops != st.copied.0 { self.0.submit(&mut st, None, false)?; }
+                let cb = self.0.open_cb(&mut st)?;
+                unsafe { self.0.dev.cmd_copy_buffer(cb, s, b, &r) };
+                if !st.batch { self.0.barrier(cb, false); }
+                st.copied = (st.ops, st.copied.1 + src.len());
+                if st.copied.1 >= SUBMIT_BYTES { self.0.submit(&mut st, None, false)?; }
+                // Command buffers come back only at a wait, and these copies have no staging that fills up and waits:
+                // without one, filling 10 GB of expert slots left 2500 of them in 200 MB of VRAM.
+                if !st.batch && st.used.len() >= 64 { self.0.flush(&mut st)?; }
+            }
+            return Ok(());
+        }
         if st.beside {
             for (i, c) in src.chunks(STAGING).enumerate() {
                 if st.staged + c.len() > STAGING {
@@ -2865,6 +2923,40 @@ fn host_readback_waits_only_for_the_requested_submission() -> anyhow::Result<()>
     wait(second)?;
     for i in 0..64 { assert_eq!(unsafe { pb.cast::<f32>().add(i).read_volatile() }, 1.0); }
     Ok(())
+}
+
+#[test]
+fn vulkan_htod_copies_from_mapped_host_memory_in_place() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let n = 3 << 20;
+    let Some((home, at)) = vk.alloc_host_mapped(n).unwrap() else { eprintln!("SKIP: no mapped host memory"); return; };
+    let data = unsafe { std::slice::from_raw_parts_mut(at, n) };
+    for (i, b) in data.iter_mut().enumerate() { *b = (i * 7 + i / 251) as u8; }
+    let data = &*data;
+    let dst = vk.alloc(n).unwrap();
+    let read = |off: usize, len: usize| { let mut out = vec![0u8; len]; vk.dtoh(&dst, off, &mut out).unwrap(); out };
+    // On the main queue: nothing goes through `staging`, and the page advice of `cold` leaves the bytes alone.
+    crate::weights::NO_FIT.set(true);
+    crate::weights::cold(data);
+    crate::weights::NO_FIT.set(false);
+    vk.sync().unwrap();
+    vk.htod(&data[256..256 + (2 << 20)], &dst, 512).unwrap();
+    assert_eq!(vk.0.st().staged, 0, "the copy went through staging");
+    assert!(read(512, 2 << 20) == data[256..256 + (2 << 20)]);
+    // Beside the kernels (the transfer queue where there is one), at an odd offset and size.
+    vk.copy_beside(&mut || vk.htod(&data[4099..4099 + 100_001], &dst, 1031)).unwrap();
+    vk.copy_join().unwrap();
+    assert!(read(1031, 100_001) == data[4099..4099 + 100_001]);
+    vk.beside(&mut || vk.htod(&data[..n], &dst, 0)).unwrap();
+    vk.beside_join().unwrap();
+    assert!(read(0, n) == *data);
+    // Other host memory still goes through `staging`; a dropped home is forgotten.
+    let other = vec![9u8; 1 << 20];
+    vk.htod(&other, &dst, 0).unwrap();
+    assert!(vk.0.st().staged > 0);
+    assert!(read(0, 1 << 20) == other);
+    drop(home);
+    assert!(vk.0.st().hosts.is_empty());
 }
 
 #[test]

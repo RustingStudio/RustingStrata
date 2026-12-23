@@ -97,6 +97,8 @@ pub struct NemoModel<'a> {
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
+    /// The host memory of the expert tensors `expert_homes` moved: the same rule.
+    _homes: Vec<crate::backend::Buf>,
 }
 
 /// A small tensor as f32 values, read from the host map (a GPU copy of it would never be used).
@@ -160,6 +162,46 @@ fn repack_fp8(name: &str, m: &Mat) -> Option<Box<[u8]>> {
     const CHUNK: usize = 1 << 16;  // values a task: 128 KiB of BF16
     let mut out = vec![0u8; m.data.len() / 64 * 33].into_boxed_slice();
     m.data.par_chunks(2 * CHUNK).zip(out.par_chunks_mut(CHUNK / 32 * 33)).all(|(s, d)| crate::quant::bf16_blocks_to_mxfp8(s, d)).then_some(out)
+}
+
+/// `--arena` where the GPU copies from host memory in place (`Backend::alloc_host_mapped`, Vulkan on a discrete card):
+/// the routed experts move there, tensor by tensor from the first layer on, at most `cap` bytes and as long as 6 GB of
+/// RAM stay free. Staged experts and expert cache fills then skip the staging buffer, and the CPU experts read the same
+/// copy. The tensors after that stay where the file is (mapped, or in RAM when `--arena` read all of it). The returned
+/// buffers own the memory the `Mat`s of `layers` point into.
+fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backend::Buf> {
+    const SPARE: usize = 6 << 30;
+    let Some(d) = crate::deepseek::mat::dev::get() else { return vec![] };
+    let d = d.lock().unwrap();
+    let Some(p) = d.parts.first() else { return vec![] };
+    let t0 = std::time::Instant::now();
+    let (mut homes, mut bytes, mut all, mut full) = (vec![], 0usize, 0usize, false);
+    for (il, l) in layers.iter_mut().enumerate() {
+        let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut l.ffn else { continue };
+        for (name, m) in [("ffn_up_exps", up_exps), ("ffn_down_exps", down_exps)] {
+            let n = m.data.len();
+            all += n;
+            if full { continue; }
+            full = bytes + n > cap || crate::memory::available_ram().is_none_or(|r| (r as usize) < n + SPARE);
+            let home = if full { None } else { p.be.alloc_host_mapped(n).unwrap_or_else(|e| { crate::say!("arena: {e:#}"); None }) };
+            let Some((b, at)) = home else { full = true; continue };
+            // SAFETY: `n` bytes of a live allocation nothing else uses yet. After the copy they are only read, and `b`
+            // goes to `NemoModel::_homes`, which drops after every `Mat` of the model.
+            let to = unsafe { std::slice::from_raw_parts_mut(at, n) };
+            if let Err(e) = g.move_out(&g.tensors[&format!("blk.{il}.{name}.weight")], to) {
+                crate::say!("arena: {e:#}");
+                full = true;
+                continue;
+            }
+            m.data = unsafe { std::slice::from_raw_parts(at, n) };
+            bytes += n;
+            homes.push(b);
+        }
+    }
+    if p.be.name() == "vulkan" {
+        crate::say!("arena: {} of {} MB of NemoChonk's experts in host memory the GPU copies from, {:.1} s", bytes >> 20, all >> 20, t0.elapsed().as_secs_f64());
+    }
+    homes
 }
 
 static HITS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
@@ -303,7 +345,10 @@ fn proj(ms: &[&Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
 fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
 
 impl<'a> NemoModel<'a> {
-    pub fn new(g: &'a Gguf) -> Result<Self> {
+    pub fn new(g: &'a Gguf) -> Result<Self> { Self::with_arena(g, if g.moe.arena { usize::MAX } else { 0 }) }
+
+    /// `new` with at most `arena` bytes of routed experts in host memory the GPU copies from (`expert_homes`).
+    pub fn with_arena(g: &'a Gguf, arena: usize) -> Result<Self> {
         let cfg = NemoConfig::from_gguf(g)?;
         // `Mat::load` puts a matrix in VRAM when the GPU path is open (STRATA_DS_GPU=1); the routed experts stay mapped.
         let packs = std::cell::RefCell::new(Packs::default());
@@ -346,6 +391,7 @@ impl<'a> NemoModel<'a> {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
         let out_w = load(g, "output.weight", &packs)?;
+        let homes = if arena > 0 { expert_homes(g, &mut layers, arena) } else { vec![] };
         let packs = packs.into_inner();
         if !packs.boxes.is_empty() {
             crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
@@ -374,8 +420,12 @@ impl<'a> NemoModel<'a> {
             chk: vec![],
             chk_mid: vec![],
             _repacked: packs.boxes,
+            _homes: homes,
         })
     }
+
+    /// The routed-expert tensors `--arena` moved to host memory the GPU copies from.
+    pub fn arena_tensors(&self) -> usize { self._homes.len() }
 
     pub fn reset(&mut self) {
         for r in &mut self.rec { r.conv.fill(0.0); r.state.fill(0.0); }

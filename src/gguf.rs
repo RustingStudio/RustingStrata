@@ -372,6 +372,35 @@ impl Gguf {
         (&m.1, (*o as u64) + t.offset)
     }
 
+    /// Copy the bytes of `t` to `dst`, where its reader keeps them from now on, and give back the RAM the file held
+    /// for them: the page cache of a mapped file, or the anonymous pages of `--arena`, which become a mapping of the
+    /// file again (Linux; elsewhere an anonymous tensor is an error). `bytes` still returns the same bytes after it.
+    pub fn move_out(&self, t: &TensorInfo, dst: &mut [u8]) -> anyhow::Result<()> {
+        use rayon::prelude::*;
+        const PIECE: usize = 16 << 20;
+        let (src, (path, off)) = (self.bytes(t), self.file_of(t));
+        anyhow::ensure!(src.len() == dst.len(), "{}: {} bytes into {}", t.name, src.len(), dst.len());
+        let f = std::fs::File::open(path)?;
+        if matches!(self.files[t.file].0.0, Bytes::Anon(_)) {
+            anyhow::ensure!(cfg!(target_os = "linux"), "no file mapping over anonymous memory here");
+            dst.par_chunks_mut(PIECE).zip(src.par_chunks(PIECE)).for_each(|(d, s)| d.copy_from_slice(s));
+            // `dst` holds the bytes already: a failure here only keeps RAM.
+            #[cfg(target_os = "linux")]
+            if let Err(e) = map_over(&f, src, off) { crate::say!("arena: {} keeps its RAM: {e}", t.name); }
+            return Ok(());
+        }
+        // Reading the whole file ahead, now or after the load (`serve`), would bring these pages back.
+        let mut st = self.preloads.lock().unwrap_or_else(|e| e.into_inner());
+        st.handles.clear();
+        st.deferred_files.clear();
+        st.deferred_log = None;
+        drop(st);
+        dst.par_chunks_mut(PIECE).enumerate().try_for_each(|(i, d)| read_exact_at(&f, d, off + (i * PIECE) as u64))?;
+        #[cfg(target_os = "linux")]
+        drop_cache(&f, off, dst.len());
+        Ok(())
+    }
+
     /// The mapped byte ranges of the routed-expert tensors: (file index, byte offset, length), page-aligned outward.
     /// `STRATA_MLOCK_EXPERTS` locks these (they are what a prompt streams; the rest of the file — dense weights, the
     /// n-gram table — reads through the page cache). Ranges are merged before they are returned, so overlapping or
@@ -1171,6 +1200,32 @@ fn read_exact_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result
     }
 }
 
+/// `n` bytes of `f` from `off` leave the page cache (POSIX_FADV_DONTNEED).
+#[cfg(target_os = "linux")]
+fn drop_cache(f: &std::fs::File, off: u64, n: usize) {
+    unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
+    use std::os::fd::AsRawFd;
+    unsafe { posix_fadvise(f.as_raw_fd(), off as i64, n as i64, 4) };
+}
+
+/// The whole pages inside `b`, anonymous memory that holds the bytes of `f` from `off` on, become a read-only mapping
+/// of the file: the same bytes at the same addresses, and their RAM is free.
+#[cfg(target_os = "linux")]
+fn map_over(f: &std::fs::File, b: &[u8], off: u64) -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+    }
+    use std::os::fd::AsRawFd;
+    const PAGE: usize = 4096;
+    let a = b.as_ptr() as usize;
+    let (pa, pb) = (a.next_multiple_of(PAGE), (a + b.len()) & !(PAGE - 1));
+    if pb <= pa { return Ok(()); }
+    const READ: i32 = 1;
+    const PRIVATE_FIXED: i32 = 0x02 | 0x10;
+    let r = unsafe { mmap(pa as *mut _, pb - pa, READ, PRIVATE_FIXED, f.as_raw_fd(), (off + (pa - a) as u64) as i64) };
+    if r as usize == pa { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
 /// The file in anonymous memory, read by one thread a CPU in 64 MB pieces; each piece then leaves the page cache, so
 /// the file is not held twice.
 fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memmap2::MmapMut> {
@@ -1191,11 +1246,7 @@ fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memma
                 let dst = unsafe { std::slice::from_raw_parts_mut((base + a) as *mut u8, n) };
                 read_exact_at(f, dst, a as u64)?;
                 #[cfg(target_os = "linux")]
-                unsafe {
-                    unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
-                    use std::os::fd::AsRawFd;
-                    posix_fadvise(f.as_raw_fd(), a as i64, n as i64, 4);
-                }
+                drop_cache(f, a as u64, n);
             }
         })).collect();
         for h in hs { h.join().map_err(|_| anyhow::anyhow!("arena reader panicked"))??; }
