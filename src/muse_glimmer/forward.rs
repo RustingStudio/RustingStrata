@@ -207,6 +207,13 @@ fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> 
     })
 }
 
+/// Query heads one attention task takes: a whole K/V group, which reads each key once for all its heads, or a part of
+/// it when the step has fewer groups than the pool has threads (one token of a two-K/V-head model has two).
+fn heads_per_task(rep: usize, groups: usize, threads: usize) -> usize {
+    let want = (rep * groups / threads).clamp(1, rep);
+    (1..=want).rev().find(|w| rep % w == 0).unwrap_or(1)
+}
+
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
@@ -283,17 +290,19 @@ impl<'a> MuseModel<'a> {
         let swa = cfg.swa[il];
         let window = cfg.window;
         let mut o = vec![0f32; nt * qw];
-        o.par_chunks_mut(rep * hd).enumerate().for_each(|(g, og)| {
-            let (t, kvh) = (g / nkv, g % nkv);
+        let nq = heads_per_task(rep, nt * nkv, rayon::current_num_threads());
+        o.par_chunks_mut(nq * hd).enumerate().for_each(|(g, og)| {
+            let (t, h0) = (g / (nh / nq), g % (nh / nq) * nq);
+            let kvh = h0 / rep;
             let pos = p0 + t;
             let lo = if swa { (pos + 1).saturating_sub(window).max(base) } else { base };
             let np = pos + 1 - lo;
-            let mut sc = vec![0f32; rep * np];
+            let mut sc = vec![0f32; nq * np];
             for i in 0..np {
                 let off = (lo - base + i) * kvw + kvh * hd;
                 let kp = &ck[off..off + hd];
-                for r in 0..rep {
-                    let qh = &q[(t * nh + kvh * rep + r) * hd..(t * nh + kvh * rep + r + 1) * hd];
+                for r in 0..nq {
+                    let qh = &q[(t * nh + h0 + r) * hd..(t * nh + h0 + r + 1) * hd];
                     sc[r * np + i] = crate::weights::dot(qh, kp) * scale;
                 }
             }
@@ -574,11 +583,11 @@ mod tests {
         assert!(!crate::gguf::is_matrix(&[256, 512, 8]));
     }
 
-    #[test]
-    fn rejected_draft_keeps_the_window_at_the_trim_boundary() {
+    /// One sliding-window layer of zero matrices with empty caches.
+    fn test_model(n_head: usize, head_dim: usize, n_head_kv: usize, window: usize) -> MuseModel<'static> {
         let cfg = MuseConfig {
-            n_layer: 1, n_ctx: 512, n_ctx_train: 512, n_embd: 8, n_ff: 8, n_head: 1, n_head_kv: 1,
-            head_dim: 8, n_vocab: 8, eps: 1e-5, post_eps: 1e-8, rope_base: 10000.0, window: 8,
+            n_layer: 1, n_ctx: 512, n_ctx_train: 512, n_embd: 8, n_ff: 8, n_head, n_head_kv,
+            head_dim, n_vocab: 8, eps: 1e-5, post_eps: 1e-8, rope_base: 10000.0, window,
             swa: vec![true], rope: vec![true], softcap: 0.0, logit_scale: 1.0, n_expert: 0,
         };
         let mat = || Mat { data: &[0; 256], ty: crate::quant::GgmlType::F32, rows: 8, cols: 8,
@@ -589,13 +598,21 @@ mod tests {
             k_norm: norm(), post_attn_norm: norm(), ffn_norm: norm(), ffn_gate: mat(), ffn_up: mat(),
             ffn_down: mat(), post_ffw_norm: norm(),
         };
-        // The anchor fits in the slack. Appending a draft would trigger a trim.
-        let rows = cfg.window + 255;
-        let mut m = MuseModel {
+        MuseModel {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
-            k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
-            cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![],
-        };
+            k_cache: vec![vec![]], v_cache: vec![vec![]],
+            cache_base: vec![0], toks: vec![], capture_layers: vec![0], pending_feats: vec![],
+        }
+    }
+
+    #[test]
+    fn rejected_draft_keeps_the_window_at_the_trim_boundary() {
+        let mut m = test_model(1, 8, 1, 8);
+        // The anchor fits in the slack. Appending a draft would trigger a trim.
+        let rows = m.cfg.window + 255;
+        m.k_cache = vec![vec![1.0; rows * 8]];
+        m.v_cache = vec![vec![2.0; rows * 8]];
+        m.toks = vec![0; rows];
         let (accepted, _) = m.verify_greedy(0, &[1; 15], &[]);
         assert!(accepted.is_empty());
         assert_eq!(m.pending_feats.len(), 1);
@@ -608,6 +625,35 @@ mod tests {
         assert_eq!(m.pending_feats.len(), 17);
         assert_eq!(m.cache_base[0], m.toks.len() - m.cfg.window);
         assert_eq!(m.k_cache[0].len(), m.cfg.window * 8);
+    }
+
+    #[test]
+    fn heads_per_task_fills_the_pool_and_divides_the_group() {
+        assert_eq!(heads_per_task(16, 2, 8), 4);
+        assert_eq!(heads_per_task(16, 2, 16), 2);
+        assert_eq!(heads_per_task(16, 2, 64), 1);
+        assert_eq!(heads_per_task(16, 512, 16), 16);
+        assert_eq!(heads_per_task(12, 2, 5), 4);
+        assert_eq!(heads_per_task(1, 1, 8), 1);
+    }
+
+    #[test]
+    fn attention_does_not_depend_on_the_thread_count() {
+        let mut m = test_model(8, 8, 2, 12);
+        let mut s = 1u32;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n).map(|_| { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 16) as f32 / 32768.0 - 1.0 }).collect()
+        };
+        m.k_cache = vec![rnd(20 * 16)];
+        m.v_cache = vec![rnd(20 * 16)];
+        for (p0, nt) in [(19, 1), (17, 3)] {
+            let q = rnd(nt * 64);
+            let run = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+                .install(|| m.attention(0, &q, p0, nt));
+            let one = run(1);
+            assert!(one.iter().any(|v| *v != 0.0));
+            for threads in [3, 8, 32] { assert_eq!(one, run(threads), "{threads} threads"); }
+        }
     }
 
     #[test]
