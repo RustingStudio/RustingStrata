@@ -75,6 +75,9 @@ The image projector (`--mmproj`) and the n-gram table (`--ple`) are set there to
 the model that loads with them: another model keeps its own. Empty takes the default back (the flag, else a file next
 to the model); `none` loads no projector.
 
+A GGUF containing only the PLE n-gram table cannot run on its own. Select the matching model GGUF and enter the
+table's path in the **n-gram table (PLE)** field. On the command line, use `--model model.gguf --ple table.gguf`.
+
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
 `"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk` (`"dynamic"` or a token count), `parallel`, `device` as a string such as
 `"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,

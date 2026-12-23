@@ -345,7 +345,7 @@ impl Gguf {
     }
 
     /// Whether a file holds only the n-gram table (`per_layer_token_embd.weight`).
-    fn is_ple_only(tensors: &BTreeMap<String, TensorInfo>) -> bool {
+    pub(crate) fn is_ple_only(tensors: &BTreeMap<String, TensorInfo>) -> bool {
         !tensors.is_empty() && tensors.keys().all(|n| n == PLE_TENSOR)
     }
 
@@ -1322,6 +1322,19 @@ mod tests {
         let full = Gguf::head(&p).unwrap().is_mtp_head();
         std::fs::remove_file(&p).unwrap();
         assert!(head && !full);
+    }
+
+    #[test]
+    fn tokenizer_points_to_ple_only_for_a_standalone_table() {
+        let p = std::env::temp_dir().join(format!("strata-{}-table.gguf", std::process::id()));
+        let error = || crate::tokenizer::Tokenizer::from_gguf(&Gguf::head(&p).unwrap()).err().unwrap().to_string();
+        write_gguf(&p, &[(PLE_TENSOR, 64)]);
+        let table = error();
+        write_gguf(&p, &[(PLE_TENSOR, 64), ("blk.0.attn_norm.weight", 64)]);
+        let mixed = error();
+        std::fs::remove_file(&p).unwrap();
+        assert!(table.contains("n-gram table") && table.contains("--ple"), "{table}");
+        assert_eq!(mixed, "missing GGUF key tokenizer.ggml.model");
     }
 
     /// Page ranges round outward and overlapping ones merge into one that covers each byte once.
