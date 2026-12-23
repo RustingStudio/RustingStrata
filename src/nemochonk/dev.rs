@@ -3,16 +3,13 @@
 //! the router input come back in one readback, the host runs the FFN (`moe` or `dense`), and its output goes back up
 //! with the stream write queued behind it.
 //! Attention runs plain over the cache within `CTX` keys, the model's indexer `top_k`; a chunk beyond grows the
-//! caches to at most `KV_MAX` and lets the device select the top-2048 keys per query.
+//! caches to at most the configured context (`kv_max`) and lets the device select the top-2048 keys per query.
 use crate::backend::Buf;
 use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Rows of the device K/V and indexer caches of an attention layer.
 pub(super) const CTX: usize = 2048;
-
-/// The largest context the caches grow to, the old path's `NemoSparse` ceiling.
-pub(super) const KV_MAX: usize = 32768;
 
 /// Sparse-attention attribution (`STRATA_NEMO_PROF_ATTN`): run time of the selection scoring and of the
 /// gather-attend, each drained right after its enqueue.
@@ -54,6 +51,8 @@ pub(super) struct NemoDev {
     pub sel_ids: Option<Buf>,
     /// Rows the K/V and indexer caches hold.
     pub kv_cap: usize,
+    /// The largest the caches grow to: the configured context (`n_ctx`).
+    pub kv_max: usize,
     pub logits: Buf,
     pub head_read: Buf,
     pub out_norm: Buf,
@@ -65,6 +64,14 @@ pub(super) struct NemoDev {
 pub(super) struct AttnDims { pub nh: usize, pub hd: usize, pub id: usize, pub ih: usize }
 
 fn be(d: &Dev) -> &dyn crate::backend::Backend { &*d.parts[0].be }
+
+/// Allocate `bytes` on the first GPU, giving back expert slots first when VRAM is short (as `rows_on` does).
+fn grow_alloc(d: &mut Dev, bytes: usize) -> Option<Buf> {
+    match be(d).alloc(bytes) {
+        Ok(b) => Some(b),
+        Err(_) => { d.release(0, bytes); be(d).alloc(bytes).ok() }
+    }
+}
 
 pub(super) fn upload(d: &Dev, v: &[f32]) -> Option<Buf> {
     d.small_f32(v)
@@ -112,26 +119,27 @@ impl NemoDev {
     }
 
     /// Grow the K/V and indexer caches to hold `need` rows, keeping the device's first `rows` of them; the selection
-    /// scratch is allocated with the first growth. None unless a reallocation or the copy fails.
-    pub fn grow_kv(&mut self, d: &Dev, need: usize, rows: usize) -> Option<()> {
-        let cap = (need + 128).next_multiple_of(CTX).min(KV_MAX);
+    /// scratch is allocated with the first growth. The capacity overshoots `need` by a quarter (clamped to `kv_max`,
+    /// so it never passes the configured context) to spare repeated reallocations. None unless a reallocation or the
+    /// copy fails.
+    pub fn grow_kv(&mut self, d: &mut Dev, need: usize, rows: usize) -> Option<()> {
+        let cap = (need + 128 + need / 4).next_multiple_of(CTX).min(self.kv_max);
         if cap <= self.kv_cap { return Some(()); }
-        let b = be(d);
         let AttnDims { hd, id, .. } = self.dims;
         for l in &mut self.layers {
             let Some(kv) = &mut l.kv else { continue };
             let old = if rows > 0 {
-                Some((b.get::<f32>(&kv.kc, 0, rows * hd).ok()?, b.get::<f32>(&kv.vc, 0, rows * hd).ok()?, b.get::<f32>(&kv.ic, 0, rows * id).ok()?))
+                Some((be(d).get::<f32>(&kv.kc, 0, rows * hd).ok()?, be(d).get::<f32>(&kv.vc, 0, rows * hd).ok()?, be(d).get::<f32>(&kv.ic, 0, rows * id).ok()?))
             } else { None };
-            kv.kc = b.alloc(4 * cap * hd).ok()?;
-            kv.vc = b.alloc(4 * cap * hd).ok()?;
-            kv.ic = b.alloc(4 * cap * id).ok()?;
-            if let Some((k, v, i)) = old { b.put(&k, &kv.kc, 0).ok()?; b.put(&v, &kv.vc, 0).ok()?; b.put(&i, &kv.ic, 0).ok()?; }
+            kv.kc = grow_alloc(d, 4 * cap * hd)?;
+            kv.vc = grow_alloc(d, 4 * cap * hd)?;
+            kv.ic = grow_alloc(d, 4 * cap * id)?;
+            if let Some((k, v, i)) = old { be(d).put(&k, &kv.kc, 0).ok()?; be(d).put(&v, &kv.vc, 0).ok()?; be(d).put(&i, &kv.ic, 0).ok()?; }
         }
         if self.sel_scores.is_none() {
             // A batch of `b` queries over `nk` keys scores into at most `b * nk <= 16M` floats for any `nk`.
-            self.sel_scores = Some(b.alloc(4 * 16 * 1024 * 1024).ok()?);
-            self.sel_ids = Some(b.alloc(4 * 1024 * 2048).ok()?);
+            self.sel_scores = Some(grow_alloc(d, 4 * 16 * 1024 * 1024)?);
+            self.sel_ids = Some(grow_alloc(d, 4 * 1024 * 2048)?);
         }
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
         self.kv_cap = cap;
@@ -202,11 +210,11 @@ impl NemoDev {
     /// projections, the cache rows `p0 .. p0 + nt`, the attention over them and the output projection into `upd`, then
     /// the stream write. Within CTX keys the attention is plain causal over the whole cache; beyond, the indexer's
     /// queries come from the query norm and the two indexer projections, and the device picks each query's top-2048
-    /// keys in batches before attending to them. None unless the matrices are resident or the chunk is past `KV_MAX`.
+    /// keys in batches before attending to them. None unless the matrices are resident or the chunk is past `kv_max`.
     pub fn mix_attn_chunk(&self, d: &Dev, il: usize, ms: [&Mat; 7], norm_eps: f32, dims: AttnDims, p0: usize, nt: usize, eps: f32) -> Option<()> {
         let [q, k, v, o, idx_k, idx_q, idx_w] = ms;
         let sparse = p0 + nt > CTX;
-        if !resident(d, &ms) || p0 + nt > KV_MAX { return None; }
+        if !resident(d, &ms) || p0 + nt > self.kv_max { return None; }
         let p = &d.parts[0];
         let all = [*q, *k, *v, *idx_k, *idx_q, *idx_w, *o];
         let (owned, ts) = d.tensors(p, &[&all[..]])?;

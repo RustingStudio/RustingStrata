@@ -518,7 +518,7 @@ impl<'a> NemoModel<'a> {
             eprintln!("NDIMS n_embd {} n_expert {} latent {} shared_up {} shared_down {}", cfg.n_embd, cfg.n_expert, cfg.latent, sh.map_or(0, |s| s.0), sh.map_or(0, |s| s.1));
         }
         Some(nd::NemoDev {
-            n, dims: self.attn_dims(), cap: 1, kv_cap: nd::CTX,
+            n, dims: self.attn_dims(), cap: 1, kv_cap: nd::CTX, kv_max: cfg.n_ctx,
             xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, lnorm: nd::zeros(d, n)?, iq: nd::zeros(d, cfg.idx_heads * cfg.idx_dim)?, iw: nd::zeros(d, cfg.idx_heads)?,
@@ -547,10 +547,10 @@ impl<'a> NemoModel<'a> {
     /// The device caches are current: `rows` rows of the host `kv` go up.
     fn kv_to_device(&mut self, rows: usize) {
         if self.kv_dev { return; }
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let mut d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let nd = self.ndev.as_mut().unwrap();
         // Rows past the caches' capacity (a chunk beyond CTX): grow first, the upload below fills them.
-        if rows > nd.kv_cap { nd.grow_kv(&d, rows, 0).expect("nemochonk: grow the K/V caches"); }
+        if rows > nd.kv_cap { nd.grow_kv(&mut d, rows, 0).expect("nemochonk: grow the K/V caches"); }
         for il in 0..self.layers.len() {
             if nd.layers[il].kv.is_none() { continue; }
             let kv = &self.kv[il];
@@ -751,7 +751,7 @@ impl<'a> NemoModel<'a> {
     fn devstream_ok(&self, n_kv: usize) -> bool {
         if std::env::var_os("STRATA_NEMO_NOGPUATT").is_some() { return false; }
         let cfg = &self.cfg;
-        n_kv <= super::dev::CTX || (n_kv <= super::dev::KV_MAX
+        n_kv <= super::dev::CTX || (n_kv <= cfg.n_ctx
             && (cfg.idx_heads, cfg.idx_dim, cfg.idx_top_k, cfg.n_head, cfg.head_dim) == (4, 128, 2048, 16, 256))
     }
 
@@ -776,7 +776,7 @@ impl<'a> NemoModel<'a> {
             self.kv_to_device(p0);
             return self.forward_dev_chunk(toks, want, p0, t0);
         }
-        if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX {
+        if gpu_gdp && self.ndev.is_some() && (p0 < super::dev::CTX || self.devstream_ok(p0 + 1)) {
             self.rec_to_device();
             self.kv_to_device(p0);
             return self.forward_dev(toks[0], want, p0, t0);
@@ -864,8 +864,14 @@ impl<'a> NemoModel<'a> {
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let mut emb = vec![0f32; cfg.n_embd];
         self.tok_embd.row_into(tok as usize, &mut emb);
-        let nd = self.ndev.as_ref().unwrap();
         let lock = || dev::get().unwrap().lock().unwrap();
+        // A token past CTX needs the caches to hold row `p0`; the device's rows 0..p0 are the current ones (the gate synced them).
+        if p0 >= super::dev::CTX {
+            let mut d = lock();
+            let nd = self.ndev.as_mut().unwrap();
+            if p0 + 1 > nd.kv_cap { nd.grow_kv(&mut d, p0 + 1, p0).expect("nemochonk: grow the K/V caches"); }
+        }
+        let nd = self.ndev.as_ref().unwrap();
         nd.embed(&lock(), &emb).expect("nemochonk: embed");
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         for il in 0..cfg.n_layer {
@@ -878,8 +884,12 @@ impl<'a> NemoModel<'a> {
                 match &l.mixer {
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
                         nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, (h, dk, dv, r), cfg.eps, cfg.decay_min),
-                    Mixer::Attn { q, k, v, o, idx_k, .. } =>
-                        nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps),
+                Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } =>
+                    if p0 < super::dev::CTX {
+                        nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps)
+                    } else {
+                        nd.mix_attn_chunk(&d, il, [q, k, v, o, idx_k, idx_q, idx_w], cfg.norm_eps, self.attn_dims(), p0, 1, cfg.eps)
+                    },
                 }.expect("nemochonk: mixer on the GPU");
                 t_mix += t1.elapsed().as_secs_f64();
                 l.ffn.as_ref().map(|_| nd.ffn_in(&d, il, cfg.eps).expect("nemochonk: FFN input"))
@@ -938,11 +948,11 @@ impl<'a> NemoModel<'a> {
         }
         let lock = || dev::get().unwrap().lock().unwrap();
         {
-            let d = lock();
+            let mut d = lock();
             let nd = self.ndev.as_mut().unwrap();
             nd.grow(&d, nt).expect("nemochonk: chunk buffers");
             // A chunk past CTX needs the caches grown; the device's rows 0..p0 are the current ones (the gate synced them).
-            if p0 + nt > nd.kv_cap { nd.grow_kv(&d, p0 + nt, p0).expect("nemochonk: grow the K/V caches"); }
+            if p0 + nt > nd.kv_cap { nd.grow_kv(&mut d, p0 + nt, p0).expect("nemochonk: grow the K/V caches"); }
             d.parts[0].be.put(&xsh, &nd.xs, 0).expect("nemochonk: embed chunk");
         }
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
