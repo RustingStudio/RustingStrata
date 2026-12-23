@@ -2961,6 +2961,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = Gguf::open(&model)?;
             if kazet::is(&g) {
                 println!("Kaze-T1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
+            } else if g.get("general.architecture")?.as_str() == Some(rusting_strata::cascade::ARCH) {
+                println!("{:#?}", rusting_strata::cascade::Config::from_gguf(&g)?);
             } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
             let mut hist = BTreeMap::<String, usize>::new();
             for t in g.tensors.values() {
@@ -3007,6 +3009,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return Ok(());
             }} }
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            if arch == rusting_strata::cascade::ARCH {
+                let cfg = rusting_strata::cascade::Config::from_gguf(&g)?;
+                anyhow::ensure!(prompt.len() + cont.len() - 1 <= cfg.n_ctx, "score input exceeds context");
+                anyhow::ensure!(prompt.iter().chain(&cont).all(|&id| (id as usize) < cfg.vocab), "token outside Cascade vocabulary");
+                score_tokenwise!(rusting_strata::cascade::chat, rusting_strata::cascade::Cascade)
+            }
             if arch == rusting_strata::kolibri::ARCH { score_tokenwise!(rusting_strata::kolibri::chat, rusting_strata::kolibri::forward::KolibriModel) }
             if arch == rusting_strata::gigachat4::ARCH { score_tokenwise!(rusting_strata::gigachat4::chat, rusting_strata::gigachat4::forward::GigaChat4Model) }
             if arch == rusting_strata::nemochonk::ARCH { score_tokenwise!(rusting_strata::nemochonk::chat, rusting_strata::nemochonk::forward::NemoModel) }
@@ -3092,6 +3100,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::generate(&g, &prompt, n);
+            }
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::cascade::ARCH) {
+                anyhow::ensure!(image.is_empty(), "--image is not supported for Cascade");
+                anyhow::ensure!(video.is_none(), "--video is not supported for Cascade");
+                let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
+                return rusting_strata::cascade::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
@@ -3194,15 +3209,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let tok = Tokenizer::from_gguf(&g)?;
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
             // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not).
-            // NemoChonk scores llama-perplexity's tokens: its vocabulary asks for BOS, so the text starts with BOS and each
+            // NemoChonk and Cascade score llama-perplexity's tokens: their vocabularies ask for BOS, so the text starts with BOS and each
             // chunk runs with BOS in place of its first token, and `--kld-base` compares the same contexts as llama.cpp.
-            let bos = if arch == rusting_strata::nemochonk::ARCH { tok.bos() } else { None };
+            let bos = if matches!(arch, rusting_strata::nemochonk::ARCH | rusting_strata::cascade::ARCH) { tok.bos() } else { None };
             let text = std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?;
             let ids = tok.encode_special(&text, bos.is_some())?;
             let n_chunk = (ids.len() / n).min(chunks.unwrap_or(usize::MAX));
             anyhow::ensure!(n >= 4 && n_chunk > 0, "{} tokens: need at least one chunk of --ctx-len {n} (>= 4)", ids.len());
             engine.ctx = engine.ctx.max(n);
-            // Inkling 2, Muse Glimmer and NemoChonk run their own forwards (`Model` does not load those architectures);
+            // Inkling 2, Muse Glimmer, Cascade and NemoChonk run their own forwards (`Model` does not load those architectures);
             // they score the same way, so `--kld-base` compares them with another build the same as it compares
             // llama.cpp with the others.
             let mut ink = if rusting_strata::inkling2::is_arch(arch) {
@@ -3233,14 +3248,23 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let own = ink.is_some() || muse.is_some() || nemo.is_some();
+            let mut cascade = if arch == rusting_strata::cascade::ARCH {
+                engine.ds_env()?;
+                engine.own_reserve(&g);
+                rusting_strata::cascade::chat::gpu_defaults();
+                let model = rusting_strata::cascade::Cascade::new(&g)?;
+                anyhow::ensure!(n <= model.cfg.n_ctx, "--ctx-len exceeds Cascade context");
+                Some(model)
+            } else { None };
+            let own = ink.is_some() || muse.is_some() || nemo.is_some() || cascade.is_some();
             let aux_g = if !own { open_mtp_gguf(engine.aux_model_path())? } else { None };
             let m = if !own { Some(engine.load_text_model(&g, aux_g.as_ref())?) } else { None };
             let mut r = match &m { Some(m) => Some(engine.text_runner(m, &model)?), None => None };
-            let nv = match (&ink, &muse, &nemo, &m) {
+            let nv = match (&ink, &muse, &nemo, &cascade, &m) {
                 (Some(im), ..) => im.cfg.n_vocab,
                 (_, Some(mu), ..) => mu.cfg.n_vocab,
-                (_, _, Some(nm), _) => nm.cfg.n_vocab,
+                (_, _, Some(nm), ..) => nm.cfg.n_vocab,
+                (_, _, _, Some(cm), _) => cm.cfg.vocab,
                 (.., Some(m)) => m.vocab(),
                 _ => unreachable!(),
             };
@@ -3254,19 +3278,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let first = n / 2;
             for c in ids.chunks_exact(n).take(n_chunk) {
                 let c = &ppl_chunk(c, bos);
-                let mut logits = match (&mut ink, &mut muse, &mut nemo, &mut r) {
+                let mut logits = match (&mut ink, &mut muse, &mut nemo, &mut cascade, &mut r) {
                     (Some(im), ..) => { im.reset(); im.prefill(&c[..=first]) }
                     (_, Some(mu), ..) => { mu.reset(); mu.prefill(&c[..=first]) }
-                    (_, _, Some(nm), _) => { nm.reset(); nm.prefill(&c[..=first]) }
+                    (_, _, Some(nm), ..) => { nm.reset(); nm.prefill(&c[..=first]) }
+                    (_, _, _, Some(cm), _) => { cm.reset(); cm.prefill(&c[..=first]) }
                     (.., Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
                     _ => unreachable!(),
                 };
                 for i in first..n - 1 {
                     if i > first {
-                        logits = match (&mut ink, &mut muse, &mut nemo, &mut r) {
+                        logits = match (&mut ink, &mut muse, &mut nemo, &mut cascade, &mut r) {
                             (Some(im), ..) => im.step(c[i]),
                             (_, Some(mu), ..) => mu.step(c[i]),
-                            (_, _, Some(nm), _) => nm.step(c[i]),
+                            (_, _, Some(nm), ..) => nm.step(c[i]),
+                            (_, _, _, Some(cm), _) => cm.step(c[i]),
                             (.., Some(run)) => run.step(c[i])?,
                             _ => unreachable!(),
                         };
@@ -3295,7 +3321,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let needed = pp.iter().max().unwrap().checked_add(tg).context("benchmark context overflow")?;
             engine.ctx = engine.ctx.max(needed);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
-                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH || rusting_strata::inkling2::is_arch(arch) {
+                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::cascade::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH || rusting_strata::inkling2::is_arch(arch) {
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
@@ -3309,6 +3335,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         bench_gemma4(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::hy4::ARCH {
                         bench_hy4(&g, &model, &pp, tg, reps, json_out, &mut engine)
+                    } else if arch == rusting_strata::cascade::ARCH {
+                        bench_cascade(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::kolibri::ARCH {
                         bench_kolibri(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::gigachat4::ARCH {
@@ -3488,6 +3516,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("check: kolibri1 ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
+            if g.get("general.architecture")?.as_str() == Some(rusting_strata::cascade::ARCH) {
+                let m = rusting_strata::cascade::Cascade::new(&g)?;
+                println!("check: nemotron_h_moe ok: {} layers, {} experts, {} tensors", m.cfg.n_layer, m.cfg.n_expert, g.tensors.len());
+                return Ok(());
+            }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
                 let m = rusting_strata::nemochonk::forward::NemoModel::new(&g)?;
                 println!("check: nemochonk ok: {} layers ({} recurrent), {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, (0..m.cfg.n_layer).filter(|&il| m.cfg.recurrent(il)).count(), m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
@@ -3625,6 +3658,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::chat(&g, system, n, think);
+            }
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::cascade::ARCH) {
+                anyhow::ensure!(image.is_empty(), "--image is not supported for Cascade");
+                anyhow::ensure!(video.is_none(), "--video is not supported for Cascade");
+                let _live = term::Live::start();
+                return rusting_strata::cascade::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
@@ -4427,6 +4466,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
     };
 }
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
+bench_tokenwise!(bench_cascade, rusting_strata::cascade::Cascade);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
 bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel);
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
@@ -4942,6 +4982,7 @@ fn own_chunk(arch: &str) -> usize {
 }
 
 fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
+    if arch == rusting_strata::cascade::ARCH { return 1; }
     let key = if arch == "glm5-next" { "STRATA_GLM_CHUNK" }
         else if arch == rusting_strata::nemochonk::ARCH { "STRATA_NEMO_CHUNK" }
         else if arch == "gemma4" { "STRATA_G4_CHUNK" }
@@ -4962,7 +5003,7 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
     else if arch == "glm5-next" { Some(512) }
     else if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH { Some(1024) }
     else if rusting_strata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
-    else if arch == "deepseek41" { None }
+    else if arch == "deepseek41" || arch == rusting_strata::cascade::ARCH { None }
     else { Some(4096) }
 }
 
@@ -6599,6 +6640,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
             "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
+            rusting_strata::cascade::ARCH => rusting_strata::cascade::chat::serve(&g, &tok, &name, engine.think_default)?,
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,

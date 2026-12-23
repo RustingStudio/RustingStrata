@@ -44,6 +44,7 @@ pub mod hy4;
 pub mod gigachat4;
 pub mod kolibri;
 pub mod nemochonk;
+pub mod cascade;
 pub mod inkling2;
 pub mod ngram;
 pub mod raon;

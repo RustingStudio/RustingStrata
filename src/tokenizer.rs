@@ -44,6 +44,8 @@ const RAON_RE: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+|
 
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3` (Mistral Tekken, NemoChonk): case-aware words, digits in right-aligned groups of three.
 const TEKKEN_NUM3_RE: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Tekken splits each digit separately.
+const TEKKEN_RE: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
@@ -95,6 +97,7 @@ fn pre_regexes(pre: &str) -> Option<&'static [&'static str]> {
         "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
         "inkling2" | "gigachat4" | "llama4" => &[GPT4O_RE],
         "raon" => &[RAON_RE],
+        "tekken" => &[TEKKEN_RE],
         "tekken-num3" => &[TEKKEN_NUM3_RE],
         _ => return None,
     })
@@ -147,7 +150,7 @@ impl Tokenizer {
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         let merges = known_merges(&vocab, merges);
         // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
-        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(matches!(pre, "qwen4" | "tekken-num3")).build().map_err(|e| anyhow!("{e}"))?;
+        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(matches!(pre, "qwen4" | "tekken" | "tekken-num3")).build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
         if pre == "raon" {
