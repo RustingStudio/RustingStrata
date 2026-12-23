@@ -18,6 +18,15 @@ fn q8_paged_backend() -> anyhow::Result<Box<dyn Backend>> {
     r
 }
 
+/// Force split K/V modes around `paged_backend_new` (the backend reads `STRATA_KV_K`/`STRATA_KV_V` at construction),
+/// removing them again whichever way it goes. Call under `gpu_lock`.
+fn mixed_paged_backend(k: &str, v: &str) -> anyhow::Result<Box<dyn Backend>> {
+    unsafe { std::env::set_var("STRATA_KV_K", k); std::env::set_var("STRATA_KV_V", v); }
+    let r = common::paged_backend_new();
+    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+    r
+}
+
 #[test]
 fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
     if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
@@ -539,5 +548,123 @@ fn kv_runtime_all_layers_at_once_keep_their_own_ring_bank() {
         assert!(worst < 5e-3,
             "layer {l} read the wrong KV: off by {worst} (want {want:.4} for its own value {v}; got {:?})",
             got.iter().take(2).copied().collect::<Vec<f32>>());
+    }
+}
+
+/// Re-promoting a saved page across a page boundary with mixed K/V types (`--k q8 --v f16` and the reverse): the
+/// ubatch writes cells on both sides of the boundary, page 0 is reloaded from the host store while page 1 stays
+/// resident, and each side's pool/host rows use its own row stride (`k_row != v_row`). Both orders cover whichever
+/// side is wider. Verifies the reload restores the untouched cells on both sides of the boundary for both K and V,
+/// and the new boundary cells land at their physical rows without disturbing their neighbours.
+#[test]
+fn mixed_kv_reload_across_page_boundary() {
+    let _gpu = common::gpu_lock();
+    for (km, vm) in [("q8", "f16"), ("f16", "q8")] {
+        let be = match mixed_paged_backend(km, vm) {
+            Ok(b) => b,
+            Err(e) => { eprintln!("SKIP: no device for {km}/{vm}: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &*be;
+        let (n_layers, n_slots, n_ring, page_size, n_pages, hd, nkv) =
+            (1usize, 2usize, 2usize, 4usize, 3usize, 64usize, 1usize);
+        let kv = nkv * hd;
+        let (k_row, v_row) = (g.kv_words(kv, hd) * 2, g.kv_words_v(kv, hd) * 2);
+        assert_ne!(k_row, v_row, "{km}/{vm}: mixed K/V modes must have different row strides");
+        let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+
+        // Distinct per-cell patterns for K and V, built at each side's own row width.
+        let old_k = |cell: usize| vec![0x20 + cell as u8; k_row];
+        let old_v = |cell: usize| vec![0x80 + cell as u8; v_row];
+        let new_k = |cell: usize| vec![0xA0 + cell as u8; k_row];
+        let new_v = |cell: usize| vec![0xE0 + cell as u8; v_row];
+        let page_bytes = |cell_of: &dyn Fn(usize) -> usize, row: &dyn Fn(usize) -> Vec<u8>| -> Vec<u8> {
+            (0..page_size).flat_map(|i| row(cell_of(i))).collect()
+        };
+
+        // Per-page patterns kept alive across the async uploads (HIP DMA reads the host source after `put` queues it).
+        let old_pages_k: Vec<Vec<u8>> = (0..n_pages).map(|pg| page_bytes(&|i| pg * page_size + i, &old_k)).collect();
+        let old_pages_v: Vec<Vec<u8>> = (0..n_pages).map(|pg| page_bytes(&|i| pg * page_size + i, &old_v)).collect();
+
+        // Ubatch 1 writes pages 0 and 1, so the written cells cross the page boundary and both pages are resident.
+        let written01: Vec<usize> = (0..2 * page_size).collect();
+        let (victims, reloads) = rt.place(&written01, false).unwrap();
+        assert!(victims.is_empty() && reloads.is_empty(), "{km}/{vm}: first placement needs no write-back or reload");
+        for pg in 0..2 {
+            let slot = rt.stream.slot_of(pg) as usize;
+            g.put(&old_pages_k[pg], rt.pool.pool_k_buf(0), slot * page_size * k_row).unwrap();
+            g.put(&old_pages_v[pg], rt.pool.pool_v_buf(0), slot * page_size * v_row).unwrap();
+        }
+        g.sync().unwrap();
+
+        // Ubatch 2 writes page 2: with 2 slots it evicts page 0 (the LRU victim); the write-back saves page 0's K/V.
+        let written2: Vec<usize> = (2 * page_size..3 * page_size).collect();
+        let (victims2, reloads2) = rt.place(&written2, false).unwrap();
+        assert_eq!(victims2.len(), 1, "{km}/{vm}: writing page 2 evicts one page");
+        assert_eq!(victims2[0].0, 0, "{km}/{vm}: page 0 is the LRU victim");
+        assert!(reloads2.is_empty(), "{km}/{vm}: page 2 is first-time");
+        rt.write_back(g, &victims2).unwrap();
+        rt.load_page(g, &reloads2).unwrap();
+        // Fill page 2's slot with its own pattern (the data it will write before the next ubatch).
+        let slot2 = rt.stream.slot_of(2) as usize;
+        g.put(&old_pages_k[2], rt.pool.pool_k_buf(0), slot2 * page_size * k_row).unwrap();
+        g.put(&old_pages_v[2], rt.pool.pool_v_buf(0), slot2 * page_size * v_row).unwrap();
+        g.sync().unwrap();
+
+        // Ubatch 3 writes cell 3 (last of page 0) and cell 4 (first of page 1): it straddles the page boundary. Page 0
+        // is evicted+saved, so it is promoted and reloaded from the host store; page 1 stays resident; page 2 is
+        // evicted to make the slot and its write-back lands before the reload overwrites that slot.
+        let written3: Vec<usize> = vec![page_size - 1, page_size];
+        let (victims3, reloads3) = rt.place(&written3, false).unwrap();
+        assert_eq!(victims3.len(), 1, "{km}/{vm}: the boundary ubatch evicts page 2");
+        assert_eq!(victims3[0].0, 2, "{km}/{vm}: page 2 is the victim for page 0's re-promotion");
+        assert_eq!(reloads3.len(), 1, "{km}/{vm}: page 0 reloads from the saved host page");
+        assert_eq!(reloads3[0].0, 0, "{km}/{vm}: page 0 is the re-promoted saved page");
+        assert_eq!(reloads3[0].1, victims3[0].1, "{km}/{vm}: page 0 takes page 2's just-evicted slot");
+        rt.write_back(g, &victims3).unwrap();
+        rt.load_page(g, &reloads3).unwrap();
+        g.sync().unwrap();
+
+        // Apply the boundary cells' new values at their physical rows (each side's own row stride), as the paged store
+        // does: cell 3 is local row 3 of page 0, cell 4 is local row 0 of page 1.
+        let (slot0, slot1) = (rt.stream.slot_of(0) as usize, rt.stream.slot_of(1) as usize);
+        let (c3, c4) = (page_size - 1, page_size);
+        let (nk3, nv3, nk4, nv4) = (new_k(c3), new_v(c3), new_k(c4), new_v(c4));
+        g.put(&nk3, rt.pool.pool_k_buf(0), slot0 * page_size * k_row + (c3 % page_size) * k_row).unwrap();
+        g.put(&nv3, rt.pool.pool_v_buf(0), slot0 * page_size * v_row + (c3 % page_size) * v_row).unwrap();
+        g.put(&nk4, rt.pool.pool_k_buf(0), slot1 * page_size * k_row + (c4 % page_size) * k_row).unwrap();
+        g.put(&nv4, rt.pool.pool_v_buf(0), slot1 * page_size * v_row + (c4 % page_size) * v_row).unwrap();
+        g.sync().unwrap();
+
+        // Page 0's slot holds its reloaded old cells 0..2 and the new cell 3; page 1's slot holds the new cell 4 and
+        // its untouched old cells 5..7, for both K and V with their different row widths.
+        let mut want0_k = vec![]; let mut want0_v = vec![];
+        for i in 0..page_size { want0_k.extend(if i == page_size - 1 { new_k(c3) } else { old_k(i) });
+                               want0_v.extend(if i == page_size - 1 { new_v(c3) } else { old_v(i) }); }
+        let mut want1_k = vec![]; let mut want1_v = vec![];
+        for i in 0..page_size { want1_k.extend(if i == 0 { new_k(c4) } else { old_k(page_size + i) });
+                               want1_v.extend(if i == 0 { new_v(c4) } else { old_v(page_size + i) }); }
+        let mut got = vec![0u8; page_size * k_row];
+        g.dtoh(rt.pool.pool_k_buf(0), slot0 * page_size * k_row, &mut got).unwrap();
+        assert_eq!(got, want0_k, "{km}/{vm}: page 0 K (reloaded cells + new boundary cell)");
+        g.dtoh(rt.pool.pool_k_buf(0), slot1 * page_size * k_row, &mut got).unwrap();
+        assert_eq!(got, want1_k, "{km}/{vm}: page 1 K (new boundary cell + resident cells)");
+        let mut got = vec![0u8; page_size * v_row];
+        g.dtoh(rt.pool.pool_v_buf(0), slot0 * page_size * v_row, &mut got).unwrap();
+        assert_eq!(got, want0_v, "{km}/{vm}: page 0 V (reloaded cells + new boundary cell)");
+        g.dtoh(rt.pool.pool_v_buf(0), slot1 * page_size * v_row, &mut got).unwrap();
+        assert_eq!(got, want1_v, "{km}/{vm}: page 1 V (new boundary cell + resident cells)");
+
+        // The saved page 0 and evicted page 2 host-store pages hold their own old data at their own K/V strides.
+        let mut host_k = vec![0u8; page_size * k_row];
+        let mut host_v = vec![0u8; page_size * v_row];
+        rt.pool.read_host(0, false, 0, &mut host_k).unwrap();
+        rt.pool.read_host(0, true, 0, &mut host_v).unwrap();
+        assert_eq!(host_k, old_pages_k[0], "{km}/{vm}: host page 0 K");
+        assert_eq!(host_v, old_pages_v[0], "{km}/{vm}: host page 0 V");
+        rt.pool.read_host(0, false, 2, &mut host_k).unwrap();
+        rt.pool.read_host(0, true, 2, &mut host_v).unwrap();
+        assert_eq!(host_k, old_pages_k[2], "{km}/{vm}: host page 2 K");
+        assert_eq!(host_v, old_pages_v[2], "{km}/{vm}: host page 2 V");
+        rt.release(0);
     }
 }
