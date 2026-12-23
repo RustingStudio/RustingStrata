@@ -2129,6 +2129,8 @@ pub(crate) mod dev {
         /// Grow the scratch of `sections` to `bytes` now. A model that fills VRAM with weights calls it before they
         /// load, or the first prompt chunk finds no room left.
         pub fn reserve_scratch(&self, bytes: usize) { if let Some(p) = self.parts.first() { sections(p, &[bytes]); } }
+        /// `sections` on the first GPU.
+        pub(crate) fn scratch(&self, bytes: &[usize]) -> Option<(Buf, Vec<usize>)> { sections(self.parts.first()?, bytes) }
         /// down x (silu(gate x) * up x) for the `nt` rows of `x`, in one round trip. `verify`: as in `rows_sets`. None
         /// unless all three matrices are resident on one GPU with room for the activations.
         pub fn swiglu_dense(&self, gate: &Mat, up: &Mat, down: &Mat, x: &[f32], nt: usize, verify: bool) -> Option<Vec<f32>> {

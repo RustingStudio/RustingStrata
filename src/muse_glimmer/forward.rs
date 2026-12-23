@@ -1,6 +1,7 @@
 //! Muse Glimmer 1.5 text forward, mirroring llama.cpp `src/models/muse-glimmer.cpp`.
 //! Dense transformer: pre/post RMS norms around attention and FFN, gated attention, QK-norm, NORM RoPE on the
 //! sliding-window layers only, `[L,L,L,G]` attention pattern, final logit scaling and tanh softcap.
+use super::dev::{LayerRef, MuseDev};
 use crate::deepseek::mat::{Mat, matvec_rows};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
@@ -176,6 +177,8 @@ pub struct MuseModel<'a> {
     pub toks: Vec<u32>,
     capture_layers: Vec<usize>,
     pending_feats: Vec<Vec<f32>>,
+    /// Set when the whole model runs on the GPU; the K/V caches above then stay empty.
+    dev: Option<MuseDev>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,6 +233,13 @@ fn heads_per_task(rep: usize, groups: usize, threads: usize) -> usize {
     (1..=want).rev().find(|w| rep % w == 0).unwrap_or(1)
 }
 
+fn layer_refs<'m, 'a>(layers: &'m [Layer<'a>]) -> Vec<LayerRef<'m, 'a>> {
+    layers.iter().map(|l| LayerRef {
+        ms: [&l.wq, &l.wk, &l.wv, &l.wgate, &l.wo, &l.ffn_gate, &l.ffn_up, &l.ffn_down],
+        norms: [&l.attn_norm, &l.q_norm, &l.k_norm, &l.post_attn_norm, &l.ffn_norm, &l.post_ffw_norm],
+    }).collect()
+}
+
 /// Prompt tokens a forward pass takes.
 fn prompt_chunk() -> usize {
     std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
@@ -240,7 +250,7 @@ impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
         if let Some(d) = crate::deepseek::mat::dev::get() {
-            d.lock().unwrap().reserve_scratch(4 * prompt_chunk() * 2 * (cfg.n_embd + cfg.n_ff) + 64);
+            d.lock().unwrap().reserve_scratch(super::dev::scratch_bytes(&cfg, prompt_chunk()));
         }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -264,7 +274,7 @@ impl<'a> MuseModel<'a> {
             });
         }
         let n = cfg.n_layer;
-        Ok(Self {
+        let mut m = Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
@@ -275,8 +285,14 @@ impl<'a> MuseModel<'a> {
             toks: Vec::new(),
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
+            dev: None,
             cfg,
-        })
+        };
+        if let Some(d) = crate::deepseek::mat::dev::get() {
+            m.dev = MuseDev::new(&d.lock().unwrap(), &m.cfg, &layer_refs(&m.layers), &m.out_w, &m.out_norm, prompt_chunk());
+            if m.dev.is_none() { crate::say!("attention runs on the CPU: not every layer is in VRAM, or the backend has no kernels for it"); }
+        }
+        Ok(m)
     }
 
     pub fn set_capture_layers(&mut self, layers: Vec<usize>) {
@@ -300,6 +316,7 @@ impl<'a> MuseModel<'a> {
         self.cache_base.fill(0);
         self.toks.clear();
         self.pending_feats.clear();
+        if let (Some(m), Some(d)) = (&mut self.dev, crate::deepseek::mat::dev::get()) { m.reset(&d.lock().unwrap(), &self.cfg); }
     }
 
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
@@ -359,9 +376,12 @@ impl<'a> MuseModel<'a> {
             h[i * n..(i + 1) * n].copy_from_slice(&tmp);
         }
         let [raw] = project([self.out_w], &h, rows.len(), rows.len() > 1);
-        let nv = self.out_w.rows;
-        let cap = cfg.softcap;
-        let scale = cfg.logit_scale;
+        self.cap_logits(&raw)
+    }
+
+    /// The head's rows scaled and soft-capped.
+    fn cap_logits(&self, raw: &[f32]) -> Vec<Vec<f32>> {
+        let (nv, cap, scale) = (self.out_w.rows, self.cfg.softcap, self.cfg.logit_scale);
         raw.par_chunks_exact(nv).map(|row| {
             let mut v: Vec<f32> = row.iter().map(|&x| x * scale).collect();
             if cap > 0.0 { for x in &mut v { *x = cap * (*x / cap).tanh(); } }
@@ -401,6 +421,16 @@ impl<'a> MuseModel<'a> {
                 }
                 x[t * n..(t + 1) * n].copy_from_slice(&normed);
             }
+        }
+
+        if let Some(m) = &mut self.dev {
+            let d = crate::deepseek::mat::dev::get().expect("the device forward was built on it").lock().unwrap();
+            let rows = match want { Want::None => 0..0, Want::Last => nt - 1..nt, Want::All => 0..nt };
+            let raw = m.forward(&d, cfg, &layer_refs(&self.layers), &self.out_w, &x, p0, nt, verify, rows, &self.capture_layers, |f| {
+                for (t, row) in f.chunks_exact(n).enumerate() { chunk_feats[t].extend_from_slice(row); }
+            }).unwrap_or_else(|e| panic!("Muse Glimmer on the GPU, {nt} tokens at {p0}: {e:#}"));
+            if capture { self.pending_feats.extend(chunk_feats); }
+            return self.cap_logits(&raw);
         }
 
         let nh = cfg.n_head;
@@ -473,6 +503,7 @@ impl<'a> MuseModel<'a> {
     }
 
     fn trim_cache(&mut self) {
+        if self.dev.is_some() { return; }
         // Sliding-window layers only ever read the last `window` rows: trim in slack chunks so a
         // long context does not keep their whole K/V history (the global layers still need it).
         let cfg = &self.cfg;
@@ -545,7 +576,8 @@ impl<'a> MuseModel<'a> {
             self.toks.truncate(keep_len);
             if !self.capture_layers.is_empty() { self.pending_feats.truncate(pf0 + next_idx + 1); }
             let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
-            for il in 0..self.cfg.n_layer {
+            // On the GPU the next forward writes over the rows past `toks`.
+            for il in (0..self.cfg.n_layer).filter(|_| self.dev.is_none()) {
                 let base = self.cache_base[il];
                 if keep_len <= base {
                     self.k_cache[il].clear();
@@ -623,7 +655,7 @@ mod tests {
         MuseModel {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
             k_cache: vec![vec![]], v_cache: vec![vec![]],
-            cache_base: vec![0], toks: vec![], capture_layers: vec![0], pending_feats: vec![],
+            cache_base: vec![0], toks: vec![], capture_layers: vec![0], pending_feats: vec![], dev: None,
         }
     }
 

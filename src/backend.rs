@@ -517,6 +517,13 @@ pub trait Backend: Send {
         self.rms_norm_rope(q, q_stride, qw, qo, n, qrows, eps, qper, n_rot, step, base)?;
         self.rms_norm_rope_kv(k, n, kw, ko, n, krows, eps, kper, n_rot, step, base, v, kc, vc)
     }
+    /// Whether `rms_norm_rope_pairs`, `sigmoid_mul` and the attention kernels run here (Muse Glimmer's device forward).
+    fn has_rope_pairs(&self) -> bool { false }
+    /// `rms_norm` in place of `rows` heads of `n` (`per` a token, the first token at position `pos`), then RoPE on
+    /// neighbouring values (2i, 2i + 1), where `rope_neox` pairs i with i + n / 2. `base` 0: no rotation.
+    fn rms_norm_rope_pairs(&self, _x: u64, _w: u64, _n: usize, _rows: usize, _per: usize, _eps: f32, _pos: usize, _base: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: RoPE on neighbouring pairs is not implemented", self.name())
+    }
     /// x += y.
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(g) * u.

@@ -2,6 +2,7 @@
 //! QK-norm, NORM RoPE on the local layers only, post-norms, logit scaling and tanh softcap.
 //! Separate CPU/CUDA-matvec forward (mirrors llama.cpp `muse-glimmer.cpp`), ViT-G/14 perception encoder for images
 //! (`muse-glimmer-1.5` projector) and the bundled DFlash2 drafter (`--draft-model`).
+mod dev;
 pub mod dflash;
 pub mod forward;
 
