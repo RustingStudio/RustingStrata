@@ -2495,6 +2495,40 @@ pub(crate) mod dev {
             drop(owned);
             y
         }
+        /// A NemoChonk recurrent layer on a chunk of `nt` tokens, entirely on the device: the block input is the `nt` rows
+        /// at device address `x` (stride `n_in`), the six projections land in scratch, `nemo_conv_chunk` and
+        /// `nemo_gdp_scan` advance the state, and the output projection writes the `nt` rows to device address `y`
+        /// (stride `o.rows`). No transfers. None unless all seven matrices are in VRAM on the first GPU.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize,
+                                  h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
+            let p = self.parts.first()?;
+            let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
+            if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (owned, ts) = self.tensors(p, &[&all])?;
+            let ch = h * (dk + r * (dk + dv));
+            // Scratch floats: qkv, conv out, alpha, beta, gate, read (each a block of nt rows).
+            let sizes = [ch, ch, h, r * h, h * dv, h * dv];
+            let total: usize = sizes.iter().map(|s| s * nt).sum();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let mut at = [0u64; 6];
+            let mut off = 0u64;
+            for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
+            let [qkv, mixed, al, be, gt, rd] = at;
+            // (matrix, output address, output row stride)
+            let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
+            for (i, (out, st)) in outs.iter().enumerate() {
+                if nt <= 4 { p.be.gemvn(&ts[i], x, n_in, *out, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, x, n_in, *out, *st, 0).ok()?; }
+            }
+            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
+            drop(owned);
+            Some(())
+        }
         /// The persistent buffer holds the keys, values and index keys of just
         /// this layer. Only the appended suffix crosses PCIe after the first call.
         #[allow(clippy::too_many_arguments)]
