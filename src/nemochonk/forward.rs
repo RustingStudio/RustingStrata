@@ -571,8 +571,19 @@ impl<'a> NemoModel<'a> {
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let x = curs.concat();
         let t0 = std::time::Instant::now();
-        let y = d.nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, &x, curs.len(), cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min)
-            .expect("nemochonk: recurrent layer chunk on the GPU");
+        let Some(y) = d.nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, &x, curs.len(), cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min) else {
+            // The projections fit but their chunk scratch may not. Keep the device
+            // state current for the next chunk or decode. CPU projections can lock d.
+            let g = self.gdev[il].as_ref().unwrap();
+            let (conv, state) = d.nemo_gdp_get(g, self.rec[il].conv.len(), self.rec[il].state.len())
+                .expect("nemochonk: read recurrent state for host prefill");
+            drop(d);
+            let mut rec = Rec { conv, state };
+            let out = self.gdp(il, curs, &mut rec);
+            crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_set(g, &rec.conv, &rec.state)
+                .expect("nemochonk: upload recurrent state after host prefill");
+            return out;
+        };
         CORE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
     }

@@ -2021,7 +2021,8 @@ pub(crate) mod dev {
         /// A NemoChonk recurrent layer on a chunk of `nt` tokens, all on the device: `x` is `nt` rows of the block input; the six
         /// projections `ms` (q, k, v, alpha, beta, gate) land in [token][channel] buffers, then `nemo_conv_chunk`, `nemo_gdp_scan`
         /// (the state and conv state of `g` advance by the chunk) and the output projection `o`. One upload and one readback.
-        /// None unless all seven matrices are in VRAM on the first GPU.
+        /// None means the state is untouched and the caller can retry on the host. Once
+        /// the convolution state advances, retrying would consume the same tokens twice.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_chunk(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
@@ -2046,13 +2047,13 @@ pub(crate) mod dev {
                 if nt <= 4 { p.be.gemvn(&ts[i], xa, n_in, *y, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, xa, n_in, *y, *st, 0).ok()?; }
             }
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
-            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
-            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, ya, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, ya, o.rows, 0).ok()?; }
+            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).expect("nemochonk: advance convolution state");
+            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).expect("nemochonk: recurrent scan");
+            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, ya, o.rows, nt).expect("nemochonk: project recurrent output"); } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, ya, o.rows, 0).expect("nemochonk: project recurrent output"); }
             trip();
-            let y = p.be.get(sc.as_ref()?, (ya - base) as usize / 4, nt * o.rows).ok();
+            let y = p.be.get(sc.as_ref()?, (ya - base) as usize / 4, nt * o.rows).expect("nemochonk: read recurrent output");
             drop(owned);
-            y
+            Some(y)
         }
         /// The persistent buffer holds the keys, values and index keys of just
         /// this layer. Only the appended suffix crosses PCIe after the first call.
