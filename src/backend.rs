@@ -581,6 +581,8 @@ pub trait Backend: Send {
     /// backend's own buffers are now, without growing one. The launch can still fail. False where that is not known.
     fn rows_ready(&self, _ty: GgmlType, _cols: usize, _n: usize) -> bool { false }
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Only the memory `gemm_dense` keeps for `n` quantized rows of `w`'s input, where it quantizes them.
+    fn reserve_gemm_x(&self, _w: &GpuTensor, _n: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each
