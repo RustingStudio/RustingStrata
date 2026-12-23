@@ -1,6 +1,6 @@
 //! `rustingstrata generate|chat|serve` for NemoChonk Nano: the engine's sampler, the thinking budget and the
 //! template's reasoning effort; the projections and resident experts on the GPU when it is open, the K/V and the
-//! recurrent state kept across requests while the new prompt extends them.
+//! recurrent state kept across requests while the new prompt extends them or a checkpoint of them (`serve`).
 //! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; images are refused.
 use super::forward::NemoModel;
 use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
@@ -241,8 +241,9 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
-/// model ended the reply itself (EOS).
-fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
+/// model ended the reply itself (EOS). Where the card has no room for the next token the reply ends as at the context's
+/// end; the error says what is missing.
+fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
@@ -254,20 +255,30 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
             Some(t) => { smp.note(t as usize); t }
             None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
         };
-        if eos.contains(&next) { return (out, true); }
+        if eos.contains(&next) { return (out, true, None); }
         out.push(next);
         crate::term::decoded(1);
         let was = parts.part;
-        if !parts.push(tok, next, &mut piece) { return (out, false); }
+        if !parts.push(tok, next, &mut piece) { return (out, false, None); }
         steer.took(next, was, parts.part, smp);
-        if i + 1 < n { logits = m.step(next); }
+        if i + 1 < n { match m.step(next) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
     }
-    (out, false)
+    (out, false, None)
 }
 
 fn show(s: &str) -> bool {
     print!("{s}");
     std::io::stdout().flush().is_ok()
+}
+
+/// Reads the prompt's next tokens `ids`; without room on the card for its rows the error of a prompt longer than the
+/// context, which `total` tokens are. The limit it names is the longest context the card has room for now, or the
+/// tokens read so far where that is not known.
+fn read(m: &mut NemoModel, ids: &[u32], total: usize) -> Result<Vec<f32>> {
+    m.prefill(ids).map_err(|e| {
+        let fits = e.downcast_ref::<crate::deepseek::mat::dev::NoRoom>().map_or(0, |r| r.fits).max(m.toks.len());
+        anyhow::anyhow!("{}", crate::serve::too_long_for(total, fits, format!("{e:#}")))
+    })
 }
 
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
@@ -279,12 +290,12 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
-    let logits = m.prefill(&ids);
+    let logits = read(&mut m, &ids, ids.len())?;
     // A raw prompt: the text of every part is printed, the marker tokens ([THINK] first, [/THINK], [TOOL_CALLS]) are not.
-    let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+    let (out, _, full) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
     println!();
-    Ok(())
+    full.map_or(Ok(()), Err)
 }
 
 /// `rustingstrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
@@ -316,11 +327,14 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
             println!("context is full ({max_ctx} tokens); restart the chat");
             break;
         }
-        let logits = m.prefill(&ids);
+        let logits = match m.prefill(&ids) {
+            Ok(l) => l,
+            Err(e) => { println!("context is full ({} tokens: {e:#}); restart the chat", m.toks.len()); break; }
+        };
         let left = max_ctx - m.toks.len();
         // A fresh sampler a turn (the penalties count this reply only), the random state going on from the last one.
         let (mut turn, mut last) = (Sampler { rng, ..smp.clone() }, Part::Text);
-        decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
+        let (.., full) = decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
             if p != last {
                 let on = crate::term::out();
                 print!("{}", match (last, p) {
@@ -335,6 +349,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
         rng = turn.rng;
         if last == Part::Think { print!("{}", if crate::term::out() { "]\x1b[0m" } else { "]" }); }
         println!();
+        if let Some(e) = full { println!("context is full ({} tokens: {e:#}); restart the chat", m.toks.len()); break; }
     }
     Ok(())
 }
@@ -365,14 +380,12 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
-/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
-/// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
-/// the model starts over.
+/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
+    crate::serve::warm_up(tok, |ids| { if let Err(e) = m.prefill(ids) { crate::say!("warm-up: {e:#}"); } m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
     // numbers the call ids of a request, so they differ across the turns of a conversation
     let mut seq = 0u64;
@@ -385,9 +398,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+        q.head_out.set(q.stream);
+        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+        m.expect_prompt(ids.len());
+        let logits = crate::serve::alive(c, q.stream, || read(&mut m, &ids[keep..], ids.len()))?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -395,7 +410,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut alive = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
-        let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
+        let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
             Part::Think => {
                 reasoning += s;
                 !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
@@ -410,6 +425,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
             }
         });
+        if let Some(e) = full { crate::say!("request: the reply ends at {} tokens of context: {e:#}", m.toks.len()); }
         let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();

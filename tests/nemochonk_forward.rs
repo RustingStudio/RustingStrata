@@ -1,9 +1,12 @@
-//! NemoChonk's prompt path on the GPU with IQ2_XXS routed experts (the weight type of the reported quantized model)
-//! against the host, on a synthetic GGUF built in memory: 4 blocks (recurrent + dense FFN, attention + MoE, recurrent
-//! + MoE with q and k of norm about 1e-3, attention + MoE), 16 query heads on one K/V head, an indexer top-k of 16,
-//! the real expert shapes (latent 768, expert width 1024, 12 experts, 10 picks).
-//! Its own test binary: it opens the process-wide GPU path and switches variables between runs.
-//! The tests set process-wide environment variables: run them one at a time.
+//! NemoChonk's prompt path on the card (`STRATA_NEMO_FAST=1` on Vulkan: streams, attention and expert choice of a chunk
+//! stay there) against the host, on synthetic GGUFs built in memory: 4 blocks (recurrent + dense FFN, attention + MoE,
+//! recurrent + MoE with q and k of norm about 1e-3, attention + MoE), 16 query heads on one K/V head, the indexer's real
+//! shape (4 heads of 128, top-k 2048), F32 or IQ2_XXS routed experts.
+//! Its own test binary: it opens the process-wide GPU path and switches variables between runs. The first test runs
+//! itself again in child processes with a VRAM budget that leaves most routed experts out (`NEMO_TEST_STAGED`): from the
+//! mapped file, with `--arena`, where the prompt borrows the expert cache, and with `--arena` on a device that binds no
+//! memory in portions, where nothing is lent.
+//! The tests set process-wide environment variables and share the GPU path: they take turns (`ENV_LOCK`).
 use rusting_strata::gguf::Gguf;
 use rusting_strata::nemochonk::forward::NemoModel;
 use std::io::Write;
@@ -18,9 +21,13 @@ const DV: usize = 64;
 const NH: usize = 16;
 const HD: usize = 64;
 const IH: usize = 4;
-const ID: usize = 32;
-const TOP: usize = 16;
-/// The dense FFN width.
+const ID: usize = 128;
+const TOP: usize = 2048;
+/// Experts, used a token, expert width, latent width; the dense FFN width.
+const NE: usize = 8;
+const NUSED: usize = 2;
+const NFE: usize = 128;
+const LAT: usize = 64;
 const NF: usize = 512;
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {
@@ -28,8 +35,21 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
+/// The routed experts' weight type of the synthetic models.
+#[derive(Clone, Copy, PartialEq)]
+enum Exps {
+    F32,
+    Iq2Xxs,
+    /// The first MoE layer IQ2_XXS, the later ones F32: files mix types from layer to layer.
+    Mixed,
+}
+
+/// The GGUF, all tensors F32.
+fn build(path: &std::path::Path) { build_impl(path, 7, Exps::F32, NE, NUSED, LAT, NFE) }
+
+
 /// IQ2_XXS routed experts with the real NemoChonk shapes: latent 768, expert width 1024, 12 experts, 10 picks.
-fn build_iq2xxs_wide(path: &std::path::Path) { build_impl(path, 12, 10, 768, 1024) }
+fn build_iq2xxs_wide(path: &std::path::Path, exps: Exps) { build_impl(path, 7, exps, 12, 10, 768, 1024) }
 
 /// IQ2_XXS bytes of `vals`: per 256-value block the f16 scale from the values' RMS, then 64 random bytes (grid
 /// indexes, sign bits and per-sub-block scales; every grid point is finite).
@@ -45,7 +65,7 @@ fn iq2xxs(vals: &[f32]) -> Vec<u8> {
     }).collect()
 }
 
-fn build_impl(path: &std::path::Path, ne: usize, nused: usize, lat: usize, nfe: usize) {
+fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize) {
     let (mut kv, mut n_kv) = (Vec::new(), 0u64);
     let mut key = |buf: &mut Vec<u8>, k: &str, ty: u32| { write_str(buf, &format!("nemochonk.{k}")); buf.extend_from_slice(&ty.to_le_bytes()); n_kv += 1; };
     write_str(&mut kv, "general.architecture");
@@ -76,7 +96,7 @@ fn build_impl(path: &std::path::Path, ne: usize, nused: usize, lat: usize, nfe: 
     n_kv0 += n_kv;
 
     let mut tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
-    let mut seed = 7u64;
+    let mut seed = seed0;
     // Uniform values of `scale` around `bias`.
     let mut t = |name: String, dims: &[usize], scale: f32, bias: f32| {
         let len: usize = dims.iter().product();
@@ -157,7 +177,11 @@ fn build_impl(path: &std::path::Path, ne: usize, nused: usize, lat: usize, nfe: 
         write_str(&mut hdr, name);
         hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
         for &d in dims { hdr.extend_from_slice(&d.to_le_bytes()); }
-        let (ty, raw): (u32, Vec<u8>) = if name.contains("_exps") { (16, iq2xxs(vals)) } else { (0, vals.iter().flat_map(|v| v.to_le_bytes()).collect()) };
+        let (ty, raw): (u32, Vec<u8>) = if (exps == Exps::Iq2Xxs || exps == Exps::Mixed && name.starts_with("blk.1.")) && name.contains("_exps") {
+            (16, iq2xxs(vals))
+        } else {
+            (0, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+        };
         hdr.extend_from_slice(&ty.to_le_bytes());
         hdr.extend_from_slice(&(data.len() as u64).to_le_bytes());
         data.extend_from_slice(&raw);
@@ -170,6 +194,112 @@ fn build_impl(path: &std::path::Path, ne: usize, nused: usize, lat: usize, nfe: 
 
 /// The tests set process-wide environment variables: run them one at a time.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn toks(n: usize, seed: usize) -> Vec<u32> { (0..n).map(|i| ((i * 37 + seed * 11 + i / 7) % VOCAB) as u32).collect() }
+
+/// The logits after each step of one session: a prompt of 18000 tokens in chunks of 2100 (from the eighth chunk on, at
+/// p0 14700, the indexer scores of a chunk no longer fit one 128 MB block, so they go in two), a continuation of 60, two
+/// decode tokens, a continuation of 100 without a reset (the chat case: the decode tokens' rows go up with the chunk's)
+/// and one more token; then a reset, a prompt of 2000 (within the top-k: the plain causal attention, which keeps no rows
+/// on the card, so the card's rows of the session before must not count) and a continuation of 100 across the top-k (the
+/// indexer path, which puts all the rows up). Then two models side by side: the first's continuation must read its own
+/// rows on the card, not the second's; then two decode tokens over the rows there.
+fn session(g: &Gguf, m: &mut NemoModel) -> Vec<Vec<f32>> {
+    // SAFETY: this binary's only test; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("STRATA_NEMO_CHUNK", "2100") };
+    m.reset();
+    let mut out = vec![m.prefill(&toks(18000, 1)).unwrap(), m.prefill(&toks(60, 2)).unwrap()];
+    out.push(m.step(5).unwrap());
+    out.push(m.step(9).unwrap());
+    out.push(m.prefill(&toks(100, 8)).unwrap());
+    out.push(m.step(3).unwrap());
+    m.reset();
+    out.push(m.prefill(&toks(2000, 3)).unwrap());
+    out.push(m.prefill(&toks(100, 4)).unwrap());
+    m.reset();
+    out.push(m.prefill(&toks(2300, 5)).unwrap());
+    let mut other = NemoModel::new(g).unwrap();
+    out.push(other.prefill(&toks(2300, 6)).unwrap());
+    out.push(m.prefill(&toks(100, 7)).unwrap());
+    out.push(m.step(11).unwrap());
+    out.push(m.step(12).unwrap());
+    out
+}
+
+#[test]
+fn gpu_prompt_path_matches_host() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_nemochonk.gguf");
+    build(&path);
+    let mode = std::env::var("NEMO_TEST_STAGED").ok();
+    // First, in processes of their own: this one's expert cache takes the card's free memory once it is open.
+    if mode.is_none() {
+        for mode in ["1", "arena", "unbound"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{err}");
+            assert!(out.status.success() && err.contains("staged experts of on-card chunks"), "the run with staged experts ({mode}) failed");
+        }
+    }
+    // `arena`: the arena, the prompt borrowing the expert cache; `unbound`: the arena on a device that binds no memory in
+    // portions, which lends nothing; `1`: no arena. Without a loan the staged experts go through the slots.
+    let (staged, unbound) = (mode.is_some(), mode.as_deref() == Some("unbound"));
+    let (with_arena, lends) = (unbound || mode.as_deref() == Some("arena"), mode.as_deref() == Some("arena"));
+    rusting_strata::vulkan::NO_PORTIONS.store(unbound, std::sync::atomic::Ordering::Relaxed);
+    let open = |p: &std::path::Path, arena: bool| Gguf::open_with_moe_options(p,
+        rusting_strata::gguf::MoeOptions { arena, ..Default::default() }).unwrap();
+    let g = open(&path, with_arena);
+    if staged {
+        // The plain weights and about a quarter of the routed experts fit the budget; the rest are staged.
+        let (mut plain, mut exps) = (0usize, 0usize);
+        for t in g.tensors.values() { if t.name.contains("_exps") { exps += g.bytes(t).len() } else { plain += g.bytes(t).len() } }
+        // SAFETY: before the GPU path opens; this binary has no other test.
+        unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 4) as f64 / 1e9)) };
+    }
+    let mut m = NemoModel::new(&g).unwrap();
+    let gpu = session(&g, &mut m);
+    let (slots, cpu) = rusting_strata::nemochonk::forward::dev_chunk_staged();
+    eprintln!("staged experts of on-card chunks: {slots} through the slots, {cpu} on the CPU");
+    let lent = rusting_strata::nemochonk::forward::dev_chunk_lent();
+    eprintln!("MoE layers of on-card chunks from the borrowed expert cache: {lent}");
+    if lends { assert!(lent > 0 && slots == 0 && cpu == 0, "borrowed: {lent} layers, {slots} experts through the slots, {cpu} on the CPU"); }
+    else if staged { assert!(slots > 0 && cpu > 0 && lent == 0, "staged experts: {slots} through the slots, {cpu} on the CPU, {lent} layers borrowed"); }
+    // A stage that fell back to the CPU would make the comparison host against host.
+    let fell = rusting_strata::nemochonk::forward::cpu_fallbacks();
+    assert!(fell.is_empty(), "the GPU session ran {fell:?} on the CPU");
+    unsafe { std::env::remove_var("STRATA_NEMO_FAST") };
+    // The prompt chunks ran with their rows on the card, and past the top-k their attention layers kept the queries and the
+    // output there.
+    let (chunks, kept) = (rusting_strata::nemochonk::forward::dev_chunks(), rusting_strata::nemochonk::forward::dev_attn_kept());
+    assert!(chunks >= 14 && kept >= 2 * 9, "{chunks} prompt chunks ran on the card, {kept} of their attention layers stayed there");
+    let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
+    assert!(fell.is_empty(), "the on-card chunks ran {fell:?} through the host");
+    const HOST: [&str; 3] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"];
+    for v in HOST { unsafe { std::env::set_var(v, "1") } }
+    let host = session(&g, &mut m);
+    for v in HOST { unsafe { std::env::remove_var(v) } }
+    for (i, (a, b)) in gpu.iter().zip(&host).enumerate() {
+        assert!(a.len() == VOCAB && a.iter().all(|x| x.is_finite()), "step {i}: logits {a:?}");
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("step {i}: max diff {max:.4} of a logit range {range:.3}");
+        assert!(max <= 0.002 * range, "step {i}: GPU prompt path and host differ by {max} (range {range})");
+    }
+    drop(m);
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 fn backend_name() -> &'static str {
     match std::env::var("NEMO_TEST_BACKEND").as_deref() {
@@ -188,13 +318,17 @@ fn backend_open() -> bool {
 /// The prompt path on the card with IQ2_XXS routed experts against the host: the wide shapes (latent 768, expert
 /// width 1024, 12 experts, 10 picks) and a 2176-token prompt in chunks of 1024 (10240 pairs a chunk, so more than one
 /// unit), once with every expert resident and once with a budget that keeps a quarter of them in VRAM and streams the
-/// rest through the staging slots. Each mode runs in a child process: the expert budget is fixed when the GPU path
+/// rest through the staging slots; on Vulkan also with the arena, whose prompt borrows the expert cache, and with experts
+/// that are larger from the second MoE layer on (`Exps::Mixed`). Each mode runs in a child process: the expert budget is fixed when the GPU path
 /// opens.
 #[test]
 fn iq2xxs_prompt_path_matches_host() {
     if std::env::var_os("NEMO_TEST_IQ2XXS").is_none() {
         if !backend_open() { return; }
-        for mode in ["all", "staged"] {
+        // The expert cache of the tests before holds the card's free memory; the runs below need some of it.
+        rusting_strata::deepseek::mat::dev_free();
+        for mode in ["all", "staged", "arena", "mixed"] {
+            if backend_name() != "vulkan" && matches!(mode, "arena" | "mixed") { continue; }  // only Vulkan lends the expert cache
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "iq2xxs_prompt_path_matches_host", "--nocapture"])
                 .env("NEMO_TEST_IQ2XXS", mode).env("NEMO_TEST_BACKEND", backend_name()).output().unwrap();
@@ -207,7 +341,8 @@ fn iq2xxs_prompt_path_matches_host() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !backend_open() { return; }
     let mode = std::env::var("NEMO_TEST_IQ2XXS").unwrap();
-    let staged = mode == "staged";
+    let staged = mode != "all";
+    let lends = matches!(mode.as_str(), "arena" | "mixed");
     let bk = backend_name();
     // SAFETY: this child runs only this test; set before the GPU path opens.
     unsafe {
@@ -220,8 +355,8 @@ fn iq2xxs_prompt_path_matches_host() {
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_iq2xxs_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_iq2xxs.gguf");
-    build_iq2xxs_wide(&path);
-    let g = Gguf::open(&path).unwrap();
+    build_iq2xxs_wide(&path, if mode == "mixed" { Exps::Mixed } else { Exps::Iq2Xxs });
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: lends, ..Default::default() }).unwrap();
     assert_eq!(g.tensors["blk.1.ffn_up_exps.weight"].ty, 16, "the experts are stored IQ2_XXS");
     if staged {
         let (mut plain, mut exps) = (0usize, 0usize);
@@ -233,13 +368,14 @@ fn iq2xxs_prompt_path_matches_host() {
     let mut m = NemoModel::new(&g).unwrap();
     let prompt: Vec<u32> = (0..2176).map(|i| ((400 + i % 31) % VOCAB) as u32).collect();
     m.reset();
-    let gpu = m.prefill(&prompt);
+    let gpu = m.prefill(&prompt).unwrap();
     let fell = rusting_strata::nemochonk::forward::cpu_fallbacks();
     assert!(fell.is_empty(), "the IQ2XXS GPU session ran {fell:?} on the CPU");
+    assert_eq!(rusting_strata::nemochonk::forward::dev_chunk_lent() > 0, lends, "{mode}: layers from the borrowed expert cache");
     const HOST: [&str; 3] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"];
     for v in HOST { unsafe { std::env::set_var(v, "1") } }
     m.reset();
-    let host = m.prefill(&prompt);
+    let host = m.prefill(&prompt).unwrap();
     for v in HOST { unsafe { std::env::remove_var(v) } }
     assert!(gpu.len() == VOCAB && gpu.iter().all(|x| x.is_finite()), "logits {gpu:?}");
     let range = host.iter().cloned().fold(f32::MIN, f32::max) - host.iter().cloned().fold(f32::MAX, f32::min);
@@ -248,5 +384,179 @@ fn iq2xxs_prompt_path_matches_host() {
     eprintln!("IQ2XXS ({mode}) prefill: max diff {max:.4} of range {range:.3}, top {ta} vs {tb}");
     assert!(max <= 0.01 * range, "IQ2XXS prefill: GPU and host differ by {max} (range {range})");
     drop(m); drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The largest difference of two logit rows over the range of the second.
+fn apart(a: &[f32], b: &[f32]) -> f32 {
+    let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range.max(1e-6)
+}
+
+/// The rows of the attention on the card grow where they are: past a step of the memory bound under them (2 MiB, 16384
+/// rows here) in a prompt and in decode, at the same addresses, with the logits of the host path. On a device without
+/// memory in portions a decode step's new buffers take the rows up from the host.
+#[test]
+fn rows_grow_in_place_and_read_as_on_the_host() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_rows_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_rows.gguf");
+    build(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+        std::env::set_var("STRATA_NEMO_CHUNK", "2100");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let run = |n: usize, card: bool| {
+        // SAFETY: ENV_LOCK held.
+        unsafe {
+            if card { std::env::set_var("STRATA_NEMO_FAST", "1"); } else { std::env::remove_var("STRATA_NEMO_FAST"); }
+        }
+        let mut m = NemoModel::new(&g).unwrap();
+        let mut out = vec![m.prefill(&toks(n, 1)).unwrap()];
+        let before = m.card_rows_at();
+        for i in 0..12u32 { out.push(m.step((3 + 7 * i) % VOCAB as u32).unwrap()); }
+        (out, before, m.card_rows_at())
+    };
+    let compare = |n: usize, what: &str| {
+        let ((got, before, after), (want, ..)) = (run(n, true), run(n, false));
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            let d = apart(a, b);
+            assert!(d <= 0.01, "{what}, {n} tokens and {i}: the card and the host differ by {d} of the range");
+        }
+        (before, after)
+    };
+    let (before, after) = compare(16380, "decode past the step");
+    assert!(!before.is_empty() && before.iter().all(|r| r.1 == 16384 && r.2 == 16380), "{before:?}");
+    assert!(after.iter().zip(&before).all(|(a, b)| a.0 == b.0 && a.1 > 16392 && a.2 == 16392), "{after:?} after {before:?}");
+    let (before, _) = compare(17000, "a prompt past the step");
+    assert!(before.iter().all(|r| r.1 >= 17000), "{before:?}");
+    rusting_strata::vulkan::NO_PORTIONS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (before, after) = compare(4090, "without portions");
+    rusting_strata::vulkan::NO_PORTIONS.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(before.iter().all(|r| r.1 == 4096) && after.iter().all(|r| r.1 > 4102 && r.2 == 4102), "{after:?} after {before:?}");
+    // SAFETY: ENV_LOCK held.
+    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_CHUNK", "STRATA_NEMO_FAST"] { std::env::remove_var(v); } }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A card without room for the rows (a `--vram-margin` of all it has): the prompt and a decode step end with an
+/// error that says so, the model holds what it had read, and the same model goes on and starts afresh with the right
+/// logits once there is room.
+#[test]
+fn no_room_for_the_rows_is_an_error_the_model_survives() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_full_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_full.gguf");
+    build(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_CHUNK", "2100");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let full = |on: bool| rusting_strata::deepseek::mat::dev_set_margin(&[(on as usize) << 40]);
+    let says = |e: anyhow::Error| { let e = e.to_string(); assert!(e.contains("no room") && e.contains("MiB are free") && e.contains("--ctx"), "{e}"); };
+    let long = toks(17000, 1);
+    let next = [5u32, 16, 27, 38, 49, 60, 71, 82];
+    let same = |a: &[f32], b: &[f32], what: &str| { let d = apart(a, b); assert!(d <= 0.01, "{what}: {d} of the range apart"); };
+    let mut r = NemoModel::new(&g).unwrap();
+    let short = r.prefill(&long[..2300]).unwrap();
+    r.reset();
+    r.prefill(&long[..16380]).unwrap();
+    let want: Vec<Vec<f32>> = next.iter().map(|&t| r.step(t).unwrap()).collect();
+    r.reset();
+    let whole = r.prefill(&long).unwrap();
+    drop(r);
+    let mut m = NemoModel::new(&g).unwrap();
+    // Nothing fits: the prompt fails before its first chunk, the next one runs.
+    full(true);
+    says(m.prefill(&long[..2300]).unwrap_err());
+    assert!(m.toks.is_empty());
+    full(false);
+    same(&m.prefill(&long[..2300]).unwrap(), &short, "after a prompt without room");
+    // Decode: the first step takes its scratch, the rows bound carry the steps up to 16384 tokens, the next one
+    // fails and leaves the model there.
+    m.reset();
+    m.prefill(&long[..16380]).unwrap();
+    m.step(next[0]).unwrap();
+    full(true);
+    let held = next[1..].iter().take_while(|&&t| match m.step(t) { Ok(_) => true, Err(e) => { says(e); false } }).count();
+    assert_eq!((held, m.toks.len()), (3, 16384));
+    full(false);
+    for i in 4..8 { same(&m.step(next[i]).unwrap(), &want[i], &format!("step {i} after one without room")); }
+    // A prompt that fails in its middle holds the chunks before it and is read on from there.
+    m.reset();
+    m.prefill(&long[..4200]).unwrap();
+    full(true);
+    says(m.prefill(&long[4200..]).unwrap_err());
+    let at = m.toks.len();
+    // The memory under the indexer's rows comes in steps of 4096 tokens: 8192 are bound.
+    assert_eq!(at, 3 * 2100);
+    full(false);
+    same(&m.prefill(&long[at..]).unwrap(), &whole, "a prompt read on after its middle had no room");
+    m.reset();
+    // The card is full but for what the prompt's own chunk buffers hold: they go, and the rows past the memory bound
+    // take their room.
+    m.prefill(&long[..at]).unwrap();
+    rusting_strata::deepseek::mat::dev_set_margin(&[rusting_strata::deepseek::mat::dev_full_margin()]);
+    let got = m.prefill(&long[at..]);
+    full(false);
+    same(&got.unwrap(), &whole, "a prompt whose chunk buffers made room for its rows");
+    m.reset();
+    same(&m.prefill(&long[..2300]).unwrap(), &short, "a new conversation");
+    drop(m);
+    // SAFETY: ENV_LOCK held.
+    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_CHUNK", "STRATA_NEMO_FAST"] { std::env::remove_var(v); } }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A prompt read in two `prefill` calls, as a server reads it up to each checkpoint, the second piece far longer:
+/// announced with `expect_prompt`, the loan of the expert cache is planned for its end, and the logits are those of the
+/// prompt read in one call.
+#[test]
+fn prompt_in_pieces_plans_the_card_for_its_end() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_pieces_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_pieces.gguf");
+    build(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_CHUNK", "2100");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    let all = toks(9000, 1);
+    let (first, total) = (400, all.len());
+    m.reset();
+    m.expect_prompt(total);
+    m.prefill(&all[..first]).unwrap();
+    assert_eq!(m.prompt_expected(), total);
+    let pieces = m.prefill(&all[first..]).unwrap();
+    // The announcement ends with the prompt: a later piece plans for itself again.
+    assert_eq!(m.prompt_expected(), 0);
+    m.reset();
+    let whole = m.prefill(&all).unwrap();
+    let range = whole.iter().cloned().fold(f32::MIN, f32::max) - whole.iter().cloned().fold(f32::MAX, f32::min);
+    let diff = pieces.iter().zip(&whole).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    assert!(diff <= 0.002 * range, "the prompt in pieces and whole differ by {diff} (range {range})");
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_FAST"); std::env::remove_var("STRATA_NEMO_CHUNK"); }
     let _ = std::fs::remove_dir_all(&dir);
 }

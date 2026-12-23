@@ -34,16 +34,16 @@ fn open() -> bool {
 }
 
 /// `rows` rows of `cols` weights of type `ty` (F32 values of `scale`; for the block types random codes under scales
-/// that keep the values near `scale`: MXFP4 2^-6 .. 2^-3, Q8_0, Q4_0, Q4_K and IQ2_XXS f16 ones) and the same values
-/// as f32.
-fn weights(ty: GgmlType, rows: usize, cols: usize, seed: &mut u64, scale: f32) -> (Vec<u8>, Vec<f32>) {
+/// that keep the values near `scale`: MXFP4 2^-6 .. 2^-3, or with `wide` 2^-27 .. 2^0 so that a row's blocks lie up
+/// to 27 binades apart; Q8_0, Q4_0, Q4_K and IQ2_XXS f16 ones) and the same values as f32.
+fn weights(ty: GgmlType, rows: usize, cols: usize, seed: &mut u64, scale: f32, wide: bool) -> (Vec<u8>, Vec<f32>) {
     let n = rows * cols / ty.block_elems();
     // A block's codes: `len` random bytes.
     let mut codes = |len: usize| -> Vec<u8> { rand(len, seed, 1.0).into_iter().map(|x| ((x + 1.0) * 127.9) as u8).collect() };
     let f16 = |x: f32| half::f16::from_f32(x).to_le_bytes();
     let bytes: Vec<u8> = match ty {
         GgmlType::F32 => rand(rows * cols, seed, scale).into_iter().flat_map(|x| x.to_le_bytes()).collect(),
-        GgmlType::MXFP4 => (0..n).flat_map(|_| { let c = codes(17); [vec![121 + c[0] % 4], c[1..].to_vec()].concat() }).collect(),
+        GgmlType::MXFP4 => (0..n).flat_map(|_| { let c = codes(17); [vec![if wide { 100 + c[0] % 28 } else { 121 + c[0] % 4 }], c[1..].to_vec()].concat() }).collect(),
         GgmlType::Q8_0 => (0..n).flat_map(|_| [f16(scale / 127.0).to_vec(), codes(32)].concat()).collect(),
         GgmlType::Q4_0 => (0..n).flat_map(|_| [f16(scale / 8.0).to_vec(), codes(16)].concat()).collect(),
         // d, dmin, 12 bytes of 6-bit scales and mins, 128 bytes of codes.
@@ -61,11 +61,17 @@ fn weights(ty: GgmlType, rows: usize, cols: usize, seed: &mut u64, scale: f32) -
 /// `relu2_stream` on `ne` experts of type `ty` (the first `resident` with VRAM slots, the others staged) for `nt`
 /// tokens, token t's slot j going to expert `pick(t, j)`; returns the relative error against the host, None when
 /// `relu2_stream` refuses the chunk.
-fn relu2_try(ty: GgmlType, (nf, nl): (usize, usize), ne: usize, resident: usize, nt: usize, k: usize, pick: impl Fn(usize, usize) -> usize + Sync) -> Option<f64> {
+fn relu2_try(ty: GgmlType, shape: (usize, usize), ne: usize, resident: usize, nt: usize, k: usize, pick: impl Fn(usize, usize) -> usize + Sync) -> Option<f64> {
+    relu2_try_w(ty, false, shape, ne, resident, nt, k, pick)
+}
+
+/// `relu2_try`, the weights' scales spread wide or not (`weights`).
+#[allow(clippy::too_many_arguments)]
+fn relu2_try_w(ty: GgmlType, wide: bool, (nf, nl): (usize, usize), ne: usize, resident: usize, nt: usize, k: usize, pick: impl Fn(usize, usize) -> usize + Sync) -> Option<f64> {
     let lim = 16.0f32;
     let mut s = 5;
-    let (up_b, up_f) = weights(ty, ne * nf, nl, &mut s, 0.1);
-    let (down_b, down_f) = weights(ty, ne * nl, nf, &mut s, 0.05);
+    let (up_b, up_f) = weights(ty, ne * nf, nl, &mut s, 0.1, wide);
+    let (down_b, down_f) = weights(ty, ne * nl, nf, &mut s, 0.05, wide);
     let mat = |data: &'static [u8], rows: usize, cols: usize| Mat { data, ty, rows, cols, cpu: true, gpu: None, scale: 1.0 };
     // 'static: the expert cache keys slots by the host address, which must stay valid for the GPU path's lifetime.
     let (ups_t, downs_t) = (mat(up_b.leak(), ne * nf, nl), mat(down_b.leak(), ne * nl, nf));
@@ -139,6 +145,7 @@ fn relu2_stream_runs_quantized_experts() {
     if !open() { return; }
     let small = backend_name() == "vulkan" && std::env::var("STRATA_VK_SMEM_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|l| l < 40960);
     for ty in [GgmlType::MXFP4, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4K, GgmlType::IQ2XXS] {
+        if ty == GgmlType::MXFP4 && backend_name() == "cuda" { eprintln!("SKIP: CUDA has no GEMM of MXFP4 matrices"); continue; }
         let got = relu2_try(ty, (512, 768), 64, 8, 1000, 4, |t, j| (t * 5 + j * 17) % 64);
         if small { assert!(got.is_none(), "relu2_stream {} ran with a shared-memory limit gemmi_16 does not fit", ty.name()); continue; }
         let rel = got.expect("relu2_stream refused the chunk");
@@ -162,4 +169,30 @@ fn relu2_stream_splits_an_expert_past_8192_uses() {
     if !open() { return; }
     let rel = relu2_rel(GgmlType::F32, (64, 64), 2, 1, 9000, 2, |_, j| j);
     assert!(rel < 5e-3, "relu2_stream rel err {rel:e}");
+}
+
+/// MXFP4 experts whose blocks lie up to 27 binades apart in a row: the 8-bit float GEMM folds the block scales into
+/// E5M2 (`moe_f8`: exact down to 16 binades under the row's largest block, rounded below). Expert 0 gets every
+/// token's first slot, 1000 rows: three tiles of 256 rows and two of 128 or fewer. Where `moe_f8` does not fit (the
+/// next test's child) the int8 GEMM runs them.
+#[test]
+fn relu2_stream_mxfp4_wide_scales() {
+    if backend_name() == "cuda" { return eprintln!("SKIP: CUDA has no GEMM of MXFP4 matrices"); }
+    if !open() { return; }
+    let rel = relu2_try_w(GgmlType::MXFP4, true, (512, 768), 64, 8, 1000, 4, |t, j| if j == 0 { 0 } else { 1 + (t * 5 + j * 17) % 63 })
+        .expect("relu2_stream refused the chunk");
+    assert!(rel < 2e-2, "relu2_stream MXFP4 (wide scales) rel err {rel:e}");
+}
+
+/// `relu2_stream_mxfp4_wide_scales` on the int8 GEMM, in a child process whose `STRATA_VK_SMEM_LIMIT` (48 KB) leaves
+/// out `moe_f8` (52 KB) but not the int8 GEMM.
+#[test]
+fn relu2_stream_mxfp4_wide_scales_int8() {
+    if backend_name() != "vulkan" || rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "relu2_stream_mxfp4_wide_scales", "--nocapture", "--test-threads=1"])
+        .env("STRATA_VK_SMEM_LIMIT", "49152").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    eprintln!("{err}");
+    assert!(out.status.success() && err.contains("rel err"), "the int8 run failed");
 }

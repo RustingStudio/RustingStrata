@@ -178,8 +178,8 @@ fn arena_keeps_every_bit() {
     let run = |g: &Gguf, arena: Option<usize>| -> (usize, Vec<u32>) {
         let mut m = arena.map_or_else(|| NemoModel::new(g), |cap| NemoModel::with_arena(g, cap)).unwrap();
         let homes = m.arena_tensors();
-        let mut bits: Vec<u32> = m.prefill(&prompt).iter().map(|v| v.to_bits()).collect();
-        for t in 0..24 { bits.extend(m.step(t * 5 % VOCAB as u32).iter().map(|v| v.to_bits())); }
+        let mut bits: Vec<u32> = m.prefill(&prompt).unwrap().iter().map(|v| v.to_bits()).collect();
+        for t in 0..24 { bits.extend(m.step(t * 5 % VOCAB as u32).unwrap().iter().map(|v| v.to_bits())); }
         drop(m);
         rusting_strata::deepseek::mat::dev_free();
         (homes, bits)

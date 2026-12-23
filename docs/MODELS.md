@@ -294,7 +294,8 @@ It also enables grouped GPU experts for prompt chunks. GPU rounding can change t
 The default keeps the original routing and activation behavior and skips unsupported GPU work.
 CUDA attention stays on the host by default.
 
-Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. Both favor prompt experts used
+Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. On Vulkan a prompt then runs on the card from
+end to end, see [below](#vulkan-fast-mode-prompts). Both favor prompt experts used
 more than four times when filling the GPU cache. A prompt chunk's experts run in one call instead of
 192 MB groups: the ones not in VRAM stream through three 64 MB slots, and each token's experts are
 summed in their order. During decode, resident experts use grouped
@@ -308,7 +309,9 @@ with earlier positions winning ties. Each attention layer keeps a GPU copy of it
 indexer rows. Decode uploads only new rows until the buffer grows. The host still holds the full cache.
 The GPU path handles Nano's 16 attention heads of width 256 and four index heads of width 128,
 up to 32,768 keys, 1,024 queries per chunk and 16,777,216 query-key pairs per chunk. Larger shapes
-or insufficient device memory use CPU attention. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
+or insufficient device memory use CPU attention. On Vulkan these limits apply only
+outside the [prompt path on the card](#vulkan-fast-mode-prompts), and chunks of 16 queries or more are scored on
+cooperative matrices. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
 
 ```bash
 STRATA_NEMO_FAST=1 rustingstrata bench --backend cuda --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
@@ -327,7 +330,8 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 - `--arena` on a discrete card moves the routed experts at load into host memory the GPU copies from directly, layer by
   layer while 6 GB of RAM stay free and the driver has room. The MXFP4 file needs 48 GB for it, and all of them fit with
   64 GB of RAM. The file does not have to fit: experts without room are read from the mapped file as without the flag.
-  The output does not change. On RADV the GTT size is a limit too, half of the RAM by default (`ttm.pages_limit`).
+  The output does not change without fast mode. On RADV the GTT size is a limit too, half of the RAM by default
+  (`ttm.pages_limit`).
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
@@ -335,10 +339,30 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 - The expert cache follows the text: the most used expert that missed takes the slots of a less used one, at most one
   a layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it.
 
+#### Vulkan fast mode prompts
+
+With `STRATA_NEMO_FAST=1` on Vulkan, chunks of 8192 tokens keep their streams, activations and expert choice on the card.
+Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the same model.
+
+- The router reads the streams before a layer's mixer, so it runs first and the host prepares the expert call meanwhile.
+- Past 2,048 keys the indexer, the key choice and the attention run on the card over K/V rows kept there (f16, and f32
+  indexer rows, whatever `--kv` says): 12 KB a token of context. Decode tokens use the same rows.
+- Those rows grow in place as the context does. When the card is full, the least used experts leave the cache for them.
+  When that is not enough, the request ends with an error that names the context the card has room for.
+- MXFP4 experts run on 8-bit float cooperative matrices where the driver has them (RDNA4 on RADV), else on int8 ones.
+- With `--arena` and every expert in that host memory, a prompt borrows the expert cache: each layer keeps its most
+  recently used experts, and the others are copied in two layers ahead. When decode resumes, the cache takes its slots
+  back. `RADV_EXPERIMENTAL=transfer_queue` lets those copies run beside the compute. This needs a driver with sparse
+  buffers; without them, or without `--arena`, experts stream through the three slots.
+- Without `--vram-margin`, 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay
+  free of weights: about 4.2 GiB at the defaults. `STRATA_NEMO_CHUNK=4096` lowers it by 1.1 GiB.
+
+The results round differently from the default path's and can flip near ties.
+
 | Variable | Default | Effect |
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
-| `STRATA_NEMO_CHUNK` | `1024` | Prompt chunk in tokens |
+| `STRATA_NEMO_CHUNK` | `1024` (`8192` in fast mode on Vulkan) | Prompt chunk in tokens |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
@@ -551,7 +575,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | Name | What it does |
 |---|---|
 | `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
-| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 1024 |
+| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 1024 (8192 with `STRATA_NEMO_FAST=1` on Vulkan) |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
 | `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token |
