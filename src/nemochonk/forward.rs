@@ -302,6 +302,23 @@ fn repack_fp8(name: &str, m: &Mat) -> Option<Box<[u8]>> {
     m.data.par_chunks(2 * CHUNK).zip(out.par_chunks_mut(CHUNK / 32 * 33)).all(|(s, d)| crate::quant::bf16_blocks_to_mxfp8(s, d)).then_some(out)
 }
 
+/// Says once when RADV offers no transfer queue: a prompt that borrows the expert cache then copies and computes in turn.
+/// Mesa has the switch since 24.0 as `RADV_PERFTEST` and since 26.1 as `RADV_EXPERIMENTAL`, for GFX9 and newer cards.
+fn note_no_transfer_queue() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(d) = crate::deepseek::mat::dev::get() else { return };
+    let d = d.lock().unwrap();
+    let Some(p) = d.parts.first() else { return };
+    if p.be.beside_overlaps() || !p.be.device().contains("RADV") || std::env::var_os("STRATA_VK_NO_TQ").is_some() { return; }
+    let asked = ["RADV_EXPERIMENTAL", "RADV_PERFTEST"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| v.contains("transfer_queue")));
+    ONCE.call_once(|| match asked {
+        None => crate::say!("note: RADV has no transfer queue here, so experts are not copied while the GPU computes and long prompts take \
+            almost twice as long. Set RADV_EXPERIMENTAL=transfer_queue (Mesa before 26.1: RADV_PERFTEST=transfer_queue) to turn it on."),
+        Some(k) => crate::say!("note: {k}=transfer_queue is set, but this driver offers no transfer queue, so long prompts take almost twice as \
+            long. It needs Mesa 26.1 or newer, or RADV_PERFTEST=transfer_queue with Mesa 24.0 to 26.0, and a GFX9 or newer card."),
+    });
+}
+
 /// `--arena` where the GPU copies from host memory in place (`Backend::alloc_host_mapped`, Vulkan on a discrete card):
 /// the routed experts move there, tensor by tensor from the first layer on, at most `cap` bytes and as long as 6 GB of
 /// RAM stay free. Staged experts and expert cache fills then skip the staging buffer, and the CPU experts read the same
@@ -575,6 +592,7 @@ impl<'a> NemoModel<'a> {
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
         let moe: Vec<_> = layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((up_exps, down_exps)), _ => None }).collect();
         let homed = fast() && !moe.is_empty() && homes.len() == 2 * moe.len();
+        if homed && card_prompt() { note_no_transfer_queue(); }
         crate::deepseek::mat::dev::tier_plan(match moe.first() {
             Some((u, d)) if card_prompt() => {
                 let size = |m: &Mat| (m.data.len() / cfg.n_expert).next_multiple_of(256);
