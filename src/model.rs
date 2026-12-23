@@ -102,6 +102,7 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
 }
 
 mod cpu_kv;
+mod rollback;
 mod swa;
 pub use cpu_kv::{CpuKvPrecision, KvBuf};
 
@@ -124,6 +125,8 @@ pub struct State {
     /// tokens (newest first, -1 for none) for the n-gram hash.
     pub ple_hist: Vec<f32>,
     pub ple_prev: [i64; 2],
+    saved: Option<Box<rollback::StateSnapshot>>,
+    undo: Option<Box<rollback::RollbackJournal>>,
 }
 
 impl State {
@@ -151,7 +154,51 @@ impl State {
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, rope_pos: [0; 4], kv_precision, ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State {
+            layers,
+            pos: 0,
+            rope_pos: [0; 4],
+            kv_precision,
+            ple_hist: vec![0.0; ple],
+            ple_prev: [-1, -1],
+            saved: None,
+            undo: None,
+        }
+    }
+
+    /// Save the current CPU state into a single checkpoint.
+    pub fn save_state(&mut self) -> anyhow::Result<()> {
+        rollback::save_state(self)
+    }
+
+    /// Restore the state saved by the last `save_state`.
+    pub fn restore_state(&mut self) -> anyhow::Result<()> {
+        rollback::restore_state(self)
+    }
+
+    /// Keep only the first `keep` tokens of the last `verify_with_rollback` starting at `start`.
+    pub fn rollback(&mut self, start: usize, keep: usize) -> anyhow::Result<()> {
+        rollback::rollback(self, start, keep)
+    }
+
+    /// Logical K/V bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_kv_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.kv_logical_bytes())
+    }
+
+    /// Allocated K/V bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_kv_allocated_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.kv_allocated_bytes())
+    }
+
+    /// Total payload bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_total_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.total_bytes())
+    }
+
+    /// Total payload bytes retained in the single `save_state` checkpoint (0 when unset).
+    pub fn saved_state_bytes(&self) -> usize {
+        self.saved.as_ref().map_or(0, |s| s.payload_bytes())
     }
 
     /// Reset all layer caches and positions while preserving the configured KV precision.
@@ -807,6 +854,17 @@ impl<'a> Model<'a> {
 
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&self, st: &mut State, token: u32) -> Vec<f32> { self.step_h(st, token).0 }
+
+    /// Run `toks` while recording a bounded per-step undo journal (`O(R)` SWA KV overhead, not `O(W * R)`).
+    /// Ordinary `step`/`prefill` calls do not allocate or record rollback state.
+    pub fn verify_with_rollback(&self, st: &mut State, toks: &[u32]) -> anyhow::Result<Vec<f32>> {
+        rollback::verify_with_rollback(self, st, toks)
+    }
+
+    /// Keep the first `keep` tokens (`1 <= keep <= toks.len()`) of a `verify_with_rollback` starting at `start`.
+    pub fn rollback_tokens(&self, st: &mut State, start: usize, keep: usize, toks: &[u32]) -> anyhow::Result<()> {
+        rollback::rollback_tokens(self, st, start, keep, toks)
+    }
 
     /// Run one token; returns logits and the last hidden state (before output_norm).
     pub fn step_h(&self, st: &mut State, token: u32) -> (Vec<f32>, Vec<f32>) {
@@ -3018,5 +3076,257 @@ mod tests {
         );
         assert!(max_err < 2e-3, "F16 vs F32 SWA max logit diff {max_err}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn cpu_save_restore_and_rollback_across_swa_ring_wraps_f32_and_f16() {
+        let p = std::env::temp_dir().join(format!("strata-cpu-swa-rollback-{}.gguf", std::process::id()));
+        let w = 4usize;
+        {
+            let mut g = Vec::new();
+            let s = |b: &mut Vec<u8>, x: &str| { b.extend((x.len() as u64).to_le_bytes()); b.extend(x.as_bytes()); };
+            let kv_u32 = |b: &mut Vec<u8>, k: &str, v: u32| { s(b, k); b.extend(4u32.to_le_bytes()); b.extend(v.to_le_bytes()); };
+            let kv_f32 = |b: &mut Vec<u8>, k: &str, v: f32| { s(b, k); b.extend(6u32.to_le_bytes()); b.extend(v.to_le_bytes()); };
+            let kv_str = |b: &mut Vec<u8>, k: &str, v: &str| { s(b, k); b.extend(8u32.to_le_bytes()); s(b, v); };
+            let kv_bools = |b: &mut Vec<u8>, k: &str, vs: &[bool]| {
+                s(b, k); b.extend(9u32.to_le_bytes()); b.extend(7u32.to_le_bytes()); b.extend((vs.len() as u64).to_le_bytes());
+                for &v in vs { b.push(u8::from(v)); }
+            };
+            let (vocab, emb, ff, nh, nkv, hd) = (16u64, 16u64, 32u64, 2u64, 2u64, 8u64);
+            let mut tensors = vec![
+                ("token_embd.weight".to_string(), vec![emb, vocab]),
+                ("output_norm.weight".to_string(), vec![emb]),
+                ("output.weight".to_string(), vec![emb, vocab]),
+            ];
+            for il in 0..2 {
+                for (name, dims) in [
+                    ("attn_norm.weight", vec![emb]),
+                    ("attn_q_norm.weight", vec![hd]),
+                    ("attn_k_norm.weight", vec![hd]),
+                    ("attn_q.weight", vec![emb, nh * hd]),
+                    ("attn_k.weight", vec![emb, nkv * hd]),
+                    ("attn_v.weight", vec![emb, nkv * hd]),
+                    ("attn_output.weight", vec![nh * hd, emb]),
+                    ("ffn_norm.weight", vec![emb]),
+                    ("ffn_gate.weight", vec![emb, ff]),
+                    ("ffn_up.weight", vec![emb, ff]),
+                    ("ffn_down.weight", vec![ff, emb]),
+                ] { tensors.push((format!("blk.{il}.{name}"), dims)); }
+            }
+            g.extend(b"GGUF"); g.extend(3u32.to_le_bytes()); g.extend((tensors.len() as u64).to_le_bytes()); g.extend(10u64.to_le_bytes());
+            kv_str(&mut g, "general.architecture", "qwen3");
+            kv_u32(&mut g, "qwen3.block_count", 2);
+            kv_u32(&mut g, "qwen3.embedding_length", emb as u32);
+            kv_u32(&mut g, "qwen3.feed_forward_length", ff as u32);
+            kv_u32(&mut g, "qwen3.attention.head_count", nh as u32);
+            kv_u32(&mut g, "qwen3.attention.head_count_kv", nkv as u32);
+            kv_u32(&mut g, "qwen3.attention.key_length", hd as u32);
+            kv_f32(&mut g, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+            kv_u32(&mut g, "qwen3.attention.sliding_window", w as u32);
+            kv_bools(&mut g, "qwen3.attention.sliding_window_pattern", &[true, false]);
+            let mut off = 0u64;
+            let mut blobs = Vec::new();
+            let mut seed = 0x51a0_0001u32;
+            for (name, dims) in &tensors {
+                s(&mut g, name);
+                g.extend((dims.len() as u32).to_le_bytes());
+                for &d in dims { g.extend(d.to_le_bytes()); }
+                g.extend(0u32.to_le_bytes());
+                g.extend(off.to_le_bytes());
+                let n = dims.iter().product::<u64>() as usize;
+                let norm = name.ends_with("_norm.weight");
+                let mut blob = Vec::with_capacity(n * 4);
+                for _ in 0..n {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let v = if norm { 1.0f32 } else { (seed >> 8) as f32 / 134217728.0 - 0.0625 };
+                    blob.extend(v.to_le_bytes());
+                }
+                while blob.len() % 32 != 0 { blob.push(0); }
+                off += blob.len() as u64;
+                blobs.push(blob);
+            }
+            while g.len() % 32 != 0 { g.push(0); }
+            for b in blobs { g.extend(b); }
+            std::fs::write(&p, g).unwrap();
+        }
+
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+        let row_elems = m.cfg.n_head_kv * m.cfg.head_dim;
+        let prefix: Vec<u32> = (0..5).map(|i| (i * 3 + 1) % m.cfg.n_vocab as u32).collect();
+        let verify_toks: Vec<u32> = (0..10).map(|i| (i * 7 + 2) % m.cfg.n_vocab as u32).collect();
+        let cont_tok = 9u32;
+
+        for prec in [CpuKvPrecision::F32, CpuKvPrecision::F16] {
+            let eb = prec.elem_bytes();
+            let mut st = State::new_with_kv(&m.cfg, prec);
+            assert_eq!(st.rollback_kv_bytes(), 0);
+            assert_eq!(st.rollback_total_bytes(), 0);
+            assert_eq!(st.saved_state_bytes(), 0);
+            assert!(st.restore_state().is_err(), "restore_state without save_state must fail");
+            assert!(st.rollback(0, 1).is_err(), "rollback without verify_with_rollback must fail");
+
+            m.prefill(&mut st, &prefix, &mut |_| {});
+            // Ordinary prefill must not allocate rollback or checkpoint buffers.
+            assert_eq!(st.rollback_kv_bytes(), 0);
+            assert_eq!(st.rollback_total_bytes(), 0);
+            assert_eq!(st.saved_state_bytes(), 0);
+
+            let saved_pos = st.pos;
+            st.save_state().unwrap();
+            assert_eq!(st.saved_state_bytes(), 2 * w * row_elems * eb);
+
+            // Feed 10 tokens (2.5 * W), overwriting every SWA ring slot multiple times.
+            for &tok in &verify_toks {
+                let _ = m.step(&mut st, tok);
+            }
+            assert_eq!(st.rollback_kv_bytes(), 0, "ordinary step must not record rollback state");
+            st.restore_state().unwrap();
+            assert_eq!(st.pos, saved_pos);
+            assert_eq!(st.rope_pos, [saved_pos as i32; 4]);
+            let mut ref_saved = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut ref_saved, &prefix, &mut |_| {});
+            assert_eq!(m.step(&mut st, cont_tok), m.step(&mut ref_saved, cont_tok), "restore_state mismatch ({:?})", prec);
+
+            // Check bounded partial rollback across repeated ring wraps and verify O(R) KV overhead.
+            let expected_journal_kv = verify_toks.len() * 2 * row_elems * eb;
+            let old_full_snap_kv = verify_toks.len() * 2 * w * row_elems * eb;
+            for keep in [6usize, 3, 1] {
+                let mut rb = State::new_with_kv(&m.cfg, prec);
+                m.prefill(&mut rb, &prefix, &mut |_| {});
+                let start = rb.pos;
+                m.verify_with_rollback(&mut rb, &verify_toks).unwrap();
+                assert_eq!(rb.rollback_kv_bytes(), expected_journal_kv, "journal KV must scale with R, not W*R ({:?})", prec);
+                assert_eq!(rb.rollback_kv_allocated_bytes(), expected_journal_kv);
+                assert!(rb.rollback_kv_bytes() * w == old_full_snap_kv);
+                if keep == 6 {
+                    eprintln!(
+                        "rollback-mem ({:?}, W={w}, R={}): full-snap={}B -> undo-journal={}B ({}x smaller)",
+                        prec, verify_toks.len(), old_full_snap_kv, rb.rollback_kv_bytes(), w
+                    );
+                }
+
+                assert!(rb.rollback(start + 1, 1).is_err(), "wrong start must fail");
+                assert!(rb.rollback(start, 0).is_err(), "keep=0 must fail");
+                assert!(rb.rollback(start, verify_toks.len() + 1).is_err(), "keep>len must fail");
+                rb.rollback(start, keep).unwrap();
+
+                assert_eq!(rb.pos, start + keep);
+                assert_eq!(rb.rope_pos, [(start + keep) as i32; 4]);
+                assert_eq!(rb.rollback_kv_bytes(), keep * 2 * row_elems * eb, "journal must shrink to keep");
+                let LayerState::Attn { k: sk, v: sv, window, .. } = &rb.layers[0] else { unreachable!() };
+                assert_eq!(*window, w);
+                assert!(sk.allocated_bytes() <= w * row_elems * eb, "SWA K exceeded window after rollback");
+                assert!(sv.allocated_bytes() <= w * row_elems * eb, "SWA V exceeded window after rollback");
+                let LayerState::Attn { k: fk, v: fv, window: fw, .. } = &rb.layers[1] else { unreachable!() };
+                assert_eq!(*fw, 0);
+                assert_eq!(fk.len(), (start + keep) * row_elems);
+                assert_eq!(fv.len(), (start + keep) * row_elems);
+
+                let mut ref_rb = State::new_with_kv(&m.cfg, prec);
+                m.prefill(&mut ref_rb, &prefix, &mut |_| {});
+                for &tok in &verify_toks[..keep] {
+                    let _ = m.step(&mut ref_rb, tok);
+                }
+                assert_eq!(
+                    m.step(&mut rb, cont_tok),
+                    m.step(&mut ref_rb, cont_tok),
+                    "rollback keep={keep} continuation mismatch ({:?})",
+                    prec
+                );
+            }
+
+            // Check rollback_tokens replay path when keep exceeds captured snapshot count.
+            let mut rt = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut rt, &prefix, &mut |_| {});
+            let start = rt.pos;
+            m.verify_with_rollback(&mut rt, &verify_toks[..3]).unwrap();
+            m.rollback_tokens(&mut rt, start, 7, &verify_toks).unwrap();
+            let mut ref_rt = State::new_with_kv(&m.cfg, prec);
+            m.prefill(&mut ref_rt, &prefix, &mut |_| {});
+            for &tok in &verify_toks[..7] {
+                let _ = m.step(&mut ref_rt, tok);
+            }
+            assert_eq!(
+                m.step(&mut rt, cont_tok),
+                m.step(&mut ref_rt, cont_tok),
+                "rollback_tokens replay mismatch ({:?})",
+                prec
+            );
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn cpu_state_snapshot_restores_deltanet_qsa_and_ple() {
+        let mut st = State {
+            layers: vec![
+                LayerState::Recurrent {
+                    conv: vec![1.0, 2.0, 3.0],
+                    s: vec![4.0, 5.0, 6.0, 7.0],
+                },
+                LayerState::Attn {
+                    k: KvBuf::F32(vec![10.0, 11.0, 12.0, 13.0]),
+                    v: KvBuf::F32(vec![20.0, 21.0, 22.0, 23.0]),
+                    // Two QSA blocks (d=2): block 0 complete, block 1 incomplete at pos=6 (6 % 4 == 2).
+                    ik: vec![1.0, 2.0, 0.25, 0.5],
+                    window: 0,
+                },
+                LayerState::Attn {
+                    k: KvBuf::F16(vec![half::f16::from_f32(1.0), half::f16::from_f32(2.0), half::f16::from_f32(3.0)]),
+                    v: KvBuf::F16(vec![half::f16::from_f32(4.0), half::f16::from_f32(5.0), half::f16::from_f32(6.0)]),
+                    ik: Vec::new(),
+                    window: 3,
+                },
+            ],
+            pos: 6,
+            rope_pos: [6, 6, 6, 6],
+            kv_precision: CpuKvPrecision::F32,
+            ple_hist: vec![0.1, 0.2, 0.3],
+            ple_prev: [42, 7],
+            saved: None,
+            undo: None,
+        };
+        st.save_state().unwrap();
+        assert!(st.saved_state_bytes() > 0);
+
+        // Mutate every state component, including completing and extending the QSA block.
+        if let LayerState::Recurrent { conv, s } = &mut st.layers[0] {
+            conv.fill(99.0);
+            s.fill(-99.0);
+        }
+        if let LayerState::Attn { k, v, ik, .. } = &mut st.layers[1] {
+            k.push_f32(&[14.0, 15.0]);
+            v.push_f32(&[24.0, 25.0]);
+            ik[2] = 9.0;
+            ik[3] = 8.0;
+            ik.extend_from_slice(&[7.0, 6.0]);
+        }
+        if let LayerState::Attn { k, v, .. } = &mut st.layers[2] {
+            k.write_slice_f32(0, &[half::f16::from_f32(50.0).to_f32()]);
+            v.write_slice_f32(1, &[half::f16::from_f32(60.0).to_f32()]);
+        }
+        st.pos = 10;
+        st.rope_pos = [10, 10, 10, 10];
+        st.ple_hist.fill(-1.0);
+        st.ple_prev = [99, 42];
+
+        st.restore_state().unwrap();
+        assert_eq!(st.pos, 6);
+        assert_eq!(st.rope_pos, [6, 6, 6, 6]);
+        assert_eq!(st.ple_hist, vec![0.1, 0.2, 0.3]);
+        assert_eq!(st.ple_prev, [42, 7]);
+        let LayerState::Recurrent { conv, s } = &st.layers[0] else { unreachable!() };
+        assert_eq!(conv, &vec![1.0, 2.0, 3.0]);
+        assert_eq!(s, &vec![4.0, 5.0, 6.0, 7.0]);
+        let LayerState::Attn { k, v, ik, window } = &st.layers[1] else { unreachable!() };
+        assert_eq!(*window, 0);
+        assert_eq!(k.row_to_f32(0, k.len()), vec![10.0, 11.0, 12.0, 13.0]);
+        assert_eq!(v.row_to_f32(0, v.len()), vec![20.0, 21.0, 22.0, 23.0]);
+        assert_eq!(ik, &vec![1.0, 2.0, 0.25, 0.5]);
+        let LayerState::Attn { k, v, window, .. } = &st.layers[2] else { unreachable!() };
+        assert_eq!(*window, 3);
+        assert_eq!(k.row_to_f32(0, k.len()), vec![1.0, 2.0, 3.0]);
+        assert_eq!(v.row_to_f32(0, v.len()), vec![4.0, 5.0, 6.0]);
     }
 }
