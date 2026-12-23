@@ -338,7 +338,7 @@ flags work with the Qwen-family models only.
 |---|---|---|
 | `--chunk N`, `--chunk dynamic` | calibrated, else 4096; `dynamic` rests at `STRATA_CHUNK_MIN` (256) | Prefill chunk in tokens (GPU). `dynamic` lets each prompt take the buffer it needs out of the expert arena. |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
-| `--mtp [N]` | calibrated, else 2 for a Qwen-family MoE model with its own MTP head in `serve` and `chat` on CUDA and HIP (1 with experts outside VRAM), else 0 | Drafts N tokens a step with the model's MTP head. |
+| `--mtp [N]` | calibrated, else 2 for a Qwen-family MoE model with its own MTP head in `serve` and `chat` on CUDA (1 with experts outside VRAM), else 0 | Drafts N tokens a step with the model's MTP head. |
 | `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
 | `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
 | `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |
@@ -369,8 +369,8 @@ flags work with the Qwen-family models only.
 - Deeper drafts pay less as experts move to the CPU. Qwen4-35B-A3B UD-Q2_K_XL with 10% of its experts in VRAM (GTX
   1660 SUPER) decoded 15% faster with `--mtp 1` than without drafts, 7% faster with `--mtp 2` and 3% slower with
   `--mtp 3`. With every expert in VRAM (L4), `--mtp 2` decoded 59% faster. `--mtp 0` turns the default drafts off.
-- On Vulkan nothing drafts by default: on some AMD cards drafts repeat words ([#269](https://github.com/RustingStudio/RustingStrata/issues/269)).
-  `--mtp 1` turns them on there.
+- On HIP and Vulkan nothing drafts by default, `--mtp 1` turns drafts on. HIP is not checked yet with experts outside
+  VRAM. On Vulkan drafts repeat words on some AMD cards ([#269](https://github.com/RustingStudio/RustingStrata/issues/269)).
 - An MTP head file next to the model drafts only with `--mtp N`. Qwen3.8-Flash-Next IQ2_XS on a 12 GB card, with CPU
   experts on most tokens, decodes slower with `--mtp 1` than without drafts.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit

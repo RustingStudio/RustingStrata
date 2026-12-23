@@ -1061,9 +1061,9 @@ impl Engine {
             self.mtp = Some(0);
         } else if self.mtp.is_none() {
             let kv_window = std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
-            let vulkan = bk.iter().flatten().any(|g| g.name() == "vulkan");
+            let cuda = bk.iter().flatten().all(|g| g.name() == "cuda");
             head_default = cal_mtp.is_none() && bk.is_some() && m.cfg.n_nextn > 0 && m.cfg.is_moe()
-                && self.drafts_by_default(&m.cfg.arch, vulkan, kv_window);
+                && self.drafts_by_default(&m.cfg.arch, cuda, kv_window);
             self.mtp = Some(cal_mtp.unwrap_or(if head_default { RESIDENT_DEFAULT_MTP } else { 0 }));
             mtp_cal = cal_mtp.is_some();
         }
@@ -1304,12 +1304,13 @@ impl Engine {
     }
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
 
-    /// Whether a MoE model's MTP head drafts without `--mtp` or a calibration. Not with a head file found next to the
-    /// model (Qwen3.8-Flash-Next with most experts on the CPU decodes slower with it), not with `STRATA_KV_WINDOW` (a
-    /// loaded head keeps the window from opening), not on Vulkan (drafts garble the text on some AMD cards, #269), and not
-    /// for MiniCPM5, whose load refuses MTP drafts.
-    fn drafts_by_default(&self, arch: &str, vulkan: bool, kv_window: bool) -> bool {
-        self.head_drafts && !self.mtp_auto && self.parallel <= 1 && !vulkan && !kv_window && arch != "minicpm5_moe"
+    /// Whether a MoE model's MTP head drafts without `--mtp` or a calibration. Only on CUDA: with experts outside VRAM,
+    /// drafts against plain greedy decoding is not checked on HIP yet, and on Vulkan drafts garble the text on some AMD
+    /// cards (#269). Not with a head file found next to the model (Qwen3.8-Flash-Next with most experts on the CPU decodes
+    /// slower with it), not with `STRATA_KV_WINDOW` (a loaded head keeps the window from opening), and not for MiniCPM5,
+    /// whose load refuses MTP drafts.
+    fn drafts_by_default(&self, arch: &str, cuda: bool, kv_window: bool) -> bool {
+        self.head_drafts && !self.mtp_auto && self.parallel <= 1 && cuda && !kv_window && arch != "minicpm5_moe"
     }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
@@ -9397,14 +9398,14 @@ mod effort_levels_tests {
     #[test]
     fn only_a_models_own_head_drafts_by_default() {
         let Some(Cmd::Serve { engine, .. }) = Cli::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
-        assert!(!engine.drafts_by_default("qwen35moe", false, false), "bench and the others");
+        assert!(!engine.drafts_by_default("qwen35moe", true, false), "bench and the others");
         let e = Engine { head_drafts: true, ..engine };
-        assert!(e.drafts_by_default("qwen35moe", false, false));
-        assert!(!e.drafts_by_default("qwen35moe", true, false), "Vulkan: garbled text on some AMD cards, #269");
-        assert!(!e.drafts_by_default("qwen35moe", false, true), "a loaded head keeps the K/V window from opening");
-        assert!(!e.drafts_by_default("minicpm5_moe", false, false), "its load refuses MTP drafts");
-        assert!(!Engine { mtp_auto: true, ..e.clone() }.drafts_by_default("qwen4exp", false, false), "a head file next to the model");
-        assert!(!Engine { parallel: 2, ..e }.drafts_by_default("qwen35moe", false, false));
+        assert!(e.drafts_by_default("qwen35moe", true, false));
+        assert!(!e.drafts_by_default("qwen35moe", false, false), "HIP: not checked; Vulkan: garbled text on some AMD cards, #269");
+        assert!(!e.drafts_by_default("qwen35moe", true, true), "a loaded head keeps the K/V window from opening");
+        assert!(!e.drafts_by_default("minicpm5_moe", true, false), "its load refuses MTP drafts");
+        assert!(!Engine { mtp_auto: true, ..e.clone() }.drafts_by_default("qwen4exp", true, false), "a head file next to the model");
+        assert!(!Engine { parallel: 2, ..e }.drafts_by_default("qwen35moe", true, false));
     }
 
     #[test]
