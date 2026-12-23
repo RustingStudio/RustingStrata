@@ -1792,6 +1792,7 @@ impl Backend for Vk {
                 unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
                 st.staged = (at + c.len()).next_multiple_of(256);
                 st.tbytes += c.len();
+                crate::backend::SIDE_BYTES.fetch_add(c.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 if st.tbytes >= SUBMIT_BYTES { self.0.tsubmit(&mut st)?; }
             }
             return Ok(());
@@ -1970,6 +1971,58 @@ impl Backend for Vk {
     fn signal_waiter(&self) -> Option<SignalWaiter> {
         let inner = Arc::clone(&self.0);
         Some(Arc::new(move |signal| inner.wait_signal(signal)))
+    }
+    /// With a transfer queue the copies go there, a `vkCmdCopyBuffer` with all regions of one pair of buffers, after
+    /// the compute submit `side_waits` named; else `htod`s in order.
+    fn htod_side_many(&self, copies: &[(&[u8], u64)]) -> anyhow::Result<()> {
+        if self.0.tq.is_none() {
+            for &(s, d) in copies { self.htod(s, &Buf::new(d, s.len(), ()), 0)?; }
+            return Ok(());
+        }
+        let mut st = self.0.st();
+        ensure!(!st.beside, "htod_side_many inside beside");
+        let mut runs: Vec<((vk::Buffer, vk::Buffer), Vec<vk::BufferCopy>)> = vec![];
+        let mut bytes = 0;
+        for &(s, d) in copies {
+            let Some((sb, so)) = st.home_of(s) else { anyhow::bail!("htod_side_many: a source outside alloc_host_mapped memory") };
+            let (db, d_o) = st.find(d, s.len())?;
+            let r = vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(s.len() as u64);
+            match runs.last_mut() { Some(x) if x.0 == (sb, db) => x.1.push(r), _ => runs.push(((sb, db), vec![r])) }
+            bytes += s.len();
+        }
+        let cb = self.0.topen(&mut st)?;
+        for ((sb, db), rs) in &runs { unsafe { self.0.dev.cmd_copy_buffer(cb, *sb, *db, rs) }; }
+        crate::backend::SIDE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    /// The compute work queued so far is submitted; the mark is the value it signals on `csem`.
+    fn main_mark(&self) -> anyhow::Result<usize> {
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch && !st.beside, "main_mark inside a graph, batch or beside");
+        let _ = self.0.cb(&mut st)?;
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval as usize)
+    }
+    /// The next compute submit waits for the transfer queue to reach mark `m` (`side_mark`).
+    fn main_waits(&self, m: usize) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        st.twait = st.twait.max(m as u64);
+        Ok(())
+    }
+    /// The next transfer submit starts after compute submit `m` (`main_mark`).
+    fn side_waits(&self, m: usize) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        st.bwait = m as u64;
+        Ok(())
+    }
+    /// The open transfer command buffer is submitted; the mark is the value it signals on `tsem`.
+    fn side_mark(&self) -> anyhow::Result<usize> {
+        if self.0.tq.is_none() { return Ok(0); }
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        Ok(st.tval as usize)
     }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }

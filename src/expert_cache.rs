@@ -879,14 +879,86 @@ pub(crate) mod tests {
     /// `under` maps a host pointer to the device address `host_ptr` hands out (a `None` hides the range).
     struct StubPin {
         copy: Option<Box<dyn Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync>>,
+        /// `dtod` calls it with the source address, the destination address and the bytes.
+        moved: Option<Box<dyn Fn(u64, u64, usize) + Send + Sync>>,
+        /// What `mem_used` answers: with it the card counts its heap, as a Vulkan card does.
+        used: Option<usize>,
+        /// Answers as the Vulkan backend where the caller asks for its kernels by name; it has none of them.
+        vulkan: bool,
+        /// The card counts what `alloc` and `portions` hand out against its size.
+        card: Option<std::sync::Arc<StubCard>>,
         pin: Box<dyn Fn(usize) -> anyhow::Result<bool> + Send + Sync>,
         under: Vec<(usize, usize, u64)>,
         pinned: std::sync::Mutex<Vec<(usize, usize)>>,
         unpinned: std::sync::Mutex<usize>,
     }
+    /// A card of `size` bytes that binds memory in portions (`portions_stub`).
+    struct StubCard {
+        size: usize,
+        used: std::sync::atomic::AtomicUsize,
+        next: std::sync::atomic::AtomicU64,
+        /// Called with the device addresses (from, to) that lose their memory.
+        gone: Box<dyn Fn(u64, u64) + Send + Sync>,
+    }
+    impl StubCard {
+        fn used(&self) -> usize { self.used.load(std::sync::atomic::Ordering::Relaxed) }
+        fn place(&self, n: usize) -> u64 { self.next.fetch_add((n as u64).next_multiple_of(1 << 20) + (1 << 20), std::sync::atomic::Ordering::Relaxed) }
+        fn add(&self, n: usize) { self.used.fetch_add(n, std::sync::atomic::Ordering::Relaxed); }
+        fn sub(&self, n: usize) { self.used.fetch_sub(n, std::sync::atomic::Ordering::Relaxed); }
+    }
+    struct StubMem(std::sync::Arc<StubCard>, usize);
+    impl Drop for StubMem { fn drop(&mut self) { self.0.sub(self.1); } }
+    struct StubRange { card: std::sync::Arc<StubCard>, addr: u64, len: usize, portion: usize, host: bool, pieces: std::sync::Mutex<Vec<(usize, usize)>> }
+    impl Drop for StubRange { fn drop(&mut self) { self.count(crate::backend::Portions::bound(self), 0); } }
+    impl StubRange {
+        /// The card holds `to` bytes of the range where it held `from`; memory of the host does not count.
+        fn count(&self, from: usize, to: usize) { if !self.host { self.card.sub(from); self.card.add(to); } }
+        fn push(&self, n: usize) {
+            let at = crate::backend::Portions::bound(self);
+            self.count(at, at + n);
+            self.pieces.lock().unwrap().push((at, n));
+            assert!(self.card.used() <= self.card.size, "memory was bound that the card has no room for");
+        }
+    }
+    impl crate::backend::Portions for StubRange {
+        fn addr(&self) -> u64 { self.addr }
+        fn len(&self) -> usize { self.len }
+        fn portion(&self) -> usize { self.portion }
+        fn bound(&self) -> usize { self.pieces.lock().unwrap().last().map_or(0, |p| p.0 + p.1) }
+        fn bind_while(&self, room: &mut dyn FnMut(usize) -> bool) -> anyhow::Result<()> {
+            while self.bound() < self.len {
+                let n = self.portion.min(self.len - self.bound());
+                if !room(n) { break; }
+                self.push(n);
+            }
+            Ok(())
+        }
+        fn bind_to(&self, end: usize) -> anyhow::Result<()> {
+            let (at, to) = (self.bound(), end.next_multiple_of(self.portion).min(self.len));
+            if to > at { self.push(to - at); }
+            Ok(())
+        }
+        fn unbind_from(&self, keep: usize) -> anyhow::Result<()> {
+            let was = self.bound();
+            self.pieces.lock().unwrap().retain(|p| p.0 < keep);
+            (self.card.gone)(self.addr + self.bound() as u64, self.addr + was as u64);
+            self.count(was, self.bound());
+            Ok(())
+        }
+    }
+    /// `copy_stub` for a card of `size` bytes that counts what it hands out and binds memory in portions. Its copies on
+    /// the card are reported to `moved` (source, destination, bytes); `gone` is called with the addresses (from, to) that lose their memory.
+    pub(crate) fn portions_stub(size: usize, copy: impl Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync + 'static,
+                                moved: impl Fn(u64, u64, usize) + Send + Sync + 'static, gone: impl Fn(u64, u64) + Send + Sync + 'static) -> Box<dyn Backend> {
+        let mut stub = StubPin::new(|_| Ok(false), vec![]);
+        stub.copy = Some(Box::new(copy));
+        stub.moved = Some(Box::new(moved));
+        stub.card = Some(std::sync::Arc::new(StubCard { size, used: 0.into(), next: (1 << 40).into(), gone: Box::new(gone) }));
+        Box::new(stub)
+    }
     impl StubPin {
         fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
-            StubPin { copy: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
+            StubPin { copy: None, moved: None, used: None, vulkan: false, card: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
         }
         fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
     }
@@ -895,23 +967,46 @@ pub(crate) mod tests {
         stub.copy = Some(Box::new(copy));
         Box::new(stub)
     }
+    /// `copy_stub` for a card that counts `used` bytes of its heap in use, binds no memory in portions and names
+    /// itself the Vulkan backend, with f16 K/V rows as that one keeps them.
+    pub(crate) fn vulkan_stub(used: usize, copy: impl Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync + 'static) -> Box<dyn Backend> {
+        let mut stub = StubPin::new(|_| Ok(false), vec![]);
+        stub.copy = Some(Box::new(copy));
+        (stub.used, stub.vulkan) = (Some(used), true);
+        Box::new(stub)
+    }
     impl Backend for StubPin {
-        fn name(&self) -> &'static str { "stub-pin" }
+        fn name(&self) -> &'static str { if self.vulkan { "vulkan" } else { "stub-pin" } }
         fn device(&self) -> String { "stub pin".into() }
-        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(Buf::new(0x1000, bytes.max(1), ())) }
+        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+            if let Some(c) = &self.card {
+                anyhow::ensure!(c.used() + bytes <= c.size, "the card is full");
+                c.add(bytes);
+                return Ok(Buf::new(c.place(bytes), bytes, StubMem(c.clone(), bytes)));
+            }
+            Ok(Buf::new(0x1000, bytes.max(1), ()))
+        }
         fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
             self.copy.as_ref().map_or(Ok(()), |copy| copy(src, dst.addr() + off as u64))
         }
         fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
-        fn dtod(&self, _a: &Buf, _b: usize, _c: &Buf, _d: usize, _e: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dtod(&self, a: &Buf, b: usize, c: &Buf, d: usize, e: usize) -> anyhow::Result<()> {
+            if let Some(m) = &self.moved { m(a.addr() + b as u64, c.addr() + d as u64, e); }
+            Ok(())
+        }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
-        fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
+        fn bind_granule(&self) -> usize { 256 << 10 }
+        fn portions(&self, bytes: usize, portion: usize, host: bool) -> anyhow::Result<Option<std::sync::Arc<dyn crate::backend::Portions>>> {
+            Ok(self.card.as_ref().map(|c| std::sync::Arc::new(StubRange { card: c.clone(), addr: c.place(bytes), len: bytes, portion, host, pieces: Default::default() }) as _))
+        }
+        fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.card.as_ref().map_or((1 << 30, 2 << 30), |c| (c.size - c.used(), c.size))) }
+        fn mem_used(&self) -> Option<usize> { self.card.as_ref().map(|c| c.used()).or(self.used) }
         fn sync(&self) -> anyhow::Result<()> { Ok(()) }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
             let v = vec![0u32; words.max(1)].into_boxed_slice();
             Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
         }
-        fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+        fn kv_words(&self, n: usize, hd: usize) -> usize { if self.vulkan { n } else { n * hd } }
         fn kv_rows(&self) -> bool { true }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
         fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {

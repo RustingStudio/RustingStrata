@@ -48,6 +48,8 @@ impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
     pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
+    /// The buffer that holds the tensor.
+    pub fn buf(&self) -> &Buf { &self._buf }
     pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
 }
 
@@ -189,6 +191,8 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+/// Bytes copied on a second queue beside the kernels (Vulkan's transfer queue inside `beside`), for `STRATA_DS_PROF`.
+pub static SIDE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -330,6 +334,12 @@ pub trait Backend: Send {
     /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
     /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
     fn pin_cold_only(&self) -> bool { false }
+    /// Copies (host bytes in `alloc_host_mapped` memory, device address) queued as `htod_side` queues one, in as few
+    /// commands as they take: the experts a prompt stages for a layer. Their bytes must not change until the copies ran.
+    fn htod_side_many(&self, copies: &[(&[u8], u64)]) -> anyhow::Result<()> {
+        for &(s, d) in copies { self.htod_side(s, &Buf::new(d, s.len(), ()), 0)?; }
+        Ok(())
+    }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
