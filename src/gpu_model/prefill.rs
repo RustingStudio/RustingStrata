@@ -649,16 +649,13 @@ impl GpuModel<'_> {
             self.restore_state()?;
             hit
         } else if stashed > 0 {
-            // A kept reply this prompt does not continue (its reasoning dropped, a regenerate): the prompt goes on
-            // from the history before it, so the reply state is not worth a host copy of its KV.
-            if !self.reply_on_stash() { self.park()?; }
+            // A shared prefix can also start a different conversation under
+            // the same owner. Keep the outgoing state before overwriting its KV.
+            self.park()?;
             self.unstash()?;
             stashed
         } else {
-            // Park the history before a kept reply rather than the reply: a later prompt that returns to that
-            // conversation renders the reply as its history does, not as it was decoded.
-            if self.reply_on_stash() { self.unstash()?; }
-            self.park()?;
+            self.park_conversation()?;
             self.reset()?;
             0
         };

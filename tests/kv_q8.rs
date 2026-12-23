@@ -305,3 +305,32 @@ fn host_kv_prefill_with_split_types_matches_vram() {
     }
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn shared_system_prompt_parks_kept_replies() {
+    use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::Model};
+    let _lock = common::gpu_lock();
+    let path = std::env::temp_dir().join(format!("strata_park_reply_{}.gguf", std::process::id()));
+    testutil::make_qwen3(&path, 0);
+    let g = Gguf::open(&path).unwrap();
+    let m = Model::load(&g).unwrap();
+    for (bk, dev) in common::backends() {
+        let mut gm = GpuModel::load(&m, dev, 512, 128, 0, 0).unwrap();
+        gm.cache_ram = 1 << 20;
+        // A and B have one owner and a common system prompt. Save a reply
+        // to each, then alternate again and reuse the whole rendered reply.
+        for (i, branch) in [3, 4].into_iter().enumerate() {
+            let (_, reused) = gm.prefill_cached(&[1, 2, branch, 5], 2, 2).unwrap();
+            assert_eq!(reused, 2 * i, "{bk}");
+            gm.step(6).unwrap();
+            gm.keep_reply(&[6], 0, 0).unwrap();
+        }
+        for branch in [3, 4] {
+            let (_, reused) = gm.prefill_cached(&[1, 2, branch, 5, 6, 7], 2, 5).unwrap();
+            assert_eq!(reused, 5, "{bk}: branch {branch}");
+        }
+    }
+    drop(m);
+    drop(g);
+    std::fs::remove_file(path).unwrap();
+}
