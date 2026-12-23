@@ -828,6 +828,17 @@ struct ExpertRegistration {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+impl ExpertRegistration {
+    /// The registration on `thread`. One that could not be started (a limit on threads) costs only its speed: nothing is
+    /// registered, and the copies go on through the ring.
+    fn started(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, thread: std::io::Result<std::thread::JoinHandle<()>>) -> Option<Self> {
+        match thread {
+            Ok(t) => Some(ExpertRegistration { stop, thread: Some(t) }),
+            Err(e) => { crate::say!("warning: expert pages: not registered, the thread for it did not start ({e}); staging copies go through the ring"); None }
+        }
+    }
+}
+
 impl Drop for ExpertRegistration {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2024,8 +2035,8 @@ impl<'a> GpuModel<'a> {
                             // until this closure returns.
                             let pages = pages.iter().map(|&(il, p, n)| (il, unsafe { std::slice::from_raw_parts(p as *const u8, n) }));
                             register_expert_pages(pages, &*pin, &halt, " in the background");
-                        })?;
-                        expert_reg = Some(ExpertRegistration { stop, thread: Some(thread) });
+                        });
+                        expert_reg = ExpertRegistration::started(stop, thread);
                     }
                     None => register_expert_pages(pages.into_iter(), &|d| gpu.pin_host(d), &std::sync::atomic::AtomicBool::new(false), ""),
                 },
@@ -6138,6 +6149,26 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
+
+    /// A registration thread that the system refuses (on Linux here for its stack) leaves none behind and no error; one that starts is
+    /// told to stop and joined on drop.
+    #[test]
+    fn a_registration_thread_that_does_not_start_is_no_error() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}};
+        // Elsewhere such a stack may end the process instead.
+        #[cfg(target_os = "linux")]
+        {
+            let refused = std::thread::Builder::new().stack_size(1 << 60).spawn(|| ());
+            assert!(refused.is_err());
+            assert!(super::ExpertRegistration::started(Arc::new(AtomicBool::new(false)), refused).is_none());
+        }
+        assert!(super::ExpertRegistration::started(Arc::new(AtomicBool::new(false)), Err(std::io::ErrorKind::OutOfMemory.into())).is_none());
+        let (stop, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (halt, end) = (stop.clone(), ended.clone());
+        let thread = std::thread::Builder::new().spawn(move || { while !halt.load(Relaxed) { std::thread::yield_now(); } end.store(true, Relaxed); });
+        drop(super::ExpertRegistration::started(stop, thread).expect("started"));
+        assert!(ended.load(Relaxed));
+    }
 
     /// PLE tiled in slices (`STRATA_PLE_TILE`) gives the bits of the untiled block on the same input, and the conv
     /// ring state carries across the slice boundary.
