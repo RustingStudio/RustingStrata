@@ -923,6 +923,29 @@ mod tests {
         }
     }
 
+    /// A group with a short last chunk behind it, handed over in the middle: the short chunk's rows, one more slice than the
+    /// group has chunks, stay as they are, and every full chunk is back in its own.
+    #[test]
+    fn a_hand_over_leaves_a_short_last_chunk_alone() {
+        for (group, at, stop) in [(2, 1, Stop::Refused), (4, 2, Stop::Input), (8, 5, Stop::After), (8, 7, Stop::Scratch)] {
+            let (dev, mems, ctls) = small_dev(1 << 20);
+            let mut body = Body::new_on(&dev, N, group).unwrap();
+            let mut xs: Vec<_> = (0..group).map(rows).collect();
+            for (k, x) in xs.iter_mut().enumerate().take(at) { one(&mut body, &dev, &mems, &ctls, x, 0, k, Stop::Done); }
+            one(&mut body, &dev, &mems, &ctls, &mut xs[at], 0, at, stop);
+            xs.push(rows(group)[..100].to_vec());
+            let tail = xs[group].clone();
+            // `forward` cuts the host rows of the whole batch in chunks of 512: the last is the short one.
+            let mut all: Vec<Vec<f32>> = xs.into_iter().flatten().collect();
+            assert!(body.drain_on(&dev, &mut all.chunks_mut(NT).collect::<Vec<_>>()).is_some());
+            assert_eq!(all[group * NT..], tail);
+            for k in 0..group {
+                let want = f32::from(u8::from(k < at || k == at && stop >= Stop::After));
+                assert!(all[k * NT..][..NT].iter().flatten().zip(rows(k).iter().flatten()).all(|(a, b)| *a == b + want), "group {group} {stop:?}: chunk {k}");
+            }
+        }
+    }
+
     /// The pinned slab: refused, so no GPU buffer is allocated and the host path runs; and given back by `finish` and
     /// by `drain` (before the caller replays the expert order or decodes).
     #[test]
