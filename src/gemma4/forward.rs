@@ -181,6 +181,8 @@ impl<'a> Gemma4Model<'a> {
         self.cvec_on = host.default_on;
         self.cvec_kv_on = host.default_on;
         self.cvec = Some(host);
+        // The resident layers do not add the vector, and their K/V cache is not the host's: start over on the host.
+        if self.gpu.take().is_some() { self.reset(); }
     }
 
     #[cfg(feature = "cvec")]

@@ -139,6 +139,12 @@ impl GpuG4 {
     pub fn open(m: &Gemma4Model, ctx: usize) -> Result<Option<GpuG4>> {
         if std::env::var_os("STRATA_G4_RESIDENT").is_none() { return Ok(None); }
         ensure!(std::env::var_os("STRATA_G4_CPU").is_none(), "STRATA_G4_RESIDENT and STRATA_G4_CPU are both set");
+        // The control vector is added to the hidden state between the layers, which only the host forward does.
+        #[cfg(feature = "cvec")]
+        if m.has_cvec() {
+            crate::say!("STRATA_G4_RESIDENT: off, the control vector needs the host forward");
+            return Ok(None);
+        }
         let cfg = &m.cfg;
         // The decode kernels have only been run with up to 32 experts a token.
         ensure!(cfg.n_used <= 32, "STRATA_G4_RESIDENT: {} experts per token, at most 32 supported", cfg.n_used);

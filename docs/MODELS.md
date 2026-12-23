@@ -237,6 +237,7 @@ STRATA_G4_RESIDENT=1 rustingstrata chat --model <file>.gguf --vram-margin 512 --
   on the one-token path and allocates no prefill scratch.
 - Rejected at load: the E models (per-layer embeddings, shared KV layers) and a `rope_freqs` tensor that is not 1
   for the first pairs and huge afterwards. Only device 0 is used. `--pin` is not applied to the Gemma worker.
+- With a control vector loaded the switch is ignored and the model runs as it does without it; a line in the log says so.
 - Backends: Vulkan and HIP were run on an RX 9070 XT. The new CUDA kernels compile with NVRTC 12.9 for sm_70, sm_75
   and sm_80 (`cargo test --lib cuda::tests::nvrtc`) and were never run on an NVIDIA card. `serve` was not tried.
 
