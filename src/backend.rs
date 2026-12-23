@@ -590,11 +590,23 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }
+    /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
+    /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_ring(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64,
+                     _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
+    }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// `nemo_read` on `rows` tokens: token r reads the streams at `x + r * 3n` and writes `o + r * n`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_read_rows(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_rows not implemented", self.name()) }
+    /// `nemo_write` on `rows` tokens: token r updates the streams at `x + r * 3n` from `u + r * n`.
+    fn nemo_write_rows(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write_rows not implemented", self.name()) }
     /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
@@ -611,6 +623,15 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn nemo_attend(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
+    }
+    /// NemoChonk attention layer, `nt` tokens of a prompt chunk: token t's K and V rows (`hd` floats at `k`, `v` + t hd)
+    /// into the f16 caches `kc`, `vc` (row t, as `nemo_kv` rounds them) and its indexer key (`id` floats, layer-normed
+    /// with `nw`, `nb`) into the f32 cache `ic`; with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`
+    /// as well. The `ih` indexer weights a token at `wi` go to `wo` times `ws`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv_rows(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _wi: u64, _wo: u64, _hk: [u64; 3],
+                    _nt: usize, _hd: usize, _id: usize, _ih: usize, _eps: f32, _ws: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv_rows not implemented", self.name())
     }
     /// NemoChonk attention, one token: `nh` query heads over one K/V head, softmax over the first `n` (<= 2048) cached keys.
     #[allow(clippy::too_many_arguments)]
@@ -631,6 +652,26 @@ pub trait Backend: Send {
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
+    /// Whether `quant_f8` and `moe_f8` run (E4M3 x E5M2 cooperative matrices).
+    fn moe_f8_ok(&self) -> bool { false }
+    /// `n` rows of `cols` floats (or halves, `f16`) to E4M3 rows (row r at q + qs r bytes): output row r from input row
+    /// idx[r] (idx 0: r) at x + xs idx[r] values, scaled by a power of two that brings its largest |value| into
+    /// [128, 256); s[r] gets the factor that undoes it. What the rounding left, rounded to E4M3 too, goes `cols`
+    /// bytes further on in the row (qs at least 2 cols). `cols` and `xs` multiples of 4.
+    #[allow(clippy::too_many_arguments)]
+    fn quant_f8(&self, _x: u64, _xs: usize, _f16: bool, _idx: u64, _cols: usize, _n: usize, _q: u64, _qs: usize, _s: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: quant_f8 not implemented", self.name())
+    }
+    /// The routed experts' GEMM on 8-bit float cooperative matrices over a tile list as `gemm`'s (tiles of up to 128
+    /// rows, or 256 with `big`): MXFP4 weights (`rows` x
+    /// `cols`, cols a multiple of 64) times `quant_f8` rows (x, `xs` bytes apart, scales s; tile row r reads row
+    /// xrow[first + r], or first + r for xrow 0; both parts of the rows multiplied in) into rows of y (`ys`
+    /// values apart, rows and ys multiples of 8): floats, or with `lim` Some the squared ReLU of `relu_sqr` applied and
+    /// stored as halves.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_f8 not implemented", self.name())
+    }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
@@ -755,7 +796,9 @@ pub trait Backend: Send {
     /// if non-null) to `wts`, and optional `gu_sc[id]` (or `1.0`) to `gsc_out`.
     /// Attention of `nt` queries, each over its own key list: row t of `idx` (`ns` u32 positions, the first `cnt[t]`
     /// valid) names the rows of the f16 caches `kc`/`vc` (`[(pos * nkv + g) * hd]`) that query t attends. `q` and
-    /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers.
+    /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers and NemoChonk's attention. Every query needs at least
+    /// one key (each sees its own position): with `cnt[t]` 0 its output is undefined (Vulkan's one-K/V-head kernel
+    /// writes 0, the general one divides by a zero sum).
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
     /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores

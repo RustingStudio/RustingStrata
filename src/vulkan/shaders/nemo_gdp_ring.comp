@@ -1,0 +1,88 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 32) in;
+#include "common.glsl"
+// NemoChonk recurrent layer, a chunk of nt tokens, step 2: per token the decay, the 3 Householder updates of the
+// delta-net state, the read and the output gate, as nemo_gdp does for one token (the per-head RMS norm is
+// nemo_gdp_norm's), in Basalt's form (gdp_scan_prompt_kernel): the dots of the state before the token with the keys and
+// the query are taken together, the steps' coupling comes from nemo_gdp_gram's record. `mixed` is nemo_conv_chunk's
+// output [nt][ch] with q and k already normalized, rec [nt][h][16] nemo_gdp_gram's, gt [nt][h * dv] the raw gate
+// projection; o is [nt][h * dv].
+// A state row (dk = 128 floats) lives in 8 lanes, 16 floats each (element sub + 8 m); a workgroup is one wave of 4 rows of
+// one head. The arrays have constant bounds to stay in registers.
+layout(push_constant) uniform P { F32 mixed; F32 rec; F32 gt; F32 state; F32 o; uint h; uint dv; uint nt; uint ch; float scale; } p;
+const uint DK = 128, EPL = 16;
+// The ring of R tokens' inputs in shared memory: the head's q and 3 keys (512), its record (16), the 4 rows' 3 values and
+// gate (16). Token t + R loads into registers while token t runs and goes to the ring one token later, so a load has two
+// tokens' time to land and the serial chain reads shared memory only.
+const uint R = 4, S = 4u * DK + 32u;
+shared float ring[R * S];
+float lsum(float v) { v += subgroupShuffleXor(v, 1); v += subgroupShuffleXor(v, 2); v += subgroupShuffleXor(v, 4); return v; }
+// A lane's part of token t's inputs: 16 of the 512 key and query values, a record value (lanes 0-9) or a row's value
+// or gate (lanes 16-31).
+struct In { float x[EPL]; float rc, vv, gg; };
+In load(uint t, uint hd, uint j0, uint lane) {
+    In a;
+    uint tb = t * p.ch, h = p.h, dv = p.dv, w = lane >> 3u;   // w: q, k0, k1, k2
+    [[unroll]] for (uint m = 0; m < EPL; m++) a.x[m] = p.mixed.v[tb + w * h * DK + hd * DK + (lane & 7u) + 8u * m];
+    // Lanes 16-31: row r's v0, v1, v2, gate. Every lane loads all three, so no branch waits for the loads above.
+    uint r = (lane >> 2u) & 3u, c = lane & 3u;
+    // The choice among them waits for `put`: arithmetic on a load in flight would wait for it here.
+    a.rc = p.rec.v[(t * h + hd) * 16u + (lane & 15u)];
+    a.vv = p.mixed.v[tb + 4u * h * DK + min(c, 2u) * h * dv + hd * dv + j0 + r];
+    a.gg = p.gt.v[(t * h + hd) * dv + j0 + r];
+    return a;
+}
+void put(In a, uint slot, uint lane) {
+    uint b = slot * S;
+    [[unroll]] for (uint m = 0; m < EPL; m++) ring[b + (lane >> 3u) * DK + (lane & 7u) + 8u * m] = a.x[m];
+    ring[b + 4u * DK + lane] = lane < 10u ? a.rc : lane < 16u ? 0.0 : (lane & 3u) < 3u ? a.vv : a.gg;
+}
+float st[EPL];
+// Token t's step from the ring: the state's 4 dots (reduced together), the steps from the record, one update.
+void step(uint t, uint sub, uint rw, uint hd, uint j) {
+    uint b = (t % R) * S;
+    float x0 = 0.0, x1 = 0.0, x2 = 0.0, xq = 0.0;
+    [[unroll]] for (uint m = 0; m < EPL; m++) {
+        uint i = b + sub + 8u * m;
+        float s = st[m];
+        xq += s * ring[i]; x0 += s * ring[i + DK]; x1 += s * ring[i + 2u * DK]; x2 += s * ring[i + 3u * DK];
+    }
+    x0 = lsum(x0); x1 = lsum(x1); x2 = lsum(x2); xq = lsum(xq);
+    uint rc = b + 4u * DK, rv = rc + 16u + 4u * rw;
+    float e = ring[rc];
+    float d0 = ring[rc + 1u] * (ring[rv] - e * x0);
+    float d1 = ring[rc + 2u] * (ring[rv + 1u] - (e * x1 + d0 * ring[rc + 4u]));
+    float d2 = ring[rc + 3u] * (ring[rv + 2u] - (e * x2 + d0 * ring[rc + 5u] + d1 * ring[rc + 6u]));
+    float res = (e * xq + d0 * ring[rc + 7u] + d1 * ring[rc + 8u] + d2 * ring[rc + 9u]) * p.scale;
+    [[unroll]] for (uint m = 0; m < EPL; m++) {
+        uint i = b + sub + 8u * m;
+        st[m] = e * st[m] + d0 * ring[i + DK] + d1 * ring[i + 2u * DK] + d2 * ring[i + 3u * DK];
+    }
+    res *= silu(ring[rv + 3u]);
+    if (sub == 0u) p.o.v[(t * p.h + hd) * p.dv + j] = res;
+}
+void main() {
+    uint lane = gl_LocalInvocationID.x, sub = lane & 7u, rw = lane >> 3;
+    uint row = gl_WorkGroupID.x * 4u + rw, dv = p.dv, nt = p.nt;
+    uint hd = row / dv, j = row % dv, j0 = gl_WorkGroupID.x * 4u % dv;
+    [[unroll]] for (uint m = 0; m < EPL; m++) st[m] = p.state.v[row * DK + sub + 8u * m];
+    for (uint u = 0; u + 1u < R; u++) put(load(min(u, nt - 1u), hd, j0, lane), u, lane);
+    // Two register sets taking turns (no copy of a load in flight, which would wait for it).
+    In b = load(min(R - 1u, nt - 1u), hd, j0, lane);
+    barrier();
+    for (uint t = 0; t < nt; t += 2u) {
+        In a = load(min(t + R, nt - 1u), hd, j0, lane);
+        step(t, sub, rw, hd, j);
+        barrier();
+        put(b, (t + R - 1u) % R, lane);
+        barrier();
+        if (t + 1u >= nt) break;
+        b = load(min(t + 1u + R, nt - 1u), hd, j0, lane);
+        step(t + 1u, sub, rw, hd, j);
+        barrier();
+        put(a, (t + R) % R, lane);
+        barrier();
+    }
+    [[unroll]] for (uint m = 0; m < EPL; m++) p.state.v[row * DK + sub + 8u * m] = st[m];
+}
