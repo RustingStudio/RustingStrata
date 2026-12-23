@@ -455,15 +455,16 @@ fn cuda_full_chunks() {
             .args(["--exact", "cuda_full_chunks", "--ignored", "--nocapture"])
             .env("DS_CUDA_CHUNK_CHILD", "1").env("STRATA_DS_GPU", "1").env("STRATA_DS_BACKEND", "cuda")
             .env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_CHUNK", "512").env("STRATA_DS_PROF", "1")
-            .env("STRATA_DS_CPU_SHARE", "0").env_remove("STRATA_DS_CPU_ATTN").env_remove("STRATA_MLA_SIMT")
+            .env("STRATA_DS_CPU_SHARE", "0").env_remove("STRATA_DS_CPU_ATTN").env_remove("STRATA_MLA_SIMT").env_remove("STRATA_DS_PREFILL_HOST")
             .env_remove("STRATA_DS_DUMP").env_remove("STRATA_DS_TRACE").output().unwrap();
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{log}");
-        for (prefix, count) in [("DS_HOST_PREFILL ", 4), ("DS_PREFILL_CHAIN ", 4)] {
-            let hits = log.lines().filter(|l| l.starts_with(prefix) && l.ends_with(" 512 1")).count();
-            assert_eq!(hits, count, "{log}");
+        // Two layers and two full chunks a run; the short turn has 199 tokens before its last.
+        for (prefix, end, count) in [("DS_HOST_PREFILL ", " 512 1", 4), ("DS_PREFILL_CHAIN ", " 512 1", 8), ("DS_HOST_PREFILL ", " 199 1", 4)] {
+            let hits = log.lines().filter(|l| l.starts_with(prefix) && l.ends_with(end)).count();
+            assert_eq!(hits, count, "{prefix}{end}\n{log}");
         }
-        assert_eq!(log.matches("DS_MLA kernel=mla_attn_tc nt=512 nh=64 ").count(), 12, "{log}");
+        assert_eq!(log.matches("DS_MLA kernel=mla_attn_tc nt=512 nh=64 ").count(), 16, "{log}");
         return;
     }
     use common::EnvVar;
@@ -475,21 +476,24 @@ fn cuda_full_chunks() {
     let _room = EnvVar::set(&lock, "STRATA_DS_ROOM_GB", &format!("{}", (l0 + 4096) as f64 / 1e9));
     let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", "1");
     let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
-    let run = |host, chain| {
-        let _host = EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host);
+    let run = |host: Option<&str>, chain| {
+        let _host = host.map(|host| EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host));
         let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", chain);
         let mut m = DsModel::new(&g).unwrap();
         assert_eq!(m.attn_cards(), [0, 1]);
         let mut logits = m.prefill(&ids);
         logits.extend(m.step(17));
+        logits.extend(m.prefill(&ids[..200]));
+        logits.extend(m.step(5));
         drop(m);
         mat::dev_free();
         assert!(logits.iter().all(|v| v.is_finite()));
         logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
     };
-    let baseline = run("0", "0");
-    assert_eq!(run("1", "0"), baseline);
-    assert_eq!(run("0", "1"), baseline);
+    let baseline = run(Some("0"), "0");
+    assert_eq!(run(Some("1"), "0"), baseline);
+    assert_eq!(run(Some("0"), "1"), baseline);
+    assert_eq!(run(None, "1"), baseline);
     drop(g);
     std::fs::remove_file(path).unwrap();
 }
