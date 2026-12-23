@@ -156,15 +156,15 @@ pub struct Gpu {
     moe_gate_q8: std::sync::Mutex<Option<(CudaSlice<u8>, Option<[u64; 4]>)>>,
     /// `gemmd_*` scratch for a GEMM that two blocks share the columns of: a slot per stream (see `GEMMD_SLOT`),
     /// allocated by the first such GEMM.
-    gd: std::sync::OnceLock<CudaSlice<u8>>,
+    gd: Lazy,
     /// Split-K partial sums of the batched f16 GEMM, a slot per stream as `gd`.
-    sk: std::sync::OnceLock<CudaSlice<f32>>,
+    sk: Lazy,
     /// gemmm_*'s x as halves: two slots of `XH_SLOT` (by stream, as `sk`).
-    xh: std::sync::OnceLock<CudaSlice<u16>>,
+    xh: Lazy,
     /// What `xh` holds ([x, x_stride, nd, cols, slot]), for a gemm with SAME_X.
     xk: std::sync::Mutex<Option<[u64; 5]>>,
     /// Tile counters of gemmm_*'s split K: two slots of `SPLITK_TILES` (by stream, as `sk`).
-    skc: std::sync::OnceLock<CudaSlice<i32>>,
+    skc: Lazy,
     /// Streaming multiprocessors.
     sms: usize,
     /// The kernels were compiled for these independent K and V cache modes; `kv_mode` is the symmetric view
@@ -274,6 +274,9 @@ const XH_SLOT: usize = 1 << 21;
 /// Tiles a split gemmm_* launch may have (a split one has fewer than its target blocks).
 const SPLITK_TILES: usize = 256;
 const GEMMD_SLOT: usize = GEMMD_SPLIT_ROWS / 128 * 4 + 2 * 64 * GEMMD_SPLIT_ROWS * 4;
+
+/// A scratch buffer allocated by the first call that needs it (`Gpu::lazy`).
+type Lazy = std::sync::Mutex<Option<CudaSlice<u8>>>;
 
 /// A recorded graph. Its handles are plain CUDA driver handles, which any thread may launch once the context is
 /// bound (cudarc leaves `CudaGraph` without `Send` only because it holds raw pointers).
@@ -770,6 +773,7 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
     let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
     let int8_d = move |&&t: &&GgmlType| sm80 && !t.float_x();
     KERNELS.iter().map(|s| s.to_string())
+        .chain(cfg!(feature = "cvec").then(|| "cvec_apply".to_string()))
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
         .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
@@ -1034,7 +1038,7 @@ impl Gpu {
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
         for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
-            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1135,6 +1139,45 @@ impl Gpu {
 
     pub fn ptr<T>(&self, s: &CudaSlice<T>) -> u64 { s.device_ptr(&self.stream).0 }
 
+    /// The address of the scratch buffer `b` of `bytes`, allocated by the first call.
+    fn lazy(&self, b: &Lazy, bytes: usize) -> anyhow::Result<u64> {
+        let mut b = b.lock().unwrap();
+        if b.is_none() {
+            self.check_floor(bytes)?;
+            *b = Some(self.stream.alloc_zeros(bytes)?);
+        }
+        Ok(self.ptr(b.as_ref().unwrap()))
+    }
+
+    /// Device addresses of the scratch buffers a graph capture can make or grow, 0 for one not made yet. They are
+    /// allocated in stream order, so inside a capture the graph holds the allocation (see `graph`).
+    fn lazy_bufs(&self) -> [u64; 6] {
+        let p = |b: &Lazy| b.lock().unwrap().as_ref().map_or(0, |b| self.ptr(b));
+        [
+            p(&self.gd), p(&self.sk), p(&self.xh), p(&self.skc),
+            self.moe_gate_q8.lock().unwrap().as_ref().map_or(0, |g| self.ptr(&g.0)),
+            self.ptr(&self.q8.lock().unwrap().0),
+        ]
+    }
+
+    /// After a capture whose graph never ran: forget the scratch buffers made or grown since `before` (`lazy_bufs`), so
+    /// that the next call makes its own, and which rows the capture noted as converted. Leaked, not dropped: nothing was
+    /// allocated at those addresses, and cudarc would return the failed free from a later, unrelated call. `spare` takes
+    /// the place of the int8 rows: made before the capture, as there may be no memory for it now.
+    fn reset_lazy(&self, before: [u64; 6], spare: CudaSlice<u8>) {
+        let now = self.lazy_bufs();
+        for (i, b) in [&self.gd, &self.sk, &self.xh, &self.skc].into_iter().enumerate() {
+            if now[i] != before[i] { b.lock().unwrap().take().map(CudaSlice::leak); }
+        }
+        *self.xk.lock().unwrap() = None;
+        let mut gate = self.moe_gate_q8.lock().unwrap();
+        if now[4] != before[4] { gate.take().map(|g| g.0.leak()); }
+        if let Some(g) = gate.as_mut() { g.1 = None; }
+        let mut q8 = self.q8.lock().unwrap();
+        q8.1 = None;
+        if now[5] != before[5] { std::mem::replace(&mut q8.0, spare).leak(); }
+    }
+
     pub fn zeros_slice<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(&self, n: usize) -> anyhow::Result<CudaSlice<T>> {
         Ok(self.stream.alloc_zeros::<T>(n.max(1))?)
     }
@@ -1214,11 +1257,7 @@ impl Gpu {
             let (kn, grid) = if md { ("gemmm", (grid.0, 1)) } else { (if sm { "gemms" } else { "gemm" }, grid) };
             // gemmm_* reads x as halves (X is a quarter of the L2 traffic of a 64-position step in f32, half in f16).
             let (x, x_stride) = if md {
-                if self.xh.get().is_none() {
-                    self.check_floor(2 * 2 * XH_SLOT)?;  // 8 MiB
-                    let _ = self.xh.set(self.stream.alloc_zeros::<u16>(2 * XH_SLOT)?);
-                }
-                let xh = self.ptr(self.xh.get().unwrap()) + if odd { 2 * XH_SLOT as u64 } else { 0 };
+                let xh = self.lazy(&self.xh, 2 * 2 * XH_SLOT)? + if odd { 2 * XH_SLOT as u64 } else { 0 };  // 8 MiB
                 // k and v after q, up after gate: SAME_X promises x still holds what was converted.
                 let key = Some([x, x_stride as u64, nd as u64, cols as u64, xh]);
                 let mut xk = self.xk.lock().unwrap();
@@ -1234,20 +1273,12 @@ impl Gpu {
                 target.div_ceil(grid.0 as usize * grid.1 as usize).min(8).min(cols / 64 / 4).min(SPLITK_SLOT / (nd * rows)).max(1)
             } else { 1 };
             if ks > 1 {
-                if self.sk.get().is_none() {
-                    self.check_floor(4 * 2 * SPLITK_SLOT)?;  // 16 MiB
-                    let _ = self.sk.set(self.stream.alloc_zeros::<f32>(2 * SPLITK_SLOT)?);
-                }
-                let part = self.ptr(self.sk.get().unwrap()) + if odd { 4 * SPLITK_SLOT as u64 } else { 0 };
+                let part = self.lazy(&self.sk, 4 * 2 * SPLITK_SLOT)? + if odd { 4 * SPLITK_SLOT as u64 } else { 0 };  // 16 MiB
                 let mut c = cfg(grid, 2 * GEMM_BM as u32, 0);
                 c.grid_dim.2 = ks as u32;
                 // gemmm_* adds the segments itself (its last segment of a tile to finish); gemms_* takes gemm_splitk_sum.
                 if md && rows % 4 == 0 && (grid.0 * grid.1) as usize <= SPLITK_TILES {
-                    if self.skc.get().is_none() {
-                        self.check_floor(4 * 2 * SPLITK_TILES)?;  // 2 KiB: under the floor's threshold, left as it is
-                        let _ = self.skc.set(self.stream.alloc_zeros::<i32>(2 * SPLITK_TILES)?);
-                    }
-                    let cnt = self.ptr(self.skc.get().unwrap()) + if odd { 4 * SPLITK_TILES as u64 } else { 0 };
+                    let cnt = self.lazy(&self.skc, 4 * 2 * SPLITK_TILES)? + if odd { 4 * SPLITK_TILES as u64 } else { 0 };  // 2 KiB
                     pin();
                     launch!(self, &kname(kn, ty), c,
                         0u64, wd, nd as i32, x, x_stride as i32, 0u64, part, rows as i32, rows as i32, (cols / 64) as i32, 0i32, w_scale, y, y_stride as i32, act, cnt);
@@ -1294,11 +1325,7 @@ impl Gpu {
                     .min(2 * 64 * GEMMD_SPLIT_ROWS / (nd * rows))  // scr holds the sums of every segment
             } else { ks };
             // The launches of a stream run in order, so each stream has a slot (`st`: the odd launches of a batch go to `side`).
-            if self.gd.get().is_none() {
-                self.check_floor(2 * GEMMD_SLOT)?;  // about 16 MiB: 2 x GEMMD_SPLIT_ROWS x 64 float segments
-                let _ = self.gd.set(self.stream.alloc_zeros(2 * GEMMD_SLOT)?);
-            }
-            let slot = self.ptr(self.gd.get().unwrap()) + if odd { GEMMD_SLOT as u64 } else { 0 };
+            let slot = self.lazy(&self.gd, 2 * GEMMD_SLOT)? + if odd { GEMMD_SLOT as u64 } else { 0 };  // about 16 MiB: 2 x GEMMD_SPLIT_ROWS x 64 float segments
             pin();
             launch!(self, &kname("gemmd", ty),
                 cfg(((ks * rows.div_ceil(128)) as u32, 1), 256, (2 * pb * (xw + 32 + xw / 8 + xw / 4) + pb / 2 * (xw / 32) * 32) as u32),
@@ -2035,24 +2062,38 @@ impl Backend for Gpu {
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
         if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX
             || self.graphs_full.load(Relaxed) { return f(); }
+        let before = self.lazy_bufs();
+        let Ok(spare) = self.stream.alloc_zeros(1) else { return f() };  // no memory for a graph either
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         self.capturing.store(true, Relaxed);
         let r = f();
         self.capturing.store(false, Relaxed);
-        let g = match self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) {
-            // No device memory for one more graph: this forward runs uncaptured, as do new shapes until a graph is
-            // dropped. The capture ran nothing, and each caller's `f` starts from the same host state.
-            Err(e) if r.is_ok() && e.0 == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY => {
+        let mut ended = self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+        // STRATA_TEST_GRAPH_OOM: every instantiation finds no device memory (tests/graph_oom.rs).
+        if ended.is_ok() && std::env::var_os("STRATA_TEST_GRAPH_OOM").is_some() {
+            ended = Err(cudarc::driver::DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY));
+        }
+        let oom = matches!(&ended, Err(e) if r.is_ok() && e.0 == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+        let ran = ended.map_err(anyhow::Error::from).and_then(|g| {
+            r?;
+            let g = g.ok_or_else(|| anyhow::anyhow!("empty CUDA graph"))?;
+            g.launch()?;
+            Ok(g)
+        });
+        let g = match ran {
+            Ok(g) => g,
+            Err(e) => {
+                // What a capture allocates exists once its graph has run, and this one never did.
+                self.reset_lazy(before, spare);
+                if !oom { return Err(e); }
+                // No device memory for one more graph: this forward runs uncaptured, as do new shapes until a graph is
+                // dropped. The capture ran nothing, and each caller's `f` starts from the same host state.
                 if !self.graphs_full.swap(true, Relaxed) {
                     crate::say!("CUDA graphs: no device memory for another ({} kept), new forward shapes run without one", self.graphs.lock().unwrap().len());
                 }
                 return f();
             }
-            g => g?,
         };
-        r?;
-        let g = g.ok_or_else(|| anyhow::anyhow!("empty CUDA graph"))?;
-        g.launch()?;
         // A rope table the capture lacked: make it, and capture again next time (this graph computes it per call).
         let want = std::mem::take(&mut self.fr.lock().unwrap().1);
         if !want.is_empty() {
@@ -2439,6 +2480,20 @@ impl Backend for Gpu {
         launch!(self, "nemo_scan", cfg(((h * dv / 4) as u32, 1), 32, 0), mixed, al, be, gt, dtb, a, s, o,
             h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or_default(), dmin.is_some() as i32);
         launch!(self, "nemo_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_iq(&self, ty: GgmlType, tiles: u64, ntiles: usize, ids: u64, x: u64, q: u64,
+               out: u64, rows: usize, cols: usize, nx: usize) -> anyhow::Result<()> {
+        let kind = match ty {
+            GgmlType::IQ2XXS => 16i32, GgmlType::IQ2XS => 17, GgmlType::IQ1S => 19, GgmlType::IQ2S => 22,
+            _ => bail!("unsupported Nemo expert type"),
+        };
+        anyhow::ensure!(cols % 256 == 0 && rows % 16 == 0 && ntiles <= 65535, "invalid Nemo expert shape");
+        let blocks = i32::try_from(nx * (cols / 256))?;
+        launch!(self, "nemo_q8k", cfg(((blocks as u32).div_ceil(8), 1), 256, 0), x, q, blocks);
+        launch!(self, "nemo_iq", cfg(((rows / 16) as u32, ntiles as u32), 128, 0),
+            kind, tiles, ids, q, out, rows as i32, (cols / 256) as i32, blocks);
         Ok(())
     }
 
@@ -2883,6 +2938,12 @@ impl Backend for Gpu {
 
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         launch!(self, "hc_write", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), r, out, inj, n as i32, hc as i32, clear as i32);
+        Ok(())
+    }
+
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, r: u64, dir: u64, s: u64, on: u64, mode: i32, layer: i32, n: usize, hc: usize, nt: usize, on_stride: i32) -> anyhow::Result<()> {
+        launch!(self, "cvec_apply", cfg((hc as u32, nt as u32), 256, 0), r, dir, s, on, mode, layer, n as i32, hc as i32, on_stride);
         Ok(())
     }
 
@@ -3627,9 +3688,10 @@ mod tests {
     /// them out.
     #[test]
     fn kernel_names() {
+        let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 598);
-        assert_eq!(sm70.len(), 526);
+        assert_eq!(sm80.len(), 598 + extra);
+        assert_eq!(sm70.len(), 526 + extra);
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
@@ -3643,8 +3705,9 @@ mod tests {
 
     #[test]
     fn kernel_names_tu11x_dp4a() {
+        let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 574);
+        assert_eq!(tu11x.len(), 574 + extra);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

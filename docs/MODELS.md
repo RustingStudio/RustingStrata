@@ -23,6 +23,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
+| [Nemotron Labs Cascade 3 30B-A3B](#nemotron-labs-cascade-3-30b-a3b) | `nemotron_h_moe` | CPU with GPU offload | greedy only | text only, 52-layer variant |
 | [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan, HIP and CUDA tested | sampling | text only, tool calls |
 | [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | `muse-glimmer` | CPU with GPU offload | greedy | optional image projector and DFlash2 drafter |
 
@@ -31,10 +32,10 @@ The rows from Gemma 4 down have their own forward:
 - They open the GPU by themselves. `--gpu` is not needed.
 - The experts that do not fit in VRAM run on the CPU.
 - The chat page of one server loads them like the other models.
-- `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
+- `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek and Cascade. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
-GigaChat 4, NemoChonk Nano, Kaze-T1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
+GigaChat 4, Cascade, NemoChonk Nano, Kaze-T1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
 
 VRAM variables of these models:
 
@@ -216,9 +217,36 @@ rustingstrata generate --backend cuda --model Muse-Glimmer-1.5-30B-INT4-Q4_K.ggu
 rustingstrata serve --backend vulkan --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
-Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input and DFlash2 are experimental and unverified.
-For images, add a matching `--mmproj`. For speculative decoding, pass the matching DFlash2 GGUF
-with `--draft-model`. The target does not have an MTP head. Use the chat completions endpoint for serving.
+Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input is experimental and needs a matching `--mmproj`.
+Use the chat completions endpoint for serving.
+
+For speculative decoding, add `--draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`.
+The target has no MTP head. DFlash2 starts with a block of four tokens including the anchor.
+A full match doubles the block up to the drafter's limit. When most proposals miss, a wide block drops back to four. A further miss can reduce it to two.
+If the single proposal at that width misses, the target generates four tokens before trying again.
+Set `STRATA_DFLASH_BLOCK=4` for the previous fixed width without pauses. Omit the draft model for ordinary greedy decoding.
+
+## Nemotron Labs Cascade 3 30B-A3B
+
+Tested with the [bartowski Q4_K_M GGUF](https://huggingface.co/bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF).
+This loader targets the 52-layer model with 128 routed experts, six active per token, and one shared expert.
+Other Nemotron-H layouts need separate support.
+
+```sh
+M=/path/to/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf
+rustingstrata check --model "$M"
+rustingstrata chat --model "$M" --backend cuda --think false
+rustingstrata serve --model "$M" --backend cuda --ctx 4096
+```
+
+The GPU holds dense projections and caches expert matrices as they are selected. When the cache fills,
+the CPU runs the remaining matrices from the mapped file. Start with automatic sizing. To cap the weight
+budget, set `STRATA_DS_GPU_EXPERTS` in decimal GB. Set `STRATA_DS_GPU=0` for CPU inference.
+
+Prefill runs one token at a time. Mamba state and the growing f32 attention cache stay in host RAM.
+Long prompts and reading experts from disk can be slow. Chat uses the embedded template. Generation is
+greedy and the server accepts text without tools. CPU and GPU quantized operations can give different
+continuations.
 
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 
@@ -358,6 +386,10 @@ echo '{"prompt":[1,2599,9056,1398,10188,1460,13125,1046,1879,9056,1398,26048,146
 rustingstrata score --backend vulkan --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
 STRATA_DS_GPU=0 rustingstrata score --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
 ```
+
+`perplexity` scores NemoChonk on the tokens `llama-perplexity` scores: BOS in front of the text and in place of each
+chunk's first token. `llama-perplexity --kl-divergence --kl-divergence-base FILE` reads its `--kld-base` file and
+compares llama.cpp's logits with this engine's over whole distributions.
 
 `score` on 48 teacher-forced tokens after a 1024-token prompt gives the CPU's top token 48 times out of 48 with the
 prompt-chunk path (47 of 48 with the CPU path for the recurrent layers and attention); the mean gap of the top token's

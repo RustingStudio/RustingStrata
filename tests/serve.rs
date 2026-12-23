@@ -1224,6 +1224,8 @@ fn serve_without_a_model() {
         get(&format!("POST /api/load HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
     };
     assert!(load(&dir.join("keys.txt"), "acme-0123456789abcdef").0.contains("403"));
+    let (s, b) = load(&dir, "root-0123456789abcdef");
+    assert!(s.contains("400") && b.contains("is a folder. Select the .gguf file inside it."), "{s} {b}");
     let (s, b) = load(&dir.join("keys.txt"), "root-0123456789abcdef");
     assert!(s.contains("400") && b.contains("not a GGUF file"), "{s} {b}");
     let (s, b) = load("model.gguf".as_ref(), "root-0123456789abcdef");
@@ -2526,7 +2528,7 @@ fn write_tiny_qwen3(path: &std::path::Path) {
     std::fs::write(path, header).unwrap();
 }
 
-fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> String)) {
+fn with_tiny_server(test: impl FnOnce(&dyn Fn(&str, &str, &str) -> String)) {
     use serde_json::Value;
     use std::{fs, io::{self, ErrorKind, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, path::PathBuf,
         process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -2594,23 +2596,38 @@ fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> S
         panic!("test server on {addr} did not become healthy:\n{}", server_log());
     }).unwrap();
 
-    let post = |path: &str, body: &Value| {
-        let reply = request(addr, "POST", path, &body.to_string(), Duration::from_secs(15))
+    let send = |method: &str, path: &str, body: &str| {
+        let reply = request(addr, method, path, body, Duration::from_secs(15))
             .unwrap_or_else(|e| panic!("{path}: {e}\n{}", server_log()));
         let (head, body) = reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}: {reply:?}"));
         assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {}\n{body}", head.lines().next().unwrap_or_default());
         body.to_owned()
     };
-    test(&post);
+    test(&send);
+}
+
+#[test]
+fn serve_models_lists_reasoning_efforts_for_loaded_model() {
+    use serde_json::{Value, json};
+
+    with_tiny_server(|send| {
+        let body = send("GET", "/v1/models", "");
+        let list: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("/v1/models: {e}\n{body}"));
+        let model = list["data"].as_array().unwrap().iter()
+            .find(|m| m["id"] == "test").expect("loaded test model");
+        // llama-swap reads the top-level field. Keep the existing metadata in sync.
+        assert_eq!(model["reasoning_efforts"], json!(["none", "high"]));
+        assert_eq!(model["meta"]["reasoning_effort"], model["reasoning_efforts"]);
+    });
 }
 
 #[test]
 fn serve_messages_count_tokens_matches_assistant_prefill() {
     use serde_json::{Value, json};
 
-    with_messages_server(|post| {
+    with_tiny_server(|send| {
         let post_json = |path, q: &Value| -> Value {
-            let body = post(path, q);
+            let body = send("POST", path, &q.to_string());
             serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: {e}\n{body}"))
         };
         let user = json!({"role":"user","content":"Count to five."});
@@ -2637,12 +2654,12 @@ fn serve_messages_count_tokens_matches_assistant_prefill() {
 fn serve_messages_reports_matched_stop_sequence() {
     use serde_json::{Value, json};
 
-    with_messages_server(|post| {
+    with_tiny_server(|send| {
         let mut q = json!({"model":"test","max_tokens":4,"thinking":{"type":"disabled"},"stream":false,
             "stop_sequences":["NEXT","AA"],"messages":[{"role":"user","content":"Write A"}]});
         for stream in [false, true] {
             q["stream"] = json!(stream);
-            let body = post("/v1/messages", &q);
+            let body = send("POST", "/v1/messages", &q.to_string());
             let end: Value = if stream {
                 let mut events = body.lines().filter_map(|line| line.strip_prefix("data: "))
                     .map(|data| serde_json::from_str::<Value>(data).unwrap());
@@ -2666,9 +2683,249 @@ fn serve_messages_reports_matched_stop_sequence() {
 
         q["stream"] = json!(false);
         q["max_tokens"] = json!(1);
-        let end: Value = serde_json::from_str(&post("/v1/messages", &q)).unwrap();
+        let end: Value = serde_json::from_str(&send("POST", "/v1/messages", &q.to_string())).unwrap();
         assert_eq!(end["stop_reason"], "max_tokens");
         assert_eq!(end.get("stop_sequence"), Some(&Value::Null));
         assert_eq!(end["content"][0]["text"], "A");
     });
+}
+
+#[cfg(feature = "cvec")]
+#[test]
+fn chat_request_and_messages_body_parse_cvec() {
+    let base = |extra: &str| format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}]{extra}}}"#);
+
+    assert_eq!(chat_request(base("").as_bytes()).unwrap().cvec, None);
+    assert_eq!(chat_request(base(r#", "cvec": true"#).as_bytes()).unwrap().cvec, Some(true));
+    assert_eq!(chat_request(base(r#", "cvec": false"#).as_bytes()).unwrap().cvec, Some(false));
+    assert_eq!(
+        chat_request(base(r#", "chat_template_kwargs": {"cvec": false}"#).as_bytes()).unwrap().cvec,
+        Some(false)
+    );
+    // Top-level `cvec` takes precedence over `chat_template_kwargs.cvec`.
+    assert_eq!(
+        chat_request(base(r#", "cvec": true, "chat_template_kwargs": {"cvec": false}"#).as_bytes()).unwrap().cvec,
+        Some(true)
+    );
+    // Removed legacy alias is ignored.
+    assert_eq!(
+        chat_request(base(r#", "experimental_speed_projection": true"#).as_bytes()).unwrap().cvec,
+        None
+    );
+
+    // Anthropic `/v1/messages` conversion forwards `cvec` cleanly.
+    for val in [false, true] {
+        let mbody = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], "max_tokens": 8, "cvec": {val}}}"#);
+        let converted = messages_body(mbody.as_bytes()).unwrap();
+        let req = chat_request(&converted).unwrap();
+        assert_eq!(req.cvec, Some(val));
+    }
+    let legacy = r#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "experimental_speed_projection": true}"#;
+    let converted = messages_body(legacy.as_bytes()).unwrap();
+    assert_eq!(chat_request(&converted).unwrap().cvec, None);
+}
+
+#[cfg(feature = "cvec")]
+#[test]
+fn serve_cvec_toggles_between_requests_with_same_prompt() {
+    use serde_json::{Value, json};
+    use std::{fs, io::{self, ErrorKind, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, path::PathBuf,
+        process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        out.extend((s.len() as u64).to_le_bytes());
+        out.extend(s.as_bytes());
+    }
+
+    fn write_tiny_qwen3_2layer(path: &std::path::Path) {
+        let tokens: Vec<String> = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"].into_iter().map(str::to_owned)
+            .chain((b'!'..=b'~').map(|b| char::from(b).to_string()))
+            .chain(["\u{120}".into(), "\u{10a}".into()]).collect();
+        let mut kv = Vec::new();
+        for (key, value) in [("general.architecture", "qwen3"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")] {
+            push_str(&mut kv, key);
+            kv.extend(8u32.to_le_bytes());
+            push_str(&mut kv, value);
+        }
+        for (key, value) in [("tokenizer.ggml.eos_token_id", 1u32), ("qwen3.block_count", 2), ("qwen3.embedding_length", 64),
+            ("qwen3.feed_forward_length", 64), ("qwen3.attention.head_count", 1), ("qwen3.attention.head_count_kv", 1), ("qwen3.context_length", 4096)] {
+            push_str(&mut kv, key);
+            kv.extend(4u32.to_le_bytes());
+            kv.extend(value.to_le_bytes());
+        }
+        push_str(&mut kv, "qwen3.attention.layer_norm_rms_epsilon");
+        kv.extend(6u32.to_le_bytes());
+        kv.extend(1e-5f32.to_le_bytes());
+        for (key, ty, len) in [("tokens", 8u32, tokens.len()), ("token_type", 4, tokens.len()), ("merges", 8, 0)] {
+            push_str(&mut kv, &format!("tokenizer.ggml.{key}"));
+            kv.extend(9u32.to_le_bytes()); kv.extend(ty.to_le_bytes()); kv.extend((len as u64).to_le_bytes());
+            for (i, token) in tokens.iter().take(len).enumerate() {
+                if ty == 8 { push_str(&mut kv, token); } else { kv.extend((if i < 4 { 3u32 } else { 1 }).to_le_bytes()); }
+            }
+        }
+        let mut tensors = vec![("token_embd".to_string(), tokens.len()), ("output_norm".to_string(), 0), ("output".to_string(), tokens.len())];
+        for il in 0..2 {
+            for (n, r) in [("attn_norm", 0), ("ffn_norm", 0), ("attn_q_norm", 0), ("attn_k_norm", 0),
+                ("attn_q", 64), ("attn_k", 64), ("attn_v", 64), ("attn_output", 64), ("ffn_up", 64), ("ffn_gate", 64), ("ffn_down", 64)] {
+                tensors.push((format!("blk.{il}.{n}"), r));
+            }
+        }
+        let mut header = b"GGUF".to_vec();
+        header.extend(3u32.to_le_bytes());
+        header.extend((tensors.len() as u64).to_le_bytes());
+        header.extend(14u64.to_le_bytes());
+        header.extend(kv);
+        let mut data = Vec::new();
+        let a = tokens.iter().position(|t| t == "A").unwrap();
+        let b = tokens.iter().position(|t| t == "B").unwrap();
+        for (name, rows) in tensors {
+            push_str(&mut header, &format!("{name}.weight"));
+            header.extend((if rows == 0 { 1u32 } else { 2 }).to_le_bytes()); header.extend(64u64.to_le_bytes());
+            if rows != 0 { header.extend((rows as u64).to_le_bytes()); }
+            header.extend(0u32.to_le_bytes()); header.extend((data.len() as u64).to_le_bytes());
+            for i in 0..64 * rows.max(1) {
+                let v = if name == "output" {
+                    if i == 64 * a || i == 64 * b + 1 { 1.0f32 } else { 0.0 }
+                } else if name == "token_embd" {
+                    if i % 64 == 0 { 1.0f32 } else { 0.0 }
+                } else if rows == 0 {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                data.extend(v.to_le_bytes());
+            }
+        }
+        header.resize(header.len().next_multiple_of(32), 0);
+        header.extend(data);
+        fs::write(path, header).unwrap();
+    }
+
+    fn write_tiny_cvec(path: &std::path::Path) {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend(2u64.to_le_bytes());
+        for (k, v) in [("general.architecture", "controlvector"), ("controlvector.model_hint", "qwen3")] {
+            push_str(&mut out, k);
+            out.extend(8u32.to_le_bytes());
+            push_str(&mut out, v);
+        }
+        push_str(&mut out, "direction.1");
+        out.extend(1u32.to_le_bytes());
+        out.extend(64u64.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.resize(out.len().next_multiple_of(32), 0);
+        for d in 0..64 {
+            let v = if d == 1 { 10.0f32 } else { 0.0f32 };
+            out.extend(v.to_le_bytes());
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            for n in 0..100 {
+                let path = std::env::temp_dir().join(format!("strata-cvec-{}-{now}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create {}: {e}", path.display()),
+                }
+            }
+            panic!("could not allocate a test directory");
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    struct TestChild(Child);
+    impl Drop for TestChild {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+
+    fn request(addr: SocketAddr, method: &str, path: &str, body: &str, timeout: Duration) -> io::Result<String> {
+        let mut c = TcpStream::connect_timeout(&addr, timeout)?;
+        c.set_read_timeout(Some(timeout))?;
+        c.set_write_timeout(Some(timeout))?;
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+        let mut reply = String::new();
+        c.read_to_string(&mut reply)?;
+        Ok(reply)
+    }
+
+    let dir = TestDir::new();
+    write_tiny_qwen3_2layer(&dir.0.join("test.gguf"));
+    write_tiny_cvec(&dir.0.join("cvec.gguf"));
+    let log = dir.0.join("server.log");
+    let server_log = || fs::read_to_string(&log).unwrap_or_default();
+    let (addr, _child) = (1..=3).find_map(|attempt| {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut child = TestChild(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model", "test.gguf", "--control-vector", "cvec.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2"])
+            .current_dir(&dir.0).env("XDG_DATA_HOME", &dir.0).env("XDG_CACHE_HOME", &dir.0).env("RAYON_NUM_THREADS", "2")
+            .env_remove("STRATA_API_KEY").env("NO_COLOR", "1").stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(attempt < 3, "test server exited with {status}:\n{}", server_log());
+                return None;
+            }
+            if let Ok(reply) = request(addr, "GET", "/health", "", Duration::from_millis(250))
+                && let Some((head, body)) = reply.split_once("\r\n\r\n")
+                && head.starts_with("HTTP/1.1 200 ")
+                && let Ok(v) = serde_json::from_str::<Value>(body)
+                && v["service"] == "rustingstrata" && v["model"] == "test"
+                && child.0.try_wait().unwrap().is_none()
+            { return Some((addr, child)); }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(child);
+        panic!("test server on {addr} did not become healthy:\n{}", server_log());
+    }).unwrap();
+
+    let call = |method, path, body: Option<Value>| -> Value {
+        let raw = body.map(|b| b.to_string()).unwrap_or_default();
+        let reply = request(addr, method, path, &raw, Duration::from_secs(15))
+            .unwrap_or_else(|e| panic!("{method} {path}: {e}\n{}", server_log()));
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{method} {path}: {reply:?}"));
+        assert!(head.starts_with("HTTP/1.1 200 "), "{method} {path}: {}\n{body}", head.lines().next().unwrap_or_default());
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("{method} {path}: {e}\n{body}"))
+    };
+
+    let ask = |cvec: Option<bool>| -> String {
+        let mut q = json!({
+            "model": "test",
+            "max_tokens": 1,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        if let Some(on) = cvec { q["cvec"] = json!(on); }
+        let res = call("POST", "/v1/chat/completions", Some(q));
+        res["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string()
+    };
+
+    assert_eq!(ask(None), "B", "default cvec=on should steer output to B");
+    assert_eq!(ask(Some(false)), "A", "per-request cvec=false on same prompt must yield A");
+    assert_eq!(ask(Some(true)), "B", "per-request cvec=true on same prompt must yield B");
+
+    let off = call("POST", "/api/cvec", Some(json!({"enabled": false})));
+    assert_eq!(off["loaded"], true);
+    assert_eq!(off["enabled"], false);
+    let state = call("GET", "/api/cvec", None);
+    assert_eq!(state["loaded"], true);
+    assert_eq!(state["enabled"], false);
+    assert_eq!(ask(None), "A", "server default off should yield A");
+    assert_eq!(ask(Some(true)), "B", "per-request override on should yield B");
+    assert_eq!(ask(None), "A", "server default must stay off after per-request override");
+
+    let toggled = call("POST", "/api/cvec", Some(json!({"toggle": true})));
+    assert_eq!(toggled["enabled"], true);
+    assert_eq!(call("GET", "/api/cvec", None)["enabled"], true);
+    assert_eq!(ask(None), "B", "server default toggled back on should yield B");
 }

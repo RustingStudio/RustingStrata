@@ -617,7 +617,7 @@ impl GpuModel<'_> {
         if keep > from {
             self.prefill_with_ckpt(&tokens[from..keep], Some(tokens), between)?;
             self.save_state()?;
-            (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), self.owner);
+            (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), self.owner, self.cvec_enabled());
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
@@ -642,25 +642,26 @@ impl GpuModel<'_> {
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
         let win = self.windowed(self.cur);
         if win { self.reset()?; }
-        let (hit, own) = (self.saved_ids.len(), self.owner);
-        let stashed = self.sys().filter(|c| c.owner == own).map_or(0, |c| if tokens[..keep].starts_with(&c.ids) { c.n() } else { 0 });
-        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
-        // The longest context checkpoint of this owner that `tokens[..keep]` continues. Its K/V rows are in place:
-        // the slot's K/V was not rewritten since it was taken (`reset`, `unpark` and a sliding window drop them).
+        let (hit, own, cv) = (self.saved_ids.len(), self.owner, self.cvec_enabled());
+        let stashed = self.sys().filter(|c| c.owner == own && c.cvec == cv).map_or(0, |c| if tokens[..keep].starts_with(&c.ids) { c.n() } else { 0 });
+        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && self.saved_cvec == cv && tokens[..keep].starts_with(&self.saved_ids);
+        // The longest context checkpoint of this owner, taken under the control vector's current setting, that
+        // `tokens[..keep]` continues. Its K/V rows are in place: the slot's K/V was not rewritten since it was taken
+        // (`reset`, `unpark` and a sliding window drop them).
         let ckn = self.checkpoints.iter()
-            .filter(|c| !c.sys && c.owner == own && tokens[..keep].starts_with(&c.ids))
+            .filter(|c| !c.sys && c.owner == own && c.cvec == cv && tokens[..keep].starts_with(&c.ids))
             .map(|c| c.n()).max().unwrap_or(0);
         // The longest state this prompt continues that needs no copy of K/V: a parked state has to be longer to win.
         let local = if extends { hit.max(stashed).max(ckn) } else { stashed.max(ckn) };
         // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
-        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | checkpoints {} {:?}, best {ckn} | parked {} {:?}",
-            tokens.len(), self.saved_owner, self.sys().map_or(0, |c| c.owner), self.checkpoints.len(),
-            self.checkpoints.iter().map(|c| (c.n(), c.owner, c.sys)).collect::<Vec<_>>(), self.parked.len(),
-            self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
+        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}, cvec {} vs {cv}) | stash {stashed} | checkpoints {} {:?}, best {ckn} | parked {} {:?}",
+            tokens.len(), self.saved_owner, self.saved_cvec, self.checkpoints.len(),
+            self.checkpoints.iter().map(|c| (c.n(), c.owner, c.sys, c.cvec)).collect::<Vec<_>>(), self.parked.len(),
+            self.parked.iter().map(|p| (p.owner, p.cvec, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
+        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > local);
         let reused = if let Some((i, n)) = best {
@@ -678,7 +679,7 @@ impl GpuModel<'_> {
             // it is found again by its position, owner and tokens; without it the prompt goes on from the stash, or
             // starts over.
             if !self.reply_on_stash() { self.park()?; }
-            match self.checkpoints.iter().position(|c| !c.sys && c.owner == own && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
+            match self.checkpoints.iter().position(|c| !c.sys && c.owner == own && c.cvec == cv && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
                 Some(i) => { self.restore_checkpoint(i)?; ckn }
                 None if stashed > 0 => { self.unstash()?; stashed }
                 None => { self.reset()?; 0 }
@@ -742,7 +743,7 @@ impl GpuModel<'_> {
                 if keep > n.max(sys) {
                     self.pos = keep;
                     self.save_state()?;
-                    (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), owner, self.cvec_enabled());
                 }
             }
             self.pos = n;
@@ -791,7 +792,7 @@ impl GpuModel<'_> {
                 anyhow::ensure!(self.pos == at, "prefill_slots: slot {sl} at {} after phase {p}, not {at}", self.pos);
                 if p == 0 { self.stash(&tokens[..sys])?; } else {
                     self.save_state()?;
-                    (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), owner, self.cvec_enabled());
                 }
             }
         }
@@ -895,8 +896,8 @@ impl GpuModel<'_> {
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
         // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in and an
-        // `auto` mode resolved against this model's QSA top-k; other supported backends retain their existing
-        // STRATA_QSA_GATHER/default policy.
+        // `auto` mode resolved against this model's QSA top-k; HIP retains its existing STRATA_QSA_GATHER/default
+        // policy; Vulkan is opt-in through STRATA_VK_QSA_GATHER.
         let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
@@ -1239,9 +1240,10 @@ impl GpuModel<'_> {
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
-                            g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
+                            // K and V may have types of their own (`--k`, `--v`), so rows of different sizes.
+                            let rows = (self.pos + t) * kv;
+                            g.dtod(&kc[self.cur], 0, sk, 0, (g.kv_words(rows, hd) * 2).min(sk.len()))?;
+                            g.dtod(&vc[self.cur], 0, sv, 0, (g.kv_words_v(rows, hd) * 2).min(sv.len()))?;
                             (sk.addr(), sv.addr())
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
@@ -1633,6 +1635,16 @@ impl GpuModel<'_> {
                     if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
             }
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && cv.covers(il) {
+                let (on_addr, on_stride) = cv.active_on(rows.is_some());
+                let (target, hc_streams) = match &ly.mhc {
+                    Some((mk, _, _)) if mk & 2 == 0 => (at(l.hg), c.mhc_streams),
+                    Some(_) => (x, 1),
+                    None => (x, c.hc_n.max(1)),
+                };
+                g.cvec_apply(target, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, hc_streams, t, on_stride)?;
+            }
             pp.mark(&**g, pf_prof::MOE)?;
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
@@ -1765,11 +1777,14 @@ impl GpuModel<'_> {
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
         // Recurrent layers or experts: the layers of `prefill_chunk` in rows mode (`Batch::dense` is the forward below).
         if self.bt.as_ref().is_some_and(|b| !b.dense) {
-            let bt = self.bt.as_ref().unwrap();
-            anyhow::ensure!((1..=bt.rows).contains(&t) && heads.len() <= bt.cap && self.rope_offset == 0, "step_batch: {t} rows, {} answers", heads.len());
+            let (bt_rows, bt_cap) = { let bt = self.bt.as_ref().unwrap(); (bt.rows, bt.cap) };
+            anyhow::ensure!((1..=bt_rows).contains(&t) && heads.len() <= bt_cap && self.rope_offset == 0, "step_batch: {t} rows, {} answers", heads.len());
             if pos.iter().any(|&p| p >= self.ctx) { anyhow::bail!("context full ({} tokens; raise --ctx)", self.ctx); }
             // Every part of a --device split holds the positions and the cache table of its own layers.
-            for q in self.parts() {
+            #[cfg(feature = "cvec")]
+            let cvec_flags: Vec<i32> = rows.iter().map(|&(sl, ..)| i32::from(self.slot_cvec_state(sl))).collect();
+            let mut qp = Some(&mut *self);
+            while let Some(q) = qp {
                 let (g, bt) = (&q.gpu, q.bt.as_ref().unwrap());
                 g.put(&pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(), &bt.step, 0)?;
                 let mut table = vec![0u64; q.layers.len() * 2 * bt.rows];
@@ -1778,11 +1793,25 @@ impl GpuModel<'_> {
                     for (r, &(sl, ..)) in rows.iter().enumerate() { table[(i * bt.rows + r) * 2..][..2].copy_from_slice(&[a[sl].addr(), b[sl].addr()]); }
                 }
                 g.put(&table, &bt.kvt, 0)?;
+                #[cfg(feature = "cvec")]
+                if let Some(cv) = q.cvec.as_mut() {
+                    if cv.set_row_flags(&*q.gpu, &cvec_flags)? {
+                        q.gpu.graph_clear()?;
+                    }
+                }
+                qp = q.next.as_deref_mut();
             }
             let splits = (pos.iter().max().unwrap() + 1).div_ceil(256).clamp(1, crate::backend::ATT_SPLITS);
-            anyhow::ensure!(t * splits <= bt.cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
+            anyhow::ensure!(t * splits <= bt_cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
             let (toks, slots): (Vec<u32>, Vec<usize>) = rows.iter().map(|r| (r.1, r.0)).unzip();
             self.prefill_chunk(&toks, None, Some((&slots, splits)))?;
+        }
+        #[cfg(feature = "cvec")]
+        if self.bt.as_ref().is_some_and(|b| b.dense) && self.cvec.is_some() {
+            let flags: Vec<i32> = rows.iter().map(|&(sl, ..)| i32::from(self.slot_cvec_state(sl))).collect();
+            if self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)? {
+                self.gpu.graph_clear()?;
+            }
         }
         let res = {
             // The logits come from the last part of a --device split (only a model with recurrent layers or experts
@@ -1831,6 +1860,11 @@ impl GpuModel<'_> {
                 g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
                 g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
                 g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | BATCHED)?;
+                #[cfg(feature = "cvec")]
+                if let Some(cv) = &self.cvec && cv.covers(self.first + i) {
+                    let (on_addr, on_stride) = cv.active_on(true);
+                    g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, (self.first + i) as i32, ne, 1, t, on_stride)?;
+                }
                 g.kick()?;
             }
             }
@@ -1940,6 +1974,8 @@ mod tests {
             anyhow::ensure!(nt > 0, "launch hc_write: zero rows");
             Ok(())
         }
+        #[cfg(feature = "cvec")]
+        fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize, _on_stride: i32) -> anyhow::Result<()> { Ok(()) }
         fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
         fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _base: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
@@ -2099,21 +2135,21 @@ mod tests {
         let ids: Vec<u32> = (100..164).collect();
         // Slot 1: a checkpoint after 40 of these tokens. Slot 2: a saved state after 60 that `ids` extend.
         gm.use_slot(1);
-        gm.checkpoints.push(super::super::Checkpoint { ids: ids[..40].to_vec(), owner: 7, sys: false, parts: vec![] });
+        gm.checkpoints.push(super::super::Checkpoint { ids: ids[..40].to_vec(), owner: 7, sys: false, cvec: false, parts: vec![] });
         gm.use_slot(2);
         (gm.saved_ids, gm.saved_owner) = (ids[..60].to_vec(), 7);
         gm.use_slot(0);
-        assert_eq!((gm.slot_match(1, &ids, 50, 7), gm.slot_match(0, &ids, 50, 7)), (0, 0), "off: a checkpoint must not count");
-        assert_eq!(gm.slot_match(2, &ids, 60, 7), 60, "off: the saved state counts, as before");
-        assert_eq!(gm.slot_match(2, &ids, 50, 7), 0, "off: a saved state the prompt does not extend counts for nothing");
+        assert_eq!((gm.slot_match(1, &ids, 50, 7, false), gm.slot_match(0, &ids, 50, 7, false)), (0, 0), "off: a checkpoint must not count");
+        assert_eq!(gm.slot_match(2, &ids, 60, 7, false), 60, "off: the saved state counts, as before");
+        assert_eq!(gm.slot_match(2, &ids, 50, 7, false), 0, "off: a saved state the prompt does not extend counts for nothing");
         gm.ck_max = 8;
-        assert_eq!(gm.slot_match(1, &ids, 50, 7), 40, "on: the checkpoint the prompt continues");
-        assert_eq!(gm.slot_match(1, &ids, 50, 8), 0, "another owner's checkpoint counts for nothing");
-        assert_eq!(gm.slot_match(1, &ids, 30, 7), 0, "a checkpoint past keep counts for nothing");
-        assert_eq!(gm.slot_match(2, &ids, 60, 7), 60, "the saved state still counts");
+        assert_eq!(gm.slot_match(1, &ids, 50, 7, false), 40, "on: the checkpoint the prompt continues");
+        assert_eq!(gm.slot_match(1, &ids, 50, 8, false), 0, "another owner's checkpoint counts for nothing");
+        assert_eq!(gm.slot_match(1, &ids, 30, 7, false), 0, "a checkpoint past keep counts for nothing");
+        assert_eq!(gm.slot_match(2, &ids, 60, 7, false), 60, "the saved state still counts");
         // The current slot's checkpoints count too.
         gm.use_slot(1);
-        assert_eq!(gm.slot_match(1, &ids, 50, 7), 40);
+        assert_eq!(gm.slot_match(1, &ids, 50, 7, false), 40);
     }
 
     /// Taking a checkpoint back parks the state the slot holds first, and that may drop the oldest checkpoints to
@@ -2127,7 +2163,7 @@ mod tests {
         let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
         let ids: Vec<u32> = (100..164).collect();
         let ck = |n: usize| super::super::Checkpoint {
-            ids: ids[..n].to_vec(), owner: 0, sys: false,
+            ids: ids[..n].to_vec(), owner: 0, sys: false, cvec: false,
             parts: vec![super::super::CheckpointPart { data: vec![], pos: n, ple_prev: [-1, -1] }],
         };
         // Two checkpoints after 20 and 40 tokens, and a saved state of 60 tokens that a prompt of 50 does not extend.
@@ -2544,5 +2580,181 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cvec")]
+    fn stub_cvec_host(n_layer: usize, n_embd: usize, val: f32, default_on: bool) -> crate::cvec::CvecHost {
+        let mut dir = vec![0.0f32; n_layer * n_embd];
+        let mut s = vec![0.0f32; n_layer];
+        let mut steered = vec![false; n_layer];
+        if n_layer > 1 {
+            dir[n_embd] = val;
+            s[1] = 1.0;
+            steered[1] = true;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (crate::cvec::CvecMode::Add as i32).hash(&mut h);
+        1usize.hash(&mut h);
+        (n_layer - 1).hash(&mut h);
+        for &v in &dir { v.to_bits().hash(&mut h); }
+        for &v in &s { v.to_bits().hash(&mut h); }
+        crate::cvec::CvecHost {
+            dir,
+            s,
+            steered,
+            mode: crate::cvec::CvecMode::Add,
+            first: 1,
+            last: n_layer - 1,
+            n_embd,
+            default_on,
+            digest: h.finish().max(1),
+            summary: "add:1-1 (1 steered)".to_string(),
+        }
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_cache_isolation_and_prompt_cache_survives_toggle() {
+        let path = write_tiny_mtp_gguf("cvec_pc", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_cvec_pc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("cvec.stratapc");
+
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let host_off = stub_cvec_host(2, 64, 1.0, false);
+        let host_other = stub_cvec_host(2, 64, 2.0, true);
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_on).unwrap();
+            gm.load_prompt_cache(&file).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            gm.sync_saved_to_prompt_cache().unwrap();
+
+            gm.set_cvec_enabled(false).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 5], 0, 3).unwrap();
+            assert_eq!(reused, 0, "cvec=false must not reuse cvec=true state");
+            gm.sync_saved_to_prompt_cache().unwrap();
+
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6], 0, 3).unwrap();
+            assert_eq!(reused, 3, "parked cvec=true state must be preserved");
+            gm.sync_saved_to_prompt_cache().unwrap();
+        }
+
+        // Reload with same vector (different default_on) — fingerprint must still match and both states survive.
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_off).unwrap();
+            gm.load_prompt_cache(&file).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 7], 0, 3).unwrap();
+            assert_eq!(reused, 3, "persisted cvec=false state must reload");
+
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 8], 0, 3).unwrap();
+            assert_eq!(reused, 3, "persisted cvec=true state must reload");
+        }
+
+        // Different control vector digest must fail fingerprint check.
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_other).unwrap();
+            assert!(gm.load_prompt_cache(&file).is_err(), "different cvec digest must fail fingerprint check");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_save_slot_and_restore_slot_preserve_saved_and_sys_cvec() {
+        let path = write_tiny_mtp_gguf("cvec_slot", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_cvec_slot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("slot0.stratapc");
+
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let host_off = stub_cvec_host(2, 64, 1.0, false);
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_on).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5], 2, 4).unwrap();
+            assert_eq!(reused, 0);
+            // Toggle off before save_slot to ensure current cv.enabled doesn't corrupt saved_cvec / sys_cvec metadata.
+            gm.set_cvec_enabled(false).unwrap();
+            gm.save_slot(0, &file).unwrap();
+        }
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_off).unwrap();
+            gm.restore_slot(0, &file, 0).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 6], 0, 4).unwrap();
+            assert_eq!(reused, 0, "cvec=false must not reuse restored cvec=true slot or stash");
+
+            gm.restore_slot(0, &file, 0).unwrap();
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 6], 0, 4).unwrap();
+            assert_eq!(reused, 4, "cvec=true must reuse restored saved state");
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 9, 10], 0, 3).unwrap();
+            assert_eq!(reused, 2, "cvec=true must reuse restored sys stash");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_same_prompt_toggle_isolates_cache() {
+        let path = write_tiny_mtp_gguf("cvec_same", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.set_cvec(&host_on).unwrap();
+
+        let prompt = [1u32, 2, 3, 4];
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 0);
+
+        gm.set_cvec_enabled(false).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 0, "cvec=false must not reuse cvec=true state for the same prompt");
+
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "repeated cvec=false same prompt should reuse its cached prefix");
+
+        gm.set_cvec_enabled(true).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "toggling back to cvec=true should reuse parked cvec=true state");
+
+        gm.set_cvec_enabled(false).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
     }
 }

@@ -237,6 +237,30 @@ struct Engine {
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
+    /// GGUF control vector(s) to apply on the residual stream at runtime (scale 1.0; repeatable).
+    #[cfg(feature = "cvec")]
+    #[arg(long = "control-vector", value_name = "FILE", action = clap::ArgAction::Append)]
+    control_vector: Vec<String>,
+    /// Scaled GGUF control vector(s) as "FILE:SCALE" (repeatable or comma-separated).
+    #[cfg(feature = "cvec")]
+    #[arg(long = "control-vector-scaled", value_name = "FILE:SCALE", action = clap::ArgAction::Append)]
+    control_vector_scaled: Vec<String>,
+    /// Inclusive layer range `FIRST LAST` for `--control-vector*` (default: 1 .. last layer).
+    #[cfg(feature = "cvec")]
+    #[arg(long = "control-vector-layer-range", num_args = 2, value_names = ["FIRST", "LAST"])]
+    control_vector_layer_range: Vec<usize>,
+    /// How `--control-vector*` modifies the residual stream: `add` (llama.cpp default) or `project`.
+    #[cfg(feature = "cvec")]
+    #[arg(long = "cvec-mode", default_value = "add", value_parser = rusting_strata::cvec::parse_cvec_mode)]
+    cvec_mode: rusting_strata::cvec::CvecMode,
+    /// Direction source per layer for `--control-vector*`: `per-layer` or `single:<layer>`.
+    #[cfg(feature = "cvec")]
+    #[arg(long = "cvec-dir", default_value = "per-layer", value_parser = rusting_strata::cvec::parse_cvec_dir)]
+    cvec_dir: rusting_strata::cvec::CvecDir,
+    /// Load `--control-vector*` in the OFF state at startup (requests or `/api/cvec` can enable it at runtime).
+    #[cfg(feature = "cvec")]
+    #[arg(long = "cvec-off")]
+    cvec_off: bool,
     /// Keep the think block of earlier replies in the prompt (Qwen3.5/3.6 templates' `preserve_thinking`; a request
     /// can set it in `chat_template_kwargs`). The template drops it from replies before the last user message, so
     /// each new user message changes the earlier text and the whole conversation is prefilled again; with this, a
@@ -1068,6 +1092,10 @@ impl Engine {
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
+            #[cfg(feature = "cvec")]
+            if let Some(host) = m.cvec_host() {
+                say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
+            }
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             for n in notes { say!("{n}"); }
             self.mtp = Some(mtp);
@@ -1170,6 +1198,11 @@ impl Engine {
         }
         // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
         if !self.rpc.is_empty() { self.cache_ram = 0; }
+        #[cfg(feature = "cvec")]
+        if let Some(host) = m.cvec_host() {
+            say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
+            g.set_cvec(host)?;
+        }
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
@@ -1303,6 +1336,12 @@ impl Engine {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
         if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
+        #[cfg(feature = "cvec")]
+        if !matches!(arch, "gemma4" | "glm5-next" | "deepseek41" | rusting_strata::hy4::ARCH)
+            && (!self.control_vector.is_empty() || !self.control_vector_scaled.is_empty())
+        {
+            say!("warning: '{arch}' models do not apply control vectors: --control-vector is ignored");
+        }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
         if arch == rusting_strata::gigachat4::ARCH {
@@ -1845,6 +1884,14 @@ fn log_probs(logits: &[f32], tok: u32, row: &mut Vec<u16>) -> f64 {
     (max + lse - logits[tok as usize]) as f64
 }
 
+/// A chunk as `perplexity` runs it: with a BOS id, BOS in place of its first token, as llama-perplexity does where the
+/// vocabulary asks for one.
+fn ppl_chunk(c: &[u32], bos: Option<u32>) -> Vec<u32> {
+    let mut c = c.to_vec();
+    if let (Some(b), Some(t)) = (bos, c.first_mut()) { *t = b; }
+    c
+}
+
 /// Whether a load failed for VRAM: the driver's out-of-memory error (CUDA, HIP, Vulkan) or `GpuModel::load`'s check
 /// that the loaded model leaves the margin free.
 fn vram_short(e: &anyhow::Error) -> bool {
@@ -2007,7 +2054,23 @@ impl Engine {
     }
 
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+        #[cfg_attr(not(feature = "cvec"), allow(unused_mut))]
+        let mut m = Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)?;
+        #[cfg(feature = "cvec")]
+        if let Some(spec) = self.cvec_spec()? {
+            let host = rusting_strata::cvec::CvecHost::load(&spec, m.cfg.n_layer, m.cfg.n_embd, &m.cfg.arch)?;
+            m.set_cvec(host);
+        }
+        Ok(m)
+    }
+
+    #[cfg(feature = "cvec")]
+    fn install_own_cvec(&self, arch: &str) -> anyhow::Result<Option<rusting_strata::cvec::ActiveGuard>> {
+        if matches!(arch, "gemma4" | "glm5-next" | "deepseek41" | rusting_strata::hy4::ARCH) {
+            Ok(self.cvec_spec()?.map(rusting_strata::cvec::install_spec))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {
@@ -2019,6 +2082,38 @@ impl Engine {
             }
             (s.clone(), 1.0)
         }).collect()
+    }
+
+    #[cfg(feature = "cvec")]
+    fn cvec_spec(&self) -> anyhow::Result<Option<rusting_strata::cvec::CvecSpec>> {
+        if self.control_vector.is_empty() && self.control_vector_scaled.is_empty() {
+            return Ok(None);
+        }
+        let mut files = Vec::new();
+        for f in &self.control_vector {
+            files.push((f.clone(), 1.0f32));
+        }
+        for raw in &self.control_vector_scaled {
+            if raw.contains(',') {
+                let parts: Vec<&str> = raw.split(',').collect();
+                let parsed: anyhow::Result<Vec<_>> = parts.iter().map(|p| rusting_strata::cvec::parse_scaled_item(p)).collect();
+                if let Ok(items) = parsed {
+                    files.extend(items);
+                    continue;
+                }
+            }
+            files.push(rusting_strata::cvec::parse_scaled_item(raw)?);
+        }
+        let first = self.control_vector_layer_range.first().copied();
+        let last = self.control_vector_layer_range.get(1).copied();
+        Ok(Some(rusting_strata::cvec::CvecSpec {
+            files,
+            first,
+            last,
+            mode: self.cvec_mode,
+            dir: self.cvec_dir.clone(),
+            default_on: !self.cvec_off,
+        }))
     }
 }
 
@@ -2842,6 +2937,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = engine.open_model(&model)?;
             anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !rusting_strata::config::OWN_ARCHS.contains(&a)),
                 "--rpc needs a Qwen-family model");
+            #[cfg(feature = "cvec")]
+            if !engine.control_vector.is_empty() || !engine.control_vector_scaled.is_empty() {
+                say!("warning: rpc-worker receives control vectors from the main node; --control-vector* on the worker is ignored");
+                engine.control_vector.clear();
+                engine.control_vector_scaled.clear();
+            }
             let m = engine.load_inference_model(&g, None)?;
             rusting_strata::gpu_model::rpc::refuse(&m)?;
             if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
@@ -2871,6 +2972,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = Gguf::open(&model)?;
             if kazet::is(&g) {
                 println!("Kaze-T1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
+            } else if g.get("general.architecture")?.as_str() == Some(rusting_strata::cascade::ARCH) {
+                println!("{:#?}", rusting_strata::cascade::Config::from_gguf(&g)?);
             } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
             let mut hist = BTreeMap::<String, usize>::new();
             for t in g.tensors.values() {
@@ -2917,6 +3020,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return Ok(());
             }} }
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            if arch == rusting_strata::cascade::ARCH {
+                let cfg = rusting_strata::cascade::Config::from_gguf(&g)?;
+                anyhow::ensure!(prompt.len() + cont.len() - 1 <= cfg.n_ctx, "score input exceeds context");
+                anyhow::ensure!(prompt.iter().chain(&cont).all(|&id| (id as usize) < cfg.vocab), "token outside Cascade vocabulary");
+                score_tokenwise!(rusting_strata::cascade::chat, rusting_strata::cascade::Cascade)
+            }
             if arch == rusting_strata::kolibri::ARCH { score_tokenwise!(rusting_strata::kolibri::chat, rusting_strata::kolibri::forward::KolibriModel) }
             if arch == rusting_strata::gigachat4::ARCH { score_tokenwise!(rusting_strata::gigachat4::chat, rusting_strata::gigachat4::forward::GigaChat4Model) }
             if arch == rusting_strata::nemochonk::ARCH { score_tokenwise!(rusting_strata::nemochonk::chat, rusting_strata::nemochonk::forward::NemoModel) }
@@ -2952,6 +3061,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
+            #[cfg(feature = "cvec")]
+            let _cvec_own = engine.install_own_cvec(g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or(""))?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
@@ -3000,6 +3111,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::generate(&g, &prompt, n);
+            }
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::cascade::ARCH) {
+                anyhow::ensure!(image.is_empty(), "--image is not supported for Cascade");
+                anyhow::ensure!(video.is_none(), "--video is not supported for Cascade");
+                let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
+                return rusting_strata::cascade::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
@@ -3100,15 +3218,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, mut engine } => {
             let g = engine.open_model(&model)?;
             let tok = Tokenizer::from_gguf(&g)?;
-            // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not)
-            let ids = tok.encode(&std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?)?;
+            let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not).
+            // NemoChonk and Cascade score llama-perplexity's tokens: their vocabularies ask for BOS, so the text starts with BOS and each
+            // chunk runs with BOS in place of its first token, and `--kld-base` compares the same contexts as llama.cpp.
+            let bos = if matches!(arch, rusting_strata::nemochonk::ARCH | rusting_strata::cascade::ARCH) { tok.bos() } else { None };
+            let text = std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?;
+            let ids = tok.encode_special(&text, bos.is_some())?;
             let n_chunk = (ids.len() / n).min(chunks.unwrap_or(usize::MAX));
             anyhow::ensure!(n >= 4 && n_chunk > 0, "{} tokens: need at least one chunk of --ctx-len {n} (>= 4)", ids.len());
             engine.ctx = engine.ctx.max(n);
-            // Inkling 2 and Muse Glimmer run their own forwards (`Model` does not load those architectures); they
-            // score the same way, so `--kld-base` compares them with another build the same as it compares
+            // Inkling 2, Muse Glimmer, Cascade and NemoChonk run their own forwards (`Model` does not load those architectures);
+            // they score the same way, so `--kld-base` compares them with another build the same as it compares
             // llama.cpp with the others.
-            let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
             let mut ink = if rusting_strata::inkling2::is_arch(arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
@@ -3127,13 +3249,34 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let aux_g = if ink.is_none() && muse.is_none() { open_mtp_gguf(engine.aux_model_path())? } else { None };
-            let m = if ink.is_none() && muse.is_none() { Some(engine.load_text_model(&g, aux_g.as_ref())?) } else { None };
+            let mut nemo = if arch == rusting_strata::nemochonk::ARCH {
+                rusting_strata::nemochonk::chat::gpu_defaults();
+                engine.ds_env()?;
+                engine.own_reserve(&g);
+                let nm = rusting_strata::nemochonk::forward::NemoModel::new(&g)?;
+                anyhow::ensure!(n <= nm.cfg.n_ctx, "--ctx-len {n} is past the context of {} tokens (--ctx)", nm.cfg.n_ctx);
+                Some(nm)
+            } else {
+                None
+            };
+            let mut cascade = if arch == rusting_strata::cascade::ARCH {
+                engine.ds_env()?;
+                engine.own_reserve(&g);
+                rusting_strata::cascade::chat::gpu_defaults();
+                let model = rusting_strata::cascade::Cascade::new(&g)?;
+                anyhow::ensure!(n <= model.cfg.n_ctx, "--ctx-len exceeds Cascade context");
+                Some(model)
+            } else { None };
+            let own = ink.is_some() || muse.is_some() || nemo.is_some() || cascade.is_some();
+            let aux_g = if !own { open_mtp_gguf(engine.aux_model_path())? } else { None };
+            let m = if !own { Some(engine.load_text_model(&g, aux_g.as_ref())?) } else { None };
             let mut r = match &m { Some(m) => Some(engine.text_runner(m, &model)?), None => None };
-            let nv = match (&ink, &muse, &m) {
-                (Some(im), _, _) => im.cfg.n_vocab,
-                (_, Some(mu), _) => mu.cfg.n_vocab,
-                (_, _, Some(m)) => m.vocab(),
+            let nv = match (&ink, &muse, &nemo, &cascade, &m) {
+                (Some(im), ..) => im.cfg.n_vocab,
+                (_, Some(mu), ..) => mu.cfg.n_vocab,
+                (_, _, Some(nm), ..) => nm.cfg.n_vocab,
+                (_, _, _, Some(cm), _) => cm.cfg.vocab,
+                (.., Some(m)) => m.vocab(),
                 _ => unreachable!(),
             };
             let mut out = kld_base.map(|p| std::fs::File::create(p).map(std::io::BufWriter::new)).transpose()?;
@@ -3145,18 +3288,23 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (mut nll, mut count, mut row) = (0f64, 0usize, Vec::new());
             let first = n / 2;
             for c in ids.chunks_exact(n).take(n_chunk) {
-                let mut logits = match (&mut ink, &mut muse, &mut r) {
-                    (Some(im), _, _) => { im.reset(); im.prefill(&c[..=first]) }
-                    (_, Some(mu), _) => { mu.reset(); mu.prefill(&c[..=first]) }
-                    (_, _, Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
+                let c = &ppl_chunk(c, bos);
+                let mut logits = match (&mut ink, &mut muse, &mut nemo, &mut cascade, &mut r) {
+                    (Some(im), ..) => { im.reset(); im.prefill(&c[..=first]) }
+                    (_, Some(mu), ..) => { mu.reset(); mu.prefill(&c[..=first]) }
+                    (_, _, Some(nm), ..) => { nm.reset(); nm.prefill(&c[..=first]) }
+                    (_, _, _, Some(cm), _) => { cm.reset(); cm.prefill(&c[..=first]) }
+                    (.., Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
                     _ => unreachable!(),
                 };
                 for i in first..n - 1 {
                     if i > first {
-                        logits = match (&mut ink, &mut muse, &mut r) {
-                            (Some(im), _, _) => im.step(c[i]),
-                            (_, Some(mu), _) => mu.step(c[i]),
-                            (_, _, Some(run)) => run.step(c[i])?,
+                        logits = match (&mut ink, &mut muse, &mut nemo, &mut cascade, &mut r) {
+                            (Some(im), ..) => im.step(c[i]),
+                            (_, Some(mu), ..) => mu.step(c[i]),
+                            (_, _, Some(nm), ..) => nm.step(c[i]),
+                            (_, _, _, Some(cm), _) => cm.step(c[i]),
+                            (.., Some(run)) => run.step(c[i])?,
                             _ => unreachable!(),
                         };
                     }
@@ -3184,18 +3332,22 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let needed = pp.iter().max().unwrap().checked_add(tg).context("benchmark context overflow")?;
             engine.ctx = engine.ctx.max(needed);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
-                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH || rusting_strata::inkling2::is_arch(arch) {
+                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::cascade::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH || rusting_strata::inkling2::is_arch(arch) {
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
                     // After the context is final: the reserve is sized from the `--ctx` this run really uses.
                     engine.own_reserve(&g);
+                    #[cfg(feature = "cvec")]
+                    let _cvec_own = engine.install_own_cvec(arch)?;
                     let r = if arch == "deepseek41" {
                         bench_deepseek(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == "gemma4" {
                         bench_gemma4(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::hy4::ARCH {
                         bench_hy4(&g, &model, &pp, tg, reps, json_out, &mut engine)
+                    } else if arch == rusting_strata::cascade::ARCH {
+                        bench_cascade(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::kolibri::ARCH {
                         bench_kolibri(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::gigachat4::ARCH {
@@ -3375,6 +3527,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("check: kolibri1 ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
+            if g.get("general.architecture")?.as_str() == Some(rusting_strata::cascade::ARCH) {
+                let m = rusting_strata::cascade::Cascade::new(&g)?;
+                println!("check: nemotron_h_moe ok: {} layers, {} experts, {} tensors", m.cfg.n_layer, m.cfg.n_expert, g.tensors.len());
+                return Ok(());
+            }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
                 let m = rusting_strata::nemochonk::forward::NemoModel::new(&g)?;
                 println!("check: nemochonk ok: {} layers ({} recurrent), {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, (0..m.cfg.n_layer).filter(|&il| m.cfg.recurrent(il)).count(), m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
@@ -3464,6 +3621,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_reserve(&g);
             engine.own_warn(&g);
             let (tpl, jinja) = template(&g, &engine)?;
+            #[cfg(feature = "cvec")]
+            let _cvec_own = engine.install_own_cvec(g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or(""))?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let input = if image.is_empty() { None } else {
@@ -3510,6 +3669,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::chat(&g, system, n, think);
+            }
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::cascade::ARCH) {
+                anyhow::ensure!(image.is_empty(), "--image is not supported for Cascade");
+                anyhow::ensure!(video.is_none(), "--video is not supported for Cascade");
+                let _live = term::Live::start();
+                return rusting_strata::cascade::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
@@ -4015,7 +4180,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
-                slot_dir: host.slot_save_path, routed, base: engine.clone() };
+                slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
             // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
@@ -4312,6 +4477,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
     };
 }
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
+bench_tokenwise!(bench_cascade, rusting_strata::cascade::Cascade);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
 bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel);
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
@@ -4827,6 +4993,7 @@ fn own_chunk(arch: &str) -> usize {
 }
 
 fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
+    if arch == rusting_strata::cascade::ARCH { return 1; }
     let key = if arch == "glm5-next" { "STRATA_GLM_CHUNK" }
         else if arch == rusting_strata::nemochonk::ARCH { "STRATA_NEMO_CHUNK" }
         else if arch == "gemma4" { "STRATA_G4_CHUNK" }
@@ -4847,7 +5014,7 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
     else if arch == "glm5-next" { Some(512) }
     else if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH { Some(1024) }
     else if rusting_strata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
-    else if arch == "deepseek41" { None }
+    else if arch == "deepseek41" || arch == rusting_strata::cascade::ARCH { None }
     else { Some(4096) }
 }
 
@@ -5761,6 +5928,12 @@ struct Serving {
     parked: std::sync::Mutex<Option<Queued>>,
     /// `--slot-save-path`.
     slot_dir: Option<PathBuf>,
+    /// Current default runtime state for loaded control vector (`POST /api/cvec` updates it).
+    #[cfg(feature = "cvec")]
+    cvec_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Last loaded control vector metadata (for `GET /api/cvec` and `/api/models` under `--parallel > 1`).
+    #[cfg(feature = "cvec")]
+    cvec_meta: std::sync::Mutex<Option<serde_json::Value>>,
 }
 
 /// A complete request from the queue, with its key's place when `--max-per-key` counts it (freed once answered).
@@ -5894,10 +6067,10 @@ impl Serving {
     }
 }
 
-/// Checks a path `/api/load` was given: a full path to a GGUF file. Only the first four bytes are read, so a caller
-/// learns no more than whether a path is a GGUF file.
+/// Check the full path from `/api/load` before registering it. Only read the four-byte GGUF magic.
 fn gguf_file(p: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(p.is_absolute(), "{}: give the full path of the file", p.display());
+    anyhow::ensure!(!p.is_dir(), "{} is a folder. Select the .gguf file inside it.", p.display());
     let mut magic = [0; 4];
     std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).with_context(|| p.display().to_string())?;
     anyhow::ensure!(&magic == b"GGUF", "{}: not a GGUF file", p.display());
@@ -5908,9 +6081,9 @@ fn gguf_file(p: &Path) -> anyhow::Result<()> {
 enum Job {
     /// `prefill_cached` in a free slot; answers the logits, the tokens reused, the slot and when the prefill began.
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
-    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, #[cfg(feature = "cvec")] cvec: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// `prefill_image_with` in a free slot, answered as `Chat`.
-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, #[cfg(feature = "cvec")] cvec: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
     /// The request is done with its slot.
@@ -5943,16 +6116,18 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
 /// the chat, after that wait.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant> }
+struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, #[cfg(feature = "cvec")] cvec: bool, conn: Option<TcpStream>, started: Option<Instant> }
 
 impl Client {
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
-        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
+        #[cfg(feature = "cvec")] let cvec = self.cvec;
+        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, gone, back })
     }
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
-        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, gone, back })
+        #[cfg(feature = "cvec")] let cvec = self.cvec;
+        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, #[cfg(feature = "cvec")] cvec, gone, back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -6112,7 +6287,7 @@ impl Serving {
                             let (tx, tok, tpl, jinja, name, target, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, jinja, name, target };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None }), tok, tpl, jinja, name, target };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -6160,22 +6335,31 @@ impl Serving {
                 // recently used slot outright sent every turn of a conversation that holds an image to another slot
                 // than the one with its state: with several slots each turn prefilled from a stale or foreign state.
                 if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. })) {
-                    let Job::Image { p, hashes, keep, owner, .. } = &s.chats[j] else { unreachable!() };
+                    let Job::Image { p, hashes, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = &s.chats[j] else { unreachable!() };
                     let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len() - 1) } else { 0 };
                     let keys = p.cache_keys(hashes);
                     let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
                         let (sv, o) = g.slot_saved(i);
-                        (if o == *owner && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                        #[cfg(feature = "cvec")]
+                        let cv_ok = !g.has_cvec() || g.slot_saved_cvec(i) == *cvec;
+                        #[cfg(not(feature = "cvec"))]
+                        let cv_ok = true;
+                        (if o == *owner && cv_ok && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
                     });
                     if let Some(sl) = pick { adm.push((sl, s.chats.remove(j).unwrap())); }
                 }
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
                     let Some(j) = s.next_chat() else { break };
                     if !adm.is_empty() && !(fits(&s.chats[j]) && fits(&adm[0].1)) { break; }
-                    let Job::Chat { ids, keep, owner, .. } = &s.chats[j] else { break };
+                    let Job::Chat { ids, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = &s.chats[j] else { break };
                     let Some(sl) = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
-                        // The saved state the prompt extends, or with `--ctx-checkpoints` a checkpoint it continues.
-                        (g.slot_match(i, ids, *keep, *owner), std::cmp::Reverse(s.freed[i]))
+                        // The saved state the prompt extends, or with `--ctx-checkpoints` a checkpoint it continues;
+                        // only states taken under the request's control vector setting.
+                        #[cfg(feature = "cvec")]
+                        let cvr = *cvec;
+                        #[cfg(not(feature = "cvec"))]
+                        let cvr = false;
+                        (g.slot_match(i, ids, *keep, *owner, cvr), std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // Held while the rest are chosen, so that `next_chat` counts it against its key.
                     (s.held[sl], s.who[sl]) = (true, *owner);
@@ -6213,25 +6397,39 @@ impl Serving {
                             Ok(())
                         };
                         if adm.len() > 1 {
-                            let list: Vec<_> = adm.iter().map(|(sl, c)| {
-                                let Job::Chat { ids, sys, keep, owner, .. } = c else { unreachable!() };
-                                (*sl, *owner, &ids[..], *sys, *keep)
-                            }).collect();
-                            match g.prefill_slots(&list, &mut between) {
+                            let prefill_res = (|| -> anyhow::Result<_> {
+                                let mut list = Vec::with_capacity(adm.len());
+                                for (sl, c) in &adm {
+                                    let Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = c else { unreachable!() };
+                                    #[cfg(feature = "cvec")]
+                                    g.set_slot_cvec(*sl, *cvec)?;
+                                    list.push((*sl, *owner, &ids[..], *sys, *keep));
+                                }
+                                g.prefill_slots(&list, &mut between)
+                            })();
+                            match prefill_res {
                                 Ok(v) => v.into_iter().map(Ok).collect(),
                                 Err(e) => adm.iter().map(|_| Err(serve::copy_err(&e))).collect(),
                             }
                         } else {
                             match &adm[0] {
-                                (sl, Job::Chat { ids, sys, keep, owner, .. }) => {
+                                (sl, Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
+                                    #[cfg(feature = "cvec")]
+                                    let r = g.set_slot_cvec(*sl, *cvec).and_then(|()| g.prefill_cached_with(ids, *sys, *keep, &mut between));
+                                    #[cfg(not(feature = "cvec"))]
+                                    let r = g.prefill_cached_with(ids, *sys, *keep, &mut between);
+                                    vec![r]
                                 }
-                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    vec![g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)]
+                                    #[cfg(feature = "cvec")]
+                                    let r = g.set_slot_cvec(*sl, *cvec).and_then(|()| g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between));
+                                    #[cfg(not(feature = "cvec"))]
+                                    let r = g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between);
+                                    vec![r]
                                 }
                                 _ => unreachable!(),
                             }
@@ -6444,6 +6642,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    #[cfg(feature = "cvec")]
+    let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
@@ -6452,6 +6652,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
             "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
+            rusting_strata::cascade::ARCH => rusting_strata::cascade::chat::serve(&g, &tok, &name, engine.think_default)?,
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
@@ -6459,7 +6660,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
-                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
+                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? }, Some(s.stats.clone()))?,
         })
     } else {
         aux_g = open_mtp_gguf(engine.aux_model_path())?;
@@ -6467,7 +6668,26 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         engine.text_runner(&m, model)?
     };
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
-    if let Runner::Gpu(g) = &mut r { g.set_decode_only(true); }
+    #[cfg(feature = "cvec")]
+    {
+        let meta = match &r {
+            Runner::Gpu(g) => g.cvec_info(),
+            Runner::Cpu(m, _) => m.cvec_info(),
+            Runner::Own(_) => rusting_strata::cvec::active_info(),
+            _ => None,
+        };
+        *s.cvec_meta.lock().unwrap() = meta;
+    }
+    if let Runner::Gpu(g) = &mut r {
+        g.set_decode_only(true);
+    }
+    #[cfg(feature = "cvec")]
+    s.cvec_on.store(match &r {
+        Runner::Gpu(g) => g.cvec_enabled(),
+        Runner::Cpu(m, _) => m.cvec_enabled(),
+        Runner::Own(_) => rusting_strata::cvec::active_info().is_some() && rusting_strata::cvec::active_enabled(),
+        _ => false,
+    }, Relaxed);
     if r.expert_bytes_per_token() > 0 {
         rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }
@@ -6508,6 +6728,11 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.unload(None);
         (d, ctx)
     };
+    #[cfg(feature = "cvec")]
+    {
+        *s.cvec_meta.lock().unwrap() = None;
+        s.cvec_on.store(false, Relaxed);
+    }
     if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
         say!("{kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64);
     }
@@ -6702,6 +6927,18 @@ fn queue_action(next: &std::sync::Mutex<Option<Action>>, action: Action) {
 }
 
 #[cfg(test)]
+mod perplexity_tests {
+    use super::ppl_chunk;
+
+    #[test]
+    fn a_chunk_starts_with_bos_only_when_the_vocabulary_asks_for_one() {
+        assert_eq!(ppl_chunk(&[7, 8, 9], Some(1)), [1, 8, 9]);
+        assert_eq!(ppl_chunk(&[1, 8, 9], Some(1)), [1, 8, 9]);
+        assert_eq!(ppl_chunk(&[7, 8, 9], None), [7, 8, 9]);
+    }
+}
+
+#[cfg(test)]
 mod pending_action_tests {
     use super::reserve_action;
 
@@ -6785,6 +7022,22 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Some(Runner::Gpu(g)) => Some(g.pf_chunk()),
                 _ => e.chunk.map(|c| match c { ChunkArg::Fixed(n) => n, ChunkArg::Dynamic => auto_min_chunk(e.ctx) }),
             };
+            let cvec_opt: Option<serde_json::Value> = {
+                #[cfg(feature = "cvec")]
+                {
+                    l.as_ref().and_then(|l| match &l.r {
+                        Runner::Gpu(g) => g.cvec_info(),
+                        Runner::Cpu(m, _) => m.cvec_info(),
+                        Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                        Runner::KazeT(_) => None,
+                    }).map(|mut v| {
+                        v["enabled"] = json!(s.cvec_on.load(Relaxed));
+                        v
+                    })
+                }
+                #[cfg(not(feature = "cvec"))]
+                { None }
+            };
             let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": if e.margin_given() { json!(e.vram_margin.join(",")) } else { json!(null) }, "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
@@ -6795,9 +7048,79 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "ple": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.1.as_ref()).map_or(String::new(), |p| p.display().to_string()),
                 "threads": e.threads.unwrap_or(0),
                 "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.target.path)).map(|p| p.display().to_string()),
+                "cvec": cvec_opt,
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
                 "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.target.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
+        }
+        #[cfg(feature = "cvec")]
+        ("GET", "/api/cvec") => {
+            let info = l.as_ref().and_then(|l| match &l.r {
+                Runner::Gpu(g) => g.cvec_info(),
+                Runner::Cpu(m, _) => m.cvec_info(),
+                Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                Runner::KazeT(_) => None,
+            })
+            .map(|mut v| {
+                v["enabled"] = json!(s.cvec_on.load(Relaxed));
+                v
+            })
+            .unwrap_or_else(|| json!({"loaded": false, "enabled": false}));
+            send(&mut w, "200 OK", info)
+        }
+        #[cfg(feature = "cvec")]
+        ("POST", "/api/cvec") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let Some(mut meta) = (match &l.r {
+                Runner::Gpu(g) => g.cvec_info(),
+                Runner::Cpu(m, _) => m.cvec_info(),
+                Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                Runner::KazeT(_) => None,
+            }) else {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
+            };
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let req_on = if let Some(b) = v["enabled"].as_bool() {
+                Some(b)
+            } else if v["toggle"].as_bool() == Some(true) {
+                None
+            } else {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "expected {\"enabled\": bool} or {\"toggle\": true}", "type": "invalid_request_error"}}));
+            };
+            let on = match &mut l.r {
+                Runner::Gpu(g) => {
+                    let on = req_on.unwrap_or_else(|| !s.cvec_on.load(Relaxed));
+                    if let Err(err) = g.set_cvec_enabled(on) {
+                        return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+                    }
+                    s.cvec_on.store(on, Relaxed);
+                    on
+                }
+                Runner::Cpu(m, _) => {
+                    let on = req_on.unwrap_or_else(|| !s.cvec_on.load(Relaxed));
+                    m.set_cvec_enabled(on);
+                    s.cvec_on.store(on, Relaxed);
+                    on
+                }
+                Runner::Own(_) => {
+                    let on = req_on.unwrap_or_else(|| !s.cvec_on.load(Relaxed));
+                    s.cvec_on.store(on, Relaxed);
+                    rusting_strata::cvec::set_active_enabled(on);
+                    on
+                }
+                Runner::Slot(_) => match req_on {
+                    Some(b) => { s.cvec_on.store(b, Relaxed); b }
+                    None => !s.cvec_on.fetch_xor(true, std::sync::atomic::Ordering::AcqRel),
+                },
+                Runner::KazeT(_) => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
+            };
+            meta["enabled"] = json!(on);
+            if matches!(l.r, Runner::Slot(_)) {
+                say!("control vector (default for new requests): {}", if on { "on" } else { "off" });
+            } else {
+                say!("control vector: {}", if on { "on" } else { "off" });
+            }
+            send(&mut w, "200 OK", meta)
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {
@@ -6986,6 +7309,23 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             req.think = think;
             if e.force_sampling { req.drop_sampling(); }
             else if let Some(r) = l.target.route(&s.routed) { req.drop_sampling_of(&r.forced); }
+            #[cfg(feature = "cvec")]
+            match r {
+                Runner::Gpu(g) if g.cvec_info().is_some() => {
+                    let want = req.cvec.unwrap_or_else(|| s.cvec_on.load(Relaxed));
+                    if let Err(err) = g.set_cvec_enabled(want) {
+                        return send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+                    }
+                }
+                Runner::Cpu(m, _) if m.cvec_info().is_some() => {
+                    let want = req.cvec.unwrap_or_else(|| s.cvec_on.load(Relaxed));
+                    m.set_cvec_enabled(want);
+                }
+                Runner::Slot(c) => {
+                    c.cvec = req.cvec.unwrap_or_else(|| s.cvec_on.load(Relaxed));
+                }
+                _ => {}
+            }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
             let log = |last: &serve::Last, experts: &str, drafts: &str| {

@@ -606,10 +606,31 @@ pub(crate) mod dev {
             scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
         let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
         crate::weights::NO_FIT.set(true);
-        let id = d.upload_heap(&heap, GgmlType::F32, 1024, 1024, 1.0);
+        let src = [0u8; 64];
+        let id = d.upload_heap(&src, &heap, GgmlType::F32, 1024, 1024, 1.0);
         crate::weights::NO_FIT.set(false);
         assert!(id.is_some());
         assert!(heap.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8 + 1), "heap bytes dropped after the upload");
+    }
+    #[test]
+    fn a_second_model_of_the_file_shares_the_copy_of_a_repacked_matrix() {
+        // Each model repacks a tensor onto a heap of its own; the copy in VRAM is found under the tensor in the file.
+        let empty = || Buf::new(0, 0, ());
+        let mut d = Dev::default();
+        d.parts.push(Part { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+            stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+        let (tensor, other) = ([0u8; 64], [0u8; 64]);
+        let first: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
+        let id = d.upload_heap(&tensor, &first, GgmlType::F32, 1024, 1024, 1.0);
+        assert!(id.is_some());
+        let bytes = d.bytes();
+        let second = first.clone();
+        assert_eq!(d.upload_heap(&tensor, &second, GgmlType::F32, 1024, 1024, 1.0), id, "a second upload of one tensor");
+        assert_eq!(d.bytes(), bytes, "VRAM grew for a tensor that is already there");
+        // Another tensor gets a copy of its own, also when its repack lands on the first one's heap bytes.
+        assert_ne!(d.upload_heap(&other, &first, GgmlType::F32, 1024, 1024, 1.0), id);
+        assert!(d.bytes() > bytes);
     }
     #[test]
     fn expert_group_is_consumed_on_a_cache_hit() {
@@ -1037,15 +1058,17 @@ pub(crate) mod dev {
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(data, ty, rows, cols, scale, false)
+            self.upload_any(data, data, ty, rows, cols, scale, false)
         }
         /// `upload` of bytes on the heap (a load-time repack): the CPU paths read them after the upload, so they are
-        /// never dropped like the pages of a mapped file.
-        pub fn upload_heap(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(data, ty, rows, cols, scale, true)
+        /// never dropped like the pages of a mapped file. `src` is the mapped tensor they were made from: the copy is
+        /// found again under it, so a second model of the same file shares it instead of uploading its own repack, and
+        /// a heap address used again after a model is gone never finds that model's copy.
+        pub fn upload_heap(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            self.upload_any(src, data, ty, rows, cols, scale, true)
         }
-        fn upload_any(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
-            let key = (data.as_ptr() as usize, data.len());
+        fn upload_any(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+            let key = (src.as_ptr() as usize, src.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
@@ -1375,6 +1398,62 @@ pub(crate) mod dev {
             sides.iter().flat_map(|s| s.iter()).filter(|m| m.gpu == Some(STAGED))
                 .map(|m| m.data.len().next_multiple_of(64)).sum()
         }
+        /// The large recurrent projections share one prompt. Upload it once and
+        /// read each output directly into its final vector, even past SCRATCH.
+        pub(crate) fn nemo_projections(&self, ms: &[&Mat], xs: &[&[f32]]) -> Option<Vec<Vec<f32>>> {
+            let d = self.part_of(ms.first()?)?;
+            let p = &self.parts[d];
+            let (cols, n) = (ms[0].cols, xs.len());
+            if p.be.name() != "cuda" || xs.iter().any(|x| x.len() != cols)
+                || ms.iter().any(|m| m.cols != cols || m.gpu == Some(STAGED) || self.part_of(m) != Some(d)) { return None; }
+            let mut sizes = vec![4 * cols * n];
+            sizes.extend(ms.iter().map(|m| 4 * m.rows * n));
+            let (buf, off) = sections(p, &sizes)?;
+            p.be.put(&xs.concat(), &buf, 0).ok()?;
+            for (m, &at) in ms.iter().zip(&off[1..]) {
+                p.be.gemm_dense(self.tensor(m.gpu?), n, buf.addr(), cols, buf.addr() + at as u64, m.rows, 0).ok()?;
+            }
+            trip();
+            ms.iter().zip(&off[1..]).map(|(m, &at)| p.be.get(&buf, at / 4, n * m.rows).ok()).collect()
+        }
+
+        /// One projection of a group of Nemo experts. Preserve expert-major pair order
+        /// so that the host can use the same tanh and weighted sum as the CPU path.
+        pub(crate) fn nemo_iq_rows(&self, mats: &[Mat], counts: &[usize], ids: Option<&[i32]>, x: &[f32]) -> Option<Vec<f32>> {
+            let first = mats.first()?;
+            let d = self.part_of(first)?;
+            let p = &self.parts[d];
+            let (ty, rows, cols) = (first.ty, first.rows, first.cols);
+            if p.be.name() != "cuda" || mats.len() != counts.len() || rows == 0 || cols == 0 || x.len() % cols != 0
+                || rows % 16 != 0 || cols % 256 != 0 || first.int_dot().is_none()
+                || mats.iter().any(|m| self.part_of(m) != Some(d) || m.scale != 1.0
+                    || (m.ty, m.rows, m.cols) != (ty, rows, cols)) { return None; }
+            let nx = x.len() / cols;
+            let np = counts.iter().sum::<usize>();
+            if np == 0 || ids.map_or(nx != np, |v| v.len() != np || v.iter().any(|&i| i as usize >= nx)) { return None; }
+            let nt = counts.iter().map(|n| n.div_ceil(4)).sum::<usize>();
+            // Output, float inputs, Q8_K bytes plus one f32 scale per block,
+            // tile descriptors, optional source indices and staged weights.
+            let (b, off) = sections(p, &[4 * np * rows, 4 * x.len(), 260 * (x.len() / 256),
+                16 * nt, 4 * ids.map_or(0, |v| v.len()), Self::stage_bytes(&[mats])])?;
+            let ptrs = self.stage_weights(p, &[mats], &b, off[5])?;
+            let mut tiles = Vec::with_capacity(2 * nt);
+            let mut start = 0;
+            for (ptr, &count) in ptrs.into_iter().zip(counts) {
+                for j in (0..count).step_by(4) {
+                    tiles.extend([ptr, (start + j) as u64 | ((count - j).min(4) as u64) << 32]);
+                }
+                start += count;
+            }
+            p.be.htod(bytes_of(&tiles), &b, off[3]).ok()?;
+            p.be.htod(bytes_of(x), &b, off[1]).ok()?;
+            let at = |i: usize| b.addr() + off[i] as u64;
+            let index = if let Some(ids) = ids { p.be.htod(bytes_of(ids), &b, off[4]).ok()?; at(4) } else { 0 };
+            p.be.nemo_iq(ty, at(3), nt, index, at(1), at(2), b.addr(), rows, cols, nx).ok()?;
+            trip();
+            p.be.get(&b, 0, np * rows).ok()
+        }
+
         fn stage_weights(&self, p: &Part, sides: &[&[Mat]], b: &Buf, mut off: usize) -> Option<Vec<u64>> {
             sides.iter().flat_map(|s| s.iter()).map(|m| Some(match m.gpu? {
                 STAGED => {
@@ -2040,15 +2119,27 @@ pub(crate) mod dev {
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on
         /// another GPU, or the chunk does not fit the scratch buffers.
-        pub fn rows_sets(&self, ms: &[(Mat, usize)], x: &[f32], n: usize) -> Option<Vec<f32>> {
+        pub fn rows_sets(&self, ms: &[(Mat, usize)], x: &[f32], n: usize, verify: bool) -> Option<Vec<f32>> {
             let (d, cols) = (self.part_of(&ms.first()?.0)?, ms[0].0.cols);
             if ms.iter().any(|(m, j)| self.part_of(m) != Some(d) || m.gpu == Some(STAGED) || m.cols != cols || (j + 1) * n * cols > x.len()) { return None; }
             let p = &self.parts[d];
-            if n <= 4 || x.len() > p.x.len() / 4 || ms.iter().map(|m| n * m.0.rows).sum::<usize>() > p.y.len() / 4 { return None; }
+            if (!verify && n <= 4) || x.len() > p.x.len() / 4 || ms.iter().map(|m| n * m.0.rows).sum::<usize>() > p.y.len() / 4 { return None; }
             p.be.put(x, &p.x, 0).ok()?;
             let mut yo = 0;
             for (m, j) in ms {
-                p.be.gemm_dense(self.tensor(m.gpu?), n, p.x.addr() + (4 * j * n * cols) as u64, cols, p.y.addr() + 4 * yo as u64, m.rows, 0).ok()?;
+                let w = self.tensor(m.gpu?);
+                let src = p.x.addr() + (4 * j * n * cols) as u64;
+                let dst = p.y.addr() + 4 * yo as u64;
+                if verify {
+                    // Preserve decode arithmetic across speculative widths, including
+                    // backends whose multi-vector kernel accepts at most four rows.
+                    for t in (0..n).step_by(4) {
+                        p.be.gemvn(w, src + (4 * t * cols) as u64, cols,
+                            dst + (4 * t * m.rows) as u64, m.rows, (n - t).min(4)).ok()?;
+                    }
+                } else {
+                    p.be.gemm_dense(w, n, src, cols, dst, m.rows, 0).ok()?;
+                }
                 yo += n * m.rows;
             }
             trip();
@@ -2577,7 +2668,7 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
 /// `matvec_rows` of several matrices on one chunk of `n` tokens: matrix i reads input set `ms[i].1` of `x` (set after
 /// set, a row a token). Outputs concatenated. On the GPU the sets go up once and the outputs come back in one copy.
 pub fn matvec_rows_sets(ms: &[(Mat, usize)], x: &[f32], n: usize) -> Vec<f32> {
-    if let Some(y) = dev::get().filter(|_| ms.iter().all(|m| m.0.gpu.is_some())).and_then(|d| d.lock().unwrap().rows_sets(ms, x, n)) { return y; }
+    if let Some(y) = dev::get().filter(|_| ms.iter().all(|m| m.0.gpu.is_some())).and_then(|d| d.lock().unwrap().rows_sets(ms, x, n, false)) { return y; }
     let w = n * ms[0].0.cols;
     ms.iter().flat_map(|(m, j)| matvec_rows(m, &x[j * w..(j + 1) * w].chunks_exact(m.cols).collect::<Vec<_>>())).collect()
 }

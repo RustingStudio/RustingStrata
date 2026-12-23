@@ -8,12 +8,12 @@ fn write_str(b: &mut Vec<u8>, s: &str) {
     b.extend_from_slice(s.as_bytes());
 }
 
-fn build_synthetic_dense_hc_qwen4(path: &std::path::Path) {
+fn build_synthetic_dense_hc_qwen4(path: &std::path::Path, qsa: bool) {
     let n_vocab = 32usize;
     let n_embd = 64usize;
     let n_ff = 128usize;
     let n_layer = 2usize;
-    let n_head = 4usize;
+    let n_head = if qsa { 16usize } else { 4 };
     let n_head_kv = 2usize;
     let head_dim = 64usize;
     let rope_dim = 64usize;
@@ -73,6 +73,12 @@ fn build_synthetic_dense_hc_qwen4(path: &std::path::Path) {
     kv_u32!("qwen4exp.hyper_connection.count", hc);
     kv_u32!("qwen4exp.hyper_connection.low_rank", hc_rank);
 
+    if qsa {
+        kv_u32!("qwen4exp.attention.indexer.head_count", 4);
+        kv_u32!("qwen4exp.attention.indexer.key_length", 128);
+        kv_u32!("qwen4exp.attention.indexer.top_k", 64);
+    }
+
     let mut tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
     let mut seed = 42u32;
     let mut add_t = |name: String, dims: Vec<u64>, scale: f32, bias: f32| {
@@ -113,6 +119,13 @@ fn build_synthetic_dense_hc_qwen4(path: &std::path::Path) {
             add_t(format!("blk.{il}.ssm_norm.weight"), vec![ssm_d_state as u64], 0.05, 1.0);
             add_t(format!("blk.{il}.ssm_out.weight"), vec![ssm_d_inner as u64, n_embd as u64], 0.1, 0.0);
         } else {
+            if qsa {
+                add_t(format!("blk.{il}.indexer.k_proj.weight"), vec![n_embd as u64, 128], 0.1, 0.0);
+                add_t(format!("blk.{il}.indexer.q_proj.weight"), vec![n_embd as u64, 512], 0.1, 0.0);
+                for name in ["k_norm", "q_norm"] {
+                    add_t(format!("blk.{il}.indexer.{name}.weight"), vec![128], 0.05, 1.0);
+                }
+            }
             // Full attention mixer (q_gate: 2 * n_head * head_dim)
             add_t(format!("blk.{il}.attn_q.weight"), vec![n_embd as u64, (2 * n_head * head_dim) as u64], 0.1, 0.0);
             add_t(format!("blk.{il}.attn_k.weight"), vec![n_embd as u64, (n_head_kv * head_dim) as u64], 0.1, 0.0);
@@ -155,10 +168,45 @@ fn build_synthetic_dense_hc_qwen4(path: &std::path::Path) {
 }
 
 #[test]
+fn qwen4_cpu_qsa_survives_partial_prefill_blocks() {
+    let path = std::env::temp_dir().join(format!("strata_qsa_{}.gguf", std::process::id()));
+    build_synthetic_dense_hc_qwen4(&path, true);
+    {
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert_eq!(m.cfg.idx_top_k, 64);
+        let mut single = State::new(&m.cfg);
+        let mut batch = State::new(&m.cfg);
+        let ids: Vec<u32> = (0..101).map(|i| (i * 7 + 3) % 32).collect();
+        // Grouped scoring starts at 64 tokens and sparse selection at 68. Cross both with a single
+        // step, then alternate batched and single updates to partial blocks.
+        let mut start = 0;
+        for end in [5, 11, 12, 59, 63, 64, 67, 68, 99, 100, 101] {
+            let chunk = &ids[start..end];
+            let mut want = Vec::new();
+            for &id in chunk { want = m.step(&mut single, id); }
+            let got = m.prefill(&mut batch, chunk, &mut |_| {});
+            assert_eq!(got, want, "after {end} tokens");
+            start = end;
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn dense_qwen4exp_hc_gpu_matches_cpu() {
+    check_qwen4_hc(false, 40, 64);
+}
+
+#[test]
+fn qwen4exp_grouped_qsa_gpu_matches_cpu() {
+    check_qwen4_hc(true, 101, 128);
+}
+
+fn check_qwen4_hc(qsa: bool, prompt: usize, ctx: usize) {
     let _gpu = common::gpu_lock();
     let path = std::env::temp_dir().join(format!("strata_dense_hc_{}.gguf", std::process::id()));
-    build_synthetic_dense_hc_qwen4(&path);
+    build_synthetic_dense_hc_qwen4(&path, qsa);
     struct Rm(std::path::PathBuf);
     impl Drop for Rm { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
     let _rm = Rm(path.clone());
@@ -168,7 +216,7 @@ fn dense_qwen4exp_hc_gpu_matches_cpu() {
     assert!(m.cfg.hc_n == 4 && !m.cfg.is_moe());
 
     let ids: Vec<u32> = vec![1, 5, 12, 3, 27, 8, 19, 4, 30, 11];
-    let prefill_ids: Vec<u32> = (0..40).map(|i| ((i * 7 + 3) % 32) as u32).collect();
+    let prefill_ids: Vec<u32> = (0..prompt).map(|i| ((i * 7 + 3) % 32) as u32).collect();
     let mut st = State::new(&m.cfg);
     let want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
     let next = ops::argmax(want.last().unwrap()) as u32;
@@ -178,6 +226,8 @@ fn dense_qwen4exp_hc_gpu_matches_cpu() {
     let mut want_pf = Vec::new();
     for &t in &prefill_ids { want_pf = m.step(&mut st_pf, t); }
 
+    let after_id = ops::argmax(&want_pf) as u32;
+    let want_after = m.step(&mut st_pf, after_id);
     let max_abs = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |acc, (x, y)| acc.max((x - y).abs()));
     let backends = common::backends();
     if backends.is_empty() {
@@ -186,7 +236,7 @@ fn dense_qwen4exp_hc_gpu_matches_cpu() {
     }
 
     for (bk, gpu) in backends {
-        let mut gm = GpuModel::load(&m, gpu, 64, 16, 64 << 20, 0).unwrap();
+        let mut gm = GpuModel::load(&m, gpu, ctx, 16, 64 << 20, 0).unwrap();
         for (i, (&t, w)) in ids.iter().zip(&want).enumerate() {
             let got = gm.step(t).unwrap();
             let diff = max_abs(&got, w);
@@ -202,8 +252,12 @@ fn dense_qwen4exp_hc_gpu_matches_cpu() {
         gm.reset().unwrap();
         let pre = gm.prefill(&prefill_ids).unwrap();
         let diff_pre = max_abs(&pre, &want_pf);
-        eprintln!("[{bk}] prefill(40, chunk=16) last: argmax {} vs {}, max |dlogit| {diff_pre:.6}", ops::argmax(&pre), ops::argmax(&want_pf));
+        eprintln!("[{bk}] prefill({prompt}, chunk=16) last: argmax {} vs {}, max |dlogit| {diff_pre:.6}", ops::argmax(&pre), ops::argmax(&want_pf));
         assert_eq!(ops::argmax(&pre), ops::argmax(&want_pf), "[{bk}] prefill argmax mismatch");
         assert!(diff_pre < 1e-2, "[{bk}] prefill max |dlogit| = {diff_pre}");
+        let after = gm.step(after_id).unwrap();
+        let diff = max_abs(&after, &want_after);
+        assert_eq!(ops::argmax(&after), ops::argmax(&want_after), "[{bk}] decode after prefill");
+        assert!(diff < 1e-2, "[{bk}] decode after prefill max |dlogit| = {diff}");
     }
 }

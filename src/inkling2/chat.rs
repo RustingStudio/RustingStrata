@@ -241,6 +241,7 @@ pub fn decode_with(
     thinking_budget: usize,
     stops: &[String],
     mut piece: impl FnMut(Part, bool, &str) -> bool,
+    mut tick: impl FnMut(),
 ) -> (usize, bool) {
     if n == 0 || logits.is_empty() { return (0, false); }
     let eos = tok.eos_ids();
@@ -311,6 +312,7 @@ pub fn decode_with(
         }
         i += 1;
         crate::term::decoded(1);
+        tick();
         if part == Some(Part::Think)
             && thinking_budget > 0
             && think_tokens >= thinking_budget
@@ -495,7 +497,7 @@ pub fn chat_image_opts(
             }
             print!("{s}");
             std::io::stdout().flush().is_ok()
-        });
+        }, || {});
         println!("{}", if last == Part::Think && crate::term::out() { "\x1b[0m" } else { "" });
     }
     Ok(())
@@ -506,7 +508,7 @@ pub fn chat_image_opts(
 /// Thinking is on unless the request turns it off (`chat_template_kwargs.enable_thinking: false`); it arrives as `reasoning_content`.
 /// The state is reused when the new prompt extends the last sequence or the prompt of the last turn (a checkpoint),
 /// so a client need not send `reasoning_content` back.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2Opts) -> anyhow::Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2Opts, stats: Option<std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>>) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = opts.build_model(g, tok)?;
@@ -550,6 +552,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+        if let Some(st) = &stats { st.lock().unwrap().start_prefill(ids.len()); }
         let (keep, logits) = crate::serve::alive_prompt(c, q, name, ids.len(), || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
             let k = m.toks.len();
             crate::term::reused(k);
@@ -568,6 +571,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         ckpt_imgs = cur_imgs.clone();
         turn_ckpt = Some((m.checkpoint(), logits.clone()));
         let prefill_s = t.elapsed().as_secs_f64();
+        if let Some(st) = &stats { st.lock().unwrap().finish_prefill(ids.len().saturating_sub(keep), prefill_s); }
 
         let mut smp = request_sampler(&opts.sampler, q, tok, opts.seed)?;
 
@@ -578,6 +582,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
         let mut alive = std::time::Instant::now();
         let d0 = m.drafts;
+        let stats_tick = stats.clone();
         let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
@@ -589,6 +594,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
                 _ => { content += s; "content" }
             };
             !q.stream || write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
+        }, move || {
+            if let Some(st) = &stats_tick { st.lock().unwrap().live_tokens += 1; }
         });
         let calls: Vec<_> = bodies.iter().filter_map(|b| parse_call(b)).enumerate().map(|(k, (f, a))| {
             let mut c = json!({"id": format!("call_{req_seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
