@@ -2379,6 +2379,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, r: u64, dir: u64, s: u64, on: u64, mode: i32, layer: i32, n: usize, hc: usize, nt: usize, on_stride: i32) -> anyhow::Result<()> {
+        launch!(self, "cvec_apply", cfg((hc as u32, nt as u32), 256, 0), r, dir, s, on, mode, layer, n as i32, hc as i32, on_stride);
+        Ok(())
+    }
+
     fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         launch!(self, "ple_gate", cfg((hc as u32, nt as u32), 256, 0), key, query, value, gated, n as i32);
         Ok(())

@@ -773,6 +773,7 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
     let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
     let int8_d = move |&&t: &&GgmlType| sm80 && !t.float_x();
     KERNELS.iter().map(|s| s.to_string())
+        .chain(cfg!(feature = "cvec").then(|| "cvec_apply".to_string()))
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
         .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
@@ -2940,6 +2941,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, r: u64, dir: u64, s: u64, on: u64, mode: i32, layer: i32, n: usize, hc: usize, nt: usize, on_stride: i32) -> anyhow::Result<()> {
+        launch!(self, "cvec_apply", cfg((hc as u32, nt as u32), 256, 0), r, dir, s, on, mode, layer, n as i32, hc as i32, on_stride);
+        Ok(())
+    }
+
     fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         launch!(self, "ple_gate", cfg((hc as u32, nt as u32), 256, 0), key, query, value, gated, n as i32);
         Ok(())
@@ -3681,9 +3688,10 @@ mod tests {
     /// them out.
     #[test]
     fn kernel_names() {
+        let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 598);
-        assert_eq!(sm70.len(), 526);
+        assert_eq!(sm80.len(), 598 + extra);
+        assert_eq!(sm70.len(), 526 + extra);
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
@@ -3697,8 +3705,9 @@ mod tests {
 
     #[test]
     fn kernel_names_tu11x_dp4a() {
+        let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 574);
+        assert_eq!(tu11x.len(), 574 + extra);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

@@ -49,6 +49,8 @@ pub mod ngram;
 pub mod raon;
 pub mod muse_glimmer;
 pub mod kv_turbo;
+#[cfg(feature = "cvec")]
+pub mod cvec;
 
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
 #[cfg(test)]

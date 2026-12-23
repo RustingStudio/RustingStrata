@@ -41,6 +41,10 @@ pub struct Model<'a> {
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
+    #[cfg(feature = "cvec")]
+    cvec: Option<crate::cvec::CvecHost>,
+    #[cfg(feature = "cvec")]
+    cvec_on: std::sync::atomic::AtomicBool,
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
@@ -141,6 +145,43 @@ impl Default for Mtp {
 }
 
 impl<'a> Model<'a> {
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec(&mut self, host: crate::cvec::CvecHost) {
+        self.cvec_on.store(host.default_on, std::sync::atomic::Ordering::Relaxed);
+        self.cvec = Some(host);
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn cvec_host(&self) -> Option<&crate::cvec::CvecHost> {
+        self.cvec.as_ref()
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec_enabled(&self, on: bool) {
+        self.cvec_on.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn cvec_enabled(&self) -> bool {
+        #[cfg(feature = "cvec")]
+        { self.cvec.is_some() && self.cvec_on.load(std::sync::atomic::Ordering::Relaxed) }
+        #[cfg(not(feature = "cvec"))]
+        { false }
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn cvec_info(&self) -> Option<serde_json::Value> {
+        self.cvec.as_ref().map(|h| h.info_json(self.cvec_on.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    fn apply_cvec(&self, x: &mut [f32], il: usize, hc: usize) {
+        #[cfg(feature = "cvec")]
+        if let Some(cv) = &self.cvec && self.cvec_on.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::cvec::apply_cpu(x, cv, il, hc, 1, true);
+        }
+        #[cfg(not(feature = "cvec"))]
+        let _ = (x, il, hc);
+    }
+
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         let block = cpu_moe::affine_block_elems(t.ty).unwrap_or(256);
         if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
@@ -202,7 +243,10 @@ impl<'a> Model<'a> {
         for ts in tokens.chunks(chunk) {
             let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
-            for il in 0..self.cfg.n_layer { self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope); }
+            for il in 0..self.cfg.n_layer {
+                self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope);
+                for x in &mut xs { self.apply_cvec(x, il, 1); }
+            }
             st.pos += ts.len();
             st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
             last = xs.pop().unwrap();
@@ -354,6 +398,7 @@ impl<'a> Model<'a> {
                 let (h, inj) = self.hc_read_batch(&rs, &format!("blk.{il}.hc_ffn_"));
                 let ffn = self.ffn_layer_batch(il, &h);
                 for ((r, f), j) in rs.iter_mut().zip(&ffn).zip(&inj) { Self::hc_write(r, f, j); }
+                for r in &mut rs { self.apply_cvec(r, il, c.hc_n); }
             }
             st.pos += ts.len();
             st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
@@ -592,7 +637,19 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
+        let mut m = Model {
+            cfg,
+            w,
+            loras: Vec::new(),
+            draft_model,
+            ple,
+            fast_matvec,
+            lora_rt: HashMap::new(),
+            #[cfg(feature = "cvec")]
+            cvec: None,
+            #[cfg(feature = "cvec")]
+            cvec_on: std::sync::atomic::AtomicBool::new(false),
+        };
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -722,7 +779,10 @@ impl<'a> Model<'a> {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
-        for il in 0..self.cfg.n_layer { self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos); }
+        for il in 0..self.cfg.n_layer {
+            self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
+            self.apply_cvec(&mut x, il, 1);
+        }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
         (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
@@ -739,6 +799,7 @@ impl<'a> Model<'a> {
             let mk = c.mhc_layer_kinds.get(il).copied().unwrap_or(0);
             if mk == 0 {
                 self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
+                self.apply_cvec(&mut x, il, 1);
                 continue;
             }
             if mk & 1 != 0 {
@@ -764,6 +825,9 @@ impl<'a> Model<'a> {
                     for sc in 0..s { sum += r[sc * c.n_embd + i]; }
                     x[i] = sum * inv_s;
                 }
+                self.apply_cvec(&mut x, il, 1);
+            } else {
+                self.apply_cvec(&mut r, il, s);
             }
         }
         st.pos += 1;
@@ -850,6 +914,7 @@ impl<'a> Model<'a> {
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
             let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
             Self::hc_write(&mut r, &ffn, &inj);
+            self.apply_cvec(&mut r, il, c.hc_n);
         }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
@@ -2651,5 +2716,113 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_cpu_step_and_prefill_match_and_toggle() {
+        let dir = std::env::temp_dir().join(format!("strata_cpu_cvec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p = dir.join("qwen3.gguf");
+        let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, val: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(val); };
+        let mut kvs = Vec::new();
+        let mut arch_v = Vec::new(); w_s(&mut arch_v, "qwen3");
+        w_kv(&mut kvs, "general.architecture", 8, &arch_v);
+        w_kv(&mut kvs, "qwen3.block_count", 4, &2u32.to_le_bytes());
+        w_kv(&mut kvs, "qwen3.embedding_length", 4, &64u32.to_le_bytes());
+        w_kv(&mut kvs, "qwen3.feed_forward_length", 4, &64u32.to_le_bytes());
+        w_kv(&mut kvs, "qwen3.attention.head_count", 4, &1u32.to_le_bytes());
+        w_kv(&mut kvs, "qwen3.attention.head_count_kv", 4, &1u32.to_le_bytes());
+        w_kv(&mut kvs, "qwen3.attention.key_length", 4, &64u32.to_le_bytes());
+        w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut n_tensors = 0u64;
+        let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+            w_s(&mut hdr, name);
+            hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes());
+            hdr.extend((body.len() as u64).to_le_bytes());
+            let n: usize = dims.iter().product::<u64>() as usize;
+            for i in 0..n {
+                let v = if scale == 0.0 { 1.0f32 } else { ((i as f32 * 0.37).sin()) * scale };
+                body.extend(v.to_le_bytes());
+            }
+            while body.len() % 32 != 0 { body.push(0); }
+            n_tensors += 1;
+        };
+        add_t("token_embd.weight", &[64, 16], 0.1);
+        add_t("output_norm.weight", &[64], 0.0);
+        add_t("output.weight", &[64, 16], 0.1);
+        for il in 0..2 {
+            add_t(&format!("blk.{il}.attn_norm.weight"), &[64], 0.0);
+            add_t(&format!("blk.{il}.ffn_norm.weight"), &[64], 0.0);
+            add_t(&format!("blk.{il}.attn_q_norm.weight"), &[64], 0.0);
+            add_t(&format!("blk.{il}.attn_k_norm.weight"), &[64], 0.0);
+            add_t(&format!("blk.{il}.attn_q.weight"), &[64, 64], 0.05);
+            add_t(&format!("blk.{il}.attn_k.weight"), &[64, 64], 0.05);
+            add_t(&format!("blk.{il}.attn_v.weight"), &[64, 64], 0.05);
+            add_t(&format!("blk.{il}.attn_output.weight"), &[64, 64], 0.05);
+            add_t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64], 0.05);
+            add_t(&format!("blk.{il}.ffn_up.weight"), &[64, 64], 0.05);
+            add_t(&format!("blk.{il}.ffn_down.weight"), &[64, 64], 0.05);
+        }
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(n_tensors.to_le_bytes());
+        gg.extend(8u64.to_le_bytes());
+        gg.extend(kvs);
+        gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        gg.extend(body);
+        std::fs::write(&p, &gg).unwrap();
+
+        let g = Gguf::open(&p).unwrap();
+        let mut m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+
+        let mut st_base = State::new(&m.cfg);
+        let base_logits = m.prefill(&mut st_base, &[1, 2, 3], &mut |_| {});
+
+        let mut dir_v = vec![0.0f32; 2 * 64];
+        for i in 0..64 { dir_v[64 + i] = if i % 2 == 0 { 0.5 } else { -0.5 }; }
+        let host = crate::cvec::CvecHost {
+            dir: dir_v,
+            s: vec![0.0, 1.0],
+            steered: vec![false, true],
+            mode: crate::cvec::CvecMode::Add,
+            first: 1,
+            last: 1,
+            n_embd: 64,
+            default_on: true,
+            digest: 123,
+            summary: "add:1-1 (1 steered)".to_string(),
+        };
+        m.set_cvec(host);
+
+        let mut st_on_step = State::new(&m.cfg);
+        let mut on_step = Vec::new();
+        for &t in &[1u32, 2, 3] { on_step = m.step(&mut st_on_step, t); }
+
+        let mut st_on_pf = State::new(&m.cfg);
+        let on_pf = m.prefill(&mut st_on_pf, &[1, 2, 3], &mut |_| {});
+
+        let diff_step_pf = on_step.iter().zip(&on_pf).fold(0.0f32, |mx, (a, b)| mx.max((a - b).abs()));
+        assert!(diff_step_pf < 1e-5, "step vs prefill diff with cvec=on: {diff_step_pf}");
+
+        let diff_on_base = on_step.iter().zip(&base_logits).fold(0.0f32, |mx, (a, b)| mx.max((a - b).abs()));
+        assert!(diff_on_base > 1e-4, "cvec=on must change logits (diff={diff_on_base})");
+
+        m.set_cvec_enabled(false);
+        let mut st_off = State::new(&m.cfg);
+        let off_logits = m.prefill(&mut st_off, &[1, 2, 3], &mut |_| {});
+        assert_eq!(off_logits, base_logits, "cvec=off must match baseline exactly");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

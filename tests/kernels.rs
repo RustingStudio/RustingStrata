@@ -3617,3 +3617,95 @@ fn mxfp4_scale_exponents_match_cpu() {
         }
     }
 }
+
+#[cfg(feature = "cvec")]
+#[test]
+fn cvec_apply_matches_cpu_reference() {
+    use rusting_strata::cvec::{CvecHost, CvecMode, apply_cpu};
+    let n_layer = 3usize;
+    let make_host = |mode: CvecMode, n: usize| -> CvecHost {
+        let mut dir = vec![0.0f32; n_layer * n];
+        let mut s = vec![0.0f32; n_layer];
+        let mut steered = vec![false; n_layer];
+        for l in 1..n_layer {
+            let raw: Vec<f32> = xs(n).into_iter().enumerate().map(|(i, v)| v + (l as f32) * 0.1 * ((i % 3) as f32 - 1.0)).collect();
+            match mode {
+                CvecMode::Project => {
+                    let nrm = raw.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+                    for (dst, &v) in dir[l * n..(l + 1) * n].iter_mut().zip(&raw) {
+                        *dst = ((v as f64) / nrm) as f32;
+                    }
+                    s[l] = 0.75 * l as f32;
+                }
+                CvecMode::Add => {
+                    dir[l * n..(l + 1) * n].copy_from_slice(&raw);
+                    s[l] = 1.0;
+                }
+            }
+            steered[l] = true;
+        }
+        CvecHost {
+            dir,
+            s,
+            steered,
+            mode,
+            first: 1,
+            last: n_layer - 1,
+            n_embd: n,
+            default_on: true,
+            digest: 1,
+            summary: String::new(),
+        }
+    };
+
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        for (n, hc, nt) in [(2048usize, 1usize, 4usize), (300, 4, 3)] {
+            for mode in [CvecMode::Project, CvecMode::Add] {
+                let host = make_host(mode, n);
+                let d_dir = up(gpu, &host.dir);
+                let d_s = up(gpu, &host.s);
+                let layer = if mode == CvecMode::Project { 1 } else { 2 };
+                let init = xs(nt * hc * n);
+
+                // on_stride == 0: broadcast on[0] = 0 (exact no-op) and on[0] = 1.
+                for on_val in [0i32, 1] {
+                    let d_r = up(gpu, &init);
+                    let d_on = up(gpu, &[on_val]);
+                    gpu.cvec_apply(d_r.addr(), d_dir.addr(), d_s.addr(), d_on.addr(), mode as i32, layer as i32, n, hc, nt, 0).unwrap();
+                    let got = down::<f32>(gpu, &d_r);
+                    let mut want = init.clone();
+                    apply_cpu(&mut want, &host, layer, hc, nt, on_val != 0);
+                    if on_val == 0 {
+                        assert_eq!(got, want, "{bk} n={n} hc={hc} nt={nt} {mode:?} on=0 must be exact no-op");
+                    } else {
+                        let max_diff = got.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                        assert!(max_diff < 1e-5, "{bk} n={n} hc={hc} nt={nt} {mode:?} on=1: max diff {max_diff}");
+                    }
+                }
+
+                // on_stride == 1: per-row mask.
+                let mask: Vec<i32> = (0..nt).map(|t| i32::from(t % 2 == 0)).collect();
+                let d_r = up(gpu, &init);
+                let d_on = up(gpu, &mask);
+                gpu.cvec_apply(d_r.addr(), d_dir.addr(), d_s.addr(), d_on.addr(), mode as i32, layer as i32, n, hc, nt, 1).unwrap();
+                let got = down::<f32>(gpu, &d_r);
+                let row = hc * n;
+                let mut want = init.clone();
+                for t in 0..nt {
+                    apply_cpu(&mut want[t * row..(t + 1) * row], &host, layer, hc, 1, mask[t] != 0);
+                }
+                for t in 0..nt {
+                    let gs = &got[t * row..(t + 1) * row];
+                    let ws = &want[t * row..(t + 1) * row];
+                    if mask[t] == 0 {
+                        assert_eq!(gs, ws, "{bk} n={n} hc={hc} {mode:?} row {t} (off) must be unchanged");
+                    } else {
+                        let max_diff = gs.iter().zip(ws).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                        assert!(max_diff < 1e-5, "{bk} n={n} hc={hc} {mode:?} row {t} (on): max diff {max_diff}");
+                    }
+                }
+            }
+        }
+    }
+}

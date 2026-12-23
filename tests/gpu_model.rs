@@ -1645,3 +1645,175 @@ fn qwen4_dflash2_matches_greedy() {
         assert_eq!(&spec[..plain.len()], plain, "{bk}");
     }
 }
+
+/// `step_rows` across two slots with opposite `cvec` settings, then swapped on the next step (replaying the same
+/// graph key), on both a single device (`load_slots`) and a 2-part split (`load_split`, steered layer on part 1).
+#[cfg(feature = "cvec")]
+#[test]
+fn cvec_step_rows_opposite_slots_and_swap() {
+    use rusting_strata::cvec::{CvecHost, CvecMode};
+    let _gpu = common::gpu_lock();
+
+    let dir = std::env::temp_dir().join(format!("strata_cvec_swap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_2l.gguf");
+
+    let mut kvs = Vec::new();
+    let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+    let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+    let mut arch_v = Vec::new(); w_s(&mut arch_v, "qwen3");
+    w_kv(&mut kvs, "general.architecture", 8, &arch_v);
+    w_kv(&mut kvs, "qwen3.block_count", 4, &2u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.embedding_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.feed_forward_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.head_count", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.head_count_kv", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.key_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+
+    let mut hdr = Vec::new();
+    let mut body = Vec::new();
+    let mut n_tensors = 0u64;
+    let mut seed = 1usize;
+    let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+        w_s(&mut hdr, name);
+        hdr.extend((dims.len() as u32).to_le_bytes());
+        for &d in dims { hdr.extend(d.to_le_bytes()); }
+        hdr.extend(0u32.to_le_bytes());
+        hdr.extend((body.len() as u64).to_le_bytes());
+        let n: usize = dims.iter().product::<u64>() as usize;
+        for i in 0..n {
+            let v = if scale == 0.0 { 1.0f32 } else { (((seed * 29 + i * 13 + 3) % 89) as f32 - 44.0) * scale };
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        seed += 1;
+        while body.len() % 32 != 0 { body.push(0); }
+        n_tensors += 1;
+    };
+    add_t("token_embd.weight", &[64, 8], 0.02);
+    add_t("output_norm.weight", &[64], 0.0);
+    add_t("output.weight", &[64, 8], 0.02);
+    for il in 0..2 {
+        add_t(&format!("blk.{il}.attn_norm.weight"), &[64], 0.0);
+        add_t(&format!("blk.{il}.ffn_norm.weight"), &[64], 0.0);
+        add_t(&format!("blk.{il}.attn_q_norm.weight"), &[64], 0.0);
+        add_t(&format!("blk.{il}.attn_k_norm.weight"), &[64], 0.0);
+        add_t(&format!("blk.{il}.attn_q.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{il}.attn_k.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{il}.attn_v.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{il}.attn_output.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{il}.ffn_up.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{il}.ffn_down.weight"), &[64, 64], 0.01);
+    }
+    let mut gg = Vec::new();
+    gg.extend(b"GGUF");
+    gg.extend(3u32.to_le_bytes());
+    gg.extend(n_tensors.to_le_bytes());
+    gg.extend(8u64.to_le_bytes());
+    gg.extend(kvs);
+    gg.extend(hdr);
+    while gg.len() % 32 != 0 { gg.push(0); }
+    gg.extend(body);
+    std::fs::write(&path, &gg).unwrap();
+
+    let g = Gguf::open(&path).unwrap();
+    let mut m = Model::load(&g).unwrap();
+    let mut dir_v = vec![0.0f32; 2 * 64];
+    for i in 0..64 { dir_v[64 + i] = if i % 2 == 0 { 2.0 } else { -2.0 }; }
+    let host = CvecHost {
+        dir: dir_v,
+        s: vec![0.0, 1.0],
+        steered: vec![false, true],
+        mode: CvecMode::Add,
+        first: 1,
+        last: 1,
+        n_embd: 64,
+        default_on: true,
+        digest: 42,
+        summary: "add:1-1 (1 steered)".to_string(),
+    };
+    m.set_cvec(host.clone());
+
+    let schedule: [(u32, (bool, bool)); 3] = [
+        (1, (true, false)),
+        (2, (false, true)),
+        (3, (true, false)),
+    ];
+    let mut st0 = State::new(&m.cfg);
+    let mut st1 = State::new(&m.cfg);
+    let mut cpu_ref = Vec::with_capacity(schedule.len());
+    for (step_idx, &(tok, (s0_on, s1_on))) in schedule.iter().enumerate() {
+        m.set_cvec_enabled(s0_on);
+        let l0 = m.step(&mut st0, tok);
+        m.set_cvec_enabled(s1_on);
+        let l1 = m.step(&mut st1, tok);
+        let slot_gap = max_diff(&l0, &l1);
+        assert!(slot_gap > 0.1, "CPU step {step_idx}: slots must differ (gap={slot_gap})");
+        cpu_ref.push([l0, l1]);
+    }
+
+    let run_and_check = |label: &str, gm: &mut GpuModel| {
+        gm.set_cvec(&host).unwrap();
+        // Capture single-slot GPU baselines for each slot's exact toggle schedule.
+        let mut gpu_ref = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+        for s in 0..2 {
+            gm.use_slot(0);
+            gm.reset().unwrap();
+            for (step_idx, &(tok, pair)) in schedule.iter().enumerate() {
+                let on = if s == 0 { pair.0 } else { pair.1 };
+                gm.set_slot_cvec(0, on).unwrap();
+                gpu_ref[step_idx][s] = gm.step(tok).unwrap();
+            }
+        }
+        // Reset both slots and run batched `step_rows` with opposite settings, swapping on subsequent steps.
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        gm.use_slot(1);
+        gm.reset().unwrap();
+        for (step_idx, &(tok, (s0_on, s1_on))) in schedule.iter().enumerate() {
+            gm.set_slot_cvec(0, s0_on).unwrap();
+            gm.set_slot_cvec(1, s1_on).unwrap();
+            let out = gm.step_rows(&[(0, tok, true), (1, tok, true)]).unwrap();
+            assert_eq!(out.len(), 2, "{label} step {step_idx}");
+            let (mut cpu_d, mut gpu_d) = ([0.0f32; 2], [0.0f32; 2]);
+            for s in 0..2 {
+                let want_tok = ops::argmax(&cpu_ref[step_idx][s]);
+                assert_eq!(out[s].0 as usize, want_tok, "{label} step {step_idx} slot {s} argmax");
+                cpu_d[s] = max_diff(&out[s].1, &cpu_ref[step_idx][s]);
+                gpu_d[s] = max_diff(&out[s].1, &gpu_ref[step_idx][s]);
+                assert!(gpu_d[s] < 1e-4, "{label} step {step_idx} slot {s}: vs single GPU max_diff={}", gpu_d[s]);
+                assert!(cpu_d[s] < 1e-2, "{label} step {step_idx} slot {s}: vs CPU max_diff={}", cpu_d[s]);
+            }
+            let slot_gap = max_diff(&out[0].1, &out[1].1);
+            assert!(slot_gap > 0.1, "{label} step {step_idx}: slots must differ (gap={slot_gap})");
+            eprintln!(
+                "{label} step {step_idx} ({s0_on}/{s1_on}): tok=({}, {}) vs_gpu=({:.2e}, {:.2e}) vs_cpu=({:.2e}, {:.2e}) slot_gap={slot_gap:.3}",
+                out[0].0, out[1].0, gpu_d[0], gpu_d[1], cpu_d[0], cpu_d[1]
+            );
+        }
+    };
+
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load_slots(&m, gpu, 64, 0, 0, 2).unwrap();
+        run_and_check(&format!("{bk} 1-part"), &mut gm);
+        drop(gm);
+
+        let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
+            Some(match bk {
+                "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?),
+                "vulkan" => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?),
+                "hip" => Box::new(rusting_strata::hip::Gpu::new(0).ok()?),
+                _ => return None,
+            })
+        };
+        if let (Some(g0), Some(g1)) = (open(), open()) {
+            let mut sp = GpuModel::load_split(&m, vec![g0, g1], 64, 0, 0, 0, 2).unwrap();
+            assert_eq!(sp.part_layers(), vec![1, 1], "{bk}: expected 1 layer per part");
+            run_and_check(&format!("{bk} 2-part"), &mut sp);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
