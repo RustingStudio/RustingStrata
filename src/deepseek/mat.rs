@@ -11,6 +11,7 @@ use std::sync::{LazyLock, Mutex};
 pub(crate) mod dev {
     mod prefill_chain { include!("prefill_chain.rs"); }
     mod moves { include!("moves.rs"); }
+    pub(in crate::deepseek) mod resident { include!("resident.rs"); }
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
