@@ -14,6 +14,11 @@ pub(super) const CTX: usize = 2048;
 /// The largest context the caches grow to, the old path's `NemoSparse` ceiling.
 pub(super) const KV_MAX: usize = 32768;
 
+/// Sparse-attention attribution (`STRATA_NEMO_PROF_ATTN`): run time of the selection scoring and of the
+/// gather-attend, each drained right after its enqueue.
+pub(super) static SELECT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static ATTEND_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A stream block's weights: read (3), write (3), mix (3 x 3, row-major), as one buffer.
 pub(super) struct DevHc(pub(super) Buf);
 
@@ -226,11 +231,14 @@ impl NemoDev {
                 let (scores, ids) = (Self::a(self.sel_scores.as_ref()?), Self::a(self.sel_ids.as_ref()?));
                 let wscale = 1.0 / ((id * ih) as f32).sqrt();
                 let bq = (16 * 1024 * 1024 / (p0 + nt)).min(1024);
+                let prof = std::env::var_os("STRATA_NEMO_PROF_ATTN").is_some();
                 let mut start = 0;
                 while start < nt {
                     let (len, base) = (bq.min(nt - start), p0 + start);
                     b.nemo_select(Self::a(&self.iq) + (start * ih * id * 4) as u64, Self::a(&self.iw) + (start * ih * 4) as u64, Self::a(&kv.ic), scores, ids, len, base + len, wscale).ok()?;
+                    if prof { let t = std::time::Instant::now(); self.drain(d)?; SELECT_NS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed); }
                     b.nemo_attend(Self::a(&self.q) + (start * nh * hd * 4) as u64, Self::a(&kv.kc), Self::a(&kv.vc), ids, Self::a(&self.att) + (start * nh * hd * 4) as u64, base, len, nh, scale).ok()?;
+                    if prof { let t = std::time::Instant::now(); self.drain(d)?; ATTEND_NS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed); }
                     start += len;
                 }
             } else {
@@ -246,6 +254,18 @@ impl NemoDev {
     pub fn route_read_chunk(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
         let Some(DevFfn { route: Some((w, norm)), .. }) = &self.layers[il].ffn else { return Some(()) };
         be(d).nemo_read(Self::a(&self.xs), Self::a(w), Self::a(norm), Self::a(&self.fin) + 4 * (nt * self.n) as u64, self.n, nt, eps).ok()
+    }
+
+    /// The FFN's block input of layer `il` for a chunk into the first half of `fin`, queued without a readback.
+    pub fn ffn_read_chunk(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        be(d).nemo_read(Self::a(&self.xs), f.hc.read(), Self::a(&f.norm), Self::a(&self.fin), self.n, nt, eps).ok()
+    }
+
+    /// Sync the stream with a minimal readback: everything queued before it has run. Attribution only — the fused
+    /// projection's readback would otherwise include the drain of the attention, recurrent and read ops.
+    pub fn drain(&self, d: &Dev) -> Option<()> {
+        be(d).get::<f32>(&self.fin, 0, 4).ok().map(|_| ())
     }
 
     /// The FFN's block input and router input of layer `il` for a chunk, read back in one trip.

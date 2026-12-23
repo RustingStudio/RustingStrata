@@ -128,6 +128,12 @@ pub(crate) mod dev {
 
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`).
     pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf }
+    /// Local patch (NemoChonk): a fixed region of expert slots on GPU 0 outside the LRU cache (`STRATA_NEMO_HOTBUF`).
+    /// Experts placed here are `pin`ned: lookups find them, the cache never evicts them and a chunk does not
+    /// re-upload them. `counts` holds the use counts the swaps go by, keyed like `ex`.
+    pub struct HotPool { buf: std::sync::Arc<SlabBuf>, slot: usize, up: usize, dn_off: usize, owner: Vec<Option<(usize, usize)>>, counts: std::collections::HashMap<usize, f32> }
+    /// One expert offered to the hot pool: its two matrices as `admit` takes them, and this chunk's use count.
+    pub struct HotOffer<'a> { pub m: [(&'a [u8], GgmlType, usize, usize, f32); 2], pub count: f32 }
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
@@ -163,6 +169,9 @@ pub(crate) mod dev {
         seen: std::collections::HashMap<usize, f32>,
         /// Entries that are views of slots someone else owns (`pin`): never evicted or released here.
         pinned: std::collections::HashSet<usize>,
+        /// Local patch (NemoChonk): the hot expert pool and whether its allocation was already tried.
+        hot: Option<HotPool>,
+        hot_tried: bool,
     }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
@@ -1691,14 +1700,75 @@ pub(crate) mod dev {
             self.pinned.insert(k);
         }
         /// Drop the `pin` of the matrix at `data`.
-        pub fn unpin(&mut self, data: &[u8]) {
-            let k = data.as_ptr() as usize;
+        pub fn unpin(&mut self, data: &[u8]) { self.unpin_at(data.as_ptr() as usize) }
+        fn unpin_at(&mut self, k: usize) {
             if !self.pinned.remove(&k) { return; }
             self.placed_lru = None;
             let p = self.ex.remove(&k).unwrap();
             let (i, ..) = self.exs.swap_remove(p);
             if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
             { let Part { ts, free_ts, .. } = &mut self.parts[gpu_of(i)]; give_ts(ts, free_ts, (i & (1 << SHIFT) - 1) as usize) }
+        }
+        /// Local patch (NemoChonk): place the offered experts (hottest first) into the hot pool of `mib` MiB on GPU 0.
+        /// Free slots take them; a full pool swaps the least used slot when the offer's count leads it by more than
+        /// one. Returns how many were placed; the caller finds them in `ex` and points their matrices at the slots.
+        /// An allocation that does not fit turns the pool off for the rest of the run.
+        pub fn hot_offer(&mut self, mib: usize, offers: &[HotOffer<'_>]) -> usize {
+            const KEEP: f32 = 0.9;
+            const SWAPS: usize = 4;
+            if self.hot.is_none() {
+                if self.hot_tried { return 0; }
+                self.hot_tried = true;
+                let Some(o) = offers.first() else { return 0 };
+                let (up, dn_off) = (o.m[0].0.len(), o.m[0].0.len().next_multiple_of(64));
+                let slot = (dn_off + o.m[1].0.len()).next_multiple_of(64);
+                let t = std::time::Instant::now();
+                let Some(buf) = self.alloc_room(mib << 20, 0, max_margin()) else {
+                    eprintln!("deepseek: hot pool of {mib} MiB does not fit; leaving it off");
+                    return 0;
+                };
+                if std::env::var_os("STRATA_DS_PROF").is_some() {
+                    eprintln!("deepseek: hot pool of {mib} MiB ({}) allocated in {:.0} ms", buf.len() / slot, t.elapsed().as_secs_f64() * 1e3);
+                }
+                let n = buf.len() / slot;
+                self.hot = Some(HotPool { buf, slot, up, dn_off, owner: vec![None; n], counts: Default::default() });
+            }
+            let mut pool = self.hot.take().unwrap();
+            let (up, dn_off, slot) = (pool.up, pool.dn_off, pool.slot);
+            let (mut placed, mut swaps) = (0, 0);
+            for o in offers {
+                if o.m[0].0.len() != up || dn_off + o.m[1].0.len() > slot { continue; }
+                let (k, kd) = (o.m[0].0.as_ptr() as usize, o.m[1].0.as_ptr() as usize);
+                // Every expert is offered once per chunk by its own layer, so the decay lands once per chunk.
+                let c = pool.counts.get(&k).copied().unwrap_or(0.0) * KEEP + o.count;
+                pool.counts.insert(k, c);
+                if self.ex.contains_key(&k) { continue; }
+                let sl = match pool.owner.iter().position(|o| o.is_none()) {
+                    Some(s) => s,
+                    None => {
+                        if swaps >= SWAPS { continue; }
+                        let Some((s, _)) = pool.owner.iter().enumerate()
+                            .filter_map(|(s, o)| o.map(|o| (s, o.0)))
+                            .min_by(|x, y| pool.counts.get(&x.1).copied().unwrap_or(0.0).total_cmp(&pool.counts.get(&y.1).copied().unwrap_or(0.0)))
+                            .filter(|&(_, vk)| c > pool.counts.get(&vk).copied().unwrap_or(0.0) * 1.1 + 1.0)
+                        else { continue; };
+                        swaps += 1;
+                        let (oup, odn) = pool.owner[s].take().unwrap();
+                        self.unpin_at(oup);
+                        self.unpin_at(odn);
+                        s
+                    },
+                };
+                let (at, be) = (pool.buf.addr() + (sl * slot) as u64, &self.parts[0].be);
+                if be.htod(o.m[0].0, &Buf::new(at, up, ()), 0).is_err() { continue; }
+                if be.htod(o.m[1].0, &Buf::new(at + dn_off as u64, o.m[1].0.len(), ()), 0).is_err() { continue; }
+                self.pin(o.m[0].0, o.m[0].1, o.m[0].2, o.m[0].3, o.m[0].4, at);
+                self.pin(o.m[1].0, o.m[1].1, o.m[1].2, o.m[1].3, o.m[1].4, at + dn_off as u64);
+                pool.owner[sl] = Some((k, kd));
+                placed += 1;
+            }
+            self.hot = Some(pool);
+            placed
         }
         pub fn gemv(&self, i: u32, x: &[f32], y: &mut [f32], staged: Option<(&[u8], GgmlType, usize, usize, f32)>) {
             let p = &self.parts[if i == STAGED { 0 } else { gpu_of(i) }];
@@ -2422,6 +2492,52 @@ pub(crate) mod dev {
             drop(owned);
             let shared = v.split_off(nt * (ne + nl));
             let latent = v.split_off(nt * ne);
+            Some((v, latent, shared))
+        }
+        /// Like `nemo_moe_chunk_in`, but the router input and the block input are already on the device at `xr` and
+        /// `xc`; only the logits, the latent and the shared expert's rows come back. None unless the four matrices
+        /// are in VRAM on the first GPU or the shape is empty.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_moe_chunk_in_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64, nt: usize, lim: f32) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let t0 = std::time::Instant::now();
+            let p = self.parts.first()?;
+            let all = [*gate, *lat, *up_sh, *down_sh];
+            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (ne, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
+            if nt == 0 || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu { return None; }
+            // Scratch floats: the up rows, then the logits, latent and shared down rows (contiguous outputs).
+            let sizes = [nt * nu, nt * ne, nt * nl, nt * nd];
+            let total: usize = sizes.iter().sum();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let at = |i: usize| base + 4 * sizes[..i].iter().sum::<usize>() as u64;
+            let (act, lg, la, sh) = (at(0), at(1), at(2), at(3));
+            let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            if nt <= 4 {
+                p.be.gemvn(&ts[0], xr, gate.cols, lg, ne, nt).ok()?;
+                p.be.gemvn(&ts[1], xr, lat.cols, la, nl, nt).ok()?;
+                p.be.gemvn(&ts[2], xc, up_sh.cols, act, nu, nt).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+                p.be.gemvn(&ts[3], act, nu, sh, nd, nt).ok()?;
+            } else {
+                p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0).ok()?;
+                p.be.gemm_dense(&ts[1], nt, xr, lat.cols, la, nl, 0).ok()?;
+                p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, act, nu, 0).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+                p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, 0).ok()?;
+            }
+            let t1 = std::time::Instant::now();
+            trip();
+            let t2 = std::time::Instant::now();
+            let mut v = p.be.get(sc.as_ref()?, (lg - base) as usize / 4, nt * (ne + nl + nd)).ok()?;
+            drop(owned);
+            let shared = v.split_off(nt * (ne + nl));
+            let latent = v.split_off(nt * ne);
+            let t3 = std::time::Instant::now();
+            MOE_IN_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            MOE_IN_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            MOE_IN_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             Some((v, latent, shared))
         }
         /// One token through a NemoChonk recurrent layer in one round trip: `nemo_gdp_dev` on the host slice `x`, read back.
@@ -3187,6 +3303,8 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 /// Expert cache lookups since the last PROF print: [hit, miss].
 /// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// `nemo_moe_chunk_in_dev` phases: enqueue (GEMMs), trip (drains everything queued before it), readback.
+pub static MOE_IN_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
