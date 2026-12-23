@@ -16,7 +16,7 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
 | `update` | Replaces the binary with the newest release. `update --check` only checks. |
-| `info`, `check`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
+| `info`, `check`, `tokenize`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
 
 A failed command prints one `error: ...` line and exits with status 1. Colours go only to a terminal. `NO_COLOR=1`
 turns them off.
@@ -24,6 +24,29 @@ turns them off.
 `serve` adds each answered chat to `usage.json` next to the default models folder
 (`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
 updating the totals. To reset `stats`, stop the servers and delete only `usage.json`.
+
+### Developer tools: `tokenize` and `score`
+
+`tokenize` encodes text with the model's GGUF tokenizer and prints `{"tokens": [...]}`:
+
+```bash
+rustingstrata tokenize --model model.gguf --input "Hello, world!"
+printf '<|im_start|>user\nhi<|im_end|>\n' | rustingstrata tokenize --model model.gguf --input - --parse-special
+```
+
+`score` teacher-forces `{"prompt": [ids], "continuation": [ids]}` (`--input -` reads stdin) and prints `{"argmax": [...], "top5": [[id, logprob], ...]}` for each continuation position.
+
+With `--full-logits PATH`, `score` also streams the raw unnormalized logits incrementally to `PATH`:
+
+- **Format**: raw IEEE-754 `f32` little-endian (`<f4`), no header.
+- **Dimensions**: `[n_positions, vocab]`, row-major, total size `n_positions * vocab * 4` bytes where `n_positions = continuation.len()`.
+- **Position order**: `0..continuation.len()` — row `i` is the next-token distribution predicting `continuation[i]` (after `prompt` for `i = 0`, and after `prompt + continuation[..i]` for `i > 0`).
+- **Vocabulary order**: `0..vocab`, matching the model's GGUF token IDs.
+
+```bash
+rustingstrata score --model model.gguf --input prompt.json --full-logits logits.bin
+python3 -c 'import numpy as np; x = np.fromfile("logits.bin", dtype="<f4").reshape(n_pos, vocab)'
+```
 
 ## Terminal
 

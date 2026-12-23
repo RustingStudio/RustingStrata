@@ -2248,13 +2248,29 @@ enum Cmd {
         #[arg(long)]
         model: PathBuf,
     },
+    /// Encode text with the model's native GGUF tokenizer and print JSON `{"tokens": [...]}`.
+    Tokenize {
+        #[arg(long)]
+        model: PathBuf,
+        /// Input text ("-" reads stdin).
+        #[arg(long)]
+        input: String,
+        /// Prepend the model's BOS token when the vocabulary requests one (added special tokens such as `<|im_start|>` are always parsed).
+        #[arg(long)]
+        parse_special: bool,
+    },
     /// Teacher-force token ids; print argmax and top-5 logprobs for each continuation position.
     /// Input JSON: {"prompt": [ids], "continuation": [ids]} ("-" reads stdin).
+    /// With --full-logits PATH, writes raw FP32 little-endian logits [n_positions, vocab] row-major
+    /// in continuation position order (0..continuation.len()) and GGUF vocabulary order (0..vocab).
     Score {
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
         input: String,
+        /// Optional path to write full raw FP32 little-endian logits ([n_positions, vocab], row-major).
+        #[arg(long)]
+        full_logits: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -2879,7 +2895,8 @@ fn start() -> anyhow::Result<()> {
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some((_, sm)) = m.subcommand() && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
+    if let Some((_, sm)) = m.subcommand() && sm.ids().any(|id| id == "device")
+        && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
         DEVICE_GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Read by `Gguf::open`, which every command calls before it looks at its engine flags.
@@ -2973,21 +2990,41 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             for (ty, n) in hist { println!("{n:5} {ty}"); }
         }
-        Cmd::Score { model, input, mut engine } => {
+        Cmd::Tokenize { model, input, parse_special } => {
             let text = if input == "-" {
                 let mut s = String::new();
-                std::io::stdin().read_to_string(&mut s)?;
+                std::io::stdin().read_to_string(&mut s).context("reading stdin for tokenize --input")?;
                 s
             } else {
-                std::fs::read_to_string(&input)?
+                input
             };
-            let v: serde_json::Value = serde_json::from_str(&text)?;
+            let g = Gguf::open(&model)?;
+            let tok = Tokenizer::from_gguf(&g)?;
+            let ids = tok.encode_special(&text, parse_special)?;
+            println!("{}", serde_json::json!({"tokens": ids}));
+        }
+        Cmd::Score { model, input, full_logits, mut engine } => {
+            let text = if input == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s).context("reading stdin for score --input")?;
+                s
+            } else {
+                std::fs::read_to_string(&input).with_context(|| format!("reading score --input {input}"))?
+            };
+            let v: serde_json::Value = serde_json::from_str(&text).context("parsing score --input JSON")?;
             let ids = |k: &str| -> anyhow::Result<Vec<u32>> {
                 v[k].as_array().with_context(|| format!("missing {k}"))?
                     .iter().map(|x| x.as_u64().and_then(|x| u32::try_from(x).ok()).context("bad id")).collect()
             };
             let (prompt, cont) = (ids("prompt")?, ids("continuation")?);
             anyhow::ensure!(!prompt.is_empty() && !cont.is_empty(), "empty prompt or continuation");
+            let mut logit_out = match &full_logits {
+                Some(p) => Some(std::io::BufWriter::new(
+                    std::fs::File::create(p).with_context(|| format!("creating --full-logits {}", p.display()))?,
+                )),
+                None => None,
+            };
+            let mut expected_vocab: Option<usize> = None;
             let g = engine.open_model(&model)?;
             // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
@@ -3000,10 +3037,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut logits = m.prefill(&prompt);
                 for i in 0..cont.len() {
                     if i > 0 { logits = m.step(cont[i - 1]); }
-                    let lse = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-                    let lse = lse + logits.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
-                    argmax.push(ops::argmax(&logits));
-                    top5.push(ops::top_k(&logits, 5).into_iter().map(|j| (j, logits[j] - lse)).collect::<Vec<_>>());
+                    record_score_position(
+                        &logits, &mut expected_vocab, &mut argmax, &mut top5,
+                        logit_out.as_mut(), full_logits.as_deref(),
+                    )?;
+                }
+                if let Some(w) = &mut logit_out {
+                    w.flush().with_context(|| format!("flushing --full-logits {}", full_logits.as_ref().unwrap().display()))?;
                 }
                 println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
                 return Ok(());
@@ -3031,10 +3071,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut logits = r.prefill(&prompt)?;
             for i in prompt.len() - 1..feed.len() {
                 if i >= prompt.len() { logits = r.step(feed[i])?; }
-                let lse = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-                let lse = lse + logits.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
-                argmax.push(ops::argmax(&logits));
-                top5.push(ops::top_k(&logits, 5).into_iter().map(|j| (j, logits[j] - lse)).collect::<Vec<_>>());
+                record_score_position(
+                    &logits, &mut expected_vocab, &mut argmax, &mut top5,
+                    logit_out.as_mut(), full_logits.as_deref(),
+                )?;
+            }
+            if let Some(w) = &mut logit_out {
+                w.flush().with_context(|| format!("flushing --full-logits {}", full_logits.as_ref().unwrap().display()))?;
             }
             r.finish()?;
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
@@ -9736,5 +9779,122 @@ mod reply_cache_tests {
         assert_eq!(think_close_str(true, "hello\n"), "</think>\n\n");
         assert!(!Template::Qwen4 { effort: None }.think_close_newlines());
         assert!(Template::Xml.think_close_newlines());
+    }
+}
+
+fn write_logits_f32_le(w: &mut impl Write, logits: &[f32]) -> std::io::Result<()> {
+    for &v in logits { w.write_all(&v.to_le_bytes())?; }
+    Ok(())
+}
+
+fn record_score_position(
+    logits: &[f32],
+    expected_vocab: &mut Option<usize>,
+    argmax: &mut Vec<usize>,
+    top5: &mut Vec<Vec<(usize, f32)>>,
+    logit_out: Option<&mut impl Write>,
+    full_logits_path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!logits.is_empty(), "score received an empty logit vector");
+    if let Some(w) = logit_out {
+        match *expected_vocab {
+            Some(v) => anyhow::ensure!(logits.len() == v, "inconsistent logit width: expected {v}, got {}", logits.len()),
+            None => *expected_vocab = Some(logits.len()),
+        }
+        write_logits_f32_le(w, logits).with_context(|| match full_logits_path {
+            Some(p) => format!("writing --full-logits {}", p.display()),
+            None => "writing --full-logits".to_string(),
+        })?;
+    }
+    let lse = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let lse = lse + logits.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
+    argmax.push(ops::argmax(logits));
+    top5.push(ops::top_k(logits, 5).into_iter().map(|j| (j, logits[j] - lse)).collect());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tokenize_score_tests {
+    use super::{record_score_position, write_logits_f32_le, Cli, Cmd};
+    use clap::Parser;
+    use rusting_strata::ops;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tokenize_cli_parses_with_and_without_parse_special() {
+        let cli = Cli::try_parse_from(["rs", "tokenize", "--model", "m.gguf", "--input", "hello"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Tokenize { model, input, parse_special }) => {
+                assert_eq!(model, PathBuf::from("m.gguf"));
+                assert_eq!(input, "hello");
+                assert!(!parse_special);
+            }
+            _ => panic!("expected Tokenize"),
+        }
+        let cli = Cli::try_parse_from(["rs", "tokenize", "--model", "m.gguf", "--input", "-", "--parse-special"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Tokenize { model, input, parse_special }) => {
+                assert_eq!(model, PathBuf::from("m.gguf"));
+                assert_eq!(input, "-");
+                assert!(parse_special);
+            }
+            _ => panic!("expected Tokenize"),
+        }
+    }
+
+    #[test]
+    fn score_cli_parses_optional_full_logits() {
+        let cli = Cli::try_parse_from(["rs", "score", "--model", "m.gguf", "--input", "in.json"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Score { full_logits, .. }) => assert!(full_logits.is_none()),
+            _ => panic!("expected Score"),
+        }
+        let cli = Cli::try_parse_from([
+            "rs", "score", "--model", "m.gguf", "--input", "-", "--full-logits", "logits.bin",
+        ]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Score { full_logits, .. }) => assert_eq!(full_logits, Some(PathBuf::from("logits.bin"))),
+            _ => panic!("expected Score"),
+        }
+    }
+
+    #[test]
+    fn write_logits_f32_le_encodes_little_endian_rows() {
+        let row0 = [0.0f32, -1.5, 3.25];
+        let row1 = [f32::from_bits(0x3f800000), -0.0f32, 42.0];
+        let mut buf = Vec::new();
+        write_logits_f32_le(&mut buf, &row0).unwrap();
+        write_logits_f32_le(&mut buf, &row1).unwrap();
+        assert_eq!(buf.len(), 6 * 4);
+        let decoded: Vec<f32> = buf.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        for (got, want) in decoded.iter().zip(row0.iter().chain(&row1)) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+
+    #[test]
+    fn record_score_position_matches_json_stats_and_checks_width() {
+        let rows = [
+            vec![0.5f32, -2.0, 3.0, 1.25, -0.5, 2.5, 0.0],
+            vec![-1.0f32, 4.5, 0.25, 2.0, 1.0, -3.0, 3.5],
+        ];
+        let mut expected_vocab = None;
+        let (mut argmax, mut top5) = (Vec::new(), Vec::new());
+        let mut buf = Vec::new();
+        for row in &rows {
+            record_score_position(row, &mut expected_vocab, &mut argmax, &mut top5, Some(&mut buf), None).unwrap();
+        }
+        assert_eq!(expected_vocab, Some(7));
+        assert_eq!(buf.len(), rows.len() * 7 * 4);
+        for (pos, row_bytes) in buf.chunks_exact(7 * 4).enumerate() {
+            let decoded: Vec<f32> = row_bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let lse = decoded.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            let lse = lse + decoded.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
+            assert_eq!(ops::argmax(&decoded), argmax[pos]);
+            let expected_top5: Vec<(usize, f32)> = ops::top_k(&decoded, 5).into_iter().map(|j| (j, decoded[j] - lse)).collect();
+            assert_eq!(expected_top5, top5[pos]);
+        }
+        let err = record_score_position(&[1.0, 2.0], &mut expected_vocab, &mut argmax, &mut top5, Some(&mut buf), None).unwrap_err();
+        assert!(err.to_string().contains("inconsistent logit width"));
     }
 }
