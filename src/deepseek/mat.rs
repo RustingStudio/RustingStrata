@@ -10,6 +10,7 @@ use std::sync::{LazyLock, Mutex};
 /// the weights fill them in order and the expert budget is divided in proportion to free VRAM.
 pub(crate) mod dev {
     mod prefill_chain { include!("prefill_chain.rs"); }
+    pub(in crate::deepseek) mod resident { include!("resident.rs"); }
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;

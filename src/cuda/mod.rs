@@ -1029,6 +1029,8 @@ impl Gpu {
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
         let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
+        let hc = chain && std::env::var("STRATA_DS_PREFILL_RESIDENT").as_deref() == Ok("1");
+        let src = if hc { format!("{src}\n{}", include_str!("ds_hc.cu")) } else { src };
         let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
@@ -1081,6 +1083,9 @@ impl Gpu {
         for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
         if chain {
             fns.insert("ds_transpose".to_string(), module.load_function("ds_transpose").context("kernel ds_transpose")?);
+        }
+        if hc {
+            for k in DS_HC { fns.insert(k.to_string(), module.load_function(k).with_context(|| format!("kernel {k}"))?); }
         }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
@@ -1560,6 +1565,23 @@ pub(crate) fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (
 }
 
 impl Gpu {
+    /// `mla_attn` of a prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
+    fn mla_tc(nt: usize, nh: usize, hd: usize, vd: usize, qp: u64) -> bool {
+        (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none()
+    }
+
+    /// The splits of an `mla_attn` with `hb` heads a block, and the buffer of their partial rows.
+    fn mla_split(&self, nt: usize, nh: usize, hb: usize, vd: usize, nmax: usize) -> anyhow::Result<(usize, u64)> {
+        // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
+        let blocks = nt * nh / hb;
+        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
+        // Every split writes its whole partial row, so the reused buffer needs no clearing.
+        let mut part = self.mla_part.lock().unwrap();
+        let need = nt * nh * nsp * (vd + 2) * 4;
+        if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
+        Ok((nsp, if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 }))
+    }
+
     /// `ink_attn_pick` for this device (`STRATA_DS_ATTN_OLD=1` keeps the scalar kernel for a measurement window; the
     /// flags are cached in `flags` at `Gpu` creation).
     pub(crate) fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
@@ -1757,6 +1779,13 @@ impl DeviceTimer for CudaTimer {
         unsafe { f(&mut ms, self.start.cu_event(), self.end.cu_event()) }.result()?;
         Ok(std::time::Duration::from_secs_f64(f64::from(ms).max(0.0) / 1000.0))
     }
+}
+
+/// The kernels of `ds_hc.cu`, compiled with `STRATA_DS_PREFILL_CHAIN=1` and `STRATA_DS_PREFILL_RESIDENT=1`.
+const DS_HC: [&str; 3] = ["ds_hc_collapse", "ds_hc_rms", "ds_hc_post"];
+fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(rows > 0 && n > 0 && rows <= (i32::MAX as usize / 4) / n, "ds_hc: {rows} rows of {n}");
+    Ok(())
 }
 
 impl Backend for Gpu {
@@ -2504,6 +2533,26 @@ impl Backend for Gpu {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
     }
+    fn ds_hc(&self) -> bool { DS_HC.iter().all(|k| self.fns.contains_key(*k)) }
+    fn ds_hc_collapse(&self, xs: u64, c: u64, y: u64, rows: usize, n: usize) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        launch!(self, "ds_hc_collapse", Self::grid(rows * n), xs, c, y, rows as i32, n as i32);
+        Ok(())
+    }
+    fn ds_hc_rms(&self, x: u64, w: u64, y: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        // A warp a row, four warps a block.
+        launch!(self, "ds_hc_rms", cfg((rows.div_ceil(4) as u32, 1), 128, 0), x, w, y, rows as i32, n as i32, eps);
+        Ok(())
+    }
+    fn ds_hc_post(&self, xs: u64, f: u64, c: u64, rows: usize, n: usize) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        launch!(self, "ds_hc_post", Self::grid(rows * n), xs, f, c, rows as i32, n as i32);
+        Ok(())
+    }
+    fn mla_reserve(&self, nt: usize, nh: usize, hd: usize, vd: usize, nmax: usize) -> anyhow::Result<()> {
+        self.mla_split(nt, nh, if Self::mla_tc(nt, nh, hd, vd, 0) { 32 } else { 4 }, vd, nmax).map(|_| ())
+    }
     fn ds_prefill_chain(&self) -> bool { self.fns.contains_key("ds_transpose") }
     fn ds_transpose(&self, x: u64, y: u64, outer: usize, inner: usize, width: usize) -> anyhow::Result<()> {
         let n = outer.checked_mul(inner).and_then(|x| x.checked_mul(width)).unwrap_or(0);
@@ -2789,20 +2838,12 @@ impl Backend for Gpu {
     }
 
     fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
-        // A prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
-        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none();
+        let tc = Self::mla_tc(nt, nh, hd, vd, qp);
         anyhow::ensure!(tc || (qp == 0 && qsc == 1.0), "mla_attn: split or scaled queries need the tensor-core kernel");
         let hb = if tc { 32 } else { 4 };
         let smem = if tc { 4 * 32 * (hd + 8) + 4 * (32 * 33 + 32 * 20 + 64) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem as usize, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
-        // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
-        let blocks = nt * nh / hb;
-        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
-        // Every split writes its whole partial row, so the reused buffer needs no clearing.
-        let mut part = self.mla_part.lock().unwrap();
-        let need = nt * nh * nsp * (vd + 2) * 4;
-        if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
-        let pa = if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 };
+        let (nsp, pa) = self.mla_split(nt, nh, hb, vd, nmax)?;
         let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
         if tc {
             launch!(self, "mla_attn_tc", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
@@ -3407,6 +3448,18 @@ mod tests {
     fn nvrtc_compiles_trivial_kernel_for_sm70() {
         if !super::nvrtc::present() || super::nvrtc::version().is_none_or(|v| v.0 != 12) { return; }
         super::nvrtc::cubin(SRC, "sm_70").expect("NVRTC 12.x must compile for sm_70 without a GPU");
+    }
+
+    /// The hyper-connection kernels of the resident DeepSeek prefill, on their own and without a device.
+    #[test]
+    fn nvrtc_compiles_ds_hc() {
+        if !super::nvrtc::present() { return; }
+        // NVRTC 13 dropped sm_70.
+        let volta = super::nvrtc::version().is_some_and(|v| v.0 == 12);
+        for arch in ["sm_70", "sm_75", "sm_86"].into_iter().skip(usize::from(!volta)) {
+            let code = super::nvrtc::cubin(include_str!("ds_hc.cu"), arch).unwrap_or_else(|e| panic!("{arch} must compile: {e:#}"));
+            for k in super::DS_HC { assert!(code.windows(k.len()).any(|w| w == k.as_bytes()), "{arch}: {k}"); }
+        }
     }
 
     /// M1-T2..M1-T6, CPU-only (no device, no model, no `STRATA_MODEL`): the full generated source must produce a

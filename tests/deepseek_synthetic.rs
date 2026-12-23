@@ -240,6 +240,35 @@ fn grouped_prefill_matches_single_chunks_bitwise_on_cpu() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// A control vector changes the residuals after each layer's FFN half, for prompt chunks, groups and decode alike.
+#[cfg(feature = "cvec")]
+#[test]
+fn a_control_vector_steers_every_path_on_cpu() {
+    use common::EnvVar;
+    use rusting_strata::cvec::{CvecHost, CvecMode};
+    let lock = common::gpu_lock();
+    let _cpu = EnvVar::set(&lock, "STRATA_DS_GPU", "0");
+    mat::dev_free();
+    let path = std::env::temp_dir().join(format!("strata_ds_cvec_{}.gguf", std::process::id()));
+    build(&path, false);
+    let g = Gguf::open(&path).unwrap();
+    let run = |chunk: &str, group: &str, on: bool| {
+        let _chunk = EnvVar::set(&lock, "STRATA_DS_CHUNK", chunk);
+        let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", group);
+        let mut m = DsModel::new(&g).unwrap();
+        let n = m.cfg.n_layer;
+        m.set_cvec(CvecHost { dir: (0..n * N_EMBD).map(|i| 0.02 * (i % 7) as f32 - 0.05).collect(), s: vec![1.0; n], steered: vec![true; n], mode: CvecMode::Add,
+            first: 0, last: n - 1, n_embd: N_EMBD, default_on: on, digest: 0, summary: String::new() });
+        let mut logits = m.prefill(&PROMPT[..15]);
+        logits.extend(m.step(PROMPT[15]));
+        logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let steered = run("3", "1", true);
+    assert_ne!(steered, run("3", "1", false));
+    assert_eq!(steered, run("3", "4", true));
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn synthetic_gpu_offload_matches_cpu_reference() {
     let _gpu = common::gpu_lock();
