@@ -341,7 +341,7 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 
 #### Vulkan fast mode prompts
 
-With `STRATA_NEMO_FAST=1` on Vulkan, chunks of 8192 tokens keep their streams, activations and expert choice on the card.
+With `STRATA_NEMO_FAST=1` on Vulkan, prompt chunks keep their streams, activations and expert choice on the card.
 Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the same model.
 
 - The router reads the streams before a layer's mixer, so it runs first and the host prepares the expert call meanwhile.
@@ -356,15 +356,20 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   buffers; without them, or without `--arena`, experts stream through the three slots.
 - `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what is
   new, also when the client leaves the thinking out of the history.
-- Without `--vram-margin`, 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay
-  free of weights: about 4.2 GiB at the defaults. `STRATA_NEMO_CHUNK=4096` lowers it by 1.1 GiB.
+- A prompt is read in chunks of 8192 tokens. Where the card has no room for one, the chunk is halved for that prompt,
+  down to 1024. `--chunk N` fixes the size: if it does not fit, the layers run one by one through host memory, with a
+  warning. On CUDA stay at 1024 or less: above it sparse attention runs on the CPU. With `--chunk dynamic` each prompt takes the largest size that fits, from 16384 tokens
+  (`STRATA_CHUNK_MAX`) down by halves. This is meant for `--arena`, where the prompt borrows the room from the expert cache.
+- 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay free of weights: about
+  4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
+  larger fixed chunk 8192.
 
 The results round differently from the default path's and can flip near ties.
 
 | Variable | Default | Effect |
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
-| `STRATA_NEMO_CHUNK` | `1024` (`8192` in fast mode on Vulkan) | Prompt chunk in tokens |
+| `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on Vulkan as described above |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
@@ -577,7 +582,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | Name | What it does |
 |---|---|
 | `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
-| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 1024 (8192 with `STRATA_NEMO_FAST=1` on Vulkan) |
+| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano; goes before `--chunk` |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
 | `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token |

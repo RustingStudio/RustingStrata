@@ -129,4 +129,4 @@ wins over the file.
 | `STRATA_G4_CHUNK` | Gemma 4 |
 | `STRATA_GLM_CHUNK` | GLM |
 | `STRATA_DS_CHUNK` | Hy4, Kolibri, Inkling 2 |
-| `STRATA_NEMO_CHUNK` | NemoChonk Nano |
+| `STRATA_NEMO_CHUNK` | NemoChonk Nano (not in its fast mode on Vulkan, where the chunk follows the free VRAM) |

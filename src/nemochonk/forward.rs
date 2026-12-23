@@ -106,6 +106,8 @@ pub struct NemoModel<'a> {
     prompt_end: usize,
     /// Where the prompt that a server reads in pieces ends (`expect_prompt`); 0: the running `prefill` call is all of it.
     prompt_total: usize,
+    /// The chunk size found for the prompt being read (`fit_chunk`) and that prompt's end; an end of 0: none yet.
+    chunk_found: (usize, usize),
     /// The K/V and indexer caches are current on the device (rows `0..dev_rows`) instead of in `kv`.
     kv_dev: bool,
     dev_rows: usize,
@@ -132,14 +134,60 @@ pub struct NemoModel<'a> {
 /// Vulkan, the backend with its kernels. Everywhere else a chunk runs stage by stage, as `forward_inner` has it.
 pub(crate) fn card_prompt() -> bool { fast() && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan") }
 
-/// The prompt chunk in tokens: `STRATA_NEMO_CHUNK`, else 8192 on the card's path and 1024 elsewhere.
-pub(crate) fn prompt_chunk(card: bool) -> usize {
-    std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if card { 8192 } else { 1024 })
+/// The prompt chunk the user asked for (`--chunk`, `set_chunk`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chunk {
+    /// No `--chunk`: `CARD_CHUNK` tokens on the card's path, halved where the card lacks the room, `MIN_CHUNK` elsewhere.
+    Unset,
+    /// `--chunk N`: N tokens, never halved.
+    Fixed(usize),
+    /// `--chunk dynamic`: on the card's path each prompt takes the largest chunk that fits, from this many tokens down.
+    Dynamic(usize),
 }
 
-/// The largest prompt chunk the Vulkan reserve holds room for (`deepseek::mat::reserve_vulkan_for`). A larger one
-/// takes the room for its buffers from the expert cache the prompt borrows (`lend_begin`), or runs in halves.
-pub const RESERVED_CHUNK: usize = 8192;
+/// The prompt chunk on the card's path without `--chunk`, and the largest one a load with `--arena` reserves room for
+/// (`reserved_chunk`): a larger one borrows its room from the expert cache (`lend_begin`).
+const CARD_CHUNK: usize = 8192;
+/// The prompt chunk off the card's path, and where halving ends on it.
+const MIN_CHUNK: usize = 1024;
+/// The most tokens one stream read or write launches.
+const MAX_ROWS: usize = 65535;
+
+static CHUNK: std::sync::Mutex<Chunk> = std::sync::Mutex::new(Chunk::Unset);
+/// `--chunk` for the models loaded from now on. Before the GPU opens: the reserve follows it (`reserved_chunk`).
+pub fn set_chunk(c: Chunk) { *CHUNK.lock().unwrap_or_else(|e| e.into_inner()) = c; }
+
+/// `STRATA_NEMO_CHUNK` as a fixed chunk, else `set_chunk`'s.
+fn chunk_asked() -> Chunk {
+    std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok())
+        .map_or_else(|| *CHUNK.lock().unwrap_or_else(|e| e.into_inner()), Chunk::Fixed)
+}
+
+impl Chunk {
+    /// The chunk a prompt starts with and the smallest it is halved to, on the card's path (`card`) or elsewhere.
+    fn sizes(self, card: bool) -> (usize, usize) {
+        match self {
+            Chunk::Fixed(n) => (n.max(1), n.max(1)),
+            Chunk::Unset if card => (CARD_CHUNK, MIN_CHUNK),
+            Chunk::Dynamic(max) if card => (max.max(1), MIN_CHUNK.min(max.max(1))),
+            _ => (MIN_CHUNK, MIN_CHUNK),
+        }
+    }
+
+    /// The tokens of the chunk whose buffers a load with a context of `ctx` tokens keeps free of weights; `lends`: a
+    /// prompt can borrow the expert cache. A dynamic chunk then borrows all but the smallest, and a fixed one what it
+    /// takes past `CARD_CHUNK`.
+    fn reserved(self, lends: bool, ctx: usize) -> usize {
+        match (self, self.sizes(true)) {
+            (Chunk::Dynamic(_), (_, min)) if lends => min,
+            (Chunk::Fixed(_), (n, _)) if !lends => n.min(ctx.max(CARD_CHUNK)),
+            (_, (n, _)) => n.min(CARD_CHUNK),
+        }
+    }
+}
+
+/// `Chunk::reserved` of the chunk asked for (`deepseek::mat::reserve_vulkan_for`).
+pub(crate) fn reserved_chunk(lends: bool, ctx: usize) -> usize { chunk_asked().reserved(lends, ctx) }
 
 /// The models opened so far (`NemoModel::id`).
 static MODELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -318,7 +366,7 @@ static ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static CORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
-pub(crate) fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
+pub fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 
@@ -478,6 +526,14 @@ impl<'a> NemoModel<'a> {
         let t0 = std::time::Instant::now();
         let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
         let v = |il: usize, n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
+        let asked = chunk_asked();
+        // Plain weights that do not fit beside the reserve of a chunk that may be halved take of it: without them in VRAM
+        // no chunk runs on the card.
+        if card_prompt() && !matches!(asked, Chunk::Fixed(_)) && let Some(d) = crate::deepseek::mat::dev::get() {
+            let plain: usize = g.tensors.values().filter(|t| !t.name.contains("_exps") && t.name != "token_embd.weight").map(|t| g.bytes(t).len()).sum();
+            let give = asked.reserved(g.moe.arena, cfg.n_ctx).saturating_sub(asked.sizes(true).1);
+            d.lock().unwrap().reserve_give(plain, give * crate::deepseek::mat::CHUNK_TOKEN);
+        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let mixer = if cfg.recurrent(il) {
@@ -525,7 +581,21 @@ impl<'a> NemoModel<'a> {
                 if size(u) == size(d) { size(u) } else { size(u) + size(d) }
             }
             _ => 0,
-        });
+        }, homed);
+        // The reserve was sized for a loan (`--arena`) there is not: the chunk's buffers need room of their own.
+        let owed = asked.reserved(false, cfg.n_ctx).saturating_sub(asked.reserved(g.moe.arena, cfg.n_ctx));
+        if card_prompt() && !homed && owed > 0 && let Some(d) = crate::deepseek::mat::dev::get() {
+            d.lock().unwrap().reserve_take(owed * crate::deepseek::mat::CHUNK_TOKEN);
+        }
+        if let Chunk::Dynamic(max) = asked {
+            if !card_prompt() {
+                crate::say!("prefill chunk: dynamic needs STRATA_NEMO_FAST=1 on Vulkan, this load runs a {MIN_CHUNK} token chunk");
+            } else if homed {
+                crate::say!("prefill chunk: dynamic, up to {max} tokens for a prompt (STRATA_CHUNK_MAX bounds it)");
+            } else {
+                crate::say!("prefill chunk: dynamic, up to {max} tokens as far as the card has room; with --arena a prompt borrows it from the expert cache");
+            }
+        }
         let packs = packs.into_inner();
         if !packs.boxes.is_empty() {
             crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
@@ -552,6 +622,7 @@ impl<'a> NemoModel<'a> {
             kvh: None,
             prompt_end: 0,
             prompt_total: 0,
+            chunk_found: (0, 0),
             kv_dev: false,
             dev_rows: 0,
             force_host: false,
@@ -576,6 +647,7 @@ impl<'a> NemoModel<'a> {
         for k in &mut self.kv { *k = Kv::default(); }
         self.toks.clear();
         self.prompt_total = 0;
+        self.chunk_found.1 = 0;
         crate::deepseek::mat::forget_rows(&self.card_keys());
     }
 
@@ -612,6 +684,7 @@ impl<'a> NemoModel<'a> {
         crate::deepseek::mat::rows_cut(&self.card_keys(), n);
         // The prompt the loan was planned for ends here.
         (self.prompt_end, self.prompt_total) = (n, 0);
+        self.chunk_found.1 = 0;
     }
 
     /// Where attention layer `il` keeps its rows on the card (`attention_prompt`): K and V (`j` 0) and the indexer
@@ -678,13 +751,51 @@ impl<'a> NemoModel<'a> {
     /// chunk's buffers and the rows, comes first, so the lent slots the staging does not take are free before
     /// anything is allocated.
     fn chunk_ready(&mut self, nt: usize, p0: usize) -> Result<()> {
-        self.lend_chunk(nt);
+        self.lend_plan(nt);
         let lent = self.lend.lock().unwrap().is_some();
         self.ensure_positions(if self.gpu_attention() && p0 + nt > self.cfg.idx_top_k { p0 + nt } else { 0 }, 0)?;
         // The rows found no room beside the loan, which ended: it is planned again with them there.
-        if lent && self.lend.lock().unwrap().is_none() { self.lend_chunk(nt); }
+        if lent && self.lend.lock().unwrap().is_none() { self.lend_plan(nt); }
         Ok(())
     }
+
+    /// Whether the next `nt` tokens can run as one chunk on the card: its loan, rows and buffers are there then. If not,
+    /// what they took is given back.
+    fn chunk_fits(&mut self, nt: usize) -> Result<bool> {
+        if nt > MAX_ROWS { return Ok(false); }
+        let p0 = self.toks.len();
+        self.chunk_ready(nt, p0)?;
+        let cfg = &self.cfg;
+        let fits = {
+            let dv = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+            let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else { super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt) };
+            let floats = nt * crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER).max(att_widths(cfg).iter().sum());
+            // The scratch as the prompt's last chunk needs it, as in `lend_begin`: it grows with the keys.
+            dv.chunk_fits(rows, floats, self.chunk_scratch(&dv, nt, self.prompt_end.max(p0 + nt)))
+        };
+        if fits && self.chunk_buffers(nt, p0).is_some() { return Ok(true); }
+        self.lend_end();
+        crate::deepseek::mat::dev::get().unwrap().lock().unwrap().finish_nemo_chunk();
+        Ok(false)
+    }
+
+    /// The chunk size for the next tokens of the prompt, `left` of them: `limit`, halved until the chunk fits on the card
+    /// (`chunk_fits`) or it is `min` tokens. Where the weights keep every chunk off the card's path, `min`.
+    fn fit_chunk(&mut self, left: usize, mut limit: usize, min: usize) -> Result<usize> {
+        if limit <= min || left.min(limit) < gpu_moe_min().max(2) { return Ok(limit); }
+        self.open_gdev();
+        if self.gdev.is_empty() || self.ndev.is_none() { return Ok(min); }
+        while limit > min && !self.chunk_fits(left.min(limit))? {
+            let n = left.min(limit);
+            while limit > min && limit >= n { limit = (limit / 2).max(min); }
+            crate::detail!("nemochonk: no room on the card for a {n}-token prompt chunk");
+        }
+        Ok(limit)
+    }
+
+    /// For tests: the chunk size the last prompt was read with (`fit_chunk`).
+    #[doc(hidden)]
+    pub fn chunk_size(&self) -> usize { self.chunk_found.0 }
 
     /// The prompt that the next `prefill` calls read in pieces ends at `end` tokens (a server reads it up to each
     /// checkpoint): the loan of the expert cache leaves room for the rows of all of it, not of the first piece.
@@ -888,8 +999,13 @@ impl<'a> NemoModel<'a> {
             .expect("nemochonk: recurrent layer on the GPU")
     }
 
-    /// A chunk of tokens through recurrent layer `il` on the GPU, one round trip (state and conv state stay on the device).
+    /// A chunk of tokens through recurrent layer `il` on the GPU, a round trip per `MIN_CHUNK` tokens (state and conv
+    /// state stay on the device): a larger `--chunk` that did not fit on the card must not need its scratch here.
     fn gdp_chunk_gpu(&self, il: usize, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        curs.chunks(MIN_CHUNK).flat_map(|c| self.gdp_piece_gpu(il, c)).collect()
+    }
+
+    fn gdp_piece_gpu(&self, il: usize, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
@@ -918,18 +1034,19 @@ impl<'a> NemoModel<'a> {
     /// An error when the card has no room for the token's rows (`ensure_positions`); the model is as before it.
     pub fn step(&mut self, tok: u32) -> Result<Vec<f32>> { self.forward(&[tok], true) }
 
-    /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
-    /// `prompt_chunk` tokens (a tensor dump takes the prompt whole). An on-card chunk
-    /// larger than `RESERVED_CHUNK` runs only where the prompt can borrow the expert cache with room for its buffers
-    /// beside two layers' staging (`lend_begin`); otherwise the chunks are halved until it can or they are that size.
+    /// Run `toks` through the model; logits only for the last one. They go in chunks of the size asked for (`Chunk`; a
+    /// tensor dump without a fixed one takes the prompt whole). On the card's path a size that is not fixed is halved for
+    /// the rest of the prompt where the card has no room for it (`fit_chunk`).
     /// An error when the card has no room for the rows of a chunk: the model holds the chunks before it (`toks`).
     pub fn prefill(&mut self, toks: &[u32]) -> Result<Vec<f32>> {
         let card = card_prompt() && !self.dumping() && !self.force_host;
-        let chunk = if self.dumping() && std::env::var_os("STRATA_NEMO_CHUNK").is_none() { usize::MAX } else { prompt_chunk(card) };
+        let asked = chunk_asked();
+        let (mut limit, min) = if self.dumping() && !matches!(asked, Chunk::Fixed(_)) { (usize::MAX, usize::MAX) } else { asked.sizes(card) };
         let mut done = 0;
-        let mut limit = chunk.max(1);
         self.prompt_end = (self.toks.len() + toks.len()).max(self.prompt_total);
         if self.toks.len() + toks.len() >= self.prompt_total { self.prompt_total = 0; }
+        // A server's next piece of the same prompt keeps the size found for the one before.
+        if self.chunk_found.1 == self.prompt_end { limit = limit.min(self.chunk_found.0); }
         while done < toks.len() {
             let mut n = (toks.len() - done).min(limit);
             // A loan taken for smaller chunks (a server's warm-up, an earlier prompt not followed by decode) was planned
@@ -937,16 +1054,12 @@ impl<'a> NemoModel<'a> {
             if self.cdev.as_ref().is_some_and(|c| c.cap < n) && self.lend.lock().unwrap().is_some() {
                 self.lend_end();
             }
-            while n > RESERVED_CHUNK && card {
-                self.open_gdev();
-                if self.gdev.is_empty() || self.ndev.is_none() { break; }
-                let mut l = self.lend.lock().unwrap();
-                if l.is_none() { *l = self.lend_begin(n); }
-                if l.is_some() { break; }
-                limit = (n / 2).max(RESERVED_CHUNK);
-                crate::detail!("nemochonk: no room for {n}-token prompt chunks beside the expert cache's staging; {limit}-token chunks");
+            if card {
+                limit = self.fit_chunk(toks.len() - done, limit, min)?;
                 n = (toks.len() - done).min(limit);
+                if self.chunk_found != (limit, self.prompt_end) { crate::detail!("nemochonk: prompt chunks of {limit} tokens"); }
             }
+            self.chunk_found = (limit, self.prompt_end);
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last)?;
             done += n;
@@ -1011,6 +1124,7 @@ impl<'a> NemoModel<'a> {
             && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() && std::env::var_os("STRATA_NEMO_NOGDP").is_none() { cpu_fallback(REC); }
         if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX {
             self.lend_end();
+            self.chunk_found.1 = 0;
             self.rec_to_device();
             self.kv_to_device(p0);
             return Ok(self.forward_dev(toks[0], want, p0, t0));
@@ -1019,6 +1133,8 @@ impl<'a> NemoModel<'a> {
         if gpu_chunk && self.ndev.is_some() && nt >= gpu_moe_min() && card_prompt() {
             self.chunk_ready(nt, p0)?;
             if let Some(l) = self.forward_chunk_dev(toks, want, p0, t0) { return Ok(l); }
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::say!("warning: nemochonk: the card has no room for a prompt chunk of {nt} tokens, its layers run one by one through host memory (a smaller --chunk or --ctx leaves room)"));
         }
         self.lend_end();
         self.kv_to_host();
@@ -1097,15 +1213,12 @@ impl<'a> NemoModel<'a> {
         Ok(logits)
     }
 
-    /// A prompt chunk with the streams on the card (`dev::ChunkDev`): every stream read and write runs there, and the
-    /// recurrent layers run between them without a readback. The stages not on the card yet read their block input back,
-    /// run on the host path and put their output up. None (nothing has run) when the chunk's buffers do not fit on the card
-    /// or the chunk has more tokens than one stream read or write launches (65535).
-    fn forward_chunk_dev(&mut self, toks: &[u32], want: bool, p0: usize, t0: std::time::Instant) -> Option<Vec<f32>> {
+    /// The buffers of an on-card chunk of `nt` tokens at `p0`: its scratch and rows, those there where they are large
+    /// enough. None when they do not fit on the card or the chunk has more than `MAX_ROWS` tokens.
+    fn chunk_buffers(&mut self, nt: usize, p0: usize) -> Option<()> {
         use crate::deepseek::mat::dev;
         use super::dev::ChunkDev;
-        let (n, nt) = (self.cfg.n_embd, toks.len());
-        if nt > 65535 { return None; }
+        if nt > MAX_ROWS { return None; }
         let lock = || dev::get().unwrap().lock().unwrap();
         let cfg = &self.cfg;
         let gdp = crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
@@ -1114,11 +1227,27 @@ impl<'a> NemoModel<'a> {
         if let Some(c) = self.cdev.as_mut().filter(|c| c.cap >= nt) { c.att = att; } else {
             self.cdev = None;
             let cfg = &self.cfg;
-            self.cdev = Some(ChunkDev::new(&lock(), n, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
+            self.cdev = Some(ChunkDev::new(&lock(), cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
             self.kvh = None;
             let na = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
             self.kvh = lock().parts[0].be.alloc_host_mapped(4 * na * nt * (2 * cfg.head_dim + cfg.idx_dim)).ok().flatten().map(|(b, p)| (b, p as usize, nt));
         }
+        Some(())
+    }
+
+    /// A prompt chunk with the streams on the card (`dev::ChunkDev`): every stream read and write runs there, and the
+    /// recurrent layers run between them without a readback. The stages not on the card yet read their block input back,
+    /// run on the host path and put their output up. None (nothing has run) without the chunk's buffers (`chunk_buffers`).
+    fn forward_chunk_dev(&mut self, toks: &[u32], want: bool, p0: usize, t0: std::time::Instant) -> Option<Vec<f32>> {
+        use crate::deepseek::mat::dev;
+        use super::dev::ChunkDev;
+        let (n, nt) = (self.cfg.n_embd, toks.len());
+        let lock = || dev::get().unwrap().lock().unwrap();
+        // A MoE layer on the host path would skip the copy of the experts two layers on (`lend_issue`).
+        let up = |m: &Mat| m.gpu.is_some_and(|g| g != dev::STAGED);
+        if self.layers.iter().any(|l| matches!(&l.ffn, Some((_, _, Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, .. })) if ![gate_inp, lat_down, up_sh, down_sh].into_iter().all(up))) { return None; }
+        self.chunk_buffers(nt, p0)?;
+        self.lend_issue();
         self.kv_to_host();
         self.rec_to_device();
         DEV_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2352,7 +2481,7 @@ impl<'a> NemoModel<'a> {
         let (tier_free, edge) = (d.tier_free(), d.tier_portion());
         let gdp = 4 * nt * crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else {
-            4 * nt * (7 * cfg.n_embd + cfg.n_expert + 2 * cfg.latent + 2 * cfg.n_used)
+            super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt)
         };
         let scr = self.chunk_scratch(&d, nt, self.prompt_end);
         let kv = d.rows_growth(&self.trunk_rows(self.prompt_end));
@@ -2422,12 +2551,16 @@ impl<'a> NemoModel<'a> {
         Some(Lend { spare, moe, at, copies, copied: vec![0; n], done: [0; 2], uses: vec![vec![0; ne]; n] })
     }
 
-    /// The start of an on-card prompt chunk: the prompt's hold on the expert cache (`lend_begin`) on its first chunk,
-    /// then the copies of the first two MoE layers. The chunk before ended with a wait for the card, so both staging
-    /// halves are free.
-    fn lend_chunk(&self, nt: usize) {
+    /// The prompt's hold on the expert cache (`lend_begin`), unless it has one.
+    fn lend_plan(&self, nt: usize) {
         let mut g = self.lend.lock().unwrap();
         if g.is_none() { *g = self.lend_begin(nt); }
+    }
+
+    /// The start of an on-card prompt chunk: with the expert cache on loan, the copies of the first two MoE layers. The
+    /// chunk before ended with a wait for the card, so both staging halves are free.
+    fn lend_issue(&self) {
+        let mut g = self.lend.lock().unwrap();
         let Some(l) = g.as_mut() else { return };
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let be = &d.parts[0].be;
@@ -2506,6 +2639,19 @@ impl<'a> NemoModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_sizes_and_reserves_follow_the_option() {
+        let (auto, dynamic, fixed) = (Chunk::Unset, Chunk::Dynamic(16384), Chunk::Fixed);
+        // (first size, smallest size) on the card's path, and elsewhere: without `--chunk N` always 1024 there.
+        assert_eq!([auto, dynamic, fixed(4096), fixed(16384), fixed(0), Chunk::Dynamic(512)].map(|c| c.sizes(true)),
+            [(8192, 1024), (16384, 1024), (4096, 4096), (16384, 16384), (1, 1), (512, 512)]);
+        assert_eq!([auto, dynamic, fixed(4096)].map(|c| c.sizes(false)), [(1024, 1024), (1024, 1024), (4096, 4096)]);
+        // What a load reserves where a prompt can borrow the expert cache, and where it cannot.
+        let all = [auto, dynamic, Chunk::Dynamic(512), fixed(2048), fixed(16384), fixed(1 << 20)];
+        assert_eq!(all.map(|c| c.reserved(true, 65536)), [8192, 1024, 512, 2048, 8192, 8192]);
+        assert_eq!(all.map(|c| c.reserved(false, 65536)), [8192, 8192, 512, 2048, 16384, 65536]);
+    }
 
     #[test]
     fn recurrent_prompt_groups_match_single_rows() {

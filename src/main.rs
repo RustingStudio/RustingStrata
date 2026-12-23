@@ -53,6 +53,22 @@ fn auto_max_chunk() -> usize {
     std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
 }
 
+/// `--chunk` for NemoChonk's own forward; `None` is no `--chunk`, whatever a calibration file says.
+fn nemo_chunk(c: Option<ChunkArg>) -> rusting_strata::nemochonk::forward::Chunk {
+    use rusting_strata::nemochonk::forward::Chunk;
+    match c {
+        None => Chunk::Unset,
+        Some(ChunkArg::Fixed(n)) => Chunk::Fixed(n),
+        Some(ChunkArg::Dynamic) => Chunk::Dynamic(auto_max_chunk()),
+    }
+}
+
+/// Whether a calibration file's chunk applies to NemoChonk: `--chunk` wins over the file, and in fast mode on Vulkan the
+/// chunk follows the card's room, which a size measured on the default path must not replace.
+fn nemo_takes_calibration(chunk: Option<ChunkArg>, backend: &str, fast: bool) -> bool {
+    chunk.is_none() && !(fast && backend == "vulkan")
+}
+
 #[derive(Args, Clone)]
 struct Engine {
     /// Render the inline progress panel and live metrics instead of the default timestamped speed logs.
@@ -872,8 +888,8 @@ impl Engine {
     /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
     /// the prefill chunk into a size; 0 for the architectures without a measurement. Only when `--vram-margin` was
     /// given: without it the budget is the fraction's, as before the floor, but for NemoChonk's prompt path on Vulkan,
-    /// whose chunk scratch grows with `STRATA_NEMO_CHUNK` past what the fraction leaves free. Called where the
-    /// architecture is known, before its forward opens the GPUs.
+    /// whose chunk scratch grows with `--chunk` past what the fraction leaves free. Called where the architecture is
+    /// known, before its forward opens the GPUs; so it also hands NemoChonk its `--chunk`.
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
@@ -885,7 +901,8 @@ impl Engine {
         // NemoChonk's rows on the card grow with the tokens a session holds, not with the trained context (1M tokens,
         // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
         let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
-        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk);
+        if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk)); }
+        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, g.moe.arena);
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
             if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
@@ -923,7 +940,8 @@ impl Engine {
         // GLM reads its own variable, Gemma 4 its own, the others read STRATA_DS_CHUNK. Explicit values win.
         if let Some(n) = v["chunk"].as_u64() {
             let mut saved = CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner());
-            for (k, value) in chunk_env_updates(n as usize, |k| std::env::var_os(k).is_some()) {
+            let nemo = nemo_takes_calibration(self.chunk, b.name(), rusting_strata::nemochonk::forward::fast());
+            for (k, value) in chunk_env_updates(n as usize, |k| std::env::var_os(k).is_some() || k == "STRATA_NEMO_CHUNK" && !nemo) {
                 saved.push((k, std::env::var_os(k)));
                 unsafe { std::env::set_var(k, value); }
             }
@@ -9128,6 +9146,33 @@ mod calibrate_cli_tests {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         let space = build_space("inkling2_loop", &s, false);
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
+    }
+
+    #[test]
+    fn nemochonk_takes_the_chunk_option_of_every_command() {
+        use rusting_strata::nemochonk::forward::Chunk;
+        for cmd in [&["generate", "--prompt", "x"][..], &["serve"], &["bench"], &["score", "--input", "x"], &["chat"], &["perplexity", "--file", "x"]] {
+            let chunk = |flags: &[&str]| {
+                let argv = ["rustingstrata"].iter().chain(cmd).chain(&["--model", "m.gguf"]).chain(flags);
+                let engine = match Cli::try_parse_from(argv).unwrap().cmd {
+                    Some(Cmd::Generate { engine, .. } | Cmd::Serve { engine, .. } | Cmd::Bench { engine, .. } | Cmd::Score { engine, .. }
+                        | Cmd::Chat { engine, .. } | Cmd::Perplexity { engine, .. }) => engine,
+                    _ => panic!("wrong command"),
+                };
+                nemo_chunk(engine.chunk)
+            };
+            assert_eq!(chunk(&[]), Chunk::Unset, "{cmd:?}");
+            assert_eq!(chunk(&["--chunk", "2048"]), Chunk::Fixed(2048), "{cmd:?}");
+            assert_eq!(chunk(&["--chunk", "dynamic"]), Chunk::Dynamic(auto_max_chunk()), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn a_calibrated_chunk_does_not_replace_nemochonks_option_or_fast_mode() {
+        for (chunk, backend, fast, takes) in [(None, "vulkan", false, true), (None, "cuda", true, true), (None, "hip", true, true),
+            (None, "vulkan", true, false), (Some(ChunkArg::Fixed(2048)), "vulkan", false, false), (Some(ChunkArg::Dynamic), "cuda", false, false)] {
+            assert_eq!(nemo_takes_calibration(chunk, backend, fast), takes, "{chunk:?} {backend} fast {fast}");
+        }
     }
 
     /// The prefill chunk each own forward really uses without a calibration file, and its own variable when one is

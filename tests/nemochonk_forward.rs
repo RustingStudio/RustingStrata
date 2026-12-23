@@ -604,3 +604,116 @@ fn prompt_in_pieces_plans_the_card_for_its_end() {
     unsafe { std::env::remove_var("STRATA_NEMO_FAST"); std::env::remove_var("STRATA_NEMO_CHUNK"); }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--chunk` on the card's path: 8192 tokens without it, halved below that as the card gets fuller, down to 1024; N
+/// tokens with `--chunk N`, however full the card is; and up to the given most with `dynamic`, from the borrowed expert
+/// cache with `--arena`. Every size gives the logits of the host path, whose chunk is 1024 unless one was given.
+#[test]
+fn the_chunk_follows_the_option_and_the_room_on_the_card() {
+    use rusting_strata::nemochonk::forward::{dev_chunk_lent, dev_chunks, set_chunk, Chunk};
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_chunk_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_chunk.gguf");
+    build(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::remove_var("STRATA_NEMO_CHUNK");
+        std::env::remove_var("STRATA_NEMO_FAST");
+    }
+    let prompt = toks(17000, 1);
+    let margin = |m: usize| rusting_strata::deepseek::mat::dev_set_margin(&[m]);
+    // Leaves `mib` MiB of the card's room as it is now.
+    let leave = |mib: usize| { margin(0); margin(rusting_strata::deepseek::mat::dev_full_margin() - (mib << 20)); };
+    rusting_strata::deepseek::mat::dev_free();
+    let g = Gguf::open(&path).unwrap();
+    // One session a prompt, ended by a decode token: the card's buffers go with it.
+    let read = |m: &mut NemoModel| { m.reset(); let l = m.prefill(&prompt).unwrap(); let c = m.chunk_size(); m.step(3).unwrap(); (c, l) };
+    let mut m = NemoModel::new(&g).unwrap();
+    let before = dev_chunks();
+    let (size, want) = read(&mut m);
+    assert_eq!((size, dev_chunks()), (1024, before), "the default path");
+    for (c, want) in [(Chunk::Fixed(2048), 2048), (Chunk::Dynamic(16384), 1024)] {
+        set_chunk(c);
+        m.reset();
+        m.prefill(&prompt[..100]).unwrap();
+        assert_eq!(m.chunk_size(), want, "{c:?} on the default path");
+    }
+    drop(m);
+    let same = |l: &[f32], what: &str| { let d = apart(l, &want); assert!(d <= 0.01, "{what}: {d} of the range apart"); };
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::set_var("STRATA_NEMO_FAST", "1") };
+    set_chunk(Chunk::Unset);
+    let mut m = NemoModel::new(&g).unwrap();
+    let (size, l) = read(&mut m);
+    assert_eq!(size, 8192);
+    same(&l, "8192 tokens");
+    // NVIDIA's driver moves its count of free VRAM by up to 170 MiB while this process holds the same: less than that
+    // cannot be left there on purpose.
+    let steady = rusting_strata::deepseek::mat::dev_stats().is_some_and(|s| s.1.contains("RADV"));
+    let tightest = |mib: usize| if steady { mib } else { mib.max(250) };
+    let mut sizes = vec![];
+    for mib in [500usize, 350, 250, 180, 130, 90, 60, 40].into_iter().filter(|&m| tightest(m) == m) {
+        leave(mib);
+        let before = dev_chunks();
+        let (size, l) = read(&mut m);
+        eprintln!("{mib} MiB left: chunks of {size}, {} on the card", dev_chunks() - before);
+        same(&l, &format!("{mib} MiB left"));
+        if size > 1024 { assert_eq!(dev_chunks() - before, prompt.len().div_ceil(size), "{mib} MiB left: every chunk on the card, all of one size"); }
+        sizes.push(size);
+    }
+    if steady {
+        assert!(sizes.is_sorted_by(|a, b| a >= b) && sizes.contains(&4096) && sizes.contains(&2048) && sizes.ends_with(&[1024]), "{sizes:?}");
+    } else { assert!(sizes[0] == 8192 && sizes[2] < 8192, "{sizes:?}"); }
+    set_chunk(Chunk::Fixed(4096));
+    let (size, l) = read(&mut m);
+    assert_eq!(size, 4096, "--chunk N is not halved");
+    same(&l, "--chunk 4096 without room");
+    set_chunk(Chunk::Dynamic(16384));
+    leave(tightest(140));
+    let tight = read(&mut m).0;
+    margin(0);
+    let (size, l) = read(&mut m);
+    assert!(tight < 8192 && size == 16384, "dynamic: {tight} on a full card, {size} on a free one");
+    same(&l, "dynamic");
+    set_chunk(Chunk::Dynamic(4096));
+    assert_eq!(read(&mut m).0, 4096, "STRATA_CHUNK_MAX bounds a dynamic chunk");
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::set_var("STRATA_NEMO_CHUNK", "3000") };
+    assert_eq!(read(&mut m).0, 3000, "the variable goes before the option");
+    unsafe { std::env::remove_var("STRATA_NEMO_CHUNK") };
+    // The pieces of a server's prompt keep one size.
+    set_chunk(Chunk::Unset);
+    leave(tightest(140));
+    m.reset();
+    m.expect_prompt(prompt.len());
+    m.prefill(&prompt[..8500]).unwrap();
+    let first = m.chunk_size();
+    let l = m.prefill(&prompt[8500..]).unwrap();
+    assert!(first < 8192 && m.chunk_size() == first, "{first}, then {}", m.chunk_size());
+    same(&l, "in pieces");
+    margin(0);
+    drop(m);
+    rusting_strata::deepseek::mat::dev_free();
+    let ga = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    set_chunk(Chunk::Dynamic(16384));
+    let mut m = NemoModel::new(&ga).unwrap();
+    let before = dev_chunk_lent();
+    let (size, l) = read(&mut m);
+    assert!(size == 16384 && dev_chunk_lent() > before, "with --arena: {size}, {} layers borrowed", dev_chunk_lent() - before);
+    same(&l, "dynamic with --arena");
+    leave(tightest(100));
+    let (size, l) = read(&mut m);
+    margin(0);
+    eprintln!("with --arena, 100 MiB left: chunks of {size}");
+    same(&l, "dynamic with --arena on a full card");
+    drop(m);
+    rusting_strata::deepseek::mat::dev_free();
+    set_chunk(Chunk::Unset);
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_FAST") };
+    let _ = std::fs::remove_dir_all(&dir);
+}

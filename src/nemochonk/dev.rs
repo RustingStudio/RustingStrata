@@ -190,6 +190,9 @@ pub(super) struct ChunkDev { pub cap: usize, pub xs: Buf, pub cur: Buf, pub rout
                              pub ids: Buf, pub host: Option<(Buf, usize)> }
 
 impl ChunkDev {
+    /// The VRAM `new` takes for `cap` tokens.
+    pub fn bytes(n: usize, ne: usize, nl: usize, k: usize, cap: usize) -> usize { 4 * cap * (7 * n + ne + 2 * nl + 2 * k) }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, k: usize, cap: usize, att: Buf) -> Option<Self> {
         let host = be(d).alloc_host_mapped(8 * k * cap).ok().flatten().map(|(b, p)| (b, p as usize));
