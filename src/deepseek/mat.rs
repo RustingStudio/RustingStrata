@@ -229,6 +229,8 @@ pub(crate) mod dev {
         used0: usize,
         /// Absolute ceiling for the first GPU's weight budget (`STRATA_DS_GPU_EXPERTS`): what the expert arena is sized to.
         cache_limit: usize,
+        /// Host pages registered with the first GPU (`HostPins`).
+        pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
     }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
@@ -248,6 +250,10 @@ pub(crate) mod dev {
     pub fn opened() -> Option<&'static Mutex<Dev>> {
         (*OPEN.lock().unwrap_or_else(|e| e.into_inner()) == Some(true)).then(|| &*DEV)
     }
+
+    /// The device as it is: unlike `get` this never opens it, and it has no `parts` while closed. For a `Drop`, so a
+    /// lock poisoned by a panic is taken too.
+    pub(in crate::deepseek) fn lock_as_is() -> std::sync::MutexGuard<'static, Dev> { DEV.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// DeepSeek knows the size of its layer matrices before the first upload.
     pub(in crate::deepseek) fn init(layer_bytes: Option<&[usize]>) -> Option<&'static Mutex<Dev>> {
