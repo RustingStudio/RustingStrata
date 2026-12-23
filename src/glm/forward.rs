@@ -98,6 +98,12 @@ pub struct GlmModel<'a> {
     last_routes: std::cell::RefCell<Vec<Vec<usize>>>,
     /// Routed-expert counts [layer * n_expert + expert], from the prompt, used to preload the decode hot set.
     route_counts: std::cell::RefCell<Vec<u32>>,
+    #[cfg(feature = "cvec")]
+    cvec: Option<crate::cvec::CvecHost>,
+    #[cfg(feature = "cvec")]
+    cvec_on: bool,
+    #[cfg(feature = "cvec")]
+    cvec_kv_on: bool,
 }
 
 /// Context limit: `--ctx`, else `STRATA_GLM_CTX`, else the trained context. Beyond `idx_top_k` the k-pool indexer
@@ -157,8 +163,34 @@ impl<'a> GlmModel<'a> {
         Ok(GlmModel {
             tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             layers, state: (0..n).map(|_| State::default()).collect(), toks: vec![], trace: std::env::var("STRATA_GLM_TRACE").is_ok(),
-            last_routes: std::cell::RefCell::new(vec![vec![]; n]), route_counts: std::cell::RefCell::new(vec![0; n * cfg.n_expert]), cfg,
+            last_routes: std::cell::RefCell::new(vec![vec![]; n]), route_counts: std::cell::RefCell::new(vec![0; n * cfg.n_expert]),
+            #[cfg(feature = "cvec")]
+            cvec: crate::cvec::load_for_own(cfg.n_layer, cfg.n_embd, "glm5-next")?,
+            #[cfg(feature = "cvec")]
+            cvec_on: crate::cvec::active_enabled(),
+            #[cfg(feature = "cvec")]
+            cvec_kv_on: crate::cvec::active_enabled(),
+            cfg,
         })
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec(&mut self, host: crate::cvec::CvecHost) {
+        self.cvec_on = host.default_on;
+        self.cvec_kv_on = host.default_on;
+        self.cvec = Some(host);
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn has_cvec(&self) -> bool { self.cvec.is_some() }
+
+    #[cfg(feature = "cvec")]
+    pub fn cvec_kv_on(&self) -> bool { self.cvec_kv_on }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec_enabled(&mut self, on: bool) {
+        self.cvec_on = on;
+        self.cvec_kv_on = on;
     }
 
     /// Forget the whole sequence (new conversation).
@@ -639,6 +671,12 @@ impl<'a> GlmModel<'a> {
                 hc_post(ff, x, f, &mut x2);
                 *x = x2;
             }
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                for x in xs.iter_mut() {
+                    crate::cvec::apply_cpu(x, cv, il, 4, 1, true);
+                }
+            }
         }
         if std::env::var_os("STRATA_GLM_PROF").is_some() {
             eprintln!("PROF chunk {} toks, now {} total {:.0}ms", toks.len(), self.toks.len(), t0.elapsed().as_secs_f64() * 1e3);
@@ -711,6 +749,10 @@ impl<'a> GlmModel<'a> {
             let mut x2 = vec![0f32; 4 * n];
             hc_post(&ff, &x, &f, &mut x2);
             x = x2;
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                crate::cvec::apply_cpu(&mut x, cv, il, 4, 1, true);
+            }
             self.tr("l_out", il as i32, &x);
         }
         if std::env::var_os("STRATA_GLM_PROF").is_some() {

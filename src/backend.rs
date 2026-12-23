@@ -578,6 +578,12 @@ pub trait Backend: Send {
     fn nemo_attn_chunk(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _p0: usize, _nt: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_attn_chunk not implemented", self.name())
     }
+    /// Nemo prompt experts with the CPU Q8_K reduction order. Each tile holds a weight
+    /// address, a first output row and a count of up to four input rows.
+    fn nemo_iq(&self, _ty: GgmlType, _tiles: u64, _ntiles: usize, _ids: u64, _x: u64, _q: u64,
+               _out: u64, _rows: usize, _cols: usize, _nx: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_iq not implemented", self.name())
+    }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
@@ -904,6 +910,12 @@ pub trait Backend: Send {
     }
     /// Stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc), for t < nt; `clear`: zero out afterwards.
     fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
+    /// Apply a loaded control vector to `nt` tokens of `hc` residual streams (`r`).
+    /// `on_stride == 0` broadcasts `on[0]`; `on_stride == 1` reads `on[t]` per token row.
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize, _on_stride: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: control vector not implemented", self.name())
+    }
     /// PLE gate (see `Model::ple`): key and query rows of hc * n per token, value rows of n.
     fn ple_gate(&self, _key: u64, _query: u64, _value: u64, _gated: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: PLE not implemented", self.name()) }
     /// PLE conv and residual add for nt tokens at positions step[0] .. (rows of d); `ring`: 16 rows of d.

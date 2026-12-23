@@ -1,6 +1,6 @@
 //! The GPU kernels of NemoChonk: the all-device decode (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`) and the
 //! prompt-chunk path (`nemo_attn_chunk`, `nemo_conv_chunk`, `nemo_gdp_scan`) against plain f32 host code that follows
-//! `src/nemochonk/forward.rs`. Every backend that opens: Vulkan and HIP (CUDA does not implement these kernels yet).
+//! `src/nemochonk/forward.rs`. The CUDA IQ expert projections are checked against the CPU integer dots.
 mod common;
 use half::f16;
 use rusting_strata::backend::Backend;
@@ -324,5 +324,54 @@ fn nemo_gdp_narrow_value_width_matches_host() {
     assert!(rel(&got_s[..h * dv * dk], &hs) < 1e-4, "{bk}: state rel err {:e}", rel(&got_s[..h * dv * dk], &hs));
     assert!(got_o[h * dv..].iter().all(|&x| x == 7.0), "{bk}: wrote past the output");
     assert!(got_s[h * dv * dk..].iter().all(|&x| x == 7.0), "{bk}: wrote past the state");
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+fn cuda_nemo_iq_matches_host_expert_rows() {
+    use rusting_strata::{deepseek::mat::{Mat, matvec_rows}, quant::GgmlType};
+    let _guard = common::gpu_lock();
+    if ["STRATA_CPU_REF", "STRATA_AVX512", "STRATA_SCALAR"].iter().any(|k| std::env::var_os(k).is_some()) {
+        return eprintln!("SKIP: non-default CPU dot products");
+    }
+    for (_, gpu) in common::backends_except(&["vulkan", "hip"]) {
+        let g = &*gpu;
+        let mut seed = 8941u64;
+        let rows = 32;
+        for (ty, cols) in [(GgmlType::IQ2XXS, 768usize), (GgmlType::IQ2XS, 768),
+                           (GgmlType::IQ2S, 4096), (GgmlType::IQ1S, 4096)] {
+            let mut weights = vec![0u8; rows * ty.row_bytes(cols as u64)];
+            for byte in &mut weights {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1);
+                *byte = (seed >> 32) as u8;
+            }
+            for b in weights.chunks_exact_mut(ty.block_bytes()) {
+                let d = f16::from_f32(0.001 + b[2] as f32 * 0.00001);
+                b[..2].copy_from_slice(&d.to_le_bytes());
+            }
+            let m = Mat { data: &weights, ty, rows, cols, cpu: true, gpu: None, scale: 1.0 };
+            let mut x = rand(7 * cols, &mut seed, 0.9);
+            x[..256].fill(0.0);
+            x[cols + 11] = -1.0;
+            x[cols + 32] = 1.0;
+            let w = common::up(g, &weights);
+            let xb = common::up(g, &x);
+            let q = g.zeros::<u32>(x.len() / 256 * 65).unwrap();
+            let tiles = common::up(g, &[w.addr(), 4u64 << 32, w.addr(), (3u64 << 32) | 4]);
+            for indexed in [false, true] {
+                let ids = if indexed { [3, 5, 1, 0, 3, 2, 6] } else { [0, 1, 2, 3, 4, 5, 6] };
+                let idx = common::up(g, &ids);
+                let out = g.zeros::<f32>(rows * ids.len()).unwrap();
+                g.nemo_iq(ty, tiles.addr(), 2, if indexed { idx.addr() } else { 0 }, xb.addr(),
+                    q.addr(), out.addr(), rows, cols, ids.len()).unwrap();
+                let xs = ids.map(|i| &x[i as usize * cols..(i as usize + 1) * cols]);
+                let want = matvec_rows(&m, &xs);
+                let got: Vec<f32> = common::down(g, &out);
+                for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{ty:?} indexed={indexed} at {i}: {a} vs {b}");
+                }
+            }
+        }
     }
 }

@@ -181,6 +181,32 @@ pub struct MuseModel<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Want { None, Last, All }
 
+/// Share one upload and readback across projections with the same input.
+/// On a partially offloaded layer keep CPU matrices batched and split only
+/// the resident matrices into decode-sized launches during verification.
+fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> [Vec<f32>; N] {
+    use crate::deepseek::mat::dev;
+    if verify && ms.iter().all(|m| !m.host_only())
+        && let Some(device) = dev::get()
+        && let Some(mut buf) = device.lock().unwrap().rows_sets(&ms.map(|m| (m, 0)), x, nt, true)
+    {
+        let mut out = std::array::from_fn(|_| Vec::new());
+        for i in (1..N).rev() {
+            out[i] = buf.split_off(buf.len() - nt * ms[i].rows);
+        }
+        out[0] = buf;
+        return out;
+    }
+    let inputs: Vec<_> = x.chunks_exact(ms[0].cols).collect();
+    ms.map(|m| {
+        if verify && nt > 4 && !m.host_only() {
+            inputs.chunks(4).flat_map(|rows| matvec_rows(&m, rows)).collect()
+        } else {
+            matvec_rows(&m, &inputs)
+        }
+    })
+}
+
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
@@ -298,12 +324,11 @@ impl<'a> MuseModel<'a> {
             rms_norm_w(&x[t * n..(t + 1) * n], &self.out_norm, cfg.eps, &mut tmp);
             h[i * n..(i + 1) * n].copy_from_slice(&tmp);
         }
-        let hrefs: Vec<&[f32]> = h.chunks_exact(n).collect();
-        let raw = matvec_rows(&self.out_w, &hrefs);
+        let [raw] = project([self.out_w], &h, rows.len(), rows.len() > 1);
         let nv = self.out_w.rows;
         let cap = cfg.softcap;
         let scale = cfg.logit_scale;
-        raw.chunks_exact(nv).map(|row| {
+        raw.par_chunks_exact(nv).map(|row| {
             let mut v: Vec<f32> = row.iter().map(|&x| x * scale).collect();
             if cap > 0.0 { for x in &mut v { *x = cap * (*x / cap).tanh(); } }
             v
@@ -316,7 +341,7 @@ impl<'a> MuseModel<'a> {
         if nt == 0 { return Vec::new(); }
         let cfg = &self.cfg;
         let n = cfg.n_embd;
-        let nf = cfg.n_ff;
+        let verify = want == Want::All;
         let eps = cfg.eps;
         let post_eps = cfg.post_eps;
         let p0 = self.toks.len();
@@ -356,11 +381,7 @@ impl<'a> MuseModel<'a> {
             // pre-attention norm
             let mut nrm = vec![0f32; nt * n];
             nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, xi)| rms_norm_w(xi, &l.attn_norm, eps, o));
-            let nrefs: Vec<&[f32]> = nrm.chunks_exact(n).collect();
-            let mut q = matvec_rows(&l.wq, &nrefs);
-            let mut k = matvec_rows(&l.wk, &nrefs);
-            let v = matvec_rows(&l.wv, &nrefs);
-            let mut gate = matvec_rows(&l.wgate, &nrefs);
+            let [mut q, mut k, v, mut gate] = project([l.wq, l.wk, l.wv, l.wgate], &nrm, nt, verify);
             // Q/K norm per head, then NORM rope on local layers.
             let roped = cfg.rope[il];
             let mut tmp = vec![0f32; hd];
@@ -383,8 +404,7 @@ impl<'a> MuseModel<'a> {
             self.v_cache[il].extend_from_slice(&v);
             let mut att = self.attention(il, &q, p0, nt);
             for (a, g) in att.iter_mut().zip(&mut gate) { *a *= sigmoid(*g); }
-            let arefs: Vec<&[f32]> = att.chunks_exact(qw).collect();
-            let ao = matvec_rows(&l.wo, &arefs);
+            let [ao] = project([l.wo], &att, nt, verify);
             // post-attention norm, then residual
             let mut an = vec![0f32; nt * n];
             for t in 0..nt {
@@ -395,12 +415,9 @@ impl<'a> MuseModel<'a> {
             // pre-FFN norm
             let mut fnrm = vec![0f32; nt * n];
             fnrm.par_chunks_mut(n).zip(an.par_chunks(n)).for_each(|(o, xi)| rms_norm_w(xi, &l.ffn_norm, eps, o));
-            let frefs: Vec<&[f32]> = fnrm.chunks_exact(n).collect();
-            let mut fg = matvec_rows(&l.ffn_gate, &frefs);
-            let fu = matvec_rows(&l.ffn_up, &frefs);
+            let [mut fg, fu] = project([l.ffn_gate, l.ffn_up], &fnrm, nt, verify);
             for (g, u) in fg.iter_mut().zip(&fu) { *g = silu(*g) * *u; }
-            let grefs: Vec<&[f32]> = fg.chunks_exact(nf).collect();
-            let fd = matvec_rows(&l.ffn_down, &grefs);
+            let [fd] = project([l.ffn_down], &fg, nt, verify);
             // post-FFN norm, then residual
             let mut xn = vec![0f32; nt * n];
             for t in 0..nt {
@@ -491,7 +508,7 @@ impl<'a> MuseModel<'a> {
         seq.push((anchor, None));
         for &d in draft { seq.push((d, None)); }
         let mut logits = self.forward_seq(&seq, Want::All);
-        let (accepted, next_idx) = greedy_accepted_prefix(draft, &logits, eos);
+        let (accepted, next_idx) = greedy_accepted_prefix(draft, &mut logits, eos);
         if next_idx < draft.len() {
             let keep_len = p0 + next_idx + 1;
             self.toks.truncate(keep_len);
@@ -516,10 +533,11 @@ impl<'a> MuseModel<'a> {
 }
 
 /// Matches `draft` against greedy argmax predictions in `logits[0..draft.len()]`, stopping at the first mismatch or EOS.
-fn greedy_accepted_prefix(draft: &[u32], logits: &[Vec<f32>], eos: &[u32]) -> (Vec<u32>, usize) {
+fn greedy_accepted_prefix(draft: &[u32], logits: &mut [Vec<f32>], eos: &[u32]) -> (Vec<u32>, usize) {
     let mut accepted = Vec::with_capacity(draft.len());
     for (j, &d) in draft.iter().enumerate() {
-        let pred = crate::ops::argmax(&logits[j]) as u32;
+        // Use the same tie break as ordinary Muse decoding (last maximum).
+        let pred = crate::grammar::greedy(&mut None, &mut logits[j]);
         if pred == d && !eos.contains(&pred) {
             accepted.push(d);
         } else {
@@ -578,15 +596,16 @@ mod tests {
             k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
             cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![],
         };
-        let (accepted, _) = m.verify_greedy(0, &[1, 2, 3], &[]);
+        let (accepted, _) = m.verify_greedy(0, &[1; 15], &[]);
         assert!(accepted.is_empty());
         assert_eq!(m.pending_feats.len(), 1);
         assert_eq!(m.toks.len(), rows + 1);
         assert_eq!(m.cache_base[0], 0);
         assert_eq!(m.k_cache[0].len(), (rows + 1) * 8);
         assert_eq!(m.v_cache[0].len(), (rows + 1) * 8);
-        let (accepted, _) = m.verify_greedy(0, &[0, 0], &[]);
-        assert_eq!(accepted, [0, 0]);
+        let (accepted, _) = m.verify_greedy(0, &[7; 15], &[]);
+        assert_eq!(accepted, [7; 15]); // all logits tie
+        assert_eq!(m.pending_feats.len(), 17);
         assert_eq!(m.cache_base[0], m.toks.len() - m.cfg.window);
         assert_eq!(m.k_cache[0].len(), m.cfg.window * 8);
     }
@@ -609,9 +628,9 @@ mod tests {
     fn greedy_prefix_stops_at_first_mismatch() {
         let one_hot = |t: u32| { let mut v = vec![0f32; 8]; v[t as usize] = 1.0; v };
         let draft = [1, 2, 3];
-        let (acc, idx) = greedy_accepted_prefix(&draft, &[one_hot(1), one_hot(4), one_hot(3), one_hot(5)], &[7]);
+        let (acc, idx) = greedy_accepted_prefix(&draft, &mut [one_hot(1), one_hot(4), one_hot(3), one_hot(5)], &[7]);
         assert_eq!((acc, idx), (vec![1], 1));
-        let (acc, idx) = greedy_accepted_prefix(&draft, &[one_hot(1), one_hot(2), one_hot(3), one_hot(5)], &[7]);
+        let (acc, idx) = greedy_accepted_prefix(&draft, &mut [one_hot(1), one_hot(2), one_hot(3), one_hot(5)], &[7]);
         assert_eq!((acc, idx), (vec![1, 2, 3], 3));
     }
 }

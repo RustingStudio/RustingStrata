@@ -264,8 +264,8 @@ fn visual_snapshot(seq: &[(u32, Option<&[f32]>)]) -> Option<VisualRows> {
     Some(visual_rows(seq).map(|(i, row)| (i, row.to_vec())).collect())
 }
 
-fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)]) -> bool {
-    if cached.len() >= ids.len() || !ids.starts_with(cached) { return false; }
+fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)], cvec_ok: bool) -> bool {
+    if !cvec_ok || cached.len() >= ids.len() || !ids.starts_with(cached) { return false; }
     let Some(old) = visual else { return false };
     // Different images can have identical soft token IDs.
     let mut rows = visual_rows(&seq[..cached.len()]);
@@ -380,7 +380,24 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
         anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
         let t = std::time::Instant::now();
-        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq) { m.toks.len() } else { m.reset(); 0 };
+        #[cfg(feature = "cvec")]
+        let cvec_ok = if m.has_cvec() {
+            let want = q.cvec.unwrap_or_else(crate::cvec::active_enabled);
+            let ok = m.cvec_kv_on() == want;
+            if !ok { m.set_cvec_enabled(want); }
+            ok
+        } else {
+            true
+        };
+        #[cfg(not(feature = "cvec"))]
+        let cvec_ok = true;
+        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq, cvec_ok) {
+            m.toks.len()
+        } else {
+            m.reset();
+            visual = None;
+            0
+        };
         // A failed feed leaves part of the prompt in the cache, so the next request starts over.
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
@@ -506,28 +523,44 @@ mod chat_tests {
         let ids = [2, 3, 3, 4, 5];
         let seq = [(2, None), (3, Some(&red[..])), (3, Some(&red[..])), (4, None), (5, None)];
         let visual = visual_snapshot(&seq[..cached.len()]);
-        assert!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq));
+        assert!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq, true));
 
         let mut changed = seq;
         changed[2].1 = Some(&blue);
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &changed));
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &changed, true));
 
         let mut missing = seq;
         missing[2].1 = None;
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &missing));
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &missing, true));
 
         let mut extra = seq;
         extra[3].1 = Some(&blue);
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &extra));
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &extra, true));
 
         let shifted = [(2, None), (3, None), (3, Some(&red[..])), (4, Some(&red[..])), (5, None)];
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &shifted));
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &shifted, true));
 
-        assert!(!reusable_prefix(&cached, None, &ids, &seq));
+        assert!(!reusable_prefix(&cached, None, &ids, &seq, true));
 
         let mut appended = seq;
         appended[4] = (3, Some(&blue));
-        assert!(reusable_prefix(&cached, visual.as_ref(), &[2, 3, 3, 4, 3], &appended));
+        assert!(reusable_prefix(&cached, visual.as_ref(), &[2, 3, 3, 4, 3], &appended, true));
+    }
+
+    #[test]
+    fn prefix_reuse_invalidates_on_cvec_change() {
+        let red = [1.0, 0.0];
+        let cached = [2, 3, 4];
+        let ids = [2, 3, 4, 5];
+        let img_seq = [(2, None), (3, Some(&red[..])), (4, None), (5, None)];
+        let img_visual = visual_snapshot(&img_seq[..cached.len()]);
+        assert!(reusable_prefix(&cached, img_visual.as_ref(), &ids, &img_seq, true));
+        assert!(!reusable_prefix(&cached, img_visual.as_ref(), &ids, &img_seq, false));
+
+        let text_seq = [(2, None), (3, None), (4, None), (5, None)];
+        let text_visual = visual_snapshot(&text_seq[..cached.len()]);
+        assert!(reusable_prefix(&cached, text_visual.as_ref(), &ids, &text_seq, true));
+        assert!(!reusable_prefix(&cached, text_visual.as_ref(), &ids, &text_seq, false));
     }
 
     #[test]
@@ -542,7 +575,7 @@ mod chat_tests {
     fn text_prefix_reuse() {
         let seq = [(2, None), (3, None), (4, None)];
         let visual = visual_snapshot(&seq[..2]);
-        assert!(reusable_prefix(&[2, 3], visual.as_ref(), &[2, 3, 4], &seq));
+        assert!(reusable_prefix(&[2, 3], visual.as_ref(), &[2, 3, 4], &seq, true));
     }
 
     #[test]
