@@ -915,8 +915,16 @@ static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::e
 /// shared by all layers (the stream runs them in turn), never freed since captured graphs keep their addresses.
 const HA_T: usize = 64;
 const HA_W: usize = 64 * 514;
+// Registered pages can have a separate device address on Windows. The CPU callback
+// needs the original mapping for both the KV cache and its staging buffers.
+struct HostKv { _map: memmap2::MmapMut, host: usize }
+impl Drop for HostKv {
+    fn drop(&mut self) { unsafe { let _ = sys::cuMemHostUnregister(self.host as *mut _); } }
+}
+struct HostStage { buf: Buf, host: usize }
+
 /// Queries, partials, positions, the mailbox (mapped) and the sequence counter (device).
-static HA_STAGE: std::sync::Mutex<Option<(Buf, Buf, Buf, Buf, Buf)>> = std::sync::Mutex::new(None);
+static HA_STAGE: std::sync::Mutex<Option<(HostStage, HostStage, HostStage, Buf, Buf)>> = std::sync::Mutex::new(None);
 static CTX: std::sync::Mutex<Vec<(u64, u64, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
 /// `STRATA_KPROF`: device time of every kernel launch (CUDA events around it), summed by kernel name and launch shape
@@ -2119,8 +2127,6 @@ impl Backend for Gpu {
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
         // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
         // TLB misses), then pinned and mapped into the device with cuMemHostRegister.
-        struct Reg(#[allow(dead_code)] memmap2::MmapMut, usize);
-        impl Drop for Reg { fn drop(&mut self) { unsafe { let _ = sys::cuMemHostUnregister(self.1 as *mut _); } } }
         const HP: usize = 2 << 20;
         let len = bytes.max(1).next_multiple_of(HP);
         let mut m = memmap2::MmapMut::map_anon(len + HP)?;
@@ -2133,16 +2139,18 @@ impl Backend for Gpu {
         let r = unsafe { sys::cuMemHostRegister_v2(h as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE) };
         anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostRegister: {r:?}");
         // From here a failure drops `reg`, which unregisters the range before the mapping goes.
-        let reg = Reg(m, h);
+        let reg = HostKv { _map: m, host: h };
         let mut dev = 0;
         let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, h as *mut _, 0) };
         anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
-        anyhow::ensure!(dev == h as u64, "mapped host memory has a device address other than its host one (no UVA)");
         let b = Buf::new(dev, bytes, reg);
         // The staging of `attn_host`, made here at load time: allocating inside a graph capture breaks it.
         let mut st = HA_STAGE.lock().unwrap();
         if st.is_none() {
-            let raw = |n: usize| -> anyhow::Result<Buf> { let (b, _) = self.host_mailbox(n.div_ceil(4))?; Ok(b) };
+            let raw = |n: usize| -> anyhow::Result<HostStage> {
+                let (buf, host) = self.host_mailbox(n.div_ceil(4))?;
+                Ok(HostStage { buf, host: host as usize })
+            };
             let (mb, host) = self.host_mailbox(64)?;
             *st = Some((raw(4 * HA_T * HA_W)?, raw(4 * HA_T * HA_W)?, raw(8 * HA_T)?, mb, self.alloc(64)?));
             if std::env::var_os("STRATA_HA_MAILBOX").is_some() { crate::host_attn::start_worker(host as usize); }
@@ -2150,23 +2158,26 @@ impl Backend for Gpu {
         Ok(b)
     }
 
-    fn attn_host(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize) -> anyhow::Result<bool> {
+    fn attn_host(&self, q: u64, kc: &Buf, vc: &Buf, qg: u64, out: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize) -> anyhow::Result<bool> {
         if self.kv_mode > 2 || nt > HA_T || hd % 32 != 0 || nh % nkv != 0 || nh * (hd + 2) > HA_W { return Ok(false); }
+        let (Some(k), Some(v)) = (kc.owner::<HostKv>(), vc.owner::<HostKv>()) else { return Ok(false) };
+        let (kc, vc) = (k.host, v.host);
         let st = HA_STAGE.lock().unwrap();
         let Some((bq, bp, bs, mb, seq)) = st.as_ref() else { return Ok(false) };
-        let (bq, bp, bs, mb, seq) = (bq.addr(), bp.addr(), bs.addr(), mb.addr(), seq.addr());
+        let (hq, hp, hs) = (bq.host, bp.host, bs.host);
+        let (bq, bp, bs, mb, seq) = (bq.buf.addr(), bp.buf.addr(), bs.buf.addr(), mb.addr(), seq.addr());
         drop(st);
         let ctx = {
             let mut c = CTX.lock().unwrap();
             // Keyed by every field: a model loaded later can reuse a freed cache's addresses with other shapes.
-            let same = |a: &crate::host_attn::HostAttn| a.kc == kc as usize && a.vc == vc as usize && a.nt == nt && a.nh == nh
+            let same = |a: &crate::host_attn::HostAttn| a.kc == kc && a.vc == vc && a.nt == nt && a.nh == nh
                 && a.nkv == nkv && a.hd == hd && a.mode == self.kv_mode as u32 && a.scale.to_bits() == scale.to_bits();
             match c.iter().find(|e| same(unsafe { &*(e.3 as *const crate::host_attn::HostAttn) })) {
                 Some(e) => e.3,
                 None => {
-                    let a = Box::leak(Box::new(crate::host_attn::HostAttn { q: bq as usize, step: bs as usize, part: bp as usize,
-                        kc: kc as usize, vc: vc as usize, nh, nkv, hd, nt, scale, mode: self.kv_mode as u32 })) as *mut _ as usize;
-                    c.push((kc, vc, nt, a));
+                    let a = Box::leak(Box::new(crate::host_attn::HostAttn { q: hq, step: hs, part: hp,
+                        kc, vc, nh, nkv, hd, nt, scale, mode: self.kv_mode as u32 })) as *mut _ as usize;
+                    c.push((kc as u64, vc as u64, nt, a));
                     a
                 }
             }
