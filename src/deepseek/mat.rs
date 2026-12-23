@@ -606,10 +606,31 @@ pub(crate) mod dev {
             scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
         let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
         crate::weights::NO_FIT.set(true);
-        let id = d.upload_heap(&heap, GgmlType::F32, 1024, 1024, 1.0);
+        let src = [0u8; 64];
+        let id = d.upload_heap(&src, &heap, GgmlType::F32, 1024, 1024, 1.0);
         crate::weights::NO_FIT.set(false);
         assert!(id.is_some());
         assert!(heap.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8 + 1), "heap bytes dropped after the upload");
+    }
+    #[test]
+    fn a_second_model_of_the_file_shares_the_copy_of_a_repacked_matrix() {
+        // Each model repacks a tensor onto a heap of its own; the copy in VRAM is found under the tensor in the file.
+        let empty = || Buf::new(0, 0, ());
+        let mut d = Dev::default();
+        d.parts.push(Part { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+            stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+        let (tensor, other) = ([0u8; 64], [0u8; 64]);
+        let first: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
+        let id = d.upload_heap(&tensor, &first, GgmlType::F32, 1024, 1024, 1.0);
+        assert!(id.is_some());
+        let bytes = d.bytes();
+        let second = first.clone();
+        assert_eq!(d.upload_heap(&tensor, &second, GgmlType::F32, 1024, 1024, 1.0), id, "a second upload of one tensor");
+        assert_eq!(d.bytes(), bytes, "VRAM grew for a tensor that is already there");
+        // Another tensor gets a copy of its own, also when its repack lands on the first one's heap bytes.
+        assert_ne!(d.upload_heap(&other, &first, GgmlType::F32, 1024, 1024, 1.0), id);
+        assert!(d.bytes() > bytes);
     }
     #[test]
     fn expert_group_is_consumed_on_a_cache_hit() {
@@ -1037,15 +1058,17 @@ pub(crate) mod dev {
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(data, ty, rows, cols, scale, false)
+            self.upload_any(data, data, ty, rows, cols, scale, false)
         }
         /// `upload` of bytes on the heap (a load-time repack): the CPU paths read them after the upload, so they are
-        /// never dropped like the pages of a mapped file.
-        pub fn upload_heap(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(data, ty, rows, cols, scale, true)
+        /// never dropped like the pages of a mapped file. `src` is the mapped tensor they were made from: the copy is
+        /// found again under it, so a second model of the same file shares it instead of uploading its own repack, and
+        /// a heap address used again after a model is gone never finds that model's copy.
+        pub fn upload_heap(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            self.upload_any(src, data, ty, rows, cols, scale, true)
         }
-        fn upload_any(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
-            let key = (data.as_ptr() as usize, data.len());
+        fn upload_any(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+            let key = (src.as_ptr() as usize, src.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
