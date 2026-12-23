@@ -966,7 +966,7 @@ mod tests {
     #[ignore = "requires two CUDA GPUs with STRATA_DS_PREFILL_CHAIN=1 and STRATA_DS_PREFILL_RESIDENT=1"]
     fn cuda_fallbacks_give_vram_back() {
         use ballast::fit;
-        let mut dev = Dev { parts: (0..2).map(|d| part(Box::new(crate::cuda::Gpu::new(d).unwrap()))).collect(), ..Dev::default() };
+        let mut dev = Dev { parts: (0..2).map(|d| part(d, Box::new(crate::cuda::Gpu::new(d).unwrap()))).collect(), ..Dev::default() };
         assert!(dev.parts.iter().all(|p| p.be.ds_hc()), "set STRATA_DS_PREFILL_CHAIN=1 and STRATA_DS_PREFILL_RESIDENT=1");
         // DeepSeek V4.1's shapes; 12 MiB covers allocator granularity, and a residual buffer left behind (40 MiB) is still caught.
         let (n, slack) = (5120, 12 << 20);
