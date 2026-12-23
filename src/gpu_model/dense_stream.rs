@@ -2154,47 +2154,8 @@ pub(super) fn compute_budget_for_layout(
 }
 
 /// Identify fatal device/context errors that cannot be recovered by `reset()` alone.
-pub(super) fn driver_context_lost(error: &anyhow::Error) -> bool {
-    {
-        use cudarc::driver::{result::DriverError, sys::CUresult::*};
-        if error
-            .chain()
-            .filter_map(|cause| cause.downcast_ref::<DriverError>())
-            .any(|err| {
-                matches!(
-                    err.0,
-                    CUDA_ERROR_ECC_UNCORRECTABLE
-                        | CUDA_ERROR_ILLEGAL_ADDRESS
-                        | CUDA_ERROR_LAUNCH_TIMEOUT
-                        | CUDA_ERROR_CONTEXT_IS_DESTROYED
-                        | CUDA_ERROR_ASSERT
-                        | CUDA_ERROR_HARDWARE_STACK_ERROR
-                        | CUDA_ERROR_ILLEGAL_INSTRUCTION
-                        | CUDA_ERROR_MISALIGNED_ADDRESS
-                        | CUDA_ERROR_INVALID_ADDRESS_SPACE
-                        | CUDA_ERROR_INVALID_PC
-                        | CUDA_ERROR_LAUNCH_FAILED
-                        | CUDA_ERROR_NVLINK_UNCORRECTABLE
-                )
-            })
-        {
-            return true;
-        }
-    }
-    let msg = format!("{error:#}").to_lowercase();
-    [
-        "error_device_lost",
-        "device lost",
-        "context is destroyed",
-        "illegal memory access",
-        "unspecified launch failure",
-    ]
-    .iter()
-    .any(|needle| msg.contains(needle))
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::{Gguf, MoeOptions};
@@ -2206,9 +2167,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    struct TempDir(PathBuf);
+    pub(in crate::gpu_model) struct TempDir(PathBuf);
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(in crate::gpu_model) fn new(tag: &str) -> Self {
             static SEQ: AtomicUsize = AtomicUsize::new(0);
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
@@ -2219,7 +2180,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
-        fn path(&self) -> &Path {
+        pub(in crate::gpu_model) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -2229,25 +2190,25 @@ mod tests {
         }
     }
 
-    struct Qwen35Opts {
-        layers: usize,
-        embed: usize,
-        ff: usize,
-        vocab: usize,
-        nh: usize,
-        nkv: usize,
-        hd: usize,
-        ssm_nv: usize,
-        ssm_nk: usize,
-        ssm_dk: usize,
-        hadamard_block: usize,
-        separate_head: bool,
-        q2_weights: bool,
-        f16_norm: bool,
-        populate: bool,
-        extra_stream_tensor: Option<String>,
-        loop_second_layer: bool,
-        moe: bool,
+    pub(in crate::gpu_model) struct Qwen35Opts {
+        pub(in crate::gpu_model) layers: usize,
+        pub(in crate::gpu_model) embed: usize,
+        pub(in crate::gpu_model) ff: usize,
+        pub(in crate::gpu_model) vocab: usize,
+        pub(in crate::gpu_model) nh: usize,
+        pub(in crate::gpu_model) nkv: usize,
+        pub(in crate::gpu_model) hd: usize,
+        pub(in crate::gpu_model) ssm_nv: usize,
+        pub(in crate::gpu_model) ssm_nk: usize,
+        pub(in crate::gpu_model) ssm_dk: usize,
+        pub(in crate::gpu_model) hadamard_block: usize,
+        pub(in crate::gpu_model) separate_head: bool,
+        pub(in crate::gpu_model) q2_weights: bool,
+        pub(in crate::gpu_model) f16_norm: bool,
+        pub(in crate::gpu_model) populate: bool,
+        pub(in crate::gpu_model) extra_stream_tensor: Option<String>,
+        pub(in crate::gpu_model) loop_second_layer: bool,
+        pub(in crate::gpu_model) moe: bool,
     }
 
     impl Default for Qwen35Opts {
@@ -2293,7 +2254,7 @@ mod tests {
         out
     }
 
-    fn write_qwen35_gguf(path: &Path, opts: &Qwen35Opts) {
+    pub(in crate::gpu_model) fn write_qwen35_gguf(path: &Path, opts: &Qwen35Opts) {
         fn push_s(b: &mut Vec<u8>, s: &str) {
             b.extend_from_slice(&(s.len() as u64).to_le_bytes());
             b.extend_from_slice(s.as_bytes());
@@ -2661,7 +2622,7 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    enum MockEvent {
+    pub(in crate::gpu_model) enum MockEvent {
         Zero(u64, usize),
         PinHostRw { addr: usize, len: usize },
         UnpinHost { addr: usize, len: usize },
@@ -2685,7 +2646,7 @@ mod tests {
         SyncFreed,
     }
 
-    struct MockGpu {
+    pub(in crate::gpu_model) struct MockGpu {
         name: &'static str,
         capability: AsyncCopyCapability,
         next_addr: AtomicU64,
@@ -2694,7 +2655,7 @@ mod tests {
         alloc_align: u64,
         htod_calls: AtomicUsize,
         htod_bytes: AtomicU64,
-        graph_calls: AtomicUsize,
+        pub(in crate::gpu_model) graph_calls: AtomicUsize,
         sync_calls: AtomicUsize,
         sync_freed_calls: AtomicUsize,
         in_copy: AtomicBool,
@@ -2707,12 +2668,12 @@ mod tests {
         beside_forced: AtomicBool,
         fail_upload_addr: AtomicUsize,
         fail_sync: Mutex<Option<String>>,
-        fail_copy_join: Mutex<Option<String>>,
-        fail_sync_freed: Mutex<Option<String>>,
+        pub(in crate::gpu_model) fail_copy_join: Mutex<Option<String>>,
+        pub(in crate::gpu_model) fail_sync_freed: Mutex<Option<String>>,
     }
 
     impl MockGpu {
-        fn new(name: &'static str, free_vram: usize, total_vram: usize) -> Arc<Self> {
+        pub(in crate::gpu_model) fn new(name: &'static str, free_vram: usize, total_vram: usize) -> Arc<Self> {
             let cap = match name {
                 "cuda" | "hip" => AsyncCopyCapability::DedicatedCopyQueue,
                 "vulkan" => AsyncCopyCapability::DedicatedCopyQueue,
@@ -2721,7 +2682,7 @@ mod tests {
             Self::with_capability(name, free_vram, total_vram, cap)
         }
 
-        fn with_capability(
+        pub(in crate::gpu_model) fn with_capability(
             name: &'static str,
             free_vram: usize,
             total_vram: usize,
@@ -2754,7 +2715,7 @@ mod tests {
             })
         }
 
-        fn take_events(&self) -> Vec<MockEvent> {
+        pub(in crate::gpu_model) fn take_events(&self) -> Vec<MockEvent> {
             std::mem::take(&mut *self.events.lock().unwrap())
         }
 
@@ -2762,7 +2723,7 @@ mod tests {
             self.events.lock().unwrap().push(ev);
         }
 
-        fn is_range_pinned(&self, addr: usize, len: usize) -> bool {
+        pub(in crate::gpu_model) fn is_range_pinned(&self, addr: usize, len: usize) -> bool {
             let end = addr.saturating_add(len);
             self.pinned
                 .lock()
@@ -2772,7 +2733,7 @@ mod tests {
         }
     }
 
-    struct MockHandle(Arc<MockGpu>);
+    pub(in crate::gpu_model) struct MockHandle(pub(in crate::gpu_model) Arc<MockGpu>);
 
     impl Backend for MockHandle {
         fn name(&self) -> &'static str {
@@ -3340,6 +3301,7 @@ mod tests {
         let err2 = GpuModel::load_with_stream_config(&ms, Box::new(MockHandle(vram_reject_2)), 64, 16, 0, 0, 1, WeightStreamConfig::async_double(), None)
             .err().unwrap().to_string();
         assert!(err2.contains("VRAM budget exceeded"), "{err2}");
+        eprintln!("Mock load at {between_vram} bytes free: {err2}");
 
         // Unified host RAM cap enforcement under both sync and async.
         let ok_vram = MockGpu::new("cuda", 512 << 20, 1024 << 20);
@@ -3350,6 +3312,7 @@ mod tests {
         assert!(below_minimum.contains("RAM cap"), "{below_minimum}");
         let exact_minimum = GpuModel::load_with_stream_config(&ms, Box::new(MockHandle(ok_vram)), 64, 16, 0, 0, 1, WeightStreamConfig::async_double(), Some(minimum as u64));
         assert!(exact_minimum.is_ok(), "exact minimum host RAM cap should be accepted: {:?}", exact_minimum.err());
+        eprintln!("Mock host cap: accepted {minimum} bytes, rejected {} bytes: {below_minimum}", minimum - 1);
     }
 
     #[test]
@@ -3476,410 +3439,9 @@ mod tests {
         gm.finish_stream_layer(2).unwrap();
     }
 
-    #[test]
-    fn destructor_drain_failures() {
-        let dir = TempDir::new("drop_drain_failure");
-        let path = dir.path().join("qwen35.gguf");
-        write_qwen35_gguf(&path, &Qwen35Opts::default());
-        let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
-        let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-        let gm = GpuModel::load_with_stream_config(
-            &m, Box::new(MockHandle(mock.clone())), 64, 4, 0, 0, 0,
-            WeightStreamConfig::async_double(), None,
-        ).unwrap();
-        gm.stage_stream_layer(0).unwrap();
-        let (slab_addr, slab_len) = {
-            let stream = gm.stream.as_ref().unwrap();
-            (stream.host_slab.as_ptr() as usize, stream.host_slab.len())
-        };
-        assert!(mock.is_range_pinned(slab_addr, slab_len));
-
-        // A failed join is recoverable at destruction only when the full queue drain succeeds.
-        *mock.fail_copy_join.lock().unwrap() = Some("injected copy_join failure".into());
-        mock.take_events();
-        drop(gm);
-        let events = mock.take_events();
-        let join = events.iter().position(|e| *e == MockEvent::CopyJoin).unwrap();
-        let drain = events.iter().position(|e| *e == MockEvent::SyncFreed).unwrap();
-        let unpin = events.iter().position(|e| matches!(e, MockEvent::UnpinHost { .. })).unwrap();
-        assert!(join < drain && drain < unpin);
-        assert!(!mock.is_range_pinned(slab_addr, slab_len));
-
-        // A failed full drain must abort before GpuModel fields or backend Drop can unpin/free
-        // storage still reachable by DMA. Exercise the real destructor in a child process.
-        let sentinel = dir.path().join("unpin-after-failed-drain");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("gpu_model::dense_stream::tests::destructor_sync_freed_failure_child")
-            .arg("--nocapture")
-            .env("STRATA_TEST_FAILED_FINAL_DRAIN", "1")
-            .env("STRATA_TEST_UNPIN_SENTINEL", &sentinel)
-            .output().unwrap();
-        assert!(!output.status.success(), "failed final drain must not return normally");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("final GPU drain failed"));
-        assert!(!sentinel.exists(), "failed final drain must not unpin the DMA source");
-        #[cfg(unix)] {
-            use std::os::unix::process::ExitStatusExt;
-            assert_eq!(output.status.signal(), Some(6), "failed final drain must abort");
-        }
-    }
-
-    #[test]
-    fn destructor_sync_freed_failure_child() {
-        if std::env::var_os("STRATA_TEST_FAILED_FINAL_DRAIN").is_none() { return; }
-        let dir = TempDir::new("drop_full_drain_failure");
-        let path = dir.path().join("qwen35.gguf");
-        write_qwen35_gguf(&path, &Qwen35Opts::default());
-        let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
-        let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-        let gm = GpuModel::load_with_stream_config(
-            &m, Box::new(MockHandle(mock.clone())), 64, 4, 0, 0, 0,
-            WeightStreamConfig::async_double(), None,
-        ).unwrap();
-        gm.stage_stream_layer(0).unwrap();
-        *mock.fail_sync_freed.lock().unwrap() = Some("injected sync_freed failure".into());
-        drop(gm);
-        panic!("failed full drain must abort before this line");
-    }
-
     // Process-wide RSS and peak RSS can change while unrelated tests run.
-    fn stable_stats(gm: &GpuModel<'_>) -> DenseStreamStats {
+    pub(in crate::gpu_model) fn stable_stats(gm: &GpuModel<'_>) -> DenseStreamStats {
         DenseStreamStats { measured_rss_bytes: None, measured_hwm_bytes: None, ..gm.stream_stats().unwrap() }
-    }
-
-    #[test]
-    fn async_event_ordering_staging_ownership_and_host_lifetime() {
-        let dir = TempDir::new("async_order");
-        let path = dir.path().join("qwen35.gguf");
-        write_qwen35_gguf(&path, &Qwen35Opts::default());
-        let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
-        let layer_sum: usize = (0..4).map(|il| stream_layer_layout(&m, il, "cuda").unwrap().1).sum();
-
-        // 1. Synchronous reference (1 buffer, prefetch 0): one sync per upload plus one before each reuse, 0 GPU waits, unpinned slab.
-        {
-            let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let mut gm = GpuModel::load_with_stream_config(
-                &m,
-                Box::new(MockHandle(mock.clone())),
-                64,
-                4,
-                0,
-                0,
-                0,
-                WeightStreamConfig::sync(),
-                None,
-            )
-            .unwrap();
-            let st0 = gm.stream_stats().unwrap();
-            assert_eq!((st0.mode, st0.buffers, st0.prefetch, st0.host_pinned), (WeightStreamMode::Sync, 1, 0, false));
-            mock.take_events();
-            gm.step(1).unwrap();
-            let st = gm.stream_stats().unwrap();
-            assert_eq!(st.htod_transfers, 4);
-            assert_eq!(st.htod_bytes, layer_sum as u64);
-            assert_eq!(st.per_layer_host_syncs, 7);
-            assert_eq!(st.ready_waits, 0);
-            assert_eq!(st.consumed_waits, 0);
-            assert_eq!(st.overlap_opportunities, 0);
-            assert_eq!(st.slot_transfers, [4, 0]);
-        }
-
-        // 2. Async single-buffer (1 buffer, prefetch 0) on DedicatedCopyQueue:
-        //    0 per-layer host syncs, pinned host slab, L0 uses CopyIndependent, L1..3 use CopyBeside,
-        //    every transfer is followed by CopyJoin before compute reads slot 0.
-        {
-            let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let mut gm = GpuModel::load_with_stream_config(
-                &m,
-                Box::new(MockHandle(mock.clone())),
-                64,
-                4,
-                0,
-                0,
-                0,
-                WeightStreamConfig::async_single(),
-                None,
-            )
-            .unwrap();
-            let (slab_addr, slab_len) = {
-                let ds = gm.stream.as_ref().unwrap();
-                let sl = ds.host_slab.as_ref();
-                (sl.as_ptr() as usize, sl.len())
-            };
-            let slot0_lo = gm.stream.as_ref().unwrap().slots[0].buf.addr();
-            let slot0_hi = slot0_lo + gm.stream.as_ref().unwrap().slots[0].buf.len() as u64;
-            let load_events = mock.take_events();
-            assert!(load_events.contains(&MockEvent::Sync));
-            assert!(
-                load_events.contains(&MockEvent::PinHostRw { addr: slab_addr, len: slab_len }),
-                "async mode on CUDA must pin page-aligned host slab"
-            );
-            assert_eq!(slab_addr % HOST_PAGE_ALIGN, 0);
-            assert_eq!(slab_len % HOST_PAGE_ALIGN, 0);
-
-            gm.step(1).unwrap();
-            let evs = mock.take_events();
-            let st = gm.stream_stats().unwrap();
-            assert_eq!((st.mode, st.buffers, st.prefetch), (WeightStreamMode::Async, 1, 0));
-            assert!(st.host_pinned && st.pinned_host_bytes == slab_len);
-            assert_eq!(st.htod_transfers, 4);
-            assert_eq!(st.htod_bytes, layer_sum as u64);
-            assert_eq!(st.per_layer_host_syncs, 0, "async single-buffer must issue ZERO per-layer host syncs");
-            assert_eq!(st.ready_waits, 4);
-            assert_eq!(st.consumed_waits, 3);
-            assert_eq!(st.overlap_opportunities, 0);
-            assert_eq!(st.slot_transfers, [4, 0]);
-            assert_eq!(mock.graph_calls.load(Ordering::Relaxed), 0);
-
-            // Inspect exact copy/wait ordering: 1 CopyIndependent + 3 CopyBeside, each inside copy queue,
-            // reading from pinned host slab, writing to slot0, followed by CopyJoin before ComputeWeightRead(slot0).
-            let mut n_ind = 0usize;
-            let mut n_beside = 0usize;
-            let mut n_sync_before_end = 0usize;
-            let mut last_htod_idx = None;
-            let mut last_wait_idx = None;
-            let mut htod_count = 0usize;
-            for (idx, ev) in evs.iter().enumerate() {
-                match *ev {
-                    MockEvent::CopyIndependentStart => n_ind += 1,
-                    MockEvent::CopyBesideStart => n_beside += 1,
-                    MockEvent::Htod { in_copy, src_addr, src_len, dst_addr, src_pinned, .. } => {
-                        if dst_addr >= slot0_lo && dst_addr < slot0_hi {
-                            assert!(in_copy, "streamed layer H2D must execute on copy queue");
-                            assert!(src_pinned, "streamed layer H2D must read from pinned host slab");
-                            assert!(src_addr >= slab_addr && src_addr + src_len <= slab_addr + slab_len);
-                            last_htod_idx = Some(idx);
-                            htod_count += 1;
-                        }
-                    }
-                    MockEvent::CopyJoin => {
-                        if last_htod_idx.is_some_and(|h| h < idx) {
-                            last_wait_idx = Some(idx);
-                        }
-                    }
-                    MockEvent::ComputeWeightRead { weight_addr } => {
-                        if weight_addr >= slot0_lo && weight_addr < slot0_hi {
-                            assert!(
-                                last_wait_idx.is_some_and(|w| w > last_htod_idx.unwrap() && w < idx),
-                                "compute read from slot 0 must occur AFTER CopyJoin for the latest H2D"
-                            );
-                        }
-                    }
-                    MockEvent::Sync if htod_count < 4 => n_sync_before_end += 1,
-                    _ => {}
-                }
-            }
-            assert_eq!((n_ind, n_beside, htod_count, n_sync_before_end), (1, 3, 4, 0));
-
-            // Host-buffer lifetime on Drop: CopyJoin -> SyncFreed -> UnpinHost in strict order!
-            drop(gm);
-            let drop_evs = mock.take_events();
-            let pos_join = drop_evs.iter().position(|e| *e == MockEvent::CopyJoin).expect("Drop must call copy_join");
-            let pos_sync = drop_evs.iter().position(|e| *e == MockEvent::SyncFreed).expect("Drop must call sync_freed");
-            let pos_unpin = drop_evs
-                .iter()
-                .position(|e| *e == MockEvent::UnpinHost { addr: slab_addr, len: slab_len })
-                .expect("Drop must unpin host slab");
-            assert!(pos_join < pos_sync && pos_sync < pos_unpin, "Drop drain order violated: {drop_evs:?}");
-        }
-
-        // 3. Async double-buffer (2 buffers, prefetch 0) on DedicatedCopyQueue:
-        //    Independent disjoint slots, per-slot consumed_mark (L2 waits on L0's mark, L3 waits on L1's mark),
-        //    concurrent-queue CopyIndependent transfers, multi-chunk prefill continuity, and mid-transfer fault drain!
-        {
-            let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let mut gm = GpuModel::load_with_stream_config(
-                &m,
-                Box::new(MockHandle(mock.clone())),
-                64,
-                4,
-                0,
-                0,
-                0,
-                WeightStreamConfig::async_double(),
-                None,
-            )
-            .unwrap();
-            let slot0_lo = gm.stream.as_ref().unwrap().slots[0].buf.addr();
-            let slot0_hi = slot0_lo + gm.stream.as_ref().unwrap().slots[0].buf.len() as u64;
-            let slot1_lo = gm.stream.as_ref().unwrap().slots[1].buf.addr();
-            let slot1_hi = slot1_lo + gm.stream.as_ref().unwrap().slots[1].buf.len() as u64;
-            assert!(slot0_hi <= slot1_lo || slot1_hi <= slot0_lo);
-            assert!(mock.take_events().contains(&MockEvent::Sync), "finish slot initialization before independent DMA");
-
-            // Single forward pass over 4 streamed layers: L0(s0), L1(s1), L2(s0), L3(s1).
-            gm.step(1).unwrap();
-            let evs = mock.take_events();
-            let st = gm.stream_stats().unwrap();
-            assert_eq!((st.mode, st.buffers, st.prefetch), (WeightStreamMode::Async, 2, 0));
-            assert!(st.copy_queue_overlap);
-            assert_eq!(st.htod_transfers, 4);
-            assert_eq!(st.per_layer_host_syncs, 0);
-            assert_eq!(st.ready_waits, 4);
-            assert_eq!(st.consumed_waits, 2, "only L2 (slot0) and L3 (slot1) reuse a slot in a 4-layer pass");
-            assert_eq!(st.slot_transfers, [2, 2]);
-            assert_eq!(st.ping_pong_switches, 3);
-            assert_eq!(st.overlap_opportunities, 3, "L1, L2, L3 schedule onto alternate slot on dedicated queue");
-
-            // Extract exact event sequence for slot transfers, main_marks, and copy_waits!
-            let mut marks_in_order = Vec::new();
-            let mut waits_in_order = Vec::new();
-            let mut layer_slots = Vec::new();
-            let mut active_slot: Option<usize> = None;
-            let mut waited_for_active = false;
-            for ev in &evs {
-                match *ev {
-                    MockEvent::CopyBesideStart => panic!("double-buffer async must use copy_waits + copy_independent, not copy_beside"),
-                    MockEvent::CopyWaits(mark) => waits_in_order.push(mark),
-                    MockEvent::Htod { in_copy, dst_addr, .. } if dst_addr == slot0_lo || dst_addr == slot1_lo => {
-                        assert!(in_copy);
-                        let s = if dst_addr == slot0_lo { 0 } else { 1 };
-                        layer_slots.push(s);
-                        active_slot = Some(s);
-                        waited_for_active = false;
-                    }
-                    MockEvent::CopyJoin => {
-                        if active_slot.is_some() {
-                            waited_for_active = true;
-                        }
-                    }
-                    MockEvent::ComputeWeightRead { weight_addr } => {
-                        let in_s0 = weight_addr >= slot0_lo && weight_addr < slot0_hi;
-                        let in_s1 = weight_addr >= slot1_lo && weight_addr < slot1_hi;
-                        if in_s0 || in_s1 {
-                            assert!(waited_for_active, "compute read weight before CopyJoin");
-                            let read_slot = if in_s0 { 0 } else { 1 };
-                            assert_eq!(Some(read_slot), active_slot, "layer read wrong staging slot");
-                        }
-                    }
-                    MockEvent::MainMark(id) => marks_in_order.push(id),
-                    _ => {}
-                }
-            }
-            assert_eq!(layer_slots, vec![0, 1, 0, 1], "ping-pong slot order must alternate 0, 1, 0, 1");
-            assert_eq!(marks_in_order.len(), 4, "4 layers -> 4 consumed MainMarks");
-            // L2 (slot 0) MUST wait on marks[0] (L0), and L3 (slot 1) MUST wait on marks[1] (L1)!
-            assert_eq!(waits_in_order, vec![marks_in_order[0], marks_in_order[1]]);
-
-            // Multi-chunk prefill (6 tokens with chunk=4 -> 2 chunks = 8 transfers inside ONE stream_operation):
-            // Chunk 1's L0 (slot 0) must wait on chunk 0's L2 mark (slot 0), and chunk 1's L1 on chunk 0's L3 mark!
-            mock.take_events();
-            gm.prefill(&[1, 2, 3, 4, 5, 6]).unwrap();
-            let pf_evs = mock.take_events();
-            let pf_marks: Vec<usize> = pf_evs.iter().filter_map(|e| if let MockEvent::MainMark(id) = *e { Some(id) } else { None }).collect();
-            let pf_waits: Vec<usize> = pf_evs.iter().filter_map(|e| if let MockEvent::CopyWaits(id) = *e { Some(id) } else { None }).collect();
-            assert_eq!(pf_marks.len(), 8);
-            assert_eq!(pf_waits, pf_marks[..6].to_vec(), "every slot reuse across chunks must wait on its own slot's 2-layers-ago mark");
-
-            // Mid-transfer fault injection (BeforeCopyJoin): must drain via CopyJoin + SyncFreed and lock out until reset!
-            mock.take_events();
-            gm.stream.as_mut().unwrap().fault.set(Some(StreamFault::BeforeCopyJoin(2)));
-            let err = gm.step(1).unwrap_err();
-            assert!(format!("{err:#}").contains("reset before continuing"), "{err:#}");
-            let fault_evs = mock.take_events();
-            let fj = fault_evs.iter().rposition(|e| *e == MockEvent::CopyJoin).expect("fault must drain with copy_join");
-            let fs = fault_evs.iter().rposition(|e| *e == MockEvent::SyncFreed).expect("fault must drain with sync_freed");
-            assert!(fj < fs, "fault drain must run copy_join before sync_freed");
-            // Slots must be idle after fault drain and retries locked out with 0 H2D!
-            let before = stable_stats(&gm);
-            assert!(gm.step(2).is_err());
-            assert_eq!(stable_stats(&gm), before);
-            gm.reset().unwrap();
-            gm.step(2).unwrap();
-
-            // If SyncFreed fails during error drain, health must escalate immediately to ReloadRequired!
-            *mock.fail_sync_freed.lock().unwrap() = Some("simulated device lost during drain".into());
-            gm.stream.as_mut().unwrap().fault.set(Some(StreamFault::BeforeCopyJoin(1)));
-            let fatal = gm.step(3).unwrap_err();
-            assert!(format!("{fatal:#}").contains("reload the model"), "{fatal:#}");
-            assert!(gm.reset().unwrap_err().to_string().contains("reload the model"));
-        }
-    }
-
-    #[test]
-    fn mock_h2d_counts_graph_disablement_and_fault_recovery() {
-        let dir = TempDir::new("mock_flow");
-        let path = dir.path().join("qwen35.gguf");
-        write_qwen35_gguf(&path, &Qwen35Opts::default());
-        let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
-
-        // Default execution & full-resident (`resident_layers == n_layer`) regression: graphs allowed, no streaming state.
-        let mock_def = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-        let mut gm_def = GpuModel::load(&m, Box::new(MockHandle(mock_def.clone())), 64, 16, 0, 0).unwrap();
-        assert!(gm_def.stream_stats().is_none());
-        gm_def.step(1).unwrap();
-        assert!(mock_def.graph_calls.load(Ordering::Relaxed) >= 1);
-
-        let mock_n = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-        let mut gm_n = GpuModel::load_with_resident_layers(&m, Box::new(MockHandle(mock_n.clone())), 64, 16, 0, 0, 4, None).unwrap();
-        assert!(gm_n.stream_stats().is_none());
-        gm_n.step(1).unwrap();
-        assert!(mock_n.graph_calls.load(Ordering::Relaxed) >= 1);
-
-        // Streamed (`resident_layers = 1` of 4 layers -> 3 streamed layers) across sync, async-1, and async-2!
-        let layer_sum: usize = (1..4).map(|il| stream_layer_layout(&m, il, "cuda").unwrap().1).sum();
-        let max_layer: usize = (1..4).map(|il| stream_layer_layout(&m, il, "cuda").unwrap().1).max().unwrap();
-        for cfg in [
-            WeightStreamConfig::sync(),
-            WeightStreamConfig::async_single(),
-            WeightStreamConfig::async_double(),
-        ] {
-            let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let mut gm = GpuModel::load_with_stream_config(&m, Box::new(MockHandle(mock.clone())), 64, 4, 0, 0, 1, cfg, None).unwrap();
-            assert_eq!(gm.graph_allowed(), false);
-            let st0 = gm.stream_stats().unwrap();
-            assert_eq!((st0.resident_layers, st0.total_layers, st0.htod_bytes, st0.htod_transfers), (1, 4, 0, 0));
-            assert_eq!(st0.staging_total_bytes, max_layer * cfg.buffers);
-
-            // Prefill 4 tokens (1 chunk of 4) + 2 decode steps = 3 passes = 9 streamed layer H2D transfers.
-            gm.prefill(&[1, 2, 3, 4]).unwrap();
-            let st_pf = gm.stream_stats().unwrap();
-            assert_eq!(st_pf.htod_bytes, layer_sum as u64);
-            assert_eq!(st_pf.htod_transfers, 3);
-            gm.save_state().unwrap();
-            gm.step(5).unwrap();
-            gm.step_greedy(6).unwrap();
-            assert_eq!(mock.graph_calls.load(Ordering::Relaxed), 0, "graphs must stay off during streaming");
-            let st_dec = gm.stream_stats().unwrap();
-            assert_eq!(st_dec.htod_transfers, 9);
-            assert_eq!(st_dec.htod_bytes, 3 * layer_sum as u64);
-            gm.restore_state().unwrap();
-
-            // Fault injection mid-forward -> sequence locked to ResetRequired without any extra H2D on retry.
-            let mut faults = vec![
-                StreamFault::AfterUpload(2),
-                StreamFault::AfterRecurrent(2),
-                StreamFault::BetweenLayers(2),
-                StreamFault::ReadLogits,
-                StreamFault::FinalSync,
-            ];
-            if cfg.mode == WeightStreamMode::Async {
-                faults.insert(0, StreamFault::BeforeCopyJoin(2));
-            }
-            for fault in faults {
-                gm.stream.as_mut().unwrap().fault.set(Some(fault));
-                let err = gm.step(1).unwrap_err();
-                assert!(format!("{err:#}").contains("reset before continuing"), "{err:#}");
-                let before = stable_stats(&gm);
-                let err2 = gm.step(2).unwrap_err();
-                assert!(format!("{err2:#}").contains("reset the sequence"), "{err2:#}");
-                assert!(gm.restore_state().is_err());
-                assert_eq!(stable_stats(&gm), before, "rejected operations must issue zero H2D transfers");
-                gm.reset().unwrap();
-                assert!(gm.restore_state().unwrap_err().to_string().contains("no valid dense stream checkpoint"));
-            }
-
-            // Unrecoverable failure on reset transitions to ReloadRequired and blocks subsequent reset.
-            gm.stream.as_mut().unwrap().fault.set(Some(StreamFault::ResetSync));
-            let err = gm.reset().unwrap_err();
-            assert!(format!("{err:#}").contains("reload the model"), "{err:#}");
-            assert!(gm.reset().unwrap_err().to_string().contains("reload the model"));
-            assert!(gm.step(1).unwrap_err().to_string().contains("reload the model"));
-        }
     }
 
     fn is_hip_device_unavailable(err: &anyhow::Error) -> bool {
@@ -4806,71 +4368,6 @@ mod tests {
     }
 
     #[test]
-    fn per_slot_staging_runtime_h2d_ordering_and_fault_recovery() {
-        let dir = TempDir::new("per_slot_runtime");
-        let p = dir.path().join("asym_runtime.gguf");
-        write_qwen35_gguf(
-            &p,
-            &Qwen35Opts {
-                layers: 4,
-                ..Qwen35Opts::default()
-            },
-        );
-        let g = Gguf::open(&p).unwrap();
-        let m = Model::load(&g).unwrap();
-
-        let mut h2d_summary = Vec::new();
-        for cfg in [WeightStreamConfig::sync(), WeightStreamConfig::async_single(), WeightStreamConfig::async_double()] {
-            let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let budget = compute_budget(&m, &MockHandle(mock.clone()), 64, 16, 2, 0, cfg).unwrap();
-            let mut gm = GpuModel::load_with_stream_config(
-                &m, Box::new(MockHandle(mock.clone())), 64, 16, 0, 0, 2, cfg, None,
-            ).unwrap();
-            let st0 = gm.stream_stats().unwrap();
-            assert_eq!(st0.staging_total_bytes, budget.staging);
-            assert_eq!(st0.staging_slot_bytes, budget.staging_slot);
-            assert_eq!(st0.staging_slot_capacities, budget.staging_slot_capacities);
-            if cfg.buffers == 2 {
-                assert_ne!(st0.staging_slot_capacities[0], st0.staging_slot_capacities[1]);
-                assert!(st0.staging_total_bytes < 2 * st0.staging_slot_bytes);
-            }
-
-            let logits = gm.stream_operation(|model| {
-                for _pass in 0..2 {
-                    for il in 2..model.m.cfg.n_layer {
-                        model.stage_stream_layer(il)?;
-                        model.finish_stream_layer(il)?;
-                    }
-                }
-                Ok(vec![0.0f32; 4])
-            }).unwrap();
-            assert_eq!(logits.len(), 4);
-            let st1 = gm.stream_stats().unwrap();
-            h2d_summary.push((st1.htod_transfers, st1.htod_bytes));
-            if cfg == WeightStreamConfig::async_double() {
-                assert_eq!(st1.slot_transfers, [2, 2]);
-                assert_eq!(st1.ready_waits, 4);
-                assert_eq!(st1.consumed_waits, 2);
-
-                // Fault injection & reset recovery must leave slots idle and model usable.
-                gm.stream.as_ref().unwrap().fault.set(Some(StreamFault::AfterUpload(3)));
-                assert!(gm.stream_operation(|model| {
-                    model.stage_stream_layer(2)?;
-                    model.finish_stream_layer(2)?;
-                    model.stage_stream_layer(3)
-                }).is_err());
-                gm.reset().unwrap();
-                for slot in &gm.stream.as_ref().unwrap().slots {
-                    assert_eq!(slot.state.get(), SlotState::Idle);
-                }
-            }
-        }
-        assert_eq!(h2d_summary[0], h2d_summary[1]);
-        assert_eq!(h2d_summary[1], h2d_summary[2]);
-        assert_eq!(h2d_summary[0].0, 4);
-    }
-
-    #[test]
     fn stage_c1_avoidable_staging_assessment_and_promotion() {
         let dir = TempDir::new("stage_c1");
         let p = dir.path().join("q35_c1.gguf");
@@ -5111,129 +4608,6 @@ mod tests {
     }
 
     #[test]
-    fn async_lookahead_event_ordering_asymmetric_slots_and_fault_recovery() {
-        let dir = TempDir::new("async_lookahead");
-        let p = dir.path().join("q35_lookahead.gguf");
-        // 5-layer Qwen3.5 hybrid gives odd/even streamed counts and asymmetric per-slot capacities.
-        write_qwen35_gguf(&p, &Qwen35Opts { layers: 5, ..Qwen35Opts::default() });
-        let g = Gguf::open(&p).unwrap();
-        let m = Model::load(&g).unwrap();
-
-        // 1. DedicatedCopyQueue with resident_layers=1 (4 streamed layers: L1..L4, even count):
-        //    First streamed layer L1 must be prefetched BEFORE resident layer L0 compute, and L2..L4
-        //    must be prefetched BEFORE the preceding streamed layer's compute finishes.
-        let cfg_p0 = WeightStreamConfig::async_double();
-        let cfg_p1 = WeightStreamConfig::async_double_prefetch();
-        for res in [0usize, 1, 2] {
-            let mock0 = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let mut gm0 = GpuModel::load_with_stream_config(
-                &m, Box::new(MockHandle(mock0.clone())), 64, 16, 0, 0, res, cfg_p0, None,
-            ).unwrap();
-            let mock1 = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let mut gm1 = GpuModel::load_with_stream_config(
-                &m, Box::new(MockHandle(mock1.clone())), 64, 16, 0, 0, res, cfg_p1, None,
-            ).unwrap();
-            let st0_init = gm0.stream_stats().unwrap();
-            let st1_init = gm1.stream_stats().unwrap();
-            assert_eq!(st1_init.staging_slot_capacities, st0_init.staging_slot_capacities, "lookahead must not increase staging capacity");
-            assert_eq!(st1_init.staging_total_bytes, st0_init.staging_total_bytes);
-            assert_eq!(st0_init.prefetch, 0);
-            assert_eq!(st1_init.prefetch, 1);
-
-            let _ = mock1.take_events();
-            gm0.step(1).unwrap();
-            gm1.step(1).unwrap();
-            let evs = mock1.take_events();
-            let st0 = gm0.stream_stats().unwrap();
-            let st1 = gm1.stream_stats().unwrap();
-            let n_streamed = (5 - res) as u64;
-            assert_eq!(st1.htod_transfers, n_streamed);
-            assert_eq!(st1.htod_bytes, st0.htod_bytes, "lookahead must not change H2D bytes");
-            assert_eq!(st1.ready_waits, n_streamed);
-            assert_eq!(st1.per_layer_host_syncs, 0);
-
-            let slot0_lo = gm1.stream.as_ref().unwrap().slots[0].buf.addr();
-            let slot1_lo = gm1.stream.as_ref().unwrap().slots[1].buf.addr();
-            let first_htod = evs.iter().position(|e| matches!(e, MockEvent::Htod { in_copy: true, dst_addr, .. } if *dst_addr == slot0_lo)).unwrap();
-            let first_compute = evs.iter().position(|e| matches!(e, MockEvent::ComputeWeightRead { .. })).unwrap();
-            assert!(first_htod < first_compute, "res={res}: first streamed layer must submit H2D before compute starts");
-            // Second streamed layer (slot 1) must submit before first streamed layer's MainMark.
-            if 5 - res >= 2 {
-                let first_mark = evs.iter().position(|e| matches!(e, MockEvent::MainMark(_))).unwrap();
-                let second_htod = evs.iter().position(|e| matches!(e, MockEvent::Htod { in_copy: true, dst_addr, .. } if *dst_addr == slot1_lo)).unwrap();
-                assert!(second_htod < first_mark, "res={res}: next streamed layer must prefetch before current layer completes");
-            }
-            // No pending Prefetching slots left after stream_operation exits.
-            for slot in &gm1.stream.as_ref().unwrap().slots {
-                assert_eq!(slot.state.get(), SlotState::Idle);
-            }
-        }
-
-        // 2. SingleQueueGpuAsync (Vulkan without dedicated transfer queue): lookahead must stay disabled.
-        {
-            let mock_sq = MockGpu::with_capability("vulkan", 512 << 20, 1024 << 20, AsyncCopyCapability::SingleQueueGpuAsync);
-            let mut gm_sq = GpuModel::load_with_stream_config(
-                &m, Box::new(MockHandle(mock_sq.clone())), 64, 16, 0, 0, 1, cfg_p1, None,
-            ).unwrap();
-            let _ = mock_sq.take_events();
-            gm_sq.step(1).unwrap();
-            let st_sq = gm_sq.stream_stats().unwrap();
-            assert_eq!(st_sq.prefetch, 0, "SingleQueueGpuAsync must not activate hardware lookahead");
-            assert_eq!(st_sq.htod_transfers, 4);
-            assert_eq!(st_sq.ready_waits, 0);
-        }
-
-        // 3. Pending-transfer fault recovery during in-flight prefetch: must drain via copy_join + sync_freed
-        //    and reset all slots to Idle so subsequent steps succeed after reset().
-        {
-            let mock_f = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let mut gm_f = GpuModel::load_with_stream_config(
-                &m, Box::new(MockHandle(mock_f.clone())), 64, 16, 0, 0, 1, cfg_p1, None,
-            ).unwrap();
-            let _ = mock_f.take_events();
-            // Fault right after L1 while L2 is Prefetching in slot 1.
-            gm_f.stream.as_ref().unwrap().fault.set(Some(StreamFault::BetweenLayers(1)));
-            assert!(gm_f.step(1).is_err());
-            let evs = mock_f.take_events();
-            assert!(evs.contains(&MockEvent::CopyJoin));
-            assert!(evs.contains(&MockEvent::SyncFreed));
-            for slot in &gm_f.stream.as_ref().unwrap().slots {
-                assert_eq!(slot.state.get(), SlotState::Idle);
-            }
-            gm_f.reset().unwrap();
-            gm_f.step(1).unwrap();
-            for slot in &gm_f.stream.as_ref().unwrap().slots {
-                assert_eq!(slot.state.get(), SlotState::Idle);
-            }
-        }
-
-        // 4. Non-contiguous schedule with lookahead: L0 resident, L1 partial, L2 resident (gap!),
-        //    L3 streamed, L4 streamed -> lookahead must jump across L2 (prefetch L3 during L1).
-        {
-            let mut promoted = vec![(1, "attn_qkv.weight")];
-            for name in layer_dense_tensor_names(&m, 2) {
-                promoted.push((2, name));
-            }
-            let plan = DensePlacementPlan::with_promoted(&m, 1, &promoted).unwrap();
-            let mock_nc = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-            let mut gm_nc = GpuModel::load_with_placement(
-                &m, Box::new(MockHandle(mock_nc.clone())), 64, 16, 0, 0, plan, cfg_p1, None,
-            ).unwrap();
-            assert_eq!(gm_nc.stream.as_ref().unwrap().streamed_layers, vec![1, 3, 4]);
-            let _ = mock_nc.take_events();
-            gm_nc.step(1).unwrap();
-            let st_nc = gm_nc.stream_stats().unwrap();
-            assert_eq!(st_nc.prefetch, 1);
-            assert_eq!(st_nc.htod_transfers, 3);
-            assert_eq!(st_nc.slot_transfers, [2, 1]);
-            assert_eq!(st_nc.ready_waits, 3);
-            for slot in &gm_nc.stream.as_ref().unwrap().slots {
-                assert_eq!(slot.state.get(), SlotState::Idle);
-            }
-        }
-    }
-
-    #[test]
     fn stage_d0_budget_contract_arena_hard_cap_and_expert_reservation() {
         // D0.1: HIP arena enabled (64 MiB chunk packing) vs disabled (2 MiB standalone rounding).
         let small = vec![(100usize << 10, true); 40]; // 40 x 100 KiB (~3.9 MiB logical)
@@ -5290,7 +4664,9 @@ mod tests {
             &m_moe, &h_cuda, 64, 16, 1, 0, WeightStreamConfig::sync(), target_cache,
             Some(ok_exact.baseline.total_vram_bytes - 1),
         );
-        assert!(err_under.is_err(), "vram_cap below baseline with no feasible candidate must fail closed");
+        let err_under = err_under.expect_err("vram_cap below baseline with no feasible candidate must fail closed");
+        eprintln!("Mock GPU cap: accepted {} bytes, rejected {} bytes: {err_under}",
+            ok_exact.baseline.total_vram_bytes, ok_exact.baseline.total_vram_bytes - 1);
 
         // RS26-Final: fully resident baseline early-return must ALSO enforce explicit vram_cap.
         let full_eval = evaluate_placement(

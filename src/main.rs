@@ -3799,6 +3799,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
                 if let Runner::Gpu(g) = &r
+                    && let TextModel::Standard(m) = &m
                     && let Some(res) = engine.resident_layers
                 {
                     let cfg = engine.effective_weight_stream_config()?.unwrap_or_default();
@@ -5629,65 +5630,6 @@ fn stream_config_label(cfg: WeightStreamConfig) -> String {
     }
 }
 
-/// Valid `WeightStreamConfig` candidates to search for dense streaming, given optional pinned CLI `--weight-stream`,
-/// backend async support, and optional `STRATA_WEIGHT_BUFFERS`.
-fn stream_config_candidates(
-    mode: Option<WeightStreamMode>,
-    async_supported: bool,
-    pinned_buffers: Option<usize>,
-) -> anyhow::Result<Vec<WeightStreamConfig>> {
-    if let Some(b) = pinned_buffers {
-        anyhow::ensure!(b == 1 || b == 2, "invalid STRATA_WEIGHT_BUFFERS={b} (expected 1 or 2)");
-    }
-    match mode {
-        Some(WeightStreamMode::Sync) => {
-            anyhow::ensure!(pinned_buffers.is_none_or(|b| b == 1), "--weight-stream sync requires STRATA_WEIGHT_BUFFERS=1");
-            Ok(vec![WeightStreamConfig::sync()])
-        }
-        Some(WeightStreamMode::Async) => {
-            anyhow::ensure!(async_supported, "--weight-stream async is not supported on this backend/device");
-            Ok(match pinned_buffers {
-                Some(1) => vec![WeightStreamConfig::async_single()],
-                Some(2) => vec![WeightStreamConfig::async_double()],
-                _ => vec![WeightStreamConfig::async_single(), WeightStreamConfig::async_double()],
-            })
-        }
-        None => {
-            let mut v = Vec::new();
-            if pinned_buffers.is_none_or(|b| b == 1) {
-                v.push(WeightStreamConfig::sync());
-            }
-            if async_supported {
-                if pinned_buffers.is_none_or(|b| b == 1) { v.push(WeightStreamConfig::async_single()); }
-                if pinned_buffers.is_none_or(|b| b == 2) { v.push(WeightStreamConfig::async_double()); }
-            }
-            anyhow::ensure!(!v.is_empty(), "STRATA_WEIGHT_BUFFERS=2 requires an async-capable backend");
-            Ok(v)
-        }
-    }
-}
-
-/// Compact, sorted, deduplicated candidate grid of `resident_layers` in `0..=max_sync_fit`.
-/// Always includes `0`, `max_sync_fit`, and `max_async2_fit` (when smaller than `max_sync_fit`) so the search
-/// directly compares max-resident sync against max-resident double-buffered async.
-fn resident_layer_grid(n_layer: usize, max_sync_fit: usize, max_async2_fit: Option<usize>) -> Vec<usize> {
-    let hi = max_sync_fit.min(n_layer);
-    let mut v = vec![0, hi];
-    if let Some(a) = max_async2_fit.map(|x| x.min(hi)) {
-        v.push(a);
-    }
-    if hi >= 4 {
-        v.push(hi / 4);
-        v.push(hi / 2);
-        v.push((hi * 3) / 4);
-    } else if hi >= 2 {
-        v.push(hi / 2);
-    }
-    v.sort_unstable();
-    v.dedup();
-    v
-}
-
 /// Read the value following `flag` in `CalibSettings::extra`, if present.
 fn extra_flag<'a>(extra: &'a [String], flag: &str) -> Option<&'a str> {
     extra.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
@@ -5723,7 +5665,7 @@ fn prepare_dense_stream_settings(s: &CalibSettings, g: &Gguf, arch: &str) -> any
     let (stream_configs, resident_values) = {
         let gpu = backend::open(s.backend.as_deref(), s.device[0])?;
         let async_cap = gpu.async_copy_capability();
-        let stream_configs = stream_config_candidates(s.weight_stream, async_cap.is_supported(), pinned_buffers)?;
+        let stream_configs = calibrate::stream_config_candidates(s.weight_stream, async_cap.is_supported(), pinned_buffers)?;
         let resident_values = if let Some(res) = s.resident_layers {
             anyhow::ensure!(res <= n_layer, "--resident-layers {res} exceeds model layer count {n_layer}");
             vec![res]
@@ -5765,7 +5707,7 @@ fn prepare_dense_stream_settings(s: &CalibSettings, g: &Gguf, arch: &str) -> any
                 .iter()
                 .find(|c| c.mode == WeightStreamMode::Async && c.buffers == 2)
                 .and_then(|&cfg| (0..=max_sync_fit).rev().find(|&r| fits(r, cfg)));
-            let mut grid = resident_layer_grid(n_layer, max_sync_fit, max_async2_fit);
+            let mut grid = calibrate::resident_layer_grid(n_layer, max_sync_fit, max_async2_fit);
             // Stage C1: in auto-derived calibration (no explicit `--resident-layers`), prune avoidable
             // near-full streaming candidates when full residency fits in <= the same complete VRAM.
             if grid.contains(&n_layer) {
@@ -6078,16 +6020,6 @@ fn write_spec_calibration(s: &CalibSettings, result: &calibrate::SearchResult, a
 
 /// The universal calibration workflow. Every supported architecture goes through here; the measurement is delegated
 /// to `bench`, so there is no arch-specific timing code to keep in sync.
-fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Option<(usize, usize)>) {
-    let valid: Vec<_> = samples.iter().filter(|m| m.valid()).collect();
-    if valid.is_empty() { return (None, None, None); }
-    let count = valid.len() as f64;
-    let (prefill, decode, offered, accepted) = valid.iter().fold((0.0, 0.0, 0usize, 0usize), |a, m| {
-        (a.0 + m.prefill_tok_s, a.1 + m.decode_tok_s, a.2 + m.drafts_offered, a.3 + m.drafts_accepted)
-    });
-    (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
-}
-
 fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     backend::check_devices(s.backend.as_deref(), &s.device)?;  // before the GGUF is read: a bad --device fails here
     check_workload_ctx(s)?;
@@ -6143,7 +6075,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
     let (baseline, failed) = baseline_samples(measure(&base_knobs, &workloads))?;
-    let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
+    let (prefill_rate, decode_rate, draft_rates) = calibrate::calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
         let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
@@ -6267,7 +6199,7 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let mut measure = measure_fn(s, &backend);
     let base = spec_baseline(s);
     let (baseline, failed) = baseline_samples(measure(&base, &workloads))?;
-    let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
+    let (prefill_rate, decode_rate, draft_rates) = calibrate::calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
         let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
@@ -10317,36 +10249,6 @@ mod calibrate_cli_tests {
         assert_eq!(setup.resident_layers, Some(12));
         // `CalibSetup::args()` does not emit --resident-layers or --weight-stream so bench_sample_args never duplicates them.
         assert!(!setup.args().iter().any(|a| a == "--resident-layers" || a == "--weight-stream"));
-    }
-
-    #[test]
-    fn stream_config_candidates_respect_backend_and_pins() {
-        assert_eq!(
-            stream_config_candidates(None, true, None).unwrap(),
-            vec![WeightStreamConfig::sync(), WeightStreamConfig::async_single(), WeightStreamConfig::async_double()]
-        );
-        assert_eq!(
-            stream_config_candidates(None, false, None).unwrap(),
-            vec![WeightStreamConfig::sync()]
-        );
-        assert_eq!(
-            stream_config_candidates(Some(WeightStreamMode::Async), true, None).unwrap(),
-            vec![WeightStreamConfig::async_single(), WeightStreamConfig::async_double()]
-        );
-        assert_eq!(
-            stream_config_candidates(Some(WeightStreamMode::Async), true, Some(2)).unwrap(),
-            vec![WeightStreamConfig::async_double()]
-        );
-        assert!(stream_config_candidates(Some(WeightStreamMode::Async), false, None).is_err());
-        assert!(stream_config_candidates(Some(WeightStreamMode::Sync), true, Some(2)).is_err());
-        assert!(stream_config_candidates(None, false, Some(2)).is_err());
-    }
-
-    #[test]
-    fn resident_layer_grid_includes_zero_sync_max_and_async2_max() {
-        assert_eq!(resident_layer_grid(32, 14, Some(12)), vec![0, 3, 7, 10, 12, 14]);
-        assert_eq!(resident_layer_grid(24, 0, Some(0)), vec![0]);
-        assert_eq!(resident_layer_grid(24, 3, Some(2)), vec![0, 1, 2, 3]);
     }
 
     #[test]
