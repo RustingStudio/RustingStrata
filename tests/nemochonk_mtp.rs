@@ -46,7 +46,7 @@ fn fed<'a>(g: &'a Gguf, h: &'a Gguf, ids: &[u32]) -> (NemoModel<'a>, Vec<f32>) {
 
 /// The draft is forced wrong (a token that is not the model's pick), `verify` runs the trunk over `first` and it, and
 /// `rollback(Some(then))` feeds `then` instead. The logits after `then`, and what the model does after (the next draft
-/// and the next step), must be those of a model fed `first` and `then` and never asked to draft.
+/// and `DECODE` ordinary steps), must be those of a model fed `first` and `then` and never asked to draft.
 #[test]
 fn forced_rejection_then_a_token_matches_a_run_without_drafting() {
     let Some((g, head)) = files() else { return };
@@ -63,6 +63,9 @@ fn forced_rejection_then_a_token_matches_a_run_without_drafting() {
         forced_rejection(&g, h, &ids, tol);
     }
 }
+
+/// Tokens decoded without the head after the rejection.
+const DECODE: usize = 8;
 
 fn forced_rejection(g: &Gguf, h: &Gguf, ids: &[u32], tol: f64) {
     let (mut a, la) = fed(g, h, ids);
@@ -87,14 +90,21 @@ fn forced_rejection(g: &Gguf, h: &Gguf, ids: &[u32], tol: f64) {
     assert!(e < tol.max(2.0 * base), "logits after the rollback differ from the run without drafting: {e} (baseline {base})");
     assert_eq!(argmax(&got), argmax(&want));
 
-    // The head's cache must have gone back too: the next draft and the next step agree.
-    let x = argmax(&got) as u32;
+    // The head's cache must have gone back too: the next draft agrees. Then ordinary decode, several tokens with no
+    // draft in between: an error the rollback left in a recurrent state would carry on from token to token.
+    let mut x = argmax(&got) as u32;
     let (da, db) = (a.draft(x).unwrap(), b.draft(x).unwrap());
     assert_eq!(da, db, "the draft after the rollback differs from the draft of the run without drafting");
-    let (sa, sb) = (a.step(x).unwrap(), b.step(x).unwrap());
-    let e = rel(&sa, &sb);
-    eprintln!("next step: rel err {e:.2e}, draft {da} / {db}");
-    assert!(e < tol.max(2.0 * base), "the step after the rollback differs: {e} (baseline {base})");
+    for k in 1..=DECODE {
+        let (sa, sb, sc) = (a.step(x).unwrap(), b.step(x).unwrap(), c.step(x).unwrap());
+        // `b` took the two tokens as a chunk and `c` one at a time: neither drafted before them, so their distance is
+        // the rounding at this token.
+        let (e, base) = (rel(&sa, &sb), rel(&sb, &sc));
+        eprintln!("decode step {k}: rel err {e:.2e} (the chunk against the two steps: {base:.2e}), draft {da} / {db}, argmax {} / {}", argmax(&sa), argmax(&sb));
+        assert!(e < tol.max(2.0 * base), "decode step {k} after the rollback differs: {e} (baseline {base})");
+        x = argmax(&sb) as u32;
+    }
+    assert_eq!(a.toks, b.toks);
 }
 
 /// The reply ends while a draft is pending (`rollback(None)`): the cache holds the prompt and `first`, and the next
