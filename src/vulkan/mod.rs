@@ -522,16 +522,19 @@ impl Vk {
         crate::say!("vulkan device {device}: {name}");
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg).push_next(&mut drv)) };
         let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
         // A compute-only family (AMD's async compute rings) first: the graphics ring is the desktop's, and a long
         // prefill dispatch there holds the compositor's frames back. STRATA_VK_GFX_QUEUE=1 takes the first family
-        // with compute, the graphics one on AMD, as before.
+        // with compute, the graphics one on AMD, as before. NVIDIA's driver always gets that one: on its compute-only
+        // family (550.163.01, GTX 1660 SUPER) vkCmdBeginConditionalRenderingEXT crashes in a command buffer that used
+        // conditional rendering before it was reset, and `submit` reuses them all that way.
         let qfp = unsafe { instance.get_physical_device_queue_family_properties(pd) };
         let compute = |q: &vk::QueueFamilyProperties| q.queue_flags.contains(vk::QueueFlags::COMPUTE);
         let qf = qfp.iter().position(|q| compute(q) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            .filter(|_| std::env::var_os("STRATA_VK_GFX_QUEUE").is_none())
+            .filter(|_| drv.driver_id != vk::DriverId::NVIDIA_PROPRIETARY && std::env::var_os("STRATA_VK_GFX_QUEUE").is_none())
             .or_else(|| qfp.iter().position(compute)).context("no compute queue")? as u32;
         crate::detail!("vulkan: queue family {qf} ({:?})", qfp[qf as usize].queue_flags);
         let dexts = unsafe { instance.enumerate_device_extension_properties(pd) }?;
@@ -559,8 +562,7 @@ impl Vk {
         // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (issue #148). STRATA_VK_DP4=0
         // or 1 overrides the choice.
         let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
-        let mut drv = vk::PhysicalDeviceDriverProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv)) };
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp)) };
         let dp4 = match std::env::var("STRATA_VK_DP4").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
