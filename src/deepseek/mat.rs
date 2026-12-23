@@ -598,8 +598,8 @@ pub(crate) mod dev {
         // A reserve and margin larger than free VRAM: no weight budget, not a wrapped one.
         assert_eq!(capped_budget(8 << 30, 1 << 30, 512 * mib, 1 << 30), 0);
     }
-    /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
-    /// without one keep the budget `free - margin`, which no `--ctx` or chunk changes.
+    /// Gemma 4, Kolibri and Raon have a measured reserve and NemoChonk an analytical one, both growing with `--ctx`
+    /// and the chunk; the architectures without one keep the budget `free - margin`, which no `--ctx` or chunk changes.
     #[test]
     fn measured_reserves_cover_the_measured_points() {
         let mib = 1usize << 20;
@@ -610,6 +610,11 @@ pub(crate) mod dev {
             let est = super::reserve_for(arch, ctx, chunk);
             assert!(est >= got * mib && est <= 2 * got * mib, "{arch} ctx {ctx} chunk {chunk}: {} MiB for {got}", est / mib);
         }
+        // NemoChonk's is analytical: at the 256k context and its default chunk it must cover the whole K/V cache
+        // (6 attention layers of 640 f32 rows), the selection scratch and a chunk's working buffers, with room left
+        // for the expert staging and the recurrent state.
+        let est = super::reserve_for(crate::nemochonk::ARCH, 262144, 1024);
+        assert!(est >= (3840 + 72 + 133 + 250) * mib, "{est}");
         // Not measured yet: 0, the fraction's room alone.
         for arch in ["glm5-next", "deepseek41", crate::hy4::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH] {
             assert_eq!(super::reserve_for(arch, 65536, 4096), 0, "{arch}");
@@ -3398,7 +3403,8 @@ pub fn dev_margin() -> usize { dev::max_margin() }
 pub fn dev_set_reserve(bytes: usize) { dev::set_reserve(bytes) }
 /// The reserve an architecture needs from `--ctx` and its prefill chunk, in bytes: the buffers that the weight budget
 /// does not cover (K/V, state, prompt scratch), as a `fixed + per_chunk_token * chunk + per_ctx_token * ctx` form.
-/// Gemma 4, Kolibri and Raon have measured constants; the others return 0 until a model is at hand to measure on.
+/// Gemma 4, Kolibri and Raon have measured constants, NemoChonk an analytical one; the others return 0 until a model
+/// is at hand to measure on.
 pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     // Measured as the process's own VRAM (DRM fdinfo) less a full weight budget, on Vulkan, with about a quarter on
     // top. The other architectures have no model to measure on yet and keep 0, which is the
@@ -3417,6 +3423,11 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
         crate::gigachat4::ARCH => (0, 0, 0),
         // 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens.
         crate::raon::ARCH => (100 * MIB, 116 * KIB, 0),
+        // Analytical, not measured: K/V is 6 attention layers of (head_dim + head_dim + idx_dim) f32 rows per context
+        // token; the chunk term is the device working buffers' 33,924 f32 per row; the fixed part covers the selection
+        // scratch (72 MiB), the expert staging (the 192 MiB group bound), the recurrent state and the norm uploads.
+        // The cache growth's transient (old and new caches alive together) is left to the release retry near `--ctx`.
+        crate::nemochonk::ARCH => (512 * MIB, 135_696, 15_360),
         // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
         _ => (0, 0, 0),
     };
