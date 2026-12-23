@@ -64,6 +64,18 @@ struct Kv {
     sparse: Option<crate::deepseek::mat::dev::NemoSparse>,
 }
 
+/// The state of a `NemoModel` after `toks` (`NemoModel::checkpoint`), after Inkling 2's: the K, V and indexer rows of
+/// the positions before `toks.len()` are never written again by later tokens (host, card and decode caches alike), so
+/// only their count is kept; the recurrent layers' conv and delta-net states are overwritten by every token, so they
+/// are copied (to the host, about 32 MB for the 32 recurrent layers of NemoChonk Nano). Valid until the model's `reset`.
+#[derive(Clone)]
+pub struct Checkpoint {
+    pub toks: Vec<u32>,
+    rec: Vec<Rec>,
+    /// The decode caches on the device held the rows (`kv_dev`), not the host `kv`.
+    kv_dev: bool,
+}
+
 pub struct NemoModel<'a> {
     pub cfg: NemoConfig,
     tok_embd: Mat<'a>,
@@ -565,6 +577,41 @@ impl<'a> NemoModel<'a> {
         self.toks.clear();
         self.prompt_total = 0;
         crate::deepseek::mat::forget_rows(&self.card_keys());
+    }
+
+    /// Snapshot the state after `toks` for `restore` (see `Checkpoint`): the recurrent states come from where they
+    /// are current, the device copies or the host's.
+    pub fn checkpoint(&self) -> Checkpoint {
+        let mut rec = self.rec.clone();
+        if self.on_device {
+            let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+            for (il, g) in self.gdev.iter().enumerate() {
+                let Some(g) = g else { continue };
+                (rec[il].conv, rec[il].state) = d.nemo_gdp_get(g, rec[il].conv.len(), rec[il].state.len()).expect("nemochonk: read back a recurrent state");
+            }
+        }
+        Checkpoint { toks: self.toks.clone(), rec, kv_dev: self.kv_dev }
+    }
+
+    /// Roll the model back to `c`, taken since its last `reset`: the cache rows past it are dropped (the card's count
+    /// as not written from there on), the recurrent states go up again with the next GPU token.
+    pub fn restore(&mut self, c: &Checkpoint) {
+        let n = c.toks.len();
+        assert!(n <= self.toks.len() && self.toks[..n] == c.toks[..], "nemochonk: a checkpoint of another sequence");
+        self.toks.truncate(n);
+        self.rec.clone_from(&c.rec);
+        self.on_device = false;
+        // With the rows on the device, `dev_rows` was `n` (`forward_dev`) and its rows below `n` are as they were; the
+        // host's may be fewer. Otherwise the host held all `n`.
+        let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
+        for kv in &mut self.kv { kv.k.truncate(n * hd); kv.v.truncate(n * hd); kv.idx.truncate(n * id); }
+        self.kv_dev = c.kv_dev;
+        if c.kv_dev { self.dev_rows = n; }
+        // The card's caches count rows of the dropped tokens as written: a continuation on the host puts none up, and
+        // the next token on the card would read theirs at its positions.
+        crate::deepseek::mat::rows_cut(&self.card_keys(), n);
+        // The prompt the loan was planned for ends here.
+        (self.prompt_end, self.prompt_total) = (n, 0);
     }
 
     /// Where attention layer `il` keeps its rows on the card (`attention_prompt`): K and V (`j` 0) and the indexer

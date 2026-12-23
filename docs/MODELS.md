@@ -354,6 +354,8 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   recently used experts, and the others are copied in two layers ahead. When decode resumes, the cache takes its slots
   back. `RADV_EXPERIMENTAL=transfer_queue` lets those copies run beside the compute. This needs a driver with sparse
   buffers; without them, or without `--arena`, experts stream through the three slots.
+- `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what is
+  new, also when the client leaves the thinking out of the history.
 - Without `--vram-margin`, 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay
   free of weights: about 4.2 GiB at the defaults. `STRATA_NEMO_CHUNK=4096` lowers it by 1.1 GiB.
 

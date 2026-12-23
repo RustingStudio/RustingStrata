@@ -387,6 +387,50 @@ fn iq2xxs_prompt_path_matches_host() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A checkpoint, decode tokens whose rows the card's caches take, a restore, and a continuation short enough to run
+/// on the host (it puts no rows up): the next token on the card must read the continuation's rows there, not the
+/// rows the dropped decode tokens left at the same positions. Against the same pieces read afresh.
+#[test]
+fn restore_drops_the_rows_the_card_holds_past_the_checkpoint() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_restore_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_restore.gguf");
+    build(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    let (prompt, cont) = (toks(2300, 5), toks(40, 9));
+    m.reset();
+    m.prefill(&prompt).unwrap();
+    let ck = m.checkpoint();
+    for t in 0..44u32 { m.step((40 + 5 * t) % VOCAB as u32).unwrap(); }
+    m.restore(&ck);
+    m.prefill(&cont).unwrap();
+    let got = [m.step(11).unwrap(), m.step(12).unwrap()];
+    m.reset();
+    m.prefill(&prompt).unwrap();
+    m.prefill(&cont).unwrap();
+    let fresh = [m.step(11).unwrap(), m.step(12).unwrap()];
+    for (i, (a, b)) in got.iter().zip(&fresh).enumerate() {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("token {i} after the restored continuation: max diff {max:.5} of a logit range {range:.3}");
+        assert!(max <= 0.002 * range, "token {i}: after a restore the card reads rows of the dropped tokens ({max} of a range {range})");
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_NOADMIT"); std::env::remove_var("STRATA_NEMO_FAST"); }
+    drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The largest difference of two logit rows over the range of the second.
 fn apart(a: &[f32], b: &[f32]) -> f32 {
     let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
