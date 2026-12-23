@@ -20,7 +20,14 @@ pub(super) struct LayerRef<'m, 'a> {
     pub norms: [&'m [f32]; 6],
 }
 
-struct Kv { k: Buf, v: Buf, rows: usize, host: bool }
+struct Kv { k: Buf, v: Buf, rows: usize, host: bool, window: bool }
+
+impl Kv {
+    fn bytes(&self) -> usize { self.k.len() + self.v.len() }
+}
+
+/// VRAM the global layers' caches take: what `STRATA_MUSE_KV_MB` caps. The window caches have a fixed size.
+fn global_vram(kv: &[Kv]) -> usize { kv.iter().filter(|c| !c.host && !c.window).map(Kv::bytes).sum() }
 
 pub(super) struct MuseDev {
     norms: Vec<[Buf; 6]>,
@@ -62,11 +69,6 @@ pub(super) fn scratch_bytes(cfg: &MuseConfig, nt: usize) -> usize {
     sections(cfg, nt).iter().map(|n| (4 * n).next_multiple_of(16)).sum()
 }
 
-fn alloc_kv(be: &dyn Backend, bytes: (usize, usize), vram: bool) -> anyhow::Result<(Buf, Buf, bool)> {
-    if vram && let Ok(k) = be.alloc(bytes.0) && let Ok(v) = be.alloc(bytes.1) { return Ok((k, v, false)); }
-    Ok((be.alloc_host_gpu_reads(bytes.0)?, be.alloc_host_gpu_reads(bytes.1)?, true))
-}
-
 impl MuseDev {
     /// None: not every matrix is on the first GPU, or the backend lacks the kernels.
     pub fn new(d: &Dev, cfg: &MuseConfig, layers: &[LayerRef], out_w: &Mat, out_norm: &[f32], chunk: usize) -> Option<Self> {
@@ -94,7 +96,7 @@ impl MuseDev {
         // The window layers first: their size is fixed, and every token reads them whole.
         for pass in [true, false] {
             for il in 0..cfg.n_layer {
-                if pass { me.kv.push(Kv { k: Buf::new(0, 0, ()), v: Buf::new(0, 0, ()), rows: 0, host: false }); }
+                if pass { me.kv.push(Kv { k: Buf::new(0, 0, ()), v: Buf::new(0, 0, ()), rows: 0, host: false, window: true }); }
                 if cfg.swa[il] == pass { me.kv[il] = me.cache(be, if pass { window_rows(cfg.window, chunk) } else { ROWS0 }, pass, 0).ok()?; }
             }
         }
@@ -110,19 +112,25 @@ impl MuseDev {
         Some(me)
     }
 
-    /// An empty cache of `rows`; a global one counts against `vram_max`, less the `freed` bytes it replaces.
+    /// An empty cache of `rows` in VRAM, else in host memory. A global one counts against `vram_max`, less the `freed`
+    /// bytes it replaces.
     fn cache(&self, be: &dyn Backend, rows: usize, window: bool, freed: usize) -> anyhow::Result<Kv> {
-        let bytes = rows * (self.row.0 + self.row.1);
-        let vram = window || self.vram_bytes().saturating_sub(freed) + bytes <= self.vram_max;
-        let (k, v, host) = alloc_kv(be, (rows * self.row.0, rows * self.row.1), vram)?;
-        Ok(Kv { k, v, rows, host })
+        if let Some(c) = self.cache_vram(be, rows, window, freed) { return Ok(c); }
+        Ok(Kv { k: be.alloc_host_gpu_reads(rows * self.row.0)?, v: be.alloc_host_gpu_reads(rows * self.row.1)?, rows, host: true, window })
     }
 
-    fn vram_bytes(&self) -> usize { self.kv.iter().filter(|c| !c.host).map(|c| c.k.len() + c.v.len()).sum() }
+    /// None: over the cap, or no room.
+    fn cache_vram(&self, be: &dyn Backend, rows: usize, window: bool, freed: usize) -> Option<Kv> {
+        let (bk, bv) = (rows * self.row.0, rows * self.row.1);
+        if !window && global_vram(&self.kv).saturating_sub(freed) + bk + bv > self.vram_max { return None; }
+        Some(Kv { k: be.alloc(bk).ok()?, v: be.alloc(bv).ok()?, rows, host: false, window })
+    }
+
+    fn vram_bytes(&self) -> usize { self.kv.iter().filter(|c| !c.host).map(Kv::bytes).sum() }
 
     /// Layers whose cache is in host memory, and the MiB of K/V in VRAM and on the host.
     pub fn placement(&self) -> (usize, usize, usize) {
-        let host: usize = self.kv.iter().filter(|c| c.host).map(|c| c.k.len() + c.v.len()).sum();
+        let host: usize = self.kv.iter().filter(|c| c.host).map(Kv::bytes).sum();
         (self.kv.iter().filter(|c| c.host).count(), self.vram_bytes() >> 20, host >> 20)
     }
 
@@ -133,6 +141,19 @@ impl MuseDev {
             if cfg.swa[il] || !self.kv[il].host { continue; }
             if let Ok(c) = self.cache(&*d.parts[0].be, ROWS0, false, 0) { self.kv[il] = c; }
         }
+    }
+
+    /// Move the first `n` rows of layer `il` to `new` and free the old cache.
+    fn replace(&mut self, be: &dyn Backend, il: usize, new: Kv, n: usize) -> anyhow::Result<()> {
+        let (rk, rv) = self.row;
+        let c = &self.kv[il];
+        if n > 0 {
+            be.dtod(&c.k, 0, &new.k, 0, n * rk)?;
+            be.dtod(&c.v, 0, &new.v, 0, n * rv)?;
+            be.sync()?;
+        }
+        self.kv[il] = new;
+        Ok(())
     }
 
     /// Room for `nt` more rows after position `p0` in every cache.
@@ -152,13 +173,13 @@ impl MuseDev {
         for il in (0..cfg.n_layer).filter(|&i| !cfg.swa[i]) {
             let c = &self.kv[il];
             if p0 + nt <= c.rows { continue; }
-            let new = self.cache(be, grown(c.rows, p0 + nt, cfg.n_ctx), false, if c.host { 0 } else { c.k.len() + c.v.len() })?;
-            if p0 > 0 {
-                be.dtod(&c.k, 0, &new.k, 0, p0 * rk)?;
-                be.dtod(&c.v, 0, &new.v, 0, p0 * rv)?;
-                be.sync()?;
+            let was_vram = !c.host;
+            let new = self.cache(be, grown(c.rows, p0 + nt, cfg.n_ctx), false, if was_vram { c.bytes() } else { 0 })?;
+            self.replace(be, il, new, p0)?;
+            // The old and the new cache may not fit side by side where the new one alone does: the old one is gone now.
+            if was_vram && self.kv[il].host && let Some(new) = self.cache_vram(be, self.kv[il].rows, false, 0) {
+                self.replace(be, il, new, p0)?;
             }
-            self.kv[il] = new;
         }
         let (host, vram_mb, host_mb) = self.placement();
         if host > before { crate::say!("K/V: {vram_mb} MiB in VRAM, {host_mb} MiB of {host} global layers in host memory"); }
@@ -257,6 +278,12 @@ mod tests {
         assert_eq!(grown(1024, 5000, 1 << 20), 5120);
         // Past the limit the rows are still there: the caller enforces the context.
         assert_eq!(grown(8192, 8200, 8192), 8200);
+    }
+
+    #[test]
+    fn the_cap_counts_only_global_caches_in_vram() {
+        let kv = |len, host, window| Kv { k: Buf::new(0, len, ()), v: Buf::new(0, len, ()), rows: 1, host, window };
+        assert_eq!(global_vram(&[kv(1000, false, true), kv(10, false, false), kv(100, true, false)]), 20);
     }
 
     #[test]
