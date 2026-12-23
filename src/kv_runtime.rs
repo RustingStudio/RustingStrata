@@ -164,14 +164,21 @@ impl KvRuntime {
     /// smaller prefill cap, and the pages a decode warm-up left above it demote here (their write-backs ride the
     /// returned victims), so prefill's residency and streaming stay predictable.
     pub fn place(&mut self, written: &[usize], decode: bool) -> anyhow::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
-        self.decode = decode;
         let cap = if decode { self.stream.cap_decode } else { self.stream.cap_prefill };
+        // Validate before mutating: a ubatch whose written pages do not fit must not demote or evict anything.
+        self.stream.check_written(written, cap)?;
+        self.decode = decode;
         self.stream.set_mode(decode);
         let mut victims = self.stream.demote_above(cap, written);
-        let mut reloades: Vec<(usize, usize)> = Vec::new();
         self.last_promotes = 0;
+        // Place the ubatch's written pages first, so a promoted read-warm page can never be chosen as a written
+        // page's victim: its reload (host -> slot) would otherwise land in the slot now assigned to another page
+        // and its write-back would overwrite the host store before that load.
+        let (v2, mut reloades) = self.stream.prepare(written)?;
+        victims.extend(v2);
         if decode {
-            // Promote the previous ubatch's attended pages (drained; the layer loop records this ubatch's fresh).
+            // Promote the previous ubatch's attended pages into the free slots under the decode cap (drained; the
+            // layer loop records this ubatch's fresh cells).
             let prev = std::mem::take(&mut *self.prev_attended.borrow_mut());
             let mut cold: Vec<usize> = Vec::new();
             let n_pages = self.stream.n_pages();
@@ -187,9 +194,6 @@ impl KvRuntime {
         } else {
             self.prev_attended.borrow_mut().clear();
         }
-        let (v2, r2) = self.stream.prepare(written)?;
-        victims.extend(v2);
-        reloades.extend(r2);
         Ok((victims, reloades))
     }
 
@@ -273,5 +277,6 @@ impl KvRuntime {
         self.prev_attended.borrow_mut().clear();
         self.last_jobs.set(0);
         self.last_promotes = 0;
+        self.decode = false;
     }
 }

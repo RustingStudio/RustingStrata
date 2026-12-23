@@ -715,3 +715,57 @@ fn clear_drops_stale_jobs_and_prev_attended() {
     rt.stream_copies(g).unwrap();
     assert_eq!(rt.copier.pending(), 0);
 }
+
+/// A decode placement that promotes a saved cold page into a free slot must not then evict that just-promoted page
+/// for the ubatch's written page: the write-back would copy the still-stale slot over the host page, and the load
+/// would land in the written page's slot. With prepare-first the written page uses the free slot and the promoted
+/// page stays cold (to stream), leaving the host copy and both slots coherent.
+#[test]
+fn decode_promotion_does_not_evict_the_page_it_just_promoted() {
+    let _gpu = common::gpu_lock();
+    let be = match q8_paged_backend() {
+        Ok(b) => b,
+        Err(e) => { eprintln!("SKIP: no paged backend device: {e:#}"); return; }
+    };
+    let g: &dyn Backend = &*be;
+    let (n_layers, n_slots, n_slots_decode, n_ring, page_size, n_pages, hd) =
+        (1usize, 1usize, 2usize, 2usize, 4usize, 3usize, 64usize);
+    let k_row = hd + hd / 16;
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_slots_decode, n_ring, 2, page_size, k_row, k_row, n_pages, 2 * k_row).unwrap();
+    let old_k = vec![0x20u8; page_size * k_row];
+    let old_v = vec![0x80u8; page_size * k_row];
+
+    // Prefill page 0, then page 1 (evicts page 0 dirty -> saved to the host store); one prefill slot, so page 0 stays
+    // cold in the host store and the decode pool's second slot is free.
+    let written0: Vec<usize> = (0..page_size).collect();
+    rt.place(&written0, false).unwrap();
+    let s0 = rt.stream.slot_of(0) as usize;
+    g.put(&old_k, rt.pool.pool_k_buf(0), s0 * page_size * k_row).unwrap();
+    g.put(&old_v, rt.pool.pool_v_buf(0), s0 * page_size * k_row).unwrap();
+    g.sync().unwrap();
+    let written1: Vec<usize> = (page_size..2 * page_size).collect();
+    let (victims1, _) = rt.place(&written1, false).unwrap();
+    assert_eq!(victims1.len(), 1);
+    rt.write_back(g, &victims1).unwrap();
+    assert!(rt.stream.is_saved(0));
+    let s1 = rt.stream.slot_of(1) as usize;
+    g.put(&old_k, rt.pool.pool_k_buf(0), s1 * page_size * k_row).unwrap();
+    g.put(&old_v, rt.pool.pool_v_buf(0), s1 * page_size * k_row).unwrap();
+    g.sync().unwrap();
+
+    // Decode ubatch writes page 2 while the previous ubatch attended page 0 (saved and cold). A free decode slot
+    // exists (slot 1); the written page takes it, so page 0 is not promoted-then-evicted.
+    *rt.prev_attended.borrow_mut() = written0.clone();
+    let written2: Vec<usize> = (2 * page_size..3 * page_size).collect();
+    let (victims2, reloads2) = rt.place(&written2, true).unwrap();
+    assert!(victims2.is_empty(), "the free slot holds the written page, leaving page 1 resident");
+    assert!(reloads2.is_empty(), "page 0 stays cold: no promotion into a slot the write needs");
+    assert_eq!(rt.stream.slot_of(1), s1 as i32);
+    assert_eq!(rt.stream.slot_of(2), 1, "page 2 takes the free decode slot");
+    assert_eq!(rt.stream.slot_of(0), -1);
+    assert!(rt.stream.is_saved(0));
+    // The host page 0 must still hold its original bytes (not overwritten by a write-back of a stale promoted slot).
+    let mut host_k = vec![0u8; page_size * k_row];
+    rt.pool.read_host(0, false, 0, &mut host_k).unwrap();
+    assert_eq!(host_k, old_k, "page 0's host copy survived the decode placement");
+}

@@ -146,8 +146,7 @@ impl KvStream {
     /// attended page the host store holds moves from the ring stream to a pool slot, so later tokens read it
     /// resident instead of copying it over PCIe). Only pages the host store holds (`saved`: evicted after a write)
     /// promote ‒ an unknown page has no valid bytes anywhere. Returns the `(page, slot)` pairs whose K/V must load
-    /// back host->pool (captured before `assign` clears `saved`); pages that do not fit stay cold (the caller
-    /// streams them as before).
+    /// back host->pool; pages that do not fit stay cold (the caller streams them as before).
     pub fn promote(&mut self, pages: &[usize]) -> Vec<(usize, usize)> {
         let mut reloades: Vec<(usize, usize)> = Vec::new();
         let mut cursor = 0usize;
@@ -203,26 +202,42 @@ impl KvStream {
         self.layout_id += 1;
     }
 
+    /// Validate the `written` cells for a ubatch placing under a resident cap of `cap` slots: every cell is in the
+    /// context and the distinct pages it writes fit in the cap (the paged store resolves each written cell through a
+    /// resident pool slot). Does not mutate any placement state.
+    pub fn check_written(&self, written: &[usize], cap: usize) -> anyhow::Result<()> {
+        let mut touched: Vec<usize> = Vec::new();
+        for &cell in written {
+            let page = self.page_of(cell);
+            anyhow::ensure!(page < self.n_pages,
+                "written cell {cell} is past the context ({} pages of {} cells)", self.n_pages, self.page_size);
+            if !touched.contains(&page) { touched.push(page); }
+        }
+        anyhow::ensure!(touched.len() <= cap,
+            "written cells span {} pages but the KV pool holds {} resident slot(s); raise --kv-resident-mib or shrink the chunk",
+            touched.len(), cap);
+        Ok(())
+    }
+
     /// Make every page that `written` cells touch resident. Free slots are filled; when none is free, the LRU
     /// victim (the resident page least recently touched, never one written this ubatch) is evicted to make room.
     /// Returns the `(page, slot)` pairs evicted to make room, in eviction order ‒ the slot the page held before it
     /// left, so the write-back of its K/V to the host store can find it before a written page overwrites the slot ‒
     /// + the `(page, slot)` pairs newly placed that the host store already holds (`saved` before this placement):
     /// those re-promoted pages need their prior K/V loaded back into the slot (host -> pool), else the cells this
-    /// ubatch does not rewrite would hold the previous occupant's stale rows. Captured before `assign` clears `saved`.
+    /// ubatch does not rewrite would hold the previous occupant's stale rows. `assign` keeps `saved` (the host copy
+    /// stays valid).
     ///
     /// Errors without changing the placement state when the ubatch writes more distinct pages than the active cap
     /// holds resident slots: every written page must be resident for the paged store to land its rows.
     pub fn prepare(&mut self, written: &[usize]) -> anyhow::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
         // Distinct pages touched, in first-touch order. Validate before mutating state (tick, last_use, placement).
+        self.check_written(written, self.cap)?;
         let mut touched: Vec<usize> = Vec::new();
         for &cell in written {
             let page = self.page_of(cell);
             if !touched.contains(&page) { touched.push(page); }
         }
-        anyhow::ensure!(touched.len() <= self.cap,
-            "written cells span {} pages but the KV pool holds {} resident slot(s); raise --kv-resident-mib or shrink the chunk",
-            touched.len(), self.cap);
         self.tick += 1;
         let mut victims: Vec<(usize, usize)> = Vec::new();
         let mut reloades: Vec<(usize, usize)> = Vec::new();
@@ -253,14 +268,14 @@ impl KvStream {
                         victims.push((v, vslot));
                         slot = Some(vslot);
                     }
-                    None => continue, // no victim and no free slot: the page stays out (Phase 2 streams it)
+                    None => unreachable!("a written page always fits after the touched <= cap check"),
                 }
             }
             match slot {
                 Some(s) => {
                     // A page the host store already holds (saved: evicted after a write) that is re-promoted into a
-                    // pool slot needs its prior K/V loaded back (host -> slot); capture it before `assign` clears
-                    // `saved`. A first-time page is not saved, so its cells are written fresh, no load needed.
+                    // pool slot needs its prior K/V loaded back (host -> slot); `assign` keeps `saved` since the host
+                    // copy stays valid. A first-time page is not saved, so its cells are written fresh.
                     if self.is_saved(page) { reloades.push((page, s)); }
                     self.assign(page, s);
                 }
@@ -543,6 +558,9 @@ mod tests {
         assert!(err.to_string().contains("written cells span 2 pages"), "unexpected error: {err:#}");
         assert_eq!(kv.resident_count(), 0, "a rejected prepare must not mutate placement state");
         assert!(!kv.is_resident(0) && !kv.is_resident(1));
+        let err = kv.prepare(&[2 * PAGE_SIZE]).unwrap_err();
+        assert!(err.to_string().contains("past the context"), "unexpected error: {err:#}");
+        assert_eq!(kv.resident_count(), 0);
     }
 
     #[test]
