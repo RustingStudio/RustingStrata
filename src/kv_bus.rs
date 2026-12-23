@@ -213,6 +213,9 @@ impl KvCopier {
 
     /// Drop any recorded prefetch (the cache was cleared, or the layout moved).
     pub fn clear_prefetch(&mut self) { self.prefetch = None; }
+
+    /// Forget every queued job and prefetched copies (the cache was cleared for a new conversation).
+    pub fn clear(&mut self) { self.jobs.clear(); self.prefetch = None; }
 }
 
 #[cfg(test)]
@@ -224,8 +227,8 @@ mod tests {
     fn stream_pages_finds_the_non_resident() {
         // pool: 4 pages, 2 slots. Make pages 0 and 1 resident.
         let mut pool = KvStream::new(PAGE_SIZE, 4, 2, 0, 128);
-        pool.prepare(&[0]);
-        pool.prepare(&[PAGE_SIZE]);
+        pool.prepare(&[0]).unwrap();
+        pool.prepare(&[PAGE_SIZE]).unwrap();
         let bus = KvBus::new(4, 1, 8);
         // attend pages 0 (resident), 2 (not), 3 (not), 2 again (distinct)
         let stream = bus.stream_pages(&pool, &[0, 2 * PAGE_SIZE, 3 * PAGE_SIZE, 2 * PAGE_SIZE]).unwrap();
@@ -239,7 +242,7 @@ mod tests {
         // An attended cell past the context cannot name a page: failing loudly beats silently skipping it (the
         // attention would read stale pool rows under that page's table entry).
         let mut pool = KvStream::new(PAGE_SIZE, 4, 2, 0, 128);
-        pool.prepare(&[0]);
+        pool.prepare(&[0]).unwrap();
         let bus = KvBus::new(4, 1, 8);
         let err = bus.stream_pages(&pool, &[4 * PAGE_SIZE]).unwrap_err();
         assert!(err.to_string().contains("past the context"), "unexpected error: {err:#}");
@@ -330,8 +333,8 @@ mod tests {
     fn page_table_encodes_resident_and_streamed() {
         // pool: 4 pages, 2 slots. Page 0 -> slot 0, page 1 -> slot 1 (free-slot-first).
         let mut pool = KvStream::new(PAGE_SIZE, 4, 2, 0, 128);
-        pool.prepare(&[0]);
-        pool.prepare(&[PAGE_SIZE]);
+        pool.prepare(&[0]).unwrap();
+        pool.prepare(&[PAGE_SIZE]).unwrap();
         let mut bus = KvBus::new(4, 1, 8);
         // pages 2 and 3 attend but are not resident: they stream, ring indices 0 and 1
         bus.assign_ring(&[2, 3]).unwrap();
@@ -415,6 +418,17 @@ mod tests {
         let mut c = KvCopier::new();
         c.set_prefetch(5, vec![(1usize, 0)]);
         c.clear_prefetch();
+        assert!(!c.prefetch_valid_for(5, &[(1usize, 0)]));
+    }
+
+    #[test]
+    fn copier_clear_drops_queued_jobs_and_prefetch() {
+        let mut c = KvCopier::new();
+        c.queue(vec![(1usize, 0)], false);
+        c.set_prefetch(5, vec![(1usize, 0)]);
+        assert_eq!(c.pending(), 1);
+        c.clear();
+        assert_eq!(c.pending(), 0);
         assert!(!c.prefetch_valid_for(5, &[(1usize, 0)]));
     }
 }

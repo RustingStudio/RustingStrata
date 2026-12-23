@@ -191,9 +191,18 @@ fn run(p: &std::path::Path, kv_stream: bool, ring: usize) -> anyhow::Result<(Vec
     Ok((toks, pre))
 }
 
+/// Skip a test when no paged backend device opens (a machine without a GPU must not fail the suite).
+fn skip_without_paged_backend() -> bool {
+    match common::paged_backend_new() {
+        Ok(_) => false,
+        Err(e) => { eprintln!("SKIP: no paged backend device: {e:#}"); true }
+    }
+}
+
 #[test]
 fn gpu_model_paged_kv_matches_contiguous() {
     let _gpu = common::gpu_lock();
+    if skip_without_paged_backend() { return; }
     let dir = std::env::temp_dir().join(format!("strata_paged_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -221,6 +230,7 @@ fn gpu_model_paged_kv_matches_contiguous() {
 #[test]
 fn gpu_model_paged_qsa_matches_contiguous() {
     let _gpu = common::gpu_lock();
+    if skip_without_paged_backend() { return; }
     let dir = std::env::temp_dir().join(format!("strata_paged_qsa_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -246,6 +256,7 @@ fn gpu_model_paged_qsa_matches_contiguous() {
 #[test]
 fn qsa_selection_is_deterministic_e2e() {
     let _gpu = common::gpu_lock();
+    if skip_without_paged_backend() { return; }
     let dir = std::env::temp_dir().join(format!("strata_qsa_det_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -343,6 +354,7 @@ fn run_mtp(p: &std::path::Path, kv_stream: bool, mtp_flag: bool, ring: usize, id
 #[test]
 fn gpu_model_paged_mtp_matches_contiguous() {
     let _gpu = common::gpu_lock();
+    if skip_without_paged_backend() { return; }
     let dir = std::env::temp_dir().join(format!("strata_paged_mtp_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -373,6 +385,10 @@ fn gpu_model_paged_mtp_matches_contiguous() {
 #[test]
 fn stream_zero_disables_paging() {
     let gpu = common::gpu_lock();
+    let dev: Box<dyn Backend> = match common::paged_backend_new() {
+        Ok(d) => d,
+        Err(e) => { eprintln!("SKIP: no paged backend device: {e:#}"); return; }
+    };
     let _stream = common::EnvVar::set(&gpu, "STRATA_KV_STREAM", "0");
     let _mib = common::EnvVar::set(&gpu, "STRATA_KV_RESIDENT_MIB", "5");
     let dir = std::env::temp_dir().join(format!("strata_stream_zero_test_{}", std::process::id()));
@@ -381,8 +397,7 @@ fn stream_zero_disables_paging() {
     let p = build_model(&dir, false, false);
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
-    let gpu: Box<dyn Backend> = common::paged_backend_new().unwrap();
-    let gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0).unwrap();
+    let gm = GpuModel::load(&m, dev, CTX, CHUNK, 64 << 20, 0).unwrap();
     assert!(!gm.paged_kv(), "STRATA_KV_STREAM=0 must keep the contiguous caches");
     std::fs::remove_dir_all(&dir).ok();
 }
