@@ -13,9 +13,23 @@ pub(crate) mod dev {
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
+    /// The activation rows of a call (`relu2_core`): on the host, or `nt` rows at a device address on the first GPU.
+    #[derive(Clone, Copy)]
+    enum Rows<'a> { Host(&'a [f32]), Dev { addr: u64, nt: usize } }
+    /// Where `idx_attn` finds the cache rows and the indexer's queries and weights: all on the host (the cache rows up to
+    /// the chunk's last, the weights scaled), or the chunk's on the card (`KvSrc`).
+    enum Keys<'a> { Host { ik: &'a [f32], k: &'a [f32], v: &'a [f32], iq: &'a [f32], w: &'a [f32] }, Card(&'a KvSrc<'a>) }
+    /// A prompt chunk's attention rows on the card for `Dev::idx_attn_card`: the projections' K, V and indexer-key rows
+    /// (`k_at`, `v_at`, `ik_at`, before rounding and the key's layer norm with `nw`, `nb`, `eps`), the indexer queries
+    /// `iq_at` and raw weights `w_at` (times `wscale` on the card); `k`, `v`, `ik` the host's cache rows before the chunk;
+    /// `host` the addresses for the host's copy of the chunk's rounded rows (K, V, indexer keys as f32), or None.
+    pub struct KvSrc<'a> { pub k_at: u64, pub v_at: u64, pub ik_at: u64, pub iq_at: u64, pub w_at: u64, pub nw: u64, pub nb: u64, pub eps: f32, pub wscale: f32,
+                           pub k: &'a [f32], pub v: &'a [f32], pub ik: &'a [f32], pub host: Option<[u64; 3]> }
     /// Scratch slot for experts that missed the VRAM cache: copied up per use, so the CPU never dequantises them.
     pub const STAGE: usize = 16 << 20;
     pub const STAGED: u32 = u32::MAX;
+    /// Queries a piece of `Dev::idx_attn` that come from the host: its scratch grows with them.
+    pub const PIECE: usize = 2048;
     /// A slot of `swiglu_chunk`'s streamed experts: three of them, so one uploads while one computes.
     const SLOT: usize = 64 << 20;
     /// Floats in each of the two activation scratch buffers of a GPU.
@@ -42,6 +56,31 @@ pub(crate) mod dev {
     /// The key of the V rows whose K rows are under `key`.
     pub fn v_key(key: usize) -> usize { key | 1 << (usize::BITS - 1) }
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
+    /// The most pairs a unit of `relu2_core` runs at once.
+    const MAX_PAIRS: usize = 8192;
+    /// `relu2_core`'s sections of the part's scratch: the tables of `ints` tile words, `np` pairs and `nt` tokens of `k`
+    /// slots, the sums (none when they go to the caller's rows), a unit's activation rows (`maxp` pairs of `nf`, halves
+    /// with `f8`), every pair's down row of `nl`, and with `f8` also the E4M3 rows of x (`nx` wide) and of a unit's
+    /// activations (two parts a row) and their scales.
+    #[allow(clippy::too_many_arguments)]
+    fn relu2_sizes(ints: usize, np: usize, maxp: usize, nt: usize, k: usize, (nx, nf, nl): (usize, usize, usize), f8: bool, sums: bool) -> [usize; 8] {
+        let q8 = |n: usize| if f8 { n } else { 0 };
+        [4 * (ints + np + 2 * nt * k), if sums { 4 * nt * nl } else { 0 }, (if f8 { 2 } else { 4 }) * maxp * nf, 4 * np * nl,
+            q8(2 * maxp * nx), q8(4 * maxp), q8(2 * maxp * nf), q8(4 * maxp)]
+    }
+    /// The most scratch `relu2_core` takes for `nt` device rows of `k` picks among `ne` experts, however the picks fall:
+    /// every pair there, a full unit, and per side a part-filled tile for each run of an expert's pairs.
+    fn relu2_room(nt: usize, k: usize, ne: usize, dims: (usize, usize, usize), f8: bool) -> usize {
+        let np = nt * k;
+        let tiles = np / crate::backend::GEMM_BM + np / MAX_PAIRS + 1 + ne;
+        relu2_sizes(8 * tiles, np, np.min(MAX_PAIRS), nt, k, dims, f8, false).iter().map(|s| s.next_multiple_of(16)).sum()
+    }
+    /// The scratch of the indexer for a prompt chunk of `nt` tokens over `keys` keys, as `idx_attn_rows_dev` takes it.
+    fn idx_room(nt: usize, keys: usize, ih: usize, top: usize) -> usize {
+        let nk = keys.max(1);
+        let block = ((32usize << 20) / nk).max(1).min(nt);
+        [4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk].iter().map(|s| s.next_multiple_of(16)).sum()
+    }
     pub(crate) struct Part {
         pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
         pub(crate) budget: usize, room: usize, device: usize, hits: u64, fills: u64,
@@ -656,6 +695,25 @@ pub(crate) mod dev {
         assert_eq!(Dev::room_from_usage(free, opened_used, opened_used - 100 * mib, reserve), free - reserve);
     }
     #[test]
+    fn expert_scratch_of_a_chunk_covers_every_routing() {
+        // NemoChonk's widths, 10 picks of 512 experts: all pairs on ten experts, spread evenly, or one use here and there.
+        let (nt, k, ne, dims) = (8192, 10, 512, (768, 4096, 768));
+        let even = vec![nt * k / ne; ne];
+        let ten: Vec<usize> = vec![nt; k];
+        let mut odd = vec![1; ne - 9];
+        odd.extend([nt - 57; 9]);
+        odd[0] += nt * k - odd.iter().sum::<usize>();
+        for f8 in [false, true] {
+            let room = relu2_room(nt, k, ne, dims, f8);
+            for uses in [&even, &ten, &odd] {
+                assert_eq!(uses.iter().sum::<usize>(), nt * k);
+                let tiles: usize = uses.iter().flat_map(|&n| (0..n).step_by(MAX_PAIRS).map(move |a| (n - a).min(MAX_PAIRS).div_ceil(crate::backend::GEMM_BM))).sum();
+                let took: usize = relu2_sizes(8 * tiles, nt * k, MAX_PAIRS, nt, k, dims, f8, false).iter().map(|s| s.next_multiple_of(16)).sum();
+                assert!(took <= room && room - took < 1 << 20, "{took} of {room}");
+            }
+        }
+    }
+    #[test]
     fn prompt_rows_count_only_what_the_card_caches_grow_by() {
         let mut d = Dev { free0: 4 << 30, ..Default::default() };
         d.parts.push(test_part(crate::expert_cache::tests::portions_stub(4 << 30, |_, _| Ok(()), |_, _, _| (), |_, _| ()), 0));
@@ -987,6 +1045,11 @@ pub(crate) mod dev {
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
     /// The calls run one at a time under the `Dev` lock, and each reads its results back before returning.
     fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) } }
+    /// Whether `relu2_core` runs experts of these matrices on 8-bit float cooperative matrices (`moe_f8`).
+    fn moe_f8(be: &dyn Backend, up: &Mat, down: &Mat) -> bool {
+        up.ty == GgmlType::MXFP4 && down.ty == GgmlType::MXFP4 && up.cols % 64 == 0 && down.cols % 64 == 0 && up.rows % 8 == 0 && down.rows % 8 == 0
+            && be.moe_f8_ok()
+    }
     fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
         let mut n = 0;
         // 16-byte sections: float4 loads (deltanet_seq)
@@ -1391,6 +1454,36 @@ pub(crate) mod dev {
         for i in 40..n { slots.push(fill(i + 100)); }
         for (i, b) in slots.iter().enumerate() { check(b, if i < 40 { i } else { i + 100 }); }
     }
+    #[test]
+    fn rows_count_as_written_only_once_their_attention_has_its_scratch() {
+        // A full arena on a full card: the scratch of an attention over 300000 keys (over a MiB)
+        // is not to be had inside the token.
+        let unit = 256usize << 10;
+        let data: Vec<Vec<u8>> = (1..=8u8).map(|i| vec![i; unit]).collect();
+        let (mut d, _mem) = portions_dev(2 * unit, 0, &data);
+        let up: std::sync::Arc<Mutex<Vec<(u64, usize)>>> = Default::default();
+        let seen = up.clone();
+        d.parts[0].be = crate::expert_cache::tests::vulkan_stub(d.free0, move |src, dst| { seen.lock().unwrap().push((dst, src.len())); Ok(()) });
+        let (ikey, kvkey, p0, hd, id) = (1usize, 2usize, 300_000usize, 2usize, 128usize);
+        let (ib, kb, vb) = (0x4000_0000_0000u64, 0x5000_0000_0000u64, 0x6000_0000_0000u64);
+        // The caches hold the rows before the token and have room for the ones after it.
+        d.kv.insert(ikey, (Buf::new(ib, (p0 + 8) * 4 * id, ()), p0));
+        for (key, at) in [(kvkey, kb), (v_key(kvkey), vb)] { d.kv.insert(key, (Buf::new(at, (p0 + 8) * 2 * hd, ()), p0)); }
+        let (k, v, ik) = (vec![0f32; (p0 + 1) * hd], vec![0f32; (p0 + 1) * hd], vec![0f32; (p0 + 1) * id]);
+        let src = |n: usize| KvSrc { k_at: 16, v_at: 32, ik_at: 48, iq_at: 64, w_at: 80, nw: 96, nb: 112, eps: 1e-5, wscale: 1.0,
+            k: &k[..n * hd], v: &v[..n * hd], ik: &ik[..n * id], host: None };
+        // The token at `p0` is refused for want of the scratch: its rows are not on the card and do not count.
+        assert!(d.idx_attn_card(ikey, kvkey, p0, 1, &src(p0), 8, 24, 1, hd, 4, id, 2048).is_none());
+        assert_eq!((d.rows_held(ikey), d.rows_held(kvkey)), (p0, p0));
+        assert!(up.lock().unwrap().is_empty());
+        // The host ran it and holds its row. The next token on the card brings that row up first: the indexer key and
+        // the K and V rows at row `p0` of their buffers.
+        assert!(d.idx_attn_card(ikey, kvkey, p0 + 1, 1, &src(p0 + 1), 8, 24, 1, hd, 4, id, 2048).is_none());
+        assert_eq!(*up.lock().unwrap(), [(ib + (p0 * 4 * id) as u64, 4 * id), (kb + (p0 * 2 * hd) as u64, 2 * hd), (vb + (p0 * 2 * hd) as u64, 2 * hd)]);
+        assert_eq!((d.rows_held(ikey), d.rows_held(kvkey)), (p0 + 1, p0 + 1));
+        drop(d);
+        tier_set(None);
+    }
     impl Dev {
         fn reclaim(&mut self) {
             let n = self.freed.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -1747,6 +1840,39 @@ pub(crate) mod dev {
                 Some(u) => Self::room_from_usage(self.free0, self.used0, u, keep),
                 None => p.be.mem_info().map_or(0, |m| m.0.saturating_sub(keep)),
             }
+        }
+        /// The bytes of the part's scratch a NemoChonk prompt chunk of `nt` tokens takes: the more of what the indexer
+        /// needs for `keys` keys and, for `experts` = (up matrix, down matrix, experts, picks a token), what the routed
+        /// experts need (`relu2_stream_at`, `relu2_stream_dev`), which use it in turns.
+        pub fn chunk_scratch(&self, nt: usize, keys: usize, ih: usize, top: usize, experts: Option<(&Mat, &Mat, usize, usize)>) -> usize {
+            let ex = experts.zip(self.parts.first()).map_or(0, |((up, down, ne, k), p)| relu2_room(nt, k, ne, (up.cols, down.cols, down.rows), moe_f8(&*p.be, up, down)));
+            idx_room(nt, keys, ih, top).max(ex)
+        }
+        /// The scratch of a NemoChonk prompt chunk of `nt` tokens, allocated before its first layer: the recurrent layers'
+        /// `nemo_scratch` (`gdp` floats a token, `nemo_gdp_floats`) and `scr` bytes of the part's scratch (`chunk_scratch`),
+        /// at their full size at once, since growing the part's scratch holds the old buffer beside the new one. Returns
+        /// the first `att` floats a token of `nemo_scratch` for the attention's rows: the recurrent and the attention
+        /// layers take turns, so they share it. None when it does not fit.
+        pub fn prepare_nemo_chunk(&self, nt: usize, gdp: usize, att: usize, scr: usize) -> Option<Buf> {
+            let p = self.parts.first()?;
+            let floats = gdp.max(att) * nt;
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * floats) {
+                *sc = None;
+                *sc = Some(big_alloc(&*p.be, 4 * floats).ok()?);
+            }
+            let scratch = sc.as_ref()?;
+            let att = Buf::new(scratch.addr(), 4 * nt * att, scratch.clone());
+            drop(sc);
+            sections(p, &[scr])?;
+            Some(att)
+        }
+        /// Free a prompt's scratch (`prepare_nemo_chunk`) before the expert cache takes its room back.
+        pub fn finish_nemo_chunk(&self) {
+            let Some(p) = self.parts.first() else { return };
+            let _ = p.be.sync();
+            *self.nemo_scratch.lock().unwrap() = None;
+            *p.scr.lock().unwrap() = Buf::new(0, 0, ());
         }
         /// Drop the lent slots without copying them back (their model goes away).
         pub fn forget_lent(&mut self) {
@@ -2460,6 +2586,35 @@ pub(crate) mod dev {
             drop(owned);
             Some(y)
         }
+        /// NemoChonk's routed experts of a chunk of tokens (a decode token: one), all on the device. `x`: one row of
+        /// activations a token. Expert i (`ups[i]`, `downs[i]`) runs on `pairs[i]` = (token, slot of the expert among the
+        /// `k` of that token, router weight). Returns per token the weighted sum of these experts' down rows.
+        /// The experts run in units of at most `MAX_PAIRS` pairs (an expert with more is split into runs of that many),
+        /// each through the same activation rows: the GEMM of the ups, the clamped relu² (`Backend::relu_sqr`, `lim`)
+        /// and the GEMM of the downs, its rows written to the pair's place in one buffer for all units; one
+        /// `moe_combine_seq` at the end adds each token's slots in their order, whatever units the experts ran in. The
+        /// activation scratch stays one unit's however long the chunk, and every expert of a prompt chunk can go into
+        /// one call. Experts without a VRAM slot stream through the three staging slots (a
+        /// unit with staged experts is one slot's group): where the copies run beside the GEMMs (`beside_overlaps`) a
+        /// slot fills while the other two compute, elsewhere they queue in order. A staged expert goes up once a call (once
+        /// a run when split).
+        /// None when a matrix is on another GPU or scaled, the shapes differ, or a launch fails.
+        pub fn relu2_stream(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+            self.relu2_core(ups, downs, pairs, Rows::Host(x), k, lim, None, None)
+        }
+        /// `relu2_chunk` on device rows: the activations are `nt` rows at `x` on the first GPU, the sums go to `out`
+        /// (`nt` rows of the latent width), queued without a readback.
+        #[allow(clippy::too_many_arguments)]
+        pub fn relu2_stream_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
+            self.relu2_core(ups, downs, pairs, Rows::Dev { addr: x, nt }, k, lim, Some(out), None).map(|_| ())
+        }
+        /// `relu2_stream_dev` with each expert's (up, down) weights at the device addresses `at` on the first GPU (its VRAM
+        /// slot or a prompt's staging), the matrices `ups` and `downs` giving only their shapes: nothing is staged here.
+        #[allow(clippy::too_many_arguments)]
+        pub fn relu2_stream_at(&self, ups: &[Mat], downs: &[Mat], at: &[(u64, u64)], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
+            if at.len() != ups.len() { return None; }
+            self.relu2_core(ups, downs, pairs, Rows::Dev { addr: x, nt }, k, lim, Some(out), Some(at)).map(|_| ())
+        }
         /// NemoChonk's routed experts of a prompt chunk: expert i is `ups[i]`, the squared ReLU (clamped at `lim`) and
         /// `downs[i]`, applied to the token rows `pairs[i]` = (token, slot, weight) of `x`. Returns, per token, the
         /// weighted sum of the down rows of its slots `0..k` that these experts cover. Staged experts are copied up
@@ -2549,35 +2704,30 @@ pub(crate) mod dev {
             RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             Some(y)
         }
-        /// `relu2_chunk` for all routed experts of a prompt chunk in one call (`STRATA_NEMO_FAST`). `x`: one row of
-        /// activations a token. Expert i (`ups[i]`, `downs[i]`) runs on `pairs[i]` = (token, slot of the expert among the
-        /// `k` of that token, router weight). Returns per token the weighted sum of these experts' down rows.
-        /// The experts run in units of at most `MAX_PAIRS` pairs (an expert with more is split into runs of that many),
-        /// each through the same activation rows: the GEMM of the ups, the clamped relu² (`Backend::relu_sqr`, `lim`)
-        /// and the GEMM of the downs, its rows written to the pair's place in one buffer for all units; one
-        /// `moe_combine_seq` at the end adds each token's slots in their order, whatever units the experts ran in. The
-        /// activation scratch stays one unit's however long the chunk, and every expert of a prompt chunk can go into
-        /// one call. Experts without a VRAM slot stream through the three staging slots (a
-        /// unit with staged experts is one slot's group): where the copies run beside the GEMMs (`beside_overlaps`) a
-        /// slot fills while the other two compute, elsewhere they queue in order. A staged expert goes up once a call (once
-        /// a run when split).
-        /// None when a matrix is on another GPU or scaled, the shapes differ, or a launch fails.
-        pub fn relu2_stream(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+        /// `relu2_chunk` with the activations on the host or at a device address (`Rows`), the sums read back or left
+        /// in `out`.
+        #[allow(clippy::too_many_arguments)]
+        fn relu2_core(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: Rows, k: usize, lim: f32, out: Option<&Buf>, at: Option<&[(u64, u64)]>) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
-            const MAX_PAIRS: usize = 8192;
             let t0 = std::time::Instant::now();
             let ne = ups.len();
             if ne == 0 || downs.len() != ne || pairs.len() != ne { return None; }
-            let d = batch_card(self.deepseek, ups.iter().chain(downs).map(|m| if m.scale == 1.0 { m.gpu } else { None }))?;
+            let d = match at {
+                Some(_) => if ups.iter().chain(downs).all(|m| m.scale == 1.0) { 0 } else { return None },
+                None => batch_card(self.deepseek, ups.iter().chain(downs).map(|m| if m.scale == 1.0 { m.gpu } else { None }))?,
+            };
+            // Device rows live on the first GPU.
+            if matches!(x, Rows::Dev { .. }) && d != 0 { return None; }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
-            let nt = x.len() / ups[0].cols;
+            let nt = match x { Rows::Host(x) => x.len() / ups[0].cols, Rows::Dev { nt, .. } => nt };
+            if out.is_some_and(|o| o.len() < 4 * nt * nl) { return None; }
             let sides = [ups, downs];
             let shape = |m: &Mat| (m.ty, m.rows, m.cols);
             if ups.iter().any(|m| shape(m) != shape(&ups[0])) || downs.iter().any(|m| shape(m) != shape(&downs[0])) { return None; }
             // Items: an expert's pairs in runs of at most MAX_PAIRS (an expert used by more tokens is split, its weights
             // named by each run).
             let its: Vec<(usize, &[(usize, usize, f32)])> = (0..ne).flat_map(|i| pairs[i].chunks(MAX_PAIRS).map(move |c| (i, c))).collect();
-            let staged = |i: usize| sides.iter().map(|s| { let m = &s[its[i].0]; if m.gpu == Some(STAGED) { m.data.len().next_multiple_of(256) } else { 0 } }).sum::<usize>();
+            let staged = |i: usize| if at.is_some() { 0 } else { sides.iter().map(|s| { let m = &s[its[i].0]; if m.gpu == Some(STAGED) { m.data.len().next_multiple_of(256) } else { 0 } }).sum::<usize>() };
             if (0..its.len()).any(|i| staged(i) > SLOT) { return None; }
             let mut order: Vec<usize> = (0..its.len()).collect();
             order.sort_by_key(|&i| staged(i) > 0);
@@ -2609,6 +2759,7 @@ pub(crate) mod dev {
                 let mut off = 0;
                 for &i in &order[a..b] {
                     for (side, m) in sides.iter().map(|s| &s[its[i].0]).enumerate() {
+                        if let Some(at) = at { at_of[2 * i + side] = if side == 0 { at[its[i].0].0 } else { at[its[i].0].1 }; continue; }
                         if m.gpu != Some(STAGED) { at_of[2 * i + side] = self.tensor(m.gpu?).ptr; continue; }
                         let at = (group[u]? % 3) * SLOT + off;
                         at_of[2 * i + side] = slots.as_ref()?.addr() + at as u64;
@@ -2617,24 +2768,34 @@ pub(crate) mod dev {
                     }
                 }
             }
+            let ((ut, ur, uc), (dt, dr, dc)) = (shape(&ups[0]), shape(&downs[0]));
+            // MXFP4 experts on 8-bit float cooperative matrices (`moe_f8`) where the device has them, the rows as two
+            // E4M3 parts (hi + lo); elsewhere the int8 GEMM (`gemm`).
+            let f8 = moe_f8(&*p.be, &ups[0], &downs[0]);
             // Device tables: per unit its up tiles, then its down tiles [weights, first pair | pairs << 32] (pairs counted
             // from the unit's first); per pair its token; per unit and (token, slot) the router weight and the pair in the
-            // unit (weight 0: another unit's).
-            let (mut tiles, mut xrow, mut meta) = (vec![], vec![], vec![]);  // meta: first up tile, tiles a side, first pair, pairs
+            // unit (weight 0: another unit's). With `moe_f8` an expert of at least 512 pairs takes tiles of 256 rows
+            // while 256 are left (its weights decoded once for twice the rows), at the front of each side.
+            let big = |n: usize| if f8 && n >= 512 { n / 256 * 256 } else { 0 };
+            let (mut tiles, mut xrow, mut meta) = (vec![], vec![], vec![]);  // meta: first up tile, tiles a side, first pair, pairs, 256-row tiles a side
             for &(a, b) in &units {
                 let t0 = tiles.len() / 2;
                 for side in 0..2 {
-                    let mut m0 = 0;
-                    for &i in &order[a..b] {
-                        let ps = its[i].1;
-                        for at in (0..ps.len()).step_by(GEMM_BM) {
-                            tiles.extend([at_of[2 * i + side], (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
+                    for wide in [true, false] {
+                        let mut m0 = 0;
+                        for &i in &order[a..b] {
+                            let (ps, nb) = (its[i].1.len(), big(its[i].1.len()));
+                            let (r, bm) = if wide { (0..nb, 256) } else { (nb..ps, GEMM_BM) };
+                            for at in r.step_by(bm) {
+                                tiles.extend([at_of[2 * i + side], (m0 + at) as u64 | (bm.min(ps - at) as u64) << 32]);
+                            }
+                            m0 += ps;
                         }
-                        m0 += ps.len();
                     }
                 }
                 let pn: usize = order[a..b].iter().map(|&i| its[i].1.len()).sum();
-                meta.push((t0, (tiles.len() / 2 - t0) / 2, xrow.len(), pn));
+                let nb: usize = order[a..b].iter().map(|&i| big(its[i].1.len()) / 256).sum();
+                meta.push((t0, (tiles.len() / 2 - t0) / 2, xrow.len(), pn, nb));
                 for &i in &order[a..b] { xrow.extend(its[i].1.iter().map(|&(t, ..)| t as i32)); }
             }
             let (ints, nu, np) = (2 * tiles.len(), units.len(), xrow.len());
@@ -2654,28 +2815,39 @@ pub(crate) mod dev {
             }
             if grow != np { return None; }
             let maxp = meta.iter().map(|m| m.3).max().unwrap_or(0);
-            // The part's scratch: the tables, then the sums (zeroed), a unit's activation rows and every pair's down row.
-            let (sb, o) = sections(p, &[4 * (ints + np + 2 * nt * k), 4 * nt * nl, 4 * maxp * nf, 4 * np * nl])?;
-            let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
-            let xd = xb.as_ref().unwrap_or(&p.x);
+            // `chunk_scratch` allows for these sizes.
+            let (sb, o) = sections(p, &relu2_sizes(ints, np, maxp, nt, k, (uc, nf, nl), f8, out.is_none()))?;
+            let xb = match x { Rows::Host(x) if x.len() > p.x.len() / 4 => Some(p.be.alloc(4 * x.len()).ok()?), _ => None };
+            let xa = match x { Rows::Host(_) => xb.as_ref().unwrap_or(&p.x).addr(), Rows::Dev { addr, .. } => addr };
             let (ia, ya) = (|i: usize| sb.addr() + 4 * i as u64, |i: usize| sb.addr() + o[i] as u64);
-            p.be.put(x, xd, 0).ok()?;
-            let mut meta_b = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
-            meta_b.extend_from_slice(bytes_of(&tiles));
-            meta_b.extend_from_slice(bytes_of(&xrow));
-            meta_b.extend_from_slice(bytes_of(&wts));
-            meta_b.extend_from_slice(bytes_of(&inv));
-            p.be.htod(&meta_b, &sb, 0).ok()?;
+            if let Rows::Host(x) = x { p.be.put(x, xb.as_ref().unwrap_or(&p.x), 0).ok()?; }
+            // The sums: in the scratch, or in the caller's rows.
+            let sum = out.map_or(ya(1), |b| b.addr());
+            p.be.put(&tiles, &sb, 0).ok()?;
+            p.be.put(&xrow, &sb, ints).ok()?;
+            p.be.put(&wts, &sb, ints + np).ok()?;
+            p.be.put(&inv, &sb, ints + np + nt * k).ok()?;
             // The sums start at zero, cleared on the device rather than uploaded.
-            p.be.memset(&Buf::new(sb.addr() + o[1] as u64, 4 * nt * nl, sb.clone())).ok()?;
+            p.be.memset(&Buf::new(sum, 4 * nt * nl, out.cloned().unwrap_or_else(|| sb.clone()))).ok()?;
             let t1 = std::time::Instant::now();
-            let ((ut, ur, uc), (dt, dr, dc)) = (shape(&ups[0]), shape(&downs[0]));
             let run = |u: usize| -> Option<()> {
-                let (t0, nn, p0, pn) = meta[u];
+                let (t0, nn, p0, pn, nb) = meta[u];
                 if nn == 0 { return Some(()); }
-                p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xd.addr(), uc, nt, ia(ints + p0), ya(2), nf, 0).ok()?;
-                p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
-                p.be.gemm(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), nf, pn, 0, ya(3) + 4 * (p0 * nl) as u64, nl, 0).ok()
+                if f8 {
+                    // The unit's x rows in pair order to E4M3, the ups with the squared ReLU in their epilogue (halves),
+                    // its rows to E4M3, the downs; the 256-row tiles first, then the others.
+                    p.be.quant_f8(xa, uc, false, ia(ints + p0), uc, pn, ya(4), 2 * uc, ya(5)).ok()?;
+                    p.be.moe_f8(ia(4 * t0), nb, true, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
+                    p.be.moe_f8(ia(4 * (t0 + nb)), nn - nb, false, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
+                    p.be.quant_f8(ya(2), nf, true, 0, nf, pn, ya(6), 2 * nf, ya(7)).ok()?;
+                    p.be.moe_f8(ia(4 * (t0 + nn)), nb, true, dr, dc, ya(6), 2 * nf, ya(7), 0, ya(3) + 4 * (p0 * nl) as u64, nl, None).ok()?;
+                    p.be.moe_f8(ia(4 * (t0 + nn + nb)), nn - nb, false, dr, dc, ya(6), 2 * nf, ya(7), 0, ya(3) + 4 * (p0 * nl) as u64, nl, None).ok()?;
+                } else {
+                    p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, 0).ok()?;
+                    p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
+                    p.be.gemm(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), nf, pn, 0, ya(3) + 4 * (p0 * nl) as u64, nl, 0).ok()?;
+                }
+                Some(())
             };
             match &slots {
                 None => for u in 0..nu { run(u)?; },
@@ -2684,21 +2856,26 @@ pub(crate) mod dev {
                     // copies of group s into the slot of group s - 3 (whose units were queued before them).
                     let first_staged = group.iter().position(|g| g.is_some()).unwrap_or(nu);
                     let steps = (0..ng + 2).try_for_each(|st| p.be.beside(&mut || {
-                        let e = || anyhow::anyhow!("relu2_stream");
+                        let e = || anyhow::anyhow!("relu2_chunk");
                         if st == 1 { for u in 0..first_staged { run(u).ok_or_else(e)?; } }
                         if st >= 2 { run(first_staged + st - 2).ok_or_else(e)?; }
                         if st < ng { for &(d, off) in &copies[st] { p.be.htod(d, sl, off)?; } }
                         Ok(())
                     }));
-                    // Joined also when a step failed,
+                    // Joined also when a step failed (a backend without `relu_sqr`, CUDA and HIP, fails the first unit),
                     // so no copy is left running into the slots.
                     p.be.beside_join().ok()?;
                     steps.ok()?;
                 }
             }
             // One combine of all units in slot order: the sums do not depend on how the units split the experts.
-            p.be.moe_combine_seq(ya(1), ya(3), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
+            p.be.moe_combine_seq(sum, ya(3), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
             let t2 = std::time::Instant::now();
+            if out.is_some() {
+                RELU2_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                RELU2_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                return Some(vec![]);
+            }
             trip();
             let y = p.be.get(&sb, o[1] / 4, nt * nl).ok()?;
             let t3 = std::time::Instant::now();
@@ -2815,6 +2992,59 @@ pub(crate) mod dev {
             let latent = v.split_off(nt * ne);
             Some((v, latent, shared))
         }
+        /// `nemo_moe_chunk_in` queued on device rows: the routed rows `xr` and the conditioned rows `xc` (`nt` each) in, the
+        /// logits, latent and shared down rows out to `lg`, `la` and `sh`, without a readback. The up rows of the shared
+        /// expert live in `nemo_scratch`. None unless the four matrices are in VRAM on the first GPU.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_moe_chunk_in_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64, nt: usize, lim: f32, lg: Option<u64>, la: u64, sh: u64) -> Option<()> {
+            let p = self.parts.first()?;
+            let all = [*gate, *lat, *up_sh, *down_sh];
+            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (ne, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
+            if nt <= 4 || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu { return None; }
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * nt * nu) { *sc = None; *sc = Some(p.be.alloc(4 * nt * nu).ok()?); }
+            let act = sc.as_ref()?.addr();
+            let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            if let Some(lg) = lg { p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0).ok()?; }
+            p.be.gemm_dense(&ts[1], nt, xr, lat.cols, la, nl, 0).ok()?;
+            p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, act, nu, 0).ok()?;
+            p.be.relu_sqr(act, nt * nu, lim).ok()?;
+            p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, 0).ok()?;
+            // All four matrices are resident: `owned` holds no staged copy the launches would read.
+            drop(owned);
+            Some(())
+        }
+        /// NemoChonk's router on a prompt chunk, queued: the logits of `gate` on the routed rows `xr` into `lg`, then per
+        /// token the `k` experts with the best sigmoid score plus `bias` (ties to the lower index), weighted by their
+        /// plain scores normalized over the chosen ones times `scale` (`Backend::ink_route`), into `ids` and `wts`
+        /// (rows of `k`). None unless `gate` is in VRAM on the first GPU or the backend lacks the kernel.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_route_chunk_dev(&self, gate: &Mat, bias: u64, xr: u64, nt: usize, k: usize, scale: f32, lg: u64, ids: u64, wts: u64) -> Option<()> {
+            let p = self.parts.first()?;
+            if nt <= 4 || self.part_of(gate) != Some(0) || gate.gpu == Some(STAGED) { return None; }
+            let (owned, ts) = self.tensors(p, &[&[*gate][..]])?;
+            p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, gate.rows, 0).ok()?;
+            drop(owned);
+            p.be.ink_route(lg, bias, ids, wts, 0, 0, 0, gate.rows, k, scale, nt).ok()
+        }
+        /// NemoChonk's dense FFN on `nt` device rows, queued: `up`, the clamped squared ReLU (`lim`), `down`, from `x` into
+        /// `y`. The up rows live in `nemo_scratch`. None unless both matrices are in VRAM on the first GPU.
+        pub fn nemo_dense_chunk_dev(&self, up: &Mat, down: &Mat, x: u64, y: u64, nt: usize, lim: f32) -> Option<()> {
+            let p = self.parts.first()?;
+            let all = [*up, *down];
+            if nt <= 4 || down.cols != up.rows || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * nt * up.rows) { *sc = None; *sc = Some(p.be.alloc(4 * nt * up.rows).ok()?); }
+            let act = sc.as_ref()?.addr();
+            let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            p.be.gemm_dense(&ts[0], nt, x, up.cols, act, up.rows, 0).ok()?;
+            p.be.relu_sqr(act, nt * up.rows, lim).ok()?;
+            p.be.gemm_dense(&ts[1], nt, act, up.rows, y, down.rows, 0).ok()?;
+            // Both matrices are resident: `owned` holds no staged copy the launches would read.
+            drop(owned);
+            Some(())
+        }
         /// One token through a NemoChonk recurrent layer in one round trip: `nemo_gdp_dev` on the host slice `x`, read back.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_step(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
@@ -2922,6 +3152,36 @@ pub(crate) mod dev {
             be.get(&tmp, off[5] / 4, q.len()).ok()
         }
 
+        /// `nemo_gdp_chunk` queued on device rows, without an upload or a readback: the block input is `nt` rows of `n_in`
+        /// floats at `x`, the output `nt` rows of `o.rows` floats go to `y`. The intermediates live in `nemo_scratch`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
+            let p = self.parts.first()?;
+            let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
+            if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (owned, ts) = self.tensors(p, &[&all])?;
+            let sizes = super::nemo_gdp_sizes(h, dk, dv, r);
+            let ch = sizes[0];
+            let total: usize = sizes.iter().map(|s| s * nt).sum();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let mut at = [0u64; 7];
+            let mut off = 0u64;
+            for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
+            let [qkv, mixed, al, be, gt, rd, rec] = at;
+            let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
+            for (i, (yo, st)) in outs.iter().enumerate() {
+                if nt <= 4 { p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, 0).ok()?; }
+            }
+            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+            p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
+            // All seven matrices are resident: `owned` holds no staged copy the launches would read.
+            drop(owned);
+            Some(())
+        }
         /// NemoChonk attention of a chunk of `nt` queries at position `p0`, plain causal over all `p0 + nt` cached keys:
         /// `q` is [nt][nh][hd], `kc` and `vc` are [p0 + nt][hd] (f16-rounded f32 values), the result [nt][nh][hd]. One
         /// upload and one readback into the shared `nemo_scratch`. None unless the first GPU has the kernel or the
@@ -3146,6 +3406,10 @@ pub(crate) mod dev {
             };
             self.kv.get_mut(&key)?.1 = from;
             Some(from)
+        }
+        /// The scratch `idx_attn` takes for a decode step of `nt` tokens over at most `keys` keys, its queries and output in it.
+        pub fn attn_scratch(nt: usize, keys: usize, nh: usize, hd: usize, ih: usize, top: usize) -> usize {
+            idx_room(nt, keys, ih, top) + 2 * (4 * nt * nh * hd).next_multiple_of(16) + (4 * nt * ih * 128).next_multiple_of(16)
         }
         /// `release` for experts whose slots go back to the arena and not to the driver, so the budget stays: what the
         /// cache can hold is what the arena has free (`expert_fits`).
@@ -3419,6 +3683,111 @@ pub(crate) mod dev {
             be.idx_score(a(0), a(1), kaddr, a(2), nt, nk, nh, hd).ok()?;
             trip();
             be.get(&b, o[2] / 4, nt * nk).ok()
+        }
+        /// NemoChonk's attention past the indexer's `top` keys with no readback but its output: the scores and the pick
+        /// (`Backend::nemo_select`, in blocks of queries that keep the scores under 128 MB) and the attention over the
+        /// picked rows (`Backend::attn_sel`), all on the card. `ik` the indexer keys (f32 rows of `id`, kept under
+        /// `ikey`), `k`/`v` the cache rows (kept as f16 under `kvkey`), all up to the last position; the rows from `p0` on
+        /// are new. `q` [t][nh][hd], `iq` [t][ih][id], `w` [t][ih] already scaled. Returns [t][nh][hd]; None when a
+        /// kernel refuses (nothing is changed but the rows on the card).
+        #[allow(clippy::too_many_arguments)]
+        pub fn idx_attn_rows(&mut self, ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: &[f32], iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
+            self.idx_attn(ikey, kvkey, p0, Keys::Host { ik, k, v, iq, w }, Rows::Host(q), 0, nh, hd, ih, id, top)
+        }
+        /// `idx_attn_rows` with the queries [t][nh][hd] at device address `q` on the first GPU and the output written to
+        /// `out` there, queued: no upload of the queries and no readback. None as there; `q` is not written, so the
+        /// host path can read it back.
+        #[allow(clippy::too_many_arguments)]
+        pub fn idx_attn_rows_dev(&mut self, ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: u64, out: u64, iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<()> {
+            if ih == 0 || out == 0 { return None; }
+            self.idx_attn(ikey, kvkey, p0, Keys::Host { ik, k, v, iq, w }, Rows::Dev { addr: q, nt: w.len() / ih }, out, nh, hd, ih, id, top).map(|_| ())
+        }
+        /// `idx_attn_rows_dev` with the chunk's rows still where its projections left them (`src`, see `KvSrc`): they
+        /// go into the caches on the card there (`Backend::nemo_kv_rows`), so nothing waits on the host. The host's copy
+        /// of the cache comes back on its own (`KvSrc::host`), read once the chunk is through. None as there, with nothing
+        /// queued but the rows on the card.
+        #[allow(clippy::too_many_arguments)]
+        pub fn idx_attn_card(&mut self, ikey: usize, kvkey: usize, p0: usize, nt: usize, src: &KvSrc, q: u64, out: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<()> {
+            if ih == 0 || out == 0 { return None; }
+            self.idx_attn(ikey, kvkey, p0, Keys::Card(src), Rows::Dev { addr: q, nt }, out, nh, hd, ih, id, top).map(|_| ())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn idx_attn(&mut self, ikey: usize, kvkey: usize, p0: usize, keys: Keys, q: Rows, out_at: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
+            let be = &self.parts.first()?.be;
+            if be.name() != "vulkan" || (ih, id, top) != (4, 128, 2048) { return None; }
+            let nt = match (&keys, &q) { (Keys::Host { w, .. }, _) => w.len() / ih, (Keys::Card(_), Rows::Dev { nt, .. }) => *nt, _ => return None };
+            let nk = p0 + nt;
+            let q_ok = match q { Rows::Host(q) => q.len() == nt * nh * hd, Rows::Dev { nt: n, .. } => n == nt };
+            if nt == 0 || !q_ok { return None; }
+            if let Keys::Host { ik, k, v, iq, .. } = &keys && (ik.len() != nk * id || iq.len() != nt * ih * id || k.len() != nk * hd || v.len() != k.len()) { return None; }
+            // The host's rows before the chunk are read only where the card lacks them (a decode token past the prompt
+            // finds them all on the card, its host copy stale).
+            if let Keys::Card(s) = &keys && self.rows_held(ikey).min(self.rows_held(kvkey)) < p0
+                && (s.ik.len() < p0 * id || s.k.len() < p0 * hd || s.v.len() < p0 * hd) { return None; }
+            let (kaddr, ka, va) = match &keys {
+                Keys::Host { ik, k, v, .. } => {
+                    let kaddr = self.rows_on_card(ikey, p0, bytes_of(ik), 4 * id)?;
+                    let (ka, va) = self.kv_rows_f16(kvkey, p0, k, v, hd)?;
+                    (kaddr, ka, va)
+                }
+                // The rows before the chunk from the host where the card lacks them (a new or grown buffer), the
+                // chunk's own on the card below.
+                Keys::Card(s) => {
+                    // The chunk's own rows count once they are queued below: a refusal before that (no scratch)
+                    // leaves them to the host, and the next call brings them up from there.
+                    (self.rows_up(ikey, p0, p0, nk, s.ik, id, false)?, self.rows_up(kvkey, p0, p0, nk, s.k, hd, true)?,
+                        self.rows_up(v_key(kvkey), p0, p0, nk, s.v, hd, true)?)
+                }
+            };
+            let (p, row) = (&self.parts[0], nh * hd);
+            let block = ((32usize << 20) / nk).max(1).min(nt);
+            let piece = PIECE.min(nt);
+            // The queries and the output need room here only when they come from and go to the host, the indexer
+            // queries only when they come from there.
+            let qo = if matches!(q, Rows::Host(_)) { 4 * piece * row } else { 0 };
+            let iqb = if let Keys::Host { iq, .. } = &keys { 4 * iq.len() } else { 0 };
+            let (b, o) = sections(p, &[iqb, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo])?;
+            let a = |i: usize| b.addr() + o[i] as u64;
+            let iqa = match &keys {
+                Keys::Host { iq, w, .. } => {
+                    p.be.put(iq, &b, 0).ok()?;
+                    p.be.put(w, &b, o[1] / 4).ok()?;
+                    a(0)
+                }
+                Keys::Card(s) => {
+                    let h = |i: usize| s.host.map_or(0, |h| h[i]);
+                    p.be.nemo_kv_rows(s.k_at, s.v_at, s.ik_at, s.nw, s.nb, ka + (2 * p0 * hd) as u64, va + (2 * p0 * hd) as u64, kaddr + (4 * p0 * id) as u64,
+                        s.w_at, a(1), [h(0), h(1), h(2)], nt, hd, id, ih, s.eps, s.wscale).ok()?;
+                    for key in [ikey, kvkey, v_key(kvkey)] { if let Some(x) = self.kv.get_mut(&key) { x.1 = nk; } }
+                    s.iq_at
+                }
+            };
+            // A query that sees at most `top` keys keeps them all (`nemo_select`).
+            let cnt: Vec<i32> = (0..nt).map(|i| (p0 + i + 1).min(top) as i32).collect();
+            p.be.put(&cnt, &b, o[3] / 4).ok()?;
+            for s0 in (0..nt).step_by(block) {
+                let m = block.min(nt - s0);
+                p.be.nemo_select(iqa + (4 * s0 * ih * id) as u64, a(1) + (4 * s0 * ih) as u64, kaddr, a(4), a(2) + (4 * s0 * top) as u64, m, p0 + s0 + m, 1.0).ok()?;
+            }
+            let mut out = Vec::new();
+            for t0 in (0..nt).step_by(piece) {
+                let m = piece.min(nt - t0);
+                let (qa, oa) = match q {
+                    Rows::Host(q) => {
+                        p.be.put(&q[t0 * row..(t0 + m) * row], &b, o[5] / 4).ok()?;
+                        (a(5), a(6))
+                    }
+                    Rows::Dev { addr, .. } => (addr + (4 * t0 * row) as u64, out_at + (4 * t0 * row) as u64),
+                };
+                let (ia, ca, scale) = (a(2) + (4 * t0 * top) as u64, a(3) + (4 * t0) as u64, 1.0 / (hd as f32).sqrt());
+                p.be.attn_sel(qa, ka, va, ia, ca, oa, m, nh, 1, hd, top, scale).ok()?;
+                if let Rows::Host(_) = q {
+                    trip();
+                    out.extend(p.be.get::<f32>(&b, o[6] / 4, m * row).ok()?);
+                }
+            }
+            Some(out)
         }
         /// `rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows).
         /// One upload and one readback for all jobs. None when the batch does not fit the scratch buffers.
@@ -3746,6 +4115,21 @@ pub fn attn_sel(q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: u
 pub fn gdn_scan(qkv: &[f32], beta: &[f32], alpha: &[f32], w: &[f32], dtb: &[f32], a: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, dv: usize, eps: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().gdn_scan(qkv, beta, alpha, w, dtb, a, conv, s, nk, dk, dv, eps))
 }
+/// `Dev::idx_attn_rows` on the open GPU path (None without one).
+#[allow(clippy::too_many_arguments)]
+pub fn idx_attn_rows(ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: &[f32], iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
+    dev::get()?.lock().unwrap().idx_attn_rows(ikey, kvkey, p0, ik, k, v, q, iq, w, nh, hd, ih, id, top)
+}
+/// `Dev::idx_attn_card` on the open GPU path (None without one).
+#[allow(clippy::too_many_arguments)]
+pub fn idx_attn_card(ikey: usize, kvkey: usize, p0: usize, nt: usize, src: &dev::KvSrc, q: u64, out: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<()> {
+    dev::get()?.lock().unwrap().idx_attn_card(ikey, kvkey, p0, nt, src, q, out, nh, hd, ih, id, top)
+}
+/// `Dev::idx_attn_rows_dev` on the open GPU path (None without one).
+#[allow(clippy::too_many_arguments)]
+pub fn idx_attn_rows_dev(ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: u64, out: u64, iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<()> {
+    dev::get()?.lock().unwrap().idx_attn_rows_dev(ikey, kvkey, p0, ik, k, v, q, out, iq, w, nh, hd, ih, id, top)
+}
 /// `Dev::idx_score` on the first GPU. None without a GPU or when the backend has no such kernel.
 pub fn idx_score(key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().idx_score(key, new, ik, q, w, nh, hd))
@@ -3833,6 +4217,14 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
 }
 /// `dev::set_reserve_vulkan`: the reserve only a Vulkan device keeps, on top of `dev_set_reserve`'s.
 pub fn dev_set_reserve_vulkan(bytes: usize) { dev::set_reserve_vulkan(bytes) }
+/// The blocks of `nemo_scratch` a NemoChonk recurrent layer on the card (`Dev::nemo_gdp_chunk_dev`) takes, floats a
+/// token each: q, k and v, the conv output, alpha, beta, gate, the read, the scan's records.
+fn nemo_gdp_sizes(h: usize, dk: usize, dv: usize, r: usize) -> [usize; 7] {
+    let ch = h * (dk + r * (dk + dv));
+    [ch, ch, h, r * h, h * dv, h * dv, 16 * h]
+}
+/// The floats a token of a prompt chunk takes in the recurrent layers' scratch (`nemo_gdp_sizes`).
+pub fn nemo_gdp_floats(h: usize, dk: usize, dv: usize, r: usize) -> usize { nemo_gdp_sizes(h, dk, dv, r).iter().sum() }
 /// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.
 pub fn dev_stats() -> Option<(&'static str, String, Option<(u64, u64)>)> {
     dev::get().map(|d| { let b = &d.lock().unwrap().parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) })
