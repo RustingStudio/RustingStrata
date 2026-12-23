@@ -48,6 +48,8 @@ pub(crate) mod dev {
     /// Bytes of one `arena` chunk. A HIP allocation rounds up to 2 MiB, so a 1.7 MiB expert matrix allocated on its
     /// own took 2 MiB (a 2.46 MiB one 4 MiB) of VRAM; carved from 64 MiB chunks it takes its size.
     const CHUNK: usize = 64 << 20;
+    /// Largest dense matrix that shares a chunk (`upload_dense`).
+    const DENSE_MAX: usize = CHUNK / 4;
     /// Offset alignment of an expert in its chunk.
     const CHUNK_ALIGN: usize = 256;
     /// Largest vector `Dev::small_f32` carves from a shared chunk, and the size of that chunk.
@@ -1015,10 +1017,12 @@ pub(crate) mod dev {
         }
         /// `upload_to` for a dense matrix, as a slice of GPU `d`'s dense chunk (a new one when it is full). None when
         /// the matrix takes the plain path: arenas off, a type `Backend::upload` converts (F16), a matrix larger than a
-        /// chunk, or no budget left for a chunk. A failed copy is also None, and the caller then retries on its own.
+        /// quarter of a chunk (it would leave the rest of the current chunk unused, where its own allocation wastes
+        /// less than 2 MiB), or no budget left for a chunk. A failed copy is also None, and the caller then retries on
+        /// its own.
         #[allow(clippy::too_many_arguments)]
         fn upload_dense(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
-            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty || data.len() > CHUNK { return None; }
+            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty || data.len() > DENSE_MAX { return None; }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
