@@ -1994,6 +1994,106 @@ fn serve_auto_unload_loads_again_on_a_chat() {
     }
 }
 
+/// `STRATA_IMAGE_MTP=1` on Qwen4 (#442): on one server, two image requests with the same system prompt and different
+/// images, then a text request. The image requests draft with the MTP head, the second image request and the text
+/// request reuse the system prompt from the cache, and every greedy reply matches the same request sent to a fresh
+/// server. `--fixed-experts`: with the placement learned from replies, two fresh servers can already split at a
+/// near-tie. Needs STRATA_QWEN4 (a GGUF with its MTP head), STRATA_QWEN4_MMPROJ and the cuda backend.
+#[test]
+fn serve_qwen4_image_mtp_keeps_the_cache_and_the_replies() {
+    let Some(model) = std::env::var_os("STRATA_QWEN4").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_QWEN4"); return
+    };
+    let Some(mmproj) = std::env::var_os("STRATA_QWEN4_MMPROJ").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_QWEN4_MMPROJ"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use base64::Engine;
+    use std::io::{Read, Write};
+    let png = |f: &dyn Fn(u32, u32) -> [u8; 3]| -> String {
+        let img = image::RgbImage::from_fn(256, 192, |x, y| image::Rgb(f(x, y)));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
+    };
+    let system = "You describe images in one short sentence. Name the main colors.";
+    let with_image = |url: String| serde_json::json!({
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "What is this?"}]},
+        ],
+        "temperature": 0, "max_tokens": 48,
+    }).to_string();
+    let requests = [
+        with_image(png(&|x, y| [(x % 256) as u8, (y % 256) as u8, 90])),
+        with_image(png(&|x, y| [200, ((x + y) % 256) as u8, 40])),
+        serde_json::json!({
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": "Name three primary colors."}],
+            "temperature": 0, "max_tokens": 48,
+        }).to_string(),
+    ];
+    let log = std::env::temp_dir().join(format!("strata-image-mtp-{}.log", std::process::id()));
+    // One server per call; `ask` sends the requests in order and returns (reply, cache_n) for each.
+    let run = |reqs: &[&String]| -> Result<Vec<(String, u64)>, String> {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model"]).arg(&model).arg("--mmproj").arg(&mmproj)
+            .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "8192", "--mtp", "1", "--think", "false",
+                "--no-webui", "--fixed-experts", "--addr", &addr])
+            .env("STRATA_IMAGE_MTP", "1").env("STRATA_NO_UPDATE_CHECK", "1")
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn().unwrap();
+        let result = (|| -> Result<Vec<(String, u64)>, String> {
+            let mut up = false;
+            for _ in 0..6000 {
+                if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
+                    let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                    let mut s = String::new();
+                    let _ = c.read_to_string(&mut s);
+                    if s.starts_with("HTTP/1.1 200") { up = true; break; }
+                }
+                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !up { return Err("server did not become healthy within 600 s".into()) }
+            reqs.iter().map(|body| {
+                let mut c = std::net::TcpStream::connect(&addr).unwrap();
+                c.set_read_timeout(Some(std::time::Duration::from_secs(300))).unwrap();
+                write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                let mut s = String::new();
+                c.read_to_string(&mut s).unwrap();
+                let json = s.split_once("\r\n\r\n").map(|(_, b)| b).ok_or_else(|| format!("no body: {s}"))?;
+                let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("{e}: {json}"))?;
+                let text = v["choices"][0]["message"]["content"].as_str().ok_or_else(|| format!("no reply: {json}"))?;
+                Ok((text.to_owned(), v["timings"]["cache_n"].as_u64().unwrap_or(0)))
+            }).collect()
+        })();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+        let _ = p.kill();
+        let _ = p.wait();
+        result
+    };
+    let together = run(&requests.iter().collect::<Vec<_>>()).unwrap_or_else(|e| panic!("{e}"));
+    let served = std::fs::read_to_string(&log).unwrap_or_default();
+    let image_drafts = served.lines().filter(|l| l.contains("done:")).take(2).filter(|l| l.contains("drafts accepted")).count();
+    for (i, (text, cached)) in together.iter().enumerate() { eprintln!("request {i}: cache_n {cached}, reply {text:?}"); }
+    assert_eq!(image_drafts, 2, "both image requests draft with the MTP head:\n{served}");
+    assert_eq!(together[0].1, 0, "the first request starts cold");
+    assert!(together[1].1 > 0, "the second image request reuses the system prompt");
+    assert!(together[2].1 > 0, "the text request after the images reuses the system prompt");
+    for (i, body) in requests.iter().enumerate() {
+        let fresh = run(&[body]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fresh[0].1, 0, "request {i} on a fresh server starts cold");
+        assert_eq!(together[i].0, fresh[0].0, "request {i}: the reply after the cached requests matches a fresh server");
+    }
+    let _ = std::fs::remove_file(&log);
+}
+
 /// A manual admin unload works without `--auto-unload`, waits for model cleanup, and the next chat reloads the same
 /// model and alias. Exercise both serving loops; GPU/model-gated like `serve_auto_unload_loads_again_on_a_chat`.
 #[test]

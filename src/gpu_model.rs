@@ -2168,8 +2168,11 @@ impl<'a> GpuModel<'a> {
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
         // aside until the next text prompt (`drafts_back`).
+        // With `image_mtp` the MTP head stays: the image rows fill it (`prefill_chunk_to`, `step_embed`) and it drafts
+        // the reply. DFlash, EAGLE and an external draft model are set aside as before.
+        let keep_head = self.image_mtp();
         let t = self.tail();
-        let head = t.mtp.is_some() || t.dflash.is_some();
+        let head = (t.mtp.is_some() && !keep_head) || t.dflash.is_some();
         if head || t.ext_draft.is_some() {
             // At the start size, the head's KV cache stays the size of the slot's while it is aside (`kv_resize`
             // changes both). The prompt starts over anyway: the saved states go below.
@@ -2299,6 +2302,8 @@ impl<'a> GpuModel<'a> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_need(self.cur, self.pos + 1)?;
         ensure!(!self.windowed(self.cur), "an image token into a sliding K/V window");
+        // With `image_mtp` the head takes this row too, as `step` does for text: the previous row's state in x[0].
+        if self.image_mtp() && self.pos > 0 && self.mtp_synced() { let r = self.row_ptr(0); self.mtp_run(&[id], r, false)?; }
         let seq = self.begin_seq();
         self.gpu.put(&x.repeat(self.m.cfg.hc_n.max(1)), &self.x, 0)?;
         if self.ple_ring.is_some() {
@@ -2369,6 +2374,14 @@ impl<'a> GpuModel<'a> {
 
     /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
     pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
+
+    /// Whether image prompts keep the MTP head (`STRATA_IMAGE_MTP=1`): Qwen4 with its own head only. Other
+    /// families, EAGLE, DFlash and an external draft model set the drafters aside for images as before.
+    pub(crate) fn image_mtp(&self) -> bool {
+        let t = self.tail();
+        *prefill::IMAGE_MTP && self.m.cfg.arch == "qwen4exp" && t.mtp.as_ref().is_some_and(|h| h.eagle.is_none())
+            && t.dflash.is_none() && t.ext_draft.is_none()
+    }
 
 
 

@@ -32,6 +32,9 @@ const STAGE: usize = 16;
 /// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
 /// staged, 894/892 in place. The logits are bit-identical either way.
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+/// `STRATA_IMAGE_MTP=1`: Qwen4 image prompts keep the model's own MTP head instead of setting it aside
+/// (`GpuModel::image_mtp`). Off by default.
+pub(crate) static IMAGE_MTP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_IMAGE_MTP").is_some_and(|v| v == "1"));
 static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
 /// Number of staging sections rotated by the copy and compute pipeline.
@@ -845,8 +848,9 @@ impl GpuModel<'_> {
         let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
-        // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
-        let fill = self.mtp_synced() && self.pf_mrope.is_none();
+        // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP),
+        // unless the head stays on for images (`image_mtp`): then image rows fill it with their input embedding.
+        let fill = self.mtp_synced() && (self.pf_mrope.is_none() || self.image_mtp());
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
         // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
         let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
@@ -952,7 +956,12 @@ impl GpuModel<'_> {
                     t = 0;
                     break;
                 }
-                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                let emb: Vec<f32> = if self.pf_mrope.is_some() {
+                    // An image prompt (`image_mtp`): the head reads each row's input embedding, as the model
+                    // did, not the embedding of the placeholder token.
+                    let w = ne * c.hc_n.max(1);
+                    (skip..toks.len()).flat_map(|r| emb[r * w..r * w + ne].iter().copied()).collect()
+                } else { toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect() };
                 g.put(&emb, &pf.slab, l.emb)?;
                 g.rms_norm(at(l.emb), ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, tm, eps)?;
                 for s in 0..c.hc_n {
@@ -989,7 +998,12 @@ impl GpuModel<'_> {
                 if skip == 0 { g.dtod(&self.x, 0, &pf.slab, 4 * l.h, 4 * ne)?; }
                 if t > 1 { g.dtod(&pf.slab, 0, &pf.slab, 4 * (l.h + (1 - skip) * ne), 4 * (t - 1) * ne)?; }
                 g.dtod(&pf.slab, 4 * (t - 1) * ne, &self.x, 0, 4 * ne)?;
-                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                let emb: Vec<f32> = if self.pf_mrope.is_some() {
+                    // An image prompt (`image_mtp`): the head reads each row's input embedding, as the model
+                    // did, not the embedding of the placeholder token.
+                    let w = ne * c.hc_n.max(1);
+                    (skip..toks.len()).flat_map(|r| emb[r * w..r * w + ne].iter().copied()).collect()
+                } else { toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect() };
                 g.put(&emb, &pf.slab, 0)?;
                 t = tm;
                 g.rms_norm(x, ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, t, eps)?;
