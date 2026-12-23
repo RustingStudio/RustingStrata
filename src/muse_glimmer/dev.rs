@@ -98,6 +98,15 @@ impl MuseDev {
                 if cfg.swa[il] == pass { me.kv[il] = me.cache(be, if pass { window_rows(cfg.window, chunk) } else { ROWS0 }, pass, 0).ok()?; }
             }
         }
+        // The backend allocates its GEMM and GEMV scratch on first use. Do that now: a drafter loaded next may leave no
+        // room for it, and a prompt chunk that fails half way cannot move to the CPU.
+        for nt in [chunk, 1] {
+            let x = vec![0f32; nt * cfg.n_embd];
+            if let Err(e) = me.forward(d, cfg, layers, out_w, &x, 0, nt, false, nt - 1..nt, &[], |_| {}) {
+                crate::say!("Muse Glimmer on the GPU: {e:#}");
+                return None;
+            }
+        }
         Some(me)
     }
 
