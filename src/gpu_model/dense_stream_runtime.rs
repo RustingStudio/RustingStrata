@@ -958,7 +958,7 @@ mod tests {
         let stream = gm.stream.as_ref().unwrap();
         assert_eq!(stream.health, StreamHealth::ResetRequired);
         assert!(!stream.saved_valid && !stream.in_operation);
-        assert!(gm.sys.is_none());
+        assert!(gm.checkpoints.is_empty());
         assert_eq!(mock.take_events(), vec![MockEvent::CopyJoin, MockEvent::SyncFreed]);
         gm.reset().unwrap();
         assert!(gm.unstash().unwrap_err().to_string().contains("unstash without stash"));
