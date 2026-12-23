@@ -213,13 +213,14 @@ fn nemo_relu_sqr_matches_host_with_partial_block() {
 }
 
 /// Check a chunk straddling the cutoff, a non-aligned prefix and single-token
-/// decode. Integer-valued projections give exact rankings including ties.
+/// decode, and a chunk of 20 queries, which Vulkan scores on cooperative matrices where it has them. Integer-valued
+/// projections give exact rankings including ties.
 #[test]
 fn nemo_sparse_keys_and_attention_match_host() {
     for (name, gpu) in common::backends_except(&["hip"]) {
         eprintln!("checking sparse attention on {name}");
         let g = &*gpu;
-        for (n, nt) in [(2051usize, 6usize), (4099, 3), (8193, 1)] {
+        for (n, nt) in [(2051usize, 6usize), (4099, 3), (4099, 20), (8193, 1)] {
             let (nh, hd, top) = (2, 256, 2048);
             let mut keys = vec![0f32; n * 128];
             let mut queries = vec![0f32; nt * 4 * 128];

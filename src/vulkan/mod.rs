@@ -113,6 +113,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
+    ("idx_scores_cm", include_bytes!("spv/idx_scores_cm.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
@@ -2010,7 +2011,10 @@ impl Backend for Vk {
         self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
-        self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
+        // A chunk's scores on cooperative matrices round differently from nemo_scores (the caller runs in fast mode only).
+        if nt < 16 || !self.idx_scores_cm(q, Some((w, scale)), k, scratch, 0, nk - nt, nt, nk, 0)? {
+            self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
+        }
         self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }
 
@@ -2393,6 +2397,31 @@ impl Backend for Vk {
             &err, &(rows as u32), &((cols / 256) as u32), &((t * k) as u32), &(k as u32), &(y_off as u32), &(rpw as u32)])?;
         if mb != 0 { self.0.skip_rest(&mut self.0.st())?; }
         Ok(())
+    }
+}
+
+impl Vk {
+    /// Sparse-attention scores of a chunk on cooperative matrices, 64 query rows a dispatch: QSA's (`nemo` None, as
+    /// `qsa_score`, query r at position step[0] + r0 + r) or NemoChonk's (`nemo` = head weights and scale, as `nemo_scores`,
+    /// query r at position r0 + r, keys on the f16 grid), `sst` scores a row. False, with nothing recorded, when the device
+    /// or its driver does not take the kernel: the caller then runs the f32 one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_scores_cm(&self, q: u64, nemo: Option<(u64, f32)>, k: u64, out: u64, step: u64, r0: usize, rows: usize, sst: usize, top: usize) -> anyhow::Result<bool> {
+        if !self.0.coop { return Ok(false); }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let spec = [0, nemo.is_some() as u32];
+        let ready = self.0.pipeline(&mut self.0.st(), "idx_scores_cm", &spec).map(|_| ());
+        if let Err(e) = ready {
+            SAID.call_once(|| crate::say!("warning: vulkan: sparse-attention scores stay on the f32 kernel: {e:#}"));
+            return Ok(false);
+        }
+        SAID.call_once(|| crate::detail!("vulkan: sparse-attention scores of prefill chunks on cooperative matrices"));
+        let (w, scale) = nemo.unwrap_or((0, 1.0));
+        for r in (0..rows).step_by(64) {
+            self.run("idx_scores_cm", &spec, [sst.div_ceil(64).min(128), 1, 1], &[&(q + (4 * 512 * r) as u64), &(w + (4 * 4 * r) as u64), &k, &(out + (4 * sst * r) as u64),
+                &step, &((r0 + r) as i32), &((rows - r).min(64) as u32), &(sst as u32), &(top as u32), &scale])?;
+        }
+        Ok(true)
     }
 }
 
