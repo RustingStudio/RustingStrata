@@ -53,6 +53,15 @@ impl Vk {
                     for nm in [1u32, 4, 8, 17] {
                         let _ = self.0.pipeline(&mut st, "moe_gemv_q", &[&ws[..], &[nm]].concat());
                     }
+                    let has_min = matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K);
+                    if matches!(ty, GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ4XS | GgmlType::IQ4NL) {
+                        for nt in [1u32, 3, 4] {
+                            let _ = self.0.pipeline(&mut st, "gemv_q", &[&ws[..], &[nt, 1, 4, 1]].concat());
+                            if nt >= 3 && (has_min || matches!(ty, GgmlType::IQ4XS | GgmlType::IQ4NL)) {
+                                let _ = self.0.pipeline(&mut st, "gemv_q", &[&ws[..], &[nt, 1, 2, 1]].concat());
+                            }
+                        }
+                    }
                     let _ = self.0.pipeline(&mut st, "moe_down_combine", &ws);
                 } else {
                     for nt in [1u32, 3, 5, 9, 17] {
