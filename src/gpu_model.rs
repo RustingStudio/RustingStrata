@@ -1331,13 +1331,13 @@ impl<'a> GpuModel<'a> {
         // layer streams its selected pages into the shared ring slot just before its attention (Stage C). The pool is
         // allocated before the layers so their kc/vc stay empty; one that does not fit falls back to contiguous.
         let kv_stream = crate::kv_stream::enabled();
-        let turbo_kv = std::env::var("STRATA_KV").ok().is_some_and(|v| v.starts_with("turbo"))
-            || ["STRATA_KV_K", "STRATA_KV_V"].iter().any(|e| std::env::var(e).ok().is_some_and(|v| v.starts_with("turbo")));
+        // The paged store/attention kernels implement modes 0..3 (f16/q8/q4/q2); turbo modes and q5 (mode 7) are not paged.
+        let unsupported_kv = crate::cuda::kv_k_mode() >= 4 || crate::cuda::kv_v_mode() >= 4;
         let host_kv = (0..c.n_layer).any(crate::host_attn::on_host);
         // The MTP head composes with the paged pool (its layer's contiguous cache is the kv_pl.get fallback);
         // DFlash (its own draft machinery over the main model's states) and a draft without an MTP head do not.
         let mtp_ok = k == 0 || (c.n_nextn > 0 && c.dflash.is_none());
-        let mut paged_kv = kv_stream && ns == 1 && mtp_ok && !host_kv && !turbo_kv;
+        let mut paged_kv = kv_stream && ns == 1 && mtp_ok && !host_kv && !unsupported_kv;
         // The in-file MTP head (il == n_layer) can ride the pool as logical layer n_pl too — opt-in
         // (--kv-stream-mtp, STRATA_KV_STREAM_MTP): its KV then shares the pool's slots, the ping-pong ring banks
         // and the LRU, saving the head's own full-context contiguous cache (at ctx 524288 q8 hd 256 that is
@@ -1351,7 +1351,7 @@ impl<'a> GpuModel<'a> {
         if kv_stream && !paged_kv {
             let why = if ns > 1 { format!("--parallel {ns} slots") }
                 else if k > 0 { "a draft model".to_string() } else if host_kv { "host-KV layers".to_string() }
-                else { "turbo KV modes".to_string() };
+                else { "unsupported KV modes (turbo/q5)".to_string() };
             crate::say!("gpu_model: --kv-stream is not used here ({why}); the contiguous caches are");
         }
         let kvrt = if paged_kv {
