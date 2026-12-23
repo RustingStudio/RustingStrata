@@ -11,11 +11,11 @@ use rusting_strata::backend::{Backend, ATT_SPLITS};
 
 /// Vk::new with the KV mode forced through the env (`Some(("q8", "q8"))`) or left at the default (f16), serialized
 /// around creation like the kv_paged/kv_runtime tests (the env race they hit; see memory #100).
-fn vk_for_q8() -> anyhow::Result<rusting_strata::vulkan::Vk> {
+fn vk_for_q8() -> anyhow::Result<Box<dyn Backend>> {
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let vk = common::vk_new();
+    let be = common::paged_backend_new();
     unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
-    vk
+    be
 }
 
 /// The q8 row of a constant decoded value: hd i8 bytes of `iv`, then hd/32 f16 1.0 scales (0x00 0x3C), so every value
@@ -26,17 +26,21 @@ fn q8_row(iv: u8, hd: usize) -> Vec<u8> {
     row
 }
 
-/// Bit-exact compare of two f32 outputs (the paged change is addressing only, so the arithmetic must not move),
-/// reporting how many values differ and the worst difference.
+/// Bit-exact compare of two f32 outputs (on Vulkan the paged change is addressing only, so the arithmetic must not
+/// move — one shader, one pipeline). On HIP the contiguous and paged kernels are separate instantiations of the same
+/// source and hiprtc may contract FMAs differently between them: the last bits may move there, while an addressing
+/// error would be O(1) — far past this tolerance — so HIP compares with 1e-5 instead of bit-exactness.
 fn assert_same(tag: &str, got: &[f32], want: &[f32]) {
     assert_eq!(got.len(), want.len(), "{tag}: lengths differ");
+    let hip = std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip");
     let mut worst = 0.0f32;
     let mut n_bad = 0;
     for (a, b) in got.iter().zip(want.iter()) {
-        if a.to_bits() != b.to_bits() {
-            n_bad += 1;
-            worst = worst.max((a - b).abs());
-        }
+        let d = (a - b).abs();
+        // Bit-equal (including NaN == NaN) always passes; HIP additionally allows the last-bits contraction drift.
+        if a.to_bits() == b.to_bits() || (hip && d <= 1e-5) { continue; }
+        n_bad += 1;
+        worst = worst.max(d);
     }
     let got_len = got.len();
     assert_eq!(n_bad, 0, "{tag}: {n_bad} of {got_len} values differ (worst {worst}); got {:?}, want {:?}",
@@ -53,7 +57,7 @@ fn kv_store_paged_writes_the_rows_contiguous_store_writes() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     let (hd, nkv, page_size, n_pages, t) = (64usize, 1usize, 4usize, 2usize, 4usize);
     let (n, n_kv) = (nkv * hd, n_pages * page_size);
@@ -94,7 +98,7 @@ fn attn_decode_q_paged_matches_contiguous_decode_q8() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     let (nkv, nh, page_size, n_pages, nt, pos) = (1usize, 2usize, 4usize, 2usize, 1usize, 7usize);
     let n_kv = n_pages * page_size;   // 8
@@ -143,7 +147,7 @@ fn attn_prefill_m_paged_matches_contiguous_prefill_q8() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     let (hd, nkv, nh, page_size, n_pages, nt) = (64usize, 1usize, 2usize, 4usize, 2usize, 8usize);
     let n_kv = n_pages * page_size;   // 8
@@ -177,11 +181,11 @@ fn paged_attention_matches_contiguous_f16() {
     // The f16 (mode 0) load paths at the model's head_dim: the decode's WIDE uvec4 loads (nt >= 2, PER % 8 == 0 at
     // hd 256) and the prefill's UV4 tile loads. Same 2-page layout (pool 1.0, ring 2.0) in f16 bits (0x3C00, 0x4000).
     let _gpu = common::gpu_lock();
-    let vk = match common::vk_new() {   // no STRATA_KV_*: the default f16 cache
+    let vk = match common::paged_backend_new() {   // no STRATA_KV_*: the default f16 cache
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     let (hd, nkv, nh, page_size, n_pages) = (256usize, 1usize, 2usize, 4usize, 2usize);
     let n_kv = n_pages * page_size;   // 8
@@ -235,7 +239,7 @@ fn kv_paged_q8_hd256_qsa_q_gate_matches_contiguous() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     let (hd, nh, nkv, page_size, n_pages, nt, t_pre) = (256usize, 16usize, 2usize, 4usize, 2usize, 1usize, 8usize);
     let (n_kv, n) = (n_pages * page_size, nkv * hd);          // 8 positions, 512 values each
@@ -317,7 +321,7 @@ fn attn_prefill_m_paged_qsa_scale_matches_contiguous() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     let (hd, nh, nkv, page_size, n_pages, pos0, t) = (256usize, 16usize, 2usize, 256usize, 4usize, 768usize, 256usize);
     let (n_kv, n) = (n_pages * page_size, nkv * hd);                 // 1024 positions, 512 values each
@@ -369,8 +373,8 @@ fn attn_prefill_m_paged_qsa_scale_matches_contiguous() {
 #[test]
 fn qsa_score_select_is_deterministic() {
     let _gpu = common::gpu_lock();
-    let vk = common::vk_new().unwrap();
-    let g: &dyn Backend = &vk;
+    let vk = common::paged_backend_new().unwrap();
+    let g: &dyn Backend = &*vk;
 
     let (t, nbs, top, sst, mw) = (64usize, 256usize, 2usize, 1 + 8 + 4, 9usize);
     // Deterministic patterns: the queries (rows of QSA_H * QSA_D = 512) and the pooled block keys (rows of 128).
@@ -401,8 +405,8 @@ fn qsa_score_select_is_deterministic() {
 #[test]
 fn qsa_indexer_kernels_are_deterministic() {
     let _gpu = common::gpu_lock();
-    let vk = common::vk_new().unwrap();
-    let g: &dyn Backend = &vk;
+    let vk = common::paged_backend_new().unwrap();
+    let g: &dyn Backend = &*vk;
 
     // The GEMM link: t rows of ne hidden values through a [ne, out] weight, twice.
     let (t, ne, out) = (256usize, 64usize, 128usize);

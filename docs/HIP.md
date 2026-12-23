@@ -1,13 +1,21 @@
 # HIP (ROCm) backend
 
 `--backend hip` runs RustingStrata on an AMD card through ROCm. Status: experimental. It was brought up on one card,
-an RX 9070 XT (gfx1201) with ROCm 7.2.3. Every number in this file was measured on that card.
+an RX 9070 XT (gfx1201) with ROCm 7.2.3. Every number in this file was measured on that card. The card now runs ROCm
+10.2 with a patched `libamdhip64` carrying [ROCm/rocm-systems#16099](https://github.com/ROCm/rocm-systems/pull/16099)
+— see the requirement below.
 
 The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
 
 ## Requirements
 
 - A ROCm runtime with hiprtc: `libamdhip64.so` and `libhiprtc.so`.
+- A runtime carrying [ROCm/rocm-systems#16099](https://github.com/ROCm/rocm-systems/pull/16099) when it is built with
+  AVX2/AVX-512 code (the 10.x distribution packages are): `roc::VirtualGPU` has 64-byte-aligned members, but
+  `ReferenceCountedObject`'s class-scope `operator new` hides C++17's aligned allocation, so the object lands on the
+  16-byte heap default and the constructor's aligned vector stores fault. The first stream of a process dies with a
+  general protection fault — RustingStrata creates two streams at startup, so an affected runtime stops the backend
+  before any work — and depending on the build the same fault surfaces from `hipMemcpyAsync` or `hipGraphInstantiate`.
 - An RDNA card (wave32, gfx10+).
 - For the matrix cores: a gfx11 or gfx12 target. Other targets run the slower CUDA-core paths.
 

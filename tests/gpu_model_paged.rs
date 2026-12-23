@@ -11,8 +11,8 @@
 //! STRATA_KV_RING_PAGES=8 keeps the ring slots small (2.2 MB a layer). The context spans 8 pages (ctx 2048): the
 //! prefill chunks evict the early pages, whose KV writes back to the host store and streams back through the ring in
 //! later ubatches (several pages at a time, as a long context's attended set does); every decode step streams the
-//! evicted pages again. Vulkan only (the paged kernels' home backend; the CUDA/HIP mirror follows). Serialized
-//! around Vk::new like the kv tests.
+//! evicted pages again. Vulkan and HIP (STRATA_TEST_BACKEND=hip); the CUDA backend compiles the paged kernels but
+//! has no launchers yet. Serialized around device creation like the kv tests.
 mod common;
 use rusting_strata::{backend::Backend, gguf::Gguf, gpu_model::GpuModel, kv_stream::PAGE_SIZE, model::Model, ops};
 
@@ -31,15 +31,18 @@ const NSTEP: usize = 6;
 /// Build the synthetic dense qwen3 GGUF in `dir` (tensor dims in the ggml order the codebase uses: `[in, out]`,
 /// `token_embd` `[n_embd, vocab]`), deterministic values, F32. `qsa`: add the QSA indexer (its four weight sets per
 /// layer + the `attention.indexer.*` metadata), so `qsa_on` fires and the selection-driven streaming path runs.
-/// Returns the file path.
-fn build_model(dir: &std::path::Path, qsa: bool) -> std::path::PathBuf {
+/// `mtp`: add the in-file MTP draft head (the `nextn` block at layer N_LAYER: `nextn_predict_layers` metadata, the
+/// head's layer tensors and its `nextn.*` weights), so `spec_step` drafts. Returns the file path.
+fn build_model(dir: &std::path::Path, qsa: bool, mtp: bool) -> std::path::PathBuf {
     let mut kvs = Vec::new();
     let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
     let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
     let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
     let u = |b: &mut Vec<u8>, k: &str, v: u32| w_kv(b, k, 4, &v.to_le_bytes());
     s(&mut kvs, "general.architecture", "qwen3");
-    u(&mut kvs, "qwen3.block_count", N_LAYER as u32);
+    // The head's block counts as a block (config: n_layer = block_count - nextn_predict_layers).
+    u(&mut kvs, "qwen3.block_count", (N_LAYER + mtp as usize) as u32);
+    if mtp { u(&mut kvs, "qwen3.nextn_predict_layers", 1); }
     u(&mut kvs, "qwen3.embedding_length", N_EMBD as u32);
     u(&mut kvs, "qwen3.feed_forward_length", N_FF as u32);
     u(&mut kvs, "qwen3.attention.head_count", N_HEAD as u32);
@@ -51,6 +54,7 @@ fn build_model(dir: &std::path::Path, qsa: bool) -> std::path::PathBuf {
     // memory past its 128 floats and rope_neox would rotate across head rows, so the selection would race.
     u(&mut kvs, "qwen3.rope.dimension_count", 64);
     let mut n_kv = 9;  // the entries above
+    if mtp { n_kv += 1; }
     if qsa {
         // The indexer: 4 heads of 128 (the GPU kernels' QSA_H/QSA_D), top_k 8 (2 blocks + the tail): the selection
         // path fires from position 12 on, as the mask/sel read-backs and their streaming exercise.
@@ -101,7 +105,27 @@ fn build_model(dir: &std::path::Path, qsa: bool) -> std::path::PathBuf {
             add_t(&format!("blk.{il}.indexer.k_norm.weight"), &[128], 0.0);
         }
     }
-    let n_tensors = 3 + N_LAYER * (if qsa { 15 } else { 11 });
+    if mtp {
+        // The head: the model geometry's layer tensors at block N_LAYER, plus its nextn weights (enorm/hnorm, the
+        // eh projection 2*n_embd -> n_embd, the shared head norm).
+        let il = N_LAYER;
+        add_t(&format!("blk.{il}.attn_norm.weight"), &[N_EMBD as u64], 0.0);
+        add_t(&format!("blk.{il}.post_attention_norm.weight"), &[N_EMBD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_q_norm.weight"), &[HD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_k_norm.weight"), &[HD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_q.weight"), &[N_EMBD as u64, (N_HEAD * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_k.weight"), &[N_EMBD as u64, (N_KV * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_v.weight"), &[N_EMBD as u64, (N_KV * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_output.weight"), &[(N_HEAD * HD) as u64, N_EMBD as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_gate.weight"), &[N_EMBD as u64, N_FF as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_up.weight"), &[N_EMBD as u64, N_FF as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_down.weight"), &[N_FF as u64, N_EMBD as u64], 0.01);
+        add_t(&format!("blk.{il}.nextn.enorm.weight"), &[N_EMBD as u64], 0.0);
+        add_t(&format!("blk.{il}.nextn.hnorm.weight"), &[N_EMBD as u64], 0.0);
+        add_t(&format!("blk.{il}.nextn.eh_proj.weight"), &[(2 * N_EMBD) as u64, N_EMBD as u64], 0.01);
+        add_t(&format!("blk.{il}.nextn.shared_head_norm.weight"), &[N_EMBD as u64], 0.0);
+    }
+    let n_tensors = 3 + N_LAYER * (if qsa { 15 } else { 11 }) + mtp as usize * 15;
     let mut gg = Vec::new();
     gg.extend(b"GGUF");
     gg.extend(3u32.to_le_bytes());
@@ -146,8 +170,7 @@ fn run(p: &std::path::Path, kv_stream: bool, ring: usize) -> anyhow::Result<(Vec
     let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
     assert!(ids.len() > PAGE_SIZE, "prompt {} tokens must exceed one page ({PAGE_SIZE})", ids.len());
     assert!(ids.len() + NSTEP + 2 <= CTX, "prompt {} tokens + {NSTEP} steps exceed ctx {CTX}", ids.len());
-    let vk = common::vk_new()?;
-    let gpu: Box<dyn Backend> = Box::new(vk);
+    let gpu: Box<dyn Backend> = common::paged_backend_new()?;
     let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?;
     assert_eq!(gm.paged_kv(), kv_stream, "the paged pool should be {} with --kv-stream (gate or sizing)", kv_stream);
     let pre = gm.prefill(&ids)?;
@@ -174,7 +197,7 @@ fn gpu_model_paged_kv_matches_contiguous() {
     let dir = std::env::temp_dir().join(format!("strata_paged_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let p = build_model(&dir, false);
+    let p = build_model(&dir, false, false);
     let (toks_c, pre_c) = run(&p, false, 8).unwrap();
     let (_, pre_c2) = run(&p, false, 8).unwrap();
     let (toks_p, pre_p) = run(&p, true, 8).unwrap();
@@ -201,7 +224,7 @@ fn gpu_model_paged_qsa_matches_contiguous() {
     let dir = std::env::temp_dir().join(format!("strata_paged_qsa_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let p = build_model(&dir, true);
+    let p = build_model(&dir, true, false);
     let (toks_c, pre_c) = run(&p, false, 8).unwrap();
     let (toks_c2, pre_c2) = run(&p, false, 8).unwrap();
     let (toks_p, pre_p) = run(&p, true, 16).unwrap();
@@ -226,7 +249,7 @@ fn qsa_selection_is_deterministic_e2e() {
     let dir = std::env::temp_dir().join(format!("strata_qsa_det_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let p = build_model(&dir, true);
+    let p = build_model(&dir, true, false);
     unsafe {
         std::env::set_var("STRATA_KV_K", "q8");
         std::env::set_var("STRATA_KV_V", "q8");
@@ -237,8 +260,7 @@ fn qsa_selection_is_deterministic_e2e() {
         let g = Gguf::open(p)?;
         let m = Model::load(&g)?;
         let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
-        let vk = common::vk_new()?;
-        let gpu: Box<dyn Backend> = Box::new(vk);
+        let gpu: Box<dyn Backend> = common::paged_backend_new()?;
         let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?;
         // One chunk only: the parity must not depend on later chunks' state.
         let pre = gm.prefill(&ids[..CHUNK.min(ids.len())])?;
@@ -252,4 +274,96 @@ fn qsa_selection_is_deterministic_e2e() {
     eprintln!("masks: {mask_diff} of {} words differ; max |dlogit| {dlogit:.6}", mask1.len());
     assert_eq!(mask_diff, 0, "QSA masks differ between two identical runs");
     assert_eq!(dlogit, 0.0, "QSA logits differ between two identical runs");
+}
+/// One speculative-decode pass on a loaded model: `reset`, prefill `ids`, then draft-verify (`spec_step`, greedy)
+/// until `NSTEP` tokens are out. Returns the tokens and the draft counters (made, accepted) — cumulative over the
+/// instance, so a caller that runs two prompts diffs them.
+fn spec_decode(gm: &mut GpuModel, ids: &[u32]) -> anyhow::Result<(Vec<u32>, (usize, usize))> {
+    gm.reset().unwrap();
+    let mut t = ops::argmax(&gm.prefill(ids)?) as u32;
+    let (mut out, mut row) = (vec![], 0);
+    while out.len() < NSTEP {
+        let (toks, nx, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy())?;
+        (t, row) = (nx, r);
+        out.extend(toks);
+    }
+    out.truncate(NSTEP);
+    Ok((out, gm.drafts))
+}
+
+/// One MTP run: load with `k = 2` drafts, the q8 KV under the single-slot budget (or contiguous; `mtp_flag` sets
+/// STRATA_KV_STREAM_MTP, which pages the head), then two prompts — the second shares the first's first half (prefix
+/// reuse across a `reset`: the pool's pages and the head's position restart clean). Returns both token lists, the
+/// draft counters and whether the head rode the pool.
+fn run_mtp(p: &std::path::Path, kv_stream: bool, mtp_flag: bool, ring: usize, ids: &[u32], ids2: &[u32]) -> anyhow::Result<(Vec<u32>, Vec<u32>, (usize, usize), bool)> {
+    unsafe {
+        std::env::set_var("STRATA_KV_K", "q8");
+        std::env::set_var("STRATA_KV_V", "q8");
+        std::env::set_var("STRATA_KV", "q8");
+        std::env::set_var("STRATA_KV_Q8", "1");
+        if kv_stream {
+            std::env::set_var("STRATA_KV_STREAM", "1");
+            std::env::set_var("STRATA_KV_RESIDENT_MIB", "5");
+            std::env::set_var("STRATA_KV_RING_PAGES", &ring.to_string());
+            if mtp_flag { std::env::set_var("STRATA_KV_STREAM_MTP", "1"); } else { std::env::remove_var("STRATA_KV_STREAM_MTP"); }
+        } else {
+            std::env::remove_var("STRATA_KV_STREAM");
+            std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+            std::env::remove_var("STRATA_KV_RING_PAGES");
+            std::env::remove_var("STRATA_KV_STREAM_MTP");
+        }
+    }
+    let g = Gguf::open(p)?;
+    let m = Model::load(&g)?;
+    let gpu: Box<dyn Backend> = common::paged_backend_new()?;
+    let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 2)?;
+    assert_eq!(gm.paged_kv(), kv_stream, "the paged pool should be {} with --kv-stream (gate or sizing)", kv_stream);
+    assert_eq!(gm.mtp_paged(), kv_stream && mtp_flag, "the MTP head should ride the pool only under --kv-stream-mtp");
+    gm.adapt_every = 0; // fixed draft depth: no adaptive probing between the runs
+    let (toks1, drafts) = spec_decode(&mut gm, ids)?;
+    let (toks2, _) = spec_decode(&mut gm, ids2)?;
+    unsafe {
+        std::env::remove_var("STRATA_KV_K");
+        std::env::remove_var("STRATA_KV_V");
+        std::env::remove_var("STRATA_KV");
+        std::env::remove_var("STRATA_KV_Q8");
+        std::env::remove_var("STRATA_KV_STREAM");
+        std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+        std::env::remove_var("STRATA_KV_RING_PAGES");
+        std::env::remove_var("STRATA_KV_STREAM_MTP");
+    }
+    Ok((toks1, toks2, drafts, gm.mtp_paged()))
+}
+
+/// The MTP draft head's KV under the pool, opt-in (--kv-stream-mtp): drafted decode gives the same greedy tokens as
+/// the contiguous head — verification makes speculation lossless, so every run equals plain greedy — the draft
+/// counters land, and after a `reset` the second prompt sharing the first's prefix prefills and drafts again. The
+/// default (`--kv-stream` without the flag) keeps the head contiguous beside the pool, which is what long-context
+/// runs use: its tokens match too.
+#[test]
+fn gpu_model_paged_mtp_matches_contiguous() {
+    let _gpu = common::gpu_lock();
+    let dir = std::env::temp_dir().join(format!("strata_paged_mtp_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = build_model(&dir, false, true);
+    let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
+    // The second prompt shares the first's first half (two pages of prefix), then diverges.
+    let ids2: Vec<u32> = ids[..N_IDS / 2].iter().copied()
+        .chain((0..N_IDS / 2).map(|i| ((i + N_IDS / 2) % (VOCAB - 1) + 1) as u32)).collect();
+    assert!(ids.len() + NSTEP + 2 <= CTX && ids2.len() + NSTEP + 2 <= CTX);
+
+    let (toks_c, toks2_c, drafts_c, paged_c) = run_mtp(&p, false, false, 8, &ids, &ids2).unwrap();
+    let (toks_p, toks2_p, drafts_p, paged_p) = run_mtp(&p, true, true, 8, &ids, &ids2).unwrap();
+    let (toks_d, toks2_d, _, paged_d) = run_mtp(&p, true, false, 8, &ids, &ids2).unwrap();
+    eprintln!("contiguous: drafts {}/{} (head pool {}); paged head: drafts {}/{} (head pool {}); pool + contiguous head: head pool {}",
+        drafts_c.1, drafts_c.0, paged_c, drafts_p.1, drafts_p.0, paged_p, paged_d);
+    assert!(!paged_c && !paged_d, "the contiguous run keeps the head's cache whole; the default pool run keeps it too");
+    assert!(paged_p, "--kv-stream-mtp puts the head in the pool");
+    assert!(drafts_p.0 > 0, "speculation should have drafted");
+    assert_eq!(toks_c, toks_p, "greedy tokens differ between the contiguous and the paged MTP head");
+    assert_eq!(toks_c, toks_d, "greedy tokens differ between the contiguous and the default (pool + contiguous head) runs");
+    assert_eq!(toks2_c, toks2_p, "greedy tokens differ on the shared-prefix prompt after the reset");
+    assert_eq!(toks2_c, toks2_d, "greedy tokens differ on the shared-prefix prompt, default run");
+    std::fs::remove_dir_all(&dir).ok();
 }
