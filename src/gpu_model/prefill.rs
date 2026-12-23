@@ -2156,37 +2156,127 @@ mod tests {
         assert_eq!(gm.slot_match(1, &ids, 50, 7, false), 40);
     }
 
-    /// Taking a checkpoint back parks the state the slot holds first, and that may drop the oldest checkpoints to
-    /// fit `cache_ram` (`insert_parked`): the checkpoint the prompt continues is then found again by its position,
-    /// not restored through an index that has moved; without it the prompt starts over.
+    /// A checkpoint as the tests below build them: `n` of `ids`, `data` bytes of state in one part.
+    fn fake_checkpoint(ids: &[u32], n: usize, data: usize) -> super::super::Checkpoint {
+        super::super::Checkpoint {
+            ids: ids[..n].to_vec(), owner: 0, sys: false, cvec: false,
+            parts: vec![super::super::CheckpointPart { data: vec![vec![0u8; data]], pos: n, ple_prev: [-1, -1] }],
+        }
+    }
+
+    /// Parking the state a slot holds never touches its checkpoints, and a checkpoint never touches a parked state:
+    /// the two have their shares of `cache_ram`. The prompt resumes from its checkpoint whether the parked state
+    /// fits its share or not, and the chosen checkpoint is still found again by its position after parking.
     #[test]
-    fn checkpoint_is_found_again_after_parking_drops_one() {
+    fn checkpoints_and_parked_states_keep_their_shares() {
+        let path = write_tiny_qwen3_gguf("shares");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 8;
+        // One checkpoint of this model is its (empty) state plus 4 B per token of its list: 256 B at 64 tokens.
+        assert_eq!(gm.ck_bytes_at(64), 256);
+        let need = gm.ck_need();
+        assert_eq!(need, 8 * 256, "the need is that many checkpoints at the context's end");
+        // The share: the need, at most half of `cache_ram`; the whole need without `cache_ram` for parked states;
+        // nothing when off. Unused parked room is not lent to checkpoints.
+        gm.cache_ram = 4 * need;
+        assert_eq!((gm.ck_ram(), gm.parked_ram()), (need, 3 * need));
+        gm.cache_ram = 3000;
+        assert_eq!((gm.ck_ram(), gm.parked_ram()), (1500, 1500), "a small cache_ram is split in half");
+        gm.cache_ram = 0;
+        assert_eq!((gm.ck_ram(), gm.parked_ram()), (need, 0), "no cache-ram: the whole need, nothing parked");
+        gm.cache_ram = 100;
+        assert_eq!(gm.ck_ram(), 50, "a share too small for most checkpoints");
+        gm.checkpoint(&ids[..30]).unwrap();
+        assert!(gm.checkpoints.iter().all(|c| c.sys), "a 120-byte checkpoint does not fit a 50-byte share");
+        gm.cache_ram = 4 * need;
+        gm.parked.clear();
+        assert_eq!(gm.ck_ram(), need, "an empty parked side does not lend its room");
+        gm.ck_max = 0;
+        assert_eq!((gm.ck_ram(), gm.parked_ram()), (0, 4 * need), "off: the whole cache_ram for parked states");
+        // Parked states evict parked states only, checkpoints only checkpoints.
+        gm.ck_max = 8;
+        gm.cache_ram = 4096;
+        assert_eq!((gm.ck_ram(), gm.parked_ram()), (need, 4096 - need));
+        let parked = |n: usize, bytes: usize| super::super::Parked {
+            ids: vec![0; n], owner: 0, sys: false, cvec: false,
+            parts: vec![super::super::PartCopy { ple_prev: [-1, -1], slot: vec![vec![0u8; bytes]], kv: vec![] }],
+        };
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.insert_parked(parked(10, 1500));
+        gm.insert_parked(parked(20, 1500));
+        assert!(gm.parked.len() == 1 && gm.parked[0].ids.len() == 20, "the parked share holds one: the older went");
+        assert_eq!(gm.checkpoints.iter().filter(|c| !c.sys).count(), 1, "parking left the checkpoint alone");
+        // Two 1000-byte checkpoints at 10 and 30 (2080 B together, past the 2048 B share) and a new one of 60 B at
+        // 15: the oldest goes, the list stays in position order, the parked one stays.
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000), fake_checkpoint(&ids, 30, 1000)];
+        gm.checkpoint(&ids[..15]).unwrap();
+        let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [15, 30], "the oldest checkpoint went for the new one");
+        assert_eq!(gm.parked.len(), 1, "a new checkpoint left the parked state alone");
+    }
+
+    /// A prompt resumes from its checkpoint after the slot parks the state it holds, found again by its position:
+    /// whether the parked state fits its share or not, the checkpoints are untouched.
+    #[test]
+    fn checkpoint_is_found_again_after_parking() {
         let path = write_tiny_qwen3_gguf("park_then_checkpoint");
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
         let ids: Vec<u32> = (100..164).collect();
-        let ck = |n: usize| super::super::Checkpoint {
-            ids: ids[..n].to_vec(), owner: 0, sys: false, cvec: false,
-            parts: vec![super::super::CheckpointPart { data: vec![], pos: n, ple_prev: [-1, -1] }],
-        };
+        gm.ck_max = 8;
+        let ck = |n: usize| fake_checkpoint(&ids, n, 0);
         // Two checkpoints after 20 and 40 tokens, and a saved state of 60 tokens that a prompt of 50 does not extend.
+        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>();
+        let need = gm.ck_need();
+        // The parked share is a byte short of the state: it is not parked; the prompt resumes from the checkpoint.
         gm.checkpoints = vec![ck(20), ck(40)];
         (gm.saved_ids, gm.saved_owner, gm.saved_pos) = (ids[..60].to_vec(), 0, 60);
-        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>();
-        // Room for the parked state and the checkpoint at 40, not for the one at 20: parking drops the latter.
-        gm.cache_ram = parked + gm.checkpoints[1].bytes();
+        gm.cache_ram = need + parked - 1;
         assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40, "the prompt resumes from the checkpoint at 40");
         assert_eq!((gm.saved_ids.clone(), gm.pos), (ids[..40].to_vec(), 40));
+        assert!(gm.parked.is_empty(), "no room to park");
         let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
-        assert_eq!(at, [40], "the oldest checkpoint went for the parked state");
-        assert_eq!(gm.parked.len(), 1);
-        // Room for the parked state only: both checkpoints go, and the prompt starts over.
+        assert_eq!(at, [20, 40], "both checkpoints stay");
+        // Room for the state: it is parked, and the checkpoints stay too.
         gm.checkpoints = vec![ck(20), ck(40)];
         (gm.saved_ids, gm.saved_pos) = (ids[..60].to_vec(), 60);
-        gm.cache_ram = parked;
-        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 0, "without its checkpoint the prompt starts over");
-        assert!(gm.checkpoints.is_empty() && gm.pos == 0);
+        gm.cache_ram = need + parked;
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40);
+        assert_eq!(gm.parked.len(), 1);
+        let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [20, 40]);
+    }
+
+    /// A full checkpoint share drops the oldest checkpoint of the current slot first, then that of the slot made
+    /// current least recently, never a parked state.
+    #[test]
+    fn a_full_checkpoint_share_drops_the_least_recently_used_slots_first() {
+        let path = write_tiny_qwen3_gguf("share_slots");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 3).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 8;
+        gm.cache_ram = 4096;
+        assert_eq!(gm.ck_ram(), 2048);
+        // Each slot holds one checkpoint of 1040 bytes (slot 2 is used after slot 1, slot 0 last): 3120 in all.
+        gm.use_slot(1);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.use_slot(2);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.use_slot(0);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        // A new one of 40 bytes: the current slot's goes first, then slot 1's (used before slot 2); 1080 is left.
+        gm.checkpoint(&ids[..10]).unwrap();
+        let count = |gm: &GpuModel<'_>, s: usize| if s == gm.cur { gm.checkpoints.iter().filter(|c| !c.sys).count() }
+            else { gm.seqs[s].checkpoints.iter().filter(|c| !c.sys).count() };
+        assert_eq!((count(&gm, 0), count(&gm, 1), count(&gm, 2)), (1, 0, 1));
+        assert_eq!(gm.all_checkpoint_bytes(), 1000 + 4 * 10 + 4 * 10);
+        assert!(gm.parked.is_empty());
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {

@@ -930,6 +930,10 @@ pub struct GpuModel<'a> {
     /// The position of the next context checkpoint of the prompt being prefilled: the first multiple of `ck_step`
     /// past the one the prompt resumed from (`prefill_cached_body`), then past each taken one.
     ck_next: usize,
+    /// When each slot was last made current (`use_slot`; 0: never), and the counter: the checkpoint share being
+    /// full drops the oldest checkpoint of the least recently used slot, the current one first.
+    slot_used: Vec<u64>,
+    use_tick: u64,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
     ctx: usize,
@@ -2070,7 +2074,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: 0, ck_step: 8192, ck_next: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: 0, ck_step: 8192, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2385,6 +2389,8 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.ple_undo, &mut q.ple_undo);
         self.seqs[self.cur] = q;
         self.cur = s;
+        self.use_tick += 1;
+        self.slot_used[s] = self.use_tick;
         #[cfg(feature = "cvec")]
         if let Some(cv) = self.cvec.as_mut()
             && let Err(e) = cv.set_enabled(&*self.gpu, self.slot_cvec)
@@ -3470,18 +3476,66 @@ impl<'a> GpuModel<'a> {
             crate::say!("ctx-checkpoints: off, the model has no recurrent layers to save");
             0
         } else { n };
+        if self.ck_max == 0 { return; }
+        let (per, share, mib) = (self.ck_bytes_at(self.ctx), self.ck_ram(), |b: usize| b as f64 / 1048576.0);
+        if share < per {
+            crate::say!("ctx-checkpoints {n}: no room in --cache-ram (one checkpoint is {:.1} MiB, {:.1} MiB of {:.1} MiB reserved): none taken",
+                mib(per), mib(share), mib(self.cache_ram));
+            self.ck_max = 0;
+        } else if self.cache_ram == 0 {
+            crate::say!("ctx-checkpoints {n}: {:.1} MiB of host memory for checkpoints, {:.0} in all across slots (no --cache-ram for parked conversations)",
+                mib(share), share / per);
+        } else {
+            crate::say!("ctx-checkpoints {n}: {:.1} MiB of the {:.1} MiB --cache-ram reserved for checkpoints, {:.0} in all across slots; {:.1} MiB for parked conversations",
+                mib(share), mib(self.cache_ram), share / per, mib(self.parked_ram()));
+        }
     }
 
-    /// Host memory of the parked states and the context checkpoints. The `sys` entry is not counted: a slot keeps
-    /// it whatever `cache_ram` is, as it did before `--ctx-checkpoints`.
-    fn host_states_bytes(&self) -> usize {
-        self.parked.iter().map(Parked::bytes).sum::<usize>() + self.checkpoints.iter().filter(|c| !c.sys).map(Checkpoint::bytes).sum::<usize>()
+    /// The bytes of one checkpoint at position `n`: every part's saved state and the tokens behind it.
+    fn ck_bytes_at(&self, n: usize) -> usize {
+        self.parts().map(|q| q.slot_lens().iter().sum::<usize>()).sum::<usize>() + 4 * n
+    }
+
+    /// What `--ctx-checkpoints` needs at most: that many checkpoints at the context's end, their token lists included.
+    fn ck_need(&self) -> usize { self.ck_max * self.ck_bytes_at(self.ctx) }
+
+    /// The checkpoint share of `cache_ram`: the need, at most half of `cache_ram` so the parked conversations keep
+    /// theirs; the whole need when there is no `cache_ram` for parked conversations to protect. 0 when off.
+    fn ck_ram(&self) -> usize {
+        if self.ck_max == 0 { return 0; }
+        let need = self.ck_need();
+        if self.cache_ram == 0 { need } else { need.min(self.cache_ram / 2) }
+    }
+
+    /// The rest of `cache_ram`, for the parked conversations alone: a checkpoint never takes from it.
+    fn parked_ram(&self) -> usize { self.cache_ram.saturating_sub(self.ck_ram()) }
+
+    /// The context checkpoints of every slot, the `sys` entries not counted (a slot keeps them whatever the share is).
+    fn all_checkpoint_bytes(&self) -> usize {
+        self.seqs.iter().flat_map(|q| &q.checkpoints).chain(self.checkpoints.iter())
+            .filter(|c| !c.sys).map(Checkpoint::bytes).sum()
     }
 
     /// Drop the oldest context checkpoint (the `sys` entry stays) and return the bytes it held.
     fn take_oldest_checkpoint(&mut self) -> Option<usize> {
         let i = self.checkpoints.iter().position(|c| !c.sys)?;
         Some(self.checkpoints.remove(i).bytes())
+    }
+
+    /// `take_oldest_checkpoint` of slot `s`, whichever is current.
+    fn take_oldest_checkpoint_of(&mut self, s: usize) -> Option<usize> {
+        if s == self.cur { return self.take_oldest_checkpoint(); }
+        let i = self.seqs[s].checkpoints.iter().position(|c| !c.sys)?;
+        Some(self.seqs[s].checkpoints.remove(i).bytes())
+    }
+
+    /// The oldest checkpoint to drop for a full share: the current slot's first, else the one of the slot that was
+    /// made current least recently (an idle slot before one answering a request).
+    fn take_oldest_checkpoint_anywhere(&mut self) -> Option<usize> {
+        if let Some(b) = self.take_oldest_checkpoint() { return Some(b); }
+        let s = (0..self.seqs.len()).filter(|&s| self.seqs[s].checkpoints.iter().any(|c| !c.sys))
+            .min_by_key(|&s| self.slot_used.get(s).copied().unwrap_or(0))?;
+        self.take_oldest_checkpoint_of(s)
     }
 
     /// A context checkpoint at this chunk boundary of the whole prompt when one is due: the slot's position reached
@@ -3495,18 +3549,20 @@ impl<'a> GpuModel<'a> {
     /// Take a context checkpoint: the state after `ids` (the prompt up to the current position), as `stash` keeps the
     /// system prompt's, without the parked copy: `save_state`, then a host copy of every part's saved state. As after
     /// `stash`, the GPU saved state and `saved_ids` are this state's; the end of the prompt saves over them. A slot
-    /// keeps at most `ck_max`, one per position (a new one supersedes the old), and within `cache_ram` together with
-    /// the parked states: the oldest checkpoint goes to make room, a parked state never does; without room for it,
-    /// none is taken.
+    /// keeps at most `ck_max`, one per position (a new one supersedes the old); all slots together hold at most the
+    /// checkpoint share of `cache_ram` (`ck_ram`): for a new one the oldest checkpoint goes, the current slot's
+    /// first; without room for it, none is taken. A parked conversation is never touched, as it never takes from
+    /// the share.
     fn checkpoint(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         let n = ids.len();
-        let bytes = self.parts().map(|q| q.slot_lens().iter().sum::<usize>()).sum::<usize>() + 4 * n;
-        let (mut dropped, mut total) = (0, self.host_states_bytes());
-        while total + bytes > self.cache_ram {
-            match self.take_oldest_checkpoint() { Some(b) => { total -= b; dropped += 1; } None => break }
+        let bytes = self.ck_bytes_at(n);
+        let cap = self.ck_ram();
+        let (mut dropped, mut total) = (0, self.all_checkpoint_bytes());
+        while total + bytes > cap {
+            match self.take_oldest_checkpoint_anywhere() { Some(b) => { total -= b; dropped += 1; } None => break }
         }
-        if total + bytes > self.cache_ram {
-            crate::detail!("checkpoint: slot {} at {n} not taken: {bytes} B, {total} of {} B in use", self.cur, self.cache_ram);
+        if total + bytes > cap {
+            crate::detail!("checkpoint: slot {} at {n} not taken: {bytes} B, {total} of {cap} B of the checkpoint share in use", self.cur);
             return Ok(())
         }
         while self.checkpoints.iter().filter(|c| !c.sys).count() >= self.ck_max {
@@ -3554,7 +3610,7 @@ impl<'a> GpuModel<'a> {
         self.set_sys(Checkpoint { ids: ids.to_vec(), owner: self.owner, sys: true, cvec: cv, parts });
         // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
         // two would otherwise read each from scratch.
-        if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(mut pk) = self.snapshot_saved(self.parked_ram())? {
             pk.sys = true;
             self.insert_parked(pk);
         }
@@ -3574,7 +3630,8 @@ impl<'a> GpuModel<'a> {
             .collect()
     }
 
-    /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
+    /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in the parked share of
+    /// `cache_ram` (`parked_ram`).
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids; a worker's state has no host copy.
@@ -3589,7 +3646,7 @@ impl<'a> GpuModel<'a> {
             p = q.next.as_deref();
         }
         if size > cap {
-            crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked");
+            crate::detail!("park: a {n}-token state needs {size} B, the parked share of cache_ram is {cap} B: not parked");
             return Ok(None)
         }
         let mut parts = vec![];
@@ -3612,16 +3669,14 @@ impl<'a> GpuModel<'a> {
         self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner && old.cvec == pk.cvec
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
-        let (mut dropped, mut total) = (0, self.host_states_bytes());
-        // Context checkpoints go before parked states do: a parked state is a whole conversation, a checkpoint one
-        // position of one.
-        while total > self.cache_ram {
-            match self.take_oldest_checkpoint() { Some(b) => { total -= b; dropped += 1; } None => break }
-        }
-        while total > self.cache_ram {
+        // Parked conversations have their share of `cache_ram` to themselves (`parked_ram`): the least recently
+        // parked go when they exceed it, and a context checkpoint is never touched.
+        let cap = self.parked_ram();
+        let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
+        while total > cap {
             match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
         }
-        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
+        crate::detail!("park: {} states, {total} of {cap} B of the parked share, {dropped} evicted", self.parked.len());
     }
 
     /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
@@ -3631,9 +3686,9 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
-    /// least recently parked states go when they exceed `cache_ram`.
+    /// least recently parked states go when they exceed the parked share of `cache_ram`.
     fn park(&mut self) -> anyhow::Result<()> {
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(pk) = self.snapshot_saved(self.parked_ram())? {
             self.insert_parked(pk);
             if self.prompt_cache_path.is_some() {
                 if let Err(e) = self.save_prompt_cache() {
@@ -3654,13 +3709,13 @@ impl<'a> GpuModel<'a> {
         {
             return Ok(());
         }
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(pk) = self.snapshot_saved(self.parked_ram())? {
             // A kept reply supersedes the state at the end of its history (`insert_parked` drops a state the new one
             // continues), but a next turn that renders the reply differently (reasoning dropped) continues only that
             // history: in memory the stash serves it, so the file keeps it too, as `save_slot` does. Parked after
             // the reply, so the reply does not drop it. Only when `cache_ram` holds both: the stash is parked last,
             // so it would push the reply out, and the reply is the state a turn that keeps it continues.
-            let stash = self.stash_parked(&pk)?.filter(|st| st.bytes() + pk.bytes() <= self.cache_ram);
+            let stash = self.stash_parked(&pk)?.filter(|st| st.bytes() + pk.bytes() <= self.parked_ram());
             self.insert_parked(pk);
             if let Some(st) = stash { self.insert_parked(st); }
             self.save_prompt_cache()?;
@@ -6775,7 +6830,8 @@ mod tests {
         });
     }
 
-    /// At most `--ctx-checkpoints` per slot (the oldest goes); none without room in `cache_ram`, none with 0.
+    /// At most `--ctx-checkpoints` per slot (the oldest goes); none without room in the checkpoint share of
+    /// `cache_ram` (at most half of it), none with 0.
     #[test]
     fn checkpoints_cap_and_cache_ram() {
         with_growing_slot("checkpoints_cap_and_cache_ram", |gm| {
@@ -6786,14 +6842,14 @@ mod tests {
             let at = checkpoints_at(gm);
             assert!(at.len() == 2, "two checkpoints expected, {at:?}");
             let one = gm.checkpoints.iter().filter(|c| !c.sys).map(super::Checkpoint::bytes).max().unwrap();
-            // A byte less than one checkpoint holds: none.
+            // Half of `cache_ram` is the checkpoint share: a byte less than room for one checkpoint holds none.
             gm.set_ctx_checkpoints(8, 200);
-            gm.cache_ram = one - 1;
+            gm.cache_ram = 2 * one - 1;
             gm.reset().unwrap();
             gm.prefill_cached(&a, 0, k).unwrap();
-            assert!(checkpoints_at(gm).is_empty(), "a checkpoint without room in cache_ram: {:?}", checkpoints_at(gm));
+            assert!(checkpoints_at(gm).is_empty(), "a checkpoint without room in the share: {:?}", checkpoints_at(gm));
             // Exactly one fits: the oldest goes for each new one.
-            gm.cache_ram = one;
+            gm.cache_ram = 2 * one;
             gm.reset().unwrap();
             gm.prefill_cached(&a, 0, k).unwrap();
             assert!(checkpoints_at(gm).len() == 1, "one checkpoint expected, {:?}", checkpoints_at(gm));

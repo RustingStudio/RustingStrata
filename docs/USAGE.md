@@ -634,8 +634,11 @@ slot, and such a request starts from the last checkpoint inside the part it keep
 checkpoints.
 
 - A checkpoint is a copy of the recurrent state in host memory, without K/V rows (they stay in the slot's cache).
-  It lives in `--cache-ram` next to the parked conversations: when that runs out, the oldest checkpoint goes first,
-  a parked conversation last. `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
+  The checkpoints have their own share of `--cache-ram`: `--ctx-checkpoints` times the size of one, at most half
+  of `--cache-ram` (the whole need when `--cache-ram` is 0); the parked conversations keep the rest, and neither
+  evicts the other. All slots together hold at most that many checkpoints; when the share is full the oldest goes,
+  the current slot's first. The load prints the split; a share too small for one checkpoint takes none.
+  `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
 - The checkpoints of a slot go with the K/V rows they name: when the slot is reset, when a parked conversation is
   taken back, and when a K/V window starts. Those past the position a request starts from go with it.
 - Under `--parallel`, a request goes to the slot whose state it continues the furthest, a checkpoint included, so a

@@ -1206,11 +1206,11 @@ impl Engine {
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
+        if self.prompt_cache.is_some() && g.cache_ram == 0 {
+            g.cache_ram = 2048 << 20;
+        }
         g.set_ctx_checkpoints(self.ctx_checkpoints, self.checkpoint_min_step);
         if let Some(p) = &self.prompt_cache {
-            if g.cache_ram == 0 {
-                g.cache_ram = 2048 << 20;
-            }
             let path = prompt_cache_path(p, model);
             if let Err(e) = g.load_prompt_cache(&path) {
                 say!("warning: could not load prompt cache {}: {e:#}", path.display());
