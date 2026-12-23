@@ -1096,8 +1096,16 @@ pub(crate) mod tests {
             self.dtoh(src, src_off, &mut v)?;
             self.htod(&v, dst, dst_off)
         }
-        fn prequant_gemm_x(&self, _w: &crate::backend::GpuTensor, n: usize, _x: u64, x_stride: usize) -> anyhow::Result<()> { self.keep(0, n * x_stride * 11 / 8) }
+        /// As CUDA: only a type and width whose GEMM quantizes its input keeps any.
+        fn reserve_gemm_x(&self, w: &crate::backend::GpuTensor, n: usize) -> anyhow::Result<()> {
+            if self.int8_gemm(w.ty) && w.cols.is_multiple_of(128) { self.keep(0, n * w.cols * 11 / 8) } else { Ok(()) }
+        }
         fn mla_reserve(&self, _nt: usize, _nh: usize, _hd: usize, _vd: usize, _nmax: usize) -> anyhow::Result<()> { self.keep(1, self.split.load(std::sync::atomic::Ordering::SeqCst)) }
+        // The prefill chain's launches: only what they keep.
+        fn ds_prefill_chain(&self) -> bool { self.hc }
+        fn ds_rope(&self, _x: u64, _xs: usize, _y: u64, _ys: usize, _rows: usize, _nh: usize, _hd: usize, _ow: usize, _n_rot: usize, _cs: u64, _inverse: bool, _scale: f32, _sink: usize) -> anyhow::Result<()> { Ok(()) }
+        fn ds_transpose(&self, _x: u64, _y: u64, _outer: usize, _inner: usize, _width: usize) -> anyhow::Result<()> { Ok(()) }
+        fn mla_attn(&self, _q: u64, _kc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _hd: usize, _vd: usize, _ns: usize, _nmax: usize, _qp: u64, _qps: usize, _qsc: f32) -> anyhow::Result<()> { self.keep(1, self.split.load(std::sync::atomic::Ordering::SeqCst)) }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
         fn bind_granule(&self) -> usize { 256 << 10 }
         fn portions(&self, bytes: usize, portion: usize, host: bool) -> anyhow::Result<Option<std::sync::Arc<dyn crate::backend::Portions>>> {
@@ -1113,7 +1121,7 @@ pub(crate) mod tests {
         }
         fn kv_words(&self, n: usize, hd: usize) -> usize { if self.vulkan { n } else { n * hd } }
         fn kv_rows(&self) -> bool { true }
-        fn int8_gemm(&self, ty: GgmlType) -> bool { self.mem.is_some() && ty == GgmlType::Q8_0 }
+        fn int8_gemm(&self, ty: GgmlType) -> bool { self.mem.is_some() && matches!(ty, GgmlType::Q8_0 | GgmlType::Q5K) }
         fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
             let ok = (self.pin)(data.as_ptr() as usize)?;
             if ok { self.pinned.lock().unwrap().push((data.as_ptr() as usize, data.len())); }
@@ -1130,7 +1138,7 @@ pub(crate) mod tests {
         // The kernels this stub never runs.
         fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
-        fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemm_dense(&self, w: &crate::backend::GpuTensor, n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { self.reserve_gemm_x(w, n) }
         fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
         fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }

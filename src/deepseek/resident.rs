@@ -163,7 +163,9 @@ impl Body {
         let len = 4 * NT * self.n;
         self.cards[d] = Some(be.alloc(sizes(self.n).1).ok()?);
         moved(0, t.elapsed().as_micros());
-        if let Some((_, scr, at)) = self.at(dev, k) {
+        if let Loc::Scratch(s) = self.loc[k] {
+            // The only current copy: when it can't be read there is no other to go on with.
+            let (_, scr, at) = self.at(dev, k).filter(|_| s == d)?;
             be.dtod(&scr, at, self.cards[d].as_ref()?, 0, sizes(self.n).0).ok()?;
         } else {
             be.put(&self.slab.f32s()[k * len..(k + 1) * len], self.cards[d].as_ref()?, 0).ok()?;
@@ -296,10 +298,12 @@ fn cleanup_failed(d: usize, e: &anyhow::Error) {
 pub(in crate::deepseek) fn quantizes(m: &Mat) -> bool { get().and_then(|dev| dev.lock().ok()).is_some_and(|dev| quantizes_on(&dev, m)) }
 fn quantizes_on(dev: &Dev, m: &Mat) -> bool { m.cols.is_multiple_of(128) && dev.part_of(m).is_some_and(|d| dev.parts[d].be.int8_gemm(m.ty)) }
 
-/// Before a chunk's attention on GPU `d`: make what it will allocate, in the same order. The key rows under `key` grow for
-/// `rows` rows as in `Dev::rows_on`, which then uploads all of them, but without taking expert slots; then the scratch, and
-/// what the kernels keep: the quantized input and, on a large GPU, the rows of a split attention. False when one is refused:
-/// the host path asks again without the residual buffer. `nr`: rope dimensions; `ns`: the longest key list.
+/// Before a chunk's attention on GPU `d`: make what it will allocate, in the same order, so that a refusal leaves what the host
+/// path would have by then. The key rows under `key` grow for `rows` rows as in `Dev::rows_on`, which then uploads all of them,
+/// but without taking expert slots; then the scratch, and what the chain's kernels keep as they run (`Dev::prefill_chain`): the
+/// quantized input of the query projection, on a large GPU the rows of a split attention, the quantized input of the output
+/// projections. False when one is refused: the host path asks again without the residual buffer. `nr`: rope dimensions; `ns`:
+/// the longest key list.
 pub(in crate::deepseek) fn room_for_attention(d: usize, key: usize, rows: usize, chain: ([&Mat; 3], [usize; 3]), nr: usize, ns: usize) -> bool {
     get().and_then(|dev| dev.lock().ok()).is_some_and(|mut dev| room_on(&mut dev, d, key, rows, chain, nr, ns))
 }
@@ -315,9 +319,11 @@ fn room_on(dev: &mut Dev, d: usize, key: usize, rows: usize, (ms, dims): ([&Mat;
     let p = &dev.parts[d];
     let Ok(mut scr) = p.scr.lock() else { return false };
     let need = prefill_chain::layout([prefill_chain::activations(ms, dims), 0, 4 * NT * ns, 4 * NT, 4 * NT * nr], scr.len(), p.x.len()).0;
-    prefill_chain::grow(p, &mut scr, need).is_some()
-        && ms.iter().all(|m| p.be.prequant_gemm_x(dev.tensor(m.gpu.unwrap()), NT, scr.addr(), m.cols).is_ok())
+    let [q, a, out] = ms;
+    let quantized = |m: &Mat| p.be.reserve_gemm_x(dev.tensor(m.gpu.unwrap()), NT).is_ok();
+    prefill_chain::grow(p, &mut scr, need).is_some() && quantized(q)
         && p.be.mla_reserve(NT, dims[0], dims[1], dims[2], ns).is_ok()
+        && quantized(a) && quantized(out)
 }
 
 /// `STRATA_DS_PROF`: microseconds of making the buffers in `input`, of queueing the copies in `settle` and of its waits; the
@@ -480,18 +486,21 @@ mod tests {
         dev.parts.truncate(2);
         dev.deepseek = true;
         for d in 0..2 {
-            for (rows, cols) in [(HEADS * W, W), (2 * W, 4 * W), (W, 2 * W), (24, 4 * W)] { dev.parts[d].ts.push(GpuTensor::new(GgmlType::F32, rows, cols, Buf::new(0, 0, ()))); }
+            for (rows, cols, ty) in [(HEADS * W, W, GgmlType::Q8_0), (2 * W, 4 * W, GgmlType::Q8_0), (W, 2 * W, GgmlType::Q8_0), (24, 4 * W, GgmlType::F32)] { dev.parts[d].ts.push(GpuTensor::new(ty, rows, cols, Buf::new(0, 0, ()))); }
         }
         let dense = |d: usize, i: usize, rows, cols| Mat { data: &[], ty: GgmlType::F32, rows, cols, cpu: false, gpu: Some((d as u32) << SHIFT | i as u32), scale: 1.0 };
         let chain = |d: usize| [dense(d, 0, HEADS * W, W), dense(d, 1, 2 * W, 4 * W), dense(d, 2, W, 2 * W)];
-        // The chain's own allocations after its key rows: whether it had its scratch, and what its kernels keep.
+        // The chain's own allocations after its key rows, in the order of `Dev::prefill_chain`: whether it had its scratch, and
+        // what its kernels keep: the input of its query projection, the split attention's rows, the input of its output ones.
         let attention = |dev: &Dev, d: usize| {
             let p = &dev.parts[d];
             let mut scr = p.scr.lock().unwrap();
             let need = prefill_chain::layout([prefill_chain::activations(chain(d).each_ref(), [HEADS, ROW, W]), 0, 4 * NT * 100, 4 * NT, 4 * NT * 16], scr.len(), p.x.len()).0;
             let had = prefill_chain::grow(p, &mut scr, need).is_some();
             if had { fill(&mems[d], &scr, 0..scr.len(), 0x5A); }
-            [had, had && chain(d).iter().all(|m| p.be.prequant_gemm_x(dev.tensor(m.gpu.unwrap()), NT, 0, m.cols).is_ok()) && p.be.mla_reserve(NT, HEADS, ROW, W, 100).is_ok()]
+            let [q, a, out] = chain(d).map(|m| m.gpu.unwrap());
+            let gemm = |id| p.be.gemm_dense(dev.tensor(id), NT, 0, 0, 0, 0, 0).is_ok();
+            [had, had && gemm(q) && p.be.mla_attn(0, 0, 0, 0, 0, NT, HEADS, ROW, W, 100, 100, 0, 0, 1.0).is_ok() && gemm(a) && gemm(out)]
         };
         for d in 0..2 {
             dev.parts[d].budget = rig.slots[d] * EX;
@@ -620,6 +629,87 @@ mod tests {
         (Outcome { had, lost, replayed, slots: dev.exs.clone(), free: free_at }, left)
     }
 
+    /// What a chunk's attention makes, against the real `Dev::rows` and `Dev::prefill_chain` at DeepSeek V4.1's shapes, with the
+    /// attention split on one GPU and not on the other: cold, or after a warm-up of 511 rows. At every amount of free memory a
+    /// chunk that asked first (`room_on`) and was refused ends as one that never asked: its first projection, its chain, the
+    /// attention that takes over when the chain is refused, and the bytes left.
+    #[test]
+    fn what_attention_makes_follows_the_real_chain() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const MB: usize = 1 << 20;
+        let (n, heads, hd, nr, ql, groups, rank) = (5120, 64, 512, 64, 1280, 8, 1024);
+        let (w, ns) = (hd + heads, 256);
+        let (split, wide) = (|rows: usize| 2 * rows * heads * (hd + 2) * 4, |rows: usize| rows * rank * groups * 11 / 8);
+        let run = |asks: bool, d: usize, ty: GgmlType, warm: bool, free: usize| {
+            let (mut dev, _, ctl, _) = mem_dev();
+            let p = &mut dev.parts[d];
+            let mut tensor = |rows, cols| {
+                p.ts.push(GpuTensor::new(ty, rows, cols, Buf::new(1, 0, ())));
+                Mat { data: &[], ty, rows, cols, cpu: false, gpu: Some((d as u32) << SHIFT | (p.ts.len() - 1) as u32), scale: 1.0 }
+            };
+            let (first, q, a, out) = (tensor(ql, n), tensor(heads * hd, ql), tensor(rank, heads * hd / groups), tensor(n, rank * groups));
+            let chain = ([&q, &a, &out], [heads, w, hd]);
+            (p.x, p.y) = (p.be.alloc(4 * NT * n).unwrap(), p.be.alloc(4 * NT * n).unwrap());
+            *p.scr.lock().unwrap() = p.be.alloc(prefill_chain::activations(chain.0, chain.1)).unwrap();
+            let kv = vec![0u16; NT * w];
+            dev.rows_on(d, 9, 0, bytes_of(&kv), 2 * w).unwrap();
+            let be = |dev: &Dev, rows: usize| {
+                ctl[d].split.store(if d == 0 { split(rows) } else { 0 }, SeqCst);
+                dev.parts[d].be.mla_attn(0, 0, 0, 0, 0, rows, heads, w, hd, ns, ns, 0, 0, 1.0).is_ok()
+            };
+            if warm { assert!(be(&dev, NT - 1) && dev.parts[d].be.gemm_dense(dev.tensor(out.gpu.unwrap()), NT - 1, 0, 0, 0, 0, 0).is_ok()); }
+            dev.parts[d].be.sync_freed().unwrap();
+            ctl[d].split.store(if d == 0 { split(NT) } else { 0 }, SeqCst);
+            ctl[d].left.store(free, SeqCst);
+            let stays = asks && dev.parts[d].be.alloc(sizes(n).1).is_ok_and(|held| {
+                let stays = room_on(&mut dev, d, 9, NT, chain, nr, ns);
+                drop(held);
+                dev.parts[d].be.sync_freed().unwrap();
+                stays
+            });
+            let qr = dev.rows(&first, &vec![&[0.0; 5120][..]; NT]);
+            let ok = qr.as_ref().is_some_and(|qr| dev.prefill_chain(d, 9, NT, &kv, &vec![0; NT * ns], ns, &vec![ns as i32; NT], qr, q, &vec![a; groups], out,
+                &vec![0.0; NT * nr], nr, heads, hd, w, hd, None).is_some());
+            let took_over = ok || be(&dev, NT);
+            (stays, (qr.is_some(), ok, took_over, ctl[d].left.load(SeqCst) + ctl[d].late.load(SeqCst)))
+        };
+        let (mut kept, mut refused, mut outcomes) = (0, 0, std::collections::BTreeSet::new());
+        for (d, ty, warm) in [(0, GgmlType::Q5K), (0, GgmlType::F32), (1, GgmlType::Q5K)].into_iter().flat_map(|(d, ty)| [(d, ty, false), (d, ty, true)]) {
+            // Around what the split rows and the widest input need, alone, together and beside the old ones; and 133 MiB, which holds
+            // the split rows with the first projection's input but not with the widest.
+            let mut frees = std::collections::BTreeSet::from([0, 133 * MB, 200 * MB, 400 * MB]);
+            for base in [split(NT), split(NT) + wide(NT), split(NT) + wide(NT) - wide(NT - 1), split(NT) + NT * n * 11 / 8, wide(NT), sizes(n).1] {
+                for more in [0, sizes(n).1] { frees.extend([base + more - 1, base + more, base + more + MB]); }
+            }
+            for free in frees {
+                let ((_, host), (stays, asked)) = (run(false, d, ty, warm, free), run(true, d, ty, warm, free));
+                assert_eq!(asked, host, "part {d}, {ty:?}, warm {warm}, {free} bytes free: first projection, chain, attention on the GPU, bytes left");
+                if stays { kept += 1; assert!(host.1, "stays where the chain runs"); } else { refused += 1; }
+                outcomes.insert((host.0, host.1, host.2));
+            }
+        }
+        eprintln!("asked and stayed {kept}, asked and refused {refused}; first projection, chain, attention on the GPU: {outcomes:?}");
+        assert!(kept > 0 && refused > 0 && outcomes.len() >= 3, "{kept} {refused} {outcomes:?}");
+    }
+
+    /// A chunk in the scratch whose scratch is gone, or is another GPU's, is on no GPU and in no slot: `input` refuses rather than
+    /// take the old rows in its slot, and `drain`, which has nothing to give back, says so.
+    #[test]
+    fn a_lost_scratch_is_never_replaced_by_the_old_slot() {
+        for elsewhere in [false, true] {
+            let (dev, mems, ctls) = small_dev(1 << 20);
+            let mut body = Body::new_on(&dev, N, 1).unwrap();
+            let mut x = rows(0);
+            one(&mut body, &dev, &mems, &ctls, &mut x, 0, 0, Stop::Scratch);
+            assert_eq!(body.loc[0], Loc::Scratch(0));
+            if !elsewhere { *dev.parts[0].scr.lock().unwrap() = Buf::new(0, 0, ()); }
+            assert!(body.input_on(&dev, usize::from(elsewhere), &x).is_none() && body.loc[0] == Loc::Scratch(0));
+            assert_eq!(body.drain_on(&dev, &mut [x.as_mut_slice()]).is_some(), elsewhere);
+            // From the right GPU it comes back as it was: one layer on.
+            if elsewhere { assert!(x.iter().flatten().zip(rows(0).iter().flatten()).all(|(a, b)| *a == b + 1.0)); }
+        }
+    }
+
     fn experts_data() -> Vec<u8> { (0..6 * NE * EX).map(|i| (i / EX) as u8 + 1).collect() }
     const FULL: Rig = Rig { cards: [0, 1], experts: [0, 1], group: 2, keys: 3500, scratch: true, staging: true, quantized: true, split: 0, slots: [12; 2], before: 6, k: 1, shared: false };
 
@@ -631,7 +721,9 @@ mod tests {
     fn short_of_memory_the_residuals_cost_nothing() {
         let data = experts_data();
         let (keys, new_keys) = (GROWN, 2 * ROW * ((3500 + 2 * NT) * 5 / 4));
-        let (scratch, quantized, split) = (4 * NT * HEADS * (ROW + W), NT * 4 * W * 11 / 8, 300_000);
+        // As at DeepSeek V4.1's width on a large GPU, the split attention needs more than the residuals' buffer: else a refusal
+        // always comes before what the order of the two could change.
+        let (scratch, quantized, split) = (4 * NT * HEADS * (ROW + W), NT * 4 * W * 11 / 8, 2 * sizes(W).1);
         let mut reached = std::collections::BTreeSet::new();
         for (name, rig, sizes_in_play) in [
             ("key rows", FULL, &[keys, new_keys][..]),
