@@ -367,3 +367,22 @@ fn gpu_model_paged_mtp_matches_contiguous() {
     assert_eq!(toks2_c, toks2_d, "greedy tokens differ on the shared-prefix prompt, default run");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `STRATA_KV_STREAM=0` is an explicit opt-out, not merely "present": even beside a resident budget the main GPU
+/// model keeps its contiguous caches (the shared `kv_stream::enabled` check).
+#[test]
+fn stream_zero_disables_paging() {
+    let gpu = common::gpu_lock();
+    let _stream = common::EnvVar::set(&gpu, "STRATA_KV_STREAM", "0");
+    let _mib = common::EnvVar::set(&gpu, "STRATA_KV_RESIDENT_MIB", "5");
+    let dir = std::env::temp_dir().join(format!("strata_stream_zero_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = build_model(&dir, false, false);
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let gpu: Box<dyn Backend> = common::paged_backend_new().unwrap();
+    let gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0).unwrap();
+    assert!(!gm.paged_kv(), "STRATA_KV_STREAM=0 must keep the contiguous caches");
+    std::fs::remove_dir_all(&dir).ok();
+}

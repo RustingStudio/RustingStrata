@@ -20,6 +20,17 @@ pub const PAGE_SIZE: usize = 256;
 /// Ubatches up to this many tokens take the paged decode kernel; larger ones take chunked paged prefill.
 pub const DECODE_MAX_TOKENS: usize = 96;
 
+/// Whether a `STRATA_KV_STREAM` value turns paging on: unset or a falsy value (`""`, `0`, `false`, `off`, `no`,
+/// case-insensitive) keeps the contiguous caches. Shared by the main GPU model and Inkling 2.
+pub fn stream_flag_on(v: &str) -> bool {
+    !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no")
+}
+
+/// Whether the paged KV stream is enabled in the environment (`STRATA_KV_STREAM=1`), not merely present.
+pub fn enabled() -> bool {
+    std::env::var("STRATA_KV_STREAM").map(|v| stream_flag_on(&v)).unwrap_or(false)
+}
+
 /// A run of logical pages held by consecutive pool slots (the fork's `run`).
 #[derive(Clone, Copy)]
 pub struct Run {
@@ -504,5 +515,15 @@ mod tests {
         assert_eq!(reloads2.len(), 1);
         assert_eq!(reloads2[0].0, 0, "the re-promoted saved page is the reload");
         assert!(!kv.is_saved(0), "assign cleared saved after capturing the reload");
+    }
+
+    #[test]
+    fn stream_flag_is_truthy_only_for_nonzero_values() {
+        for v in ["", "0", " 0 ", "false", "FALSE", "off", "Off", "no", "NO"] {
+            assert!(!super::stream_flag_on(v), "STRATA_KV_STREAM={v:?} must keep the contiguous caches");
+        }
+        for v in ["1", " true ", "on", "yes", "2"] {
+            assert!(super::stream_flag_on(v), "STRATA_KV_STREAM={v:?} must enable the paged pool");
+        }
     }
 }
