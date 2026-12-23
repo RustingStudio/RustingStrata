@@ -991,6 +991,86 @@ pub(crate) mod dev {
         eprintln!("split stub moved {moved} changed_dispatch {changed} pending {pending} decode uploads main {} lazy {} fixed {}", uploads(&main), uploads(&lazy), uploads(&fixed));
     }
 
+    /// `cuda_grouped_chunks` (tests/deepseek_synthetic.rs) on the CPU, with the experts its model visits, recorded from a
+    /// CPU run (bit e: expert e): every case must evict, restore slots and end in another state when the resident chunks
+    /// leave no visit record. Otherwise the GPU comparison would pass without testing the replay.
+    #[test]
+    fn grouped_gpu_cases_evict_and_need_the_visit_record() {
+        const NE: usize = 64;
+        const PRIME: [u64; 2] = [0x29bb35be4228a286, 0x56f2d101812b0d84];
+        // The priming prompt's last token, which runs as a decode step.
+        const PRIME_LAST: [[usize; 2]; 2] = [[44, 49], [8, 60]];
+        const FULL: [[u64; 2]; 8] = [[0x29bb35be4328a286, 0x56f6d501812b0d9e], [0x25f33577447dbae7, 0x102c0400c0222510],
+            [0x16f237d7c43002af, 0x102c0480c0002012], [0xb6a05346c1810b9f, 0x10200481d008201b], [0x750287eea9911b92, 0x102204819008205a],
+            [0x354204094b916810, 0x50230481900a2158], [0x31cf05b14f967814, 0x1022140190000158], [0x21f735d249316086, 0x902f9383912c0d58]];
+        // (group, prompt tokens, full chunks, the short last chunk's experts)
+        let cases: [(usize, usize, usize, Option<[u64; 2]>); 7] = [(2, 1025, 2, None), (4, 2049, 4, None), (8, 4097, 8, None),
+            (2, 1300, 2, Some([0x16f237d7c42002ae, 0x102c040080002012])), (2, 1700, 3, Some([0x06205342c1810b9e, 0x1020048090082011])),
+            (4, 1700, 3, Some([0x06205342c1810b9e, 0x1020048090082011])), (8, 4300, 8, Some([0x21e335744541a286, 0x10249402d0080550]))];
+        let ids = |m: u64| (0..NE).filter(|e| m >> e & 1 == 1).collect::<Vec<_>>();
+        // A slot is reused only by its own shape: gate and up 256 x 512, down 512 x 256 in the model, 1 x 2 and 2 x 1 here.
+        const EX: usize = 8;
+        let data = vec![0u8; 6 * NE * EX];
+        let stack = |i: usize| {
+            let (rows, cols) = if i % 3 < 2 { (NE, 2) } else { (2 * NE, 1) };
+            Mat { data: &data[i * NE * EX..(i + 1) * NE * EX], ty: GgmlType::F32, rows, cols, cpu: false, gpu: None, scale: 1.0 }
+        };
+        let layers = [[stack(0), stack(1), stack(2)], [stack(3), stack(4), stack(5)]];
+        let visit = |d: &mut Dev, il: usize, ids: &[usize]| {
+            let (before, mut victims) = (d.now, (ids.len() >= 8).then(Victims::default));
+            for &e in ids {
+                for t in layers[il] {
+                    let m = t.expert_host(e, NE);
+                    d.group = Some((layers[il][0].data.as_ptr() as usize, 3 * NE * EX));
+                    d.expert_before(m.data, m.ty, m.rows, m.cols, 1.0, true, before, victims.as_mut(), false).unwrap();
+                }
+            }
+        };
+        // Both parts of the GPU test's budget: 48 slots on the part with more plain weights, a few more on the other.
+        let make = || {
+            let mut d = Dev::default();
+            for (device, slots) in [52, 48].into_iter().enumerate() {
+                let empty = || Buf::new(0, 0, ());
+                d.parts.push(Part { index: device, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(), stage: empty(),
+                    bytes: 0, budget: EX * slots, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+                    free_ts: Default::default(), arena: vec![], dense: None });
+            }
+            for (il, l) in layers.iter().enumerate() { d.aff.insert(l[0].data.as_ptr() as usize, il); }
+            for il in 0..2 { visit(&mut d, il, &ids(PRIME[il])); }
+            for il in 0..2 { visit(&mut d, il, &PRIME_LAST[il]); }
+            assert_eq!((d.exs.len(), d.parts.iter().map(|p| p.budget - p.bytes).sum::<usize>()), (100, 0), "the priming prompt fills both parts");
+            d
+        };
+        for (group, len, full, short) in cases {
+            let order: Vec<Vec<usize>> = FULL[..full].iter().chain(&short).flatten().map(|&m| ids(m)).collect();
+            let chunks = order.len() / 2;
+            let mut plain = make();
+            let filled: u64 = plain.parts.iter().map(|p| p.fills).sum();
+            for (i, ids) in order.iter().enumerate() { visit(&mut plain, i % 2, ids); }
+            let evicted = plain.parts.iter().map(|p| p.fills).sum::<u64>() - filled;
+            // The grouped schedule, then the replay with `record`.
+            let grouped = |record: &[Vec<usize>]| {
+                let mut d = make();
+                let saved = Snapshot { slots: d.exs.clone(), now: d.now, lookups: d.lookups };
+                for at in (0..chunks).step_by(group) {
+                    for il in 0..2 { for c in at..(at + group).min(chunks) { visit(&mut d, il, &order[2 * c + il]); } }
+                }
+                assert!(replay_order(&mut d, saved, &layers, NE, record));
+                let changed = d.pending.len();
+                materialize(&mut d, &layers, NE);
+                (changed, d.pending.len(), d.exs.clone())
+            };
+            let resident_unrecorded: Vec<Vec<usize>> = order.iter().enumerate().map(|(i, v)| if i < 2 * full { vec![] } else { v.clone() }).collect();
+            let (good, bad) = (grouped(&order), grouped(&resident_unrecorded));
+            eprintln!("group {group}, {len} tokens: {evicted} evictions, restored {} and {} without the record", good.0, bad.0);
+            assert!(evicted > 0 && good.0 > 0 && bad.0 > 0, "group {group}, {len} tokens");
+            assert_eq!((good.1, bad.1), (0, 0));
+            assert_eq!(good.2, plain.exs, "the replay ends as the chunk-by-chunk schedule does");
+            let held = |slots: &[(u32, usize, u64, f32)]| slots.iter().map(|s| s.1).collect::<Vec<_>>();
+            assert_ne!(held(&good.2), held(&bad.2), "the slots differ, not only their ages");
+        }
+    }
+
     #[test]
     fn replay_hit_ages_the_slot_without_exposing_pending_bytes() {
         let mut d = Dev::default();
