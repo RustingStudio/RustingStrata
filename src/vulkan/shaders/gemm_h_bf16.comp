@@ -1,0 +1,4 @@
+#version 460
+// gemm_h of a BF16 matrix.
+#define MXFP8 0
+#include "gemm_h.glsl"

@@ -43,6 +43,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
+    ("gemm_h_bf16", include_bytes!("spv/gemm_h_bf16.spv")),
+    ("gemm_h_mxfp8", include_bytes!("spv/gemm_h_mxfp8.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
     ("gemmi_dp", include_bytes!("spv/gemmi_dp.spv")),
@@ -1302,6 +1304,25 @@ impl Vk {
         Ok(Some(xq))
     }
 
+    /// A BF16 or MXFP8 matrix over at least 256 positions as `gemm_h`: gemm_f's f16 products in the same order, so the
+    /// same bits, in tiles of 256 positions x 128 rows. False (nothing done) where it does not apply: gemm_raw runs it.
+    fn gemm_h(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize) -> anyhow::Result<bool> {
+        let (rows, cols) = (w.rows, w.cols);
+        let name = match w.ty {
+            GgmlType::BF16 if w.ptr % 16 == 0 && cols % 64 == 0 => "gemm_h_bf16",
+            GgmlType::MXFP8 if w.ptr % 4 == 0 && cols % 128 == 0 => "gemm_h_mxfp8",
+            _ => return Ok(false),
+        };
+        if !self.0.coop || n < 256 || rows % 8 != 0 || xs % 4 != 0 || x % 16 != 0 || ys % 4 != 0 || y % 16 != 0
+            || !spv_smem::shared_bytes(name, &[], 0).is_ok_and(|b| b <= self.0.smem_limit) {
+            return Ok(false);
+        }
+        self.q8_mutex(n, cols).lock().unwrap().1 = None;  // y may overwrite quantized rows of x, as in gemm_raw
+        let args: [&dyn Arg; 9] = [&w.ptr, &x, &y, &(n as u32), &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &w.scale];
+        self.run(name, &[], [rows.div_ceil(128), n.div_ceil(256), 1], &args)?;
+        Ok(true)
+    }
+
     /// `gemm` over a tile list, or (tiles = 0) the dense matrix `wd` over positions 0 .. nd; as `gemm_raw` in
     /// src/cuda/mod.rs, with the same choice of f16 or int8 products (`Gpu::mmq`).
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
@@ -1813,6 +1834,7 @@ impl Backend for Vk {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if act == 0 && self.gemm_h(w, n, x, x_stride, y, y_stride)? { return Ok(()); }
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
     fn int8_gemm(&self, ty: GgmlType) -> bool { Vk::mmq(self, ty) }

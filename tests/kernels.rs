@@ -1792,6 +1792,47 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
     data
 }
 
+/// A dense prompt GEMM of a BF16 or MXFP8 matrix over at least 256 positions (on Vulkan with cooperative matrices
+/// `gemm_h`, tiles of 256 positions x 128 rows) gives the same bits as the same positions in calls of at most 128
+/// (gemm_f and gemm_fs): partial tiles of positions and rows, 255 to 257 positions, K steps of 64 that are not a
+/// multiple of 128, strides past the row, MXFP8 blocks at every offset in a word with E8M0 scale 0, E4M3 -0 and the
+/// NaN codes; NemoChonk's ssm_alpha, ssm_beta and ffn_latent_up shapes; shapes gemm_h leaves to gemm_f.
+#[test]
+fn prompt_gemm_large_tiles_match_short_calls_bit_for_bit() {
+    // (type, rows, cols, positions, x stride pad, y stride pad)
+    let cases = [
+        (GgmlType::BF16, 136, 320, 255, 0, 0), (GgmlType::BF16, 136, 320, 256, 0, 0), (GgmlType::BF16, 136, 320, 257, 4, 4),
+        (GgmlType::BF16, 136, 320, 513, 0, 0), (GgmlType::MXFP8, 136, 384, 256, 0, 0), (GgmlType::MXFP8, 136, 384, 300, 4, 4),
+        (GgmlType::MXFP8, 72, 3072, 300, 0, 0), (GgmlType::BF16, 24, 3072, 300, 0, 0), (GgmlType::BF16, 3072, 768, 520, 0, 0),
+        (GgmlType::BF16, 132, 320, 300, 0, 0), (GgmlType::MXFP8, 136, 320, 300, 0, 0),
+    ];
+    for (bk, gpu) in common::backends() {
+        if bk != "vulkan" { continue; }
+        let gpu = &*gpu;
+        for (i, &(ty, rows, cols, m, xp, yp)) in cases.iter().enumerate() {
+            let mut data = random_tensor(ty, rows, cols, 7 + i as u32);
+            if ty == GgmlType::MXFP8 {
+                for (j, b) in data.iter_mut().enumerate() {
+                    match (j / 33 % 7, j % 33) { (3, 0) => *b = 0, (_, 5) => *b = 0x7F, (_, 9) => *b = 0xFF, (_, 13) => *b = 0x80, _ => {} }
+                }
+            }
+            let t = Tensor { ty, cols, rows, data: &data, scale: 0.5 };
+            let (xs_, ys) = (cols + xp, rows + yp);
+            let w = gpu.upload(&t).unwrap();
+            let x = up(gpu, &xs(m * xs_));
+            let (y, yr) = (gpu.zeros::<f32>(m * ys).unwrap(), gpu.zeros::<f32>(m * ys).unwrap());
+            gpu.gemm_dense(&w, m, x.addr(), xs_, y.addr(), ys, 0).unwrap();
+            for c in (0..m).step_by(128) {
+                gpu.gemm_dense(&w, 128.min(m - c), x.addr() + (4 * c * xs_) as u64, xs_, yr.addr() + (4 * c * ys) as u64, ys, 0).unwrap();
+            }
+            let (got, want) = (down::<f32>(gpu, &y), down::<f32>(gpu, &yr));
+            let bad: Vec<usize> = (0..got.len()).filter(|&k| got[k].to_bits() != want[k].to_bits()).collect();
+            assert!(bad.is_empty(), "{bk} {} {rows} x {cols}, {m} positions: {} of {} outputs differ, first at {} ({} vs {})",
+                ty.name(), bad.len(), got.len(), bad[0], got[bad[0]], want[bad[0]]);
+        }
+    }
+}
+
 /// `random_tensor` gives every type a finite reference: no GPU needed, so the generator is checked on its own.
 #[test]
 fn random_tensor_scales_are_finite() {
