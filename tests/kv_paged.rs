@@ -16,12 +16,12 @@ fn ink_attn_paged_reads_pool_and_ring_by_page_table() {
     let _gpu = common::gpu_lock();
     // Force the q8 compile the paged cache targets; Vk::new reads the mode once at creation, so clean the env up after.
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let vk = match common::vk_new() {
+    let vk = match common::paged_backend_new() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
     unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     // A tiny paged cache: 2 pages of page_size 4, nkv 1, hd 64, one query head at position 7 (so rows = pos + 1 = 8
     // keys). Page 0 is resident at pool slot 0, page 1 streams at ring page 0.
@@ -102,15 +102,19 @@ fn ink_attn_paged_reads_pool_and_ring_by_page_table() {
 /// the keys plus the virtual sink (logit 0, value 0), times the gate-sigmoid (gate 0 -> 1/2).
 #[test]
 fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
+    if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
+        eprintln!("SKIP: ink_attn_prefill_paged is Vulkan-only (no CUDA/HIP kernel for the inkling2 paged prefill)");
+        return;
+    }
     // Serialize against the decode test (same env-around-Vk::new race, see there).
     let _gpu = common::gpu_lock();
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let vk = match common::vk_new() {
+    let vk = match common::paged_backend_new() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
     unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     // 2 pages of page_size 4 (page 0 resident at pool slot 0, page 1 streamed at ring page 0), nkv 1, hd 64, nh 1,
     // and nt query tokens at positions 0 .. nt-1 (pos 0), so the keys span both pages.
@@ -184,11 +188,11 @@ fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
 #[test]
 fn kv_runtime_layer_table_streams_per_layer() {
     let _gpu = common::gpu_lock();
-    let vk = match common::vk_new() {
+    let vk = match common::paged_backend_new() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     // 2 KV layers, page_size 4, 3 context pages (12 cells), 2 pool slots, 2 ring pages per layer.
     let (n_layers, page_size, n_pages, k_row, v_row, n_slots, n_ring) = (2usize, 4usize, 3usize, 68usize, 68usize, 2usize, 2usize);
@@ -256,13 +260,17 @@ fn kv_runtime_layer_table_streams_per_layer() {
 /// banks rely on, with the real layer-loop interleaving (table -> attention, per layer).
 #[test]
 fn pingpong_banks_keep_the_earlier_layers_attention() {
+    if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
+        eprintln!("SKIP: ink_attn_prefill_paged is Vulkan-only (no CUDA/HIP kernel for the inkling2 paged prefill)");
+        return;
+    }
     let _gpu = common::gpu_lock();
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let vk = match common::vk_new() {
+    let vk = match common::paged_backend_new() {
         Ok(v) => { unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }; v },
         Err(e) => { unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }; eprintln!("SKIP: no Vulkan device: {e:#}"); return },
     };
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     // 3 KV layers, page_size 4, 3 context pages, 2 pool slots, a 2-page ring per bank; 8 query tokens at position 0
     // attend keys 0..7 (pages 0 and 1), so each layer streams page 0 and attends resident page 1.
@@ -379,12 +387,12 @@ fn h2f(h: u16) -> f32 {
 fn ink_clip_paged_stores_pages_by_page_table() {
     let _gpu = common::gpu_lock();
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let vk = match common::vk_new() {
+    let vk = match common::paged_backend_new() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
     unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
-    let g: &dyn Backend = &vk;
+    let g: &dyn Backend = &*vk;
 
     // nkv 1, hd 64 (w = 64), page_size 4, 2 pool slots (page 0 -> slot 0, page 1 -> slot 1), 8 cells (2 pages).
     let (nkv, hd, page_size, n_slots, nt) = (1usize, 64usize, 4usize, 2usize, 8usize);
