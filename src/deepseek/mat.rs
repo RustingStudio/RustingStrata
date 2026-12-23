@@ -2126,6 +2126,35 @@ pub(crate) mod dev {
             trip();
             p.be.get(&p.y, 0, yo).ok()
         }
+        /// Grow the scratch of `sections` to `bytes` now. A model that fills VRAM with weights calls it before they
+        /// load, or the first prompt chunk finds no room left.
+        pub fn reserve_scratch(&self, bytes: usize) { if let Some(p) = self.parts.first() { sections(p, &[bytes]); } }
+        /// down x (silu(gate x) * up x) for the `nt` rows of `x`, in one round trip. `verify`: as in `rows_sets`. None
+        /// unless all three matrices are resident on one GPU with room for the activations.
+        pub fn swiglu_dense(&self, gate: &Mat, up: &Mat, down: &Mat, x: &[f32], nt: usize, verify: bool) -> Option<Vec<f32>> {
+            let d = self.part_of(gate)?;
+            if [gate, up, down].iter().any(|m| self.part_of(m) != Some(d) || m.gpu == Some(STAGED)) { return None; }
+            let nf = gate.rows;
+            if up.rows != nf || down.cols != nf || up.cols != gate.cols || x.len() != nt * gate.cols { return None; }
+            let p = &self.parts[d];
+            let (b, o) = sections(p, &[4 * x.len(), 4 * nt * nf, 4 * nt * nf, 4 * nt * down.rows])?;
+            let a = |i: usize| b.addr() + o[i] as u64;
+            let mv = |m: &Mat, x: u64, y: u64| -> Option<()> {
+                let w = self.tensor(m.gpu?);
+                if !verify && nt > 4 { return p.be.gemm_dense(w, nt, x, m.cols, y, m.rows, 0).ok(); }
+                for t in (0..nt).step_by(4) {
+                    p.be.gemvn(w, x + (4 * t * m.cols) as u64, m.cols, y + (4 * t * m.rows) as u64, m.rows, (nt - t).min(4)).ok()?;
+                }
+                Some(())
+            };
+            p.be.put(x, &b, 0).ok()?;
+            mv(gate, a(0), a(1))?;
+            mv(up, a(0), a(2))?;
+            p.be.swiglu(a(1), a(2), nt * nf).ok()?;
+            mv(down, a(1), a(3))?;
+            trip();
+            p.be.get(&b, o[3] / 4, nt * down.rows).ok()
+        }
         /// Causal attention of `nt` consecutive queries (`q`: `nh` heads of `hd` each) over the f16 rows `k`, `v`
         /// (`nkv` heads a position; the first query sits at row `base`), a query seeing its last `win` keys
         /// (0: all). None when the backend has no kernel for it or the cache is not f16 there.
