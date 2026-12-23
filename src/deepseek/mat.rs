@@ -1875,6 +1875,164 @@ pub(crate) mod dev {
             RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             Some(y)
         }
+        /// `relu2_chunk` for all routed experts of a prompt chunk in one call (`STRATA_NEMO_FAST`). `x`: one row of
+        /// activations a token. Expert i (`ups[i]`, `downs[i]`) runs on `pairs[i]` = (token, slot of the expert among the
+        /// `k` of that token, router weight). Returns per token the weighted sum of these experts' down rows.
+        /// The experts run in units of at most `MAX_PAIRS` pairs (an expert with more is split into runs of that many),
+        /// each through the same activation rows: the GEMM of the ups, the clamped relu² (`Backend::relu_sqr`, `lim`)
+        /// and the GEMM of the downs, its rows written to the pair's place in one buffer for all units; one
+        /// `moe_combine_seq` at the end adds each token's slots in their order, whatever units the experts ran in. The
+        /// activation scratch stays one unit's however long the chunk, and every expert of a prompt chunk can go into
+        /// one call. Experts without a VRAM slot stream through the three staging slots (a
+        /// unit with staged experts is one slot's group): where the copies run beside the GEMMs (`beside_overlaps`) a
+        /// slot fills while the other two compute, elsewhere they queue in order. A staged expert goes up once a call (once
+        /// a run when split).
+        /// None when a matrix is on another GPU or scaled, the shapes differ, or a launch fails.
+        pub fn relu2_stream(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+            use crate::backend::GEMM_BM;
+            const MAX_PAIRS: usize = 8192;
+            let t0 = std::time::Instant::now();
+            let ne = ups.len();
+            if ne == 0 || downs.len() != ne || pairs.len() != ne { return None; }
+            let d = batch_card(self.deepseek, ups.iter().chain(downs).map(|m| if m.scale == 1.0 { m.gpu } else { None }))?;
+            let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
+            let nt = x.len() / ups[0].cols;
+            let sides = [ups, downs];
+            let shape = |m: &Mat| (m.ty, m.rows, m.cols);
+            if ups.iter().any(|m| shape(m) != shape(&ups[0])) || downs.iter().any(|m| shape(m) != shape(&downs[0])) { return None; }
+            // Items: an expert's pairs in runs of at most MAX_PAIRS (an expert used by more tokens is split, its weights
+            // named by each run).
+            let its: Vec<(usize, &[(usize, usize, f32)])> = (0..ne).flat_map(|i| pairs[i].chunks(MAX_PAIRS).map(move |c| (i, c))).collect();
+            let staged = |i: usize| sides.iter().map(|s| { let m = &s[its[i].0]; if m.gpu == Some(STAGED) { m.data.len().next_multiple_of(256) } else { 0 } }).sum::<usize>();
+            if (0..its.len()).any(|i| staged(i) > SLOT) { return None; }
+            let mut order: Vec<usize> = (0..its.len()).collect();
+            order.sort_by_key(|&i| staged(i) > 0);
+            // Units: (first, end) in `order`, the resident experts first; a unit with staged experts is one slot's group.
+            let (mut units, mut group): (Vec<(usize, usize)>, Vec<Option<usize>>) = (vec![], vec![]);
+            let (mut fill, mut np_u, mut ng) = (0usize, 0usize, 0usize);
+            for (o, &i) in order.iter().enumerate() {
+                let st = staged(i);
+                let new = units.is_empty() || np_u + its[i].1.len() > MAX_PAIRS || (st > 0 && (group.last() == Some(&None) || fill + st > SLOT));
+                if new {
+                    units.push((o, o));
+                    group.push(if st > 0 { ng += 1; Some(ng - 1) } else { None });
+                    (fill, np_u) = (0, 0);
+                }
+                units.last_mut().unwrap().1 = o + 1;
+                np_u += its[i].1.len();
+                fill += st;
+            }
+            let slots = if ng > 0 {
+                let mut b = p.slots.lock().unwrap();
+                if b.len() < 3 * SLOT { *b = p.be.alloc(3 * SLOT).ok().unwrap_or(Buf::new(0, 0, ())); }
+                if b.len() < 3 * SLOT { return None; }
+                Some(b.clone())
+            } else { None };
+            // Per unit: the weights' addresses, and the copies of its slot group.
+            let mut at_of = vec![0u64; 2 * its.len()];
+            let mut copies: Vec<Vec<(&[u8], usize)>> = vec![vec![]; ng];
+            for (u, &(a, b)) in units.iter().enumerate() {
+                let mut off = 0;
+                for &i in &order[a..b] {
+                    for (side, m) in sides.iter().map(|s| &s[its[i].0]).enumerate() {
+                        if m.gpu != Some(STAGED) { at_of[2 * i + side] = self.tensor(m.gpu?).ptr; continue; }
+                        let at = (group[u]? % 3) * SLOT + off;
+                        at_of[2 * i + side] = slots.as_ref()?.addr() + at as u64;
+                        copies[group[u]?].push((m.data, at));
+                        off += m.data.len().next_multiple_of(256);
+                    }
+                }
+            }
+            // Device tables: per unit its up tiles, then its down tiles [weights, first pair | pairs << 32] (pairs counted
+            // from the unit's first); per pair its token; per unit and (token, slot) the router weight and the pair in the
+            // unit (weight 0: another unit's).
+            let (mut tiles, mut xrow, mut meta) = (vec![], vec![], vec![]);  // meta: first up tile, tiles a side, first pair, pairs
+            for &(a, b) in &units {
+                let t0 = tiles.len() / 2;
+                for side in 0..2 {
+                    let mut m0 = 0;
+                    for &i in &order[a..b] {
+                        let ps = its[i].1;
+                        for at in (0..ps.len()).step_by(GEMM_BM) {
+                            tiles.extend([at_of[2 * i + side], (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
+                        }
+                        m0 += ps.len();
+                    }
+                }
+                let pn: usize = order[a..b].iter().map(|&i| its[i].1.len()).sum();
+                meta.push((t0, (tiles.len() / 2 - t0) / 2, xrow.len(), pn));
+                for &i in &order[a..b] { xrow.extend(its[i].1.iter().map(|&(t, ..)| t as i32)); }
+            }
+            let (ints, nu, np) = (2 * tiles.len(), units.len(), xrow.len());
+            if np == 0 { return None; }
+            // One weight and one row index per (token, slot), the same whatever unit the pair ran in, so the final sum
+            // adds the slots in their own order (the single call's of the grouped path, bit for bit). A slot whose
+            // expert runs on the CPU elsewhere has weight 0 and reads row 0 (an f32 sum with 0 leaves it unchanged).
+            let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
+            let mut grow = 0usize;
+            for &(a, b) in &units {
+                for &i in &order[a..b] {
+                    for &(t, j, w) in its[i].1 {
+                        (wts[t * k + j], inv[t * k + j]) = (w, grow as i32);
+                        grow += 1;
+                    }
+                }
+            }
+            if grow != np { return None; }
+            let maxp = meta.iter().map(|m| m.3).max().unwrap_or(0);
+            // The part's scratch: the tables, then the sums (zeroed), a unit's activation rows and every pair's down row.
+            let (sb, o) = sections(p, &[4 * (ints + np + 2 * nt * k), 4 * nt * nl, 4 * maxp * nf, 4 * np * nl])?;
+            let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
+            let xd = xb.as_ref().unwrap_or(&p.x);
+            let (ia, ya) = (|i: usize| sb.addr() + 4 * i as u64, |i: usize| sb.addr() + o[i] as u64);
+            p.be.put(x, xd, 0).ok()?;
+            let mut meta_b = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
+            meta_b.extend_from_slice(bytes_of(&tiles));
+            meta_b.extend_from_slice(bytes_of(&xrow));
+            meta_b.extend_from_slice(bytes_of(&wts));
+            meta_b.extend_from_slice(bytes_of(&inv));
+            p.be.htod(&meta_b, &sb, 0).ok()?;
+            // The sums start at zero, cleared on the device rather than uploaded.
+            p.be.memset(&Buf::new(sb.addr() + o[1] as u64, 4 * nt * nl, sb.clone())).ok()?;
+            let t1 = std::time::Instant::now();
+            let ((ut, ur, uc), (dt, dr, dc)) = (shape(&ups[0]), shape(&downs[0]));
+            let run = |u: usize| -> Option<()> {
+                let (t0, nn, p0, pn) = meta[u];
+                if nn == 0 { return Some(()); }
+                p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xd.addr(), uc, nt, ia(ints + p0), ya(2), nf, 0).ok()?;
+                p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
+                p.be.gemm(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), nf, pn, 0, ya(3) + 4 * (p0 * nl) as u64, nl, 0).ok()
+            };
+            match &slots {
+                None => for u in 0..nu { run(u)?; },
+                Some(sl) => {
+                    // Step s: the units of group s - 2 (whose copies the queue waits for after step s - 1), then the
+                    // copies of group s into the slot of group s - 3 (whose units were queued before them).
+                    let first_staged = group.iter().position(|g| g.is_some()).unwrap_or(nu);
+                    let steps = (0..ng + 2).try_for_each(|st| p.be.beside(&mut || {
+                        let e = || anyhow::anyhow!("relu2_stream");
+                        if st == 1 { for u in 0..first_staged { run(u).ok_or_else(e)?; } }
+                        if st >= 2 { run(first_staged + st - 2).ok_or_else(e)?; }
+                        if st < ng { for &(d, off) in &copies[st] { p.be.htod(d, sl, off)?; } }
+                        Ok(())
+                    }));
+                    // Joined also when a step failed,
+                    // so no copy is left running into the slots.
+                    p.be.beside_join().ok()?;
+                    steps.ok()?;
+                }
+            }
+            // One combine of all units in slot order: the sums do not depend on how the units split the experts.
+            p.be.moe_combine_seq(ya(1), ya(3), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
+            let t2 = std::time::Instant::now();
+            trip();
+            let y = p.be.get(&sb, o[1] / 4, nt * nl).ok()?;
+            let t3 = std::time::Instant::now();
+            RELU2_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            RELU2_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            Some(y)
+        }
         /// A device copy of `v` on the first GPU. Up to `SMALL_MAX` bytes it is a slice of a shared 4 MiB chunk (256 B
         /// aligned), because a HIP allocation rounds up to 2 MiB and NemoChonk's ~480 per-layer vectors would otherwise
         /// take ~870 MiB for 84 MiB of data. Larger vectors get their own allocation.
@@ -2594,6 +2752,10 @@ pub fn swiglu_chunk(gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usi
 /// `Dev::relu2_chunk` on the open GPU path (None without one).
 pub fn relu2_chunk(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().relu2_chunk(ups, downs, pairs, x, k, lim))
+}
+/// `Dev::relu2_stream` on the open GPU path (None without one).
+pub fn relu2_stream(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| d.lock().unwrap().relu2_stream(ups, downs, pairs, x, k, lim))
 }
 pub fn situ_experts(gus: &[Mat], downs: &[Mat], gs: &[f32], x: &[f32], beta: f32, lb: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().situ_experts(gus, downs, gs, x, beta, lb))
