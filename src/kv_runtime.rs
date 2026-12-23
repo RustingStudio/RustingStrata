@@ -88,7 +88,7 @@ impl KvRuntime {
                 "cell {cell} is past the context ({} pages x {} cells/page = {} cells): the ubatch cannot be prepared",
                 self.stream.n_pages(), self.stream.page_size, bound);
         }
-        let (victims, reloades) = self.stream.prepare(written);
+        let (victims, reloades) = self.stream.prepare(written)?;
         let stream_pages = self.bus.stream_pages(&self.stream, attended)?;
         let jobs = self.bus.assign_ring(&stream_pages)?;
         let streamed = !jobs.is_empty();
@@ -187,7 +187,7 @@ impl KvRuntime {
         } else {
             self.prev_attended.borrow_mut().clear();
         }
-        let (v2, r2) = self.stream.prepare(written);
+        let (v2, r2) = self.stream.prepare(written)?;
         victims.extend(v2);
         reloades.extend(r2);
         Ok((victims, reloades))
@@ -269,6 +269,9 @@ impl KvRuntime {
     pub fn clear(&mut self) {
         self.stream.clear();
         self.bus.clear();
-        self.copier.clear_prefetch();
+        self.copier.clear();
+        self.prev_attended.borrow_mut().clear();
+        self.last_jobs.set(0);
+        self.last_promotes = 0;
     }
 }

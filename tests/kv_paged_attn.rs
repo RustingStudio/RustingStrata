@@ -373,7 +373,10 @@ fn attn_prefill_m_paged_qsa_scale_matches_contiguous() {
 #[test]
 fn qsa_score_select_is_deterministic() {
     let _gpu = common::gpu_lock();
-    let vk = common::paged_backend_new().unwrap();
+    let vk = match common::paged_backend_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no paged backend device: {e:#}"); return; }
+    };
     let g: &dyn Backend = &*vk;
 
     let (t, nbs, top, sst, mw) = (64usize, 256usize, 2usize, 1 + 8 + 4, 9usize);
@@ -405,7 +408,10 @@ fn qsa_score_select_is_deterministic() {
 #[test]
 fn qsa_indexer_kernels_are_deterministic() {
     let _gpu = common::gpu_lock();
-    let vk = common::paged_backend_new().unwrap();
+    let vk = match common::paged_backend_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no paged backend device: {e:#}"); return; }
+    };
     let g: &dyn Backend = &*vk;
 
     // The GEMM link: t rows of ne hidden values through a [ne, out] weight, twice.

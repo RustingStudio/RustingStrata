@@ -125,10 +125,12 @@ pub fn paged_backend_new() -> anyhow::Result<Box<dyn Backend>> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
-        rusting_strata::hip::Gpu::new(0).map(|g| Box::new(g) as Box<dyn Backend>)
-    } else {
-        vk_new().map(|v| Box::new(v) as Box<dyn Backend>)
+        match rusting_strata::hip::Gpu::new(0) {
+            Ok(g) => return Ok(Box::new(g)),
+            Err(e) => eprintln!("SKIP: hip unavailable for the paged backend ({e:#}); trying Vulkan"),
+        }
     }
+    vk_new().map(|v| Box::new(v) as Box<dyn Backend>)
 }
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.

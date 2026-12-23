@@ -668,3 +668,50 @@ fn mixed_kv_reload_across_page_boundary() {
         rt.release(0);
     }
 }
+
+/// A ubatch whose written cells span more pages than the resident cap holds cannot keep every written page
+/// resident (the paged store resolves each written cell through the pool table): it must fail up front without
+/// mutating placement state, not silently leave a written page non-resident and later read stale rows.
+#[test]
+fn place_errors_when_written_pages_exceed_the_cap() {
+    let _gpu = common::gpu_lock();
+    let be = match q8_paged_backend() {
+        Ok(b) => b,
+        Err(e) => { eprintln!("SKIP: no paged backend device: {e:#}"); return; }
+    };
+    let g: &dyn Backend = &*be;
+    let (n_layers, n_slots, n_ring, page_size, n_pages, hd) = (1usize, 1usize, 2usize, 4usize, 2usize, 64usize);
+    let k_row = hd + hd / 16;
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, k_row, n_pages, 2 * k_row).unwrap();
+    let written: Vec<usize> = (0..2 * page_size).collect();   // spans both pages
+    let err = rt.place(&written, false).unwrap_err();
+    assert!(err.to_string().contains("written cells span 2 pages"), "unexpected error: {err:#}");
+    assert_eq!(rt.stream.resident_count(), 0, "a rejected ubatch must not place or evict pages");
+}
+
+/// Clearing the runtime for a new conversation drops the previous conversation's queued copy jobs and attended
+/// cells, so `stream_copies` cannot execute stale copies and the next decode `place` cannot promote old cells.
+#[test]
+fn clear_drops_stale_jobs_and_prev_attended() {
+    let _gpu = common::gpu_lock();
+    let be = match q8_paged_backend() {
+        Ok(b) => b,
+        Err(e) => { eprintln!("SKIP: no paged backend device: {e:#}"); return; }
+    };
+    let g: &dyn Backend = &*be;
+    let (n_layers, n_slots, n_ring, page_size, n_pages, hd) = (1usize, 2usize, 2usize, 4usize, 2usize, 64usize);
+    let k_row = hd + hd / 16;
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, k_row, n_pages, 2 * k_row).unwrap();
+    let written: Vec<usize> = (0..page_size).collect();
+    let attended: Vec<usize> = (0..2 * page_size).collect();
+    let (_, _, streamed) = rt.prepare(&written, &attended).unwrap();
+    assert!(streamed, "page 1 streams: the test queues a stale copy job");
+    assert_eq!(rt.copier.pending(), 1);
+    *rt.prev_attended.borrow_mut() = attended;
+    rt.clear();
+    assert_eq!(rt.copier.pending(), 0, "clear drops the queued copy job");
+    assert!(rt.prev_attended.borrow().is_empty(), "clear drops stale attended cells");
+    assert_eq!(rt.last_jobs.get(), 0);
+    rt.stream_copies(g).unwrap();
+    assert_eq!(rt.copier.pending(), 0);
+}
