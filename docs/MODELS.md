@@ -364,6 +364,10 @@ rustingstrata score --backend vulkan --model NemoChonk-Nano-95B-A7B-Preview-MXFP
 STRATA_DS_GPU=0 rustingstrata score --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
 ```
 
+`perplexity` scores NemoChonk on the tokens `llama-perplexity` scores: BOS in front of the text and in place of each
+chunk's first token. `llama-perplexity --kl-divergence --kl-divergence-base FILE` reads its `--kld-base` file and
+compares llama.cpp's logits with this engine's over whole distributions.
+
 `score` on 48 teacher-forced tokens after a 1024-token prompt gives the CPU's top token 48 times out of 48 with the
 prompt-chunk path (47 of 48 with the CPU path for the recurrent layers and attention); the mean gap of the top token's
 log-probability to the CPU is 0.033 against 0.028. `STRATA_NEMO_CPUMIN` moves a few experts' arithmetic from the
