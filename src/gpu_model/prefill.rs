@@ -368,8 +368,12 @@ impl GpuModel<'_> {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
-                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
-                if let Some(prompt) = prompt { self.checkpoint_due(prompt)?; }
+                if i > 0 {
+                    let cur = self.cur; between(self)?; self.use_slot(cur);
+                    // A chunk boundary, not the start of the call: the state there is the one the prompt resumed
+                    // from or the one the end of the history saves.
+                    if let Some(prompt) = prompt { self.checkpoint_due(prompt)?; }
+                }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
                 crate::term::prefilled(ch.len());
