@@ -184,11 +184,13 @@ enum Want { None, Last, All }
 /// Share one upload and readback across projections with the same input.
 /// On a partially offloaded layer keep CPU matrices batched and split only
 /// the resident matrices into decode-sized launches during verification.
+/// Up to four rows take the decode kernels either way, so a decode step shares its round trip too.
 fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> [Vec<f32>; N] {
     use crate::deepseek::mat::dev;
-    if verify && ms.iter().all(|m| !m.host_only())
+    let decode = verify || nt <= 4;
+    if ms.iter().all(|m| !m.host_only())
         && let Some(device) = dev::get()
-        && let Some(mut buf) = device.lock().unwrap().rows_sets(&ms.map(|m| (m, 0)), x, nt, true)
+        && let Some(mut buf) = device.lock().unwrap().rows_sets(&ms.map(|m| (m, 0)), x, nt, decode)
     {
         let mut out = std::array::from_fn(|_| Vec::new());
         for i in (1..N).rev() {
@@ -207,6 +209,20 @@ fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> 
     })
 }
 
+/// down (silu(gate x) * up x): on the device in one round trip when it holds all three matrices.
+fn ffn(gate: Mat, up: Mat, down: Mat, x: &[f32], nt: usize, verify: bool) -> Vec<f32> {
+    if [gate, up, down].iter().all(|m| !m.host_only())
+        && let Some(device) = crate::deepseek::mat::dev::get()
+        && let Some(y) = device.lock().unwrap().swiglu_dense(&gate, &up, &down, x, nt, verify)
+    {
+        return y;
+    }
+    let [mut g, u] = project([gate, up], x, nt, verify);
+    g.par_iter_mut().zip(&u).for_each(|(g, u)| *g = silu(*g) * u);
+    let [y] = project([down], &g, nt, verify);
+    y
+}
+
 /// Query heads one attention task takes: a whole K/V group, which reads each key once for all its heads, or a part of
 /// it when the step has fewer groups than the pool has threads (one token of a two-K/V-head model has two).
 fn heads_per_task(rep: usize, groups: usize, threads: usize) -> usize {
@@ -214,9 +230,18 @@ fn heads_per_task(rep: usize, groups: usize, threads: usize) -> usize {
     (1..=want).rev().find(|w| rep % w == 0).unwrap_or(1)
 }
 
+/// Prompt tokens a forward pass takes.
+fn prompt_chunk() -> usize {
+    std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1)
+}
+
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
+        if let Some(d) = crate::deepseek::mat::dev::get() {
+            d.lock().unwrap().reserve_scratch(4 * prompt_chunk() * 2 * (cfg.n_embd + cfg.n_ff) + 64);
+        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}")).with_context(|| format!("blk.{il}.{n}"));
@@ -424,9 +449,7 @@ impl<'a> MuseModel<'a> {
             // pre-FFN norm
             let mut fnrm = vec![0f32; nt * n];
             fnrm.par_chunks_mut(n).zip(an.par_chunks(n)).for_each(|(o, xi)| rms_norm_w(xi, &l.ffn_norm, eps, o));
-            let [mut fg, fu] = project([l.ffn_gate, l.ffn_up], &fnrm, nt, verify);
-            for (g, u) in fg.iter_mut().zip(&fu) { *g = silu(*g) * *u; }
-            let [fd] = project([l.ffn_down], &fg, nt, verify);
+            let fd = ffn(l.ffn_gate, l.ffn_up, l.ffn_down, &fnrm, nt, verify);
             // post-FFN norm, then residual
             let mut xn = vec![0f32; nt * n];
             for t in 0..nt {
@@ -487,8 +510,7 @@ impl<'a> MuseModel<'a> {
     /// consume captured features without holding the whole prompt in memory.
     pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
         let Some((last, head)) = seq.split_last() else { return Vec::new() };
-        let chunk: usize = std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
-            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
+        let chunk = prompt_chunk();
         for c in head.chunks(chunk) {
             self.forward_seq(c, Want::None);
             crate::term::prefilled(c.len());
