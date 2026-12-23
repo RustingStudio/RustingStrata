@@ -1,7 +1,7 @@
 //! Named tensor views over the mmapped GGUF, page cache advice for them, and a reference parallel matvec.
 
 use crate::config::ModelConfig;
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, PleRows};
 use crate::quant::{GgmlType, dequant_row};
 use anyhow::Context;
 use rayon::prelude::*;
@@ -649,19 +649,19 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 /// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
 /// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
-/// does not fit in RAM (when it fits, the preload keeps the table in the page cache). `--ple-rows` sets the variable.
+/// does not fit in RAM (when it fits, the preload keeps the table in the page cache). `--ple-rows` decides instead of it.
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
 
 impl DirectRows {
-    /// For the table at byte `at` of `path`, `row` bytes a row.
+    /// For the table at byte `at` of `path`, `row` bytes a row. `rows`: the model's `--ple-rows`.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    pub fn open(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
-        let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
-            Some("0") => false,
-            Some(_) => true,
-            None => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
+    pub fn open(path: &std::path::Path, at: u64, row: usize, rows: Option<PleRows>) -> Option<DirectRows> {
+        let on = match (rows, std::env::var("STRATA_DIRECT_ROWS").ok().as_deref()) {
+            (Some(PleRows::Ram), _) | (None, Some("0")) => false,
+            (Some(PleRows::Disk), _) | (None, Some(_)) => true,
+            (Some(PleRows::Auto), _) | (None, None) => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
                 .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
         };
         if !on { return None; }
@@ -737,12 +737,10 @@ fn direct_rows_read_what_the_file_holds() {
     let path = std::env::temp_dir().join(format!("strata-direct-{}", std::process::id()));
     let bytes: Vec<u8> = (0..19_017u32).map(|i| (i * 7 % 251) as u8).collect();
     std::fs::write(&path, &bytes).unwrap();
-    // SAFETY: tests that read this variable run in no other thread of this binary.
-    unsafe { std::env::set_var("STRATA_DIRECT_ROWS", "1") };
     // A table at an odd offset with rows that cross pages; the last row ends 4 bytes before EOF.
     let (at, row) = (13u64, 1000usize);
-    let d = DirectRows::open(&path, at, row);
-    unsafe { std::env::remove_var("STRATA_DIRECT_ROWS") };
+    assert!(DirectRows::open(&path, at, row, Some(PleRows::Ram)).is_none());
+    let d = DirectRows::open(&path, at, row, Some(PleRows::Disk));
     // tmpfs has no O_DIRECT before Linux 6.6; then there is nothing to check.
     if let Some(d) = d {
         let mut buf = Vec::new();

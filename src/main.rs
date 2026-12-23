@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::{GpuModel, rpc::Remote}};
-use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
+use rusting_strata::{config::ModelConfig, gguf::{Gguf, PleRows}, hf, ops, ops::{Sampler, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::json;
@@ -216,10 +216,10 @@ struct Engine {
     ple: Option<PathBuf>,
     /// Where the rows of the n-gram table (Qwen4's last shard, Qwen3.8 Flash-Next's `--ple`) are read from. `ram`: the
     /// table is read into the page cache in the background at load (when the model and the table fit in RAM with 4 GB
-    /// to spare) and rows come from there (`STRATA_DIRECT_ROWS=0`, `STRATA_PRELOAD_PLE=1`). `disk`: every row is read
-    /// from the drive with O_DIRECT, so the table takes no RAM and leaves it to other programs, for slower decoding
-    /// (`STRATA_DIRECT_ROWS=1`; Linux only, elsewhere rows go through the page cache). `auto`: the page cache keeps what
-    /// fits (O_DIRECT on ZFS when the model does not fit in RAM). Without the flag those two variables decide.
+    /// to spare) and rows come from there. `disk`: every row is read from the drive with O_DIRECT, so the table takes no
+    /// RAM and leaves it to other programs, for slower decoding (Linux only, elsewhere rows go through the page cache).
+    /// `auto`: the page cache keeps what fits (O_DIRECT on ZFS when the model does not fit in RAM). Without the flag
+    /// `STRATA_DIRECT_ROWS` and `STRATA_PRELOAD_PLE` decide.
     #[arg(long, value_name = "auto|ram|disk", value_parser = ["auto", "ram", "disk"])]
     ple_rows: Option<String>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
@@ -388,23 +388,6 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     Ok(())
 }
 
-/// The variables a `--ple-rows` mode stands for: `STRATA_DIRECT_ROWS` (read when the n-gram table opens) and
-/// `STRATA_PRELOAD_PLE` (read by `Gguf::open`). `None` removes one: `auto` is the default of both.
-fn ple_rows_env(mode: &str) -> [(&'static str, Option<&'static str>); 2] {
-    match mode {
-        "ram" => [("STRATA_DIRECT_ROWS", Some("0")), ("STRATA_PRELOAD_PLE", Some("1"))],
-        "disk" => [("STRATA_DIRECT_ROWS", Some("1")), ("STRATA_PRELOAD_PLE", None)],
-        _ => [("STRATA_DIRECT_ROWS", None), ("STRATA_PRELOAD_PLE", None)],
-    }
-}
-
-/// Publish a `--ple-rows` mode. At the start of a command or between loads, as `set_kv_env`.
-fn set_ple_rows_env(mode: &str) {
-    for (k, v) in ple_rows_env(mode) {
-        match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } }
-    }
-}
-
 /// Flags of the other commands that `calibrate` hands to every measurement, so it tunes the run that is used later.
 #[derive(clap::Args, Clone, Debug, Default)]
 struct CalibSetup {
@@ -453,14 +436,14 @@ struct CalibSetup {
 }
 
 impl CalibSetup {
-    /// The flags as `bench` takes them. `--ple` and `--ple-rows` are not here: the measurements inherit `STRATA_PLE`
-    /// and the variables `--ple-rows` sets.
+    /// The flags as `bench` takes them. `--ple` is not here: the measurements inherit `STRATA_PLE`.
     fn args(&self) -> Vec<String> {
         let mut a = vec![];
         let mut val = |flag: &str, v: Option<String>| if let Some(v) = v { a.extend([flag.to_string(), v]); };
         val("--k", self.k.clone());
         val("--v", self.v.clone());
         val("--kv-host", self.kv_host.clone());
+        val("--ple-rows", self.ple_rows.clone());
         val("--threads", self.threads.map(|n| n.to_string()));
         val("--cache-ram", self.cache_ram.map(|n| n.to_string()));
         val("--ram-margin", self.ram_margin.map(|n| n.to_string()));
@@ -755,7 +738,7 @@ impl Engine {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
-            defer_preload,
+            defer_preload, ple_rows: self.ple_rows(),
         })?;
         if kazet::is(&g) {
             self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
@@ -979,7 +962,7 @@ impl Engine {
             e.graph = v["status_graph"].as_bool().context("status_graph must be true or false")?;
         }
         if !v["ple_rows"].is_null() {
-            // As `--ple-rows`; "" goes back to what the server started with: the `--router` section's, else the flag, else the environment.
+            // As `--ple-rows`; "" is the server's own, which `serve` puts back for it.
             let r = v["ple_rows"].as_str().filter(|r| ["", "auto", "ram", "disk"].contains(r))
                 .context("ple_rows must be auto, ram, disk or \"\" (the server's own)")?;
             e.ple_rows = (!r.is_empty()).then(|| r.to_string());
@@ -1296,6 +1279,9 @@ impl Engine {
         }
     }
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
+    fn ple_rows(&self) -> Option<PleRows> {
+        self.ple_rows.as_deref().map(|r| match r { "ram" => PleRows::Ram, "disk" => PleRows::Disk, _ => PleRows::Auto })
+    }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -1310,7 +1296,7 @@ impl Engine {
             v: self.v.clone(),
             kv_host: self.kv_host.clone(),
             ple: None, // `serve` sets `STRATA_PLE` before calibrating; `CalibSetup::args` does not emit `--ple`
-            ple_rows: None, // likewise the variables of `--ple-rows`
+            ple_rows: self.ple_rows.clone(),
             threads: self.threads,
             cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
             ram_margin: (self.ram_margin != 512).then_some(self.ram_margin),
@@ -2829,11 +2815,6 @@ fn start() -> anyhow::Result<()> {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var("STRATA_PLE", p) };
     }
-    // `--ple-rows`: read when the n-gram table opens, as `--ple` above; `serve` sets it again for each load.
-    if let Some((_, sm)) = m.subcommand()
-        && let Some(r) = [Some(sm), sm.subcommand().map(|x| x.1)].into_iter().flatten().find_map(|a| a.try_get_one::<String>("ple_rows").ok().flatten()) {
-        set_ple_rows_env(r);
-    }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
         let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
@@ -4050,8 +4031,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
             // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
             let ple0 = std::env::var_os("STRATA_PLE");
-            // Likewise the user's STRATA_DIRECT_ROWS and STRATA_PRELOAD_PLE (or `--ple-rows`): a load with no `--ple-rows` takes them back.
-            let rows0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DIRECT_ROWS", "STRATA_PRELOAD_PLE"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
             let threads0 = engine.threads;
             // `--router`: `--ctx` as given on the command line or above the first section.
@@ -4096,6 +4075,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     prep = engine.with(&o).and_then(|next_e| {
                         engine = next_e;
                         if o["threads"] == 0 { engine.threads = threads0; }
+                        // Its --router section's, else the server's.
+                        if o["ple_rows"] == "" { engine.ple_rows = target.route(&s.routed).map_or(&s.base, |r| &r.engine).ple_rows.clone(); }
                         // The models outside the main engine read their limit here (`ctx_limit`).
                         if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
                         if !o["device"].is_null() {
@@ -4113,13 +4094,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     match engine.ple_for(p).map(Path::as_os_str).or(ple0.as_deref()) {
                         Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
                         None => unsafe { std::env::remove_var("STRATA_PLE") },
-                    }
-                    // Where its rows are read: this load's `--ple-rows` (the page's, else its --router section's, else the
-                    // command line's), else the variables the server started with.
-                    let own = target.route(&s.routed).and_then(|r| r.engine.ple_rows.as_deref());
-                    match engine.ple_rows.as_deref().or(own) {
-                        Some(r) => set_ple_rows_env(r),
-                        None => for (k, v) in &rows0 { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } },
                     }
                 }
                 // The page's calibrate button: measure with no model loaded, then load with the measured chunk and MTP
@@ -7978,16 +7952,13 @@ mod flag_tests {
     }
 
     #[test]
-    fn ple_rows_modes_set_the_table_readers_variables() {
-        // `DirectRows::open` maps on "0" and reads with O_DIRECT on any other value; the preload runs on a value other than "" and "0".
-        assert_eq!(super::ple_rows_env("ram"), [("STRATA_DIRECT_ROWS", Some("0")), ("STRATA_PRELOAD_PLE", Some("1"))]);
-        assert_eq!(super::ple_rows_env("disk"), [("STRATA_DIRECT_ROWS", Some("1")), ("STRATA_PRELOAD_PLE", None)]);
-        assert_eq!(super::ple_rows_env("auto"), [("STRATA_DIRECT_ROWS", None), ("STRATA_PRELOAD_PLE", None)]);
+    fn ple_rows_takes_its_three_modes() {
+        use super::PleRows;
         #[derive(clap::Parser)]
         struct T { #[command(flatten)] e: super::Engine }
-        assert_eq!(<T as clap::Parser>::parse_from(["t"]).e.ple_rows, None, "no flag: the environment decides");
-        for m in ["auto", "ram", "disk"] {
-            assert_eq!(<T as clap::Parser>::try_parse_from(["t", "--ple-rows", m]).unwrap().e.ple_rows.as_deref(), Some(m));
+        assert_eq!(<T as clap::Parser>::parse_from(["t"]).e.ple_rows(), None, "no flag: the environment decides");
+        for (m, rows) in [("auto", PleRows::Auto), ("ram", PleRows::Ram), ("disk", PleRows::Disk)] {
+            assert_eq!(<T as clap::Parser>::try_parse_from(["t", "--ple-rows", m]).unwrap().e.ple_rows(), Some(rows));
         }
         assert!(<T as clap::Parser>::try_parse_from(["t", "--ple-rows", "ssd"]).is_err());
     }
@@ -7999,7 +7970,7 @@ mod flag_tests {
         let e = <T as clap::Parser>::parse_from(["t", "--ple-rows", "ram"]).e;
         assert_eq!(e.with(&serde_json::json!({})).unwrap().ple_rows.as_deref(), Some("ram"), "absent keeps the flag's");
         assert_eq!(e.with(&serde_json::json!({"ple_rows": "disk"})).unwrap().ple_rows.as_deref(), Some("disk"));
-        assert_eq!(e.with(&serde_json::json!({"ple_rows": ""})).unwrap().ple_rows, None, "\"\" takes the server's own back");
+        assert_eq!(e.with(&serde_json::json!({"ple_rows": ""})).unwrap().ple_rows, None, "`serve` puts the server's own back");
         for bad in [serde_json::json!({"ple_rows": "ssd"}), serde_json::json!({"ple_rows": true})] { assert!(e.with(&bad).is_err(), "{bad}"); }
     }
 
@@ -8491,9 +8462,8 @@ mod calibrate_cli_tests {
         let Some(Cmd::Calibrate { kv, setup, .. }) = cli.cmd else { panic!("wrong command") };
         assert_eq!(kv, "turbo4-3");
         assert_eq!(setup.ple, Some(PathBuf::from("t.gguf")));
-        assert_eq!(setup.ple_rows.as_deref(), Some("disk"), "the measurements inherit its variables, so `args` leaves it out");
         let args = setup.args();
-        assert_eq!(args, ["--k", "q8", "--v", "f16", "--threads", "6", "--cache-ram", "0", "--host-share", "4", "--arena"]);
+        assert_eq!(args, ["--k", "q8", "--v", "f16", "--ple-rows", "disk", "--threads", "6", "--cache-ram", "0", "--host-share", "4", "--arena"]);
         // `bench` must take every one of them, with the flags calibrate always passes.
         let bench = ["rustingstrata", "bench", "--model", "m.gguf", "--kv", "turbo4-3"].into_iter().chain(args.iter().map(String::as_str));
         assert!(matches!(Cli::try_parse_from(bench).unwrap().cmd, Some(Cmd::Bench { .. })));
@@ -8506,7 +8476,7 @@ mod calibrate_cli_tests {
     fn serve_calibrate_forwards_kv_setup_and_aux_flag() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
-            "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--kv-host", "3",
+            "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--kv-host", "3", "--ple-rows", "disk",
             "--threads", "6", "--cache-ram", "0", "--ram-margin", "1024", "--max-ram", "8192",
             "--cpu-frac", "0.5", "--host-share", "4", "--arena", "--pin", "--prefill-cpu",
             "--backend", "vulkan", "--device", "1,0", "--split", "30,70", "--vram-margin", "0:512,1:256",
@@ -8522,7 +8492,7 @@ mod calibrate_cli_tests {
         assert_eq!(s.vram_margin, vec!["256", "512"]);
         assert_eq!(s.aux, Some(("--mtp-model", PathBuf::from("head.gguf"))));
         assert_eq!(s.extra, [
-            "--k", "q8", "--v", "f16", "--kv-host", "3", "--threads", "6", "--cache-ram", "0",
+            "--k", "q8", "--v", "f16", "--kv-host", "3", "--ple-rows", "disk", "--threads", "6", "--cache-ram", "0",
             "--ram-margin", "1024", "--max-ram", "8192", "--cpu-frac", "0.5", "--host-share", "4",
             "--arena", "--pin", "--prefill-cpu",
         ]);
@@ -8536,6 +8506,7 @@ mod calibrate_cli_tests {
         assert_eq!(bench.k.as_deref(), Some("q8"));
         assert_eq!(bench.v.as_deref(), Some("f16"));
         assert_eq!(bench.kv_host.as_deref(), Some("3"));
+        assert_eq!(bench.ple_rows.as_deref(), Some("disk"));
         assert_eq!(bench.threads, Some(6));
         assert_eq!(bench.cache_ram, 0);
         assert_eq!(bench.ram_margin, 1024);

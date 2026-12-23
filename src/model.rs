@@ -565,7 +565,7 @@ impl<'a> Model<'a> {
             }
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
-                crate::weights::DirectRows::open(f, at, t.row_bytes())
+                crate::weights::DirectRows::open(f, at, t.row_bytes(), g.moe.ple_rows)
             });
             let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
