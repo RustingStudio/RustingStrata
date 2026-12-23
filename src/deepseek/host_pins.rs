@@ -114,6 +114,11 @@ impl Drop for HostPins<'_> {
     }
 }
 
+/// Whether the first GPU copies `data` straight from its pages. False while the device is closed; never opens it.
+pub fn is_registered(data: &[u8]) -> bool {
+    dev::lock_as_is().parts.first().is_some_and(|p| p.be.host_is_pinned(data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

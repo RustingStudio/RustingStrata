@@ -4,6 +4,7 @@
 //! With `MTP` on, the file's MTP block drafts one token a decode step and the trunk checks it with the step's own
 //! token (`draft`, `verify`).
 use super::GigaChat4Config;
+use crate::deepseek::host_pins::HostPins;
 use crate::deepseek::mat::{Mat, swiglu_chunk, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use crate::deepseek::ops::{Rope, rms_norm, rms_norm_w, swiglu_clamp};
 use crate::gguf::Gguf;
@@ -143,6 +144,8 @@ pub struct GigaChat4Model<'a> {
     pub drafts: (usize, usize),
     pub toks: Vec<u32>,
     pub trace: bool,
+    /// The experts' pages registered with the GPU (`STRATA_DS_PIN`), released when the model goes.
+    pins: HostPins<'a>,
 }
 
 /// SwiGLU, clamped like ggml `swiglu_oai`-free `swiglu_clamp` when `limit` > 0.
@@ -276,20 +279,20 @@ impl<'a> GigaChat4Model<'a> {
             cfg,
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            pins: HostPins::default(),
         };
         // STRATA_DS_PIN=1: page-lock the routed experts in the mapped file, so a prompt's staged copies are DMAs from
         // there instead of a CPU copy into the pinned ring first.
         if std::env::var("STRATA_DS_PIN").is_ok_and(|v| v == "1") {
             let t0 = std::time::Instant::now();
-            let (mut gb, mut ok) = (0.0, 0usize);
-            for l in &m.layers {
-                if let Ffn::Moe { gexps, uexps, dexps, .. } = &l.ffn {
-                    for x in [gexps, uexps, dexps] {
-                        if crate::deepseek::mat::pin_host(x.data) { gb += x.data.len() as f64 / 1e9; ok += 1; }
-                    }
-                }
-            }
-            crate::say!("gigachat4: pinned {gb:.2} GB of experts ({ok} tensors) in {:.1} s", t0.elapsed().as_secs_f64());
+            let experts: Vec<&'a [u8]> = m.layers.iter().filter_map(|l| match &l.ffn {
+                Ffn::Moe { gexps, uexps, dexps, .. } => Some([gexps.data, uexps.data, dexps.data]),
+                _ => None,
+            }).flatten().collect();
+            let (pins, r) = HostPins::register(&experts);
+            if let Err(e) = r { crate::say!("warning: gigachat4: registering the experts' pages stopped ({e:#}); the rest are copied through the ring"); }
+            crate::say!("gigachat4: pinned {:.2} GB of experts in {:.1} s", pins.bytes() as f64 / 1e9, t0.elapsed().as_secs_f64());
+            m.pins = pins;
         }
         m.reset();
         Ok(m)
