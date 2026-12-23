@@ -1184,9 +1184,10 @@ impl GpuModel<'_> {
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
-                            g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
+                            // K and V may have types of their own (`--k`, `--v`), so rows of different sizes.
+                            let rows = (self.pos + t) * kv;
+                            g.dtod(&kc[self.cur], 0, sk, 0, (g.kv_words(rows, hd) * 2).min(sk.len()))?;
+                            g.dtod(&vc[self.cur], 0, sv, 0, (g.kv_words_v(rows, hd) * 2).min(sv.len()))?;
                             (sk.addr(), sv.addr())
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
