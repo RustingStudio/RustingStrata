@@ -9430,8 +9430,8 @@ DEF_FA(64) DEF_FA(128) DEF_FA(256)
 #define DEF_FA_PAGED(HD) \
     extern "C" __global__ void __launch_bounds__(128) attn_prefill_paged_##HD(const float* q, const u16* kc, const u16* vc, \
             const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw, \
-            const float* sink, int win, const u16* ring_k, const u16* ring_v, const int* page_table, int page_size) { \
-        attn_prefill_t<HD, true>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ring_k, ring_v, page_table, page_size); \
+            const float* sink, int win, int ts, const u16* ring_k, const u16* ring_v, const int* page_table, int page_size) { \
+        attn_prefill_t<HD, true>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ts, ring_k, ring_v, page_table, page_size); \
     }
 DEF_FA_PAGED(64) DEF_FA_PAGED(128) DEF_FA_PAGED(256)
 

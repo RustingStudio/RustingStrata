@@ -3031,9 +3031,10 @@ impl Backend for Gpu {
         // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
         let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
         let smem = attn_prefill_smem_bk(hd, bk) as u32;
+        let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
         launch!(self, &format!("attn_prefill_paged_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
             q, pool_k, pool_v, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32,
-            ring_k, ring_v, page_table, page_size as i32);
+            ts, ring_k, ring_v, page_table, page_size as i32);
         Ok(())
     }
 

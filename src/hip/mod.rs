@@ -1546,9 +1546,10 @@ impl Backend for Gpu {
     fn copy_beside_overlaps(&self) -> bool { *STAGE_EARLY }
 
     /// `STRATA_STAGE_EARLY`: the copies of `f` on `copyq`, after the kernels queued so far and beside those queued
-    /// after, until `copy_join`. Unset: `f` as is, on the kernels' stream.
+    /// after, until `copy_join`. Unset: the dedicated early-staging queue is free, so the paged KV stream-ins ride
+    /// the side stream through `beside` (and `copy_join` waits on it with `beside_join`).
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if !*STAGE_EARLY { return f() }
+        if !*STAGE_EARLY { return self.beside(f); }
         let start = self.mark(self.stream)?;
         self.wait_mark(self.copyq, start)?;
         self.copy_independent(f)
@@ -1556,7 +1557,7 @@ impl Backend for Gpu {
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
-        if !*STAGE_EARLY { return f() }
+        if !*STAGE_EARLY { return self.beside(f); }
         self.use_dev();
         let prev = self.copying.swap(true, Relaxed);
         let r = f();
@@ -1567,6 +1568,7 @@ impl Backend for Gpu {
     }
 
     fn copy_join(&self) -> anyhow::Result<()> {
+        if !*STAGE_EARLY { return self.beside_join(); }
         if !self.copy_pending.swap(false, std::sync::atomic::Ordering::Relaxed) { return Ok(()) }
         self.use_dev();
         self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, self.copy_ev.ev, 0) }, "hipStreamWaitEvent(copy)")
@@ -1592,20 +1594,6 @@ impl Backend for Gpu {
         let m = self.mark(self.side)?;
         self.wait_mark(self.stream, m)
     }
-    /// The host copies of `f` on the copy queue beside the compute launches: `beside`'s shape — the side queue waits
-    /// for the main queue as it stands, the copies queue there, and the main queue proceeds (the lag-one wait hides
-    /// this step's copies behind the next step's kernels until a `copy_wait`). The paged stream-ins ride this: their
-    /// SDMA transfers overlap the compute queue, and the ping-pong ring banks keep a layer's attention reading a bank
-    /// no later layer's copy touches before it has run.
-    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { self.beside(f) }
-    /// As `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
-    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { self.beside(f) }
-    /// Ops queued after this see every `copy_beside` so far, without the CPU waiting: the main queue waits on the
-    /// side queue's current mark (a GPU-side event wait — `beside_join`). The paged `layer_table` calls this after
-    /// its stream-in: the layer's attention reads the landed pages when it runs, and the host proceeds to the next
-    /// layer's dispatches meanwhile.
-    fn copy_wait(&self) -> anyhow::Result<()> { self.beside_join() }
-    fn copy_join(&self) -> anyhow::Result<()> { self.beside_join() }
 
     /// Recorded with `hipStreamBeginCapture`: the same launches, replayed by the driver with no host work.
     /// HIP refuses an allocation on a capturing stream ("operation not permitted when stream is capturing"), where
@@ -2277,7 +2265,7 @@ impl Backend for Gpu {
         anyhow::ensure!(smem as usize + stat <= self.max_smem, "attn_prefill_paged_{hd}: {smem} B dynamic + {stat} B static shared memory, {} allowed", self.max_smem);
         launch!(self, &format!("attn_prefill_paged_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
                 q, pool_k, pool_v, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32,
-                ring_k, ring_v, page_table, page_size as i32);
+                0i32, ring_k, ring_v, page_table, page_size as i32);  // no tile skip on HIP
         Ok(())
     }
 

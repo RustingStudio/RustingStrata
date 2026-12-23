@@ -385,13 +385,13 @@ fn qsa_score_select_is_deterministic() {
     let scoreb = g.zeros::<f32>(t * nbs).unwrap();
     let maskb = g.zeros::<u32>(t * mw).unwrap();
 
-    g.qsa_select(qb.addr(), poolb.addr(), scoreb.addr(), 0, maskb.addr(), step.addr(), 0, t, nbs, top, sst, mw, 0).unwrap();
+    g.qsa_select(qb.addr(), poolb.addr(), scoreb.addr(), 0, maskb.addr(), step.addr(), 0, t, nbs, top, sst, mw, 0, false).unwrap();
     g.sync().unwrap();
     let (score1, mask1) = (down::<f32>(g, &scoreb), down::<u32>(g, &maskb));
 
     g.put(&vec![0.0f32; t * nbs], &scoreb, 0).unwrap();
     g.put(&vec![0u32; t * mw], &maskb, 0).unwrap();
-    g.qsa_select(qb.addr(), poolb.addr(), scoreb.addr(), 0, maskb.addr(), step.addr(), 0, t, nbs, top, sst, mw, 0).unwrap();
+    g.qsa_select(qb.addr(), poolb.addr(), scoreb.addr(), 0, maskb.addr(), step.addr(), 0, t, nbs, top, sst, mw, 0, false).unwrap();
     g.sync().unwrap();
     let (score2, mask2) = (down::<f32>(g, &scoreb), down::<u32>(g, &maskb));
 

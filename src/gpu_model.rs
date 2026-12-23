@@ -1330,7 +1330,7 @@ impl<'a> GpuModel<'a> {
         // host-KV layers, and a non-turbo KV mode (the paged store does not rotate yet). QSA models qualify: each
         // layer streams its selected pages into the shared ring slot just before its attention (Stage C). The pool is
         // allocated before the layers so their kc/vc stay empty; one that does not fit falls back to contiguous.
-        let kv_stream = std::env::var_os("STRATA_KV_STREAM").is_some();
+        let kv_stream = crate::kv_stream::enabled();
         let turbo_kv = std::env::var("STRATA_KV").ok().is_some_and(|v| v.starts_with("turbo"))
             || ["STRATA_KV_K", "STRATA_KV_V"].iter().any(|e| std::env::var(e).ok().is_some_and(|v| v.starts_with("turbo")));
         let host_kv = (0..c.n_layer).any(crate::host_attn::on_host);
