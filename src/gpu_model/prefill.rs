@@ -2477,6 +2477,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two histories with the same system prompt and owner alternate on one slot, one turn keeping a reply: the
+    /// alternating turns are served the same with checkpoints on and off (the system-prompt stash, the parked states
+    /// and the history before a kept reply decide; a checkpoint of one history never serves the other, whose tokens
+    /// differ past the system prompt). A turn that then keeps the first tokens of its own conversation's last turn
+    /// resumes from that turn's checkpoint with the feature on, and from the system prompt with it off.
+    #[test]
+    fn alternating_histories_with_a_kept_reply_serve_the_same_with_checkpoints_on_and_off() {
+        let path = write_tiny_mtp_gguf("pc_alternating", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let run = |on: bool| {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+            (gm.short, gm.cache_ram) = (1, 8 << 20);
+            if on { (gm.ck_max, gm.ck_step) = (8, 1); }
+            let (a, b, sys, keep) = ([1, 2, 3, 4, 5, 6, 7], [1, 2, 8, 9, 10, 11, 12], 2, 6);
+            let mut reused = vec![];
+            let (_, r) = gm.prefill_cached(&a, sys, keep).unwrap(); reused.push(r);   // A, fresh (a checkpoint at 4 when on)
+            let (_, r) = gm.prefill_cached(&b, sys, keep).unwrap(); reused.push(r);   // B: the system-prompt stash, A parked
+            let (_, r) = gm.prefill_cached(&a, sys, keep).unwrap(); reused.push(r);   // A again: its parked state
+            // A's reply is kept: the saved state becomes prompt + reply, the stash the history before it.
+            gm.prefill(&[13]).unwrap();
+            gm.save_reply_state(0).unwrap();
+            let mut kept = a.to_vec(); kept.push(13);
+            (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (kept, gm.owner, true);
+            let (_, r) = gm.prefill_cached(&b, sys, keep).unwrap(); reused.push(r);   // B past the kept reply: its parked state
+            let (next, other) = ([1, 2, 3, 4, 5, 6, 7, 13, 14, 15], [1, 2, 3, 4, 5, 6, 7, 16, 17, 18]);
+            let (_, r) = gm.prefill_cached(&next, sys, 9).unwrap(); reused.push(r);  // A's next turn keeps the reply
+            let (_, r) = gm.prefill_cached(&other, sys, 9).unwrap(); reused.push(r);  // the reply rendered differently: the system prompt
+            let part = [1, 2, 3, 4, 19, 20];
+            let (_, r) = gm.prefill_cached(&part, sys, 5).unwrap(); reused.push(r);  // A keeps the first four tokens of that turn
+            (reused, gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect::<Vec<_>>())
+        };
+        let off = run(false).0;
+        assert_eq!(off, [0, 2, 6, 6, 6, 2, 2], "with checkpoints off: {off:?}");
+        let (on, left) = run(true);
+        assert_eq!(on[..6], off[..6], "the alternating turns are served the same with checkpoints on: {on:?}");
+        assert_eq!(on[6], 4, "the last turn resumes from the checkpoint at 4 of its own conversation");
+        assert_eq!(left, [4]);
+    }
+
     #[test]
     fn prompt_cache_keeps_the_reply_when_cache_ram_holds_one_state() {
         // `--cache-ram` room for the kept reply's state but not for it and the history before it as well: the reply
