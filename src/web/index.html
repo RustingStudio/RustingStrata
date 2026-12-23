@@ -1961,7 +1961,7 @@ function wire(msgs, open) {
 async function reply(cont, round = 0, set = runSet(), sum) {
   const chat = cur, base = sysJoin(projOf(chat)?.system, chat.system?.trim() || (set.system ?? $('system').value));
   delete path(chat).findLast(n => n.role === 'user')?.cmp;   // the reply streams into the plain view of its turn
-  const { sys, msgs } = prompt(chat, base), pick0 = node(chat, chat.leaf)?.pick;
+  const { sys, msgs } = chatPrompt(chat, base), pick0 = node(chat, chat.leaf)?.pick;
   const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set, ...(sum ? { compact: true, keep: sum.keep, n: msgs.length } : {}) };
   if (cont) m.content = m.content.trimEnd();
   const history = wire(msgs, m).concat(sum ? [{ role: 'user', content: SUMQ + (sum.extra ? '\n\n' + sum.extra : '') }] : []);
@@ -2250,7 +2250,8 @@ function view(p) {
   return { start: s, summary: p[i].content, msgs: [...p.slice(s, i), ...p.slice(i + 1)].filter(n => !n.compact) };
 }
 // The system message and messages of a request for `chat`: `base` (the system prompt), then the summary and the goal.
-function prompt(chat, base, p = path(chat)) {
+// Not named `prompt`: a top-level function of that name replaces the browser's dialog, which the files panel uses.
+function chatPrompt(chat, base, p = path(chat)) {
   const v = view(p), g = chat.goal && !chat.goal.done && chat.goal.text;
   const sys = [base, v.summary && 'Summary of the conversation so far:\n' + v.summary,
     g && `A goal is set: ${g}\nKeep working toward it. End your reply with the line GOAL MET only when the goal is fully met.`].filter(Boolean).join('\n\n');
@@ -2966,13 +2967,14 @@ function selftest() {
         && p('/rv a b').cmd.mine && expand(cs.find(c => c.name === 'rv') && 'Review: $ARGS ($ARGS)', 'x') === 'Review: x (x)'
         && badName('help') !== '' && badName('Bad Name') !== '' && badName('rv') === '';
     }],
+    ['browser dialogs', () => [prompt, confirm].every(f => /\[native code\]/.test(f))],
     ['request from a summary', () => {
       // q1 a1 q2 a2 [summary keep 2] q3: the summary in the system message, then q2 a2 q3.
       const c = { id: 'cp', title: 't', at: 1, nodes: [], leaf: null };
       for (const [role, content] of [['user', 'q1'], ['assistant', 'a1'], ['user', 'q2'], ['assistant', 'a2']]) add(c, { role, content });
       add(c, { role: 'assistant', compact: true, keep: 2, content: 'S' }); add(c, { role: 'user', content: 'q3' });
-      const r = prompt(c, 'base'), r1 = prompt(c, '', path(c).map(n => n.compact ? { ...n, keep: 1 } : n));   // keep 1 would start on a reply: none kept
-      const none = prompt({ ...c, nodes: c.nodes.filter(n => !n.compact), leaf: c.nodes[3].nid }, 'base');
+      const r = chatPrompt(c, 'base'), r1 = chatPrompt(c, '', path(c).map(n => n.compact ? { ...n, keep: 1 } : n));   // keep 1 would start on a reply: none kept
+      const none = chatPrompt({ ...c, nodes: c.nodes.filter(n => !n.compact), leaf: c.nodes[3].nid }, 'base');
       return r.sys === 'base\n\nSummary of the conversation so far:\nS' && r.msgs.map(n => n.content).join() === 'q2,a2,q3'
         && r1.sys === 'Summary of the conversation so far:\nS' && r1.msgs.map(n => n.content).join() === 'q3'
         && none.sys === 'base' && none.msgs.length === 4 && view(path(c)).start === 2;
@@ -2992,8 +2994,8 @@ function selftest() {
     }],
     ['goal in the request', () => {
       const c = { nodes: [], leaf: null, goal: { text: 'ship it', round: 0, max: 3, done: false } };
-      const on = prompt(c, 'b').sys; c.goal.done = true;
-      return on.startsWith('b\n\nA goal is set: ship it') && on.includes('GOAL MET') && prompt(c, 'b').sys === 'b';
+      const on = chatPrompt(c, 'b').sys; c.goal.done = true;
+      return on.startsWith('b\n\nA goal is set: ship it') && on.includes('GOAL MET') && chatPrompt(c, 'b').sys === 'b';
     }],
     ['goal marker', () => goalMet('Done.\n\nGOAL MET') && goalMet('Done.\n**GOAL MET**\n') && goalMet('GOAL MET.') && !goalMet('Is the GOAL MET yet? No.') && !goalMet('GOAL MET\nmore')
       && goalCut('Done.\n\n**GOAL MET**') === 'Done.' && goalCut('ok') === 'ok'],
