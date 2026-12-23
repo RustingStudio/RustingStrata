@@ -1224,6 +1224,8 @@ fn serve_without_a_model() {
         get(&format!("POST /api/load HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
     };
     assert!(load(&dir.join("keys.txt"), "acme-0123456789abcdef").0.contains("403"));
+    let (s, b) = load(&dir, "root-0123456789abcdef");
+    assert!(s.contains("400") && b.contains("is a folder. Select the .gguf file inside it."), "{s} {b}");
     let (s, b) = load(&dir.join("keys.txt"), "root-0123456789abcdef");
     assert!(s.contains("400") && b.contains("not a GGUF file"), "{s} {b}");
     let (s, b) = load("model.gguf".as_ref(), "root-0123456789abcdef");

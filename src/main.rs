@@ -6015,10 +6015,10 @@ impl Serving {
     }
 }
 
-/// Checks a path `/api/load` was given: a full path to a GGUF file. Only the first four bytes are read, so a caller
-/// learns no more than whether a path is a GGUF file.
+/// Check the full path from `/api/load` before registering it. Only read the four-byte GGUF magic.
 fn gguf_file(p: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(p.is_absolute(), "{}: give the full path of the file", p.display());
+    anyhow::ensure!(!p.is_dir(), "{} is a folder. Select the .gguf file inside it.", p.display());
     let mut magic = [0; 4];
     std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).with_context(|| p.display().to_string())?;
     anyhow::ensure!(&magic == b"GGUF", "{}: not a GGUF file", p.display());
