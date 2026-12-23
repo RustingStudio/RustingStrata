@@ -2159,6 +2159,8 @@ impl Backend for Gpu {
     }
 
     fn attn_host(&self, q: u64, kc: &Buf, vc: &Buf, qg: u64, out: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize) -> anyhow::Result<bool> {
+        // The CPU callback uses a different reduction order. Keep CUDA attention on the mapped cache for parity runs.
+        if llama_numerics() { return Ok(false); }
         if self.kv_mode > 2 || nt > HA_T || hd % 32 != 0 || nh % nkv != 0 || nh * (hd + 2) > HA_W { return Ok(false); }
         let (Some(k), Some(v)) = (kc.owner::<HostKv>(), vc.owner::<HostKv>()) else { return Ok(false) };
         let (kc, vc) = (k.host, v.host);

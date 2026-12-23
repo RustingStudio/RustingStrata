@@ -3,7 +3,7 @@
 //! far faster than the GPU does over PCIe), and `attn_merge` turns the one split per head into the output.
 use rayon::prelude::*;
 
-/// Pointers are host addresses of mapped pinned memory (the same as their device addresses under UVA).
+/// Pointers are host addresses of mapped pinned memory and may differ from the device addresses.
 pub struct HostAttn {
     pub q: usize, pub step: usize, pub part: usize, pub kc: usize, pub vc: usize,
     pub nh: usize, pub nkv: usize, pub hd: usize, pub nt: usize, pub scale: f32, pub mode: u32,
