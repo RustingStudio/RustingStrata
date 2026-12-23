@@ -187,16 +187,17 @@ thread_local! {
 /// RAII guard for placement allocations (`ExpertCache::alloc_pools`): while active on this thread, `check_margin`
 /// enforces the full `--vram-margin` rather than letting placement eat into the half-margin cushion reserved for
 /// later buffers.
-pub struct StrictMargin;
+#[must_use]
+pub(crate) struct StrictMargin(std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl Drop for StrictMargin {
     fn drop(&mut self) { STRICT_MARGIN.with(|d| d.set(d.get() - 1)); }
 }
 
 /// Enforce the full `--vram-margin` on the current thread for the lifetime of the returned guard.
-pub fn strict_margin() -> StrictMargin {
+pub(crate) fn strict_margin() -> StrictMargin {
     STRICT_MARGIN.with(|d| d.set(d.get() + 1));
-    StrictMargin
+    StrictMargin(std::marker::PhantomData)
 }
 
 /// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free (enforced via
@@ -964,6 +965,20 @@ mod tests {
         assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
         assert!(check_margin(400 * M, 751 * M, 768 * M).is_err());
         assert!(check_margin(0, 383 * M, 768 * M).is_err());
+    }
+
+    #[test]
+    fn strict_margin_is_nested_and_thread_local() {
+        let fits = || check_margin(1, 7, 10).is_ok();
+        assert!(fits());
+        let outer = super::strict_margin();
+        let inner = super::strict_margin();
+        assert!(!fits());
+        assert!(std::thread::spawn(fits).join().unwrap());
+        drop(inner);
+        assert!(!fits());
+        drop(outer);
+        assert!(fits());
     }
 
     #[test]
