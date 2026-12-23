@@ -224,6 +224,32 @@ impl HostSignal {
 
 pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
 
+/// How long to wait for the kernel driver to count freed VRAM as free (amdgpu took 40 to 46 ms after the free on an
+/// RX 9070 XT). Memory asked for before that can land in system memory without an error.
+pub const FREE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// An address range with memory bound under it from its start, in portions (`Backend::portions`).
+/// An address past `bound` has no memory. The range and its memory go when the last clone drops.
+pub trait Portions: Send + Sync {
+    fn addr(&self) -> u64;
+    fn len(&self) -> usize;
+    /// The bytes of a portion (`bind_while`) and the step `bind_to` rounds its end up to; the last one is as long as the
+    /// rest of the range.
+    fn portion(&self) -> usize;
+    /// The bytes from the range's start that have memory.
+    fn bound(&self) -> usize;
+    /// Bind the next portions until the range is full or `room`, asked with the bytes of each before it is taken, says
+    /// no: the driver takes a portion the card has no room for all the same and keeps it in system memory.
+    fn bind_while(&self, room: &mut dyn FnMut(usize) -> bool) -> anyhow::Result<()>;
+    /// Bind all that is missing before `end` as one piece, whatever its size, `end` rounded up to a whole portion
+    /// (Basalt's `ElasticArray::ensure`). The caller has counted the room.
+    fn bind_to(&self, end: usize) -> anyhow::Result<()>;
+    /// Take the memory of every piece that starts at `keep` bytes or behind away and give it back to the driver, after
+    /// the queued work, and wait until the card counts it as free (at most `FREE_SETTLE`). On an error `bound` says
+    /// what is left.
+    fn unbind_from(&self, keep: usize) -> anyhow::Result<()>;
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -235,6 +261,13 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// The step in which memory is best bound under an address range (`portions`), as the driver recommends it; 0 where
+    /// there are none.
+    fn bind_granule(&self) -> usize { 0 }
+    /// An address range of `bytes` whose memory comes and goes in portions of `portion` bytes, none bound yet: device
+    /// memory, or with `host` memory of the host that the device reads and writes; None where
+    /// the device or its driver has no such memory.
+    fn portions(&self, _bytes: usize, _portion: usize, _host: bool) -> anyhow::Result<Option<std::sync::Arc<dyn Portions>>> { Ok(None) }
     /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
@@ -267,6 +300,13 @@ pub trait Backend: Send {
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
     /// Free and total device memory in bytes.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
+    /// This process's device memory in use, as the driver counts it; None when unknown.
+    fn mem_used(&self) -> Option<usize> { None }
+    /// Device-local bytes the driver's budget still counts as used although they were freed recently and the device
+    /// has been synchronised since.
+    fn freed_recent(&self) -> usize { 0 }
+    /// Free device memory as the kernel driver counts it now, memory freed a moment ago still in use; None when unknown.
+    fn free_now(&self) -> Option<usize> { None }
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.

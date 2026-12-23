@@ -246,8 +246,13 @@ struct Inner {
     /// Device-local bytes freed in the last second: RADV's budget counts them as used until the kernel releases them
     /// (up to half a second later, measured on gfx1201), so `mem_info` adds them back, as the HIP backend does.
     freed: crate::hip::RecentFrees,
+    /// Buffers whose memory is bound in portions (`Range`) work on the compute queue.
+    sparse: bool,
     /// `--vram-margin` in bytes (`Backend::set_vram_margin`): device-local VRAM `alloc` keeps free. 0: no floor.
     margin: std::sync::atomic::AtomicUsize,
+    /// `Inner::check_budget`: what other processes held of the device-local heap at the first check (None before it),
+    /// and the shortfall of the last warning (0: none yet).
+    overcommit: Mutex<(Option<u64>, u64)>,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
@@ -404,6 +409,147 @@ impl Drop for Mem {
         if self.device_bytes == 0 { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
         self.vk.freed.note(self.device_bytes);
+    }
+}
+
+/// For tests: the backend binds no memory in portions, as on a device without sparse buffers.
+#[doc(hidden)]
+pub static NO_PORTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A sparse buffer with memory bound under it from its start (`Backend::portions`), each piece (offset, bytes) an
+/// allocation of its own.
+struct Range { vk: Arc<Inner>, buf: vk::Buffer, addr: u64, len: usize, portion: usize, align: usize, ty: u32, host: bool, fence: vk::Fence, mems: Mutex<Vec<(usize, usize, vk::DeviceMemory)>> }
+
+/// Sizes and offsets of `Range`'s binds are multiples of this (the alignment RADV asks for), or of the driver's alignment
+/// where that is larger (`Range::align`).
+const SPARSE_ALIGN: usize = 64 << 10;
+
+impl Range {
+    fn buffer(vk: &Inner, len: usize) -> anyhow::Result<vk::Buffer> {
+        let mut bi = vk::BufferCreateInfo::default().size(len as u64).usage(vk.usage())
+            .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        if vk.qfs[0] != vk.qfs[1] { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&vk.qfs); }
+        Ok(unsafe { vk.dev.create_buffer(&bi, None) }?)
+    }
+    fn align(vk: &Inner) -> anyhow::Result<usize> {
+        let buf = Self::buffer(vk, SPARSE_ALIGN)?;
+        let req = unsafe { vk.dev.get_buffer_memory_requirements(buf) };
+        unsafe { vk.dev.destroy_buffer(buf, None) };
+        Ok(SPARSE_ALIGN.max(req.alignment as usize))
+    }
+    fn new(vk: &Arc<Inner>, len: usize, portion: usize, host: bool) -> anyhow::Result<Range> {
+        let align = Self::align(vk)?;
+        ensure!(len > 0 && portion > 0 && portion.is_multiple_of(align), "a range of {len} bytes in portions of {portion}");
+        let buf = Self::buffer(vk, len.next_multiple_of(align))?;
+        let req = unsafe { vk.dev.get_buffer_memory_requirements(buf) };
+        let ty = if host { HOST } else { DEVICE }.iter().find_map(|&want| (0..vk.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0
+            && mem_type_ok(vk.mem.memory_types[i as usize].property_flags, want, vk.igpu)));
+        let fence = unsafe { vk.dev.create_fence(&vk::FenceCreateInfo::default(), None) };
+        let (Some(ty), Ok(fence), true) = (ty, fence, (align as u64).is_multiple_of(req.alignment)) else {
+            unsafe { if let Ok(f) = fence { vk.dev.destroy_fence(f, None) } vk.dev.destroy_buffer(buf, None) };
+            anyhow::bail!("no memory type for a sparse buffer, or an alignment of {} bytes", req.alignment);
+        };
+        let addr = unsafe { vk.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        vk.st().bufs.insert(addr, (buf, len));
+        Ok(Range { vk: vk.clone(), buf, addr, len, portion, align, ty, host, fence, mems: Mutex::new(vec![]) })
+    }
+    fn mems(&self) -> MutexGuard<'_, Vec<(usize, usize, vk::DeviceMemory)>> { self.mems.lock().unwrap_or_else(|e| e.into_inner()) }
+    /// Where the memory of `mems` ends.
+    fn end(mems: &[(usize, usize, vk::DeviceMemory)]) -> usize { mems.last().map_or(0, |m| m.0 + m.1) }
+    /// Put `mem` (null: none) under the `size` bytes at `at`, and wait until it is there. The state is held: the queue
+    /// has one user at a time.
+    fn bind(&self, _st: &mut State, at: usize, size: usize, mem: vk::DeviceMemory) -> anyhow::Result<()> {
+        let binds = [vk::SparseMemoryBind::default().resource_offset(at as u64).size(size as u64).memory(mem)];
+        let bufs = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buf).binds(&binds)];
+        unsafe {
+            self.vk.dev.queue_bind_sparse(self.vk.queue, &[vk::BindSparseInfo::default().buffer_binds(&bufs)], self.fence)?;
+            self.vk.dev.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            self.vk.dev.reset_fences(&[self.fence])?;
+        }
+        Ok(())
+    }
+    /// Memory of its own for the next `size` bytes behind what is bound.
+    fn extend(&self, mems: &mut Vec<(usize, usize, vk::DeviceMemory)>, size: usize) -> anyhow::Result<()> {
+        let (at, mut flags) = (Self::end(mems), vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS));
+        let m = unsafe { self.vk.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size as u64)
+            .memory_type_index(self.ty).push_next(&mut flags), None) }?;
+        if let Err(e) = self.bind(&mut self.vk.st(), at, size, m) {
+            unsafe { self.vk.dev.free_memory(m, None) };
+            return Err(e);
+        }
+        mems.push((at, size, m));
+        Ok(())
+    }
+    /// The driver's count after `bytes` were bound (`Inner::check_budget`).
+    fn counted(&self, bytes: usize) {
+        if bytes > 0 && !self.host { self.vk.check_budget(self.vk.mem.memory_types[self.ty as usize].heap_index as usize, bytes as u64); }
+    }
+}
+
+impl crate::backend::Portions for Range {
+    fn addr(&self) -> u64 { self.addr }
+    fn len(&self) -> usize { self.len }
+    fn portion(&self) -> usize { self.portion }
+    fn bound(&self) -> usize { Self::end(&self.mems()).min(self.len) }
+    fn bind_while(&self, room: &mut dyn FnMut(usize) -> bool) -> anyhow::Result<()> {
+        let mut mems = self.mems();
+        let had = Self::end(&mems);
+        let mut err = Ok(());
+        while err.is_ok() && Self::end(&mems) < self.len {
+            let n = (self.len - Self::end(&mems)).min(self.portion).next_multiple_of(self.align);
+            if !room(n) { break; }
+            err = self.extend(&mut mems, n);
+        }
+        self.counted(Self::end(&mems) - had);
+        err
+    }
+    fn bind_to(&self, end: usize) -> anyhow::Result<()> {
+        ensure!(end <= self.len, "{end} bytes of a range of {}", self.len);
+        let mut mems = self.mems();
+        let had = Self::end(&mems);
+        if end <= had { return Ok(()); }
+        self.extend(&mut mems, end.next_multiple_of(self.portion).min(self.len.next_multiple_of(self.align)) - had)?;
+        self.counted(Self::end(&mems) - had);
+        Ok(())
+    }
+    fn unbind_from(&self, keep: usize) -> anyhow::Result<()> {
+        let mut mems = self.mems();
+        if mems.last().is_none_or(|m| m.0 < keep) { return Ok(()); }
+        let (mut out, mut bytes, mut err) = (vec![], 0, Ok(()));
+        {
+            let mut st = self.vk.st();
+            self.vk.flush(&mut st)?;
+            while let Some(&(at, size, m)) = mems.last().filter(|m| m.0 >= keep) {
+                if let Err(e) = self.bind(&mut st, at, size, vk::DeviceMemory::null()) { err = Err(e); break; }
+                mems.pop();
+                out.push(m);
+                bytes += size;
+            }
+        }
+        let before = self.vk.free_now();
+        for m in out { unsafe { self.vk.dev.free_memory(m, None) } }
+        if self.host { return err; }
+        let t = std::time::Instant::now();
+        // Other processes may take some of it meanwhile, so most of it is enough.
+        let want = before + bytes - (bytes / 8).min(64 << 20);
+        while self.vk.free_now() < want && t.elapsed() < crate::backend::FREE_SETTLE { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        err
+    }
+}
+
+impl Drop for Range {
+    fn drop(&mut self) {
+        let mut st = self.vk.st();
+        let _ = self.vk.flush(&mut st);
+        st.bufs.remove(&self.addr);
+        let mems = std::mem::take(self.mems.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let bytes = if self.host { 0 } else { Self::end(&mems) };
+        unsafe {
+            self.vk.dev.destroy_buffer(self.buf, None);
+            for m in mems { self.vk.dev.free_memory(m.2, None) }
+            self.vk.dev.destroy_fence(self.fence, None);
+        }
+        self.vk.freed.note(bytes);
     }
 }
 
@@ -617,6 +763,13 @@ impl Vk {
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true)
             .shader_integer_dot_product(true);
         let mut f = features(&mut f11, &mut f12, &mut f13);
+        // Buffers whose memory is bound in portions (`Range`).
+        let sparse = qfp[qf as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) && {
+            let mut has = vk::PhysicalDeviceFeatures2::default();
+            unsafe { instance.get_physical_device_features2(pd, &mut has) };
+            has.features.sparse_binding == vk::TRUE && has.features.sparse_residency_buffer == vk::TRUE
+        };
+        if sparse { f.features.sparse_binding = vk::TRUE; f.features.sparse_residency_buffer = vk::TRUE; }
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
         f.features.shader_float64 = if fp64 { vk::TRUE } else { vk::FALSE };
@@ -697,7 +850,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -791,14 +944,33 @@ fn check_readback(graph: bool, batch: bool, beside: bool, pending: bool) -> anyh
 impl Inner {
     fn st(&self) -> MutexGuard<'_, State> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    /// What every buffer may be used for.
+    fn usage(&self) -> vk::BufferUsageFlags {
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() }
+    }
+
+    /// The free bytes of a discrete card now: the kernel's counters where the card matches one in sysfs (`drm_free`),
+    /// else the budget of its device-local heaps less their usage.
+    fn free_now(&self) -> usize {
+        self.drm.as_deref().and_then(drm_free).unwrap_or_else(|| self.budget_free(&device_local_heaps(&self.mem)))
+    }
+
+    /// The `VK_EXT_memory_budget` budget of `heaps` less their usage.
+    fn budget_free(&self, heaps: &[usize]) -> usize {
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
+        let _ = p;
+        heaps.iter().map(|&h| b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize).fold(0usize, usize::saturating_add)
+    }
+
     /// A buffer usable by kernels (device address) and copies, of at least `bytes`, in the first memory of `wants`
     /// (`DEVICE`, `HOST` or `BAR`) there is.
     fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-            | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
         let size = buffer_size(bytes);
-        let mut bi = vk::BufferCreateInfo::default().size(size).usage(usage);
+        let mut bi = vk::BufferCreateInfo::default().size(size).usage(self.usage());
         if self.tq.is_some() { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.qfs); }
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
@@ -813,6 +985,7 @@ impl Inner {
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
         let mut mem_ok = None;
+        let mut ty = 0;
         'outer: for want in candidates {
             for i in 0..self.mem.memory_type_count {
                 if req.memory_type_bits & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
@@ -822,7 +995,7 @@ impl Inner {
                             None,
                         )
                     } {
-                        Ok(m) => { mem_ok = Some(m); break 'outer; }
+                        Ok(m) => { (mem_ok, ty) = (Some(m), i); break 'outer; }
                         Err(e) => last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes")),
                     }
                 }
@@ -830,7 +1003,37 @@ impl Inner {
         }
         let mem = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); } };
         unsafe { self.dev.bind_buffer_memory(buf, mem, 0) }?;
+        let h = self.mem.memory_types[ty as usize].heap_index as usize;
+        if self.budget && !self.igpu && req.size >= 1 << 20 && self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            self.check_budget(h, req.size);
+        }
         Ok((buf, mem))
+    }
+
+    /// A warning when an allocation of `bytes` has left device-local heap `h` short, and again each time the shortfall
+    /// has grown by a further 256 MiB: the kernel driver then keeps buffers in system memory, where the kernels read
+    /// them over PCIe. Short is what the amdgpu kernel driver counts as this process's VRAM buffers held elsewhere
+    /// (`evicted_vram`). Without that count it is this process's usage past the `VK_EXT_memory_budget` budget, or on RADV, as
+    /// its budget grows by what the kernel moved out (it is the usage plus what the kernel has free), the heap less
+    /// the budget fallen below what other processes held at the first check: other processes that take more VRAM
+    /// after it hide a shortfall of that size, and ones that free VRAM after it show one that is not there.
+    fn check_budget(&self, h: usize, bytes: u64) {
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
+        let _ = p;
+        let (used, budget, heap) = (b.heap_usage[h], b.heap_budget[h], self.mem.memory_heaps[h].size);
+        let mut oc = self.overcommit.lock().unwrap_or_else(|e| e.into_inner());
+        let others = *oc.0.get_or_insert(heap.saturating_sub(budget));
+        let short = evicted_vram().unwrap_or_else(|| {
+            let radv = unsafe { self.instance.get_physical_device_properties(self.pd) }.device_name_as_c_str().is_ok_and(|n| n.to_string_lossy().contains("RADV"));
+            used.saturating_sub(budget).max(if radv { others.saturating_sub(heap.saturating_sub(budget)) } else { 0 })
+        });
+        if short >= (128 << 20).max(oc.1 + (256 << 20) * (oc.1 > 0) as u64) {
+            oc.1 = short;
+            crate::say!("warning: VRAM overcommitted by about {} MiB (this process {} MiB, others {} MiB, heap {} MiB, after allocating {} MiB); \
+                the driver keeps buffers in system memory: lower STRATA_DS_GPU_EXPERTS or the chunk size", short >> 20, used >> 20, others >> 20, heap >> 20, bytes >> 20);
+        }
     }
 
     /// Where ops record: the graph being recorded, else the open command buffer.
@@ -1457,6 +1660,16 @@ impl Backend for Vk {
         Ok(self.buf(bytes, DEVICE)?.0)
     }
 
+    /// Vulkan names no recommended granule, only the least alignment (64 KiB on RADV). AMD's HIP runtime recommends 2 MiB
+    /// for the same card (`hipMemGetAllocationGranularity`, RX 9070 XT).
+    fn bind_granule(&self) -> usize { (2usize << 20).next_multiple_of(Range::align(&self.0).unwrap_or(SPARSE_ALIGN)) }
+
+    /// Only where the free VRAM can be counted: the driver reports no error when a portion finds none.
+    fn portions(&self, bytes: usize, portion: usize, host: bool) -> anyhow::Result<Option<Arc<dyn crate::backend::Portions>>> {
+        if !self.0.sparse || !self.0.budget || self.0.igpu || NO_PORTIONS.load(std::sync::atomic::Ordering::Relaxed) { return Ok(None); }
+        Ok(Some(Arc::new(Range::new(&self.0, bytes, portion, host)?)))
+    }
+
     fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
     /// `STRATA_KV_HOST` on Vulkan: the K/V cache in host-visible memory (GTT on a discrete AMD card), which the
@@ -1472,13 +1685,7 @@ impl Backend for Vk {
         let m = &self.0.mem;
         let ty = m.memory_types[..m.memory_type_count as usize].iter().find(|t| mem_type_ok(t.property_flags, HOST[0], false));
         let Some(heap) = ty.map(|t| t.heap_index as usize).filter(|_| !self.0.igpu) else { return Ok(None) };
-        if self.0.budget {
-            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
-            unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
-            let _ = p;
-            if b.heap_budget[heap].saturating_sub(b.heap_usage[heap]) < bytes as u64 + (1 << 30) { return Ok(None); }
-        }
+        if self.0.budget && self.0.budget_free(&[heap]) < bytes + (1 << 30) { return Ok(None); }
         self.buf_as(bytes, &HOST[..1], true).map(Some)
     }
 
@@ -1630,15 +1837,10 @@ impl Backend for Vk {
         // The iGPU's sysfs figure is the BIOS carve-out, not its free space (that is GTT), so it keeps the budget path.
         let free = if !self.0.budget {
             total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
-        } else if let Some(f) = self.0.drm.as_deref().and_then(drm_free) {
-            f.saturating_add(add_freed)
+        } else if self.0.igpu {
+            self.0.budget_free(&heaps).saturating_add(add_freed)
         } else {
-            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
-            unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
-            let _ = p;
-            heaps.iter().map(|&h| b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize).fold(0usize, usize::saturating_add)
-                .saturating_add(add_freed)
+            self.0.free_now().saturating_add(add_freed)
         };
         let free = if self.0.igpu {
             let capped = crate::memory::available_ram().map_or(free, |avail| free.min(avail as usize));
@@ -1649,6 +1851,17 @@ impl Backend for Vk {
         Ok((free, total))
     }
 
+    fn freed_recent(&self) -> usize { self.0.freed.sum_at(std::time::Instant::now()) }
+    fn free_now(&self) -> Option<usize> { (self.0.budget && !self.0.igpu).then(|| self.0.free_now()) }
+    /// `VK_EXT_memory_budget`'s usage of the device-local heaps (not on an iGPU).
+    fn mem_used(&self) -> Option<usize> {
+        if !self.0.budget || self.0.igpu { return None; }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+        let _ = p;
+        Some(device_local_heaps(&self.0.mem).iter().map(|&h| b.heap_usage[h] as usize).sum())
+    }
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
     fn batch_overlaps(&self) -> bool { true }
@@ -2494,9 +2707,41 @@ fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
     v
 }
 
+/// The bytes of this process's VRAM buffers that the amdgpu kernel driver keeps in system memory, from
+/// `/proc/self/fdinfo`, once per DRM client: what it asked to have in VRAM (`amd-requested-vram`) less what is there
+/// (`drm-resident-vram`). A buffer created while VRAM is short goes straight to system memory and counts here, while
+/// `amd-evicted-vram` counts only buffers moved out later. None where no open file has the lines (another driver,
+/// another OS, an older kernel).
+fn evicted_vram() -> Option<u64> {
+    evicted_vram_in(std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()))
+}
+
+fn evicted_vram_in(fdinfos: impl Iterator<Item = String>) -> Option<u64> {
+    let (mut seen, mut sum) = (std::collections::HashSet::new(), None);
+    for s in fdinfos {
+        let field = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).map(str::trim);
+        let kib = |k: &str| field(k).and_then(|v| v.strip_suffix("KiB")).and_then(|v| v.trim().parse::<u64>().ok());
+        if let (Some(id), Some(want), Some(has)) = (field("drm-client-id:"), kib("amd-requested-vram:"), kib("drm-resident-vram:")) {
+            let out = want.saturating_sub(has).max(kib("amd-evicted-vram:").unwrap_or(0));
+            if seen.insert(id.to_owned()) { *sum.get_or_insert(0) += out << 10; }
+        }
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two files of one DRM client count once; files without the lines (other drivers, sockets) are skipped.
+    #[test]
+    fn evicted_vram_sums_each_drm_client_once() {
+        let f = |id: u32, want: u32, has: u32| format!("pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t{id}\n\
+            drm-resident-vram:\t{has} KiB\namd-evicted-vram:\t0 KiB\namd-requested-vram:\t{want} KiB\n");
+        let files = [f(7, 5120, 4096), f(7, 5120, 4096), f(9, 4096, 2048), f(11, 4096, 4096), "pos:\t0\nflags:\t02\n".to_owned()];
+        assert_eq!(evicted_vram_in(files.into_iter()), Some(3 << 20));
+        assert_eq!(evicted_vram_in(["pos:\t0\n".to_owned()].into_iter()), None);
+    }
 
     /// Vulkan's QSA gather is opt-in: unset, zero and invalid values keep the tile sweep, a positive threshold turns
     /// it on, and an unsupported K/V layout keeps it off.
