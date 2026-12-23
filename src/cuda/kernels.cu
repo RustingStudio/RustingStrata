@@ -9090,7 +9090,7 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
                 for (int r = 0; r < R; r++) acc[qi][r] *= sm_cs[qi];
             }
             for (int j = 0; j < nmax; j++) {  // per query still key by key; each V value serves every query
-                float e[Q];
+                __align__(16) float e[Q];  // written four values at a time through float4 below
 #pragma unroll
                 for (int c = 0; c < Q / 4; c++) *(float4*)(e + 4 * c) = *(const float4*)(ex + j * Q + 4 * c);
 #pragma unroll
