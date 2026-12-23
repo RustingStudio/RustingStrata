@@ -840,8 +840,8 @@ impl GpuModel<'_> {
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
         // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in and an
-        // `auto` mode resolved against this model's QSA top-k; other supported backends retain their existing
-        // STRATA_QSA_GATHER/default policy.
+        // `auto` mode resolved against this model's QSA top-k; HIP retains its existing STRATA_QSA_GATHER/default
+        // policy; Vulkan is opt-in through STRATA_VK_QSA_GATHER.
         let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.

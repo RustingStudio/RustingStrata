@@ -31,6 +31,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
+    ("attn_prefill_gather", include_bytes!("spv/attn_prefill_gather.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
     ("conv_seq", include_bytes!("spv/conv_seq.spv")),
     ("conv_state", include_bytes!("spv/conv_state.spv")),
@@ -1338,6 +1339,12 @@ impl Vk {
     }
 }
 
+/// Vulkan's QSA gather threshold: `STRATA_VK_QSA_GATHER=N` must be set to a positive position (opt-in; unset, zero
+/// or an invalid value keeps the tile sweep), and the K/V cache must be one the gather reads.
+fn vk_qsa_gather_min(value: Option<&str>, has: bool) -> Option<usize> {
+    has.then(|| value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)).flatten()
+}
+
 /// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
 fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
 
@@ -2192,6 +2199,25 @@ impl Backend for Vk {
         }
         Ok(())
     }
+    /// attn_prefill_gather.comp: one workgroup per (token, KV head), flat in depth (about idx_top_k cells a token),
+    /// so a chunk is one dispatch; the sweep's query slicing against amdgpu's job timeout is not needed.
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        ensure!(crate::cuda::attn_prefill_gather_reads_kv(self.0.kv_k_mode, self.0.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
+                "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        if t == 0 { return Ok(()); }
+        self.run("attn_prefill_gather", &[0, (nh / nkv) as u32], [t, nkv, 1],
+                 &[&q, &kc, &vc, &qg, &out, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale])
+    }
+    /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
+    fn has_qsa_gather(&self) -> bool { crate::cuda::attn_prefill_gather_reads_kv(self.0.kv_k_mode, self.0.kv_v_mode) }
+    /// Vulkan's QSA gather is opt-in: `STRATA_VK_QSA_GATHER=N` with N > 0 is the prompt-position threshold; unset or
+    /// `0` keeps the tile sweep.
+    fn qsa_gather_min(&self, _idx_top_k: usize) -> Option<usize> {
+        let value = std::env::var("STRATA_VK_QSA_GATHER").ok();
+        vk_qsa_gather_min(value.as_deref(), self.has_qsa_gather())
+    }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
         self.run("moe_combine_seq", &[], [(t * n).div_ceil(256), 1, 1], &[&x, &ye, &wts, &inv, &sh, &sg, &(k as u32), &(n as u32), &(t as u32)])
     }
@@ -2351,6 +2377,240 @@ fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Vulkan's QSA gather is opt-in: unset, zero and invalid values keep the tile sweep, a positive threshold turns
+    /// it on, and an unsupported K/V layout keeps it off.
+    #[test]
+    fn vk_qsa_gather_requires_a_positive_explicit_threshold() {
+        assert_eq!(super::vk_qsa_gather_min(None, true), None);
+        assert_eq!(super::vk_qsa_gather_min(Some("0"), true), None);
+        assert_eq!(super::vk_qsa_gather_min(Some("no"), true), None);
+        assert_eq!(super::vk_qsa_gather_min(Some(" 8192 "), true), Some(8192));
+        assert_eq!(super::vk_qsa_gather_min(Some("8192"), false), None);
+    }
+
+    /// `attn_prefill_gather` on the device against an fp32 CPU reference built from the same cache words (as the HIP
+    /// test `attn_prefill_gather_matches`): f16, q8, q4 and q2 K/V rows (`ldkv`/`ldkv4`: the block's f16 scale, the
+    /// product rounded once to f16), fp32 dots over ascending dims and cells, softmax, gate. Runs once per K/V layout
+    /// in a child process (the layout is fixed when the device opens): f16, q8, q4, q2 and mixed q4/q2. Cell lists
+    /// with gaps, dense rows (count -1), a later chunk (steps 40, 3000) and the query groups 1, 2, 8 (Qwen4), 12 and
+    /// 16 (three and two score scatters a chunk).
+    #[test]
+    fn attn_prefill_gather_matches() {
+        if std::env::var_os("VK_GATHER_KV").is_none() {
+            if Vk::new(0).is_err() { eprintln!("skipping: no Vulkan device"); return }
+            for (k, v) in [("f16", "f16"), ("q8", "q8"), ("q4", "q4"), ("q2", "q2"), ("q4", "q2")] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "vulkan::tests::attn_prefill_gather_matches", "--nocapture", "--test-threads=1"])
+                    .env("VK_GATHER_KV", format!("{k}-{v}")).env("STRATA_KV_K", k).env("STRATA_KV_V", v)
+                    .env_remove("STRATA_KV").env_remove("STRATA_KV_Q8").env_remove("STRATA_QSA_GATHER")
+                    .output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                eprintln!("--- {k}/{v} ---\n{err}");
+                assert!(out.status.success() && err.contains("gather vs the fp32 reference"), "gather with {k}/{v} K/V failed");
+            }
+            return;
+        }
+        let Ok(vk) = Vk::new(0) else { eprintln!("skipping: no Vulkan device"); return };
+        let (km, vm) = (vk.0.kv_k_mode, vk.0.kv_v_mode);
+        assert!(km <= 3 && vm <= 3, "the gather test needs f16/q8/q4/q2 K/V, got {km}/{vm}");
+        for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (16, 2, 40, true), (8, 4, 40, true), (32, 2, 40, true), (16, 2, 3000, true)] {
+            gather_case(&vk, km, vm, nh, nkv, step0, gated);
+        }
+    }
+
+    fn put_byte(buf: &mut [u16], at: usize, v: u8) {
+        let sh = (at & 1) * 8;
+        buf[at / 2] = (buf[at / 2] & !(0xff << sh)) | ((v as u16) << sh);
+    }
+
+    fn get_byte(buf: &[u16], at: usize) -> u8 { ((buf[at / 2] >> ((at & 1) * 8)) & 0xff) as u8 }
+
+    /// Dequantized cache value `off` of row `row` at head width `hd` in K/V mode `m` (0 f16, 1 q8, 2 q4, 3 q2), as
+    /// `ldkv`/`ldkv4` in common.glsl.
+    fn kv_val(buf: &[u16], row: usize, hd: usize, off: usize, m: u32) -> f32 {
+        let rw = crate::cuda::kv_mode_words(m, hd, hd);
+        let rb = row * rw * 2;
+        let h16 = |i: usize| half::f16::from_bits(buf[i]).to_f32();
+        match m {
+            0 => h16(row * rw + off),
+            1 => {
+                let sc = h16(row * rw + hd / 2 + off / 32);
+                let qv = get_byte(buf, rb + off) as i8 as f32;
+                half::f16::from_f32(qv * sc).to_f32()
+            }
+            2 => {
+                let b = get_byte(buf, rb + off / 2);
+                let q = (if off & 1 == 0 { b & 15 } else { b >> 4 }) as i32 - 8;
+                let d = h16(row * rw + hd / 4 + off / 32);
+                half::f16::from_f32(q as f32 * d).to_f32()
+            }
+            3 => {
+                let b = get_byte(buf, rb + off / 4);
+                let q = (b >> (2 * (off & 3))) & 3;
+                let d = h16(row * rw + hd / 8 + off / 32);
+                let mn = h16(row * rw + hd / 8 + hd / 32 + off / 32);
+                half::f16::from_f32((q as f32).mul_add(d, mn)).to_f32()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn fill_cache(dst: &mut [u16], rows: usize, hd: usize, m: u32, rnd: &mut impl FnMut() -> f32) {
+        let rw = crate::cuda::kv_mode_words(m, hd, hd);
+        let h16 = |f: f32| half::f16::from_f32(f).to_bits();
+        for r in 0..rows {
+            let rb = r * rw * 2;
+            match m {
+                0 => for d in 0..hd { dst[r * rw + d] = h16(rnd() * 0.1); },
+                1 => for b in 0..hd / 32 {
+                    dst[r * rw + hd / 2 + b] = h16((rnd().abs() + 0.05) * 0.01);
+                    for d in 0..32 { put_byte(dst, rb + 32 * b + d, (rnd() * 25.0) as i8 as u8); }
+                },
+                2 => {
+                    for b in 0..hd / 32 { dst[r * rw + hd / 4 + b] = h16((rnd().abs() + 0.05) * 0.02); }
+                    for j in 0..hd / 2 { put_byte(dst, rb + j, ((rnd() + 0.5) * 255.0) as u8); }
+                }
+                3 => {
+                    for b in 0..hd / 32 {
+                        dst[r * rw + hd / 8 + b] = h16((rnd().abs() + 0.05) * 0.05);
+                        dst[r * rw + hd / 8 + hd / 32 + b] = h16(rnd() * 0.05);
+                    }
+                    for j in 0..hd / 4 { put_byte(dst, rb + j, ((rnd() + 0.5) * 255.0) as u8); }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn gather_case(g: &dyn Backend, km: u32, vm: u32, nh: usize, nkv: usize, step0: usize, gated: bool) {
+        let (hd, t) = (256usize, 64usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 7u32 + (nh * 131 + step0) as u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+        let qg: Vec<f32> = if gated { (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect() } else { vec![] };
+        let rows = (step0 + t) * nkv;
+        let mut kc = vec![0u16; rows * crate::cuda::kv_mode_words(km, hd, hd)];
+        let mut vc = vec![0u16; rows * crate::cuda::kv_mode_words(vm, hd, hd)];
+        fill_cache(&mut kc, rows, hd, km, &mut rnd);
+        fill_cache(&mut vc, rows, hd, vm, &mut rnd);
+        // Whole 4-cell blocks, ascending, up to sst's 2052 cells; every 16th row dense (qsa_select's count -1).
+        let sst = 1 + 2052 + 4;
+        let mut sel = vec![0i32; t * sst];
+        for r in 0..t {
+            let p = (step0 + r) as i32;
+            if r % 16 == 15 { sel[r * sst] = -1; continue; }
+            let cells: Vec<i32> = (0..=p / 4).filter(|&b| b == 0 || b % 5 != 0)
+                .flat_map(|b| [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]).filter(|&c| c <= p).take(2052).collect();
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+        }
+        let mut cpu = vec![0f32; q.len()];
+        for r in 0..t {
+            let dense = sel[r * sst] < 0;
+            let n = if dense { step0 + r + 1 } else { sel[r * sst] as usize };
+            let own: Vec<i32> = (0..=(step0 + r) as i32).collect();
+            let cells: &[i32] = if dense { &own } else { &sel[r * sst + 1..r * sst + 1 + n] };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let qrow = &q[r * nh * hd + h * hd..r * nh * hd + (h + 1) * hd];
+                let sc: Vec<f32> = cells.iter().map(|&c| (0..hd).map(|d| qrow[d] * kv_val(&kc, c as usize * nkv + kh, hd, d, km)).sum::<f32>() * scale).collect();
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let den: f32 = e.iter().sum();
+                for d in 0..hd {
+                    let a: f32 = cells.iter().enumerate().map(|(j, &c)| e[j] * kv_val(&vc, c as usize * nkv + kh, hd, d, vm)).sum();
+                    let gate = if gated { 1.0 / (1.0 + (-qg[r * nh * 2 * hd + h * 2 * hd + hd + d]).exp()) } else { 1.0 };
+                    cpu[r * nh * hd + h * hd + d] = a / den * gate;
+                }
+            }
+        }
+        let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+        let (go, gsel, gs) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * sel.len()).unwrap(), g.alloc(4).unwrap());
+        let gg = g.alloc(4 * qg.len().max(1)).unwrap();
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[step0 as i32], &gs, 0).unwrap();
+        if gated { g.put(&qg, &gg, 0).unwrap(); }
+        let qga = if gated { gg.addr() } else { 0 };
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), qga, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+        let wg = gather.iter().zip(&cpu).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let mag = cpu.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        eprintln!("G {} step {step0} gate {gated} K/V {km}/{vm}: gather vs the fp32 reference: max |diff| {wg:e} (max |out| {mag:e})", nh / nkv);
+        assert!(mag > 1e-3 && wg < 1e-4, "G {} step {step0} gate {gated} K/V {km}/{vm}: gather vs the fp32 reference: max |diff| = {wg}", nh / nkv);
+    }
+
+    /// `attn_prefill_gather` against the masked tile sweep (`attn_prefill_m`) on the same Q/K/V and the same selected
+    /// cells, compared on the attention output itself (before the output projection and the following layers). One
+    /// block selection per row feeds both the sweep's block mask and the gather's cell list, with selected 4-cell
+    /// blocks on both sides of a 32-key tile boundary (blocks 7 and 8 around key 32) and of a 128-key mask word
+    /// boundary (blocks 31 and 32 around key 128); 128 queries starting at 96 cross the 64-query tile boundary.
+    /// Gather reduces in fp32 while the sweep rounds q and the softmax weights to f16, so the two agree only to that
+    /// rounding.
+    #[test]
+    fn attn_prefill_gather_matches_sweep_across_tile_boundary() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("skipping: no Vulkan device"); return };
+        let g: &dyn Backend = &vk;
+        let (km, vm) = (vk.0.kv_k_mode, vk.0.kv_v_mode);
+        assert!(km <= 3 && vm <= 3, "the gather test needs f16/q8/q4/q2 K/V, got {km}/{vm}");
+        let (hd, nh, nkv, step0, t) = (256usize, 24usize, 2usize, 96usize, 128usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 0x5eedu32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| 4.0 * rnd()).collect();
+        let qg: Vec<f32> = (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect();
+        let rows = (step0 + t) * nkv;
+        let mut kc = vec![0u16; rows * crate::cuda::kv_mode_words(km, hd, hd)];
+        let mut vc = vec![0u16; rows * crate::cuda::kv_mode_words(vm, hd, hd)];
+        fill_cache(&mut kc, rows, hd, km, &mut rnd);
+        fill_cache(&mut vc, rows, hd, vm, &mut rnd);
+        let (sst, mw) = (1 + 2052 + 4, (step0 + t).div_ceil(128) + 1);
+        let mrows = t.next_multiple_of(64);
+        let mut sel = vec![0i32; t * sst];
+        let mut mask = vec![0u32; mrows * mw];
+        let (mut cross32, mut cross128) = (0usize, 0usize);
+        for r in 0..t {
+            let p = step0 + r;
+            let blocks: Vec<usize> = (0..=p / 4)
+                .filter(|&b| 4 * b + 3 <= p && (b == 0 || b % 3 == 0 || matches!(b, 7 | 8 | 15 | 16 | 31 | 32))).collect();
+            if blocks.iter().any(|&b| 4 * b + 3 < 32) && blocks.iter().any(|&b| 4 * b >= 32) { cross32 += 1; }
+            if blocks.iter().any(|&b| 4 * b + 3 < 128) && blocks.iter().any(|&b| 4 * b >= 128) { cross128 += 1; }
+            let cells: Vec<i32> = blocks.iter().flat_map(|&b| [4 * b as i32, 4 * b as i32 + 1, 4 * b as i32 + 2, 4 * b as i32 + 3]).collect();
+            assert!(!cells.is_empty() && cells.len() < sst);
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+            for &b in &blocks { mask[r * mw + (b >> 5)] |= 1u32 << (b & 31); }
+        }
+        assert!(cross32 > 0 && cross128 > 0, "no row selects cells on both sides of the 32-key and 128-key boundaries");
+        let (gq, gk, gv, gg) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap(), g.alloc(4 * qg.len()).unwrap());
+        let (gm, gsel, gs) = (g.alloc(4 * mask.len()).unwrap(), g.alloc(4 * sel.len()).unwrap(), g.alloc(4).unwrap());
+        let (gom, gog) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&qg, &gg, 0).unwrap();
+        g.put(&mask, &gm, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[step0 as i32], &gs, 0).unwrap();
+        g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), gg.addr(), gom.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+        g.sync().unwrap();
+        let sweep: Vec<f32> = g.get(&gom, 0, q.len()).unwrap();
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), gg.addr(), gog.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&gog, 0, q.len()).unwrap();
+        assert!(sweep.iter().all(|v| v.is_finite()), "sweep output contains non-finite values");
+        assert!(gather.iter().all(|v| v.is_finite()), "gather output contains non-finite values");
+        let diff = gather.iter().zip(&sweep).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let mag = gather.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        eprintln!("gather vs sweep across the 32/128-key and 64-query tile boundaries: max |diff| {diff:e} (max |out| {mag:e})");
+        assert!(mag > 1e-3, "attention output is too small to compare: max |out| {mag:e}");
+        assert!(diff <= 5e-3 * mag.max(1e-3), "gather vs sweep across tile boundaries: max |diff| {diff:e} of max |out| {mag:e}");
+    }
 
     #[test]
     fn fixed_subgroup_without_size_requests() {
