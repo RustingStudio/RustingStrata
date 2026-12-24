@@ -908,7 +908,7 @@ pub(crate) mod dev {
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
     /// The calls run one at a time under the `Dev` lock, and each reads its results back before returning.
     fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) } }
-    fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
+    pub(crate) fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
         let mut n = 0;
         // 16-byte sections: float4 loads (deltanet_seq)
         let offs = sizes.iter().map(|s| { n += s.next_multiple_of(16); n - s.next_multiple_of(16) }).collect();

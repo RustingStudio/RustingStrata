@@ -453,7 +453,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
             let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-                let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+                let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}});
                 if stream { c["index"] = k.into(); }
                 c
             }).collect();

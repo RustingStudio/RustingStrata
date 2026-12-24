@@ -764,7 +764,7 @@ pub fn serve<'a>(
             if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
         }
         let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a.dump()}});
+            let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a.dump()}});
             if q.stream { c["index"] = k.into(); }
             c
         }).collect();

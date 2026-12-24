@@ -380,6 +380,21 @@ pub fn sse_head(c: &std::net::TcpStream) -> String {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n{}\r\n", cors(c))
 }
 
+/// Time of the first call in nanoseconds, shared by all requests.
+static STARTED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+/// Counter of tool calls in this process.
+static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Include the process id for servers starting on the same clock tick.
+pub fn call_id() -> String {
+    let started = *STARTED.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    call_id_at(started, std::process::id(), CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn call_id_at(started: u128, pid: u32, n: u64) -> String {
+    format!("call_{started:x}_{pid:x}_{n:x}")
+}
+
 /// `--cors-origin`: the origins whose pages may call the server (`*` for any). Not set: no CORS headers.
 pub static CORS_ORIGINS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
@@ -2069,5 +2084,22 @@ mod progress_tests {
         let (r, chunks) = progress_of(|| anyhow::bail!("cache lookup failed"));
         assert!(r.is_err());
         assert!(chunks.is_empty(), "{chunks:?}");
+    }
+}
+
+#[cfg(test)]
+mod call_id_tests {
+    #[test]
+    fn call_id_differs_in_a_row() {
+        let (a, b) = (super::call_id(), super::call_id());
+        assert_ne!(a, b);
+        assert_eq!(a.split('_').nth(1), b.split('_').nth(1));
+    }
+
+    #[test]
+    fn call_id_differs_after_restart() {
+        // A restart: the counter starts again from 0, the start time is new.
+        assert_ne!(super::call_id_at(100, 1, 0), super::call_id_at(101, 1, 0));
+        assert_ne!(super::call_id_at(100, 1, 0), super::call_id_at(100, 2, 0));
     }
 }

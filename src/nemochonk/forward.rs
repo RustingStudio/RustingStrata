@@ -78,6 +78,10 @@ pub struct NemoModel<'a> {
     /// CUDA can keep the squared activation between GEMMs on device, with different
     /// rounding from the old host path. Choose once when loading the model.
     device_moe: bool,
+    /// `--fixed-experts` (`STRATA_FIXED_EXPERTS`): no expert changes place once `held`, so a repeated prompt gives the same bits.
+    fixed: bool,
+    /// The experts in VRAM are final (`hold_experts`): lookups neither fill nor swap slots.
+    held: bool,
     /// Device copies of the recurrent layers (`Dev::nemo_gdp_new`), None for an attention layer; empty when a decode
     /// token cannot run them on the GPU (no GPU, or a matrix is not in VRAM).
     gdev: Vec<Option<crate::deepseek::mat::dev::NemoGdp>>,
@@ -114,7 +118,7 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 }
 
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
-/// A weight type without kernels on the open backend (MXFP4 on CUDA, F16 experts) is an error: the expert paths
+/// A weight type without kernels on the open backend (for example, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
 /// bytes go to `packs`.
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
@@ -345,6 +349,8 @@ impl<'a> NemoModel<'a> {
             device_moe: crate::deepseek::mat::dev_info().is_some_and(|(backend, ..)| {
                 backend != "cuda" || fast() || std::env::var("STRATA_NEMO_CUDA_MOE").as_deref() == Ok("1")
             }),
+            fixed: std::env::var_os("STRATA_FIXED_EXPERTS").is_some(),
+            held: false,
             gdev: vec![],
             on_device: false,
             ndev: None,
@@ -597,10 +603,45 @@ impl<'a> NemoModel<'a> {
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last);
             done += n;
-            if last { return out; }
+            if last { self.hold_experts(); return out; }
             crate::term::prefilled(n);
         }
         vec![]
+    }
+
+    /// With `--fixed-experts`, settles which experts are in VRAM: fills the room the first prompt left, then keeps the
+    /// placement for the life of the model. Runs after the first `prefill`; `serve` also calls it before its first
+    /// request, for `STRATA_WARMUP=0`. Does nothing without the flag.
+    pub fn hold_experts(&mut self) {
+        if !self.fixed || self.held { return; }
+        // The device copies of the recurrent layers come first, as in a prompt: the experts get what is left.
+        self.open_gdev();
+        let ne = self.cfg.n_expert;
+        // Expert by expert across the layers, so that no layer is left without.
+        'fill: for e in 0..ne {
+            for l in &self.layers {
+                let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &l.ffn else { continue };
+                if crate::deepseek::mat::budget_left() < (up_exps.data.len() + down_exps.data.len()) / ne { break 'fill; }
+                up_exps.expert_opt(e, ne, false);
+                down_exps.expert_opt(e, ne, false);
+            }
+        }
+        self.held = true;
+    }
+
+    /// Expert `e`'s two matrices with their VRAM slots. A miss takes free room, and has no slot when there is none.
+    /// Once `held`, a miss takes nothing, and an expert with one matrix in VRAM counts as a miss.
+    fn cached_expert<'m>(&self, up_exps: &Mat<'m>, down_exps: &Mat<'m>, e: usize) -> (Mat<'m>, Mat<'m>) {
+        let ne = self.cfg.n_expert;
+        if self.held {
+            let (up, down) = (up_exps.expert_host(e, ne), down_exps.expert_host(e, ne));
+            let resident = crate::deepseek::mat::dev::get().is_some_and(|d| {
+                let d = d.lock().unwrap();
+                d.resident(up.data) && d.resident(down.data)
+            });
+            if !resident { return (up, down); }
+        }
+        (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))
     }
 
     /// `STRATA_NEMO_CHECK_DEV=1`: each all-device decode token is also run on the host path from the same state, and
@@ -1080,7 +1121,7 @@ impl<'a> NemoModel<'a> {
                 });
                 if !cached { return (e, uses, up.staged(), down.staged()); }
             }
-            let (up, down) = (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false));
+            let (up, down) = self.cached_expert(up_exps, down_exps, e);
             // An expert with only one matrix in VRAM streams both: the call needs them on one device.
             let both = up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED) && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
             if both { (e, uses, up, down) } else { (e, uses, up_exps.expert_host(e, ne).staged(), down_exps.expert_host(e, ne).staged()) }
@@ -1301,16 +1342,17 @@ impl<'a> NemoModel<'a> {
             self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh, pre_shared)
         } else {
             // Where each expert runs: the ones in VRAM on the GPU (one round trip for the ups, one for the downs), the
-            // others on the CPU from the mapped file, both at once. `expert_opt(.., false)` fills free expert-cache room
+            // others on the CPU from the mapped file, both at once. `cached_expert` fills free expert-cache room
             // and never evicts.
             let mut exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter()
-                .map(|(&e, uses)| (e, uses, up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))).collect();
+                .map(|(&e, uses)| { let (up, down) = self.cached_expert(up_exps, down_exps, e); (e, uses, up, down) }).collect();
             let resident = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu.is_some() && x.3.gpu.is_some();
             HITS[0].fetch_add(exs.iter().filter(|x| resident(x)).count() as u64, std::sync::atomic::Ordering::Relaxed);
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // The cache follows what the text routes to: the most used of the experts that missed may take the slots of
-            // a less used resident one (`Dev::admit`, one expert a layer at most). `STRATA_NEMO_NOADMIT=1` turns it off.
-            if std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
+            // a less used resident one (`Dev::admit`, one expert a layer at most). `STRATA_NEMO_NOADMIT=1` and
+            // `--fixed-experts` turn it off.
+            if !self.fixed && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
                 let mut d = d.lock().unwrap();
                 let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
                 let miss: Vec<usize> = (0..exs.len()).filter(|&i| !resident(&exs[i])).collect();
@@ -1472,7 +1514,7 @@ mod tests {
         use crate::quant::GgmlType::*;
         assert!(gpu_ok(F16, "vulkan", false) && gpu_ok(F16, "cuda", false));
         assert!(!gpu_ok(F16, "vulkan", true) && !gpu_ok(F16, "cuda", true), "F16 experts have no kernels");
-        assert!(gpu_ok(MXFP4, "vulkan", true) && gpu_ok(MXFP4, "hip", true) && !gpu_ok(MXFP4, "cuda", true));
+        assert!(gpu_ok(MXFP4, "vulkan", true) && gpu_ok(MXFP4, "hip", true) && gpu_ok(MXFP4, "cuda", true));
         assert!(gpu_ok(BF16, "vulkan", true) && gpu_ok(Q4K, "cuda", true));
     }
 

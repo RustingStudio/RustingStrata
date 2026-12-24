@@ -1,4 +1,4 @@
-//! Tencent Hy4-flash (`hy_v4_flash`): hyper-connection streams, gated MLA attention with sinks, latent MoE, Engram.
+//! Tencent Hy4-flash and Hy4.1-flash (`hy_v4_flash`): hyper-connection streams, gated MLA attention with sinks, latent MoE, Engram.
 //! CPU forward that mirrors llama.cpp `src/models/hy-v4-flash.cpp`; matvecs and routed experts reuse `deepseek::mat`.
 pub mod chat;
 pub mod forward;
@@ -12,8 +12,8 @@ pub const ARCH: &str = "hy_v4_flash";
 #[derive(Debug, Clone)]
 pub struct Hy4Config {
     pub n_layer: usize,
-    /// Prompt plus reply limit: `--ctx`, else the trained context (32768 when the file does not say). Every layer
-    /// keeps the key rows of all positions, so RAM is the real bound.
+    /// Prompt plus reply limit: `--ctx`, else the trained context (32768 when the file does not say). Sparse layers
+    /// keep the key rows of all positions. Sliding layers keep a bounded window.
     pub n_ctx: usize,
     pub n_embd: usize,
     pub n_vocab: usize,

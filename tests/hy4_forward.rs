@@ -1,4 +1,5 @@
 //! Gated by STRATA_HY4_MODEL (path to shard 1 of Hy4-flash). Skips when unset.
+mod common;
 use rusting_strata::{gguf::Gguf, hy4::forward::Hy4Model, tokenizer::Tokenizer};
 
 #[test]
@@ -27,4 +28,27 @@ fn chunked_prefill_matches_token_by_token() {
     for &t in &toks { stepped = b.step(t); }
     let worst = chunked.iter().zip(&stepped).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
     assert!(worst < 1e-3, "chunked prefill logits differ by {worst}");
+}
+
+/// Replay a prompt after a different conversation has compacted its sliding
+/// windows and populated the sparse index. Use fixed placement on GPU.
+#[test]
+#[ignore = "requires Hy4 weights and enough memory for a 2049-token prompt"]
+fn reset_discards_device_and_host_history() {
+    let _guard = common::gpu_lock();
+    let path = std::env::var("STRATA_HY4_MODEL").expect("path to shard 1");
+    let g = Gguf::open(std::path::Path::new(&path)).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let mut m = Hy4Model::new(&g).unwrap();
+    let short = tok.encode(&"The capital of France is Paris. ".repeat(150)).unwrap();
+    let long = tok.encode(&"One two three four five six seven eight. ".repeat(500)).unwrap();
+    let first = m.prefill(&short[..513]);
+    m.reset();
+    let long_logits = m.prefill(&long[..2049]);
+    assert!(long_logits.iter().all(|v| v.is_finite()));
+    m.reset();
+    let replay = m.prefill(&short[..513]);
+    assert_eq!(first.len(), m.cfg.n_vocab);
+    assert_eq!(first.len(), replay.len());
+    assert!(first.iter().zip(replay).all(|(&x, y)| (x - y).abs() < 1e-3));
 }
