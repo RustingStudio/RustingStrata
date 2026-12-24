@@ -2,6 +2,8 @@
 //! CPU forward that mirrors llama.cpp `src/models/hy-v4-flash.cpp`; matvecs and routed experts reuse `deepseek::mat`.
 pub mod chat;
 pub mod forward;
+mod placement;
+mod warmup;
 
 use crate::deepseek::EngramConfig;
 use crate::gguf::Gguf;

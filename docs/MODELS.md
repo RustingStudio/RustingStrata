@@ -512,15 +512,16 @@ Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 ## Hy4.1-flash
 
 For [Tencent Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash), use the
-[AngelSlim GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF). Put both Q4_K_M shards
-in one directory and pass the first one. They total about 168 GB (157 GiB).
+[AngelSlim GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF). Put both shards in one directory and pass the first one.
+IQ2_CH totals about 126 GB (117 GiB) and Q4_K_M about 168 GB (157 GiB).
 
 ```bash
 M=Hy4.1-flash-Q4_K_M-00001-of-00002.gguf
 rustingstrata check --model "$M"
 rustingstrata chat --model "$M" --backend cuda
 rustingstrata serve --model "$M" --backend vulkan --addr 127.0.0.1:8080
-rustingstrata bench --model "$M" --backend cuda --pp 32,511,513,2048,2049,4096,8192,8192 --tg 32 --reps 2
+# Short smoke test. Omit --device 0,1 for one GPU.
+rustingstrata bench --model "$M" --backend cuda --device 0,1 --pp 16 --tg 8 --reps 1 --fixed-experts
 ```
 
 Text only, greedy decode. Chat and serve pick the reasoning and tool markers from the tokenizer.
@@ -532,10 +533,22 @@ STRATA_HY4_MODEL="$M" STRATA_DS_GPU=1 STRATA_DS_BACKEND=cuda STRATA_FIXED_EXPERT
   cargo test --release --test hy4_forward reset_discards_device_and_host_history -- --ignored
 ```
 
-The 63 GB Engram lookup table stays memory-mapped on the host. Leave RAM for it, the KV cache
-and any expert weights that miss VRAM. The engine caches experts on demand. By default it budgets
-80% of free VRAM for weights. On a large card, `STRATA_DS_GPU_EXPERTS` sets that budget in decimal
-GB. Leave room for prompt buffers and KV. Use `--device 0,1` to spread weights across two GPUs.
+The 63 GB Engram table stays memory-mapped on the host. When the main shard is too large
+for automatic preload, the engine can warm just the routed experts in the background on
+local storage. This starts at first prefill if available RAM covers the experts plus 6 GiB.
+For IQ2_CH the experts alone take about 41 GiB. The OS can reclaim these pages.
+Set `STRATA_PRELOAD=0` to skip automatic warmup.
+
+With `--device 0,1` on CUDA or Vulkan, the engine splits layers by GPU memory budget
+and runs attention on the GPU holding the query projection. It distributes routed experts
+by remaining cache space, keeps each expert's three projections together and runs the
+cards' batches concurrently. If all cache budgets are exhausted, it distributes the work
+evenly and streams weights. Dense weights load first. `STRATA_DS_GPU_EXPERTS` sets a
+weight budget in decimal GB for cache placement, not a hard limit on device allocations.
+
+The short test checks that inference runs. For throughput comparisons, use the same
+weights and settings with `--pp 32,511,513,2048,2049,4096,8192,8192 --tg 32 --reps 2`.
+Report prefill and decode separately and note any other GPU work and disk reads.
 
 CUDA and Vulkan batch routed experts and compute compressed attention with sinks. Sliding layers
 discard old KV rows in blocks. Sparse layers keep their history. To compare with CPU attention set
