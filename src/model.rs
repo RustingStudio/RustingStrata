@@ -8,7 +8,6 @@ use crate::cpu_moe::{self, Q8K};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod delta_avx2;
-use std::cell::OnceCell;
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
 use anyhow::Context;
@@ -209,16 +208,17 @@ impl<'a> Model<'a> {
     }
 
     fn mv(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
-        self.mv_cached(t, x, &OnceCell::new())
+        self.mv_cached(t, x, &cpu_moe::q8o::MvCache::new())
     }
 
-    fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &OnceCell<Vec<Q8K>>) -> Vec<f32> {
+    fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &cpu_moe::q8o::MvCache) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
         if self.fast_matvec && cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
-            cpu_moe::q8o::matvec_q8o(t, x, &mut y);
+            activation.matvec_q8o(t, x, &mut y);
         } else if let Some(dot) = self.integer_kernel(t) {
-            cpu_moe::matvec_q8k(t, activation.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
+            activation.debug_check_input(x);
+            cpu_moe::matvec_q8k(t, activation.q8k.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
         } else if self.fast_matvec {
             t.matmul(x, 1, &mut y);
         } else {
@@ -970,7 +970,7 @@ impl<'a> Model<'a> {
         let t = |s: &str| self.w.get(&format!("{p}{s}.weight"));
         let mut xn = vec![0f32; r.len()];
         self.gnorm(r, &t("norm").unwrap().to_f32(), &mut xn);
-        let q = OnceCell::new();
+        let q = cpu_moe::q8o::MvCache::new();
         let lo: Vec<f32> = self.mv_cached(&t("down").unwrap(), &xn, &q).into_iter().map(|v| ops::silu(v / hc)).collect();
         let up = self.mv(&t("up").unwrap(), &lo);
         let mut mixed = vec![0f32; n];
@@ -1133,7 +1133,7 @@ impl<'a> Model<'a> {
     /// The PLE block (`build_ple`) on the stack `r`: a per-stream gate from key·query scales the value, and the
     /// normalized gated rows feed a causal conv dilated by the n-gram size. r += gated + silu(conv).
     fn ple(&self, il: usize, r: &mut [f32], emb: &[f32], hist: &mut [f32]) {
-        let q = OnceCell::new();
+        let q = cpu_moe::q8o::MvCache::new();
         let key = self.mv_cached(&self.t(il, "ple_key.weight"), emb, &q);
         let value = self.mv_cached(&self.t(il, "ple_value.weight"), emb, &q);
         self.ple_mix(il, r, &key, &value, hist);
@@ -1271,7 +1271,7 @@ impl<'a> Model<'a> {
 
     fn deltanet(&self, il: usize, h: &[f32], conv: &mut [f32], s: &mut [f32]) -> Vec<f32> {
         let hr = self.dense_rot(il, h);
-        let (qr, qh) = (OnceCell::new(), OnceCell::new());
+        let (qr, qh) = (cpu_moe::q8o::MvCache::new(), cpu_moe::q8o::MvCache::new());
         let qkv = self.mv_cached(&self.t(il, "attn_qkv.weight"), &hr, &qr);
         let z = self.mv_cached(&self.t(il, "attn_gate.weight"), &hr, &qr);
         let beta = self.mv_cached(&self.t(il, "ssm_beta.weight"), h, &qh);
@@ -1554,7 +1554,7 @@ impl<'a> Model<'a> {
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
-        let q = OnceCell::new();
+        let q = cpu_moe::q8o::MvCache::new();
         let qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
@@ -1648,7 +1648,7 @@ impl<'a> Model<'a> {
         let rot = self.rot(il).filter(|r| r.dense || down_name == "ffn_down_exps.weight");
         let hr = rot.map(|r| r.rotated(h));
         let h = hr.as_deref().unwrap_or(h);
-        let activation = OnceCell::new();
+        let activation = cpu_moe::q8o::MvCache::new();
         let mut a = self.mv_cached(gate, h, &activation);
         for (x, u) in a.iter_mut().zip(self.mv_cached(up, h, &activation)) { *x = ops::silu(*x) * u; }
         let mut y = match rot { Some(r) => self.mv(down, &r.rotated(&a)), None => self.mv(down, &a) };
@@ -2694,20 +2694,20 @@ mod tests {
             }
             let t = Tensor { ty, cols, rows, data: &data, scale: 0.75 };
             let x: Vec<f32> = (0..cols).map(|i| ((i * 31 % 193) as f32 - 90.0) / 97.0).collect();
-            let cache = OnceCell::new();
+            let cache = cpu_moe::q8o::MvCache::new();
             let got = model.mv_cached(&t, &x, &cache);
             let mut reference = vec![0.0; rows];
             t.matvec(&x, &mut reference);
             // The integer path where `mv_cached` takes it: Q8_0 in whole 256-column blocks with AVX2, and in its own
             // 32-value blocks where the shared integer path is the default (no AVX2).
             if model.integer_kernel(&t).is_some() {
-                assert!(cache.get().is_some());
+                assert!(cache.q8k.get().is_some());
                 let up = Tensor { scale: 1.25, ..t };
                 assert_eq!(model.mv_cached(&up, &x, &cache), model.mv(&up, &x));
                 let peak = reference.iter().copied().map(f32::abs).fold(0.0, f32::max);
                 for (a, b) in got.iter().zip(&reference) { assert!((a - b).abs() < 0.01 * peak); }
             } else {
-                assert!(cache.get().is_none());
+                assert!(cache.q8k.get().is_none());
                 for (a, b) in got.iter().zip(&reference) {
                     assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "{ty:?}: {a} vs {b}");
                 }

@@ -210,6 +210,10 @@ pub(crate) fn matvec_q8o(t: &Tensor, x: &[f32], y: &mut [f32]) {
     assert_eq!(t.cols, x.len());
     assert_eq!(t.rows, y.len());
     let xq = quantize_q8o(x);
+    matvec_q8o_cached(t, &xq, y);
+}
+
+fn matvec_q8o_cached(t: &Tensor, xq: &[Q8O], y: &mut [f32]) {
     let rb = t.row_bytes();
     y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
         let mut k = 0;
@@ -219,9 +223,9 @@ pub(crate) fn matvec_q8o(t: &Tensor, x: &[f32], y: &mut [f32]) {
                 let r = c * 32 + k;
                 let rows = &t.data[r * rb..(r + 4) * rb];
                 let v = match t.ty {
-                    GgmlType::Q4_0 => avx2::dot4_rows_q8o::<18>(rows, rb, &xq),
-                    GgmlType::Q5_0 => avx2::dot4_rows_q8o::<22>(rows, rb, &xq),
-                    GgmlType::Q8_0 => avx2::dot4_rows_q8o::<34>(rows, rb, &xq),
+                    GgmlType::Q4_0 => avx2::dot4_rows_q8o::<18>(rows, rb, xq),
+                    GgmlType::Q5_0 => avx2::dot4_rows_q8o::<22>(rows, rb, xq),
+                    GgmlType::Q8_0 => avx2::dot4_rows_q8o::<34>(rows, rb, xq),
                     _ => unreachable!("unexpected weight type for Q8_0 activations"),
                 };
                 for j in 0..4 { ys[k + j] = v[j] * t.scale; }
@@ -230,10 +234,55 @@ pub(crate) fn matvec_q8o(t: &Tensor, x: &[f32], y: &mut [f32]) {
         }
         while k < ys.len() {
             let r = c * 32 + k;
-            ys[k] = dot_q8o(t.ty, &t.data[r * rb..(r + 1) * rb], &xq) * t.scale;
+            ys[k] = dot_q8o(t.ty, &t.data[r * rb..(r + 1) * rb], xq) * t.scale;
             k += 1;
         }
     });
+}
+
+/// Single-token activation quantization cache for one immutable input scope (`Q8_K` and/or `Q8_0`).
+///
+/// # Invariant
+/// Every call sharing an `MvCache` must pass the exact same unchanged input slice
+/// (same pointer, width, and bit-level contents). In debug builds, a content/pointer
+/// fingerprint asserts this invariant on every reuse.
+#[derive(Default)]
+pub(crate) struct MvCache {
+    pub(crate) q8k: std::cell::OnceCell<Vec<super::Q8K>>,
+    q8o: std::cell::OnceCell<Vec<Q8O>>,
+    #[cfg(debug_assertions)]
+    fingerprint: std::cell::OnceCell<u64>,
+}
+
+impl MvCache {
+    pub(crate) fn new() -> Self { Self::default() }
+
+    #[inline]
+    pub(crate) fn debug_check_input(&self, x: &[f32]) {
+        #[cfg(debug_assertions)]
+        {
+            let fp = input_fingerprint(&[x]);
+            let stored = *self.fingerprint.get_or_init(|| fp);
+            debug_assert_eq!(stored, fp, "MvCache reused with different input data");
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = x;
+    }
+
+    /// Quantize `x` into `Q8O` once per `MvCache` scope and compute `y = t · x`.
+    pub(crate) fn matvec_q8o(&self, t: &Tensor, x: &[f32], y: &mut [f32]) {
+        assert!(ggml_uses_q8o(t));
+        assert_eq!(t.cols, x.len());
+        assert_eq!(t.rows, y.len());
+        self.debug_check_input(x);
+        let xq = self.q8o.get_or_init(|| quantize_q8o(x));
+        matvec_q8o_cached(t, xq, y);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn q8o_ptr(&self) -> Option<*const Q8O> {
+        self.q8o.get().map(Vec::as_ptr)
+    }
 }
 
 /// One output vector per input. Quantize each input once.
@@ -549,6 +598,56 @@ mod tests {
                 assert_eq!(y[r].to_bits(), want.to_bits(), "{} row {r}", ty.name());
             }
         }
+    }
+
+    #[test]
+    fn mv_cache_reuses_q8o_and_populates_q8k_independently() {
+        let (rows, cols) = (5usize, 256usize);
+        let mk_data = |ty: GgmlType| {
+            let mut data: Vec<u8> = (0..rows * ty.row_bytes(cols as u64)).map(|i| (i * 41 + 7) as u8).collect();
+            for block in data.chunks_exact_mut(ty.block_bytes()) {
+                block[..2].copy_from_slice(&f16::from_f32(0.025).to_le_bytes());
+            }
+            data
+        };
+        let d_q4 = mk_data(GgmlType::Q4_0);
+        let d_q8 = mk_data(GgmlType::Q8_0);
+        let t_q4 = Tensor { ty: GgmlType::Q4_0, cols, rows, data: &d_q4, scale: 1.0 };
+        let t_q8 = Tensor { ty: GgmlType::Q8_0, cols, rows, data: &d_q8, scale: 1.25 };
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.13).sin()).collect();
+        let mut y_q4 = vec![0.0; rows];
+        let mut y_q8 = vec![0.0; rows];
+        let mut ref_q4 = vec![0.0; rows];
+        let mut ref_q8 = vec![0.0; rows];
+        let cache = MvCache::new();
+        assert!(cache.q8o_ptr().is_none() && cache.q8k.get().is_none());
+        cache.matvec_q8o(&t_q4, &x, &mut y_q4);
+        let ptr1 = cache.q8o_ptr().expect("q8o should be populated");
+        assert!(cache.q8k.get().is_none(), "q8o must not populate q8k");
+        cache.matvec_q8o(&t_q8, &x, &mut y_q8);
+        assert_eq!(cache.q8o_ptr(), Some(ptr1), "q8o buffer must be reused across projections");
+        matvec_q8o(&t_q4, &x, &mut ref_q4);
+        matvec_q8o(&t_q8, &x, &mut ref_q8);
+        assert_eq!(y_q4, ref_q4);
+        assert_eq!(y_q8, ref_q8);
+        let _ = cache.q8k.get_or_init(|| super::super::quantize_q8k(&x));
+        assert_eq!(cache.q8o_ptr(), Some(ptr1));
+        assert!(cache.q8k.get().is_some());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MvCache reused with different input data")]
+    fn mv_cache_rejects_mutated_input_in_debug() {
+        let (rows, cols) = (2usize, 64usize);
+        let data = vec![0u8; rows * GgmlType::Q8_0.row_bytes(cols as u64)];
+        let t = Tensor { ty: GgmlType::Q8_0, cols, rows, data: &data, scale: 1.0 };
+        let mut x = vec![1.0f32; cols];
+        let mut y = vec![0.0f32; rows];
+        let cache = MvCache::new();
+        cache.matvec_q8o(&t, &x, &mut y);
+        x[0] = -1.0;
+        cache.matvec_q8o(&t, &x, &mut y);
     }
 
     #[test]
