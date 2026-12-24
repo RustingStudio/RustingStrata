@@ -2540,7 +2540,12 @@ mod avx2 {
                     for (u, v) in v.into_iter().enumerate() { put(t + u, v); }
                     t += 4;
                 }
-                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(tile, [xq[t].as_ref()])[0]); }
+                match n - t {
+                    3 => for (u, v) in $kern::<3, V $(, {$g})*>(tile, [xq[t].as_ref(), xq[t + 1].as_ref(), xq[t + 2].as_ref()]).into_iter().enumerate() { put(t + u, v); },
+                    2 => for (u, v) in $kern::<2, V $(, {$g})*>(tile, [xq[t].as_ref(), xq[t + 1].as_ref()]).into_iter().enumerate() { put(t + u, v); },
+                    1 => put(t, $kern::<1, V $(, {$g})*>(tile, [xq[t].as_ref()])[0]),
+                    _ => {}
+                }
             }
             true
         }}; }
