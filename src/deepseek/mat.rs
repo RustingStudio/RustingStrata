@@ -28,6 +28,8 @@ pub(crate) mod dev {
     type FreeTs = std::collections::BTreeSet<usize>;
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
     pub(crate) struct Part {
+        // Logical slot in Dev::parts. May differ from the physical --device index.
+        index: usize,
         pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
         pub(crate) budget: usize, room: usize, device: usize, hits: u64, fills: u64,
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
@@ -44,6 +46,12 @@ pub(crate) mod dev {
         /// The chunk dense matrices (`upload_dense`) are carved from. Kept apart from `arena`: `release` frees whole
         /// `arena` chunks, and a dense matrix is never evicted.
         dense: Option<(Buf, usize)>,
+    }
+    impl Part {
+        fn resident_ptr(&self, id: u32) -> Option<u64> {
+            if gpu_of(id) != self.index { return None; }
+            Some(self.ts.get((id & (1 << SHIFT) - 1) as usize)?.ptr)
+        }
     }
     /// Bytes of one `arena` chunk. A HIP allocation rounds up to 2 MiB, so a 1.7 MiB expert matrix allocated on its
     /// own took 2 MiB (a 2.46 MiB one 4 MiB) of VRAM; carved from 64 MiB chunks it takes its size.
@@ -601,7 +609,7 @@ pub(crate) mod dev {
         // (MADV_DONTNEED) would zero-fill its pages.
         let empty = || Buf::new(0, 0, ());
         let mut d = Dev::default();
-        d.parts.push(Part { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+        d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
             stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
             scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
         let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
@@ -617,7 +625,7 @@ pub(crate) mod dev {
         // Each model repacks a tensor onto a heap of its own; the copy in VRAM is found under the tensor in the file.
         let empty = || Buf::new(0, 0, ());
         let mut d = Dev::default();
-        d.parts.push(Part { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+        d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
             stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
             scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
         let (tensor, other) = ([0u8; 64], [0u8; 64]);
@@ -675,7 +683,7 @@ pub(crate) mod dev {
                     d.exs.push((id, pos, pos as u64, 1.0));
                 }
                 let empty = || Buf::new(0, 0, ());
-                d.parts.push(Part { be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
+                d.parts.push(Part { index: device, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
                     device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
             }
             (d, mem, fail)
@@ -891,7 +899,7 @@ pub(crate) mod dev {
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None })
+            Some(Part { index: i, device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None })
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
@@ -922,6 +930,18 @@ pub(crate) mod dev {
             if n > 0 && let Some(p) = self.parts.first_mut() {
                 p.bytes = p.bytes.saturating_sub(n);
             }
+        }
+        /// Spread complete Hy4 layers across the selected cards before uploading any matrices.
+        pub(crate) fn split_layers(&mut self, mut layers: &[usize]) {
+            if self.parts.len() < 2 || std::env::var_os("STRATA_DS_ROOM_GB").is_some() { return; }
+            let mut total = self.parts.iter().map(|p| p.budget).sum();
+            for p in &mut self.parts {
+                p.room = layer_room(&mut layers, p.budget, total);
+                total -= p.budget;
+            }
+        }
+        pub(crate) fn expert_capacity(&self) -> Vec<usize> {
+            self.parts.iter().map(|p| p.budget.saturating_sub(p.bytes)).collect()
         }
         pub fn bytes(&self) -> usize {
             self.parts.iter().map(|p| p.bytes).sum::<usize>().saturating_sub(self.freed.load(std::sync::atomic::Ordering::Relaxed))
@@ -1165,6 +1185,12 @@ pub(crate) mod dev {
             self.expert_before(data, ty, rows, cols, scale, evict, u64::MAX, None, false)
         }
         fn expert_before(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool, before: u64, victims: Option<&mut Victims>, replay: bool) -> Option<u32> {
+            self.expert_on(data, ty, rows, cols, scale, evict, before, victims, replay, None)
+        }
+        pub(crate) fn placed_expert(&mut self, m: &Mat, card: usize, evict: bool) -> Option<u32> {
+            self.expert_on(m.data, m.ty, m.rows, m.cols, m.scale, evict, u64::MAX, None, false, Some(card))
+        }
+        fn expert_on(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool, before: u64, victims: Option<&mut Victims>, replay: bool, card: Option<usize>) -> Option<u32> {
             let group = self.group.take();
             self.reclaim();
             let k = data.as_ptr() as usize;
@@ -1194,8 +1220,11 @@ pub(crate) mod dev {
             // The GPU with the most free budget used to win per expert, which spread every layer over both cards.
             let pref = group.and_then(|(base, len)| self.affinity(base, len));
             let room = |s: &Self, d: usize| s.expert_fits(d, data.len()).then(|| s.parts[d].budget.saturating_sub(s.parts[d].bytes));
-            let pick = pref.filter(|&d| room(self, d).is_some())
-                .or_else(|| (0..self.parts.len()).filter_map(|d| room(self, d).map(|r| (r, d))).max().map(|(_, d)| d));
+            let pick = match card {
+                Some(d) => room(self, d).map(|_| d),
+                None => pref.filter(|&d| room(self, d).is_some())
+                    .or_else(|| (0..self.parts.len()).filter_map(|d| room(self, d).map(|r| (r, d))).max().map(|(_, d)| d)),
+            };
             if !replay && let Some(d) = pick {
                 let i = self.upload_expert(d, data, ty, rows, cols, scale)?;
                 self.parts[d].fills += 1;
@@ -1208,7 +1237,7 @@ pub(crate) mod dev {
             let Some(cutoff) = now.checked_sub(96).map(|n| n.min(before)) else { return Some(STAGED) };
             let matches = |id, key| {
                 let t = self.tensor(id);
-                t.ty == ty && t.rows == rows && t.cols == cols && !self.pinned.contains(&key)
+                card.is_none_or(|d| d == gpu_of(id)) && t.ty == ty && t.rows == rows && t.cols == cols && !self.pinned.contains(&key)
             };
             let victim = if let Some(index) = victims.filter(|_| !lfu) {
                 index.oldest((ty as u32, rows, cols), &self.exs, cutoff, matches)
@@ -1381,17 +1410,25 @@ pub(crate) mod dev {
         }
         /// `weights` as tensors for the GEMV: a view of each matrix (the staged ones live in the buffer returned first).
         pub(crate) fn tensors(&self, p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<GpuTensor>)> {
-            let (b, ptrs) = self.weights(p, sides)?;
-            let ts = sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect();
-            Some((b, ts))
+            Self::tensors_on(p, sides)
+        }
+        fn tensors_on(p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<GpuTensor>)> {
+            let (b, ptrs) = Self::weights_on(p, sides)?;
+            Some((b, Self::as_tensors(sides, ptrs)))
+        }
+        fn as_tensors(sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
+            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect()
         }
         /// The device addresses of the matrices of `sides`, in order. The staged ones are copied into one buffer (the
         /// first value; the caller keeps it until the results are read): one allocation for the chunk, because an
         /// allocation a matrix costs Vulkan over a millisecond each.
         pub(crate) fn weights(&self, p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<u64>)> {
+            Self::weights_on(p, sides)
+        }
+        fn weights_on(p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<u64>)> {
             let n = Self::stage_bytes(sides);
             let b = if n == 0 { Buf::new(0, 0, ()) } else { p.be.alloc(n).ok()? };
-            let ptrs = self.stage_weights(p, sides, &b, 0)?;
+            let ptrs = Self::stage_weights_on(p, sides, &b, 0)?;
             Some((b, ptrs))
         }
         fn stage_bytes(sides: &[&[Mat]]) -> usize {
@@ -1454,7 +1491,10 @@ pub(crate) mod dev {
             p.be.get(&b, 0, np * rows).ok()
         }
 
-        fn stage_weights(&self, p: &Part, sides: &[&[Mat]], b: &Buf, mut off: usize) -> Option<Vec<u64>> {
+        fn stage_weights(&self, p: &Part, sides: &[&[Mat]], b: &Buf, off: usize) -> Option<Vec<u64>> {
+            Self::stage_weights_on(p, sides, b, off)
+        }
+        fn stage_weights_on(p: &Part, sides: &[&[Mat]], b: &Buf, mut off: usize) -> Option<Vec<u64>> {
             sides.iter().flat_map(|s| s.iter()).map(|m| Some(match m.gpu? {
                 STAGED => {
                     let ptr = b.addr() + off as u64;
@@ -1462,7 +1502,7 @@ pub(crate) mod dev {
                     off += m.data.len().next_multiple_of(64);
                     ptr
                 }
-                t => self.tensor(t).ptr,
+                t => p.resident_ptr(t)?,
             })).collect()
         }
         /// Inkling's routed experts of one token in one round trip: `gus[i]` x (n gates, then n ups), the activation
@@ -1513,21 +1553,36 @@ pub(crate) mod dev {
             gs.first()?;
             if lim <= 0.0 || !(1..=4).contains(&nt) || gs.len() != us.len() || gs.len() != downs.len() { return None; }
             let d = batch_card(self.deepseek, gs.iter().chain(us).chain(downs).map(|m| m.gpu))?;
-            let (p, ne, nf, nl) = (&self.parts[d], gs.len(), downs[0].cols, downs[0].rows);
+            Self::swiglu_experts_on(&self.parts[d], gs, us, downs, x, nt, lim)
+        }
+        pub(crate) fn swiglu_experts_on(p: &Part, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32) -> Option<Vec<f32>> {
+            let (ne, nf, nl) = (gs.len(), downs[0].cols, downs[0].rows);
             if x.len() > p.x.len() / 4 || ne * nt * (2 * nf + nl) > p.y.len() / 4 - IDS { return None; }
             p.be.put(x, &p.x, 0).ok()?;
-            let ((owned, ts), at) = (self.tensors(p, &[gs, us, downs])?, |i: usize| p.y.addr() + (4 * i) as u64);
+            // The same staging space serves successive layers and tokens. Reuse
+            // prefill slots once their transfer stream has joined.
+            let sides = [gs, us, downs];
+            let bytes = Self::stage_bytes(&sides);
+            let (owned, ts) = if bytes > 0 && bytes <= 3 * SLOT {
+                let mut slots = p.slots.lock().unwrap();
+                if slots.len() < bytes { *slots = p.be.alloc(bytes).ok()?; }
+                let ptrs = Self::stage_weights_on(p, &sides, &slots, 0)?;
+                (slots.clone(), Self::as_tensors(&sides, ptrs))
+            } else {
+                Self::tensors_on(p, &sides)?
+            };
+            let at = |i: usize| p.y.addr() + (4 * i) as u64;
             let mv = |w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| if nt == 1 { p.be.gemv(w, x, y) } else { p.be.gemvn(w, x, xs, y, ys, nt) };
             let (cols, gu) = (gs[0].cols, ne * nt * nf);
             let refs: Vec<&GpuTensor> = ts.iter().collect();
-            if nt > 1 || self.gemv_many(p, &refs[..2 * ne], p.x.addr(), 0, 2 * ne, at(0)).is_none() {
+            if nt > 1 || Self::gemv_many_on(p, &refs[..2 * ne], p.x.addr(), 0, 2 * ne, at(0)).is_none() {
                 for i in 0..ne {
                     mv(&ts[i], p.x.addr(), cols, at(i * nt * nf), nf).ok()?;
                     mv(&ts[ne + i], p.x.addr(), cols, at(gu + i * nt * nf), nf).ok()?;
                 }
             }
             p.be.swiglu_clamp(at(0), at(gu), gu, lim).ok()?;
-            if nt > 1 || self.gemv_many(p, &refs[2 * ne..], at(0), nf, 1, at(2 * gu)).is_none() {
+            if nt > 1 || Self::gemv_many_on(p, &refs[2 * ne..], at(0), nf, 1, at(2 * gu)).is_none() {
                 for i in 0..ne { mv(&ts[2 * ne + i], at(i * nt * nf), nf, at(2 * gu + i * nt * nl), nl).ok()?; }
             }
             trip();
@@ -1540,6 +1595,9 @@ pub(crate) mod dev {
         /// `p.y`. None (the caller runs its loop) off CUDA, on mixed shapes, scaled weights or offsets past i32.
         /// ponytail: CUDA only; the Vulkan moe_gemv's id * stride may not be 64-bit, check before enabling it there.
         fn gemv_many(&self, p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
+            Self::gemv_many_on(p, ws, x, xs, xg, y)
+        }
+        fn gemv_many_on(p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
             let w0 = ws.first()?;
             if p.be.name() != "cuda" || ws.len() > IDS || ws.iter().any(|w| w.ty != w0.ty || w.rows != w0.rows || w.cols != w0.cols || w.scale != 1.0) { return None; }
             let (base, g, ids) = expert_offsets(&ws.iter().map(|w| w.ptr).collect::<Vec<_>>())?;
@@ -1659,10 +1717,13 @@ pub(crate) mod dev {
         /// sum of these experts' outputs. `lim` > 0 clamps as `ops::swiglu_clamp` (an extra launch). None when a matrix
         /// is on another GPU or the chunk does not fit.
         pub fn swiglu_chunk(&self, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
-            use crate::backend::GEMM_BM;
             gates.first()?;
             let d = batch_card(self.deepseek, gates.iter().chain(ups).chain(downs).map(|m| if m.scale == 1.0 { m.gpu } else { None }))?;
-            let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
+            Self::swiglu_chunk_on(&self.parts[d], gates, ups, downs, pairs, x, k, lim)
+        }
+        pub(crate) fn swiglu_chunk_on(p: &Part, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+            use crate::backend::GEMM_BM;
+            let (nf, nl) = (downs[0].cols, downs[0].rows);
             let (nt, np) = (x.len() / gates[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
             // GEMM tiles [weights, first pair | pairs << 32] of the gates, the ups, the downs.
             let (mut tiles, mut xrow) = (vec![], vec![]);
@@ -1675,7 +1736,7 @@ pub(crate) mod dev {
             let stream = p.be.beside_overlaps() && (0..gates.len()).any(|i| staged(i) > 0) && (0..gates.len()).all(|i| staged(i) <= SLOT);
             let slots = if stream {
                 let mut b = p.slots.lock().unwrap();
-                if b.len() < 3 * SLOT { *b = p.be.alloc(3 * SLOT).ok().unwrap_or(Buf::new(0, 0, ())); }
+                if b.len() < 3 * SLOT && let Ok(big) = p.be.alloc(3 * SLOT) { *b = big; }
                 (b.len() >= 3 * SLOT).then(|| b.clone())
             } else { None };
             let mut order: Vec<usize> = (0..gates.len()).collect();
@@ -1688,7 +1749,7 @@ pub(crate) mod dev {
                     let mut fill = SLOT;
                     for (o, &i) in order.iter().enumerate() {
                         for (side, mats) in sides.iter().enumerate() {
-                            if mats[i].gpu != Some(STAGED) { at_of[3 * i + side] = self.tensor(mats[i].gpu?).ptr; }
+                            if mats[i].gpu != Some(STAGED) { at_of[3 * i + side] = p.resident_ptr(mats[i].gpu?)?; }
                         }
                         if staged(i) == 0 { continue; }
                         if fill + staged(i) > SLOT { groups.push((o, o)); copies.push(vec![]); fill = 0; }
@@ -1704,7 +1765,7 @@ pub(crate) mod dev {
                     Buf::new(0, 0, ())
                 }
                 None => {
-                    let (owned, ptrs) = self.weights(p, &sides)?;
+                    let (owned, ptrs) = Self::weights_on(p, &sides)?;
                     for (j, a) in ptrs.into_iter().enumerate() { at_of[3 * (j % gates.len()) + j / gates.len()] = a; }
                     owned
                 }

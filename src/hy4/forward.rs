@@ -91,6 +91,8 @@ pub struct Hy4Model<'a> {
     out_w: Mat<'a>,
     engram_tab: Option<Mat<'a>>,
     layers: Vec<Layer<'a>>,
+    placement: super::placement::Placement,
+    warmup: Option<super::warmup::Warmup>,
     /// Per layer: one row of kv_rank + n_rot floats per position (normed compressed KV, then the rotated key part).
     keys: Vec<Vec<f32>>,
     device_keys: Vec<DeviceKeys>,
@@ -237,10 +239,10 @@ struct DeviceKeys {
 }
 
 impl DeviceKeys {
-    fn attention(&mut self, base: usize, all: &[f32], qn: &[f32], q: &[f32], sinks: &[f32], idx: &[u32], nt: usize) -> Option<Vec<f32>> {
+    fn attention(&mut self, owner: &Mat, base: usize, all: &[f32], qn: &[f32], q: &[f32], sinks: &[f32], idx: &[u32], nt: usize) -> Option<Vec<f32>> {
         use crate::deepseek::mat::dev;
         let dev = dev::get()?.lock().unwrap();
-        let p = dev.parts.first()?;
+        let p = dev.parts.get(dev.part_of(owner).unwrap_or(0))?;
         let be = &p.be;
         if !matches!(be.name(), "cuda" | "vulkan") { return None; }
         let (b, off) = dev::sections(p, &[4 * qn.len(), 4 * q.len(), 4 * sinks.len(), 4 * idx.len(), 4 * qn.len()])?;
@@ -287,7 +289,7 @@ fn mix_attention(cache: &mut DeviceKeys, cfg: &Hy4Config, l: &Layer, all: &[f32]
             if !(1..=2048).contains(&(idx.len() - idx[t] as usize)) { break; }
             idx[t + 1] = idx.len() as u32;
         }
-        if idx[nt] != 0 && let Some(y) = cache.attention(base, all, qn, q, &l.sinks, &idx, nt) { return y; }
+        if idx[nt] != 0 && let Some(y) = cache.attention(&l.q_b, base, all, qn, q, &l.sinks, &idx, nt) { return y; }
     }
     let keys: Vec<_> = sels.iter().enumerate().map(|(t, s)| {
         key_rows(all, s.as_deref(), p0 + t, start(p0 + t), cfg.kpool, kw)
@@ -349,8 +351,25 @@ impl<'a> Hy4Model<'a> {
         let hcw = |p: &str| -> Result<Hcw<'a>> {
             Ok(Hcw { f: Mat::load(g, &format!("{p}_fn.weight"))?, base: vec_f32(g, &format!("{p}_base.weight"))?, scale: vec_f32(g, &format!("{p}_scale.weight"))? })
         };
+        // Include grouped K/V projections, exclude routed stacks and host-only vectors.
+        let mut sizes = vec![0; cfg.n_layer];
+        if let Some(device) = crate::deepseek::mat::dev::get() {
+            let mut d = device.lock().unwrap();
+            if d.parts.len() > 1 {
+                for (name, tensor) in &g.tensors {
+                    if tensor.dims.len() < 2 || name.contains("_exps") { continue; }
+                    if let Some(il) = name.strip_prefix("blk.").and_then(|n| n.split('.').next()?.parse::<usize>().ok())
+                        && let Some(size) = sizes.get_mut(il) {
+                        let ty = GgmlType::from_u32(tensor.ty)?;
+                        *size += ty.row_bytes(tensor.dims[0]) * tensor.dims[1..].iter().product::<u64>() as usize;
+                    }
+                }
+                d.split_layers(&sizes);
+            }
+        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for il in 0..cfg.n_layer {
+        for (il, size) in sizes.into_iter().enumerate() {
+            if size > 0 { crate::deepseek::mat::dev_pick(size); }
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}.weight"));
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}.weight"));
             let nh = cfg.n_head[il];
@@ -408,12 +427,18 @@ impl<'a> Hy4Model<'a> {
                 swa: cfg.swa[il],
             });
         }
+        let engram_tab = if cfg.engram.is_some() { Some(host_mat(g, "per_layer_token_embd.weight")?) } else { None };
+        // Engram reads scattered 96-byte rows. Avoid fetching an entire readahead
+        // window for each, even when the main shard alone fits in RAM.
+        if let Some(t) = &engram_tab { crate::weights::random_access_always(t.data); }
         Ok(Hy4Model {
             tok_embd: host_mat(g, "token_embd.weight")?,
             out_hc: hcw("output_hc")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
-            engram_tab: if cfg.engram.is_some() { Some(host_mat(g, "per_layer_token_embd.weight")?) } else { None },
+            engram_tab,
+            placement: super::placement::Placement::new(cfg.n_expert),
+            warmup: super::warmup::Warmup::plan(g, cfg.n_layer),
             keys: vec![vec![]; cfg.n_layer],
             device_keys: vec![DeviceKeys::default(); cfg.n_layer],
             idx_open: vec![vec![]; cfg.n_layer],
@@ -716,7 +741,7 @@ impl<'a> Hy4Model<'a> {
                 let (rin, sh) = rest.split_at(routed_down.rows);
                 self.tr("ffn_moe_logits", il as i32, logits);
                 let sel = route(logits, bias, cfg);
-                if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+                if self.warmup.as_ref().is_none_or(|w| !w.done()) && !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
                     for &(e, _) in &sel {
                         for m in [gexps, uexps, dexps] { m.prefetch_expert(e, cfg.n_expert); }
                     }
@@ -731,12 +756,12 @@ impl<'a> Hy4Model<'a> {
                 let (share, fixed) = self.share();
                 // A miss the GPU takes replaces the least recently used VRAM slot, so the expert is resident the next
                 // time it is picked (`STRATA_DS_NOEVICT`: a copy per use instead). The upload is part of the GPU side.
-                let extra = uexps.data.len() + dexps.data.len();
+                let placement = &self.placement;
                 let on = |m: &Mat<'a>, e: usize| {
-                    let x = m.expert_opt_in(e, ne, true, gexps, extra);
+                    let x = placement.lookup(m, e, ne, true);
                     if x.gpu.is_some() { x } else { x.staged() }
                 };
-                let gates: Vec<Mat> = sel.iter().map(|s| gexps.expert_opt_in(s.0, ne, share == 0.0, gexps, extra)).collect();
+                let gates: Vec<Mat> = sel.iter().map(|s| placement.lookup(gexps, s.0, ne, share == 0.0)).collect();
                 let n_miss = gates.iter().filter(|m| m.gpu.is_none()).count();
                 let mut left = (share * n_miss as f32).round() as usize;
                 let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
@@ -757,7 +782,7 @@ impl<'a> Hy4Model<'a> {
                         let gs: Vec<_> = list.iter().map(|e| e.0).collect();
                         let us: Vec<_> = list.iter().map(|e| e.1).collect();
                         let ds: Vec<_> = list.iter().map(|e| e.2).collect();
-                        if let Some(y) = crate::deepseek::mat::swiglu_experts(&gs, &us, &ds, rin, 1, clamp) {
+                        if let Some(y) = placement.run(on_gpu.iter().map(|e| e.1), &gs, &us, &ds, rin, clamp, None) {
                             let mut mix = vec![0.0; nl];
                             for (e, row) in list.iter().zip(y.chunks_exact(nl)) {
                                 for j in 0..nl { mix[j] += e.3 * row[j]; }
@@ -820,20 +845,20 @@ impl<'a> Hy4Model<'a> {
                 for (t, sel) in sels.iter().enumerate() {
                     for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
                 }
-                if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+                if self.warmup.as_ref().is_none_or(|w| !w.done()) && !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
                     for &e in by_e.keys() {
-                        for m in [gexps, uexps, dexps] { m.prefetch_expert(e, ne); }
+                        for m in [gexps, uexps, dexps] { m.prefetch_expert_whole(e, ne); }
                     }
                 }
                 let (share, fixed) = self.share();
                 // A chunk can touch all 512 experts. Never evict weights while
                 // collecting handles for this dispatch. Stream the misses instead.
-                let extra = uexps.data.len() + dexps.data.len();
+                let placement = &self.placement;
                 let on = |m: &Mat<'a>, e: usize| {
-                    let x = m.expert_opt_in(e, ne, false, gexps, extra);
+                    let x = placement.lookup(m, e, ne, false);
                     if x.gpu.is_some() { x } else { x.staged() }
                 };
-                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt_in(e, ne, false, gexps, extra))).collect();
+                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, placement.lookup(gexps, e, ne, false))).collect();
                 let n_miss = gates.iter().filter(|g| g.1.gpu.is_none()).count();
                 let mut left = (share * n_miss as f32).round() as usize;
                 let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
@@ -855,7 +880,7 @@ impl<'a> Hy4Model<'a> {
                         let pairs: Vec<Vec<_>> = on_gpu.iter().map(|(e, ..)| {
                             by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect()
                         }).collect();
-                        if let Some(mix) = crate::deepseek::mat::swiglu_chunk(&gs, &us, &ds, &pairs, &rin, cfg.n_used, clamp) {
+                        if let Some(mix) = placement.run(on_gpu.iter().map(|e| e.0), &gs, &us, &ds, &rin, clamp, Some((pairs, cfg.n_used))) {
                             return (vec![], Some(mix), t.elapsed().as_secs_f32());
                         }
                     }
@@ -962,6 +987,7 @@ impl<'a> Hy4Model<'a> {
     /// once, so on a machine whose RAM does not hold the experts a larger chunk means less disk traffic per token.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         let Some((&last, head)) = toks.split_last() else { return vec![] };
+        if let Some(w) = &mut self.warmup { w.start(); }
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         if chunk > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
             for c in head.chunks(chunk) { self.prefill_chunk(c); crate::term::prefilled(c.len()); }
