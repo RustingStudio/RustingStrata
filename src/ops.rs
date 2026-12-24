@@ -1,5 +1,8 @@
 //! Scalar f32 reference math.
 
+pub mod reductions;
+pub use reductions::{ReductionPolicy, ReductionPrecision};
+
 pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let s = 1.0 / (ms + eps).sqrt();
