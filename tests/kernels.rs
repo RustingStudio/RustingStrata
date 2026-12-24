@@ -1526,12 +1526,11 @@ fn moe_mailbox_round_trip() {
                 }
             }
         }
-        // A round with no miss raises only the skip flag on CUDA and HIP, which run the same kernel (Vulkan raises the
-        // request flag: no gain there, #128).
+        // A round with no miss raises only the skip flag on CUDA, HIP and Vulkan.
         gpu.put(&[5i32, 1, 2, 3], &dtable, 0).unwrap();
         gpu.put(&[0i32, 4], &step, 0).unwrap();
         ops(&step, 4).unwrap();
-        let want = if bk == "vulkan" { (0, 4) } else { (4, 3) };
+        let want = (4, 3);
         assert_eq!(unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) }, want);
         gpu.put(&table, &dtable, 0).unwrap();
         // #34 R2: `mb = 0` (a fully resident cache) still routes, and writes no mailbox word, even with missed
