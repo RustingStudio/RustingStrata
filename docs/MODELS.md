@@ -61,10 +61,10 @@ a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and
 | FP4 | MXFP4, NVFP4 |
 | Trellis types of agentionai's llama.cpp fork | TQ2_T, TQK6, TQK7 |
 
-MXFP4 runs on Vulkan, HIP and the CPU; CUDA has no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
+MXFP4 runs on CUDA, Vulkan, HIP and the CPU. On Vulkan it matches the CPU decode bit for bit
 except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values below 2^-123): their halved scale is an
 f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there. HIP keeps those subnormals
-(`mxfp4_scale_exponents_match_cpu` passes on both GPU backends).
+(`mxfp4_scale_exponents_match_cpu` checks the available GPU backends).
 
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types.
@@ -255,8 +255,8 @@ continuations.
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
 makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan, HIP
-and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA has no MXFP4 kernels and
-stops at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
+and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA also supports MXFP4 experts.
+Use `STRATA_DS_GPU=0` to run on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
