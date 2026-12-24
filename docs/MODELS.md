@@ -286,8 +286,7 @@ A Mistral hybrid model: recurrent layers and attention layers over three residua
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
 makes from Mistral's weights (MXFP4 experts, the rest BF16, the MTP head inside) runs on Vulkan, HIP and the CPU.
 ggml-org's MXFP4 file has the head in a separate `mtp-*.gguf`. HIP also runs AtomicChat's MXFP4_MOE build (MXFP4
-experts, the rest Q8_0). CUDA also
-supports MXFP4 experts. Use `STRATA_DS_GPU=0` to run on the CPU.
+experts, the rest Q8_0). CUDA also supports MXFP4 experts. Use `STRATA_DS_GPU=0` to run on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
@@ -308,8 +307,8 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
   - `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one at a time as well and prints the logits' relative
     error and argmax of both.
 - After a prompt the expert cache takes the experts the prompt used most, before the first reply token (0.1 to 0.9 s
-  on an RX 9070 XT). `STRATA_NEMO_RESEED=N` caps the experts copied, 0 turns it off, as does
-  `STRATA_NEMO_NOADMIT=1`.
+  on an RX 9070 XT). `STRATA_NEMO_RESEED=N` caps the experts copied, 0 turns it off, as do
+  `STRATA_NEMO_NOADMIT=1` and `--fixed-experts`.
 - `--vram-margin` caps the weight budget, which is `STRATA_DS_GPU_FRACTION` (default 0.8) of the free VRAM; in fast mode
   on Vulkan a prompt's buffers leave the margin free too.
   A fraction of 0.95 on a 16 GB card slowed long prompts by a third to a half and decode gained 2-3 % at most.

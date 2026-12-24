@@ -98,7 +98,7 @@ pub struct NemoModel<'a> {
     fixed: bool,
     /// The experts in VRAM are final (`hold_experts`): lookups neither fill nor swap slots.
     held: bool,
-    /// The experts (layer, expert) that were in VRAM then: the ones that come back when a prompt's loan of the slots ends.
+    /// The experts (layer, expert; the MTP head's layer last) that were in VRAM then: the ones that come back when a prompt's loan of the slots ends.
     held_set: Vec<(usize, usize)>,
     /// Device copies of the recurrent layers (`Dev::nemo_gdp_new`), None for an attention layer; empty when a decode
     /// token cannot run them on the GPU (no GPU, or a matrix is not in VRAM).
@@ -1170,13 +1170,13 @@ impl<'a> NemoModel<'a> {
         // The device copies of the recurrent layers come first, as in a prompt: the experts get what is left.
         self.open_gdev();
         // Fast mode's K/V rows on the card grow with the context, at the cost of experts: here all of it comes first.
-        if card_prompt() && self.gpu_attention() && let Err(e) = self.ensure_positions(self.cfg.n_ctx, 1) {
+        if card_prompt() && self.gpu_attention() && let Err(e) = self.ensure_positions(self.cfg.n_ctx, if self.mtp.is_some() { super::dev::ROWS } else { 1 }) {
             crate::say!("--fixed-experts: a longer context can still take the room of experts: {e:#}");
         }
         let ne = self.cfg.n_expert;
-        // Expert by expert across the layers, so that no layer is left without.
+        // Expert by expert across the layers, the MTP head's included, so that no layer is left without.
         'fill: for e in 0..ne {
-            for l in &self.layers {
+            for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
                 let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &l.ffn else { continue };
                 if crate::deepseek::mat::budget_left() < (up_exps.data.len() + down_exps.data.len()) / ne { break 'fill; }
                 up_exps.expert_opt(e, ne, false);
@@ -1186,7 +1186,7 @@ impl<'a> NemoModel<'a> {
         self.held = true;
         self.held_set = crate::deepseek::mat::dev::get().map_or(vec![], |d| {
             let d = d.lock().unwrap();
-            let moe = self.layers.iter().enumerate().filter_map(|(il, l)| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((il, up_exps, down_exps)), _ => None });
+            let moe = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).enumerate().filter_map(|(il, l)| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((il, up_exps, down_exps)), _ => None });
             moe.flat_map(|(il, up, down)| (0..ne).map(move |e| (il, up, down, e))).filter(|&(_, up, down, e)| d.resident(up.expert_host(e, ne).data) && d.resident(down.expert_host(e, ne).data))
                 .map(|(il, _, _, e)| (il, e)).collect()
         });
@@ -2867,7 +2867,7 @@ impl<'a> NemoModel<'a> {
         let ne = self.cfg.n_expert;
         let mut fill = vec![];
         for &(_, il, e) in &order {
-            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layers[il].ffn else { continue };
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layer_at(il).ffn else { continue };
             for m in [up_exps.expert_host(e, ne), down_exps.expert_host(e, ne)] { fill.push((m.data.as_ptr() as usize, m.data.len(), m.ty, m.rows, m.cols, m.scale)); }
         }
         // The staging's slots go back to the arena first: the lent experts and the fill take the lowest free ones.
