@@ -57,6 +57,9 @@ impl<'a> NemoModel<'a> {
     /// Load the head from `g`, the file of `--mtp-model` (or a main file that holds it): its block is `blk.{n_layer}`.
     pub fn attach_mtp(&mut self, g: &'a Gguf) -> Result<()> {
         let il = self.cfg.n_layer;
+        // Before anything is attached. The head's cache starts empty, so the trunk's must be too; and the device buffers,
+        // once open, have room for one token, while a draft is checked with two (`open_gdev`).
+        anyhow::ensure!(self.toks.is_empty() && self.gdev.is_empty(), "attach_mtp: the model has run already");
         anyhow::ensure!(g.tensors.contains_key(&format!("blk.{il}.nextn.eh_proj.weight")), "no MTP head (blk.{il}.nextn.eh_proj) in the file");
         let packs = std::cell::RefCell::new(Packs::default());
         let m = |n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
@@ -92,8 +95,6 @@ impl<'a> NemoModel<'a> {
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
         self.mtp = Some(head);
-        // The head starts from whatever the trunk has seen: its cache is empty, so the trunk must too.
-        anyhow::ensure!(self.toks.is_empty(), "attach_mtp: the model has run already");
         Ok(())
     }
 

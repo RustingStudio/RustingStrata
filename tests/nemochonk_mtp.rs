@@ -188,3 +188,19 @@ fn a_restored_checkpoint_takes_the_head_back_too() {
         assert_eq!(a.draft(first).unwrap(), drafts[0], "the first draft after the restore differs");
     }
 }
+
+/// A model that has run takes no head, and is left without one. After `reset` too on the card: its buffers are open by
+/// then, with room for one token.
+#[test]
+fn a_model_that_has_run_refuses_the_head() {
+    let Some((g, head)) = files() else { return };
+    let h = head.as_ref().unwrap_or(&g);
+    let on_card = setup() > 1e-5;
+    let mut m = NemoModel::new(&g).unwrap();
+    m.step(1).unwrap();
+    assert!(m.attach_mtp(h).is_err());
+    assert!(!m.has_mtp());
+    m.reset();
+    assert_eq!(m.attach_mtp(h).is_err(), on_card);
+    assert_eq!(m.has_mtp(), !on_card);
+}
