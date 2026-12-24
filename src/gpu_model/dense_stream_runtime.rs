@@ -930,6 +930,51 @@ mod tests {
     }
 
     #[test]
+    fn streamed_stash_and_unstash_share_the_operation_boundary() {
+        let dir = TempDir::new("stream_stash");
+        let path = dir.path().join("qwen35.gguf");
+        write_qwen35_gguf(&path, &Qwen35Opts::default());
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+        let mut gm = GpuModel::load_with_stream_config(
+            &m, Box::new(MockHandle(mock.clone())), 64, 4, 0, 0, 1,
+            WeightStreamConfig::async_double(), None,
+        ).unwrap();
+
+        let ids = [1, 2, 3, 4];
+        gm.prefill(&ids).unwrap();
+        mock.take_events();
+        gm.stream_operation(|model| {
+            model.stash(&ids)?;
+            assert!(model.stream.as_ref().unwrap().saved_valid);
+            assert!(model.stream.as_ref().unwrap().in_operation);
+            assert!(!mock.take_events().iter().any(|e| matches!(e, MockEvent::CopyJoin | MockEvent::Sync)));
+            Ok(())
+        }).unwrap();
+        assert_eq!(mock.take_events(), vec![MockEvent::CopyJoin, MockEvent::Sync]);
+        gm.step(5).unwrap();
+        gm.save_state().unwrap();
+        assert_eq!(gm.saved_pos, ids.len() + 1);
+        gm.unstash().unwrap();
+        assert_eq!(gm.pos, ids.len());
+        assert_eq!(gm.saved_ids, ids);
+        assert!(gm.stream.as_ref().unwrap().saved_valid);
+
+        mock.take_events();
+        mock.fail_dtod.store(true, Ordering::Relaxed);
+        let err = gm.stash(&ids).unwrap_err();
+        assert!(format!("{err:#}").contains("injected device copy failure"));
+        let stream = gm.stream.as_ref().unwrap();
+        assert_eq!(stream.health, StreamHealth::ResetRequired);
+        assert!(!stream.saved_valid && !stream.in_operation);
+        assert!(gm.sys.is_none());
+        assert_eq!(mock.take_events(), vec![MockEvent::CopyJoin, MockEvent::SyncFreed]);
+        gm.reset().unwrap();
+        assert!(gm.unstash().unwrap_err().to_string().contains("unstash without stash"));
+    }
+
+    #[test]
     fn per_slot_staging_runtime_h2d_ordering_and_fault_recovery() {
         let dir = TempDir::new("per_slot_runtime");
         let p = dir.path().join("asym_runtime.gguf");

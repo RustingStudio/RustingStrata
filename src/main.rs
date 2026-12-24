@@ -1054,17 +1054,11 @@ impl Engine {
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
-        let open = || backend::open_all(self.backend.as_deref(), &self.device);
-        let bk = match self.gpu.then(open).transpose() {
-            Err(e) if self.cpu_fallback && self.resident_layers.is_none() => { say!("no GPU backend ({e:#}), running on the CPU"); None }
-            r => r?,
-        };
-        if self.resident_layers.is_some() {
-            anyhow::ensure!(bk.is_some(), "--resident-layers requires a GPU backend (no CPU fallback)");
-        }
-        let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
+        let bk = self.open_runner_backends()?;
+        let first_gpu = bk.as_deref().and_then(|devices| devices.first());
+        let path = calibration_path(model, first_gpu.map_or("cuda", |gpu| gpu.name()), &self.device);
         let mut v = read_calibration(model, &path, true);
-        if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
+        if let Some(gpu) = first_gpu.map(|gpu| gpu.device()).filter(|gpu| !calibration_fits(&v, gpu)) {
             say!("warning: {} was measured on {}, not on {gpu}: ignored", path.display(), v["gpu"]);
             v = serde_json::Value::Null;
         }
@@ -1190,7 +1184,11 @@ impl Engine {
             self.rpc_load(m, &bk, k)?
         };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
-        let stream_cfg = self.resolve_stream_load_config(&v, &*bk[0])?;
+        let stream_cfg = if self.resident_layers.is_some() {
+            self.resolve_stream_load_config(&v, &bk)?
+        } else {
+            None
+        };
         let mut bk = Some(bk);
         let mut g = if let Some(res) = self.resident_layers {
             self.load_streaming(m, bk.take().unwrap(), margins[0], k, res, stream_cfg.unwrap_or_default())?

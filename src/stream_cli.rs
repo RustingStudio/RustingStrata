@@ -394,17 +394,35 @@ impl Engine {
         Ok(Some(calibrated_dense_stream_config(cal, self.weight_stream, capability, buffers_env, prefetch_env)?))
     }
 
-    /// Resolve the mode against the actual backend before budgeting or loading any weights.
-    pub(super) fn resolve_stream_load_config(&mut self, cal: &serde_json::Value, gpu: &dyn backend::Backend) -> anyhow::Result<Option<WeightStreamConfig>> {
-        self.loaded_stream_config = if self.resident_layers.is_some() {
-            self.stream_config_with(
-                cal, gpu.async_copy_capability(),
-                std::env::var("STRATA_WEIGHT_BUFFERS").ok().as_deref(),
-                std::env::var("STRATA_WEIGHT_PREFETCH").ok().as_deref(),
-            )?
-        } else {
-            None
+    /// Open the runner's devices and apply the ordinary-inference CPU fallback policy.
+    pub(super) fn open_runner_backends(&mut self) -> anyhow::Result<Option<Vec<Box<dyn backend::Backend>>>> {
+        self.loaded_stream_config = None;
+        let open = || -> anyhow::Result<_> {
+            let devices = backend::open_all(self.backend.as_deref(), &self.device)?;
+            anyhow::ensure!(!devices.is_empty(), "no GPU devices were opened");
+            Ok(devices)
         };
+        let devices = match self.gpu.then(open).transpose() {
+            Err(e) if self.cpu_fallback && self.resident_layers.is_none() => {
+                say!("no GPU backend ({e:#}), running on the CPU");
+                None
+            }
+            r => r?,
+        };
+        if self.resident_layers.is_some() {
+            anyhow::ensure!(devices.is_some(), "--resident-layers requires a GPU backend (no CPU fallback)");
+        }
+        Ok(devices)
+    }
+
+    /// Resolve the mode against the actual backend before budgeting or loading any weights.
+    pub(super) fn resolve_stream_load_config(&mut self, cal: &serde_json::Value, devices: &[Box<dyn backend::Backend>]) -> anyhow::Result<Option<WeightStreamConfig>> {
+        let gpu = devices.first().context("--resident-layers requires a GPU backend (no CPU fallback)")?;
+        self.loaded_stream_config = self.stream_config_with(
+            cal, gpu.async_copy_capability(),
+            std::env::var("STRATA_WEIGHT_BUFFERS").ok().as_deref(),
+            std::env::var("STRATA_WEIGHT_PREFETCH").ok().as_deref(),
+        )?;
         Ok(self.loaded_stream_config)
     }
 
@@ -653,6 +671,39 @@ mod tests {
     use crate::{Cli, Cmd, bench_sample_args, build_space, serve_calib_settings};
     use clap::Parser;
     use std::path::Path;
+
+    #[test]
+    fn runner_backend_selection_handles_empty_and_unavailable_devices() {
+        let Cmd::Generate { mut engine, .. } = Cli::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu",
+        ]).unwrap().cmd.unwrap() else { unreachable!() };
+
+        for (devices, backend, expected) in [
+            (vec![], None, "no GPU devices were opened"),
+            (vec![0], Some("missing"), "unknown backend"),
+        ] {
+            engine.device = devices;
+            engine.backend = backend.map(str::to_owned);
+            engine.resident_layers = None;
+            engine.cpu_fallback = true;
+            engine.loaded_stream_config = Some(WeightStreamConfig::async_single());
+            assert!(engine.open_runner_backends().unwrap().is_none());
+            assert!(engine.loaded_stream_config.is_none());
+
+            engine.cpu_fallback = false;
+            assert!(engine.open_runner_backends().err().unwrap().to_string().contains(expected));
+            engine.cpu_fallback = true;
+            engine.resident_layers = Some(1);
+            assert!(engine.open_runner_backends().err().unwrap().to_string().contains(expected));
+        }
+
+        engine.gpu = false;
+        assert!(engine.open_runner_backends().err().unwrap().to_string().contains("requires a GPU backend"));
+        engine.resident_layers = None;
+        engine.loaded_stream_config = Some(WeightStreamConfig::sync());
+        assert!(engine.open_runner_backends().unwrap().is_none());
+        assert!(engine.loaded_stream_config.is_none());
+    }
 
     #[test]
     fn resident_layers_flag_parses_and_rejects_incompatible_options() {

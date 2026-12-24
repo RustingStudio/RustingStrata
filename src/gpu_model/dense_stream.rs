@@ -2777,6 +2777,7 @@ pub(super) mod tests {
         capturing: AtomicBool,
         beside_forced: AtomicBool,
         fail_upload_addr: AtomicUsize,
+        pub(in crate::gpu_model) fail_dtod: AtomicBool,
         fail_sync: Mutex<Option<String>>,
         pub(in crate::gpu_model) fail_copy_join: Mutex<Option<String>>,
         pub(in crate::gpu_model) fail_sync_freed: Mutex<Option<String>>,
@@ -2819,6 +2820,7 @@ pub(super) mod tests {
                 capturing: AtomicBool::new(false),
                 beside_forced: AtomicBool::new(false),
                 fail_upload_addr: AtomicUsize::new(0),
+                fail_dtod: AtomicBool::new(false),
                 fail_sync: Mutex::new(None),
                 fail_copy_join: Mutex::new(None),
                 fail_sync_freed: Mutex::new(None),
@@ -2897,6 +2899,7 @@ pub(super) mod tests {
             Ok(())
         }
         fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.0.fail_dtod.swap(false, Ordering::Relaxed), "injected device copy failure");
             anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod oob");
             Ok(())
         }

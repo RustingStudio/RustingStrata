@@ -3556,7 +3556,7 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn stash_inner(&mut self, ids: &[u32]) -> anyhow::Result<()> {
-        self.save_state()?;
+        self.save_state_inner()?;
         if let Some(stream) = &mut self.stream { stream.saved_valid = true; }
         // ponytail: a worker's state has no host copy, so `--rpc` keeps no stash; the saved state is the prompt's.
         if !self.rpc.is_empty() {
