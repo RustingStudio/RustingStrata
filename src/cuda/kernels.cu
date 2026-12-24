@@ -1300,14 +1300,9 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 #endif
 
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
-#if STRATA_HIP
-#define ITYPES_EXTRA(X) X(39, mxfp4, 136)
-#else
-#define ITYPES_EXTRA(X)
-#endif
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
-    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144) ITYPES_EXTRA(X)
+    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144) X(39, mxfp4, 136)
 #define QTYPES(X) FTYPES(X) ITYPES(X)
 
 #define DEF_DEQUANT(T, NAME, SBB)                                                                                 \

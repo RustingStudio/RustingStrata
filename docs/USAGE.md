@@ -12,7 +12,7 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
 | `serve` | Chat page and API server. See [Server API](#server-api). |
-| `bench --model M` | Speed test. One untimed prefill at the first prompt length warms up the model. Each measured run starts with a reset. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
+| `bench --model M` | Speed test. The default prompt repeats a paragraph. With `--prompt-file FILE`, bench repeats or truncates the file’s token IDs to each requested length. Different inputs can route tokens to different MoE experts, so match the token IDs when comparing engines. One untimed prefill at the first prompt length warms up the model. Each measured run starts with a reset. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
 | `update` | Replaces the binary with the newest release. `update --check` only checks. |
@@ -194,7 +194,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   text can differ from the CPU reference at a near tie.
 - DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore `--fast-cpu`. Models with multiple PLE layers and
   SenseNova-Loop (`sensenova_loop`) prefill token by token.
-- Q1_0, PQ2_0, Q8_1 and Q8_K files run only on the CPU, MXFP4 files on the CPU, Vulkan and HIP. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
+- Q1_0, PQ2_0, Q8_1 and Q8_K files run only on the CPU, MXFP4 files on the CPU, CUDA, Vulkan and HIP. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
   at load: 34/28 of the file's size in RAM, 6.3 GB for the 27B.
 - `--ple`: a model file with no table (`per_layer_token_embd.weight`, a `-noPLE` file) takes the one `.gguf` next to
   it whose name has `PLE` in it. With none or several, the load stops and asks for `--ple`. The flag also names the

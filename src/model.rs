@@ -655,7 +655,12 @@ impl<'a> Model<'a> {
                 "the n-gram table is {} x {}, this model needs {} x {need} (wrong --ple file?)", t.cols, t.rows, cfg.n_embd_ple);
             Some(ple)
         } else {
-            w.get("output_norm.weight")?;
+            // PLE-free Qwen4 still uses the hyper-connection output head.
+            if cfg.hc_n > 0 {
+                for part in ["norm", "down", "up"] { w.get(&format!("output_hc_{part}.weight"))?; }
+            } else {
+                w.get("output_norm.weight")?;
+            }
             None
         };
         let rope_default = (cfg.mrope_sections.is_none() && cfg.n_rot > 0)
@@ -1796,6 +1801,27 @@ mod tests {
         let path = std::env::temp_dir().join(format!("strata-ple-pages-{}-{tag}.gguf", std::process::id()));
         crate::testutil::make_qwen3_ple_table(&path, 200_000);
         (path.clone(), Gguf::open(&path).unwrap())
+    }
+
+    #[test]
+    fn ple_free_hyper_connection_head_loads_without_output_norm() {
+        let path = std::env::temp_dir().join(format!("strata-ple-free-{}.gguf", std::process::id()));
+        crate::testutil::make_qwen3(&path, 0);
+        let mut g = Gguf::open(&path).unwrap();
+        let norm = g.tensors.remove("output_norm.weight").unwrap();
+        assert!(Model::load(&g).is_err());
+        g.meta.insert("qwen3.hyper_connection.count".into(), crate::gguf::Value::U32(4));
+        for part in ["norm", "down", "up"] {
+            let name = format!("output_hc_{part}.weight");
+            let mut tensor = norm.clone();
+            tensor.name = name.clone();
+            g.tensors.insert(name, tensor);
+        }
+        let m = Model::load(&g).unwrap();
+        assert!(m.ple.is_none());
+        drop(m);
+        drop(g);
+        std::fs::remove_file(path).unwrap();
     }
 
     fn with_ple(g: &Gguf) -> Model<'_> {
