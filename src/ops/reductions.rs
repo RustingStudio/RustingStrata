@@ -89,9 +89,13 @@ pub fn rms_norm_scale_fp64(x: &[f32], eps: f32) -> f32 {
 
 /// RMSNorm with FP64 sum-of-squares accumulation and mean/scale computation.
 ///
+/// Caller contract: `x.len() == w.len() && x.len() == out.len()` (enforced via `debug_assert_eq!`;
+/// `out.iter_mut().zip(x).zip(w)` otherwise stops at the shortest slice, matching `crate::ops::rms_norm`).
 /// Preserves FP32 inputs (`x`), weights (`w`), epsilon (`eps`), and outputs (`out`),
 /// and preserves the existing `v * scale * w` output multiply order.
 pub fn rms_norm_fp64(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    debug_assert_eq!(x.len(), w.len(), "rms_norm_fp64: x and w length mismatch");
+    debug_assert_eq!(x.len(), out.len(), "rms_norm_fp64: x and out length mismatch");
     let s = rms_norm_scale_fp64(x, eps);
     for ((o, &v), &wv) in out.iter_mut().zip(x).zip(w) {
         *o = v * s * wv;
@@ -268,8 +272,9 @@ mod tests {
 
         // All zeros with positive eps must produce zeros cleanly.
         let zeros = vec![0.0f32; 16];
+        let ones_16 = vec![1.0f32; 16];
         let mut got_zero = vec![1.0f32; 16];
-        rms_norm_fp64(&zeros, &ones, 1e-6, &mut got_zero);
+        rms_norm_fp64(&zeros, &ones_16, 1e-6, &mut got_zero);
         assert!(got_zero.iter().all(|&v| v == 0.0));
     }
 
