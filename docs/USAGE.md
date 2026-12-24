@@ -212,7 +212,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 | `--resident-layers N` | all layers | Dense GPU models: keep the first `N` layers resident in VRAM and stream the rest from host RAM. |
-| `--weight-stream MODE` | `async` when supported, else `sync` | Dense streaming transfer mode (`sync` or `async`). Requires `--resident-layers N`. |
+| `--weight-stream MODE` | One-buffer async when supported, otherwise one-buffer sync | Dense streaming transfer mode. Requires `--resident-layers N`. A saved streaming calibration can supply the mode and buffer count. |
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
   context the model was trained on.
@@ -231,12 +231,15 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 - `--tail-skip` works on the main engine and Inkling 2, not with `--parallel`, and on Inkling 2 not with
   `--fixed-experts`. The idea is PolyStrata's route tail skip.
 - `--resident-layers` / `--weight-stream`: keeps dense layer computation on a single GPU (`--gpu`) while streaming
-  layers `N..n_layer` from host RAM through reusable VRAM staging buffers (each slot is sized to the maximum packed
-  layer size assigned to it, and a single streamed layer allocates one buffer even under `async`). `async` overlaps copy-queue H2D transfers
-  with GPU-side synchronization; requires fixed `--chunk`, `--parallel 1`, `--mtp 0`, and `f16` KV cache.
-  When no mode is set by a flag or calibration, async uses one buffer. Explicit `--weight-stream async` defaults
-  to two buffers, and `STRATA_WEIGHT_BUFFERS=1|2` overrides the buffer count for async. Explicit `--weight-stream sync`
-  uses one buffer and waits for each upload to complete.
+  layers `N..n_layer` from host RAM through reusable VRAM staging buffers. Streaming is opt-in through
+  `--resident-layers`. It requires fixed `--chunk` and `--parallel 1`,
+  with speculative decoding disabled (`--mtp 0`).
+  With no mode flag or calibrated mode, a supported GPU uses one-buffer async. Other backends fall back to
+  one-buffer sync. Explicit `--weight-stream async` defaults to two buffers. `STRATA_WEIGHT_BUFFERS=1|2` can override
+  the async buffer count. An explicit async request requires backend support. Explicit `--weight-stream sync` is the
+  one-buffer reference mode and waits for every upload to complete. Async uses GPU-side ordering, with transfer
+  overlap on dedicated copy queues. Each staging slot is sized to its largest assigned packed layer, so a single
+  streamed layer allocates one slot even when two are requested.
   `STRATA_WEIGHT_PREFETCH=1` enables optional 1-layer lookahead on dedicated copy queues with 2 staging buffers
   (default `0`; safely gated off on single-queue devices). When all dense layers fit within the streaming VRAM budget,
   explicit `--resident-layers N` is preserved with a log note, while `calibrate --dense-stream` prunes avoidable

@@ -325,7 +325,9 @@ struct Engine {
     /// Dense layer streaming (GPU): keep the first N layers resident in VRAM and stream the rest from host RAM.
     #[arg(long, value_name = "N")]
     resident_layers: Option<usize>,
-    /// Dense weight streaming transfer mode. Defaults to async on supported GPUs. Requires `--resident-layers N`.
+    /// Dense weight streaming mode, used with `--resident-layers N`.
+    /// With no flag or calibrated mode, uses one-buffer async on supported GPUs and one-buffer sync otherwise.
+    /// Explicit async defaults to two buffers. Explicit sync waits for each upload.
     #[arg(long, value_name = "sync|async", value_parser = stream_cli::parse_weight_stream_arg)]
     weight_stream: Option<WeightStreamMode>,
     #[arg(skip)]
@@ -472,7 +474,7 @@ struct CalibSetup {
     /// Dense layer streaming (GPU): fix the first N layers resident in VRAM and stream the rest from host RAM.
     #[arg(long, value_name = "N")]
     resident_layers: Option<usize>,
-    /// Dense weight streaming transfer mode (`sync` or `async`). Activates dense streaming calibration.
+    /// Fixes the mode for dense streaming calibration. Async searches one and two buffers unless pinned.
     #[arg(long, value_name = "sync|async", value_parser = stream_cli::parse_weight_stream_arg)]
     weight_stream: Option<WeightStreamMode>,
 }

@@ -87,6 +87,11 @@ rustingstrata calibrate --model model.gguf --dense-stream --ctx 256 --pp 128 --t
 
 Defaults to `--chunk-values 32,64,128,256,512`, `mtp 0`, `short 2`, no thread pass; requires one GPU, `--kv f16` and no `--arena`/draft files. Results go under `dense_stream` in the same calibration file (other fields stay intact) and are picked up by later `--resident-layers N` runs unless overridden.
 
+Calibration can measure both async buffer counts when the backend supports async. Its baseline uses sync when
+available in the search. A later inference run without a mode flag uses the saved mode when present. Without a saved
+mode, it uses one-buffer async on a supported backend and one-buffer sync otherwise. Explicit inference
+`--weight-stream async` defaults to two buffers. See [streaming usage](USAGE.md#context-and-memory).
+
 ## Speculative decoding: `calibrate spec`
 
 `calibrate spec` finds the best spec type and draft count for each task.
