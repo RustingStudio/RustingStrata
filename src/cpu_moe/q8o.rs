@@ -246,17 +246,33 @@ pub fn matmul_q8o_packed(t: &Tensor, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
     matmul_q8o_with_mode(t, inputs, true)
 }
 
-thread_local! {
-    static Q8O_SCRATCH: std::cell::RefCell<Q8OScratch> = std::cell::RefCell::new(Q8OScratch::new());
+/// Per-input activation quantization cache for one forward scope (`Q8_K` and/or `Q8_0`).
+/// Owned by the caller alongside one input slice so it is dropped at the end of that
+/// layer/chunk scope — no global caches or thread-local memory retention.
+#[derive(Default)]
+pub(crate) struct MmCache {
+    pub(crate) q8k: std::cell::OnceCell<Vec<Vec<super::Q8K>>>,
+    q8o: std::cell::OnceCell<Q8OScratch>,
 }
 
-/// `matmul_q8o_packed` reusing a thread-local `Q8OScratch` buffer across compatible calls
-/// (falls back to a fresh buffer if already borrowed).
-pub(crate) fn matmul_q8o_packed_reuse(t: &Tensor, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
-    Q8O_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut scratch) => matmul_q8o_with_scratch(t, inputs, &mut scratch, true),
-        Err(_) => matmul_q8o_packed(t, inputs),
-    })
+impl MmCache {
+    pub(crate) fn new() -> Self { Self::default() }
+
+    /// Quantize `inputs` into `Q8O` once per `MmCache` scope and reuse across every projection
+    /// sharing this input, batch length, and width.
+    pub(crate) fn matmul_q8o_packed(&self, t: &Tensor, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
+        assert!(ggml_uses_q8o(t));
+        if inputs.is_empty() { return Vec::new(); }
+        assert!(inputs.iter().all(|x| x.len() == t.cols));
+        let scratch = self.q8o.get_or_init(|| {
+            let mut s = Q8OScratch::new();
+            s.quantize(inputs);
+            s
+        });
+        assert_eq!(scratch.len(), inputs.len(), "MmCache reused with different batch length");
+        assert_eq!(scratch.blocks_per_input * 32, t.cols, "MmCache reused with different input width");
+        matmul_q8o_cached(t, scratch, true)
+    }
 }
 
 /// `matmul_q8o` using caller-owned reusable scratch storage.
@@ -270,13 +286,20 @@ pub fn matmul_q8o_with_scratch(
     if inputs.is_empty() { return Vec::new(); }
     assert!(inputs.iter().all(|x| x.len() == t.cols));
     scratch.quantize(inputs);
+    matmul_q8o_cached(t, scratch, pack_all)
+}
+
+fn matmul_q8o_cached(t: &Tensor, scratch: &Q8OScratch, pack_all: bool) -> Vec<Vec<f32>> {
+    let n = scratch.len();
+    if n == 0 { return Vec::new(); }
+    assert_eq!(scratch.blocks_per_input * 32, t.cols);
     let rb = t.row_bytes();
-    let mut by_row = vec![0.0; t.rows * inputs.len()];
-    by_row.par_chunks_mut(inputs.len()).enumerate().for_each(|(r, dst)| {
+    let mut by_row = vec![0.0; t.rows * n];
+    by_row.par_chunks_mut(n).enumerate().for_each(|(r, dst)| {
         let row = &t.data[r * rb..(r + 1) * rb];
         row_group_q8o_with_mode(t.ty, row, dst, t.scale, pack_all, |i| scratch.blocks(i));
     });
-    (0..inputs.len()).map(|i| by_row.chunks_exact(inputs.len()).map(|row| row[i]).collect()).collect()
+    (0..n).map(|i| by_row.chunks_exact(n).map(|row| row[i]).collect()).collect()
 }
 
 fn matmul_q8o_with_mode(t: &Tensor, inputs: &[&[f32]], pack_all: bool) -> Vec<Vec<f32>> {
