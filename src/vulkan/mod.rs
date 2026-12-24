@@ -478,6 +478,13 @@ fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &
     vk::PhysicalDeviceFeatures2::default().push_next(f11).push_next(f12).push_next(f13)
 }
 
+/// The first queue family with compute that has graphics too (`gfx`) or has none, else the first with compute.
+fn compute_family(q: &[vk::QueueFamilyProperties], gfx: bool) -> Option<usize> {
+    let has = |q: &vk::QueueFamilyProperties, f| q.queue_flags.contains(f);
+    q.iter().position(|q| has(q, vk::QueueFlags::COMPUTE) && has(q, vk::QueueFlags::GRAPHICS) == gfx)
+        .or_else(|| q.iter().position(|q| has(q, vk::QueueFlags::COMPUTE)))
+}
+
 impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
@@ -522,17 +529,18 @@ impl Vk {
         crate::say!("vulkan device {device}: {name}");
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg).push_next(&mut drv)) };
         let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
         // A compute-only family (AMD's async compute rings) first: the graphics ring is the desktop's, and a long
-        // prefill dispatch there holds the compositor's frames back. STRATA_VK_GFX_QUEUE=1 takes the first family
-        // with compute, the graphics one on AMD, as before.
+        // prefill dispatch there holds the compositor's frames back. STRATA_VK_GFX_QUEUE=1 takes the graphics one, as
+        // before. NVIDIA's driver always gets that one: on its compute-only family (550.163.01, GTX 1660 SUPER)
+        // vkCmdBeginConditionalRenderingEXT crashes in a command buffer that used conditional rendering before it was
+        // reset, and `submit` reuses them all that way.
         let qfp = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-        let compute = |q: &vk::QueueFamilyProperties| q.queue_flags.contains(vk::QueueFlags::COMPUTE);
-        let qf = qfp.iter().position(|q| compute(q) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            .filter(|_| std::env::var_os("STRATA_VK_GFX_QUEUE").is_none())
-            .or_else(|| qfp.iter().position(compute)).context("no compute queue")? as u32;
+        let gfx = drv.driver_id == vk::DriverId::NVIDIA_PROPRIETARY || std::env::var_os("STRATA_VK_GFX_QUEUE").is_some();
+        let qf = compute_family(&qfp, gfx).context("no compute queue")? as u32;
         crate::detail!("vulkan: queue family {qf} ({:?})", qfp[qf as usize].queue_flags);
         let dexts = unsafe { instance.enumerate_device_extension_properties(pd) }?;
         let has = |n: &std::ffi::CStr| dexts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
@@ -559,8 +567,7 @@ impl Vk {
         // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (issue #148). STRATA_VK_DP4=0
         // or 1 overrides the choice.
         let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
-        let mut drv = vk::PhysicalDeviceDriverProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv)) };
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp)) };
         let dp4 = match std::env::var("STRATA_VK_DP4").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
@@ -2393,6 +2400,19 @@ mod tests {
         assert_eq!(super::vk_qsa_gather_min(Some("no"), true), None);
         assert_eq!(super::vk_qsa_gather_min(Some(" 8192 "), true), Some(8192));
         assert_eq!(super::vk_qsa_gather_min(Some("8192"), false), None);
+    }
+
+    /// The asked kind of queue family wins wherever the driver lists it; without one, any family with compute does.
+    #[test]
+    fn compute_family_takes_the_asked_kind() {
+        use vk::QueueFlags as F;
+        let pick = |flags: &[F], gfx| super::compute_family(&flags.iter()
+            .map(|&f| vk::QueueFamilyProperties { queue_flags: f, ..Default::default() }).collect::<Vec<_>>(), gfx);
+        let (both, compute, copy) = (F::GRAPHICS | F::COMPUTE, F::COMPUTE, F::TRANSFER);
+        assert_eq!((pick(&[both, copy, compute], true), pick(&[both, copy, compute], false)), (Some(0), Some(2)));
+        assert_eq!((pick(&[compute, both], true), pick(&[compute, both], false)), (Some(1), Some(0)));
+        assert_eq!((pick(&[copy, compute], true), pick(&[copy, both], false)), (Some(1), Some(1)));
+        assert_eq!(pick(&[copy], true), None);
     }
 
     /// `attn_prefill_gather` on the device against an fp32 CPU reference built from the same cache words (as the HIP
