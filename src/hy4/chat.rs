@@ -201,6 +201,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let ids = tok.encode(&render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
+        #[cfg(feature = "cvec")]
+        if m.has_cvec() {
+            let want = q.cvec.unwrap_or_else(crate::cvec::active_enabled);
+            if m.cvec_kv_on() != want { m.reset(); m.set_cvec_enabled(want); }
+        }
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });

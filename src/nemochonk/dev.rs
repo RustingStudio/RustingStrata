@@ -45,12 +45,12 @@ pub(super) struct AttnDims { pub nh: usize, pub hd: usize, pub id: usize }
 fn be(d: &Dev) -> &dyn crate::backend::Backend { &*d.parts[0].be }
 
 pub(super) fn upload(d: &Dev, v: &[f32]) -> Option<Buf> {
-    let b = be(d).alloc(4 * v.len().max(1)).ok()?;
-    be(d).put(v, &b, 0).ok()?;
-    Some(b)
+    d.small_f32(v)
 }
 
-pub(super) fn zeros(d: &Dev, n: usize) -> Option<Buf> { be(d).zeros::<f32>(n).ok() }
+pub(super) fn zeros(d: &Dev, n: usize) -> Option<Buf> {
+    if 4 * n > 1 << 20 { be(d).zeros::<f32>(n).ok() } else { d.small_f32(&vec![0f32; n]) }
+}
 
 pub(super) fn hc_buf(d: &Dev, read: &[f32], write: &[f32], mix: &[f32]) -> Option<DevHc> {
     let all: Vec<f32> = read.iter().chain(write).chain(mix).copied().collect();

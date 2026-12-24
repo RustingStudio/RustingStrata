@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 // y[t * ys + row] = W[row] . x[t] for t < nt (at most 4), with x pre-quantized by quant_xq at xq (nt rows of cols
 // int8 values, then their scales, one per 32): one subgroup per row, 8 rows per workgroup (CUDA gemv_row_qn). With
 // cols % 256 != 0 the lanes whose 8 values lie inside the partial last super-block also read it.

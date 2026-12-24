@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 // Expert GEMV for float types (CUDA moe_gemv_f32 / _bf16): workgroup x = row, y = slot k, z = matrix (z = 1: weights
 // + w2, output + y2 bytes). Slot k multiplies expert ids[k] (skipped when negative) by x + (k / xg) * xs, into
 // y + k * rows. Lane l covers elements [8l, 8l + 8) of every super-block.

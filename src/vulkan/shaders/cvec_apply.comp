@@ -1,0 +1,40 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Control vector on the residual stream (workgroup (c, t), 256 threads):
+//   mode == 0 (project): r <- r - s_l * (r . v_l) * v_l    (v_l unit, s_l = |d_l|)
+//   mode == 1 (add):     r <- r + v_l                      (v_l = d_l, s_l = 1)
+// on_stride == 0 broadcasts on[0]; on_stride == 1 reads on[t] (for --parallel batching).
+layout(push_constant) uniform P {
+    F32 R;
+    F32 dir;
+    F32 s_l;
+    I32 on;
+    uint mode;
+    uint layer;
+    uint n;
+    uint hc;
+    uint on_stride;
+} p;
+void main() {
+    float s = p.s_l.v[p.layer];
+    uint t = gl_WorkGroupID.y;
+    if (p.on.v[t * p.on_stride] == 0 || s == 0.0) return;
+    uint c = gl_WorkGroupID.x;
+    uint rb = (t * p.hc + c) * p.n;
+    uint vb = p.layer * p.n;
+    if (p.mode == 0u) {
+        float dot = 0.0;
+        for (uint d = gl_LocalInvocationID.x; d < p.n; d += 256u) {
+            dot = fma(p.R.v[rb + d], p.dir.v[vb + d], dot);
+        }
+        float proj = block_sum(dot) * s;
+        for (uint d = gl_LocalInvocationID.x; d < p.n; d += 256u) {
+            p.R.v[rb + d] = fma(-proj, p.dir.v[vb + d], p.R.v[rb + d]);
+        }
+    } else {
+        for (uint d = gl_LocalInvocationID.x; d < p.n; d += 256u) {
+            p.R.v[rb + d] += p.dir.v[vb + d];
+        }
+    }
+}

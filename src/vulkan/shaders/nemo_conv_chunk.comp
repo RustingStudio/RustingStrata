@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 layout(local_size_x = 128) in;
 #include "common.glsl"
 // NemoChonk recurrent layer, a chunk of nt tokens, step 1: the causal conv (4 taps) and SiLU over [3 state rows, the

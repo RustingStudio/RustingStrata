@@ -60,6 +60,12 @@ pub struct Gemma4Model<'a> {
     cache: Vec<Cache>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    #[cfg(feature = "cvec")]
+    cvec: Option<crate::cvec::CvecHost>,
+    #[cfg(feature = "cvec")]
+    cvec_on: bool,
+    #[cfg(feature = "cvec")]
+    cvec_kv_on: bool,
 }
 
 fn gelu(x: f32) -> f32 {
@@ -147,8 +153,33 @@ impl<'a> Gemma4Model<'a> {
             cache: (0..n).map(|_| Cache::default()).collect(),
             toks: vec![],
             trace: std::env::var("STRATA_G4_TRACE").is_ok(),
+            #[cfg(feature = "cvec")]
+            cvec: crate::cvec::load_for_own(cfg.n_layer, cfg.n_embd, "gemma4")?,
+            #[cfg(feature = "cvec")]
+            cvec_on: crate::cvec::active_enabled(),
+            #[cfg(feature = "cvec")]
+            cvec_kv_on: crate::cvec::active_enabled(),
             cfg,
         })
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec(&mut self, host: crate::cvec::CvecHost) {
+        self.cvec_on = host.default_on;
+        self.cvec_kv_on = host.default_on;
+        self.cvec = Some(host);
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn has_cvec(&self) -> bool { self.cvec.is_some() }
+
+    #[cfg(feature = "cvec")]
+    pub fn cvec_kv_on(&self) -> bool { self.cvec_kv_on }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec_enabled(&mut self, on: bool) {
+        self.cvec_on = on;
+        self.cvec_kv_on = on;
     }
 
     pub fn reset(&mut self) {
@@ -496,6 +527,10 @@ impl<'a> Gemma4Model<'a> {
             x = an.iter().zip(&f).map(|(a, f)| a + f).collect();
             self.ple_layer(il, &mut x, &pl, nt);
             x.iter_mut().for_each(|v| *v *= os);
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                crate::cvec::apply_cpu(&mut x, cv, il, 1, nt, true);
+            }
         }
     }
 
@@ -583,6 +618,10 @@ impl<'a> Gemma4Model<'a> {
             x = an.iter().zip(&f).map(|(a, f)| a + f).collect();
             self.ple_layer(il, &mut x, &pl, 1);
             x.iter_mut().for_each(|v| *v *= os);
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                crate::cvec::apply_cpu(&mut x, cv, il, 1, 1, true);
+            }
             self.tr("l_out", il as i32, &x);
         }
         if !want { return vec![]; }

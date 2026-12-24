@@ -37,6 +37,34 @@ static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| st
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 3;
 
+/// `STRATA_STAGE_EARLY=N`: stage up to N of the next layer's predicted missed experts while its mixer runs (HIP: on a
+/// copy queue of its own, see `hip::STAGE_EARLY`) instead of the three sections (48 experts). The sections past the first `STAGE_GROUPS` live in the slab,
+/// so `--chunk dynamic` lends expert slots for them only while a prompt's buffer is grown. Unset: as before.
+static STAGE_EARLY: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(||
+    std::env::var("STRATA_STAGE_EARLY").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0));
+
+/// `STRATA_STAGE_EARLY_SCALE=1`: N is the window at a 16384-token chunk and scales with the chunk's tokens, as the
+/// mixer's time does (a 4096-token chunk stages N / 4), so a short mixer is not left waiting on copies.
+static STAGE_EARLY_SCALE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+    std::env::var_os("STRATA_STAGE_EARLY_SCALE").is_some_and(|v| v != "0"));
+
+/// Chunks below this keep the three sections: a resting buffer does not pay slab bytes for the early window.
+const EARLY_MIN_CHUNK: usize = 1024;
+
+/// Experts the early window holds for a chunk of `t` tokens (`STRATA_STAGE_EARLY`), at least the three sections.
+fn early_window(n: usize, t: usize) -> usize {
+    let n = if *STAGE_EARLY_SCALE { n * t / 16384 } else { n };
+    n.max(STAGE_GROUPS * STAGE)
+}
+
+/// Staging sections for a buffer of `chunk` tokens.
+fn stage_groups(chunk: usize) -> usize {
+    match *STAGE_EARLY {
+        Some(n) if chunk >= EARLY_MIN_CHUNK => early_window(n, chunk).div_ceil(STAGE),
+        _ => STAGE_GROUPS,
+    }
+}
+
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
 /// weight transfer, and its CPU cost grows with the number of routed rows.
 fn split_cpu_experts(missed: &mut Vec<usize>, off: &[usize], early_ids: &[usize], frac: f64, fixed: bool, probe: bool) -> Vec<usize> {
@@ -93,6 +121,8 @@ struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usi
 
 pub(super) struct Scratch {
     pub chunk: usize,
+    /// `STRATA_PLE_TILE` rows a PLE slice (0: the whole chunk, today's layout and behaviour).
+    pub ple_rows: usize,
     lay: Lay,
     slab: Buf,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
@@ -102,12 +132,23 @@ pub(super) struct Scratch {
     /// ids | xrow | inv, `chunk * k` each.
     ints: Buf,
     tiles: Buf,
+    /// The first `STAGE_GROUPS` staging sections; sections past them (`STRATA_STAGE_EARLY`) are in the slab.
     staging: Buf,
+    /// Staging sections in all, the bytes of one, and the slab byte offset of section `STAGE_GROUPS`.
+    groups: usize,
+    sec: usize,
+    stage_off: usize,
 }
 
-struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize }
+struct Plan { lay: Lay, total: usize, ple_rows: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize, groups: usize, sec: usize, stage_off: usize }
 
 fn plan(m: &Model, chunk: usize) -> Plan {
+    let ple_rows = if m.cfg.hc_n > 0 { std::env::var("STRATA_PLE_TILE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) } else { 0 };
+    plan_with(m, chunk, ple_rows)
+}
+
+/// `plan` with the PLE slice rows given (`0`: the whole chunk).
+fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
     let c = &m.cfg;
     let mut stage_bytes = 0;
     let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
@@ -140,10 +181,15 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
     let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
     let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    // STRATA_PLE_TILE=N: the PLE temporaries (`pk pq pg pn pv`) hold N rows of a slice, not the whole chunk, so the
+    // shared region they alias is sized by the mixer/FFN or by the PLE slice, whichever is larger. 0 = off.
     if c.hc_n > 0 {
         at = base;
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+        (xn, lo, hg) = (take(hd), take(c.hc_rank), take(hd));
+        let pt = if ple_rows == 0 { chunk } else { ple_rows.min(chunk).max(crate::cpu_worker::TMAX.min(chunk)).max(1) };
+        let mut take_p = |n: usize| { let o = at; at += n * pt; o };
+        (pk, pq, pg, pn, pv) = (take_p(hd), take_p(hd), take_p(hd), take_p(hd), take_p(ne));
         at = at.max(total);
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
@@ -159,14 +205,20 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         total = at;
     }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+    let sec = STAGE * stage_bytes;
+    let groups = if c.is_moe() { stage_groups(chunk) } else { STAGE_GROUPS };
+    // The early window's sections past the first three, at the end of the slab on a 256-byte boundary.
+    let stage_off = 4 * total.next_multiple_of(64);
+    if groups > STAGE_GROUPS { total = (stage_off + (groups - STAGE_GROUPS) * sec).div_ceil(4); }
     Plan {
         lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
-        total,
+        total, ple_rows,
         feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
         ints: 4 * chunk * k,
         tiles: 2 * n_tiles,
-        staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
+        staging: if c.is_moe() { STAGE_GROUPS * sec } else { 0 },
+        groups, sec, stage_off,
     }
 }
 
@@ -184,14 +236,24 @@ impl Scratch {
     }
 
     fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan) -> anyhow::Result<Scratch> {
+        if p.ple_rows > 0 && chunk > 0 {
+            crate::say!("prefill slab: {} bytes per token ({} KB), PLE tiled in {} rows a slice (STRATA_PLE_TILE)",
+                p.total * 4 / chunk, p.total * 4 / chunk >> 10, p.ple_rows.min(chunk));
+        }
         Ok(Scratch {
-            chunk, lay: p.lay,
+            chunk, ple_rows: p.ple_rows, lay: p.lay,
             slab,
             feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
             dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
             ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
             staging: gpu.zeros::<u8>(p.staging)?,
+            groups: p.groups, sec: p.sec, stage_off: p.stage_off,
         })
+    }
+
+    /// Staging section `j` (< `groups`): its buffer and byte offset there.
+    fn section(&self, j: usize) -> (&Buf, usize) {
+        if j < STAGE_GROUPS { (&self.staging, j * self.sec) } else { (&self.slab, self.stage_off + (j - STAGE_GROUPS) * self.sec) }
     }
 
     pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
@@ -541,7 +603,7 @@ impl GpuModel<'_> {
         if keep > from {
             self.prefill_with(&tokens[from..keep], between)?;
             self.save_state()?;
-            (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), self.owner);
+            (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), self.owner, self.cvec_enabled());
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
@@ -565,17 +627,17 @@ impl GpuModel<'_> {
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
         let win = self.windowed(self.cur);
         if win { self.reset()?; }
-        let (hit, own) = (self.saved_ids.len(), self.owner);
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
-        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
+        let (hit, own, cv) = (self.saved_ids.len(), self.owner, self.cvec_enabled());
+        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own && self.sys_cvec == cv).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
+        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && self.saved_cvec == cv && tokens[..keep].starts_with(&self.saved_ids);
         // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
-        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | parked {} {:?}",
-            tokens.len(), self.saved_owner, self.sys_owner, self.parked.len(),
-            self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
+        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}, cvec {} vs {cv}) | stash {stashed} (owner {} vs {own}, cvec {} vs {cv}) | parked {} {:?}",
+            tokens.len(), self.saved_owner, self.saved_cvec, self.sys_owner, self.sys_cvec, self.parked.len(),
+            self.parked.iter().map(|p| (p.owner, p.cvec, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
+        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
@@ -641,7 +703,7 @@ impl GpuModel<'_> {
                 if keep > n.max(sys) {
                     self.pos = keep;
                     self.save_state()?;
-                    (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), owner, self.cvec_enabled());
                 }
             }
             self.pos = n;
@@ -674,7 +736,7 @@ impl GpuModel<'_> {
                 anyhow::ensure!(self.pos == at, "prefill_slots: slot {sl} at {} after phase {p}, not {at}", self.pos);
                 if p == 0 { self.stash(&tokens[..sys])?; } else {
                     self.save_state()?;
-                    (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), owner, self.cvec_enabled());
                 }
             }
         }
@@ -770,15 +832,17 @@ impl GpuModel<'_> {
         let at = |o: usize| base + 4 * o as u64;
         let l = &pf.lay;
         let (x, h) = (at(0), at(l.h));
+        let ple_rows = pf.ple_rows;
         let ha = HcAt { xn: at(l.xn), xnq: 0, lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
                         pn: at(l.pn), pv: at(l.pv), gemm: true };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
-        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in;
-        // other supported backends retain their existing STRATA_QSA_GATHER/default policy.
-        let gather = self.gpu.qsa_gather_min().is_some_and(|n| self.pos + t >= n)
+        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in and an
+        // `auto` mode resolved against this model's QSA top-k; HIP retains its existing STRATA_QSA_GATHER/default
+        // policy; Vulkan is opt-in through STRATA_VK_QSA_GATHER.
+        let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
@@ -819,14 +883,17 @@ impl GpuModel<'_> {
             if cache.layer(il).is_none() { return Vec::new(); }
             let mut cold: Vec<_> = if predicted { cache.cold_experts(il) }
                 else { (0..c.n_expert).filter(|&e| cache.slot(il, e) < 0).collect() };
-            let window = (STAGE_GROUPS * STAGE) as f64 * utilization;
+            let window = STAGE_EARLY.map_or(pf.groups * STAGE, |n| early_window(n, t).min(pf.groups * STAGE)) as f64 * utilization;
             let gpu_share = cold.len() - (cold.len() as f64 * frac).round() as usize;
             cold.truncate(gpu_share.min(window.round() as usize));
             cold.sort_unstable();
             cold
         };
-        let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<()> {
-            let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
+        // Returns a copy mark per staged group when `STRATA_STAGE_EARLY` is set: the step that reads group j waits for
+        // mark j only, so the resident experts' GEMMs start while the later groups still copy.
+        let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<Vec<usize>> {
+            let mut marks = Vec::new();
+            let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(marks); };
             g.copy_beside(&mut || {
                 for (j, grp) in experts.chunks(STAGE).enumerate() {
                     for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -834,14 +901,17 @@ impl GpuModel<'_> {
                         let mut i = 0;
                         for run in grp.chunk_by(|a, b| *b == a + 1) {
                             let slice = &w.data[run[0] * mat.bytes..(run[0] + run.len()) * mat.bytes];
-                            g.htod(slice, &pf.staging, j * pf.staging.len() / STAGE_GROUPS + STAGE * mat.off + i * mat.bytes)?;
+                            let (buf, o) = pf.section(j);
+                            g.htod(slice, buf, o + STAGE * mat.off + i * mat.bytes)?;
                             crate::weights::cold(slice);
                             i += run.len();
                         }
                     }
+                    if STAGE_EARLY.is_some() { marks.push(g.copy_mark()?); }
                 }
                 Ok(())
-            })
+            })?;
+            Ok(marks)
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
@@ -853,14 +923,14 @@ impl GpuModel<'_> {
             };
             let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
-            let early = if let Some(experts) = ahead.take() {
-                experts
+            let (early, early_marks) = if let Some(ahead) = ahead.take() {
+                ahead
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
                 let experts = plan_early(cache, il, t, cpu_frac, early_utilization, false);
-                stage_early(cache, il, &experts)?;
-                experts
+                let marks = stage_early(cache, il, &experts)?;
+                (experts, marks)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             if il < c.n_layer {
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
@@ -934,7 +1004,7 @@ impl GpuModel<'_> {
             // A batched step (`rows`) may take the decode GEMM; one request keeps the prefill GEMM's bits.
             let bf = if rows.is_some() { BATCHED } else { 0 };
             let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() { (at(l.mix), 0) } else { (x, 2) };
-            if let Some(pl) = &ly.ple { self.ple(pl, x, step, t, &ha)?; }
+            if let Some(pl) = &ly.ple { self.ple(pl, x, step, t, &ha, ple_rows)?; }
             if let Some((mk, mhc_a, _)) = &ly.mhc {
                 let s = c.mhc_streams;
                 let md = s * ne;
@@ -1114,9 +1184,10 @@ impl GpuModel<'_> {
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
-                            g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
+                            // K and V may have types of their own (`--k`, `--v`), so rows of different sizes.
+                            let rows = (self.pos + t) * kv;
+                            g.dtod(&kc[self.cur], 0, sk, 0, (g.kv_words(rows, hd) * 2).min(sk.len()))?;
+                            g.dtod(&vc[self.cur], 0, sv, 0, (g.kv_words_v(rows, hd) * 2).min(sv.len()))?;
                             (sk.addr(), sv.addr())
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
@@ -1179,6 +1250,9 @@ impl GpuModel<'_> {
                         if mk & 2 != 0 {
                             g.dtod(&pf.slab, 4 * l.mo, &pf.slab, 0, 4 * t * ne)?;
                         }
+                    } else if ly.hc.is_some() {
+                        g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
+                        g.hc_write(x, at(l.mo), at(l.inj), ne, c.hc_n, t, false)?;
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }
@@ -1302,16 +1376,15 @@ impl GpuModel<'_> {
                         rs.retain(|&(p, n)| !anon.iter().any(|&(a, len)| p >= a && p + n <= a + len));
                         if !rs.is_empty() { pre.send(rs); }
                     }
-                    // Staged groups of at most STAGE missed experts, group j in staging section j % STAGE_GROUPS. Staging holds
+                    // Staged groups of at most STAGE missed experts, group j in staging section j % pf.groups. Staging holds
                     // each matrix in its own section (all gates, then ups, then downs), so experts with consecutive
                     // ids are contiguous there as in the weights and copy in one call.
-                    let sp = pf.staging.addr();
-                    let half = |j: usize| j % STAGE_GROUPS * pf.staging.len() / STAGE_GROUPS;  // section j's offset
+                    let half = |j: usize| pf.section(j % pf.groups);  // group j's section: buffer and offset
                     let ne0 = early_runs.len();
                     let npin: Option<Vec<u64>> = if *ZERO_COPY {
                         MATS.iter().map(|name| self.m.w.layer(il, name).ok().and_then(|w| g.host_ptr(w.data))).collect()
                     } else { None };
-                    let slot_at = |j: usize, i: usize| lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64);
+                    let slot_at = |j: usize, i: usize| { let (b, o) = half(j); lx.mats.each_ref().map(|m| b.addr() + (o + STAGE * m.off + i * m.bytes) as u64) };
                     // A run's expert addresses: its weights in the registered file (STRATA_ZERO_COPY_EXPERTS) or its
                     // staging slot. Only experts missed at this layer read in place; the early (pre-staged) ones stay
                     // in their slots.
@@ -1328,7 +1401,7 @@ impl GpuModel<'_> {
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
-                    // (into the section group s - STAGE_GROUPS used, done by step s - 1). A step waits only for the copies of the
+                    // (into the section group s - pf.groups used, done by step s - 1 or earlier). A step waits only for the copies of the
                     // step two before it (`beside`), so each copy has two steps of GEMMs to hide behind.
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
@@ -1388,7 +1461,8 @@ impl GpuModel<'_> {
                     // Groups the layer start staged already (`early`): their copies are not repeated.
                     let pre_staged = |j: usize| j < ne0;
                     // The routed GEMMs below read the early groups: wait for their copies (long done behind the mixer).
-                    if !early.is_empty() { g.copy_join()?; }
+                    // With per-group marks (`STRATA_STAGE_EARLY`) each step waits for its own early group instead.
+                    if !early.is_empty() && early_marks.is_empty() { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
                         if npin.is_some() { return Ok(()); }
                         let grp = &staged[j];
@@ -1398,7 +1472,8 @@ impl GpuModel<'_> {
                             for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
                                 let e = run[0].0;
                                 let slice = &w.data[e * mat.bytes..(e + run.len()) * mat.bytes];
-                                g.htod(slice, &pf.staging, half(j) + STAGE * mat.off + i * mat.bytes)?;
+                                let (buf, o) = half(j);
+                                g.htod(slice, buf, o + STAGE * mat.off + i * mat.bytes)?;
                                 // Release cold streamed prefill experts from OS page cache when the model exceeds RAM.
                                 crate::weights::cold(slice);
                                 i += run.len();
@@ -1422,7 +1497,12 @@ impl GpuModel<'_> {
                         }
                         let mut gate_flags = MOE_GATE_X;
                         pp.mark(&**g, pf_prof::MOE_SETUP)?;
-                        for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
+                        for (s, ((_, cp), (gu, downs))) in steps.iter().zip(&spans).enumerate() {
+                            // Step s runs staged group s - 2: an early one waits for its copy mark.
+                            if let Some(&m) = s.checked_sub(2).filter(|&j| j < ne0).and_then(|j| early_marks.get(j)) { g.copy_wait(m)?; }
+                            // A copy into a section whose early group was dropped as unused (past ne0) waits for that
+                            // early copy first, so the two queues never write one section at once.
+                            if let Some(&m) = cp.filter(|&j| !pre_staged(j)).map(|j| j % pf.groups).filter(|&k| k >= ne0).and_then(|k| early_marks.get(k)) { g.copy_wait(m)?; }
                             g.beside(&mut || {
                                 if gu[0].1 > 0 {
                                     g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
@@ -1479,8 +1559,8 @@ impl GpuModel<'_> {
                         && MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
                         let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
-                        stage_early(cache, il + 1, &experts)?;
-                        ahead = Some(experts);
+                        let marks = stage_early(cache, il + 1, &experts)?;
+                        ahead = Some((experts, marks));
                     }
                     // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows
                     // (expert -1 here) come from `expert_rows` with their delta added.
@@ -1498,6 +1578,16 @@ impl GpuModel<'_> {
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
                     if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
+            }
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && cv.covers(il) {
+                let (on_addr, on_stride) = cv.active_on(rows.is_some());
+                let (target, hc_streams) = match &ly.mhc {
+                    Some((mk, _, _)) if mk & 2 == 0 => (at(l.hg), c.mhc_streams),
+                    Some(_) => (x, 1),
+                    None => (x, c.hc_n.max(1)),
+                };
+                g.cvec_apply(target, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, hc_streams, t, on_stride)?;
             }
             pp.mark(&**g, pf_prof::MOE)?;
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
@@ -1631,11 +1721,14 @@ impl GpuModel<'_> {
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
         // Recurrent layers or experts: the layers of `prefill_chunk` in rows mode (`Batch::dense` is the forward below).
         if self.bt.as_ref().is_some_and(|b| !b.dense) {
-            let bt = self.bt.as_ref().unwrap();
-            anyhow::ensure!((1..=bt.rows).contains(&t) && heads.len() <= bt.cap && self.rope_offset == 0, "step_batch: {t} rows, {} answers", heads.len());
+            let (bt_rows, bt_cap) = { let bt = self.bt.as_ref().unwrap(); (bt.rows, bt.cap) };
+            anyhow::ensure!((1..=bt_rows).contains(&t) && heads.len() <= bt_cap && self.rope_offset == 0, "step_batch: {t} rows, {} answers", heads.len());
             if pos.iter().any(|&p| p >= self.ctx) { anyhow::bail!("context full ({} tokens; raise --ctx)", self.ctx); }
             // Every part of a --device split holds the positions and the cache table of its own layers.
-            for q in self.parts() {
+            #[cfg(feature = "cvec")]
+            let cvec_flags: Vec<i32> = rows.iter().map(|&(sl, ..)| i32::from(self.slot_cvec_state(sl))).collect();
+            let mut qp = Some(&mut *self);
+            while let Some(q) = qp {
                 let (g, bt) = (&q.gpu, q.bt.as_ref().unwrap());
                 g.put(&pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(), &bt.step, 0)?;
                 let mut table = vec![0u64; q.layers.len() * 2 * bt.rows];
@@ -1644,11 +1737,25 @@ impl GpuModel<'_> {
                     for (r, &(sl, ..)) in rows.iter().enumerate() { table[(i * bt.rows + r) * 2..][..2].copy_from_slice(&[a[sl].addr(), b[sl].addr()]); }
                 }
                 g.put(&table, &bt.kvt, 0)?;
+                #[cfg(feature = "cvec")]
+                if let Some(cv) = q.cvec.as_mut() {
+                    if cv.set_row_flags(&*q.gpu, &cvec_flags)? {
+                        q.gpu.graph_clear()?;
+                    }
+                }
+                qp = q.next.as_deref_mut();
             }
             let splits = (pos.iter().max().unwrap() + 1).div_ceil(256).clamp(1, crate::backend::ATT_SPLITS);
-            anyhow::ensure!(t * splits <= bt.cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
+            anyhow::ensure!(t * splits <= bt_cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
             let (toks, slots): (Vec<u32>, Vec<usize>) = rows.iter().map(|r| (r.1, r.0)).unzip();
             self.prefill_chunk(&toks, None, Some((&slots, splits)))?;
+        }
+        #[cfg(feature = "cvec")]
+        if self.bt.as_ref().is_some_and(|b| b.dense) && self.cvec.is_some() {
+            let flags: Vec<i32> = rows.iter().map(|&(sl, ..)| i32::from(self.slot_cvec_state(sl))).collect();
+            if self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)? {
+                self.gpu.graph_clear()?;
+            }
         }
         let res = {
             // The logits come from the last part of a --device split (only a model with recurrent layers or experts
@@ -1697,6 +1804,11 @@ impl GpuModel<'_> {
                 g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
                 g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
                 g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | BATCHED)?;
+                #[cfg(feature = "cvec")]
+                if let Some(cv) = &self.cvec && cv.covers(self.first + i) {
+                    let (on_addr, on_stride) = cv.active_on(true);
+                    g.cvec_apply(x, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, (self.first + i) as i32, ne, 1, t, on_stride)?;
+                }
                 g.kick()?;
             }
             }
@@ -1806,6 +1918,8 @@ mod tests {
             anyhow::ensure!(nt > 0, "launch hc_write: zero rows");
             Ok(())
         }
+        #[cfg(feature = "cvec")]
+        fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize, _on_stride: i32) -> anyhow::Result<()> { Ok(()) }
         fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
         fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _base: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
@@ -2348,5 +2462,181 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cvec")]
+    fn stub_cvec_host(n_layer: usize, n_embd: usize, val: f32, default_on: bool) -> crate::cvec::CvecHost {
+        let mut dir = vec![0.0f32; n_layer * n_embd];
+        let mut s = vec![0.0f32; n_layer];
+        let mut steered = vec![false; n_layer];
+        if n_layer > 1 {
+            dir[n_embd] = val;
+            s[1] = 1.0;
+            steered[1] = true;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (crate::cvec::CvecMode::Add as i32).hash(&mut h);
+        1usize.hash(&mut h);
+        (n_layer - 1).hash(&mut h);
+        for &v in &dir { v.to_bits().hash(&mut h); }
+        for &v in &s { v.to_bits().hash(&mut h); }
+        crate::cvec::CvecHost {
+            dir,
+            s,
+            steered,
+            mode: crate::cvec::CvecMode::Add,
+            first: 1,
+            last: n_layer - 1,
+            n_embd,
+            default_on,
+            digest: h.finish().max(1),
+            summary: "add:1-1 (1 steered)".to_string(),
+        }
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_cache_isolation_and_prompt_cache_survives_toggle() {
+        let path = write_tiny_mtp_gguf("cvec_pc", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_cvec_pc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("cvec.stratapc");
+
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let host_off = stub_cvec_host(2, 64, 1.0, false);
+        let host_other = stub_cvec_host(2, 64, 2.0, true);
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_on).unwrap();
+            gm.load_prompt_cache(&file).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            gm.sync_saved_to_prompt_cache().unwrap();
+
+            gm.set_cvec_enabled(false).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 5], 0, 3).unwrap();
+            assert_eq!(reused, 0, "cvec=false must not reuse cvec=true state");
+            gm.sync_saved_to_prompt_cache().unwrap();
+
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6], 0, 3).unwrap();
+            assert_eq!(reused, 3, "parked cvec=true state must be preserved");
+            gm.sync_saved_to_prompt_cache().unwrap();
+        }
+
+        // Reload with same vector (different default_on) — fingerprint must still match and both states survive.
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_off).unwrap();
+            gm.load_prompt_cache(&file).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 7], 0, 3).unwrap();
+            assert_eq!(reused, 3, "persisted cvec=false state must reload");
+
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 8], 0, 3).unwrap();
+            assert_eq!(reused, 3, "persisted cvec=true state must reload");
+        }
+
+        // Different control vector digest must fail fingerprint check.
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_other).unwrap();
+            assert!(gm.load_prompt_cache(&file).is_err(), "different cvec digest must fail fingerprint check");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_save_slot_and_restore_slot_preserve_saved_and_sys_cvec() {
+        let path = write_tiny_mtp_gguf("cvec_slot", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_cvec_slot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("slot0.stratapc");
+
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let host_off = stub_cvec_host(2, 64, 1.0, false);
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_on).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5], 2, 4).unwrap();
+            assert_eq!(reused, 0);
+            // Toggle off before save_slot to ensure current cv.enabled doesn't corrupt saved_cvec / sys_cvec metadata.
+            gm.set_cvec_enabled(false).unwrap();
+            gm.save_slot(0, &file).unwrap();
+        }
+
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.set_cvec(&host_off).unwrap();
+            gm.restore_slot(0, &file, 0).unwrap();
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 6], 0, 4).unwrap();
+            assert_eq!(reused, 0, "cvec=false must not reuse restored cvec=true slot or stash");
+
+            gm.restore_slot(0, &file, 0).unwrap();
+            gm.set_cvec_enabled(true).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 6], 0, 4).unwrap();
+            assert_eq!(reused, 4, "cvec=true must reuse restored saved state");
+
+            let (_, reused) = gm.prefill_cached(&[1, 2, 9, 10], 0, 3).unwrap();
+            assert_eq!(reused, 2, "cvec=true must reuse restored sys stash");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_same_prompt_toggle_isolates_cache() {
+        let path = write_tiny_mtp_gguf("cvec_same", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let host_on = stub_cvec_host(2, 64, 1.0, true);
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.set_cvec(&host_on).unwrap();
+
+        let prompt = [1u32, 2, 3, 4];
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 0);
+
+        gm.set_cvec_enabled(false).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 0, "cvec=false must not reuse cvec=true state for the same prompt");
+
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "repeated cvec=false same prompt should reuse its cached prefix");
+
+        gm.set_cvec_enabled(true).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "toggling back to cvec=true should reuse parked cvec=true state");
+
+        gm.set_cvec_enabled(false).unwrap();
+        let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
+        assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
     }
 }

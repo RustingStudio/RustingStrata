@@ -19,4 +19,5 @@ hipcc --offload-arch=gfx1201 -O3 wmma_rescale.cpp -o wmma_rescale && ./wmma_resc
 - `wmma_rescale.cpp`: the inner-loop shape of the prefill GEMM (`gemm_q`: 2x2 tiles of 16x16, four 16-deep k-steps per
   BK = 64, fragments from shared memory), as f16 and as int8 with the epilogue the integer weight formats need. The
   int8 instruction is twice as fast on its own (0.35x the time) but the per-16-weight rescale takes it to 6.6x the f16
-  time even written SoA with 8 rows contiguous per lane, which is why the HIP backend keeps the f16 matrix-core path.
+  time even written SoA with 8 rows contiguous per lane. The backend's int8 prefill GEMM rescales once per 32 weights
+  when the scale covers 32, and is faster than f16: `docs/HIP.md` has the numbers.

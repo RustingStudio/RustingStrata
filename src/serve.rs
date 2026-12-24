@@ -789,6 +789,34 @@ pub fn models(files: &[(String, u64)]) -> Vec<(String, u64)> {
         }).collect()
 }
 
+/// The chat page's /api/hf/files response.
+pub(crate) fn hf_choices(files: &[(String, u64)]) -> Value {
+    let choices = models(files);
+    // A repository can have GGUF shards but no complete model to offer for download.
+    if choices.is_empty() && files.iter().any(|(name, _)| {
+        !is_mmproj_name(name.rsplit('/').next().unwrap_or(name))
+            && matches!(shard_parts(name), Some((_, i, n)) if n > 1 && (1..=n).contains(&i))
+    }) {
+        return serde_json::json!({"files": [], "incomplete": true});
+    }
+    let files: Vec<_> = choices.iter().map(|(file, bytes)| serde_json::json!({"file": file, "bytes": bytes})).collect();
+    serde_json::json!({"files": files})
+}
+
+#[test]
+fn hf_choices_explain_incomplete_splits() {
+    use serde_json::json;
+    let first = ("q/model-00001-of-00002.gguf".into(), 10);
+    let second = ("q/model-00002-of-00002.gguf".into(), 20);
+    let incomplete = json!({"files": [], "incomplete": true});
+    assert_eq!(hf_choices(&[]), json!({"files": []}));
+    assert_eq!(hf_choices(std::slice::from_ref(&first)), incomplete);
+    assert_eq!(hf_choices(std::slice::from_ref(&second)), incomplete);
+    assert_eq!(hf_choices(&[("readme.md".into(), 1), ("q/mmproj-00001-of-00002.gguf".into(), 2)]), json!({"files": []}));
+    assert_eq!(hf_choices(&[first.clone(), ("ok.gguf".into(), 7)]), json!({"files": [{"file": "ok.gguf", "bytes": 7}]}));
+    assert_eq!(hf_choices(&[first, second]), json!({"files": [{"file": "q/model-00001-of-00002.gguf", "bytes": 30}]}));
+}
+
 /// "dir/name-00002-of-00003.gguf" gives ("dir/name", 2).
 pub fn shard(n: &str) -> Option<(&str, u32)> {
     shard_parts(n).map(|(stem, i, _)| (stem, i))
@@ -852,6 +880,9 @@ pub struct ChatRequest {
     /// `logit_bias`, and a GBNF `grammar` the reply must follow (see `crate::grammar`).
     pub logit_bias: Vec<(crate::grammar::BiasKey, f32)>,
     pub grammar: Option<std::sync::Arc<crate::grammar::Grammar>>,
+    /// Per-request control vector toggle (`cvec` or `chat_template_kwargs.cvec`).
+    #[cfg(feature = "cvec")]
+    pub cvec: Option<bool>,
     /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
     pub head_sent: bool,
 }
@@ -939,6 +970,9 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
+    #[cfg(feature = "cvec")]
+    let cvec = v["cvec"].as_bool()
+        .or_else(|| v["chat_template_kwargs"]["cvec"].as_bool());
     Ok(ChatRequest { messages, tools, tool_calls, tool_required, tool_name, parallel_tool_calls: v["parallel_tool_calls"].as_bool().unwrap_or(true), max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage,
         return_progress: v["return_progress"].as_bool().unwrap_or(false), think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
@@ -955,7 +989,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false })
 }
 
 impl ChatRequest {
@@ -1628,7 +1662,7 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
         Some("tool") => out.push(("tool_choice", obj(vec![("type", s("function")), ("function", obj(vec![("name", j.get("tool_choice").get("name").clone())]))]))),
         _ => {}
     }
-    for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream")] {
+    for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream"), ("cvec", "cvec")] {
         if !matches!(j.get(from), Json::Null) { out.push((to, j.get(from).clone())); }
     }
     match j.get("thinking").get("type").as_str() {
