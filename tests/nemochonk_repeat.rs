@@ -1,7 +1,7 @@
 //! `--fixed-experts` on a real NemoChonk Nano: the same prompt gives the same logits, whatever ran in between.
 //! Skips unless `STRATA_NEMOCHONK_MODEL` names a GGUF. `STRATA_DS_BACKEND` picks the backend. Without the flag this fails:
 //! decode swaps experts between VRAM and the CPU, and the two round differently.
-use rusting_strata::{deepseek::mat, gguf::Gguf, nemochonk::{chat, forward::NemoModel}, ops::argmax, tokenizer::Tokenizer};
+use rusting_strata::{deepseek::mat, gguf::{Gguf, MoeOptions}, nemochonk::{chat, forward::NemoModel}, ops::argmax, tokenizer::Tokenizer};
 
 /// Logit bits after the prompt and after each of `n` greedy tokens.
 fn run(m: &mut NemoModel, ids: &[u32], n: usize) -> Vec<Vec<u32>> {
@@ -27,7 +27,9 @@ fn a_repeated_prompt_gives_the_same_logits_with_fixed_experts() {
     unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
     mat::dev_set_margin_mb(&[3000]);
     chat::gpu_defaults();
-    let g = Gguf::open(std::path::Path::new(&path)).unwrap();
+    // With STRATA_NEMO_FAST=1 on Vulkan also as `--arena`: a prompt then borrows the experts' slots and gives them back.
+    let arena = std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1");
+    let g = Gguf::open_with_moe_options(std::path::Path::new(&path), MoeOptions { arena, arena_moves: arena, ..Default::default() }).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut m = NemoModel::new(&g).unwrap();
     // As `serve` with STRATA_WARMUP=0: no prompt has filled the cache.

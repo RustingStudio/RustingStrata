@@ -4,7 +4,7 @@
 //! IQ2_XXS), and the refusal under a small shared-memory limit. Its own test binary: it opens the process-wide GPU path through the environment. The default backend is Vulkan;
 //! `NEMO_TEST_BACKEND=hip` runs the same tests on HIP.
 use rusting_strata::backend::Backend;
-use rusting_strata::deepseek::mat::{Mat, relu2_stream};
+use rusting_strata::deepseek::mat::{Mat, relu2_chunk, relu2_stream};
 use rusting_strata::quant::{GgmlType, dequant_row};
 
 fn rand(n: usize, seed: &mut u64, scale: f32) -> Vec<f32> {
@@ -19,7 +19,7 @@ fn backend_name() -> &'static str {
     }
 }
 
-/// Opens the GPU path with 5% of the free VRAM for expert slots; false without the selected backend's device.
+/// Opens the GPU path with 0.1 GB for expert slots, which the tests of this binary share (side by side they take about 80 MB); false without the selected backend's device.
 fn open() -> bool {
     let bk = backend_name();
     if let Err(e) = rusting_strata::backend::open(Some(bk), 0) { eprintln!("SKIP: {bk}: {e:#}"); return false; }
@@ -28,7 +28,7 @@ fn open() -> bool {
     ENV.call_once(|| unsafe {
         std::env::set_var("STRATA_DS_GPU", "1");
         std::env::set_var("STRATA_DS_BACKEND", bk);
-        std::env::set_var("STRATA_DS_GPU_EXPERTS", "0.05");
+        std::env::set_var("STRATA_DS_GPU_EXPERTS", "0.1");
     });
     true
 }
@@ -84,7 +84,7 @@ fn relu2_try_w(ty: GgmlType, wide: bool, (nf, nl): (usize, usize), ne: usize, re
     for t in 0..nt { for j in 0..k { pairs[pick(t, j)].push((t, j, wts[t * k + j])); } }
     let used: Vec<usize> = (0..ne).filter(|&e| !pairs[e].is_empty()).collect();
     let got = relu2_stream(&used.iter().map(|&e| ups[e]).collect::<Vec<_>>(), &used.iter().map(|&e| downs[e]).collect::<Vec<_>>(),
-                          &used.iter().map(|&e| pairs[e].clone()).collect::<Vec<_>>(), &x, k, lim)?;
+                          &used.iter().map(|&e| pairs[e].clone()).collect::<Vec<_>>(), &vec![0; used.len()], &x, k, lim)?;
     use rayon::prelude::*;
     let want: Vec<f32> = (0..nt).into_par_iter().flat_map_iter(|t| {
         let mut o = vec![0f32; nl];
@@ -145,7 +145,6 @@ fn relu2_stream_runs_quantized_experts() {
     if !open() { return; }
     let small = backend_name() == "vulkan" && std::env::var("STRATA_VK_SMEM_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|l| l < 40960);
     for ty in [GgmlType::MXFP4, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4K, GgmlType::IQ2XXS] {
-        if ty == GgmlType::MXFP4 && backend_name() == "cuda" { eprintln!("SKIP: CUDA has no GEMM of MXFP4 matrices"); continue; }
         let got = relu2_try(ty, (512, 768), 64, 8, 1000, 4, |t, j| (t * 5 + j * 17) % 64);
         if small { assert!(got.is_none(), "relu2_stream {} ran with a shared-memory limit gemmi_16 does not fit", ty.name()); continue; }
         let rel = got.expect("relu2_stream refused the chunk");
@@ -177,7 +176,6 @@ fn relu2_stream_splits_an_expert_past_8192_uses() {
 /// next test's child) the int8 GEMM runs them.
 #[test]
 fn relu2_stream_mxfp4_wide_scales() {
-    if backend_name() == "cuda" { return eprintln!("SKIP: CUDA has no GEMM of MXFP4 matrices"); }
     if !open() { return; }
     let rel = relu2_try_w(GgmlType::MXFP4, true, (512, 768), 64, 8, 1000, 4, |t, j| if j == 0 { 0 } else { 1 + (t * 5 + j * 17) % 63 })
         .expect("relu2_stream refused the chunk");
@@ -195,4 +193,41 @@ fn relu2_stream_mxfp4_wide_scales_int8() {
     let err = String::from_utf8_lossy(&out.stderr);
     eprintln!("{err}");
     assert!(out.status.success() && err.contains("rel err"), "the int8 run failed");
+}
+
+/// The sums of a chunk keep the bits they had when each 192 MB group was a `relu2_chunk` call of its own and the results
+/// were added in turn: 60 experts, 8 resident, 1000 tokens of 10, in four groups of unequal size, for the model's expert
+/// type, IQ2_XXS and F32. One sum over all of them gives other bits, so the order matters here.
+#[test]
+fn relu2_stream_sums_by_group_as_relu2_chunk() {
+    if !open() { return; }
+    let (nf, nl, ne, nt, k, lim) = (512, 768, 60usize, 1000usize, 10usize, 16.0f32);
+    for ty in [GgmlType::MXFP4, GgmlType::IQ2XXS, GgmlType::F32] {
+        let mut s = 11;
+        let mat = |data: Vec<u8>, rows: usize, cols: usize| Mat { data: data.leak(), ty, rows, cols, cpu: true, gpu: None, scale: 1.0 };
+        let (ups_t, downs_t) = (mat(weights(ty, ne * nf, nl, &mut s, 0.1, false).0, ne * nf, nl), mat(weights(ty, ne * nl, nf, &mut s, 0.05, false).0, ne * nl, nf));
+        let place = |m: &Mat<'static>, e: usize| if e % 8 == 3 { m.expert_opt(e, ne, false) } else { m.expert_host(e, ne).staged() };
+        let (ups, downs): (Vec<Mat>, Vec<Mat>) = (0..ne).map(|e| (place(&ups_t, e), place(&downs_t, e))).unzip();
+        assert!((3..ne).step_by(8).all(|e| !ups[e].host_only() && !downs[e].host_only()), "the resident experts did not get slots");
+        let (x, wts) = (rand(nt * nl, &mut s, 1.0), rand(nt * k, &mut s, 1.0));
+        let mut pairs: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; ne];
+        for t in 0..nt { for j in 0..k { pairs[(t * 7 + j * 17) % ne].push((t, j, wts[t * k + j])); } }
+        let ends = [7usize, 30, 31, ne];
+        let sums: Vec<usize> = (0..ne).map(|e| ends.iter().position(|&b| e < b).unwrap()).collect();
+        let got = relu2_stream(&ups, &downs, &pairs, &sums, &x, k, lim).expect("relu2_stream refused the chunk");
+        let (mut want, mut a) = (vec![0f32; nt * nl], 0);
+        for b in ends {
+            // MXFP4 takes 8-bit float products in `relu2_stream` where the card has them, so its groups go through that too.
+            let y = if ty == GgmlType::MXFP4 { relu2_stream(&ups[a..b], &downs[a..b], &pairs[a..b], &vec![0; b - a], &x, k, lim) }
+                else { relu2_chunk(&ups[a..b], &downs[a..b], &pairs[a..b], &x, k, lim) }.expect("a group was refused");
+            for (w, y) in want.iter_mut().zip(y) { *w += y; }
+            a = b;
+        }
+        assert!(want.iter().all(|v| v.is_finite()) && want.iter().any(|v| *v != 0.0), "{}", ty.name());
+        let differ = |y: &[f32]| y.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differ(&got), 0, "{}: values that differ from the groups' sums", ty.name());
+        let one = relu2_stream(&ups, &downs, &pairs, &vec![0; ne], &x, k, lim).unwrap();
+        assert!(differ(&one) > 0, "{}: the test does not see the order of the sums", ty.name());
+        eprintln!("{}: {} of {} values differ in one sum, none by group", ty.name(), differ(&one), want.len());
+    }
 }
