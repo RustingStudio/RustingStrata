@@ -215,7 +215,9 @@ impl<'a> Model<'a> {
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &OnceCell<Vec<Q8K>>) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
-        if let Some(dot) = self.integer_kernel(t) {
+        if self.fast_matvec && cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
+            cpu_moe::q8o::matvec_q8o(t, x, &mut y);
+        } else if let Some(dot) = self.integer_kernel(t) {
             cpu_moe::matvec_q8k(t, activation.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
         } else if self.fast_matvec {
             t.matmul(x, 1, &mut y);
@@ -231,7 +233,10 @@ impl<'a> Model<'a> {
         if !self.fast_matvec || xs.len() <= 1 {
             return xs.iter().map(|x| self.mv(t, x)).collect();
         }
-        let mut ys = if let Some(dot) = self.integer_kernel(t) {
+        let mut ys = if cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            cpu_moe::matmul_q8o_packed(t, &refs)
+        } else if let Some(dot) = self.integer_kernel(t) {
             cpu_moe::matmul_q8k(t, xq.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
         } else {
             // Any format with a row decoder can batch here. Decode each row only once.

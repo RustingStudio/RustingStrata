@@ -67,7 +67,18 @@ pub(crate) fn q8o_simd_enabled() -> bool {
 
 /// Opt-in flag for Q8_0 activation dispatch in shared CPU MoE paths (`STRATA_Q8O=1`).
 pub(crate) fn q8o_opt_in() -> bool {
-    std::env::var("STRATA_Q8O").as_deref() == Ok("1")
+    *Q8O_OPT_IN
+}
+
+static Q8O_OPT_IN: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("STRATA_Q8O").as_deref() == Ok("1"));
+
+#[cfg(test)]
+static Q8O_DISPATCH_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn q8o_dispatch_calls() -> usize {
+    Q8O_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(target_feature = "avx2")]
@@ -99,7 +110,6 @@ pub(crate) fn quantize_q8o_into(x: &[f32], out: &mut Vec<Q8O>) {
     out.extend(x.chunks_exact(32).map(quantize_q8o_block));
 }
 
-#[cfg(test)]
 pub(crate) fn quantize_q8o(x: &[f32]) -> Vec<Q8O> {
     let mut out = Vec::with_capacity(x.len() / 32);
     quantize_q8o_into(x, &mut out);
@@ -107,6 +117,8 @@ pub(crate) fn quantize_q8o(x: &[f32]) -> Vec<Q8O> {
 }
 
 pub(crate) fn dot_q8o(ty: GgmlType, row: &[u8], x: &[Q8O]) -> f32 {
+    #[cfg(test)]
+    Q8O_DISPATCH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     debug_assert_eq!(row.len(), x.len() * ty.block_bytes());
     #[cfg(target_feature = "avx2")]
     if *Q8O_SIMD {
@@ -146,6 +158,8 @@ pub(crate) fn row_group_q8o_with_mode<'a>(
     pack_all: bool,
     activation: impl Fn(usize) -> &'a [Q8O],
 ) {
+    #[cfg(test)]
+    Q8O_DISPATCH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_feature = "avx2")]
     if *Q8O_SIMD {
         macro_rules! tile { ($bytes:literal) => {{
@@ -188,6 +202,38 @@ pub(crate) fn row_group_q8o_with_mode<'a>(
 /// True when `t` can use Q8_0 activation kernels based purely on format and width.
 pub(crate) fn ggml_uses_q8o(t: &Tensor) -> bool {
     matches!(t.ty, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0) && t.cols % 32 == 0
+}
+
+/// `y = t · x` for a single vector using Q8_0 activation quantization.
+pub(crate) fn matvec_q8o(t: &Tensor, x: &[f32], y: &mut [f32]) {
+    assert!(ggml_uses_q8o(t));
+    assert_eq!(t.cols, x.len());
+    assert_eq!(t.rows, y.len());
+    let xq = quantize_q8o(x);
+    let rb = t.row_bytes();
+    y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
+        let mut k = 0;
+        #[cfg(target_feature = "avx2")]
+        if *Q8O_SIMD {
+            while k + 4 <= ys.len() {
+                let r = c * 32 + k;
+                let rows = &t.data[r * rb..(r + 4) * rb];
+                let v = match t.ty {
+                    GgmlType::Q4_0 => avx2::dot4_rows_q8o::<18>(rows, rb, &xq),
+                    GgmlType::Q5_0 => avx2::dot4_rows_q8o::<22>(rows, rb, &xq),
+                    GgmlType::Q8_0 => avx2::dot4_rows_q8o::<34>(rows, rb, &xq),
+                    _ => unreachable!("unexpected weight type for Q8_0 activations"),
+                };
+                for j in 0..4 { ys[k + j] = v[j] * t.scale; }
+                k += 4;
+            }
+        }
+        while k < ys.len() {
+            let r = c * 32 + k;
+            ys[k] = dot_q8o(t.ty, &t.data[r * rb..(r + 1) * rb], &xq) * t.scale;
+            k += 1;
+        }
+    });
 }
 
 /// One output vector per input. Quantize each input once.
@@ -277,6 +323,41 @@ mod avx2 {
         dotn_q8o::<BYTES, 1>(row, [x])[0]
     }
 
+    /// Four weight rows against one activation: loads each activation block once across 4 rows.
+    pub(super) fn dot4_rows_q8o<const BYTES: usize>(rows: &[u8], rb: usize, x: &[Q8O]) -> [f32; 4] {
+        const { assert!(matches!(BYTES, 18 | 22 | 34)); }
+        debug_assert_eq!(rows.len(), 4 * rb);
+        debug_assert_eq!(rb, x.len() * BYTES);
+        unsafe {
+            let mut acc = [_mm256_setzero_ps(); 4];
+            for (bi, y) in x.iter().enumerate() {
+                let q = _mm256_loadu_si256(y.qs.as_ptr().cast());
+                let xd = y.d.to_f32();
+                for (r, sum) in acc.iter_mut().enumerate() {
+                    let block = &rows[r * rb + bi * BYTES..r * rb + (bi + 1) * BYTES];
+                    let w = if BYTES == 18 {
+                        _mm256_sub_epi8(unpack_nibbles(&block[2..]), _mm256_set1_epi8(8))
+                    } else if BYTES == 22 {
+                        let low = unpack_nibbles(&block[6..]);
+                        let high = q5_high_bits(block[2..6].try_into().unwrap());
+                        _mm256_sub_epi8(_mm256_or_si256(low, high), _mm256_set1_epi8(16))
+                    } else {
+                        _mm256_loadu_si256(block[2..].as_ptr().cast())
+                    };
+                    let abs_w = _mm256_abs_epi8(w);
+                    let signed_q = _mm256_sign_epi8(q, w);
+                    #[cfg(target_feature = "avxvnni")]
+                    let sums = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), abs_w, signed_q);
+                    #[cfg(not(target_feature = "avxvnni"))]
+                    let sums = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, signed_q), _mm256_set1_epi16(1));
+                    let scale = _mm256_set1_ps(d16(block) * xd);
+                    *sum = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(sums), *sum);
+                }
+            }
+            acc.map(|v| hsum(v))
+        }
+    }
+
     /// Unpack each weight block once for the tile. Each input keeps its own
     /// activation scale and eight-lane accumulator across all blocks.
     pub(super) fn dotn_q8o<const BYTES: usize, const N: usize>(row: &[u8], xs: [&[Q8O]; N]) -> [f32; N] {
@@ -364,6 +445,27 @@ mod tests {
                 for i in 0..count {
                     assert_eq!(got[i].to_bits(), single[i].to_bits(), "{} count {count} item {i}", ty.name());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn matvec_q8o_matches_dot_q8o_bits() {
+        let (rows, cols) = (9usize, 896usize);
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 19 + 3) % 97) as f32 / 37.0 - 1.0).collect();
+        let xq = quantize_q8o(&x);
+        for ty in [GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q8_0] {
+            let rb = ty.row_bytes(cols as u64);
+            let mut data: Vec<u8> = (0..rows * rb).map(|i| (i * 41 + 7) as u8).collect();
+            for (i, block) in data.chunks_exact_mut(ty.block_bytes()).enumerate() {
+                block[..2].copy_from_slice(&f16::from_f32((i as f32 - 9.0) / 800.0).to_le_bytes());
+            }
+            let t = Tensor { ty, cols, rows, data: &data, scale: 1.25 };
+            let mut y = vec![0.0; rows];
+            matvec_q8o(&t, &x, &mut y);
+            for r in 0..rows {
+                let want = dot_q8o(ty, &data[r * rb..(r + 1) * rb], &xq) * t.scale;
+                assert_eq!(y[r].to_bits(), want.to_bits(), "{} row {r}", ty.name());
             }
         }
     }
