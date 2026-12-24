@@ -38,6 +38,8 @@ pub struct Model<'a> {
     pub loras: Vec<Lora>,
     pub draft_model: Option<Box<Model<'a>>>,
     ple: Option<Ple>,
+    /// Precomputed F64 NeoX RoPE frequency profile for 1-D (non-M-RoPE) models.
+    rope_default: Option<ops::RopeFreq>,
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
@@ -49,6 +51,25 @@ pub struct Model<'a> {
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
 struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
+
+#[inline]
+fn rope_cs_slice<'a>(
+    profile: Option<&ops::RopeFreq>,
+    pos: usize,
+    stack: &'a mut [(f32, f32); 128],
+    heap: &'a mut Vec<(f32, f32)>,
+) -> Option<&'a [(f32, f32)]> {
+    let p = profile?;
+    let pairs = p.inv_freq.len();
+    let dst = if pairs <= stack.len() {
+        &mut stack[..pairs]
+    } else {
+        heap.resize(pairs, (0.0, 0.0));
+        &mut heap[..pairs]
+    };
+    p.fill_sin_cos(pos, dst);
+    Some(dst)
+}
 
 /// Select with an optional ranking bias; the selected weights always use the unbiased probabilities.
 fn select_experts(p: &[f32], bias: Option<&[f32]>, k: usize, extra_scale: f32) -> Vec<(usize, f32)> {
@@ -637,12 +658,15 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
+        let rope_default = (cfg.mrope_sections.is_none() && cfg.n_rot > 0)
+            .then(|| ops::RopeFreq::neox(cfg.n_rot, cfg.rope_base));
         let mut m = Model {
             cfg,
             w,
             loras: Vec::new(),
             draft_model,
             ple,
+            rope_default,
             fast_matvec,
             lora_rt: HashMap::new(),
             #[cfg(feature = "cvec")]
@@ -1431,6 +1455,9 @@ impl<'a> Model<'a> {
 
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
     fn rope(&self, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
+        if let Some(profile) = &self.rope_default {
+            return profile.apply(x, kv_pos);
+        }
         match self.cfg.mrope_sections {
             Some(sections) => ops::rope_mrope(x, self.cfg.n_rot, rope_pos, sections, self.cfg.rope_base),
             None => ops::rope_neox(x, self.cfg.n_rot, kv_pos, self.cfg.rope_base),
@@ -1479,10 +1506,17 @@ impl<'a> Model<'a> {
         let (nh, d) = (c.idx_n_head, c.idx_head_dim);
         let (nb, top) = ((pos + 1) / QSA_POOL, c.idx_top_k / QSA_POOL);
         let qn = self.f(il, "indexer.q_norm.weight");
+        let mut cs_stack = [(0.0f32, 0.0f32); 128];
+        let mut cs_heap = Vec::new();
+        let q_rope_cs = rope_cs_slice(self.rope_default.as_ref(), pos, &mut cs_stack, &mut cs_heap);
         let mut q = vec![0f32; nh * d];
         for i in 0..nh {
             ops::rms_norm(&qr[i * d..(i + 1) * d], &qn, c.eps, &mut q[i * d..(i + 1) * d]);
-            self.rope(&mut q[i * d..(i + 1) * d], pos, rope_pos);
+            if let Some(cs) = q_rope_cs {
+                ops::apply_rope_neox_cs(&mut q[i * d..(i + 1) * d], cs);
+            } else {
+                self.rope(&mut q[i * d..(i + 1) * d], pos, rope_pos);
+            }
         }
         let mut score = vec![0f32; nb];
         let scale = (d as f32).sqrt();
@@ -1531,19 +1565,29 @@ impl<'a> Model<'a> {
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
         let norms = if c.arch == "minicpm5_moe" { None } else { Some((self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"))) };
+        // Compute (sin, cos) once for this position and reuse across all Q and K heads without hot-path heap allocation.
+        let mut cs_stack = [(0.0f32, 0.0f32); 128];
+        let mut cs_heap = Vec::new();
+        let rope_cs = if use_rope {
+            rope_cs_slice(self.rope_default.as_ref(), pos, &mut cs_stack, &mut cs_heap)
+        } else {
+            None
+        };
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
             if let Some((qn, _)) = &norms { ops::rms_norm(&qg[i * qs..i * qs + hd], qn, c.eps, qh); }
             else { qh.copy_from_slice(&qg[i * qs..i * qs + hd]); }
-            if use_rope { self.rope(qh, pos, rope_pos); }
+            if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(qh, cs); }
+            else if use_rope { self.rope(qh, pos, rope_pos); }
         }
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
             if let Some((_, kn)) = &norms { ops::rms_norm(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh); }
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
-            if use_rope { self.rope(kh, pos, rope_pos); }
+            if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(kh, cs); }
+            else if use_rope { self.rope(kh, pos, rope_pos); }
         }
         kc.extend_from_slice(&k);
         vc.extend_from_slice(v);
