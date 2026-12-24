@@ -10,7 +10,7 @@ use weights::{Loader, Tensor};
 pub const ARCH: &str = "kazet";
 pub const VOCAB: usize = 8192;
 pub const WINDOW: usize = 512;
-pub const MAX_CTX: usize = 2048;
+pub const MAX_CTX: usize = 32_768;
 const SCHEDULE: [usize; 10] = [0, 1, 2, 3, 2, 3, 2, 3, 4, 5];
 
 pub fn is(g: &Gguf) -> bool {
@@ -220,11 +220,7 @@ pub struct KazeT<'a> {
 }
 impl<'a> KazeT<'a> {
     pub fn new(g: &'a Gguf, ctx: usize) -> Result<Self> {
-        ensure!(
-            (1..=MAX_CTX).contains(&ctx),
-            "KazeT context must be 1..={MAX_CTX}"
-        );
-        let l = Loader::new(g)?;
+        let l = Loader::new(g, ctx)?;
         let blocks = (0..6)
             .map(|i| Block::load(&l, i))
             .collect::<Result<Vec<_>>>()?;
