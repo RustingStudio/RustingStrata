@@ -237,6 +237,11 @@ impl<'a> Model<'a> {
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
             xq.matmul_q8o_packed(t, &refs)
         } else if let Some(dot) = self.integer_kernel(t) {
+            #[cfg(debug_assertions)]
+            {
+                let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+                xq.debug_check_inputs(&refs);
+            }
             cpu_moe::matmul_q8k(t, xq.q8k.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
         } else {
             // Any format with a row decoder can batch here. Decode each row only once.

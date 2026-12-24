@@ -247,23 +247,63 @@ pub fn matmul_q8o_packed(t: &Tensor, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
 }
 
 /// Per-input activation quantization cache for one forward scope (`Q8_K` and/or `Q8_0`).
-/// Owned by the caller alongside one input slice so it is dropped at the end of that
+/// Owned by the caller alongside one immutable input slice so it is dropped at the end of that
 /// layer/chunk scope — no global caches or thread-local memory retention.
+///
+/// # Invariant
+/// Every call sharing an `MmCache` must pass the exact same unchanged input slices
+/// (same batch length, width, and bit-level contents). In debug builds, a content/pointer
+/// fingerprint asserts this invariant on every reuse.
 #[derive(Default)]
 pub(crate) struct MmCache {
     pub(crate) q8k: std::cell::OnceCell<Vec<Vec<super::Q8K>>>,
     q8o: std::cell::OnceCell<Q8OScratch>,
+    #[cfg(debug_assertions)]
+    fingerprint: std::cell::OnceCell<u64>,
+}
+
+#[cfg(debug_assertions)]
+fn input_fingerprint(inputs: &[&[f32]]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut h, &inputs.len().to_le_bytes());
+    for row in inputs {
+        mix(&mut h, &row.len().to_le_bytes());
+        mix(&mut h, &(row.as_ptr() as usize).to_le_bytes());
+        for &v in *row {
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+    }
+    h
 }
 
 impl MmCache {
     pub(crate) fn new() -> Self { Self::default() }
 
+    #[inline]
+    pub(crate) fn debug_check_inputs(&self, inputs: &[&[f32]]) {
+        #[cfg(debug_assertions)]
+        {
+            let fp = input_fingerprint(inputs);
+            let stored = *self.fingerprint.get_or_init(|| fp);
+            debug_assert_eq!(stored, fp, "MmCache reused with different input data");
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = inputs;
+    }
+
     /// Quantize `inputs` into `Q8O` once per `MmCache` scope and reuse across every projection
-    /// sharing this input, batch length, and width.
+    /// sharing this exact unchanged input, batch length, and width.
     pub(crate) fn matmul_q8o_packed(&self, t: &Tensor, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
         assert!(ggml_uses_q8o(t));
         if inputs.is_empty() { return Vec::new(); }
         assert!(inputs.iter().all(|x| x.len() == t.cols));
+        self.debug_check_inputs(inputs);
         let scratch = self.q8o.get_or_init(|| {
             let mut s = Q8OScratch::new();
             s.quantize(inputs);
@@ -272,6 +312,11 @@ impl MmCache {
         assert_eq!(scratch.len(), inputs.len(), "MmCache reused with different batch length");
         assert_eq!(scratch.blocks_per_input * 32, t.cols, "MmCache reused with different input width");
         matmul_q8o_cached(t, scratch, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn q8o_buf_ptr(&self) -> Option<*const Q8O> {
+        self.q8o.get().map(|s| s.buf.as_ptr())
     }
 }
 
@@ -504,6 +549,55 @@ mod tests {
                 assert_eq!(y[r].to_bits(), want.to_bits(), "{} row {r}", ty.name());
             }
         }
+    }
+
+    #[test]
+    fn mm_cache_reuses_q8o_and_populates_q8k_independently() {
+        let (rows, cols) = (4usize, 256usize);
+        let mk_data = |ty: GgmlType| {
+            let mut data: Vec<u8> = (0..rows * ty.row_bytes(cols as u64)).map(|i| (i * 37 + 11) as u8).collect();
+            for block in data.chunks_exact_mut(ty.block_bytes()) {
+                block[..2].copy_from_slice(&f16::from_f32(0.025).to_le_bytes());
+            }
+            data
+        };
+        let d_q4 = mk_data(GgmlType::Q4_0);
+        let d_q8 = mk_data(GgmlType::Q8_0);
+        let t_q4 = Tensor { ty: GgmlType::Q4_0, cols, rows, data: &d_q4, scale: 1.0 };
+        let t_q8 = Tensor { ty: GgmlType::Q8_0, cols, rows, data: &d_q8, scale: 1.25 };
+        let a: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.11).sin()).collect();
+        let b: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.07).cos()).collect();
+        let refs = [a.as_slice(), b.as_slice()];
+
+        let cache = MmCache::new();
+        assert!(cache.q8o_buf_ptr().is_none() && cache.q8k.get().is_none());
+        let y_q4 = cache.matmul_q8o_packed(&t_q4, &refs);
+        let ptr1 = cache.q8o_buf_ptr().expect("q8o should be populated");
+        assert!(cache.q8k.get().is_none(), "q8o must not populate q8k");
+        let y_q8 = cache.matmul_q8o_packed(&t_q8, &refs);
+        assert_eq!(cache.q8o_buf_ptr(), Some(ptr1), "q8o buffer must be reused across projections");
+        assert_eq!(y_q4, matmul_q8o_packed(&t_q4, &refs));
+        assert_eq!(y_q8, matmul_q8o_packed(&t_q8, &refs));
+
+        // Mixed format: populating q8k independently on the same MmCache must leave q8o untouched.
+        let _ = cache.q8k.get_or_init(|| refs.iter().map(|x| super::super::quantize_q8k(x)).collect());
+        assert_eq!(cache.q8o_buf_ptr(), Some(ptr1));
+        assert!(cache.q8k.get().is_some());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MmCache reused with different input data")]
+    fn mm_cache_rejects_mutated_input_in_debug() {
+        let (rows, cols) = (2usize, 64usize);
+        let data = vec![0u8; rows * GgmlType::Q8_0.row_bytes(cols as u64)];
+        let t = Tensor { ty: GgmlType::Q8_0, cols, rows, data: &data, scale: 1.0 };
+        let mut a = vec![1.0f32; cols];
+        let b = vec![2.0f32; cols];
+        let cache = MmCache::new();
+        let _ = cache.matmul_q8o_packed(&t, &[a.as_slice(), b.as_slice()]);
+        a[0] = -1.0;
+        let _ = cache.matmul_q8o_packed(&t, &[a.as_slice(), b.as_slice()]);
     }
 
     #[test]
