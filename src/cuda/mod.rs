@@ -1853,11 +1853,11 @@ impl Backend for Gpu {
     /// (a copy touching them goes through the ring as before). The ranges are kept in `PINNED_FILE`, which every
     /// device reads, and unregistered when the last `Gpu` drops (before the mapping goes).
     fn pin_cold_only(&self) -> bool { true }
-    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> { pin_file(&self.ctx, data) }
+    unsafe fn pin_host_at(&self, addr: usize, len: usize) -> anyhow::Result<bool> { pin_file(&self.ctx, addr, len) }
     /// `pin_host` on the context alone: the driver takes registrations from any thread, and `PINNED_FILE` is shared.
     fn pin_host_bg(&self) -> Option<Box<dyn Fn(&[u8]) -> anyhow::Result<bool> + Send>> {
         let ctx = self.ctx.clone();
-        Some(Box::new(move |data| pin_file(&ctx, data)))
+        Some(Box::new(move |data| pin_file(&ctx, data.as_ptr() as usize, data.len())))
     }
     /// Portable only: these pages take a device copy into them, so the read-only registration `pin_host` tries first
     /// would refuse the write. Pages that cannot be registered go through pageable memory, as in `pin_host`.
@@ -1878,9 +1878,9 @@ impl Backend for Gpu {
         crate::say!("warning: registering {} MB of host memory for the prefill host cache failed ({r:?}); its copies go through pageable memory", len >> 20);
         Ok(false)
     }
-    fn unpin_host(&self, data: &[u8]) {
+    fn unpin_host_at(&self, addr: usize, len: usize) {
         const PAGE: usize = 4096;
-        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let (a, b) = (addr, addr + len);
         let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
         if pb <= pa { return; }
         let len = pb - pa;
@@ -4173,9 +4173,9 @@ fn remap_anon(pa: usize, len: usize) -> bool {
 fn remap_anon(_: usize, _: usize) -> bool { false }
 
 /// `Gpu::pin_host`, on `ctx` from whichever thread calls it (the background registration after load, `pin_host_bg`).
-fn pin_file(ctx: &CudaContext, data: &[u8]) -> anyhow::Result<bool> {
+fn pin_file(ctx: &CudaContext, addr: usize, len: usize) -> anyhow::Result<bool> {
     const PAGE: usize = 4096;
-    let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+    let (a, b) = (addr, addr + len);
     let (pa, pb) = (a.div_ceil(PAGE) * PAGE, b & !(PAGE - 1));
     if pb <= pa { return Ok(false); }
     // Claimed in `PINNING` through the registration, so two devices handed the same range cannot both register (or

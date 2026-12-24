@@ -24,8 +24,9 @@ impl PinTable {
                 if !held.iter().any(|h| Arc::ptr_eq(h, r)) { held.push(r.clone()); }
                 continue;
             }
-            // SAFETY: whole pages of mapped tensors, which the caller of `register` borrows. Backends use the address only.
-            match be.pin_host(unsafe { std::slice::from_raw_parts(start as *const u8, len) }) {
+            // SAFETY: each page holds bytes of a tensor that `HostPins` borrows, so it stays mapped until `release`. CUDA
+            // gets the tensors' own bytes (`ranges`).
+            match unsafe { be.pin_host_at(start, len) } {
                 Ok(true) => {
                     let r = Arc::new((start, len));
                     self.0.push(r.clone());
@@ -49,8 +50,7 @@ impl PinTable {
             if Arc::strong_count(&r) > 2 { continue; }
             // A queued copy may still read the pages.
             if !synced { let _ = be.sync(); synced = true; }
-            // SAFETY: as in `pin`; `HostPins` borrows the mapping until it is dropped.
-            be.unpin_host(unsafe { std::slice::from_raw_parts(r.0 as *const u8, r.1) });
+            be.unpin_host_at(r.0, r.1);
             self.0.swap_remove(i);
         }
     }
@@ -158,6 +158,24 @@ mod tests {
         t.release(&be, b);
         assert_eq!(be.left_pinned(), 0);
         assert!(t.0.is_empty());
+    }
+
+    /// The range handed to the backend covers the whole last page, past the end of the tensor's allocation.
+    #[test]
+    fn a_tensor_that_ends_within_a_page_registers_the_whole_page() {
+        let layout = std::alloc::Layout::from_size_align(PAGE + 100, PAGE).unwrap();
+        // SAFETY: a non-zero size; freed below with the same layout, after the last use of `tensor`.
+        let p = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!p.is_null());
+        let tensor = unsafe { std::slice::from_raw_parts(p, PAGE + 100) };
+        let be = StubPin::new(|_| Ok(true), vec![]);
+        let mut t = PinTable::default();
+        let (held, r) = t.pin(&be, &[tensor]);
+        assert!(r.is_ok());
+        assert_eq!(*be.pinned.lock().unwrap(), [(p as usize, 2 * PAGE)]);
+        t.release(&be, held);
+        assert_eq!(be.left_pinned(), 0, "released as the same range");
+        unsafe { std::alloc::dealloc(p, layout) };
     }
 
     #[test]

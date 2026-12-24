@@ -1304,10 +1304,10 @@ impl Gpu {
         Ok(())
     }
 
-    fn pin_range(&self, data: &[u8], read_only: bool) -> anyhow::Result<bool> {
+    fn pin_range(&self, addr: usize, len: usize, read_only: bool) -> anyhow::Result<bool> {
         self.use_dev();
         const PAGE: usize = 4096;
-        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let (a, b) = (addr, addr + len);
         let held = self.pinned.read().unwrap().iter().find(|&&(s, e, _, _)| s <= a && b <= e).map(|&(_, _, _, ro)| ro);
         if let Some(ro) = held { return Ok(!ro || read_only); }
         let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
@@ -1418,14 +1418,14 @@ impl Backend for Gpu {
 
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
 
-    /// `hipHostRegister` of the pages under `data`, read-only when the runtime takes that flag (the model file is
+    /// `hipHostRegister` of the pages under the range, read-only when the runtime takes that flag (the model file is
     /// mapped read-only).
-    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, true) }
-    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, false) }
-    /// Release the registration that holds `data` (the one `pin_host` answered `Ok(true)` from, which may be a
-    /// larger range the caller then keeps nothing of). A registration that only partly covers `data` is left alone.
-    fn unpin_host(&self, data: &[u8]) {
-        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+    unsafe fn pin_host_at(&self, addr: usize, len: usize) -> anyhow::Result<bool> { self.pin_range(addr, len, true) }
+    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data.as_ptr() as usize, data.len(), false) }
+    /// Release the registration that holds the range (the one `pin_host` answered `Ok(true)` from, which may be a
+    /// larger range the caller then keeps nothing of). A registration that only partly covers it is left alone.
+    fn unpin_host_at(&self, addr: usize, len: usize) {
+        let (a, b) = (addr, addr + len);
         self.pinned.write().unwrap().retain(|&(s, e, _, _)| {
             if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; return false; }
             true
