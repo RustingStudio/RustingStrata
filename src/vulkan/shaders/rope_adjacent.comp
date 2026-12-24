@@ -1,0 +1,17 @@
+#version 460
+layout(local_size_x = 64) in;
+#include "common.glsl"
+// Adjacent-pair (interleaved) RoPE: workgroup r covers head (r % heads) of token (r / heads), position step[0] + r / heads.
+layout(push_constant) uniform P { F32 x; I32 step; TS_T ts; uint heads; uint hd; } p;
+void main() {
+    uint r = gl_WorkGroupID.x, half_ = p.hd / 2u;
+    POS_T pos = POS_T(p.step.v[0] + int(r / p.heads));
+    for (uint i = gl_LocalInvocationID.x; i < half_; i += 64u) {
+        float sn, cs;
+        rope_cs(pos, p.ts, i, sn, cs);
+        uint o = r * p.hd + 2u * i;
+        float a = p.x.v[o], b = p.x.v[o + 1u];
+        p.x.v[o] = a * cs - b * sn;
+        p.x.v[o + 1u] = a * sn + b * cs;
+    }
+}

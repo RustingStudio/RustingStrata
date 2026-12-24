@@ -3617,6 +3617,44 @@ fn mxfp4_scale_exponents_match_cpu() {
     }
 }
 
+#[test]
+fn rope_adjacent_and_sigmoid_mul_match_cpu_reference() {
+    for (bk, gpu) in common::backends() {
+        if bk != "vulkan" { continue; }
+        let (rows, heads, hd) = (6usize, 4usize, 16usize);
+        let base = 1_000_000.0f32;
+        let step0 = 37usize;
+        let x = xs(rows * heads * hd);
+        let orig = x.clone();
+        let dx = up(&*gpu, &x);
+        let step: Vec<i32> = vec![step0 as i32];
+        let dstep = up(&*gpu, &step);
+        gpu.rope_adjacent(dx.addr(), dstep.addr(), rows, heads, hd, base).unwrap();
+        let got = down::<f32>(&*gpu, &dx);
+        let mut want = orig.clone();
+        for r in 0..rows {
+            let pos = (step0 + r / heads) as f32;
+            for i in 0..hd / 2 {
+                let theta = pos * base.powf(-2.0 * i as f32 / hd as f32);
+                let (sn, cs) = theta.sin_cos();
+                let o = r * hd + 2 * i;
+                want[o] = orig[o] * cs - orig[o + 1] * sn;
+                want[o + 1] = orig[o] * sn + orig[o + 1] * cs;
+            }
+        }
+        assert!(rel_l2(&got, &want) < 1e-5, "rope_adjacent rel_l2 {}", rel_l2(&got, &want));
+        let x2 = xs(1025);
+        let gate = xs(1513);
+        let n = 513;
+        let dx2 = up(&*gpu, &x2[..n]);
+        let dg = up(&*gpu, &gate);
+        gpu.sigmoid_mul(dx2.addr(), dg.addr(), n).unwrap();
+        let got2 = down::<f32>(&*gpu, &dx2);
+        let want2: Vec<f32> = x2[..n].iter().zip(gate.iter()).map(|(v, g)| v * (1.0 / (1.0 + (-g).exp()))).collect();
+        assert!(rel_l2(&got2, &want2) < 1e-5, "sigmoid_mul rel_l2 {}", rel_l2(&got2, &want2));
+    }
+}
+
 #[cfg(feature = "cvec")]
 #[test]
 fn cvec_apply_matches_cpu_reference() {

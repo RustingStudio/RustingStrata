@@ -605,6 +605,22 @@ fn show(s: &str) -> bool {
 // generate / chat / serve
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Leaves room beyond the target weight budget for GPU K/V, activation buffers and a DFlash drafter's weights.
+/// Must run before `MuseModel::new` uploads the target weights (`deepseek::mat` caps its budget by `margin + reserve`).
+fn reserve_vram_for_load(g: &Gguf, draft_model: Option<&Path>) {
+    const MIB: usize = 1 << 20;
+    let trained = g.get("muse-glimmer.context_length").ok().and_then(|v| v.as_u64()).unwrap_or(1_048_576) as usize;
+    let gcap = crate::ctx_limit(trained).clamp(4096, 131072);
+    // Global K/V (13 layers) and SWA rings (39 layers, 2*window + 512 rows) in device VRAM + workspaces.
+    let mut reserve = (13 * gcap * 1024) + 780 * MIB;
+    if let Some(dp) = draft_model {
+        if let Ok(md) = std::fs::metadata(dp) {
+            reserve += md.len() as usize + 320 * MIB; // drafter dense weights uploaded to VRAM + drafter workspaces
+        }
+    }
+    crate::deepseek::mat::dev_set_reserve(reserve);
+}
+
 pub fn generate(
     g: &Gguf,
     prompt: &str,
@@ -614,6 +630,7 @@ pub fn generate(
 ) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
+    reserve_vram_for_load(g, draft_model);
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.map(dflash::MuseDFlash::open).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
@@ -642,6 +659,7 @@ pub fn chat(
 ) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
+    reserve_vram_for_load(g, draft_model);
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.map(dflash::MuseDFlash::open).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
@@ -706,6 +724,7 @@ pub fn serve<'a>(
 ) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
+    reserve_vram_for_load(g, draft_model.as_deref());
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.as_deref().map(dflash::MuseDFlash::open).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
@@ -734,13 +753,21 @@ pub fn serve<'a>(
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
-        let keep = if !has_images && !state_has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
-        } else {
+        // Longest common prefix with the cached sequence. m.toks includes last turn's generated tokens, which may not
+        // match the rendered history text (templates re-format prior assistant replies), so truncate to the shared prefix.
+        let keep = if !has_images && !state_has_images && ids.len() > 1 {
+            if df.is_none() {
+                let shared = m.toks.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+                if shared > 0 { m.truncate_to(shared); }
+                shared
+            } else if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+                m.toks.len()
+            } else { 0 }
+        } else { 0 };
+        if keep == 0 && (m.toks.len() != 0 || df.is_some()) {
             m.reset();
             if let Some(d) = df.as_mut() { d.reset(); }
-            0
-        };
+        }
         state_has_images = has_images;
         let keep_seq = if has_images { 0 } else { keep };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
