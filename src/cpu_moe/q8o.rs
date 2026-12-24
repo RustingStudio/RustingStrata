@@ -93,13 +93,34 @@ pub(crate) fn quantize_q8o_block(x: &[f32]) -> Q8O {
     quantize_q8o_block_scalar(x)
 }
 
+/// Quantize 32 `f32` values into one `Q8O` block using the scalar path.
+///
+/// Aligns with the AVX2 contract (`avx2::quantize_q8o_block`) and `llama.cpp` x86
+/// `quantize_row_q8_0` (`7b923e6`, `ggml/src/ggml-cpu/arch/x86/quants.c`):
+/// - Stores `d = f16::from_f32(amax / 127.0)`.
+/// - Uses the direct inverse `inv = 127.0 / amax`, or `0.0` when `amax == 0.0`.
+/// - Rounds `v * inv` with IEEE 754 round-to-nearest-even (`round_ties_even()`),
+///   matching `_mm256_round_ps::<_MM_FROUND_TO_NEAREST_INT>`, and clamps to `[-127, 127]`.
+///
+/// Intentional difference from ggml's scalar reference `quantize_row_q8_0_ref`
+/// (`llama.cpp` `7b923e6`, `ggml/src/ggml-quants.c`), which computes `id = 1.0f / (amax / 127.0f)`
+/// and rounds with `roundf()` (half-away-from-zero).
+///
+/// Supported activation range: finite values with `amax == 0.0` or finite `127.0 / amax`
+/// (i.e. `amax >= 127.0 / f32::MAX`, ~3.73e-37). FP16 scale `d` underflows to `0.0` below
+/// `amax / 127.0 < 2^-25` and overflows to `+inf` above `amax / 127.0 > f16::MAX` (~65504.0),
+/// matching `avx2::quantize_q8o_block`. For non-zero blocks with `amax < 127.0 / f32::MAX`,
+/// `127.0 / amax` overflows to `+inf` (here non-zero lanes clamp to `±127` and `0.0 * inf = NaN`
+/// casts to `0`, while AVX2 `cvtps_epi32` overflow saturates to `-128`); in both paths `d`
+/// underflows to `0.0`.
 pub(crate) fn quantize_q8o_block_scalar(x: &[f32]) -> Q8O {
+    debug_assert_eq!(x.len(), 32);
     let amax = x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
     let d = amax / 127.0;
-    let inv = if d == 0.0 { 0.0 } else { 1.0 / d };
+    let inv = if amax == 0.0 { 0.0 } else { 127.0 / amax };
     let mut q = Q8O { qs: [0; 32], d: f16::from_f32(d) };
     for (dst, &v) in q.qs.iter_mut().zip(x) {
-        *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        *dst = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
     }
     q
 }
@@ -758,26 +779,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn q8o_scalar_rounds_to_even_and_uses_direct_inverse() {
+        // Matches llama.cpp x86 quantize_row_q8_0 (7b923e6), intentionally differing from
+        // ggml's scalar quantize_row_q8_0_ref (which uses 1.0f / (amax / 127.0f) and roundf).
+        let mut ties = [0.0f32; 32];
+        ties[..11].copy_from_slice(&[127.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.5, -3.5, 4.5, -4.5]);
+        let q = quantize_q8o_block_scalar(&ties);
+        assert_eq!(&q.qs[..11], &[127, 0, 0, 2, -2, 2, -2, 4, -4, 4, -4]);
+        assert!(q.qs[11..].iter().all(|&v| v == 0));
+        assert_eq!(q.d.to_bits(), f16::ONE.to_bits());
+
+        // 127 / amax lands exactly on 1.5 (-> 2 under ties-to-even); 1 / (amax / 127) lands just below (-> 1).
+        let mut boundary = [0.0f32; 32];
+        boundary[0] = f32::from_bits(0x3d8c4623);
+        boundary[31] = f32::from_bits(0x3a541157);
+        assert_eq!(quantize_q8o_block_scalar(&boundary).qs[31], 2);
+
+        for zero in [[0.0f32; 32], [-0.0f32; 32]] {
+            let zq = quantize_q8o_block_scalar(&zero);
+            assert_eq!(zq.qs, [0; 32]);
+            assert_eq!(zq.d.to_bits(), f16::ZERO.to_bits());
+        }
+    }
+
     #[cfg(target_feature = "avx2")]
     #[test]
     fn q8o_avx2_rounds_to_even_and_uses_direct_inverse() {
         let mut values = std::array::from_fn(|i| i as f32 - 12.0);
         values[..5].copy_from_slice(&[127.0, 2.5, -2.5, 3.5, -3.5]);
         let q = avx2::quantize_q8o_block(&values);
+        let qs = quantize_q8o_block_scalar(&values);
         assert_eq!(&q.qs[..5], &[127, 2, -2, 4, -4]);
         assert_eq!(&q.qs[5..], &values[5..].iter().map(|&v| v as i8).collect::<Vec<_>>());
         assert_eq!(q.d, f16::ONE);
-        assert_eq!(&quantize_q8o_block_scalar(&values).qs[1..3], &[3, -3]);
+        assert_eq!(qs.qs, q.qs);
+        assert_eq!(qs.d.to_bits(), q.d.to_bits());
 
         // 127 / amax lands exactly on 1.5; 1 / (amax / 127) lands just below it.
         values.fill(0.0);
         values[0] = f32::from_bits(0x3d8c4623);
         values[31] = f32::from_bits(0x3a541157);
         assert_eq!(avx2::quantize_q8o_block(&values).qs[31], 2);
-        assert_eq!(quantize_q8o_block_scalar(&values).qs[31], 1);
+        assert_eq!(quantize_q8o_block_scalar(&values).qs[31], 2);
         let zero = avx2::quantize_q8o_block(&[0.0; 32]);
         assert_eq!(zero.qs, [0; 32]);
         assert_eq!(zero.d, f16::ZERO);
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn q8o_scalar_matches_avx2_contract() {
+        let assert_same = |label: &str, block: &[f32; 32]| {
+            let s = quantize_q8o_block_scalar(block);
+            let v = avx2::quantize_q8o_block(block);
+            assert_eq!(s.d.to_bits(), v.d.to_bits(), "{label}: FP16 scale mismatch");
+            assert_eq!(s.qs, v.qs, "{label}: quantized lanes mismatch");
+        };
+
+        // Positive and negative half-integer ties.
+        let mut ties = [0.0f32; 32];
+        ties[..11].copy_from_slice(&[127.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.5, -3.5, 4.5, -4.5]);
+        assert_same("ties", &ties);
+        // Zero and negative-zero blocks.
+        assert_same("pos_zero", &[0.0f32; 32]);
+        assert_same("neg_zero", &[-0.0f32; 32]);
+
+        // Mixed amplitudes across subnormal-scale, normal, high-amplitude, and overflowing-scale finite inputs.
+        for amp in [1e-30f32, 1e-6, 1e-2, 1.0, 1e3, 3e5, 1e8] {
+            let block: [f32; 32] = std::array::from_fn(|i| {
+                (((i * 17 + 3) % 255) as f32 / 127.0 - 1.0) * amp
+            });
+            assert_same("mixed_amp", &block);
+        }
+
+        // 896-column input (28 blocks): zero, negative zero, ties, direct-inverse boundary, and mixed amplitudes.
+        let mut input = vec![0.0f32; 896];
+        input[32..64].fill(-0.0);
+        input[64..75].copy_from_slice(&ties[..11]);
+        input[96] = f32::from_bits(0x3d8c4623);
+        input[127] = f32::from_bits(0x3a541157);
+        let amps = [1e-6f32, 1e-2, 1.0, 1e3, 3e5];
+        for (bi, chunk) in input[128..].chunks_exact_mut(32).enumerate() {
+            let amp = amps[bi % amps.len()];
+            for (i, dst) in chunk.iter_mut().enumerate() {
+                let sign = if (bi + i) % 2 == 0 { 1.0 } else { -1.0 };
+                *dst = sign * (((bi * 31 + i * 19 + 5) % 255) as f32 / 127.0) * amp;
+            }
+        }
+        for (bi, chunk) in input.chunks_exact(32).enumerate() {
+            let block: &[f32; 32] = chunk.try_into().unwrap();
+            assert_same(&format!("cols896_b{bi}"), block);
+        }
     }
 
     #[cfg(target_feature = "avx2")]
