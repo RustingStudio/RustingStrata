@@ -185,26 +185,8 @@ enum Want { None, Last, All }
 /// On a partially offloaded layer keep CPU matrices batched and split only
 /// the resident matrices into decode-sized launches during verification.
 fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> [Vec<f32>; N] {
-    use crate::deepseek::mat::dev;
-    if verify && ms.iter().all(|m| !m.host_only())
-        && let Some(device) = dev::get()
-        && let Some(mut buf) = device.lock().unwrap().rows_sets(&ms.map(|m| (m, 0)), x, nt, true)
-    {
-        let mut out = std::array::from_fn(|_| Vec::new());
-        for i in (1..N).rev() {
-            out[i] = buf.split_off(buf.len() - nt * ms[i].rows);
-        }
-        out[0] = buf;
-        return out;
-    }
-    let inputs: Vec<_> = x.chunks_exact(ms[0].cols).collect();
-    ms.map(|m| {
-        if verify && nt > 4 && !m.host_only() {
-            inputs.chunks(4).flat_map(|rows| matvec_rows(&m, rows)).collect()
-        } else {
-            matvec_rows(&m, &inputs)
-        }
-    })
+    let mut parts = crate::deepseek::mat::matvec_rows_shared(&ms, x, nt, verify).into_iter();
+    std::array::from_fn(|_| parts.next().unwrap_or_default())
 }
 
 impl<'a> MuseModel<'a> {
@@ -550,6 +532,33 @@ fn greedy_accepted_prefix(draft: &[u32], logits: &mut [Vec<f32>], eos: &[u32]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_projections_match_per_matrix_rows_across_widths() {
+        let data_a: Vec<u8> = (0..16u32).flat_map(|i| ((i as f32) * 0.125 - 1.0).to_le_bytes()).collect();
+        let data_b: Vec<u8> = (0..16u32).flat_map(|i| ((i as f32) * -0.0625 + 0.5).to_le_bytes()).collect();
+        let mats = vec![
+            Mat { data: &data_a, ty: crate::quant::GgmlType::F32, rows: 4, cols: 4, cpu: true, gpu: None, scale: 1.0 },
+            Mat { data: &data_b, ty: crate::quant::GgmlType::F32, rows: 4, cols: 4, cpu: true, gpu: None, scale: 1.0 },
+        ];
+        for nt in [1usize, 2, 3, 4, 7] {
+            let x: Vec<f32> = (0..nt * 4).map(|i| (i as f32 * 0.37).sin()).collect();
+            let xs: Vec<&[f32]> = x.chunks_exact(4).collect();
+            let got = crate::deepseek::mat::matvec_rows_shared(&mats, &x, nt, true);
+            assert_eq!(got.len(), 2);
+            for (j, m) in mats.iter().enumerate() {
+                let want: Vec<f32> = xs.iter().flat_map(|r| {
+                    let mut o = vec![0f32; 4];
+                    for (rr, row) in o.iter_mut().enumerate() {
+                        let w: Vec<f32> = (0..4).map(|c| f32::from_le_bytes(m.data[(rr * 4 + c) * 4..(rr * 4 + c + 1) * 4].try_into().unwrap())).collect();
+                        *row = w.iter().zip(r.iter()).map(|(a, b)| a * b).sum();
+                    }
+                    o
+                }).collect();
+                assert_eq!(got[j], want, "matrix {j} nt={nt}");
+            }
+        }
+    }
 
     #[test]
     fn trailing_unit_dims_match_but_real_mismatches_fail() {

@@ -137,6 +137,8 @@ pub(crate) mod dev {
         group: Option<(usize, usize)>,
         /// Scratch of `nemo_gdp_chunk`, `nemo_moe_chunk_in` and `nemo_attn_chunk` (grows to the largest chunk).
         nemo_scratch: std::sync::Mutex<Option<Buf>>,
+        /// Scratch for `rows_sets` chunks that exceed `p.x`/`p.y` (grows on demand, within a byte cap).
+        rows_scratch: std::sync::Mutex<Option<(Buf, Buf)>>,
         /// Local patch: stacked expert tensor base address -> GPU that holds all of its experts; bytes promised per GPU.
         aff: std::collections::HashMap<usize, usize>,
         aff_bytes: Vec<usize>,
@@ -1081,6 +1083,14 @@ pub(crate) mod dev {
             Some(id)
         }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
+        /// Packed device tensor id of a matrix resident on the first GPU (never staged or on another GPU).
+        pub(crate) fn local_id(&self, m: &Mat) -> Option<u32> {
+            let id = m.gpu?;
+            if id == STAGED || gpu_of(id) != 0 || m.host_only() { None } else { Some(id) }
+        }
+        /// First GPU's backend handle: for model forward passes that record their own dispatches while holding the `Dev` lock.
+        pub(crate) fn backend0(&self) -> &dyn Backend { self.parts[0].be.as_ref() }
+        pub(crate) fn backend_count(&self) -> usize { self.parts.len() }
         /// Free the least recently used expert slots of GPU `d` until `bytes` are freed or none is left, for state
         /// that is allocated after the cache filled. The budget falls by the same amount, so the cache does not take
         /// the room back. Returns the bytes freed.
@@ -2121,29 +2131,108 @@ pub(crate) mod dev {
         /// another GPU, or the chunk does not fit the scratch buffers.
         pub fn rows_sets(&self, ms: &[(Mat, usize)], x: &[f32], n: usize, verify: bool) -> Option<Vec<f32>> {
             let (d, cols) = (self.part_of(&ms.first()?.0)?, ms[0].0.cols);
-            if ms.iter().any(|(m, j)| self.part_of(m) != Some(d) || m.gpu == Some(STAGED) || m.cols != cols || (j + 1) * n * cols > x.len()) { return None; }
+            if n == 0 || cols == 0 || ms.iter().any(|(m, j)| self.part_of(m) != Some(d) || m.gpu == Some(STAGED) || m.cols != cols || (j + 1) * n * cols > x.len()) { return None; }
             let p = &self.parts[d];
-            if (!verify && n <= 4) || x.len() > p.x.len() / 4 || ms.iter().map(|m| n * m.0.rows).sum::<usize>() > p.y.len() / 4 { return None; }
-            p.be.put(x, &p.x, 0).ok()?;
+            let be = p.be.as_ref();
+            if !verify && n != 1 { return None; }
+            // Grow the shared rows scratch up to 64 MiB per buffer for long batches; slice into the base
+            // scratch when that is not enough or VRAM is tight, rather than dropping to CPU.
+            const MAX_BUF_BYTES: usize = 64 * 1024 * 1024;
+            let sets = ms.iter().map(|(_, j)| *j + 1).max().unwrap_or(1);
+            let sum_rows: usize = ms.iter().map(|m| m.0.rows).sum();
+            if sum_rows == 0 || sets * cols == 0 { return None; }
+            let base_x = p.x.len() / 4;
+            let base_y = p.y.len() / 4;
+            if n * sets * cols <= base_x && n * sum_rows <= base_y {
+                self.run_rows_sets(be, &p.x, &p.y, ms, x, n, verify, cols)
+            } else {
+                let mut guard = self.rows_scratch.lock().ok()?;
+                let want_x = (n * sets * cols).min(MAX_BUF_BYTES / 4);
+                let want_y = (n * sum_rows).min(MAX_BUF_BYTES / 4);
+                if let Some((bx, by)) = guard.as_mut() {
+                    if bx.len() / 4 < want_x || by.len() / 4 < want_y { *guard = None; }
+                }
+                if guard.is_none() {
+                    match (p.be.alloc(4 * want_x), p.be.alloc(4 * want_y)) {
+                        (Ok(bx), Ok(by)) => *guard = Some((bx, by)),
+                        _ => { *guard = None; return self.rows_sets_chunked(be, &p.x, &p.y, ms, x, n, verify, cols, (base_x / (sets * cols)).min(base_y / sum_rows)); }
+                    }
+                }
+                let cap_n = guard.as_ref().map(|(bx, by)| ((bx.len() / 4) / (sets * cols)).min((by.len() / 4) / sum_rows).max(1)).unwrap_or(0);
+                if cap_n < n { drop(guard); return self.rows_sets_chunked(be, &p.x, &p.y, ms, x, n, verify, cols, (base_x / (sets * cols)).min(base_y / sum_rows)); }
+                let (bx, by) = guard.as_ref().unwrap();
+                self.run_rows_sets(be, bx, by, ms, x, n, verify, cols)
+            }
+        }
+        fn run_rows_sets(&self, be: &dyn Backend, bx: &Buf, by: &Buf, ms: &[(Mat, usize)], x: &[f32], n: usize, verify: bool, cols: usize) -> Option<Vec<f32>> {
+            be.put(x, bx, 0).ok()?;
             let mut yo = 0;
             for (m, j) in ms {
                 let w = self.tensor(m.gpu?);
-                let src = p.x.addr() + (4 * j * n * cols) as u64;
-                let dst = p.y.addr() + 4 * yo as u64;
-                if verify {
+                let src = bx.addr() + (4 * j * n * cols) as u64;
+                let dst = by.addr() + 4 * yo as u64;
+                if verify || n == 1 {
                     // Preserve decode arithmetic across speculative widths, including
                     // backends whose multi-vector kernel accepts at most four rows.
                     for t in (0..n).step_by(4) {
-                        p.be.gemvn(w, src + (4 * t * cols) as u64, cols,
+                        be.gemvn(w, src + (4 * t * cols) as u64, cols,
                             dst + (4 * t * m.rows) as u64, m.rows, (n - t).min(4)).ok()?;
                     }
                 } else {
-                    p.be.gemm_dense(w, n, src, cols, dst, m.rows, 0).ok()?;
+                    be.gemm_dense(w, n, src, cols, dst, m.rows, 0).ok()?;
                 }
                 yo += n * m.rows;
             }
             trip();
-            p.be.get(&p.y, 0, yo).ok()
+            be.get(by, 0, yo).ok()
+        }
+        fn rows_sets_chunked(&self, be: &dyn Backend, bx: &Buf, by: &Buf, ms: &[(Mat, usize)], x: &[f32], n: usize, verify: bool, cols: usize, cap_n: usize) -> Option<Vec<f32>> {
+            let sets = ms.iter().map(|(_, j)| *j + 1).max().unwrap_or(1);
+            let step = cap_n.min(n);
+            if step == 0 || (!verify && step <= 4) { return None; }
+            let sum_rows: usize = ms.iter().map(|m| m.0.rows).sum();
+            let mut out = vec![0f32; sum_rows * n];
+            let mut offs = Vec::with_capacity(ms.len());
+            let mut off = 0;
+            for m in ms { offs.push(off); off += m.0.rows; }
+            let mut packed = Vec::new();
+            let mut t0 = 0;
+            while t0 < n {
+                let t1 = (t0 + step).min(n);
+                let m_n = t1 - t0;
+                let src_slice: &[f32] = if sets == 1 {
+                    &x[t0 * cols..t1 * cols]
+                } else {
+                    packed.clear();
+                    packed.reserve(sets * m_n * cols);
+                    for s in 0..sets { packed.extend_from_slice(&x[(s * n + t0) * cols..(s * n + t1) * cols]); }
+                    &packed
+                };
+                be.put(src_slice, bx, 0).ok()?;
+                let mut yo = 0;
+                for (m, j) in ms {
+                    let w = self.tensor(m.gpu?);
+                    let src = bx.addr() + (4 * j * m_n * cols) as u64;
+                    let dst = by.addr() + 4 * yo as u64;
+                    if verify {
+                        for t in (0..m_n).step_by(4) {
+                            be.gemvn(w, src + (4 * t * cols) as u64, cols, dst + (4 * t * m.rows) as u64, m.rows, (m_n - t).min(4)).ok()?;
+                        }
+                    } else {
+                        be.gemm_dense(w, m_n, src, cols, dst, m.rows, 0).ok()?;
+                    }
+                    yo += m_n * m.rows;
+                }
+                trip();
+                let chunk = be.get(by, 0, yo).ok()?;
+                for (i, m) in ms.iter().enumerate() {
+                    let dst0 = offs[i] * n + t0 * m.0.rows;
+                    let len = m_n * m.0.rows;
+                    out[dst0..dst0 + len].copy_from_slice(&chunk[offs[i] * m_n..offs[i] * m_n + len]);
+                }
+                t0 = t1;
+            }
+            Some(out)
         }
         /// Causal attention of `nt` consecutive queries (`q`: `nh` heads of `hd` each) over the f16 rows `k`, `v`
         /// (`nkv` heads a position; the first query sits at row `base`), a query seeing its last `win` keys
@@ -2671,6 +2760,37 @@ pub fn matvec_rows_sets(ms: &[(Mat, usize)], x: &[f32], n: usize) -> Vec<f32> {
     if let Some(y) = dev::get().filter(|_| ms.iter().all(|m| m.0.gpu.is_some())).and_then(|d| d.lock().unwrap().rows_sets(ms, x, n, false)) { return y; }
     let w = n * ms[0].0.cols;
     ms.iter().flat_map(|(m, j)| matvec_rows(m, &x[j * w..(j + 1) * w].chunks_exact(m.cols).collect::<Vec<_>>())).collect()
+}
+
+/// `matvec_rows` of matrices that all read the same `x` of `nt` rows: one GPU upload and readback when every matrix
+/// is resident on one device, else per-matrix fallback. `verify` keeps decode's `gemvn` arithmetic for `nt > 4` too
+/// (speculative verification); `nt <= 4` uses `gemvn` either way, matching `matvec_rows`.
+pub fn matvec_rows_shared(ms: &[Mat], x: &[f32], nt: usize, verify: bool) -> Vec<Vec<f32>> {
+    if ms.is_empty() { return Vec::new(); }
+    if let Some(first) = ms.first() {
+        let entries: Vec<(Mat, usize)> = ms.iter().map(|&m| (m, 0)).collect();
+        if let Some(mut buf) = dev::get().and_then(|d| {
+            let g = d.lock().ok()?;
+            if g.backend_count() != 1 || g.backend0().name() != "vulkan" || !ms.iter().all(|m| g.local_id(m).is_some() && m.cols == first.cols) {
+                return None;
+            }
+            g.rows_sets(&entries, x, nt, verify)
+        }) {
+            let mut out: Vec<Vec<f32>> = (0..ms.len()).map(|_| Vec::new()).collect();
+            for i in (0..ms.len()).rev() {
+                out[i] = buf.split_off(buf.len() - nt * ms[i].rows);
+            }
+            return out;
+        }
+    }
+    let refs: Vec<&[f32]> = x.chunks_exact(ms[0].cols).collect();
+    ms.iter().map(|m| {
+        if verify && nt > 4 && !m.host_only() {
+            refs.chunks(4).flat_map(|r| matvec_rows(m, r)).collect()
+        } else {
+            matvec_rows(m, &refs)
+        }
+    }).collect()
 }
 
 /// `matvec_rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows);
