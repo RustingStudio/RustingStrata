@@ -36,7 +36,7 @@ printf '<|im_start|>user\nhi<|im_end|>\n' | rustingstrata tokenize --model model
 
 `score` teacher-forces `{"prompt": [ids], "continuation": [ids]}` (`--input -` reads stdin) and prints `{"argmax": [...], "top5": [[id, logprob], ...]}` for each continuation position.
 
-With `--full-logits PATH`, `score` also streams the raw unnormalized logits incrementally to `PATH`:
+With `--full-logits PATH`, `score` also streams the raw unnormalized logits incrementally to `PATH` (refusing to overwrite or truncate an existing file):
 
 - **Format**: raw IEEE-754 `f32` little-endian (`<f4`), no header.
 - **Dimensions**: `[n_positions, vocab]`, row-major, total size `n_positions * vocab * 4` bytes where `n_positions = continuation.len()`.

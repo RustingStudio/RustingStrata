@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
+mod score;
 use rusting_strata::{kazet, memory};
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
@@ -2269,6 +2270,7 @@ enum Cmd {
         #[arg(long)]
         input: String,
         /// Optional path to write full raw FP32 little-endian logits ([n_positions, vocab], row-major).
+        /// Fails without modifying an existing file.
         #[arg(long)]
         full_logits: Option<PathBuf>,
         #[command(flatten)]
@@ -3004,27 +3006,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("{}", serde_json::json!({"tokens": ids}));
         }
         Cmd::Score { model, input, full_logits, mut engine } => {
-            let text = if input == "-" {
-                let mut s = String::new();
-                std::io::stdin().read_to_string(&mut s).context("reading stdin for score --input")?;
-                s
-            } else {
-                std::fs::read_to_string(&input).with_context(|| format!("reading score --input {input}"))?
-            };
-            let v: serde_json::Value = serde_json::from_str(&text).context("parsing score --input JSON")?;
-            let ids = |k: &str| -> anyhow::Result<Vec<u32>> {
-                v[k].as_array().with_context(|| format!("missing {k}"))?
-                    .iter().map(|x| x.as_u64().and_then(|x| u32::try_from(x).ok()).context("bad id")).collect()
-            };
-            let (prompt, cont) = (ids("prompt")?, ids("continuation")?);
-            anyhow::ensure!(!prompt.is_empty() && !cont.is_empty(), "empty prompt or continuation");
-            let mut logit_out = match &full_logits {
-                Some(p) => Some(std::io::BufWriter::new(
-                    std::fs::File::create(p).with_context(|| format!("creating --full-logits {}", p.display()))?,
-                )),
-                None => None,
-            };
-            let mut expected_vocab: Option<usize> = None;
+            let parsed = score::read_score_input(&input)?;
+            score::ScoreWriter::preflight(full_logits.as_deref())?;
+            let (prompt, cont) = (parsed.prompt, parsed.continuation);
             let g = engine.open_model(&model)?;
             // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
@@ -3033,18 +3017,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 engine.own_reserve(&g);
                 chat::gpu_defaults();
                 let mut m = Fwd::new(&g)?;
+                let mut writer = score::ScoreWriter::create(full_logits.as_deref())?;
                 let (mut argmax, mut top5) = (Vec::new(), Vec::new());
                 let mut logits = m.prefill(&prompt);
                 for i in 0..cont.len() {
                     if i > 0 { logits = m.step(cont[i - 1]); }
-                    record_score_position(
-                        &logits, &mut expected_vocab, &mut argmax, &mut top5,
-                        logit_out.as_mut(), full_logits.as_deref(),
-                    )?;
+                    writer.record_position(&logits, &mut argmax, &mut top5)?;
                 }
-                if let Some(w) = &mut logit_out {
-                    w.flush().with_context(|| format!("flushing --full-logits {}", full_logits.as_ref().unwrap().display()))?;
-                }
+                writer.finish()?;
                 println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
                 return Ok(());
             }} }
@@ -3066,19 +3046,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::bail!("token id {t} out of range (vocabulary has {} tokens)", m.vocab());
             }
             let mut r = engine.text_runner(&m, &model)?;
+            let mut writer = score::ScoreWriter::create(full_logits.as_deref())?;
             let feed: Vec<u32> = prompt.iter().chain(&cont[..cont.len() - 1]).copied().collect();
             let (mut argmax, mut top5) = (Vec::new(), Vec::new());
             let mut logits = r.prefill(&prompt)?;
             for i in prompt.len() - 1..feed.len() {
                 if i >= prompt.len() { logits = r.step(feed[i])?; }
-                record_score_position(
-                    &logits, &mut expected_vocab, &mut argmax, &mut top5,
-                    logit_out.as_mut(), full_logits.as_deref(),
-                )?;
+                writer.record_position(&logits, &mut argmax, &mut top5)?;
             }
-            if let Some(w) = &mut logit_out {
-                w.flush().with_context(|| format!("flushing --full-logits {}", full_logits.as_ref().unwrap().display()))?;
-            }
+            writer.finish()?;
             r.finish()?;
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
@@ -9782,42 +9758,10 @@ mod reply_cache_tests {
     }
 }
 
-fn write_logits_f32_le(w: &mut impl Write, logits: &[f32]) -> std::io::Result<()> {
-    for &v in logits { w.write_all(&v.to_le_bytes())?; }
-    Ok(())
-}
-
-fn record_score_position(
-    logits: &[f32],
-    expected_vocab: &mut Option<usize>,
-    argmax: &mut Vec<usize>,
-    top5: &mut Vec<Vec<(usize, f32)>>,
-    logit_out: Option<&mut impl Write>,
-    full_logits_path: Option<&std::path::Path>,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(!logits.is_empty(), "score received an empty logit vector");
-    if let Some(w) = logit_out {
-        match *expected_vocab {
-            Some(v) => anyhow::ensure!(logits.len() == v, "inconsistent logit width: expected {v}, got {}", logits.len()),
-            None => *expected_vocab = Some(logits.len()),
-        }
-        write_logits_f32_le(w, logits).with_context(|| match full_logits_path {
-            Some(p) => format!("writing --full-logits {}", p.display()),
-            None => "writing --full-logits".to_string(),
-        })?;
-    }
-    let lse = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-    let lse = lse + logits.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
-    argmax.push(ops::argmax(logits));
-    top5.push(ops::top_k(logits, 5).into_iter().map(|j| (j, logits[j] - lse)).collect());
-    Ok(())
-}
-
 #[cfg(test)]
 mod tokenize_score_tests {
-    use super::{record_score_position, write_logits_f32_le, Cli, Cmd};
+    use super::{Cli, Cmd};
     use clap::Parser;
-    use rusting_strata::ops;
     use std::path::PathBuf;
 
     #[test]
@@ -9856,45 +9800,5 @@ mod tokenize_score_tests {
             Some(Cmd::Score { full_logits, .. }) => assert_eq!(full_logits, Some(PathBuf::from("logits.bin"))),
             _ => panic!("expected Score"),
         }
-    }
-
-    #[test]
-    fn write_logits_f32_le_encodes_little_endian_rows() {
-        let row0 = [0.0f32, -1.5, 3.25];
-        let row1 = [f32::from_bits(0x3f800000), -0.0f32, 42.0];
-        let mut buf = Vec::new();
-        write_logits_f32_le(&mut buf, &row0).unwrap();
-        write_logits_f32_le(&mut buf, &row1).unwrap();
-        assert_eq!(buf.len(), 6 * 4);
-        let decoded: Vec<f32> = buf.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-        for (got, want) in decoded.iter().zip(row0.iter().chain(&row1)) {
-            assert_eq!(got.to_bits(), want.to_bits());
-        }
-    }
-
-    #[test]
-    fn record_score_position_matches_json_stats_and_checks_width() {
-        let rows = [
-            vec![0.5f32, -2.0, 3.0, 1.25, -0.5, 2.5, 0.0],
-            vec![-1.0f32, 4.5, 0.25, 2.0, 1.0, -3.0, 3.5],
-        ];
-        let mut expected_vocab = None;
-        let (mut argmax, mut top5) = (Vec::new(), Vec::new());
-        let mut buf = Vec::new();
-        for row in &rows {
-            record_score_position(row, &mut expected_vocab, &mut argmax, &mut top5, Some(&mut buf), None).unwrap();
-        }
-        assert_eq!(expected_vocab, Some(7));
-        assert_eq!(buf.len(), rows.len() * 7 * 4);
-        for (pos, row_bytes) in buf.chunks_exact(7 * 4).enumerate() {
-            let decoded: Vec<f32> = row_bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-            let lse = decoded.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-            let lse = lse + decoded.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
-            assert_eq!(ops::argmax(&decoded), argmax[pos]);
-            let expected_top5: Vec<(usize, f32)> = ops::top_k(&decoded, 5).into_iter().map(|j| (j, decoded[j] - lse)).collect();
-            assert_eq!(expected_top5, top5[pos]);
-        }
-        let err = record_score_position(&[1.0, 2.0], &mut expected_vocab, &mut argmax, &mut top5, Some(&mut buf), None).unwrap_err();
-        assert!(err.to_string().contains("inconsistent logit width"));
     }
 }
