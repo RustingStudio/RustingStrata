@@ -507,12 +507,22 @@ cards' batches concurrently. If all cache budgets are exhausted, it distributes 
 evenly and streams weights. Dense weights load first. `STRATA_DS_GPU_EXPERTS` sets a
 weight budget in decimal GB for cache placement, not a hard limit on device allocations.
 
+Once the expert cache fills, each GPU looks up the oldest eligible slot of the right
+matrix type and shape. GPUs can refill their slots concurrently during decode.
+`STRATA_DS_CPU_SHARE` sets the fraction of expert cache misses to compute on the CPU.
+For example, compare `0` and `0.7` with the same prompt and thread count if the weights
+fit in system memory. Leave it unset for adaptive placement without `--fixed-experts`.
+`STRATA_DS_PROF=1` prints per-token cache counts and phase times. The benchmark totals
+also include prefill and warmup.
+
 The short test checks that inference runs. For throughput comparisons, use the same
 weights and settings with `--pp 32,511,513,2048,2049,4096,8192,8192 --tg 32 --reps 2`.
 Report prefill and decode separately and note any other GPU work and disk reads.
 
 CUDA and Vulkan batch routed experts and compute compressed attention with sinks. Sliding layers
-discard old KV rows in blocks. Sparse layers keep their history. To compare with CPU attention set
+discard old KV rows in blocks. Sparse layers keep their history. When K and V projections
+are on the attention GPU, it can keep intermediate results on that device. Set
+`STRATA_HY4_CHAIN=0` to compare with separate projection calls. To compare with CPU attention set
 `STRATA_HY4_ATTN=0`. Set `STRATA_HY4_GROUPED=0` to use the previous expert kernels. Floating-point
 rounding can change greedy choices. For more options see [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb).
 
