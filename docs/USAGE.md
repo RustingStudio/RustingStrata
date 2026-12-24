@@ -66,8 +66,8 @@ The routes are `GET /api/chats` (`?q=` searches), `GET /api/chat?id=`, `POST /ap
 Empty sampler fields in the settings leave the server's flags in effect. `#selftest` after the address runs the page's
 checks.
 
-The models tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device` and
-`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. CPU threads
+The models tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device`,
+`--ple-rows` and `--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. CPU threads
 (`--threads`) set there give that load a thread pool of its own; 0 takes the server's back. For a GPU model with
 no calibration file the page offers "calibrate".
 
@@ -80,8 +80,8 @@ table's path in the **n-gram table (PLE)** field. On the command line, use `--mo
 
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
 `"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk` (`"dynamic"` or a token count), `parallel`, `device` as a string such as
-`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
-`pretty` and `graph`.
+`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `ple_rows` (`auto`,
+`ram`, `disk`, or `""` for the `--router` section's or the server's own), `status_interval`, `pretty` and `graph`.
 
 ### Tools (MCP)
 
@@ -163,6 +163,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
+| `--ple-rows MODE` | `auto` | Where the n-gram table's rows are read: `ram`, `disk` (the table takes no RAM) or `auto`. See [Page cache](#page-cache). |
 | `--preset FILE` | none | Reads flags from a file. See [Presets](#presets). |
 | `--verbose` | off | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
 
@@ -699,6 +700,15 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
   Linux the RAM is the cgroup's memory limit when that is lower: a container, or a systemd unit with `MemoryMax`.
 - A file that holds only the Qwen3.8 Flash-Next n-gram table (27 GB) does not count toward the size. On ZFS, when the
   model does not fit in RAM, the rows of that table are read with `O_DIRECT`.
+- `--ple-rows` sets where the rows of an n-gram table come from (Qwen4's last shard, Qwen3.8 Flash-Next's table).
+  `auto` is the rule above. `ram` reads the table into the page cache in the background at load, when the model and the
+  table fit with 4 GiB to spare; if not, the log says so and rows are read as they are needed. `disk` reads each row
+  from the drive with `O_DIRECT` (Linux), so the table takes no RAM and the RAM stays with other programs.
+  Qwen4-35B-A3B UD-IQ2_XXS (11.5 GB table) on a GTX 1660 SUPER with a Ryzen 7 5700X, 32 GB of RAM and a PCIe 4.0 NVMe
+  drive, `--ctx 65536 --kv q8 --chunk 2048 --mtp 1`, two runs each against `ram` with the table already read in: a
+  28K-token prompt prefilled about 6% slower (400 against 424 tok/s) and decode was 2-3% slower (59 against 60.5 tok/s
+  after a short prompt, 50.0 against 51.3 after the 28K one), with about 2 GB read from the drive for 30K tokens. The
+  models tab and `/api/load` (`ple_rows`) set it for the next load, a `--router` section for its model.
 - A model that does not fit is not read ahead, so `serve` runs one untimed 512-token prefill at load for every model
   with routed experts. The log says `warm-up: ... s`.
 - `STRATA_HUGEPAGE=1` made decode slower on a model larger than RAM (about 69-78 against 115 tok/s). Leave it off there.
@@ -726,11 +736,11 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_VERBOSE=1` | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
-| `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
-| `STRATA_PLE_RANDOM=0` | Keeps the old rule for the n-gram table: `MADV_RANDOM` only when the model does not fit in RAM. By default the table always gets it (not with `STRATA_PRELOAD_PLE`), because each row fault read a read-ahead window and pushed the prompt's rows out of the page cache. |
+| `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. `--ple-rows` decides instead of it: `ram` reads the table in, `disk` and `auto` do not. |
+| `STRATA_PLE_RANDOM=0` | Keeps the old rule for the n-gram table: `MADV_RANDOM` only when the model does not fit in RAM. By default the table always gets it (not when `--ple-rows ram` or `STRATA_PRELOAD_PLE` reads it in), because each row fault read a read-ahead window and pushed the prompt's rows out of the page cache. |
 | `STRATA_PLE_AHEAD=0` | Does not read the n-gram table rows of a whole prompt ahead of its prefill chunks. By default a background thread pulls them into the page cache while the chunks run. |
 | `STRATA_PLE_TILE=N` | Qwen3.8 Flash-Next prefill: runs the PLE block N rows at a time, so its temporaries take N rows of the prefill buffer instead of the whole chunk (about 34 % less buffer per token). With `--chunk dynamic` the saved VRAM becomes expert slots. The output is bit-identical. Default 0 (off); 1024 was the value measured. |
-| `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
+| `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. `--ple-rows` decides instead of it: `disk` as `1`, `ram` as `0`, `auto` as unset. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |
 | `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |

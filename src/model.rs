@@ -635,15 +635,15 @@ impl<'a> Model<'a> {
             let t = w.get("per_layer_token_embd.weight")?;
             // The table is left out of `fits_ram` and is not preloaded, so it is read row by row from the drive even
             // when the rest fits: without MADV_RANDOM each 4 KB row fault read a read-ahead window around it.
-            // STRATA_PLE_RANDOM=0 keeps the old rule (only when the model does not fit).
-            if std::env::var("STRATA_PLE_RANDOM").map_or(true, |v| v != "0") && std::env::var_os("STRATA_PRELOAD_PLE").is_none() {
+            // STRATA_PLE_RANDOM=0 keeps the old rule (only when the model does not fit), as does a table that is read in.
+            if std::env::var("STRATA_PLE_RANDOM").map_or(true, |v| v != "0") && !g.preloads_ple() {
                 crate::weights::random_access_always(t.data);
             } else {
                 crate::weights::random_access(t.data);
             }
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
-                crate::weights::DirectRows::open(f, at, t.row_bytes())
+                crate::weights::DirectRows::open(f, at, t.row_bytes(), g.moe.ple_rows)
             });
             let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
