@@ -4,6 +4,7 @@
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod mxfp4;
+mod kprefill;
 
 use crate::model::Model;
 use crate::ops;
@@ -2516,19 +2517,30 @@ mod avx2 {
     /// `super::rows_x8` for Q4_K, Q6_K, Q3_K, Q2_K and Q8_0 (false for another type); `V` as in `k16_x8`.
     #[inline(always)]
     pub fn rows_x8<const V: bool>(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
+        let mut tile = Vec::new();
+        rows_x8_with_tile::<V>(ty, w, rb, xq, sc, o, &mut tile)
+    }
+
+    /// Like `rows_x8`, reusing `tile` across calls to avoid per-chunk heap allocation.
+    #[inline(always)]
+    pub(super) fn rows_x8_with_tile<const V: bool>(
+        ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
+    ) -> bool {
         macro_rules! go { ($repack:path, $bb:expr, $tb:expr, $kern:ident $(, $g:expr)*) => {{
             let n = xq.len();
-            let mut tile = vec![0u8; rb / $bb * $tb];
+            let need = rb / $bb * $tb;
+            if tile.len() < need { tile.resize(need, 0); }
+            let tile = &mut tile[..need];
             for (g, o) in o.chunks_exact_mut(8 * n).enumerate() {
-                $repack(&w[8 * g * rb..8 * (g + 1) * rb], rb, &mut tile);
+                $repack(&w[8 * g * rb..8 * (g + 1) * rb], rb, tile);
                 let mut put = |t: usize, v: [f32; 8]| for (r, v) in v.into_iter().enumerate() { o[r * n + t] = v * sc; };
                 let mut t = 0;
                 while t + 4 <= n {
-                    let v = $kern::<4, V $(, {$g})*>(&tile, [xq[t].as_ref(), xq[t + 1].as_ref(), xq[t + 2].as_ref(), xq[t + 3].as_ref()]);
+                    let v = $kern::<4, V $(, {$g})*>(tile, [xq[t].as_ref(), xq[t + 1].as_ref(), xq[t + 2].as_ref(), xq[t + 3].as_ref()]);
                     for (u, v) in v.into_iter().enumerate() { put(t + u, v); }
                     t += 4;
                 }
-                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(&tile, [xq[t].as_ref()])[0]); }
+                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(tile, [xq[t].as_ref()])[0]); }
             }
             true
         }}; }
@@ -2879,9 +2891,21 @@ mod avx2 {
 
         /// The 8-row prefill tiles with VNNI `vpdpbusd`.
         pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
+            let mut tile = Vec::new();
+            rows_x8_with_tile(ty, w, rb, xq, sc, o, &mut tile)
+        }
+
+        /// Like `vl::rows_x8`, reusing `tile` across calls.
+        pub(in crate::cpu_moe) fn rows_x8_with_tile(
+            ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
+        ) -> bool {
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-            unsafe fn k(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool { super::rows_x8::<true>(ty, w, rb, xq, sc, o) }
-            unsafe { k(ty, w, rb, xq, sc, o) }
+            unsafe fn k(
+                ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
+            ) -> bool {
+                super::rows_x8_with_tile::<true>(ty, w, rb, xq, sc, o, tile)
+            }
+            unsafe { k(ty, w, rb, xq, sc, o, tile) }
         }
     }
 
@@ -4535,99 +4559,6 @@ fn uses_avx2_dot(dot: fn(&[u8], &[Q8K]) -> f32, target: fn(&[u8], &[Q8K]) -> f32
     std::ptr::fn_addr_eq(dot, target)
 }
 
-/// Batch K-quant kernels paired with their matching AVX2 single-input kernel.
-#[derive(Clone, Copy)]
-struct KPrefill {
-    dot: fn(&[u8], &[Q8K]) -> f32,
-    dot2: AffineDot<2>,
-    dot3: AffineDot<3>,
-    dot4: AffineDot<4>,
-}
-
-impl KPrefill {
-    fn new(ty: GgmlType, dot: fn(&[u8], &[Q8K]) -> f32) -> Option<Self> {
-        #[cfg(target_feature = "avx2")]
-        {
-            macro_rules! kernel {
-                ($single:ident, $batch:ident) => {{
-                    if !uses_avx2_dot(dot, avx2::$single) { return None; }
-                    Some(Self {
-                        dot, dot2: avx2::$batch::<2>, dot3: avx2::$batch::<3>,
-                        dot4: int_dot4(ty)?,
-                    })
-                }};
-            }
-            match ty {
-                GgmlType::Q2K => kernel!(dot_q2k, dotn_q2k),
-                GgmlType::Q3K => kernel!(dot_q3k, dotn_q3k),
-                GgmlType::Q4K => kernel!(dot_q4k, dot4_q4k_n),
-                GgmlType::Q5K => kernel!(dot_q5k, dotn_q5k),
-                GgmlType::Q6K => kernel!(dot_q6k, dotn_q6k),
-                _ => None,
-            }
-        }
-        #[cfg(not(target_feature = "avx2"))]
-        {
-            let _ = (ty, dot);
-            None
-        }
-    }
-
-    fn rows<'a>(
-        self, t: &Tensor, w: &[u8], out: &mut [f32], n: usize, x: impl Fn(usize) -> &'a [Q8K],
-    ) {
-        let rb = t.row_bytes();
-        debug_assert!(n > 0 && w.len() % rb == 0 && w.len() / rb * n == out.len());
-        // Use the same crossover as the existing CPU x8 caller.
-        let use_x8 = match t.ty {
-            GgmlType::Q4K => n >= 2,
-            GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q6K => n >= 8,
-            _ => false,
-        };
-        if use_x8 && out.len() / n % 8 == 0 {
-            let views: Vec<_> = (0..n).map(&x).collect();
-            if rows_x8(t.ty, w, rb, &views, t.scale, out) { return; }
-        }
-        for (row, dst) in w.chunks_exact(rb).zip(out.chunks_exact_mut(n)) {
-            let mut tiles = dst.chunks_exact_mut(4);
-            let mut at = 0;
-            for tile in &mut tiles {
-                let vals = (self.dot4)(row, std::array::from_fn(|i| x(at + i)));
-                for (y, v) in tile.iter_mut().zip(vals) { *y = v * t.scale; }
-                at += 4;
-            }
-            let tail = tiles.into_remainder();
-            match tail.len() {
-                1 => tail[0] = (self.dot)(row, x(at)) * t.scale,
-                2 => {
-                    let vals = (self.dot2)(row, [x(at), x(at + 1)]);
-                    for (y, v) in tail.iter_mut().zip(vals) { *y = v * t.scale; }
-                }
-                3 => {
-                    let vals = (self.dot3)(row, [x(at), x(at + 1), x(at + 2)]);
-                    for (y, v) in tail.iter_mut().zip(vals) { *y = v * t.scale; }
-                }
-                0 => {}
-                _ => unreachable!(),
-            }
-        }
-    }
-}
-
-pub(crate) fn matmul_q8k_tiled(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> f32) -> Vec<Vec<f32>> {
-    if xq.is_empty() { return Vec::new(); }
-    let Some(batch) = KPrefill::new(t.ty, dot) else { return matmul_q8k(t, xq, dot); };
-    const ROWS: usize = 32;
-    let (rb, n) = (t.row_bytes(), xq.len());
-    let mut out = vec![0.0; t.rows * n];
-    out.par_chunks_mut(ROWS * n).enumerate().for_each(|(chunk, dst)| {
-        let start = chunk * ROWS * rb;
-        let rows = dst.len() / n;
-        batch.rows(t, &t.data[start..start + rows * rb], dst, n, |i| &xq[i]);
-    });
-    (0..n).map(|j| out.chunks_exact(n).map(|r| r[j]).collect()).collect()
-}
-
 pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &[Q8K]) -> f32) {
     let rb = t.ty.row_bytes(t.cols as u64);
     #[cfg(target_feature = "avx2")]
@@ -4671,6 +4602,9 @@ pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &
 /// `matvec_q8k` of each activation in `xq`: out[j] = t · x_j, with its bits. Each task reads its rows once for every
 /// four activations (`int_dot4` where the type has one), so a batch of tokens decodes each weight block a quarter as often.
 pub(crate) fn matmul_q8k(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> f32) -> Vec<Vec<f32>> {
+    if let Some(out) = kprefill::try_matmul_q8k(t, xq, dot) {
+        return out;
+    }
     const ROWS: usize = 32;
     let (rb, n, dot4) = (t.ty.row_bytes(t.cols as u64), xq.len(), int_dot4(t.ty));
     let mut out = vec![0f32; t.rows * n]; // [row][activation]
@@ -6639,46 +6573,6 @@ mod tests {
         assert!(!uses_avx2_dot(dot_q4k, avx2::dot_q4k));
         assert!(!uses_avx2_dot(affine_dot1::<true>(GgmlType::IQ4XS).unwrap(), avx2::dot_iq4xs));
         assert!(!uses_avx2_dot(affine_dot1::<true>(GgmlType::Q4K).unwrap(), avx2::dot_q4k));
-    }
-
-    #[test]
-    fn kprefill_kquant_tails_match_single_dot() {
-        let (rows, cols, max_n) = (16usize, 512usize, 9usize);
-        let inputs: Vec<Vec<Q8K>> = (0..max_n).map(|j| {
-            quantize_q8k(&(0..cols).map(|i| ((i * 17 + j * 23) % 89) as f32 / 31.0 - 1.2).collect::<Vec<_>>())
-        }).collect();
-        for ty in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
-            let Some(dot) = int_dot(ty) else { continue };
-            let rb = ty.row_bytes(cols as u64);
-            let mut data: Vec<u8> = (0..rows * rb).map(|i| (i * 53 + 11) as u8).collect();
-            for (r, row) in data.chunks_exact_mut(rb).enumerate() {
-                for b in row.chunks_exact_mut(ty.block_bytes()) {
-                    let d = f16::from_f32(((r % 5) as f32 + 1.0) / 128.0).to_le_bytes();
-                    match ty {
-                        GgmlType::Q2K => { b[80..82].copy_from_slice(&d); b[82..84].copy_from_slice(&d); }
-                        GgmlType::Q3K => b[108..110].copy_from_slice(&d),
-                        GgmlType::Q4K | GgmlType::Q5K => { b[0..2].copy_from_slice(&d); b[2..4].copy_from_slice(&d); }
-                        GgmlType::Q6K => b[208..210].copy_from_slice(&d),
-                        _ => unreachable!(),
-                    }
-                }
-            }
-            let t = Tensor { ty, cols, rows, data: &data, scale: 1.25 };
-            let singles: Vec<Vec<f32>> = inputs.iter().map(|xq| {
-                let mut y = vec![0.0; rows];
-                matvec_q8k(&t, xq, &mut y, dot);
-                y
-            }).collect();
-            for n in [1, 2, 3, 4, 5, 7, 8, 9] {
-                let got = matmul_q8k_tiled(&t, &inputs[..n], dot);
-                assert_eq!(got.len(), n);
-                for j in 0..n {
-                    for r in 0..rows {
-                        assert_eq!(got[j][r].to_bits(), singles[j][r].to_bits(), "{} n={n} j={j} r={r}", ty.name());
-                    }
-                }
-            }
-        }
     }
 
     /// Build a synthetic 1-layer quantized `qwen3moe` GGUF (`n_embd=256, n_ff_exp=256, n_expert=4`)
