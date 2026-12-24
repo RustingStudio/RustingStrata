@@ -830,8 +830,9 @@ mod tests {
         let Cmd::Serve { engine: srv, .. } = Cli::try_parse_from([
             "rustingstrata", "serve", "--gpu", "--resident-layers", "12",
         ]).unwrap().cmd.unwrap() else { unreachable!() };
-        let srv_async = srv.with(&serde_json::json!({"weight_stream": "async"})).unwrap();
+        let srv_async = srv.with(&serde_json::json!({"weight_stream": "async", "ple_rows": "disk"})).unwrap();
         assert_eq!(srv_async.weight_stream, Some(WeightStreamMode::Async));
+        assert_eq!(srv_async.ple_rows().unwrap(), rusting_strata::gguf::PleRows::Disk);
         srv_async.validate_streaming_cli().unwrap();
         assert!(srv.with(&serde_json::json!({"weight_stream": "invalid"})).is_err());
 
@@ -935,6 +936,7 @@ mod tests {
         s.ctx = 256;
         s.pp = vec![128];
         s.tg = 64;
+        s.extra = vec!["--ple-rows".into(), "disk".into()];
         s.chunk_values = vec![32, 64, 128, 256, 512];
         s.resident_layers_values = vec![0, 6, 12];
         s.stream_configs = vec![
@@ -968,6 +970,7 @@ mod tests {
         assert_eq!(val("--short"), Some("2"));
         assert_eq!(val("--resident-layers"), Some("6"));
         assert_eq!(val("--weight-stream"), Some("async"));
+        assert_eq!(val("--ple-rows"), Some("disk"));
         assert_eq!(s.resolve_stream_config(&cand), Some(WeightStreamConfig::async_double()));
     }
 

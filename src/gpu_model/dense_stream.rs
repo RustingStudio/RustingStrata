@@ -4350,6 +4350,19 @@ pub(super) mod tests {
         // budget path. This fixture deliberately has no output_norm.weight.
         let expected_output_hc = (embed + d * hc_rank + hc_rank * d) * 4;
         let cfg = WeightStreamConfig::async_double();
+        let mock = MockHandle(MockGpu::new("cuda", 512 << 20, 512 << 20));
+        let budget = compute_budget(&m, &mock, 64, 16, 1, 0, cfg).unwrap();
+        let host_bytes = budget.total_host_bytes(m.ram_estimate(), "cuda").unwrap();
+        // The row source governs PLE I/O. Its GGUF table stays outside the packed layer slab.
+        for rows in [crate::gguf::PleRows::Ram, crate::gguf::PleRows::Disk] {
+            let gguf = Gguf::open_with_moe_options(&path, MoeOptions {
+                ple_rows: Some(rows), defer_preload: true, ..MoeOptions::default()
+            }).unwrap();
+            let model = Model::load(&gguf).unwrap();
+            let row_budget = compute_budget(&model, &mock, 64, 16, 1, 0, cfg).unwrap();
+            assert_eq!(row_budget, budget, "{rows:?}");
+            assert_eq!(row_budget.total_host_bytes(model.ram_estimate(), "cuda").unwrap(), host_bytes, "{rows:?}");
+        }
         for res in 0..=m.cfg.n_layer {
             let mock = MockHandle(MockGpu::new("cuda", 512 << 20, 512 << 20));
             let budget = compute_budget(&m, &mock, 64, 16, res, 0, cfg).unwrap();
