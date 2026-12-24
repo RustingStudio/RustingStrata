@@ -1131,9 +1131,9 @@ impl<'a> NemoModel<'a> {
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
         // Fast mode takes every expert in one call: `relu2_stream` moves the staged ones through its slots. The default
-        // runs groups that bound the temporary VRAM, and its sums depend on that split.
+        // runs groups that bound the temporary VRAM. A token's experts are summed by those groups in both.
         let one_call = speed && nt > 1;
-        let budget = if one_call { usize::MAX } else { 192usize << 20 };
+        let budget = 192usize << 20;
         // Match the AVX2 Q8_K dots. Keep the CPU activation and combine, including
         // the original order of small staged experts at the end of the sum.
         use crate::quant::GgmlType::{IQ1S, IQ2S, IQ2XS, IQ2XXS};
@@ -1145,21 +1145,32 @@ impl<'a> NemoModel<'a> {
         let sums_gpu = || {
             let mut sums = vec![vec![0f32; nl]; nt];
             let exs = &gpu_exs;
-            let mut i = 0;
-            while i < exs.len() {
+            // The end of the group that starts at expert i.
+            let group_end = |i: usize| {
                 let (mut j, mut bytes) = (i, 0usize);
                 while j < exs.len() && (j == i || bytes + exs[j].2.data.len() + exs[j].3.data.len() <= budget) {
                     if exs[j].2.gpu == Some(crate::deepseek::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
                     j += 1;
                 }
+                j
+            };
+            let mut i = 0;
+            while i < exs.len() {
+                let j = if one_call { exs.len() } else { group_end(i) };
                 let g = &exs[i..j];
                 let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
                 let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
                 let t_r2 = std::time::Instant::now();
                 let got = if self.device_moe {
                     let pairs: Vec<Vec<_>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
-                    let run = if one_call { crate::deepseek::mat::relu2_stream } else { crate::deepseek::mat::relu2_chunk };
-                    run(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
+                    if one_call {
+                        let mut sums = Vec::with_capacity(exs.len());
+                        for s in 0.. {
+                            if sums.len() == exs.len() { break; }
+                            sums.resize(group_end(sums.len()), s);
+                        }
+                        crate::deepseek::mat::relu2_stream(&ups, &downs, &pairs, &sums, lat, k, RELU_CLAMP)
+                    } else { crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP) }
                 } else { None };
                 let iq_rows = || {
                     let dev = crate::deepseek::mat::dev::get()?;

@@ -1854,23 +1854,25 @@ pub(crate) mod dev {
         }
         /// `relu2_chunk` for all routed experts of a prompt chunk in one call (`STRATA_NEMO_FAST`). `x`: one row of
         /// activations a token. Expert i (`ups[i]`, `downs[i]`) runs on `pairs[i]` = (token, slot of the expert among the
-        /// `k` of that token, router weight). Returns per token the weighted sum of these experts' down rows.
+        /// `k` of that token, router weight). Returns per token the weighted sum of these experts' down rows, bit for bit what
+        /// one `relu2_chunk` call for each run of equal `sums[i]` gives when the calls' results are added in turn.
         /// The experts run in units of at most `MAX_PAIRS` pairs (an expert with more is split into runs of that many),
         /// each through the same activation rows: the GEMM of the ups, the clamped relu² (`Backend::relu_sqr`, `lim`)
-        /// and the GEMM of the downs, its rows written to the pair's place in one buffer for all units; one
-        /// `moe_combine_seq` at the end adds each token's slots in their order, whatever units the experts ran in. The
+        /// and the GEMM of the downs, its rows written to the pair's place in one buffer for all units; at the
+        /// end one `moe_combine_seq` for each of the `sums` adds each token's slots in their order, whatever units the experts ran in. The
         /// activation scratch stays one unit's however long the chunk, and every expert of a prompt chunk can go into
         /// one call. Experts without a VRAM slot stream through the three staging slots (a
         /// unit with staged experts is one slot's group): where the copies run beside the GEMMs (`beside_overlaps`) a
         /// slot fills while the other two compute, elsewhere they queue in order. A staged expert goes up once a call (once
         /// a run when split).
         /// None when a matrix is on another GPU or scaled, the shapes differ, or a launch fails.
-        pub fn relu2_stream(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+        #[allow(clippy::too_many_arguments)]
+        pub fn relu2_stream(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], sums: &[usize], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
             const MAX_PAIRS: usize = 8192;
             let t0 = std::time::Instant::now();
             let ne = ups.len();
-            if ne == 0 || downs.len() != ne || pairs.len() != ne { return None; }
+            if ne == 0 || downs.len() != ne || pairs.len() != ne || sums.len() != ne || !sums.is_sorted() { return None; }
             let d = batch_card(self.deepseek, ups.iter().chain(downs).map(|m| if m.scale == 1.0 { m.gpu } else { None }))?;
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
             let nt = x.len() / ups[0].cols;
@@ -1942,15 +1944,16 @@ pub(crate) mod dev {
             }
             let (ints, nu, np) = (2 * tiles.len(), units.len(), xrow.len());
             if np == 0 { return None; }
-            // One weight and one row index per (token, slot), the same whatever unit the pair ran in, so the final sum
-            // adds the slots in their own order (the single call's of the grouped path, bit for bit). A slot whose
-            // expert runs on the CPU elsewhere has weight 0 and reads row 0 (an f32 sum with 0 leaves it unchanged).
-            let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
+            // Per (token, slot) one row index, and in the table of its expert's sum the weight, the same whatever unit the pair
+            // ran in. Elsewhere the weight is 0 (another sum's slot, or an expert that runs on the CPU, with row 0): an f32 sum
+            // with 0 leaves it unchanged.
+            let ns = sums[ne - 1] + 1;
+            let (mut wts, mut inv) = (vec![0f32; ns * nt * k], vec![0i32; nt * k]);
             let mut grow = 0usize;
             for &(a, b) in &units {
                 for &i in &order[a..b] {
                     for &(t, j, w) in its[i].1 {
-                        (wts[t * k + j], inv[t * k + j]) = (w, grow as i32);
+                        (wts[(sums[its[i].0] * nt + t) * k + j], inv[t * k + j]) = (w, grow as i32);
                         grow += 1;
                     }
                 }
@@ -1958,16 +1961,16 @@ pub(crate) mod dev {
             if grow != np { return None; }
             let maxp = meta.iter().map(|m| m.3).max().unwrap_or(0);
             // The part's scratch: the tables, then the sums (zeroed), a unit's activation rows and every pair's down row.
-            let (sb, o) = sections(p, &[4 * (ints + np + 2 * nt * k), 4 * nt * nl, 4 * maxp * nf, 4 * np * nl])?;
+            let (sb, o) = sections(p, &[4 * (ints + np + (ns + 1) * nt * k), 4 * nt * nl, 4 * maxp * nf, 4 * np * nl])?;
             let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
             let xd = xb.as_ref().unwrap_or(&p.x);
             let (ia, ya) = (|i: usize| sb.addr() + 4 * i as u64, |i: usize| sb.addr() + o[i] as u64);
             p.be.put(x, xd, 0).ok()?;
-            let mut meta_b = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
+            let mut meta_b = Vec::with_capacity(4 * (ints + np + (ns + 1) * nt * k));
             meta_b.extend_from_slice(bytes_of(&tiles));
             meta_b.extend_from_slice(bytes_of(&xrow));
-            meta_b.extend_from_slice(bytes_of(&wts));
             meta_b.extend_from_slice(bytes_of(&inv));
+            meta_b.extend_from_slice(bytes_of(&wts));
             p.be.htod(&meta_b, &sb, 0).ok()?;
             // The sums start at zero, cleared on the device rather than uploaded.
             p.be.memset(&Buf::new(sb.addr() + o[1] as u64, 4 * nt * nl, sb.clone())).ok()?;
@@ -1999,8 +2002,8 @@ pub(crate) mod dev {
                     steps.ok()?;
                 }
             }
-            // One combine of all units in slot order: the sums do not depend on how the units split the experts.
-            p.be.moe_combine_seq(ya(1), ya(3), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
+            // Each sum in slot order, added to the ones before: no result depends on how the units split the experts.
+            for s in 0..ns { p.be.moe_combine_seq(ya(1), ya(3), ia(ints + np + (s + 1) * nt * k), ia(ints + np), k, 0, 0, nl, nt).ok()?; }
             let t2 = std::time::Instant::now();
             trip();
             let y = p.be.get(&sb, o[1] / 4, nt * nl).ok()?;
@@ -2731,8 +2734,8 @@ pub fn relu2_chunk(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>
     dev::get().and_then(|d| d.lock().unwrap().relu2_chunk(ups, downs, pairs, x, k, lim))
 }
 /// `Dev::relu2_stream` on the open GPU path (None without one).
-pub fn relu2_stream(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().relu2_stream(ups, downs, pairs, x, k, lim))
+pub fn relu2_stream(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], sums: &[usize], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| d.lock().unwrap().relu2_stream(ups, downs, pairs, sums, x, k, lim))
 }
 pub fn situ_experts(gus: &[Mat], downs: &[Mat], gs: &[f32], x: &[f32], beta: f32, lb: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().situ_experts(gus, downs, gs, x, beta, lb))
