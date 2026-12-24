@@ -268,6 +268,7 @@ impl<'a> MuseModel<'a> {
 
     /// Target lm_head rows without the logit scale / softcap (DFlash selector input).
     pub fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> { matvec_rows(&self.out_w, xs) }
+    pub(crate) fn lm_head_mat(&self) -> &Mat<'_> { &self.out_w }
 
     pub fn reset(&mut self) {
         for k in &mut self.k_cache { k.clear(); }

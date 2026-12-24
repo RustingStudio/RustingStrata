@@ -10,6 +10,9 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::path::Path;
 
+#[path = "dflash_gpu.rs"]
+mod gpu;
+
 struct DfConv<'a> {
     base: Vec<f32>, // [2, K, H]
     proj: Mat<'a>,  // [H, 2*K*G]
@@ -65,6 +68,8 @@ pub struct MuseDFlash<'a> {
     /// Absolute position of cache row 0 for each layer (old sliding-window rows are dropped).
     ctx_base: Vec<usize>,
     ctx_len: usize,
+    gpu: Option<gpu::DFlashGpu>,
+    gpu_tried: bool,
     // Kept last so its mmap outlives all matrix views above.
     _gguf: Option<Box<Gguf>>,
 }
@@ -243,19 +248,59 @@ impl<'a> MuseDFlash<'a> {
             selector,
             ctx_base: vec![0; n_layer],
             ctx_len: 0,
+            gpu: None,
+            gpu_tried: false,
             _gguf: None,
         })
     }
 
     pub fn reset(&mut self) {
+        self.reset_cpu_only();
+        if let Some(g) = &mut self.gpu { g.reset(); }
+    }
+
+    fn reset_cpu_only(&mut self) {
         for k in &mut self.k_cache { k.clear(); }
         for v in &mut self.v_cache { v.clear(); }
         self.ctx_base.fill(0);
         self.ctx_len = 0;
     }
 
+    pub(crate) fn try_gpu_init(&mut self, target: &MuseModel) {
+        if self.gpu_tried { return; }
+        self.gpu_tried = true;
+        if std::env::var("STRATA_MUSE_NO_GPU_DRAFTER").ok().as_deref() == Some("1") { return; }
+        if let Some(d) = crate::deepseek::mat::dev::get() {
+            if let Ok(guard) = d.lock() {
+                if let Some(g) = gpu::DFlashGpu::new(&guard, self, target) { self.gpu = Some(g); }
+            }
+            if self.gpu.is_some() { eprintln!("[muse] GPU drafter active"); } else { eprintln!("[muse] GPU drafter unavailable (VRAM/backend)"); }
+        }
+    }
+
+
+    fn rebuild_cpu(&mut self, feats: &[Vec<f32>]) {
+        self.reset_cpu_only();
+        self.commit_ctx_cpu(feats);
+    }
+
     /// Project newly accepted target hidden features into each drafter layer's K/V context cache.
     pub fn commit_ctx(&mut self, feats: &[Vec<f32>]) {
+        if let Some(mut g) = self.gpu.take() {
+            if let Some(d) = crate::deepseek::mat::dev::get() {
+                if let Ok(guard) = d.lock() {
+                    if g.commit_ctx(guard.backend0(), &guard, self, feats) { self.gpu = Some(g); return; }
+                }
+            }
+            // GPU commit returned false without changing CPU or logical GPU state: replay prior history
+            // plus this chunk onto CPU once and continue on CPU (`self.gpu` stays None).
+            g.replay_cpu(self, feats);
+            return;
+        }
+        self.commit_ctx_cpu(feats);
+    }
+
+    fn commit_ctx_cpu(&mut self, feats: &[Vec<f32>]) {
         const CHUNK: usize = 256;
         for chunk in feats.chunks(CHUNK) { self.commit_ctx_chunk(chunk); }
     }
@@ -274,10 +319,10 @@ impl<'a> MuseDFlash<'a> {
                 &mut h[t * self.n_embd..(t + 1) * self.n_embd],
             );
         }
-        let hrefs: Vec<&[f32]> = h.chunks_exact(self.n_embd).collect();
         let kv_dim = self.n_head_kv * self.head_dim;
         let hd = self.head_dim;
         for (il, dl) in self.layers.iter().enumerate() {
+            let hrefs: Vec<&[f32]> = h.chunks_exact(self.n_embd).collect();
             let mut ks = matvec_rows(&dl.wk, &hrefs);
             let vs = matvec_rows(&dl.wv, &hrefs);
             let mut kn = vec![0.0f32; hd];
@@ -314,6 +359,20 @@ impl<'a> MuseDFlash<'a> {
 
     /// Draft `k_eff` (`<= block_size - 1`) speculative tokens following `anchor`.
     pub fn draft_block(&mut self, anchor: u32, target: &MuseModel, k_eff: usize) -> Vec<u32> {
+        self.try_gpu_init(target);
+        if self.gpu.is_some() {
+            let gpu = self.gpu.take();
+            let out = if let (Some(g), Some(d)) = (gpu.as_ref(), crate::deepseek::mat::dev::get()) {
+                let guard = d.lock().unwrap();
+                g.draft_block(guard.backend0(), &guard, target, self, anchor, k_eff)
+            } else { None };
+            if let Some(out) = out { self.gpu = gpu; return out; }
+            if let Some(g) = gpu { g.replay_cpu(self, &[]); }
+        }
+        self.draft_block_cpu(anchor, target, k_eff)
+    }
+
+    fn draft_block_cpu(&mut self, anchor: u32, target: &MuseModel, k_eff: usize) -> Vec<u32> {
         let k_eff = k_eff.min(self.block_size.saturating_sub(1));
         if k_eff == 0 { return Vec::new(); }
         let b_len = k_eff + 1;
