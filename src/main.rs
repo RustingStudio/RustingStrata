@@ -3032,7 +3032,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             score::ScoreWriter::preflight(full_logits.as_deref())?;
             let (prompt, cont) = (parsed.prompt, parsed.continuation);
             let g = engine.open_model(&model)?;
-            // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
+            // Models with their own forwards take the continuation one token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
                 engine.ds_env()?;
@@ -3051,6 +3051,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return Ok(());
             }} }
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            if arch == rusting_strata::hy4::ARCH {
+                let cfg = rusting_strata::hy4::Hy4Config::from_gguf(&g)?;
+                anyhow::ensure!(prompt.len() + cont.len() - 1 <= cfg.n_ctx, "score input exceeds context");
+                anyhow::ensure!(prompt.iter().chain(&cont).all(|&id| (id as usize) < cfg.n_vocab), "token outside Hy4 vocabulary");
+                score_tokenwise!(rusting_strata::hy4::chat, rusting_strata::hy4::forward::Hy4Model)
+            }
             if arch == rusting_strata::cascade::ARCH {
                 let cfg = rusting_strata::cascade::Config::from_gguf(&g)?;
                 anyhow::ensure!(prompt.len() + cont.len() - 1 <= cfg.n_ctx, "score input exceeds context");

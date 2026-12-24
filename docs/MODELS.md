@@ -18,6 +18,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
+| [Hy4.1-flash](#hy41-flash) | `hy_v4_flash` | CUDA or Vulkan | greedy only | text, pass the first shard |
 | [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb) | `hy_v4_flash` | CUDA or Vulkan | greedy only | pass the first shard |
 | [Kolibri 1.1](#kolibri-11-q4_k_m-434-gb) | `kolibri1` | CUDA or Vulkan | greedy only | |
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
@@ -471,6 +472,39 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 Quality: fed llama.cpp's own 64 tokens per prompt, the GPU path picks the same top token on 188 of 192 steps.
 Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 
+## Hy4.1-flash
+
+For [Tencent Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash), use the
+[AngelSlim GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF). Put both Q4_K_M shards
+in one directory and pass the first one. They total about 168 GB (157 GiB).
+
+```bash
+M=Hy4.1-flash-Q4_K_M-00001-of-00002.gguf
+rustingstrata check --model "$M"
+rustingstrata chat --model "$M" --backend cuda
+rustingstrata serve --model "$M" --backend vulkan --addr 127.0.0.1:8080
+rustingstrata bench --model "$M" --backend cuda --pp 32,511,513,2048,2049,4096,8192,8192 --tg 32 --reps 2
+```
+
+Text only, greedy decode. Chat and serve pick the reasoning and tool markers from the tokenizer.
+The vision encoder and MTP draft block are unused. `score` accepts token IDs for teacher-forced
+comparisons. For a cache check with the complete weights, run the following from the source tree.
+
+```bash
+STRATA_HY4_MODEL="$M" STRATA_DS_GPU=1 STRATA_DS_BACKEND=cuda STRATA_FIXED_EXPERTS=1 \
+  cargo test --release --test hy4_forward reset_discards_device_and_host_history -- --ignored
+```
+
+The 63 GB Engram lookup table stays memory-mapped on the host. Leave RAM for it, the KV cache
+and any expert weights that miss VRAM. The engine caches experts on demand. By default it budgets
+80% of free VRAM for weights. On a large card, `STRATA_DS_GPU_EXPERTS` sets that budget in decimal
+GB. Leave room for prompt buffers and KV. Use `--device 0,1` to spread weights across two GPUs.
+
+CUDA and Vulkan batch routed experts and compute compressed attention with sinks. Sliding layers
+discard old KV rows in blocks. Sparse layers keep their history. To compare with CPU attention set
+`STRATA_HY4_ATTN=0`. Set `STRATA_HY4_GROUPED=0` to use the previous expert kernels. Floating-point
+rounding can change greedy choices. For more options see [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb).
+
 ## Hy4-flash (IQ2_S/IQ2_XXS, 85 GB)
 
 ```bash
@@ -563,4 +597,5 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | `STRATA_Q4K_X8` | `0` turns off the 8-row CPU kernels for Q4_K and Q6_K experts |
 | `STRATA_NO_PAGEOUT` | `1` keeps uploaded experts in the page cache |
 | `STRATA_BENCH_LAYER` | Layer of the ignored test `gemm_expert_throughput` in `tests/kernels.rs` |
+| `STRATA_HY41_MODEL` | First AngelSlim Hy4.1-flash shard for the tokenizer and metadata test |
 | `STRATA_QWEN4_TOKENIZER`, `STRATA_HY4_MODEL`, `STRATA_INKLING2_MODEL` | Files for `tests/qwen4_tokenizer.rs`, `tests/hy4_forward.rs` and `tests/inkling2_forward.rs` |

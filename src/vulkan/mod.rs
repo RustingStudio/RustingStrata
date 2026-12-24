@@ -100,6 +100,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("situ_q", include_bytes!("spv/situ_q.spv")),
     ("softcap", include_bytes!("spv/softcap.spv")),
     ("swiglu", include_bytes!("spv/swiglu.spv")),
+    ("hy4_attn", include_bytes!("spv/hy4_attn.spv")),
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
@@ -1972,7 +1973,20 @@ impl Backend for Vk {
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
-    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
+    fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("hy4_attn", &[], [nh, nt, 1], &[&qn, &q, &kv, &sink, &idx, &out])
+    }
+    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        // Hy4.1 selects 16 experts per token. A 1024-token chunk exceeds
+        // Vulkan's guaranteed 65535 workgroups in X.
+        const STEP: usize = 65535 * 256;
+        for i in (0..n).step_by(STEP) {
+            let count = STEP.min(n - i);
+            let off = (4 * i) as u64;
+            self.run("swiglu_clamp", &[], [count.div_ceil(256), 1, 1], &[&(g + off), &(u + off), &(count as u32), &lim])?;
+        }
+        Ok(())
+    }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         self.run("situ", &[], [(n * rows).div_ceil(256), 1, 1], &[&y, &scale, &(n as u32), &(rows as u32), &beta, &lb])
     }

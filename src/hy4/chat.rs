@@ -1,21 +1,41 @@
-//! `rustingstrata generate|chat|serve` for Hy4-flash: greedy, CUDA for the matvecs and expert staging, KV kept across turns.
+//! `rustingstrata generate|chat|serve` for Hy4-flash: greedy, CUDA or Vulkan for the matvecs and expert staging, KV kept across turns.
 use super::forward::Hy4Model;
 use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
 use std::io::{BufRead, Write};
 
-const START: &str = "<｜hy_start:opensource｜>";
-const MID: &str = "<｜hy_middle:opensource｜>";
-const END: &str = "<｜hy_end:opensource｜>";
-const THINK: &str = "<think:opensource>";
-const THINK_END: &str = "</think:opensource>";
-const CALLS: &str = "<tool_calls:opensource>";
-const CALLS_END: &str = "</tool_calls:opensource>";
-const CALL: &str = "<tool_call:opensource>";
-const CALL_END: &str = "</tool_call:opensource>";
-const KEY: &str = "<arg_key:opensource>";
-const KEY_END: &str = "</arg_key:opensource>";
-const VAL: &str = "<arg_value:opensource>";
-const VAL_END: &str = "</arg_value:opensource>";
+// The AngelSlim 4.1 conversion uses a different namespace. Only template
+// markers change, never strings supplied in a message or tool argument.
+macro_rules! markers {
+    ($($name:ident => ($left:literal, $right:literal)),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        struct Tags { $($name: &'static str),+ }
+        const OPEN: Tags = Tags { $($name: concat!($left, "opensource", $right)),+ };
+        const ANGEL: Tags = Tags { $($name: concat!($left, "6124c78e", $right)),+ };
+    };
+}
+
+markers! {
+    start_tag => ("<｜hy_start:", "｜>"),
+    mid_tag => ("<｜hy_middle:", "｜>"),
+    end_tag => ("<｜hy_end:", "｜>"),
+    think_tag => ("<think:", ">"),
+    think_end_tag => ("</think:", ">"),
+    calls_tag => ("<tool_calls:", ">"),
+    calls_end_tag => ("</tool_calls:", ">"),
+    call_tag => ("<tool_call:", ">"),
+    call_end_tag => ("</tool_call:", ">"),
+    key_tag => ("<arg_key:", ">"),
+    key_end_tag => ("</arg_key:", ">"),
+    val_tag => ("<arg_value:", ">"),
+    val_end_tag => ("</arg_value:", ">"),
+    mode_tag => ("<｜reasoning_mode:", "｜>"),
+    resp_tag => ("<tool_response:", ">"),
+    resp_end_tag => ("</tool_response:", ">"),
+}
+
+fn tags(tok: &Tokenizer) -> Tags {
+    if tok.token_id(ANGEL.start_tag).is_some() { ANGEL } else { OPEN }
+}
 
 pub use crate::deepseek::chat::gpu_defaults;
 
@@ -23,24 +43,29 @@ pub use crate::deepseek::chat::gpu_defaults;
 /// `preserve` is the template's `preserved_thinking` (on when tools are given, unless said otherwise).
 // ponytail: tool responses keep the message order (the template reorders them by call id); no image/video parts.
 pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>) -> String {
+    render_with(OPEN, msgs, tools, think, preserve)
+}
+
+fn render_with(tags: Tags, msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>) -> String {
+    let Tags { start_tag, mid_tag, end_tag, think_tag, think_end_tag, calls_tag, calls_end_tag, call_tag, call_end_tag, key_tag, key_end_tag, val_tag, val_end_tag, mode_tag, resp_tag, resp_end_tag } = tags;
     let preserve = preserve.unwrap_or(!tools.is_empty());
-    let mode = format!("<｜reasoning_mode:opensource｜>reasoning_effort:{}", if think { "high" } else { "no_think" });
+    let mode = format!("{mode_tag}reasoning_effort:{}", if think { "high" } else { "no_think" });
     let tools_prompt = || {
         format!("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\n\
-            For function call returns, you should first print {CALLS}\nFor each function call, you should return object like:\n\
-            {CALL}{{function-name}}{KEY}{{arg-key-1}}{KEY_END}{VAL}{{arg-value-1}}{VAL_END}{KEY}{{arg-key-2}}{KEY_END}{VAL}{{arg-value-2}}{VAL_END}...{CALL_END}\n\
-            At the end of function call returns, you should print {CALLS_END}",
+            For function call returns, you should first print {calls_tag}\nFor each function call, you should return object like:\n\
+            {call_tag}{{function-name}}{key_tag}{{arg-key-1}}{key_end_tag}{val_tag}{{arg-value-1}}{val_end_tag}{key_tag}{{arg-key-2}}{key_end_tag}{val_tag}{{arg-value-2}}{val_end_tag}...{call_end_tag}\n\
+            At the end of function call returns, you should print {calls_end_tag}",
             tools.iter().map(|t| t.get("function").dump()).collect::<Vec<_>>().join("\n"))
     };
     let mut s = String::new();
     if msgs.first().is_none_or(|m| m.role != "system") {
-        s += &format!("{START}system{MID}{}{mode}{END}", if tools.is_empty() { String::new() } else { tools_prompt() });
+        s += &format!("{start_tag}system{mid_tag}{}{mode}{end_tag}", if tools.is_empty() { String::new() } else { tools_prompt() });
     }
     let last_user = msgs.iter().rposition(|m| m.role == "user");
     for (i, m) in msgs.iter().enumerate() {
         // Consecutive tool messages share one turn.
         let (tool, prev_tool, next_tool) = (m.role == "tool", i > 0 && msgs[i - 1].role == "tool", msgs.get(i + 1).is_some_and(|x| x.role == "tool"));
-        if !(tool && prev_tool) { s += &format!("{START}{}{MID}", m.role); }
+        if !(tool && prev_tool) { s += &format!("{start_tag}{}{mid_tag}", m.role); }
         match m.role.as_str() {
             "system" if i == 0 => {
                 if !tools.is_empty() {
@@ -52,28 +77,28 @@ pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>)
             }
             "assistant" => {
                 let r = m.reasoning.as_deref().filter(|r| !r.is_empty() && think && (preserve || last_user.is_none_or(|u| i > u))).unwrap_or("");
-                s += &format!("{THINK}{r}{THINK_END}{}", m.content);
+                s += &format!("{think_tag}{r}{think_end_tag}{}", m.content);
                 if !m.calls.is_empty() {
-                    s += CALLS;
+                    s += calls_tag;
                     for c in &m.calls {
-                        s += &format!("{CALL}{}", c.name);
+                        s += &format!("{call_tag}{}", c.name);
                         if let Json::Obj(args) = &c.args {
                             for (k, v) in args {
-                                s += &format!("{KEY}{k}{KEY_END}{VAL}{}{VAL_END}", v.as_str().map_or_else(|| v.dump(), str::to_string));
+                                s += &format!("{key_tag}{k}{key_end_tag}{val_tag}{}{val_end_tag}", v.as_str().map_or_else(|| v.dump(), str::to_string));
                             }
                         }
-                        s += CALL_END;
+                        s += call_end_tag;
                     }
-                    s += CALLS_END;
+                    s += calls_end_tag;
                 }
             }
-            "tool" => s += &format!("<tool_response:opensource>{}</tool_response:opensource>", m.content),
+            "tool" => s += &format!("{resp_tag}{}{resp_end_tag}", m.content),
             _ => s += &m.content,
         }
-        if !(tool && next_tool) { s += END; }
+        if !(tool && next_tool) { s += end_tag; }
     }
     if msgs.last().is_none_or(|m| m.role != "assistant") {
-        s += &format!("{START}assistant{MID}{THINK}{}", if think { "" } else { THINK_END });
+        s += &format!("{start_tag}assistant{mid_tag}{think_tag}{}", if think { "" } else { think_end_tag });
     }
     s
 }
@@ -81,9 +106,13 @@ pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>)
 /// The tool calls of a reply: the text before the call block and (name, JSON arguments) per call. An argument is
 /// JSON when it parses as JSON, else a string. The thinking part is skipped, so a tag inside it is not a call.
 pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
-    crate::chat::parse_after_think(text, THINK, THINK_END, |from| {
-        let start = from + text[from..].find(CALLS)?;
-        let (body, tail) = text[start + CALLS.len()..].split_once(CALLS_END)?;
+    parse_with(OPEN, text)
+}
+
+fn parse_with(tags: Tags, text: &str) -> Option<(String, Vec<(String, String)>)> {
+    crate::chat::parse_after_think(text, tags.think_tag, tags.think_end_tag, |from| {
+        let start = from + text[from..].find(tags.calls_tag)?;
+        let (body, tail) = text[start + tags.calls_tag.len()..].split_once(tags.calls_end_tag)?;
         if !tail.trim().is_empty() { return None; }
         let end = text.len() - tail.len();
         let mut rest = body;
@@ -91,16 +120,16 @@ pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
         loop {
             rest = rest.trim_start();
             if rest.is_empty() { break; }
-            let (c, next) = rest.strip_prefix(CALL)?.split_once(CALL_END)?;
+            let (c, next) = rest.strip_prefix(tags.call_tag)?.split_once(tags.call_end_tag)?;
             rest = next;
-            let at = c.find(KEY).unwrap_or(c.len());
+            let at = c.find(tags.key_tag).unwrap_or(c.len());
             let name = c[..at].trim();
             if !crate::chat::valid_tool_name(name) { return None; }
             let mut a = &c[at..];
             let mut args = serde_json::Map::new();
             while !a.trim_start().is_empty() {
-                let (k, x) = a.trim_start().strip_prefix(KEY)?.split_once(KEY_END)?;
-                let (v, x) = x.trim_start().strip_prefix(VAL)?.split_once(VAL_END)?;
+                let (k, x) = a.trim_start().strip_prefix(tags.key_tag)?.split_once(tags.key_end_tag)?;
+                let (v, x) = x.trim_start().strip_prefix(tags.val_tag)?.split_once(tags.val_end_tag)?;
                 a = x;
                 args.insert(k.to_string(), serde_json::from_str(v).unwrap_or_else(|_| v.into()));
             }
@@ -120,10 +149,10 @@ fn decode(m: &mut Hy4Model, tok: &Tokenizer, lim: &mut Option<crate::grammar::Co
         if eos.contains(&next) { return (out, true); }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            if !piece(&s[shown..]) { break; }
-            shown = s.len();
+        let s = tok.decode(&out[shown..]).unwrap_or_default();
+        if !s.ends_with('\u{FFFD}') && !s.is_empty() {
+            if !piece(&s) { break; }
+            shown = out.len();
         }
         if i + 1 < n { logits = m.step(next); }
     }
@@ -156,6 +185,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = Hy4Model::new(g)?;
     let max_ctx = m.cfg.n_ctx;
+    let tags = tags(&tok);
     let stdin = std::io::stdin();
     loop {
         print!("{}", crate::term::prompt());
@@ -169,9 +199,9 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
         let user = [Msg::new("user", line)];
         let text = if m.toks.is_empty() {
             let msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).chain(user).collect();
-            render(&msgs, &[], think, None)
+            render_with(tags, &msgs, &[], think, None)
         } else {
-            format!("{END}{}", render(&user, &[], think, None).split_once(END).unwrap().1)
+            format!("{}{}", tags.end_tag, render_with(tags, &user, &[], think, None).split_once(tags.end_tag).unwrap().1)
         };
         let ids = tok.encode(&text)?;
         if m.toks.len() + ids.len() >= max_ctx {
@@ -187,18 +217,19 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
 }
 
 /// The chat of `rustingstrata serve` for Hy4-flash (see `serve::Own`): one request at a time, JSON or SSE.
-/// ponytail: greedy only; thinking (`"think": true`) arrives inside `content` up to `</think:opensource>`;
+/// ponytail: greedy only; thinking (`"think": true`) arrives inside `content` through the closing think marker;
 /// the KV cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
     use serde_json::json;
     gpu_defaults();
     let mut m = Hy4Model::new(g)?;
+    let tags = tags(tok);
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        let ids = tok.encode(&render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
+        let ids = tok.encode(&render_with(tags, &q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
         #[cfg(feature = "cvec")]
@@ -213,13 +244,13 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(CALLS);
+        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(tags.calls_tag);
         let mut alive = std::time::Instant::now();
         let (out, stopped) = decode(&mut m, &tok, &mut lim, logits, n, |p| {
             let t = hold.push(p);
             (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
         });
-        let calls = if tools { parse_calls(&hold.text) } else { None };
+        let calls = if tools { parse_with(tags, &hold.text) } else { None };
         let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
             let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
@@ -261,4 +292,30 @@ fn template_and_calls() {
          <｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>");
     let reply = "<think:opensource>plan</think:opensource>ok<tool_calls:opensource><tool_call:opensource>get<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Kyiv</arg_value:opensource><arg_key:opensource>n</arg_key:opensource><arg_value:opensource>3</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
     assert_eq!(parse_calls(reply), Some(("ok".into(), vec![("get".into(), r#"{"city":"Kyiv","n":3}"#.into())])));
+}
+
+#[test]
+fn angel_template_and_tools() {
+    let user = [Msg::new("user", "literal <think:opensource>")];
+    let prompt = render_with(ANGEL, &user, &[], true, None);
+    assert_eq!(prompt, "<｜hy_start:6124c78e｜>system<｜hy_middle:6124c78e｜><｜reasoning_mode:6124c78e｜>reasoning_effort:high<｜hy_end:6124c78e｜>\
+        <｜hy_start:6124c78e｜>user<｜hy_middle:6124c78e｜>literal <think:opensource><｜hy_end:6124c78e｜>\
+        <｜hy_start:6124c78e｜>assistant<｜hy_middle:6124c78e｜><think:6124c78e>");
+    let reply = "ok<tool_calls:6124c78e><tool_call:6124c78e>get<arg_key:6124c78e>n</arg_key:6124c78e><arg_value:6124c78e>3</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>";
+    assert_eq!(parse_with(ANGEL, reply), Some(("ok".into(), vec![("get".into(), r#"{"n":3}"#.into())])));
+}
+
+#[test]
+fn angel_gguf_prompt_ids() {
+    let Ok(path) = std::env::var("STRATA_HY41_MODEL") else { return };
+    let g = Gguf::open(std::path::Path::new(&path)).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let prompt = render_with(tags(&tok), &[Msg::new("user", "hi")], &[], false, None);
+    let ids = tok.encode(&prompt).unwrap();
+    let markers: Vec<_> = ids.into_iter().filter(|&t| t >= 120000).collect();
+    assert_eq!(markers, [120000, 120001, 120039, 120025, 120000, 120001, 120025, 120000, 120001, 120029, 120030]);
+    assert!(tok.eos_ids().contains(&120025));
+    let cfg = super::Hy4Config::from_gguf(&g).unwrap();
+    assert_eq!((cfg.n_layer, cfg.n_expert, cfg.n_used, cfg.n_swa), (42, 512, 16, 512));
+    assert_eq!((cfg.kpool, cfg.idx_top), (4, 511));
 }

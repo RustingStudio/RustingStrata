@@ -10023,3 +10023,42 @@ extern "C" __global__ void nemo_gdp_norm(float* o, const float* norm, int h, int
     if (j < dv) o[at] = res * (1.0f / sqrtf(ms + eps)) * norm[hd * dv + j];
 }
 #endif
+
+// Hy4 compressed attention. idx[t]..idx[t+1] names the selected key rows,
+// including the open group. The sink contributes only to the denominator.
+extern "C" __global__ void hy4_attn(const float* qn, const float* q, const float* kv,
+                                    const float* sink, const unsigned* idx, float* out) {
+    __shared__ float score[2048];
+    int h = blockIdx.x, t = blockIdx.y, i = t * gridDim.x + h;
+    int a = idx[t], n = idx[t + 1] - a, tid = threadIdx.x, lane = tid & 31;
+    float query[18];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) query[j] = qn[i * 512 + j * 32 + lane];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) query[j + 16] = q[i * 256 + 192 + j * 32 + lane];
+    float mx = sink[h];
+    for (int j = tid / 32; j < n; j += 8) {
+        unsigned row = idx[a + j] * 576;
+        float d = 0;
+        #pragma unroll
+        for (int k = 0; k < 18; ++k) d += query[k] * kv[row + k * 32 + lane];
+        d = warp_sum(d) * 0.0625f;
+        if (lane == 0) score[j] = d;
+        mx = fmaxf(mx, d);
+    }
+    mx = block_max(mx);
+    float z = tid == 0 ? expf(sink[h] - mx) : 0;
+    for (int j = tid; j < n; j += 256) {
+        score[j] = expf(score[j] - mx);
+        z += score[j];
+    }
+    z = block_sum(z);
+    float x = 0, y = 0;
+    for (int j = 0; j < n; ++j) {
+        unsigned row = idx[a + j] * 576 + tid;
+        x += score[j] * kv[row];
+        y += score[j] * kv[row + 256];
+    }
+    out[i * 512 + tid] = x / z;
+    out[i * 512 + tid + 256] = y / z;
+}
