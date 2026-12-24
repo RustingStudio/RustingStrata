@@ -1081,6 +1081,14 @@ pub(crate) mod dev {
             Some(id)
         }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
+        /// Packed device tensor id of a matrix resident on the first GPU (never staged or on another GPU).
+        pub(crate) fn local_id(&self, m: &Mat) -> Option<u32> {
+            let id = m.gpu?;
+            if id == STAGED || gpu_of(id) != 0 || m.host_only() { None } else { Some(id) }
+        }
+        /// First GPU's backend handle: for model forward passes that record their own dispatches while holding the `Dev` lock.
+        pub(crate) fn backend0(&self) -> &dyn Backend { self.parts[0].be.as_ref() }
+        pub(crate) fn backend_count(&self) -> usize { self.parts.len() }
         /// Free the least recently used expert slots of GPU `d` until `bytes` are freed or none is left, for state
         /// that is allocated after the cache filled. The budget falls by the same amount, so the cache does not take
         /// the room back. Returns the bytes freed.
@@ -2815,6 +2823,8 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
         crate::gigachat4::ARCH => (0, 0, 0),
         // 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens.
         crate::raon::ARCH => (100 * MIB, 116 * KIB, 0),
+        // Muse GPU K/V (global layers linear up to min(ctx, 131072) rows, SWA rings fixed) and activation buffers.
+        crate::muse_glimmer::ARCH => (13 * ctx.clamp(4096, 131072) * 1024 + 780 * MIB, 0, 0),
         // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
         _ => (0, 0, 0),
     };

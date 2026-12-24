@@ -492,6 +492,10 @@ pub trait Backend: Send {
     }
     /// `rope_neox` of pairs `lo..hi` only.
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()>;
+    /// Adjacent-pair (interleaved) RoPE over `rows` rows of `heads` heads of width `hd`; row r is at position `step[0] + r / heads`.
+    fn rope_adjacent(&self, _x: u64, _step: u64, _rows: usize, _heads: usize, _hd: usize, _base: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: adjacent-pair rope not implemented", self.name())
+    }
     /// One position per axis, stored as four [position, _] pairs.
     fn rope_mrope(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
         self.rope_interleaved(x, stride, heads, per, n_rot, pos, base, sections, [true; 4])
