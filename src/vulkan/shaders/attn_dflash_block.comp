@@ -1,0 +1,73 @@
+#version 460
+layout(local_size_x = 64) in;
+#include "common.glsl"
+// DFlash block attention: query t at position start+t attends context keys [lo, start) (causal window `win`)
+// plus ALL b_len noise-block keys non-causally. Context cache is f16 U16 rows of kvw elements per position
+// starting at position 0. Noise block K/V are f32 rows of nkv*hd. One workgroup per (t, head).
+layout(push_constant) uniform P {
+    F32 q; F32 ks; F32 vs; F32 dst; F32 ws; U16 kc; U16 vc;
+    uint b_len; uint nh; uint nkv; uint hd; uint start; uint kvw; uint win; uint stride_ws; float scale;
+} p;
+
+shared float red[64];
+
+float score(uint qbase, uint idx, uint kh, uint lo, uint n_ctx) {
+    float s = 0.0;
+    if (idx < n_ctx) {
+        uint off = (lo + idx) * p.kvw + kh * p.hd;
+        for (uint w = 0; w < p.hd; w++) s += p.q.v[qbase + w] * float(uint16BitsToHalf(p.kc.v[off + w]));
+    } else {
+        uint off = ((idx - n_ctx) * p.nkv + kh) * p.hd;
+        for (uint w = 0; w < p.hd; w++) s += p.q.v[qbase + w] * p.ks.v[off + w];
+    }
+    return s * p.scale;
+}
+
+void main() {
+    uint g = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint t = g / p.nh, qh = g % p.nh, gqa = p.nh / p.nkv, kh = qh / gqa;
+    uint qbase = (t * p.nh + qh) * p.hd;
+    uint lo = min(p.start, p.win > 0u ? ((p.start + t + 1u) > p.win ? (p.start + t + 1u - p.win) : 0u) : 0u);
+    uint n_ctx = p.start > lo ? p.start - lo : 0u;
+    uint n_all = n_ctx + p.b_len;
+
+    float mx = -1e30f;
+    for (uint i = tid; i < n_all; i += 64u) mx = max(mx, score(qbase, i, kh, lo, n_ctx));
+    red[tid] = mx;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+        barrier();
+    }
+    mx = red[0];
+    barrier();
+
+    uint wbase = g * p.stride_ws;
+    float sum = 0.0;
+    for (uint i = tid; i < n_all; i += 64u) {
+        float e = exp(score(qbase, i, kh, lo, n_ctx) - mx);
+        p.ws.v[wbase + i] = e;
+        sum += e;
+    }
+    red[tid] = sum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] = red[tid] + red[tid + s];
+        barrier();
+    }
+    float inv = 1.0 / red[0];
+    barrier();
+
+    for (uint j = tid; j < p.hd; j += 64u) {
+        float acc = 0.0;
+        for (uint i = 0; i < n_ctx; i++) {
+            uint off = (lo + i) * p.kvw + kh * p.hd + j;
+            acc += p.ws.v[wbase + i] * float(uint16BitsToHalf(p.vc.v[off]));
+        }
+        for (uint b = 0; b < p.b_len; b++) {
+            uint off = (b * p.nkv + kh) * p.hd + j;
+            acc += p.ws.v[wbase + n_ctx + b] * p.vs.v[off];
+        }
+        p.dst.v[qbase + j] = acc * inv;
+    }
+}

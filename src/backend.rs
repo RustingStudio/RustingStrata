@@ -492,6 +492,10 @@ pub trait Backend: Send {
     }
     /// `rope_neox` of pairs `lo..hi` only.
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()>;
+    /// Adjacent-pair (interleaved) RoPE over `rows` rows of `heads` heads of width `hd`; row r is at position `step[0] + r / heads`.
+    fn rope_adjacent(&self, _x: u64, _step: u64, _rows: usize, _heads: usize, _hd: usize, _base: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: adjacent-pair rope not implemented", self.name())
+    }
     /// One position per axis, stored as four [position, _] pairs.
     fn rope_mrope(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
         self.rope_interleaved(x, stride, heads, per, n_rot, pos, base, sections, [true; 4])
@@ -823,6 +827,11 @@ pub trait Backend: Send {
     }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
+    /// DFlash noise-block attention: context f16 K/V (`kc`/`vc`, rows of `kvw` elements) plus noise block K/V (`ks`/`vs`, f32).
+    /// Queries attend non-causally to all `b_len` block tokens and causally to context keys in the `win` window (`win == 0`: all).
+    fn attn_dflash_block(&self, _q: u64, _kc: u64, _vc: u64, _ks: u64, _vs: u64, _out: u64, _b_len: usize, _nh: usize, _nkv: usize, _hd: usize, _start: usize, _kvw: usize, _win: usize, _ws: u64, _stride_ws: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("attn_dflash_block not implemented")
+    }
     /// `qg` 0: no output gate.
     fn attn_prefill(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, 0, 0, 0, 0)

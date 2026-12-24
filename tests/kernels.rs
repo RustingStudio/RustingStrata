@@ -3617,6 +3617,103 @@ fn mxfp4_scale_exponents_match_cpu() {
     }
 }
 
+#[test]
+fn rope_adjacent_and_sigmoid_mul_match_cpu_reference() {
+    for (bk, gpu) in common::backends() {
+        if bk != "vulkan" { continue; }
+        let (rows, heads, hd) = (6usize, 4usize, 16usize);
+        let base = 1_000_000.0f32;
+        let step0 = 37usize;
+        let x = xs(rows * heads * hd);
+        let orig = x.clone();
+        let dx = up(&*gpu, &x);
+        let step: Vec<i32> = vec![step0 as i32];
+        let dstep = up(&*gpu, &step);
+        gpu.rope_adjacent(dx.addr(), dstep.addr(), rows, heads, hd, base).unwrap();
+        let got = down::<f32>(&*gpu, &dx);
+        let mut want = orig.clone();
+        for r in 0..rows {
+            let pos = (step0 + r / heads) as f32;
+            for i in 0..hd / 2 {
+                let theta = pos * base.powf(-2.0 * i as f32 / hd as f32);
+                let (sn, cs) = theta.sin_cos();
+                let o = r * hd + 2 * i;
+                want[o] = orig[o] * cs - orig[o + 1] * sn;
+                want[o + 1] = orig[o] * sn + orig[o + 1] * cs;
+            }
+        }
+        assert!(rel_l2(&got, &want) < 1e-5, "rope_adjacent rel_l2 {}", rel_l2(&got, &want));
+        let x2 = xs(1025);
+        let gate = xs(1513);
+        let n = 513;
+        let dx2 = up(&*gpu, &x2[..n]);
+        let dg = up(&*gpu, &gate);
+        gpu.sigmoid_mul(dx2.addr(), dg.addr(), n).unwrap();
+        let got2 = down::<f32>(&*gpu, &dx2);
+        let want2: Vec<f32> = x2[..n].iter().zip(gate.iter()).map(|(v, g)| v * (1.0 / (1.0 + (-g).exp()))).collect();
+        assert!(rel_l2(&got2, &want2) < 1e-5, "sigmoid_mul rel_l2 {}", rel_l2(&got2, &want2));
+    }
+}
+
+#[test]
+fn attn_dflash_block_matches_cpu_reference() {
+    for (bk, gpu) in common::backends() {
+        if bk != "vulkan" { continue; }
+        let (nh, nkv, hd, kvw, win, b_len, start) = (8usize, 2usize, 64usize, 128usize, 16usize, 5usize, 29usize);
+        let stride_ws = start + b_len + 8;
+        let kc_f: Vec<f32> = xs(start * kvw).iter().map(|v| v * 0.5).collect();
+        let vc_f: Vec<f32> = xs(start * kvw + 7).iter().map(|v| v * 0.5).collect();
+        let kc_u: Vec<u16> = kc_f.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let vc_u: Vec<u16> = vc_f.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let q = xs(b_len * nh * hd);
+        let ks = xs(b_len * kvw);
+        let vs = xs(b_len * kvw + 3);
+        let dq = up(&*gpu, &q);
+        let dkc = up(&*gpu, &kc_u);
+        let dvc = up(&*gpu, &vc_u);
+        let dks = up(&*gpu, &ks);
+        let dvs = up(&*gpu, &vs);
+        let dout = gpu.zeros::<f32>(b_len * nh * hd).unwrap();
+        let dws = gpu.zeros::<f32>(b_len * nh * stride_ws).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        gpu.attn_dflash_block(dq.addr(), dkc.addr(), dvc.addr(), dks.addr(), dvs.addr(), dout.addr(),
+            b_len, nh, nkv, hd, start, kvw, win, dws.addr(), stride_ws, scale).unwrap();
+        let got = down::<f32>(&*gpu, &dout);
+        let kc_h: Vec<f32> = kc_u.iter().map(|b| half::f16::from_bits(*b).to_f32()).collect();
+        let vc_h: Vec<f32> = vc_u.iter().map(|b| half::f16::from_bits(*b).to_f32()).collect();
+        let mut want = vec![0f32; b_len * nh * hd];
+        for t in 0..b_len {
+            let pos = start + t;
+            let lo = if win > 0 { (pos + 1).saturating_sub(win).min(start) } else { 0 };
+            let n_ctx = start - lo;
+            let n_all = n_ctx + b_len;
+            for qh in 0..nh {
+                let kh = qh / (nh / nkv);
+                let qb = (t * nh + qh) * hd;
+                let scores: Vec<f32> = (0..n_all).map(|i| {
+                    if i < n_ctx {
+                        let ko = (lo + i) * kvw + kh * hd;
+                        (0..hd).map(|w| q[qb + w] * kc_h[ko + w]).sum::<f32>() * scale
+                    } else {
+                        let ko = (i - n_ctx) * kvw + kh * hd;
+                        (0..hd).map(|w| q[qb + w] * ks[ko + w]).sum::<f32>() * scale
+                    }
+                }).collect();
+                let mx = scores.iter().fold(f32::MIN, |a, b| a.max(*b));
+                let ex: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = ex.iter().sum();
+                for w in 0..hd {
+                    let mut acc = 0.0;
+                    for i in 0..n_ctx { acc += ex[i] * vc_h[(lo + i) * kvw + kh * hd + w]; }
+                    for b in 0..b_len { acc += ex[n_ctx + b] * vs[b * kvw + kh * hd + w]; }
+                    want[qb + w] = acc / sum;
+                }
+            }
+        }
+        assert!(rel_l2(&got, &want) < 2e-3, "attn_dflash_block rel_l2 {} (win={win})", rel_l2(&got, &want));
+    }
+}
+
 #[cfg(feature = "cvec")]
 #[test]
 fn cvec_apply_matches_cpu_reference() {

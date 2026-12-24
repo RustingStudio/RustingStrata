@@ -176,7 +176,11 @@ pub struct MuseModel<'a> {
     pub toks: Vec<u32>,
     capture_layers: Vec<usize>,
     pending_feats: Vec<Vec<f32>>,
+    gpu_kv: Option<gpu_kv::MuseGpu>,
 }
+
+#[path = "gpu_kv.rs"]
+pub(crate) mod gpu_kv;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Want { None, Last, All }
@@ -232,7 +236,7 @@ impl<'a> MuseModel<'a> {
             });
         }
         let n = cfg.n_layer;
-        Ok(Self {
+        let mut model = Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
@@ -243,8 +247,11 @@ impl<'a> MuseModel<'a> {
             toks: Vec::new(),
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
+            gpu_kv: None,
             cfg,
-        })
+        };
+        model.gpu_kv = gpu_kv::open_for_model(&model);
+        Ok(model)
     }
 
     pub fn set_capture_layers(&mut self, layers: Vec<usize>) {
@@ -261,6 +268,7 @@ impl<'a> MuseModel<'a> {
 
     /// Target lm_head rows without the logit scale / softcap (DFlash selector input).
     pub fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> { matvec_rows(&self.out_w, xs) }
+    pub(crate) fn lm_head_mat(&self) -> &Mat<'_> { &self.out_w }
 
     pub fn reset(&mut self) {
         for k in &mut self.k_cache { k.clear(); }
@@ -268,6 +276,29 @@ impl<'a> MuseModel<'a> {
         self.cache_base.fill(0);
         self.toks.clear();
         self.pending_feats.clear();
+    }
+
+    /// Keep only the first `keep` committed tokens, discarding any generated or diverged suffix from K/V state.
+    /// GPU K/V rows below `p0` are overwritten in place on the next forward, so only CPU caches need truncating.
+    pub fn truncate_to(&mut self, keep: usize) {
+        if keep >= self.toks.len() { return; }
+        let pending_start = self.toks.len().saturating_sub(self.pending_feats.len());
+        self.toks.truncate(keep);
+        if !self.capture_layers.is_empty() { self.pending_feats.truncate(keep.saturating_sub(pending_start)); }
+        if self.gpu_kv.is_some() { return; }
+        let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+        for il in 0..self.cfg.n_layer {
+            let base = self.cache_base[il];
+            if keep <= base {
+                self.k_cache[il].clear();
+                self.v_cache[il].clear();
+                self.cache_base[il] = keep;
+            } else {
+                let rows = keep - base;
+                self.k_cache[il].truncate(rows * kvw);
+                self.v_cache[il].truncate(rows * kvw);
+            }
+        }
     }
 
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
@@ -339,14 +370,61 @@ impl<'a> MuseModel<'a> {
     fn forward_seq(&mut self, seq: &[(u32, Option<&[f32]>)], want: Want) -> Vec<Vec<f32>> {
         let nt = seq.len();
         if nt == 0 { return Vec::new(); }
-        let cfg = &self.cfg;
-        let n = cfg.n_embd;
         let verify = want == Want::All;
-        let eps = cfg.eps;
-        let post_eps = cfg.post_eps;
         let p0 = self.toks.len();
         for (id, _) in seq { self.toks.push(*id); }
         let capture = !self.capture_layers.is_empty();
+        if self.gpu_kv.is_some() {
+            let all_logits = want == Want::All;
+            let want_last = want == Want::Last;
+            let mut gpu = self.gpu_kv.take().unwrap();
+            let out = crate::deepseek::mat::dev::get().and_then(|d| {
+                let guard = d.lock().unwrap();
+                let be = guard.backend0();
+                // Branch rewind into compacted SWA territory: rebuild SWA rows from the shared prefix on GPU
+                // rather than dropping GPU K/V permanently and running the rest of a long prompt on CPU.
+                if p0 > 0 && p0 < gpu.swa_base() {
+                    gpu.reset_window();
+                    let mut off = 0usize;
+                    let prefix: Vec<u32> = self.toks[..p0].to_vec();
+                    while off < p0 {
+                        let end = (off + 512).min(p0);
+                        let chunk: Vec<(u32, Option<&[f32]>)> = prefix[off..end].iter().map(|&t| (t, None)).collect();
+                        if gpu.forward(be, &guard, self, &chunk, off, false, false).is_none() { return None; }
+                        off = end;
+                    }
+                }
+                gpu.forward(be, &guard, self, seq, p0, want_last, all_logits)
+            });
+            self.gpu_kv = Some(gpu);
+            if let Some((logits, captured)) = out { if !captured.is_empty() { self.pending_feats.extend(captured); } return logits; }
+            // GPU KV did not run: CPU K/V never saw earlier tokens, so running CPU attention on an
+            // empty cache would read out of bounds. Replay prior tokens on CPU once to populate it.
+            eprintln!("[muse] GPU KV forward unavailable at p0={p0} (nt={nt}); rebuilding CPU KV cache");
+            self.gpu_kv = None;
+            if p0 > 0 {
+                // Reset CPU KV AND self.toks together so trim_cache's self.toks.len() invariant holds.
+                let all_toks: Vec<u32> = self.toks.clone();
+                let pf_len = self.pending_feats.len();
+                for k in &mut self.k_cache { k.clear(); }
+                for v in &mut self.v_cache { v.clear(); }
+                self.cache_base.fill(0);
+                self.pending_feats.clear();
+                self.toks.clear();
+                let c: usize = std::env::var("STRATA_MUSE_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
+                for chunk in all_toks[..p0].chunks(c) {
+                    let hv: Vec<(u32, Option<&[f32]>)> = chunk.iter().map(|&t| (t, None)).collect();
+                    self.forward_seq(&hv, Want::None);
+                }
+                self.pending_feats.truncate(pf_len);
+                // forward_seq above extended self.toks by p0; extend by the new seq's ids so toks and k_cache agree.
+                for (id, _) in seq { self.toks.push(*id); }
+            }
+        }
+        let cfg = &self.cfg;
+        let n = cfg.n_embd;
+        let eps = cfg.eps;
+        let post_eps = cfg.post_eps;
         if capture { self.pending_feats.reserve(nt); }
         let mut chunk_feats: Vec<Vec<f32>> = if capture {
             (0..nt).map(|_| Vec::with_capacity(self.capture_layers.len() * n)).collect()
@@ -441,6 +519,7 @@ impl<'a> MuseModel<'a> {
     }
 
     fn trim_cache(&mut self) {
+        if self.gpu_kv.is_some() { return; }
         // Sliding-window layers only ever read the last `window` rows: trim in slack chunks so a
         // long context does not keep their whole K/V history (the global layers still need it).
         let cfg = &self.cfg;
@@ -515,6 +594,7 @@ impl<'a> MuseModel<'a> {
             if !self.capture_layers.is_empty() { self.pending_feats.truncate(pf0 + next_idx + 1); }
             let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
             for il in 0..self.cfg.n_layer {
+                if self.gpu_kv.is_some() { break; }
                 let base = self.cache_base[il];
                 if keep_len <= base {
                     self.k_cache[il].clear();
@@ -550,6 +630,36 @@ fn greedy_accepted_prefix(draft: &[u32], logits: &mut [Vec<f32>], eos: &[u32]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_groups_match_per_matrix_rows() {
+        let cols = 64usize;
+        let rows_set = [16usize, 32, 8, 24];
+        let mats: Vec<Vec<u8>> = rows_set.iter().enumerate().map(|(k, &r)| {
+            let mut b = Vec::with_capacity(r * cols * 4);
+            for idx in 0..r * cols {
+                let v = ((idx * 31 + k * 17 + r * 7) % 101) as f32 / 101.0 - 0.5;
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        }).collect();
+        let mat_refs: Vec<Mat> = mats.iter().zip(&rows_set).map(|(b, &r)| Mat {
+            data: b, ty: crate::quant::GgmlType::F32, rows: r, cols, cpu: false, gpu: None, scale: 1.0,
+        }).collect();
+        let arr: [Mat; 4] = [mat_refs[0], mat_refs[1], mat_refs[2], mat_refs[3]];
+        for nt in [1usize, 3, 7] {
+            let x: Vec<f32> = (0..nt * cols).map(|i| ((i * 13 + 5) % 43) as f32 / 43.0).collect();
+            let refs: Vec<&[f32]> = x.chunks_exact(cols).collect();
+            for verify in [false, true] {
+                let got = project(arr, &x, nt, verify);
+                for (i, &m) in arr.iter().enumerate() {
+                    let expected = matvec_rows(&m, &refs);
+                    assert_eq!(got[i].len(), nt * rows_set[i]);
+                    assert_eq!(got[i], expected, "nt={nt} verify={verify} matrix {i}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn trailing_unit_dims_match_but_real_mismatches_fail() {
@@ -595,6 +705,7 @@ mod tests {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
             k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
             cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![],
+            gpu_kv: None,
         };
         let (accepted, _) = m.verify_greedy(0, &[1; 15], &[]);
         assert!(accepted.is_empty());
@@ -632,5 +743,36 @@ mod tests {
         assert_eq!((acc, idx), (vec![1], 1));
         let (acc, idx) = greedy_accepted_prefix(&draft, &mut [one_hot(1), one_hot(2), one_hot(3), one_hot(5)], &[7]);
         assert_eq!((acc, idx), (vec![1, 2, 3], 3));
+    }
+
+
+    #[test]
+    fn truncate_to_keeps_pending_features_aligned_to_kept_tokens() {
+        let cfg = MuseConfig {
+            n_layer: 1, n_ctx: 512, n_ctx_train: 512, n_embd: 4, n_ff: 4, n_head: 1, n_head_kv: 1,
+            head_dim: 4, n_vocab: 4, eps: 1e-5, post_eps: 1e-8, rope_base: 10000.0, window: 8,
+            swa: vec![true], rope: vec![true], softcap: 0.0, logit_scale: 1.0, n_expert: 0,
+        };
+        let mat = || Mat { data: &[0u8; 64], ty: crate::quant::GgmlType::F32, rows: 4, cols: 4,
+                           cpu: true, gpu: None, scale: 1.0 };
+        let norm = || vec![1.0; 4];
+        let layer = Layer {
+            attn_norm: norm(), wq: mat(), wk: mat(), wv: mat(), wgate: mat(), wo: mat(), q_norm: norm(),
+            k_norm: norm(), post_attn_norm: norm(), ffn_norm: norm(), ffn_gate: mat(), ffn_up: mat(),
+            ffn_down: mat(), post_ffw_norm: norm(),
+        };
+        let mut m = MuseModel {
+            cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
+            k_cache: vec![vec![0.0; 400]], v_cache: vec![vec![0.0; 400]],
+            cache_base: vec![0], toks: vec![0; 50], capture_layers: vec![0],
+            pending_feats: (0..10).map(|i| vec![i as f32]).collect(), gpu_kv: None,
+        };
+        // pending_feats holds tokens 40..50; keeping 45 keeps tokens 40..45 (5 entries), dropping 45..50.
+        m.truncate_to(45);
+        assert_eq!(m.toks.len(), 45);
+        assert_eq!(m.pending_feats, (0..5).map(|i| vec![i as f32]).collect::<Vec<_>>());
+        m.truncate_to(38);
+        assert!(m.pending_feats.is_empty());
+        assert_eq!(m.toks.len(), 38);
     }
 }

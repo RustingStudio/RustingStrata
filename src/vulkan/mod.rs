@@ -94,6 +94,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("qsa_select", include_bytes!("spv/qsa_select.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox.spv")),
+    ("rope_adjacent", include_bytes!("spv/rope_adjacent.spv")),
+    ("attn_dflash_block", include_bytes!("spv/attn_dflash_block.spv")),
+    ("sigmoid_mul", include_bytes!("spv/sigmoid_mul.spv")),
     ("router_topk", include_bytes!("spv/router_topk.spv")),
     ("ssm_gates", include_bytes!("spv/ssm_gates.spv")),
     ("situ", include_bytes!("spv/situ.spv")),
@@ -1924,6 +1927,14 @@ impl Backend for Vk {
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &pos, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &0u32, &((n_rot / 2) as u32), &t, &y, &z, &period, &mask])
     }
+    fn attn_dflash_block(&self, q: u64, kc: u64, vc: u64, ks: u64, vs: u64, out: u64, b_len: usize, nh: usize, nkv: usize, hd: usize, start: usize, kvw: usize, win: usize, ws: u64, stride_ws: usize, scale: f32) -> anyhow::Result<()> {
+        self.run("attn_dflash_block", &[], [b_len * nh, 1, 1], &[&q, &ks, &vs, &out, &ws, &kc, &vc, &(b_len as u32), &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(kvw as u32), &(win as u32), &(stride_ws as u32), &scale])
+    }
+    fn rope_adjacent(&self, x: u64, step: u64, rows: usize, heads: usize, hd: usize, base: f32) -> anyhow::Result<()> {
+        let ts = (base as f64).powf(-2.0 / hd as f64);
+        self.run("rope_adjacent", &[], [rows, 1, 1], &[&x, &step, &Ts(ts, self.0.fp64), &(heads as u32), &(hd as u32)])
+    }
+    fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> { self.run("sigmoid_mul", &[], [n.div_ceil(256), 1, 1], &[&x, &gate, &(n as u32)]) }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
