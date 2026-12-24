@@ -627,7 +627,20 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     let prompt = toks(17000, 1);
     let margin = |m: usize| rusting_strata::deepseek::mat::dev_set_margin(&[m]);
     // Leaves `mib` MiB of the card's room as it is now.
-    let leave = |mib: usize| { margin(0); margin(rusting_strata::deepseek::mat::dev_full_margin() - (mib << 20)); };
+    // The driver counts freed memory as free only after a while: the room is measured once it stands still.
+    let leave = |mib: usize| {
+        margin(0);
+        let full = rusting_strata::deepseek::mat::dev_full_margin;
+        let (first, t0) = (full(), std::time::Instant::now());
+        let (mut room, mut since) = (first, t0);
+        while since.elapsed().as_millis() < 200 && t0.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let now = full();
+            if now != room { (room, since) = (now, std::time::Instant::now()); }
+        }
+        if room != first { eprintln!("the free VRAM moved by {} KiB in {} ms", (room as i64 - first as i64) >> 10, (since - t0).as_millis()); }
+        margin(room - (mib << 20));
+    };
     rusting_strata::deepseek::mat::dev_free();
     let g = Gguf::open(&path).unwrap();
     // One session a prompt, ended by a decode token: the card's buffers go with it.
