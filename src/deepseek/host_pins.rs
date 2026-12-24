@@ -79,7 +79,8 @@ fn ranges(tensors: &[&[u8]], per_tensor: bool) -> Vec<Range> {
 /// cannot be unmapped first.
 ///
 /// On CUDA the drop does not unregister: `Backend::unpin_host` there leaves file pages alone, and they stay registered
-/// until the last `Gpu` goes.
+/// until the last `Gpu` goes. If that changes, `PinTable::release` has to wait for every GPU, not only the first: a CUDA
+/// registration is valid on all cards, and each may still be copying from the pages.
 ///
 /// Neither `register` nor the drop may run while the caller holds the device lock (`dev::get`).
 #[derive(Default)]
