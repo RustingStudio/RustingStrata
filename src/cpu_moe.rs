@@ -2518,12 +2518,14 @@ mod avx2 {
     #[inline(always)]
     pub fn rows_x8<const V: bool>(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
         let mut tile = Vec::new();
-        rows_x8_with_tile::<V>(ty, w, rb, xq, sc, o, &mut tile)
+        rows_x8_with_tile::<V, false>(ty, w, rb, xq, sc, o, &mut tile)
     }
 
     /// Like `rows_x8`, reusing `tile` across calls to avoid per-chunk heap allocation.
+    /// When `TAILS` is true (opt-in `STRATA_KPREFILL=1`), 2- and 3-token remainders run in one pass
+    /// over `tile`; when false, preserves the original `T = 1` tail loop.
     #[inline(always)]
-    pub(super) fn rows_x8_with_tile<const V: bool>(
+    pub(super) fn rows_x8_with_tile<const V: bool, const TAILS: bool>(
         ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
     ) -> bool {
         macro_rules! go { ($repack:path, $bb:expr, $tb:expr, $kern:ident $(, $g:expr)*) => {{
@@ -2540,11 +2542,15 @@ mod avx2 {
                     for (u, v) in v.into_iter().enumerate() { put(t + u, v); }
                     t += 4;
                 }
-                match n - t {
-                    3 => for (u, v) in $kern::<3, V $(, {$g})*>(tile, [xq[t].as_ref(), xq[t + 1].as_ref(), xq[t + 2].as_ref()]).into_iter().enumerate() { put(t + u, v); },
-                    2 => for (u, v) in $kern::<2, V $(, {$g})*>(tile, [xq[t].as_ref(), xq[t + 1].as_ref()]).into_iter().enumerate() { put(t + u, v); },
-                    1 => put(t, $kern::<1, V $(, {$g})*>(tile, [xq[t].as_ref()])[0]),
-                    _ => {}
+                if TAILS {
+                    match n - t {
+                        3 => for (u, v) in $kern::<3, V $(, {$g})*>(tile, [xq[t].as_ref(), xq[t + 1].as_ref(), xq[t + 2].as_ref()]).into_iter().enumerate() { put(t + u, v); },
+                        2 => for (u, v) in $kern::<2, V $(, {$g})*>(tile, [xq[t].as_ref(), xq[t + 1].as_ref()]).into_iter().enumerate() { put(t + u, v); },
+                        1 => put(t, $kern::<1, V $(, {$g})*>(tile, [xq[t].as_ref()])[0]),
+                        _ => {}
+                    }
+                } else {
+                    for t in t..n { put(t, $kern::<1, V $(, {$g})*>(tile, [xq[t].as_ref()])[0]); }
                 }
             }
             true
@@ -2897,20 +2903,20 @@ mod avx2 {
         /// The 8-row prefill tiles with VNNI `vpdpbusd`.
         pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
             let mut tile = Vec::new();
-            rows_x8_with_tile(ty, w, rb, xq, sc, o, &mut tile)
+            rows_x8_with_tile::<false>(ty, w, rb, xq, sc, o, &mut tile)
         }
 
         /// Like `vl::rows_x8`, reusing `tile` across calls.
-        pub(in crate::cpu_moe) fn rows_x8_with_tile(
+        pub(in crate::cpu_moe) fn rows_x8_with_tile<const TAILS: bool>(
             ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
         ) -> bool {
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-            unsafe fn k(
+            unsafe fn k<const TAILS: bool>(
                 ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
             ) -> bool {
-                super::rows_x8_with_tile::<true>(ty, w, rb, xq, sc, o, tile)
+                super::rows_x8_with_tile::<true, TAILS>(ty, w, rb, xq, sc, o, tile)
             }
-            unsafe { k(ty, w, rb, xq, sc, o, tile) }
+            unsafe { k::<TAILS>(ty, w, rb, xq, sc, o, tile) }
         }
     }
 
