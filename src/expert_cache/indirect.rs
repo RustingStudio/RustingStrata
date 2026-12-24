@@ -777,6 +777,44 @@ mod tests {
     }
 
     #[test]
+    fn fit_below_rejects_indirect_cache_without_changes() {
+        let path = std::env::temp_dir().join(format!("strata-{}-indirect-fit-below.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe_sized(&path, 2, 6);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu = FaultBackend::new();
+        let mut cache = build_indirect_cache(&m, &gpu);
+        assert_eq!(cache.resident_count(), 12);
+        assert!(cache.segment_count() > 1);
+
+        let addresses = |cache: &ExpertCache| {
+            (0..cache.layers_len()).flat_map(|il| {
+                (0..cache.n_expert).map(move |e| cache.expert_mat_addrs(il, e))
+            }).collect::<Vec<_>>()
+        };
+        let before_addresses = addresses(&cache);
+        let before_bytes = cache.slot_bytes_total();
+        let before_resident = cache.resident_count();
+        // Capture device weights and metadata, along with each allocation's address and size.
+        let (before_allocations, before_calls) = {
+            let state = gpu.state.lock().unwrap();
+            (state.allocations.clone(), (state.alloc_calls, state.htod_calls, state.dtod_calls))
+        };
+
+        let err = cache.fit_below(&m, &gpu, 0).unwrap_err();
+        assert_eq!(err.to_string(), "fit_below does not support indirect expert addressing");
+        assert_eq!(addresses(&cache), before_addresses);
+        assert_eq!(cache.slot_bytes_total(), before_bytes);
+        assert_eq!(cache.resident_count(), before_resident);
+        {
+            let state = gpu.state.lock().unwrap();
+            assert!(state.allocations == before_allocations, "device allocations or contents changed");
+            assert_eq!((state.alloc_calls, state.htod_calls, state.dtod_calls), before_calls);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn indirect_multi_segment_lookup_relocation_retirement_and_fault_recovery() {
         let path = std::env::temp_dir().join(format!("strata-{}-indirect-reloc.gguf", std::process::id()));
         crate::testutil::make_qwen3moe_sized(&path, 2, 6);

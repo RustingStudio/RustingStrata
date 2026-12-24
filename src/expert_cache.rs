@@ -626,6 +626,7 @@ impl ExpertCache {
     }
 
     pub(crate) fn fit_below(&mut self, m: &Model, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
+        anyhow::ensure!(!self.indirect(), "fit_below does not support indirect expert addressing");
         anyhow::ensure!(!gpu.beside_active(), "fit_below runs outside a block that splits the queues (beside, batch, a copy block), so its copies share one");
         anyhow::ensure!(self.arena, "fit_below moves the pools of one arena, not separately allocated ones");
         if self.pools.is_empty() { return Ok((limit, false)) }
