@@ -171,7 +171,7 @@ Flags apply to `chat`, `generate`, `bench` and `serve` unless noted. A load prin
 came from:
 
 ```
-settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (default), threads 6 (default), cache-ram 4096 MB
+settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (default), threads 6 (default), cache-ram 4096 MB, ctx-checkpoints 0 (step 8192)
 ```
 
 ### Model and device
@@ -209,6 +209,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
+| `--ctx-checkpoints N`, `--checkpoint-min-step N` | 0 (off), 8192 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -649,6 +650,29 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
   With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
+
+### Context checkpoints
+
+A hybrid model (Qwen3.5, Qwen3.6, Qwen4, Qwen3-Next: DeltaNet and attention layers) keeps the text before a
+position in its recurrent state, which cannot be rewound, only restored from where it was saved. A request that
+rewrites or compacts its history so that only its first part remains therefore started over from the system prompt.
+`--ctx-checkpoints N` saves the state every `--checkpoint-min-step` tokens while a prompt is prefilled, at most N per
+slot, and such a request starts from the last checkpoint inside the part it keeps. The answer is the same as without
+checkpoints.
+
+- A checkpoint is a copy of the recurrent state in host memory, without K/V rows (they stay in the slot's cache).
+  The checkpoints have their own share of `--cache-ram`: `--ctx-checkpoints` times the size of one, at most half
+  of `--cache-ram` (the whole need when `--cache-ram` is 0); the parked conversations keep the rest, and neither
+  evicts the other. All slots together hold at most that many checkpoints; when the share is full the oldest goes,
+  the current slot's first. The load prints the split; a share too small for one checkpoint takes none.
+  `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
+- The checkpoints of a slot go with the K/V rows they name: when the slot is reset, when a parked conversation is
+  taken back, and when a K/V window starts. Those past the position a request starts from go with it.
+- Under `--parallel`, a request goes to the slot whose state it continues the furthest, a checkpoint included, so a
+  rewritten or compacted request lands on its conversation's slot. Checkpoints are taken at chunk boundaries: a
+  `--checkpoint-min-step` below `--chunk` gives one every chunk.
+- Not with `--rpc`, a K/V window, image prompts, or a model split over two devices under `--parallel 1` (that
+  pipelined prefill takes none). Not saved to disk (`--prompt-cache`, slot files) yet.
 
 ### Slot save and restore
 
