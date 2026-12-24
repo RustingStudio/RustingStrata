@@ -3690,8 +3690,10 @@ mod tests {
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 598 + extra);
-        assert_eq!(sm70.len(), 526 + extra);
+        assert_eq!(sm80.len(), 615 + extra);
+        assert_eq!(sm70.len(), 540 + extra);
+        assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
+        assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
@@ -3707,7 +3709,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 574 + extra);
+        assert_eq!(tu11x.len(), 590 + extra);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
