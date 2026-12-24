@@ -1,0 +1,78 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+layout(push_constant) uniform P {
+    F32 q; F32 r; F32 sink; F32 gate; U16 pool_k; U16 pool_v; U16 ring_k; U16 ring_v; I32 page_table;
+    F32 bias; F32 outp;
+    uint pos; uint nt; uint nh; uint nkv; uint nr; uint ext; uint page_size;
+} p;
+layout(constant_id = 1) const uint PER = 4;  // head_dim / 32
+
+// Paged causal prefill attention: the same as `ink_attn_prefill` (one warp per query token, the online softmax with
+// the virtual sink logit 0 / value 0, the rel-pos bias, the gate-sigmoid output), but the K/V rows are resolved through
+// a page table instead of a contiguous cache. Query token t sits at position pos + t and attends to keys 0 .. pos + t,
+// each row found via `page_table[key / page_size]` (>= 0 a pool slot, < 0 `-1 - ring` a ring-slot page), so the value
+// offset is `(phys * nkv + kh) * HD + col` as in the decode kernel. Supports KV_MODE 0/1/2/3 via ldkv(); the turbo
+// modes' rotation and the SWA kc_new/vc_new path are not in here yet. CUDA/HIP: ink_attn_prefill_paged.
+uint kidx(uint j, uint lane) { return lane + 32u * j; }
+void main() {
+    uint t = gl_WorkGroupID.x * 4u + WARP, h = gl_WorkGroupID.y, lane = LANE;
+    if (t >= p.nt) return;
+    uint HD = 32u * PER;
+    uint kh = h / (p.nh / p.nkv), kw = p.nkv * HD;
+    uint q_pos = p.pos + t;
+    float scale = fdiv(1.0, sqrt_(float(HD)));
+    float q[PER], acc[PER];
+    [[unroll]] for (uint j = 0; j < PER; j++) {
+        q[j] = p.q.v[(t * p.nh + h) * HD + kidx(j, lane)] * scale;
+        acc[j] = 0.0;
+    }
+    float sink_val = p.sink.v[t * p.nh + h];
+    float r_reg = (p.nr <= 32u && lane < p.nr) ? p.r.v[(t * p.nh + h) * p.nr + lane] : 0.0;
+    // Virtual sink has logit 0 and value 0 -> m = 0, l = 1.
+    float m = 0.0, l = 1.0;
+    // The page-table read, the slot/ring resolution + the K/V buffer choice are constant across a page's cells, so
+    // hoist them to an outer loop over pages: one `page_table` read + one `kp / page_size` division per page instead
+    // of per key (a long context has many keys per page). The inner loop walks the page's keys with a contiguous
+    // physical-row increment; the per-key attention math + its order are unchanged, so the output is bit-identical.
+    for (uint page = 0; page * p.page_size <= q_pos; page++) {
+        int slot = p.page_table.v[page];
+        // An absent page is marked with the int minimum (i32::MIN on the host) + must not be attended. Guard it so a stray
+        // entry cannot overflow `-1 - slot` or compute a wild pointer: `slot < -2147483647` is exactly that marker,
+        // clamped to page 0, which is in bounds.
+        uint slot_page = slot >= 0 ? uint(slot) : (slot < -2147483647 ? 0u : uint(-1 - slot));
+        U16 kbuf = slot >= 0 ? p.pool_k : p.ring_k;
+        U16 vbuf = slot >= 0 ? p.pool_v : p.ring_v;
+        uint row = slot_page * p.page_size * p.nkv;   // the page's first physical row, in value units (before `+ kh`)
+        uint kp0 = page * p.page_size;                 // the page's first logical key
+        uint kend = min((page + 1) * p.page_size, q_pos + 1);   // one past the page's last logical key (a partial tail)
+        for (uint kp = kp0; kp < kend; kp++) {
+            uint kbase = (row + kh) * HD;
+            float s = 0.0;
+            [[unroll]] for (uint j = 0; j < PER; j++) s += q[j] * ldkv_k(kbuf, kbase + kidx(j, lane), HD);
+            s = W64 ? warp_sum(s) : subgroupAdd(s);
+            uint dist = q_pos - kp;
+            float b = 0.0;
+            if (dist < p.ext) {
+                if (p.nr <= 32u) {
+                    b = lane < p.nr ? r_reg * p.bias.v[dist * p.nr + lane] : 0.0;
+                } else {
+                    for (uint c = lane; c < p.nr; c += 32u) b += p.r.v[(t * p.nh + h) * p.nr + c] * p.bias.v[dist * p.nr + c];
+                }
+                b = W64 ? warp_sum(b) : subgroupAdd(b);
+            }
+            float logit = s + b - sink_val;
+            float mn = max(m, logit), c = expf_(m - mn), e = expf_(logit - mn);
+            l = fma(l, c, e);
+            [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = fma(e, ldkv_v(vbuf, kbase + kidx(j, lane), HD), acc[j] * c);
+            m = mn;
+            row += p.nkv;   // the next physical row within the page (contiguous)
+        }
+    }
+    float inv = fdiv(1.0, l);
+    [[unroll]] for (uint j = 0; j < PER; j++) {
+        uint col = kidx(j, lane);
+        uint idx = (t * p.nh + h) * HD + col;
+        p.outp.v[idx] = acc[j] * inv * sigmoid(p.gate.v[idx]);
+    }
+}

@@ -52,6 +52,10 @@ pub mod muse_glimmer;
 pub mod kv_turbo;
 #[cfg(feature = "cvec")]
 pub mod cvec;
+pub mod kv_stream;
+pub mod kv_bus;
+pub mod kv_pool;
+pub mod kv_runtime;
 
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
 #[cfg(test)]
