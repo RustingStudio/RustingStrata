@@ -78,12 +78,10 @@ fn silu(x: f32) -> f32 {
 fn rope_neox_inplace(v: &mut [f32], n_heads: usize, hd: usize, pos: usize, base: f32) {
     let half = hd / 2;
     let p = pos as f32;
-    for h in 0..n_heads {
-        let s = &mut v[h * hd..(h + 1) * hd];
-        for i in 0..half {
-            let inv_freq = base.powf(-2.0 * i as f32 / hd as f32);
-            let ang = p * inv_freq;
-            let (si, co) = ang.sin_cos();
+    for i in 0..half {
+        let inv_freq = base.powf(-2.0 * i as f32 / hd as f32);
+        let (si, co) = (p * inv_freq).sin_cos();
+        for s in v.chunks_exact_mut(hd).take(n_heads) {
             let (a, b) = (s[i], s[i + half]);
             s[i] = a * co - b * si;
             s[i + half] = a * si + b * co;
@@ -103,8 +101,9 @@ fn dflash2_conv(x: &[f32], dyn_w: &[f32], base: &[f32], h: usize, gs: usize, k: 
                 let src = &x[(t - off) * h..(t - off + 1) * h];
                 let b_row = &base[(part * k + off) * h..(part * k + off + 1) * h];
                 let d_row = &dyn_w[((t * 2 + part) * k + off) * g_cnt..((t * 2 + part) * k + off + 1) * g_cnt];
-                for i in 0..h {
-                    dst[i] += (b_row[i] + d_row[i / gs]) * src[i];
+                for (((dst, b), src), &d) in dst.chunks_exact_mut(gs).zip(b_row.chunks_exact(gs))
+                    .zip(src.chunks_exact(gs)).zip(d_row) {
+                    for i in 0..gs { dst[i] += (b[i] + d) * src[i]; }
                 }
             }
         }
@@ -471,21 +470,24 @@ impl<'a> MuseDFlash<'a> {
             let mut pred_vec = vec![0.0f32; rank];
             let mut succ_vec = vec![0.0f32; rank];
             let mut q_vec = vec![0.0f32; rank];
-            let mut cands: Vec<(usize, f32)> = Vec::with_capacity(n_voc);
-            for pos in 0..k_eff {
-                let row = &logits[pos * n_voc..(pos + 1) * n_voc];
-                cands.clear();
-                for (idx, &v) in row.iter().enumerate() { cands.push((idx, v)); }
-                if cands.len() > k_top {
+            // The selector depends on the preceding token, but the vocabulary
+            // scans do not. Reuse one partition buffer per Rayon job.
+            let candidates: Vec<_> = logits.par_chunks_exact(n_voc).map_init(
+                || Vec::with_capacity(n_voc),
+                |cands, row| {
+                    cands.clear();
+                    cands.extend(row.iter().copied().enumerate());
                     cands.select_nth_unstable_by(k_top - 1, |a, b| b.1.total_cmp(&a.1));
-                    cands.truncate(k_top);
-                }
+                    cands[..k_top].to_vec()
+                },
+            ).collect();
+            for (pos, cands) in candidates.iter().enumerate() {
                 sel.pred.row_into(pred as usize, &mut pred_vec);
                 let hp = &h_proj[pos * rank..(pos + 1) * rank];
                 for r in 0..rank { q_vec[r] = pred_vec[r] * hp[r]; }
                 let mut best_tok = cands[0].0 as u32;
                 let mut best_s = f32::NEG_INFINITY;
-                for &(idx, u) in &cands {
+                for &(idx, u) in cands {
                     sel.succ.row_into(idx, &mut succ_vec);
                     let s = u + dot(&q_vec, &succ_vec);
                     if s > best_s {
@@ -504,6 +506,53 @@ impl<'a> MuseDFlash<'a> {
                     crate::ops::argmax(row) as u32
                 })
                 .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_rope_matches_per_head_rotation() {
+        let (nh, hd, base) = (4, 128, 500_000f32);
+        for pos in [0, 2047, 8192, 1_048_575] {
+            let mut x: Vec<_> = (0..nh * hd).map(|i| (i as f32 - 200.0) / 53.0).collect();
+            let mut expected = x.clone();
+            for head in expected.chunks_exact_mut(hd) {
+                for i in 0..hd / 2 {
+                    let freq = base.powf(-2.0 * i as f32 / hd as f32);
+                    let (s, c) = (pos as f32 * freq).sin_cos();
+                    let (a, b) = (head[i], head[i + hd / 2]);
+                    head[i] = a * c - b * s;
+                    head[i + hd / 2] = a * s + b * c;
+                }
+            }
+            rope_neox_inplace(&mut x, nh, hd, pos, base);
+            assert_eq!(x, expected);
+        }
+    }
+
+    #[test]
+    fn grouped_conv_matches_scalar_prepare_and_finish() {
+        let (h, gs, k, nt) = (12, 4, 3, 5);
+        let seq = |n| (0..n).map(|i| (i as f32 - 32.0) / 16.0).collect::<Vec<_>>();
+        let x = seq(nt * h);
+        let base = seq(2 * k * h);
+        let dyn_w = seq(nt * 2 * k * (h / gs));
+        for part in 0..2 {
+            let y = dflash2_conv(&x, &dyn_w, &base, h, gs, k, nt, part);
+            for t in 0..nt {
+                for i in 0..h {
+                    let mut sum = 0.0;
+                    for off in 0..k.min(t + 1) {
+                        let d = dyn_w[((t * 2 + part) * k + off) * (h / gs) + i / gs];
+                        sum += (base[(part * k + off) * h + i] + d) * x[(t - off) * h + i];
+                    }
+                    assert_eq!(y[t * h + i], sum);
+                }
+            }
         }
     }
 }

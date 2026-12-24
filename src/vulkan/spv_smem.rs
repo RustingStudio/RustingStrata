@@ -384,5 +384,10 @@ mod tests {
                 assert!(bytes <= 49152, "{kernel} with kv_mode={mode} needs {bytes} bytes (> 49152)");
             }
         }
+        // The QSA gather at every query group `attn_prefill_gather_fits` admits: G * 256 query floats at most.
+        for g in [1u32, 2, 4, 8, 12, 16] {
+            let bytes = shared_bytes("attn_prefill_gather", &[0, g], 0).unwrap();
+            assert!(bytes <= 49152, "attn_prefill_gather with G {g} needs {bytes} bytes (> 49152)");
+        }
     }
 }

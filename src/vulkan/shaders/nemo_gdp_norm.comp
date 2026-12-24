@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 layout(local_size_x = 64) in;
 #include "common.glsl"
 // NemoChonk recurrent layer, a chunk: the per-head RMS norm over the value width of nemo_gdp_scan's gated read, in place.

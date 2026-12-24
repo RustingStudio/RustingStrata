@@ -140,13 +140,8 @@ pub fn mrope_segments(pos: &[[i32; 4]]) -> Vec<(usize, usize, [bool; 4])> {
 pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, segs: &[(usize, usize, [bool; 4])], pos: u64,
                            n_rot: usize, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
     for (k, &(a, len, inc)) in segs.iter().enumerate() {
-        let (half, mut lo, xa) = (n_rot / 2, 0, x + (4 * a * per * stride) as u64);
-        for (s, n) in sections.into_iter().enumerate() {
-            let hi = if s == 3 { half } else { (lo + n).min(half) };
-            let p = pos + (32 * k + 8 * s) as u64;
-            if hi > lo { g.rope_pairs(xa, stride, len * per, if inc[s] { per } else { len * per }, n_rot, p, base, lo, hi)?; }
-            lo = hi;
-        }
+        let xa = x + (4 * a * per * stride) as u64;
+        g.rope_interleaved(xa, stride, len * per, per, n_rot, pos + 32 * k as u64, base, sections, inc)?;
     }
     Ok(())
 }
@@ -326,6 +321,10 @@ pub trait Backend: Send {
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
     fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Inside `copy_beside`: a mark after the copies queued so far, for `copy_wait`.
+    fn copy_mark(&self) -> anyhow::Result<usize> { Ok(0) }
+    /// Ops after this see the copies before mark `m` (where the backend has no marks: all of them, as `copy_join`).
+    fn copy_wait(&self, _m: usize) -> anyhow::Result<()> { self.copy_join() }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
@@ -491,16 +490,17 @@ pub trait Backend: Send {
     fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rope_pairs(x, stride, heads, per, n_rot, step, base, 0, n_rot / 2)
     }
-    /// `rope_neox` of pairs `lo..hi` only (M-RoPE: one call per section, each with its own position buffer).
+    /// `rope_neox` of pairs `lo..hi` only.
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()>;
-    /// M-RoPE (`ops::rope_mrope`): section s of the pairs turns by position `pos[2 * s]` (`pos`: four [position, _]
-    /// i32 pairs); pairs past the sections use the last position.
+    /// One position per axis, stored as four [position, _] pairs.
     fn rope_mrope(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
-        let (half, mut lo) = (n_rot / 2, 0);
-        for (s, n) in sections.into_iter().enumerate() {
-            let hi = if s == 3 { half } else { (lo + n).min(half) };
-            if hi > lo { self.rope_pairs(x, stride, heads, per, n_rot, pos + 8 * s as u64, base, lo, hi)?; }
-            lo = hi;
+        self.rope_interleaved(x, stride, heads, per, n_rot, pos, base, sections, [true; 4])
+    }
+    /// Rotate a segment. Only axes marked in inc advance between tokens.
+    fn rope_interleaved(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        for i in 0..n_rot / 2 {
+            let axis = crate::ops::imrope_axis(i, sections);
+            self.rope_pairs(x, stride, heads, if inc[axis] { per } else { heads }, n_rot, pos + 8 * axis as u64, base, i, i + 1)?;
         }
         Ok(())
     }
@@ -577,6 +577,12 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn nemo_attn_chunk(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _p0: usize, _nt: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_attn_chunk not implemented", self.name())
+    }
+    /// Nemo prompt experts with the CPU Q8_K reduction order. Each tile holds a weight
+    /// address, a first output row and a count of up to four input rows.
+    fn nemo_iq(&self, _ty: GgmlType, _tiles: u64, _ntiles: usize, _ids: u64, _x: u64, _q: u64,
+               _out: u64, _rows: usize, _cols: usize, _nx: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_iq not implemented", self.name())
     }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
@@ -838,8 +844,10 @@ pub trait Backend: Send {
     /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
     /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }
-    /// First prompt position eligible for QSA gather. Backends may keep this experimental and disabled by default.
-    fn qsa_gather_min(&self) -> Option<usize> {
+    /// First prompt position eligible for QSA gather: `idx_top_k` is the model's QSA selection width (`Model::qsa`;
+    /// 0 when the model has no QSA). Backends may keep this experimental and disabled by default; HIP keeps its
+    /// existing STRATA_QSA_GATHER policy and default.
+    fn qsa_gather_min(&self, _idx_top_k: usize) -> Option<usize> {
         self.has_qsa_gather().then(|| std::env::var("STRATA_QSA_GATHER").ok()
             .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8 * 1024)).filter(|&n| n > 0)
     }
@@ -902,6 +910,12 @@ pub trait Backend: Send {
     }
     /// Stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc), for t < nt; `clear`: zero out afterwards.
     fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
+    /// Apply a loaded control vector to `nt` tokens of `hc` residual streams (`r`).
+    /// `on_stride == 0` broadcasts `on[0]`; `on_stride == 1` reads `on[t]` per token row.
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize, _on_stride: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: control vector not implemented", self.name())
+    }
     /// PLE gate (see `Model::ple`): key and query rows of hc * n per token, value rows of n.
     fn ple_gate(&self, _key: u64, _query: u64, _value: u64, _gated: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: PLE not implemented", self.name()) }
     /// PLE conv and residual add for nt tokens at positions step[0] .. (rows of d); `ring`: 16 rows of d.

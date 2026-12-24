@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 // Expert GEMV (CUDA moe_gemv for integer types): workgroup y = slot k, z = matrix (z = 1: weights + w2, output + y2
 // bytes). Slot k multiplies expert ids[k] (skipped when negative; its weights at w + ids[k] * stride) by token k / xg
 // of x pre-quantized by quant_xq at xq (ntok rows), into y + k * rows. Subgroup w of a workgroup covers rows w, w + 8, ..

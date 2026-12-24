@@ -3,6 +3,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 layout(local_size_x = 256) in;
 #include "common.glsl"
+#include "mailbox.glsl"
 layout(push_constant) uniform P { F32 x; F32 ye; F32 w; F32 sh; F32 sg; MB mb; I32 step; I32 slots; U32 err; uint k; uint y_off; uint n; } p;
 
 // x += sum_j w[j] ye[j] + sigmoid(sg) sh + cpu (sh and mb may be null). If a slot of any token missed, wait for the

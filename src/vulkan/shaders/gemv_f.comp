@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 // y[t * ys + row] = W[row] . x[t * xs ..] for t < nt (at most 4): one subgroup per row, lane l covers elements
 // [8l, 8l + 8) of every super-block, of a partial last one too (CUDA gemv_row). nt is specialization constant 5, as in
 // gemv_q; the workgroup size (constant 6, a multiple of 32) sets the rows per workgroup, as CUDA's gemv_cfg wpb.
