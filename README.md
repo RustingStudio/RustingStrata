@@ -6,9 +6,21 @@ RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE mod
 that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
 step and no ggml, and it has a chat page and an OpenAI-compatible server.
 
-Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, MiniCPM5, Recursive Flint, Gemma 4,
-DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, [Hy4.1-flash](docs/MODELS.md#hy41-flash), Inkling 2 Mini, Kolibri 1.1, GigaChat 4, Muse Glimmer 1.5, NemoChonk Nano, Spark V1 and Ternary Bonsai 2. The GGUF
-types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
+Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
+[Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),
+[Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb), [MiniCPM5](docs/MODELS.md#minicpm5-15b-a25b),
+[Recursive Flint](docs/MODELS.md#recursive-flint), [Gemma 4](docs/MODELS.md#gemma-4-26b-a4b-ud-q4_k_xl-17-gb),
+[DeepSeek-V4.1-Flash](docs/MODELS.md#deepseek-v41-flash-iq2_xxs-249-gb),
+[GLM-5.3-Flash](docs/MODELS.md#glm-53-flash-ud-q2_k_xl-119-gb),
+[Hy4-flash](docs/MODELS.md#hy4-flash-iq2_siq2_xxs-85-gb), [Hy4.1-flash](docs/MODELS.md#hy41-flash),
+[Inkling 2 Mini](docs/MODELS.md#inkling-2-mini-iq4_nl-176-gb),
+[Kolibri 1.1](docs/MODELS.md#kolibri-11-q4_k_m-434-gb),
+[GigaChat 4](docs/MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb),
+[Muse Glimmer 1.5](docs/MODELS.md#muse-glimmer-15-30b),
+[NemoChonk Nano](docs/MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb),
+[Spark V1](docs/MODELS.md#sparkv1-10m-a7m)
+and [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0).
+The GGUF types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
 Version 1.8.9.
 
