@@ -349,7 +349,7 @@ flags work with the Qwen-family models only.
 | `--pin` | off | Pins the CPU expert threads to physical cores. Measured on one machine only. |
 | `--host-share N` | 0 (off) | Needs `--arena`, CUDA. It was slower in every measurement. |
 | `--no-fused` | off | Uses the two-pass CPU expert path. |
-| `--fixed-experts` | off | Never moves experts, for runs that repeat. Or `STRATA_FIXED_EXPERTS=1`. |
+| `--fixed-experts` | off | Never moves experts, for runs that repeat. Or `STRATA_FIXED_EXPERTS=1`. To repeat across restarts, fix the expert budget too: it follows the free VRAM at load. Set `STRATA_EXPERT_MB` (Qwen family) or `STRATA_DS_GPU_EXPERTS` (NemoChonk). |
 | `--llama-numerics` | off | Matches llama.cpp's numerics for parity runs. Slower. |
 
 - `--chunk`: without the flag, a GPU load that runs out of VRAM halves the chunk down to 512 and says so. With a fixed
