@@ -11,7 +11,7 @@
 //!   `copy_waits` / `main_mark`), optional 1-layer lookahead on dedicated copy queues, and zero
 //!   per-layer global CPU-GPU sync.
 
-use super::{arena, prefill, LayerKind};
+use super::{arena, prefill, GpuModel, LayerKind};
 use crate::backend::{upload_type, AsyncCopyCapability, Backend, Buf, GpuTensor};
 use crate::config::ModelConfig;
 use crate::cpu_worker::TMAX;
@@ -907,6 +907,57 @@ pub(crate) fn validate_resident_layers(m: &Model<'_>, resident_layers: usize) ->
 }
 
 /// Validate that `m` can execute cleanly under dense streaming (`range`, `ns`, speculative/adapter features, and layer layout).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_load(
+    m: &Model<'_>, gpu: &dyn Backend, range: std::ops::Range<usize>, ns: usize, k: usize,
+    snap: bool, plan: &DensePlacementPlan, cfg: WeightStreamConfig,
+) -> anyhow::Result<()> {
+    let res = plan.fully_resident_layer_count(m);
+    validate_streaming_config(m, range, ns, k, snap, res)?;
+    let cap = validate_backend_capability(gpu, cfg)?;
+    if cfg.mode == WeightStreamMode::Async && !cap.has_copy_queue_overlap() && res < m.cfg.n_layer {
+        crate::say!(
+            "dense streaming: async mode on {} ({}) uses single-queue GPU-ordered submission ({}); no dedicated hardware transfer queue on this device (per-layer CPU sync avoided, device copy/compute share one queue)",
+            gpu.name(),
+            gpu.device(),
+            cap.as_str()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_load(
+    m: &Model<'_>, gpu: &dyn Backend, ctx: usize, chunk: usize, vram_margin: usize,
+    plan: DensePlacementPlan, cfg: WeightStreamConfig, host_cap: Option<u64>,
+    (free0, total0): (usize, usize),
+) -> anyhow::Result<(DenseStreamBudget, DenseStreamLayout)> {
+    let layout = plan_dense_stream_for_placement(m, plan, gpu.name())?;
+    let res = layout.resident_layers;
+    let b = compute_budget_for_layout(m, gpu, ctx, chunk, vram_margin, cfg, &layout)?;
+    if let Some(cap) = host_cap {
+        let owned = b.total_host_bytes(m.ram_estimate(), gpu.name())?;
+        ensure!(u64::try_from(owned)? <= cap, "dense streaming needs at least {owned} B of owned host RAM (model and streaming reserve), over the {cap} B RAM cap");
+    }
+    if layout.has_streamed_layers() {
+        b.log(m.ram_estimate(), gpu.name(), free0, total0);
+        if let Ok(a) = assess_avoidable_staging(m, gpu, ctx, chunk, res, vram_margin, cfg, b.required_experts) {
+            if a.full_residency_feasible {
+                crate::say!(
+                    "dense streaming note: all {} layers fit permanently in <= the streaming VRAM budget ({:.1} MiB <= {:.1} MiB, staging {:.1} MiB avoidable); keeping explicit --resident-layers {res} as requested",
+                    m.cfg.n_layer,
+                    a.full_resident_complete_vram as f64 / 1048576.0,
+                    a.baseline_complete_vram as f64 / 1048576.0,
+                    a.baseline_staging_alloc_bytes as f64 / 1048576.0,
+                );
+            }
+        }
+    }
+    check_vram_budget(free0, total0, b.required_vram()?, ctx, chunk.min(ctx), res, m.cfg.n_layer, "pre-load")?;
+    Ok((b, layout))
+}
+
+/// Validate the sequence, feature, and layer-layout constraints for streaming.
 pub(crate) fn validate_streaming_config(
     m: &Model<'_>,
     range: std::ops::Range<usize>,
@@ -2154,6 +2205,65 @@ pub(super) fn compute_budget_for_layout(
 }
 
 /// Identify fatal device/context errors that cannot be recovered by `reset()` alone.
+impl GpuModel<'_> {
+    /// Estimate VRAM and owned host RAM for a single-GPU dense load with explicit `WeightStreamConfig`.
+    pub fn stream_budget(m: &Model<'_>, gpu: &dyn Backend, ctx: usize, chunk: usize, resident_layers: usize, vram_margin: usize, config: WeightStreamConfig) -> anyhow::Result<DenseStreamBudget> {
+        compute_budget(m, gpu, ctx, chunk, resident_layers, vram_margin, config)
+    }
+
+    /// Deterministic budget-aware dense placement optimizer (Stage C3) evaluating
+    /// `resident_dense + staging + expert_cache + remaining_runtime` without reducing `expert_cache_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn optimize_dense_placement(
+        m: &Model<'_>,
+        gpu: &dyn Backend,
+        ctx: usize,
+        chunk: usize,
+        resident_layers: usize,
+        vram_margin: usize,
+        config: WeightStreamConfig,
+        expert_cache_bytes: usize,
+        vram_cap: Option<usize>,
+    ) -> anyhow::Result<OptimizedPlacement> {
+        optimize_dense_placement(
+            m,
+            gpu,
+            ctx,
+            chunk,
+            resident_layers,
+            vram_margin,
+            config,
+            expert_cache_bytes,
+            vram_cap,
+        )
+    }
+
+    /// Evaluate whether all remaining streamed dense layers can be promoted to permanent residency
+    /// using the VRAM freed by eliminating staging buffers, preserving `expert_cache_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assess_avoidable_staging(
+        m: &Model<'_>,
+        gpu: &dyn Backend,
+        ctx: usize,
+        chunk: usize,
+        resident_layers: usize,
+        vram_margin: usize,
+        config: WeightStreamConfig,
+        expert_cache_bytes: usize,
+    ) -> anyhow::Result<AvoidableStagingAssessment> {
+        assess_avoidable_staging(
+            m,
+            gpu,
+            ctx,
+            chunk,
+            resident_layers,
+            vram_margin,
+            config,
+            expert_cache_bytes,
+        )
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;

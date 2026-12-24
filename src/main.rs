@@ -8,13 +8,16 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::{DenseStreamStats, GpuModel, WeightStreamConfig, WeightStreamMode, rpc::Remote}};
+use rusting_strata::{backend, gpu_model::{GpuModel, WeightStreamConfig, WeightStreamMode, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::{Gguf, PleRows}, hf, ops, ops::{Sampler, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::json;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Ordering::Relaxed, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
+
+mod stream_cli;
 
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
@@ -323,7 +326,7 @@ struct Engine {
     #[arg(long, value_name = "N")]
     resident_layers: Option<usize>,
     /// Dense weight streaming transfer mode (`sync` or `async`, default `sync`). Requires `--resident-layers N`.
-    #[arg(long, value_name = "sync|async", value_parser = parse_weight_stream_arg)]
+    #[arg(long, value_name = "sync|async", value_parser = stream_cli::parse_weight_stream_arg)]
     weight_stream: Option<WeightStreamMode>,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
     #[arg(skip)]
@@ -383,84 +386,6 @@ mod kv_host_tests {
     }
 }
 
-fn parse_weight_stream_arg(s: &str) -> Result<WeightStreamMode, String> {
-    WeightStreamMode::parse(s).map_err(|e| e.to_string())
-}
-
-fn dense_stream_bench_json(
-    stats: Option<DenseStreamStats>,
-    resident_layers: usize,
-    total_layers: usize,
-    cfg: WeightStreamConfig,
-    capability: backend::AsyncCopyCapability,
-) -> serde_json::Value {
-    if let Some(st) = stats {
-        json!({
-            "active": true,
-            "resident_layers": st.resident_layers,
-            "total_layers": st.total_layers,
-            "mode": st.mode.as_str(),
-            "buffers": st.buffers,
-            "prefetch": st.prefetch,
-            "async_capability": st.capability.as_str(),
-            "copy_queue_overlap": st.copy_queue_overlap,
-            "staging_slot_bytes": st.staging_slot_bytes,
-            "staging_slot_capacities": &st.staging_slot_capacities[..st.buffers.min(st.staging_slot_capacities.len())],
-            "staging_bytes": st.staging_total_bytes,
-            "packed_host_bytes": st.packed_host_bytes,
-            "host_slab_bytes": st.host_slab_bytes,
-            "host_pinned": st.host_pinned,
-            "pinned_host_bytes": st.pinned_host_bytes,
-            "htod_bytes": st.htod_bytes,
-            "htod_transfers": st.htod_transfers,
-            "per_layer_host_syncs": st.per_layer_host_syncs,
-            "consumed_waits": st.consumed_waits,
-            "ready_waits": st.ready_waits,
-            "slot_transfers": st.slot_transfers,
-            "overlap_opportunities": st.overlap_opportunities,
-            "ping_pong_switches": st.ping_pong_switches,
-            "transfer_submit_ms": st.transfer_submit_ns as f64 / 1e6,
-            "sync_wait_ms": st.sync_wait_ns as f64 / 1e6,
-            "layer_compute_dispatch_ms": st.layer_compute_dispatch_ns as f64 / 1e6,
-            "op_wall_ms": st.op_wall_ns as f64 / 1e6,
-            "device_op_ms": (st.device_op_samples > 0).then_some(st.device_op_ns as f64 / 1e6),
-            "measured_rss_bytes": st.measured_rss_bytes,
-            "measured_hwm_bytes": st.measured_hwm_bytes,
-        })
-    } else {
-        json!({
-            "active": false,
-            "resident_layers": resident_layers,
-            "total_layers": total_layers,
-            "mode": cfg.mode.as_str(),
-            "buffers": cfg.buffers,
-            "prefetch": cfg.prefetch,
-            "async_capability": capability.as_str(),
-            "copy_queue_overlap": cfg.mode == WeightStreamMode::Async && capability.has_copy_queue_overlap(),
-            "staging_slot_bytes": 0,
-            "staging_slot_capacities": [],
-            "staging_bytes": 0,
-            "packed_host_bytes": 0,
-            "host_slab_bytes": 0,
-            "host_pinned": false,
-            "pinned_host_bytes": 0,
-            "htod_bytes": 0,
-            "htod_transfers": 0,
-            "per_layer_host_syncs": 0,
-            "consumed_waits": 0,
-            "ready_waits": 0,
-            "slot_transfers": [0, 0],
-            "overlap_opportunities": 0,
-            "ping_pong_switches": 0,
-            "transfer_submit_ms": 0.0,
-            "sync_wait_ms": 0.0,
-            "layer_compute_dispatch_ms": 0.0,
-            "op_wall_ms": 0.0,
-            "device_op_ms": serde_json::Value::Null,
-        })
-    }
-}
-
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
     let valid = |s: &str| matches!(s, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
     fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
@@ -495,41 +420,6 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     let (k, v) = effective_kv(kv, k, v)?;
     set_kv_env(&k, &v);
     Ok(())
-}
-
-/// Resolve `WeightStreamConfig` for `--resident-layers`, honoring explicit CLI/env overrides first and falling back
-/// to calibrated `dense_stream` values when compatible with the active mode.
-fn calibrated_dense_stream_config(
-    cal: &serde_json::Value,
-    mode_flag: Option<WeightStreamMode>,
-    buffers_env: Option<&str>,
-    prefetch_env: Option<&str>,
-) -> anyhow::Result<WeightStreamConfig> {
-    let ds = cal["dense_stream"].as_object();
-    let mode = mode_flag
-        .or_else(|| {
-            ds.and_then(|d| d.get("weight_stream"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| WeightStreamMode::parse(s).ok())
-        })
-        .unwrap_or(WeightStreamMode::Sync);
-    let cal_buf = ds
-        .and_then(|d| d.get("buffers"))
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
-        .filter(|&b| match mode {
-            WeightStreamMode::Sync => b == 1,
-            WeightStreamMode::Async => b == 1 || b == 2,
-        })
-        .map(|b| b.to_string());
-    WeightStreamConfig::resolve(mode, buffers_env.or(cal_buf.as_deref()), prefetch_env)
-}
-
-/// Whole MiB of optional cache that fit after the model and streaming host reserve.
-fn stream_cache_ram_with_cap(requested_mib: usize, cap: u64, minimum_owned: u64) -> anyhow::Result<usize> {
-    anyhow::ensure!(minimum_owned <= cap, "dense streaming needs at least {minimum_owned} B of owned host RAM (model and streaming reserve), over the {cap} B RAM cap");
-    let available_mib = usize::try_from((cap - minimum_owned) >> 20).unwrap_or(usize::MAX);
-    Ok(requested_mib.min(available_mib))
 }
 
 /// Flags of the other commands that `calibrate` hands to every measurement, so it tunes the run that is used later.
@@ -581,7 +471,7 @@ struct CalibSetup {
     #[arg(long, value_name = "N")]
     resident_layers: Option<usize>,
     /// Dense weight streaming transfer mode (`sync` or `async`). Activates dense streaming calibration.
-    #[arg(long, value_name = "sync|async", value_parser = parse_weight_stream_arg)]
+    #[arg(long, value_name = "sync|async", value_parser = stream_cli::parse_weight_stream_arg)]
     weight_stream: Option<WeightStreamMode>,
 }
 
@@ -823,42 +713,7 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
-            if let Some(st) = g.stream_stats() {
-                let slot_caps_kib: Vec<usize> = st.staging_slot_capacities
-                    [..st.buffers.min(st.staging_slot_capacities.len())]
-                    .iter()
-                    .map(|&b| b >> 10)
-                    .collect();
-                say!(
-                    "dense layer H2D ({}, buffers={}, prefetch={}): {} B ({:.2} MiB) in {} transfers ({}/{} resident, {} KiB total staging [slots {:?} KiB, max {} KiB], slots={:?}, host_syncs={}, gpu_waits=ready:{}/consumed:{}, overlap_opportunities={}, ping_pong={}, submit={:.2} ms, sync_wait={:.2} ms, compute_dispatch={:.2} ms, op_wall={:.2} ms{})",
-                    st.mode.as_str(),
-                    st.buffers,
-                    st.prefetch,
-                    st.htod_bytes,
-                    st.htod_bytes as f64 / 1048576.0,
-                    st.htod_transfers,
-                    st.resident_layers,
-                    st.total_layers,
-                    st.staging_total_bytes >> 10,
-                    slot_caps_kib,
-                    st.staging_slot_bytes >> 10,
-                    st.slot_transfers,
-                    st.per_layer_host_syncs,
-                    st.ready_waits,
-                    st.consumed_waits,
-                    st.overlap_opportunities,
-                    st.ping_pong_switches,
-                    st.transfer_submit_ns as f64 / 1e6,
-                    st.sync_wait_ns as f64 / 1e6,
-                    st.layer_compute_dispatch_ns as f64 / 1e6,
-                    st.op_wall_ns as f64 / 1e6,
-                    if st.device_op_samples > 0 {
-                        format!(", device_op={:.2} ms", st.device_op_ns as f64 / 1e6)
-                    } else {
-                        String::new()
-                    },
-                );
-            }
+            stream_cli::log_transfer_stats(g);
             if let Err(e) = g.sync_saved_to_prompt_cache() {
                 say!("warning: could not save prompt cache: {e:#}");
             }
@@ -916,65 +771,6 @@ impl Engine {
         Ok((interval, self.pretty, self.graph))
     }
 
-    fn effective_weight_stream_config_with(
-        &self,
-        buffers_env: Option<&str>,
-        prefetch_env: Option<&str>,
-    ) -> anyhow::Result<Option<WeightStreamConfig>> {
-        if self.resident_layers.is_none() {
-            anyhow::ensure!(
-                self.weight_stream.is_none(),
-                "--weight-stream requires --resident-layers N"
-            );
-            return Ok(None);
-        }
-        let mode = self.weight_stream.unwrap_or(WeightStreamMode::Sync);
-        Ok(Some(WeightStreamConfig::resolve(mode, buffers_env, prefetch_env)?))
-    }
-
-    fn effective_weight_stream_config(&self) -> anyhow::Result<Option<WeightStreamConfig>> {
-        let buffers = std::env::var("STRATA_WEIGHT_BUFFERS").ok();
-        let prefetch = std::env::var("STRATA_WEIGHT_PREFETCH").ok();
-        self.effective_weight_stream_config_with(buffers.as_deref(), prefetch.as_deref())
-    }
-
-    /// Resolve `WeightStreamConfig` when `--resident-layers` is active, applying calibrated `dense_stream`
-    /// `weight_stream` and `buffers` unless explicitly overridden by CLI flags or environment variables.
-    fn effective_weight_stream_config_calibrated(&self, cal: &serde_json::Value) -> anyhow::Result<Option<WeightStreamConfig>> {
-        if self.resident_layers.is_none() {
-            return self.effective_weight_stream_config();
-        }
-        let buffers_env = std::env::var("STRATA_WEIGHT_BUFFERS").ok();
-        let prefetch_env = std::env::var("STRATA_WEIGHT_PREFETCH").ok();
-        Ok(Some(calibrated_dense_stream_config(
-            cal,
-            self.weight_stream,
-            buffers_env.as_deref(),
-            prefetch_env.as_deref(),
-        )?))
-    }
-
-    fn validate_streaming_cli(&self) -> anyhow::Result<()> {
-        let _ = self.effective_weight_stream_config()?;
-        let Some(res) = self.resident_layers else { return Ok(()); };
-        anyhow::ensure!(self.gpu, "--resident-layers {res} requires --gpu (no CPU execution of streamed dense layers)");
-        anyhow::ensure!(self.rpc.is_empty(), "--resident-layers does not support --rpc");
-        anyhow::ensure!(self.split.is_none(), "--resident-layers does not support --split");
-        anyhow::ensure!(self.device.len() == 1, "--resident-layers requires a single GPU (--device)");
-        anyhow::ensure!(self.parallel <= 1, "--resident-layers does not support --parallel > 1");
-        anyhow::ensure!(!self.arena, "--resident-layers does not support --arena");
-        anyhow::ensure!(self.chunk != Some(ChunkArg::Dynamic), "--resident-layers requires a fixed --chunk, not dynamic");
-        anyhow::ensure!(self.lora.is_empty(), "--resident-layers does not support --lora");
-        anyhow::ensure!(self.draft_model.is_none(), "--resident-layers does not support --draft-model");
-        anyhow::ensure!(self.mtp_model.is_none(), "--resident-layers does not support --mtp-model");
-        anyhow::ensure!(self.mtp.is_none_or(|n| n == 0), "--resident-layers requires --mtp 0 (speculative drafting is unsupported)");
-        anyhow::ensure!(self.spec_type.eq_ignore_ascii_case("none"), "--resident-layers requires --spec-type none");
-        anyhow::ensure!(self.prompt_cache.is_none(), "--resident-layers does not support --prompt-cache");
-        let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
-        anyhow::ensure!(k == v && matches!(k.as_str(), "f16" | "q8" | "q4" | "q2"), "--resident-layers requires matching f16 K and V caches, or matching q8, q4, or q2 K and V for MoE (got K={k}, V={v})");
-        Ok(())
-    }
-
     fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
         self.open_model_with_defer(path, false)
     }
@@ -986,19 +782,7 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload, ple_rows: self.ple_rows(),
         })?;
-        if self.resident_layers.is_some() {
-            let (k, _) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
-            if matches!(k.as_str(), "q8" | "q4" | "q2") {
-                anyhow::ensure!(rusting_strata::config::ModelConfig::from_gguf(&g)?.is_moe(),
-                    "--resident-layers with --kv {k} currently supports MoE models in the main engine only");
-            }
-        }
-        if let Some(res) = self.resident_layers
-            && let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str())
-            && rusting_strata::config::OWN_ARCHS.contains(&arch)
-        {
-            anyhow::bail!("--resident-layers {res} is not supported for '{arch}' models");
-        }
+        self.validate_streaming_model(&g)?;
         if kazet::is(&g) {
             self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
@@ -1299,16 +1083,12 @@ impl Engine {
         let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
-        let ds_cal = self.resident_layers.and_then(|_| v["dense_stream"].as_object());
-        let ds_chunk = ds_cal.and_then(|d| d.get("chunk")).and_then(|x| x.as_u64()).map(|x| x as usize);
-        let ds_short = ds_cal.and_then(|d| d.get("short")).and_then(|x| x.as_u64()).map(|x| x as usize);
-        let chunk_cal = if self.resident_layers.is_some() { ds_chunk.is_some() } else { get("chunk").is_some() };
-        let short_cal = if self.resident_layers.is_some() { ds_short.is_some() } else { get("short").is_some() };
-        self.chunk = Some(match self.chunk {
-            Some(c) => c,
-            None if self.resident_layers.is_some() => ChunkArg::Fixed(ds_chunk.unwrap_or(4096)),
-            None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
-        });
+        let (chunk_cal, short_cal, stream_short) = if let Some((chunk_cal, short_cal, short)) = self.apply_stream_calibration(&v, m.cfg.n_layer) {
+            (chunk_cal, short_cal, Some(short))
+        } else {
+            self.chunk.get_or_insert_with(|| ChunkArg::Fixed(get("chunk").unwrap_or(4096)));
+            (get("chunk").is_some(), get("short").is_some(), None)
+        };
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
         let aux = self.aux_model_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let cal_mtp = get("mtp").filter(|_| v["aux"].as_str() == aux.as_deref());
@@ -1329,13 +1109,7 @@ impl Engine {
             self.mtp = Some(cal_mtp.unwrap_or(0));
             mtp_cal = cal_mtp.is_some();
         }
-        let short = self.short.unwrap_or_else(|| {
-            if let Some(r) = self.resident_layers {
-                ds_short.unwrap_or(if r < m.cfg.n_layer { 2 } else { 32 })
-            } else {
-                get("short").unwrap_or(32)
-            }
-        });
+        let short = stream_short.unwrap_or_else(|| self.short.unwrap_or_else(|| get("short").unwrap_or(32)));
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
         // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
@@ -1415,27 +1189,7 @@ impl Engine {
         let mut bk = Some(bk);
         let stream_cfg = self.effective_weight_stream_config_calibrated(&v)?;
         let mut g = if let Some(res) = self.resident_layers {
-            let cfg = stream_cfg.unwrap_or_default();
-            if let Some(cap) = self.ram_cap() {
-                let budget = GpuModel::stream_budget(m, &*bk.as_ref().unwrap()[0], self.ctx, self.chunk(), res, margins[0], cfg)?;
-                let used = u64::try_from(budget.total_host_bytes(m.ram_estimate(), bk.as_ref().unwrap()[0].name())?)?;
-                let fitted = stream_cache_ram_with_cap(self.cache_ram, cap, used)?;
-                if self.cache_ram > fitted {
-                    say!("RAM cap: clamping --cache-ram from {} MB to {} MB", self.cache_ram, fitted);
-                    self.cache_ram = fitted;
-                }
-            }
-            GpuModel::load_with_stream_config(
-                m,
-                bk.take().unwrap().into_iter().next().unwrap(),
-                self.ctx,
-                self.chunk(),
-                margins[0],
-                k,
-                res,
-                cfg,
-                self.ram_cap(),
-            )?
+            self.load_streaming(m, bk.take().unwrap(), margins[0], k, res, stream_cfg.unwrap_or_default())?
         } else {
             loop {
                 match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
@@ -1495,40 +1249,7 @@ impl Engine {
             g.set_cvec(host)?;
         }
         settings(self, self.chunk(), mtp);
-        if let Some(st) = g.stream_stats() {
-            let slot_caps_mib: Vec<String> = st.staging_slot_capacities
-                [..st.buffers.min(st.staging_slot_capacities.len())]
-                .iter()
-                .map(|&b| format!("{:.2}", b as f64 / 1048576.0))
-                .collect();
-            say!(
-                "dense streaming: {}/{} layers resident (--resident-layers {}, --weight-stream {}, buffers={}, prefetch={}, capability={}, copy_queue_overlap={}, staging={:.2} MiB [slots {} MiB, max {:.2} MiB], host_slab={:.2} MiB, host_pinned={} [{:.2} MiB])",
-                st.resident_layers,
-                st.total_layers,
-                st.resident_layers,
-                st.mode.as_str(),
-                st.buffers,
-                st.prefetch,
-                st.capability.as_str(),
-                st.copy_queue_overlap,
-                st.staging_total_bytes as f64 / 1048576.0,
-                slot_caps_mib.join(" + "),
-                st.staging_slot_bytes as f64 / 1048576.0,
-                st.host_slab_bytes as f64 / 1048576.0,
-                st.host_pinned,
-                st.pinned_host_bytes as f64 / 1048576.0,
-            );
-        } else if let Some(res) = self.resident_layers {
-            let cfg = stream_cfg.unwrap_or_default();
-            say!(
-                "dense streaming: {res}/{} layers resident (--resident-layers {res}, --weight-stream {}, buffers={}, prefetch={}, capability={}, 0 streamed layers)",
-                m.cfg.n_layer,
-                cfg.mode.as_str(),
-                cfg.buffers,
-                cfg.prefetch,
-                g.gpu.async_copy_capability().as_str(),
-            );
-        }
+        self.log_streaming_model(&g, m.cfg.n_layer, stream_cfg);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
         if let Some(p) = &self.prompt_cache {
@@ -3798,19 +3519,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
-                if let Runner::Gpu(g) = &r
-                    && let TextModel::Standard(m) = &m
-                    && let Some(res) = engine.resident_layers
-                {
-                    let cfg = engine.effective_weight_stream_config()?.unwrap_or_default();
-                    record["dense_stream"] = dense_stream_bench_json(
-                        g.stream_stats(),
-                        res,
-                        m.cfg.n_layer,
-                        cfg,
-                        g.gpu.async_copy_capability(),
-                    );
-                }
+                stream_cli::add_bench_json(&mut record, &engine, &r, &m)?;
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
@@ -3843,27 +3552,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
 
             let Some(model) = model else { anyhow::bail!("--model PATH is required (or use `calibrate spec --model PATH`)") };
-            anyhow::ensure!(
-                setup.resident_layers.is_none() || resident_layers_values.is_none(),
-                "use either --resident-layers N or --resident-layers-values A,B,C, not both"
-            );
-            let dense_stream_on = dense_stream || setup.resident_layers.is_some() || resident_layers_values.is_some() || setup.weight_stream.is_some();
             let mut settings = CalibSettings::new(model.clone());
             settings.backend = backend;
             settings.device = device;
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
-            settings.dense_stream = dense_stream_on;
-            settings.resident_layers = setup.resident_layers;
-            settings.resident_layers_values = resident_layers_values.unwrap_or_default();
-            settings.weight_stream = setup.weight_stream;
-            if let Some(v) = chunk_values {
-                settings.chunk_values = v;
-            } else if dense_stream_on {
-                settings.chunk_values = vec![32, 64, 128, 256, 512];
-            }
-            settings.threads_values = if dense_stream_on { vec![] } else { threads_to_search(setup.threads, physical_cores()) };
+            settings.apply_cli_search_options(&setup, dense_stream, resident_layers_values, chunk_values)?;
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -5115,38 +4810,7 @@ impl CalibSettings {
         }
     }
 
-    // Match Engine::margin_spec without turning an omitted margin into an explicit allocation floor.
-    fn stream_margin_mb(&self) -> anyhow::Result<usize> {
-        if self.vram_margin.is_empty() { return Ok(512); }
-        Ok(vram_margins(&self.vram_margin, &self.device)?[0])
-    }
 
-    fn dense_stream_active(&self) -> bool {
-        self.dense_stream
-            || self.resident_layers.is_some()
-            || !self.resident_layers_values.is_empty()
-            || self.weight_stream.is_some()
-            || !self.stream_configs.is_empty()
-    }
-
-    fn resolve_resident_layers(&self, knobs: &Knobs) -> Option<usize> {
-        if !self.dense_stream_active() { return None; }
-        knobs.i("resident_layers")
-            .or(self.resident_layers)
-            .or_else(|| self.resident_layers_values.first().copied())
-    }
-
-    fn resolve_stream_config(&self, knobs: &Knobs) -> Option<WeightStreamConfig> {
-        if !self.dense_stream_active() { return None; }
-        if !self.stream_configs.is_empty() {
-            let idx = knobs.i("stream_cfg").unwrap_or(0).min(self.stream_configs.len() - 1);
-            return Some(self.stream_configs[idx]);
-        }
-        Some(match self.weight_stream {
-            Some(WeightStreamMode::Async) => WeightStreamConfig::async_double(),
-            _ => WeightStreamConfig::sync(),
-        })
-    }
 }
 
 fn calib_work_dir() -> anyhow::Result<PathBuf> {
@@ -5270,12 +4934,7 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
     if !s.vram_margin.is_empty() { args.extend(["--vram-margin".into(), s.vram_margin.join(",").into()]); }
-    if let Some(res) = s.resolve_resident_layers(knobs) {
-        args.extend(["--resident-layers".into(), res.to_string().into()]);
-    }
-    if let Some(cfg) = s.resolve_stream_config(knobs) {
-        args.extend(["--weight-stream".into(), cfg.mode.as_str().into()]);
-    }
+    s.append_stream_bench_args(knobs, &mut args);
     if !s.spec_types.is_empty() {
         let ti = knobs.i("spec_type").unwrap_or(0).min(s.spec_types.len() - 1);
         let di = knobs.i("draft_max").unwrap_or(0).min(s.draft_max.len() - 1);
@@ -5317,10 +4976,7 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
         c.env("STRATA_GLM_CHUNK", chunk.to_string());
         c.env("STRATA_G4_CHUNK", chunk.to_string());
         c.env("STRATA_NEMO_CHUNK", chunk.to_string());
-        if let Some(cfg) = s.resolve_stream_config(knobs) {
-            c.env("STRATA_WEIGHT_BUFFERS", cfg.buffers.to_string());
-            c.env("STRATA_WEIGHT_PREFETCH", cfg.prefetch.to_string());
-        }
+        s.set_stream_bench_env(knobs, &mut c);
         c
     };
     let run = |reps, seq| -> anyhow::Result<CappedOutput> {
@@ -5474,37 +5130,13 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
 fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<String>)> {
     let d = arch_default_chunk(arch)?;
     let p = s.pp.iter().max().copied().unwrap_or(0);
+    if s.dense_stream_active() { return Some(calibrate::stream_chunk_candidates(&s.chunk_values, s.ctx, p)); }
     let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
     let mut added: Vec<String> = Vec::new();
     let mut drop = |c: usize, reason: String| match dropped.iter_mut().find(|(r, _)| *r == reason) {
         Some((_, values)) => if !values.contains(&c) { values.push(c) },
         None => dropped.push((reason, vec![c])),
     };
-    if s.dense_stream_active() {
-        let mut chunks: Vec<usize> = Vec::new();
-        let cap = p.max(32);
-        for &c in &s.chunk_values {
-            if chunks.contains(&c) { continue; }
-            if c > s.ctx {
-                drop(c, format!("larger than --ctx {}", s.ctx));
-            } else if c > cap {
-                drop(c, format!("larger than max --pp {p} (adds VRAM scratch without splitting prompts)"));
-            } else {
-                chunks.push(c);
-            }
-        }
-        if chunks.is_empty() {
-            let v = p.min(s.ctx).max(1);
-            chunks.push(v);
-            added.push(format!("chunk {v} added: no given value fits --ctx {} and --pp", s.ctx));
-        }
-        chunks.sort_unstable();
-        let mut notes: Vec<String> = dropped.into_iter()
-            .map(|(reason, values)| format!("chunk {} dropped: {reason}", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")))
-            .collect();
-        notes.extend(added);
-        return Some((chunks.into_iter().map(|c| c as f64).collect(), notes));
-    }
     let mut chunks: Vec<usize> = Vec::new();
     for &c in &s.chunk_values {
         if chunks.contains(&c) {
@@ -5622,115 +5254,6 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
     Ok(picked)
 }
 
-/// Human-readable label for a `WeightStreamConfig` candidate.
-fn stream_config_label(cfg: WeightStreamConfig) -> String {
-    match cfg.mode {
-        WeightStreamMode::Sync => "sync".to_string(),
-        WeightStreamMode::Async => format!("async-{}", cfg.buffers),
-    }
-}
-
-/// Read the value following `flag` in `CalibSettings::extra`, if present.
-fn extra_flag<'a>(extra: &'a [String], flag: &str) -> Option<&'a str> {
-    extra.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
-}
-
-/// Validate dense streaming prerequisites and resolve `stream_configs` and `resident_layers_values`
-/// (auto-deriving feasible `resident_layers` via `GpuModel::stream_budget` when not explicitly given).
-fn prepare_dense_stream_settings(s: &CalibSettings, g: &Gguf, arch: &str) -> anyhow::Result<CalibSettings> {
-    anyhow::ensure!(
-        !rusting_strata::config::OWN_ARCHS.contains(&arch),
-        "dense weight streaming calibration is not supported for '{arch}' models"
-    );
-    anyhow::ensure!(s.device.len() == 1, "dense weight streaming calibration requires a single GPU (--device)");
-    anyhow::ensure!(s.aux.is_none(), "dense weight streaming calibration does not support --mtp-model or --draft-model");
-    anyhow::ensure!(!s.extra.iter().any(|a| a == "--arena"), "dense weight streaming calibration does not support --arena");
-    let (k, v) = effective_kv(&s.kv, extra_flag(&s.extra, "--k"), extra_flag(&s.extra, "--v"))?;
-    anyhow::ensure!(k == "f16" && v == "f16", "dense weight streaming calibration requires f16 K and V caches (--kv f16; got K={k}, V={v})");
-
-    let pinned_buffers = match std::env::var("STRATA_WEIGHT_BUFFERS").ok() {
-        Some(raw) => Some(raw.trim().parse::<usize>().with_context(|| format!("invalid STRATA_WEIGHT_BUFFERS={raw:?} (expected 1 or 2)"))?),
-        None => None,
-    };
-    if let Ok(raw) = std::env::var("STRATA_WEIGHT_PREFETCH") {
-        let p = raw.trim().parse::<usize>().with_context(|| format!("invalid STRATA_WEIGHT_PREFETCH={raw:?} (expected 0 or 1)"))?;
-        anyhow::ensure!(p <= 1, "unsupported STRATA_WEIGHT_PREFETCH={p} (expected 0 or 1)");
-    }
-
-    let m = Model::load(g)?;
-    anyhow::ensure!(!m.cfg.is_moe(), "dense weight streaming calibration applies only to dense models (got MoE model)");
-    let n_layer = m.cfg.n_layer;
-
-    // Open GPU 0 only long enough to inspect async capability and VRAM budget, then drop it before any bench child runs.
-    let (stream_configs, resident_values) = {
-        let gpu = backend::open(s.backend.as_deref(), s.device[0])?;
-        let async_cap = gpu.async_copy_capability();
-        let stream_configs = calibrate::stream_config_candidates(s.weight_stream, async_cap.is_supported(), pinned_buffers)?;
-        let resident_values = if let Some(res) = s.resident_layers {
-            anyhow::ensure!(res <= n_layer, "--resident-layers {res} exceeds model layer count {n_layer}");
-            vec![res]
-        } else if !s.resident_layers_values.is_empty() {
-            let mut v = s.resident_layers_values.clone();
-            for &r in &v {
-                anyhow::ensure!(r <= n_layer, "--resident-layers-values {r} exceeds model layer count {n_layer}");
-            }
-            v.sort_unstable();
-            v.dedup();
-            v
-        } else {
-            let (free0, _) = gpu.mem_info()?;
-            let margin_mb = s.stream_margin_mb()?;
-            let margin = margin_mb << 20;
-            let ram_margin_mb = extra_flag(&s.extra, "--ram-margin").and_then(|x| x.parse::<usize>().ok()).unwrap_or(512);
-            let max_ram_mb = extra_flag(&s.extra, "--max-ram").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
-            let ram_cap = memory::ram_cap((ram_margin_mb as u64) << 20, (max_ram_mb as u64) << 20);
-            let min_chunk = s.chunk_values.iter().copied().min().unwrap_or(32).min(s.ctx).max(1);
-            let fits = |res: usize, cfg: WeightStreamConfig| -> bool {
-                let Ok(b) = GpuModel::stream_budget(&m, &*gpu, s.ctx, min_chunk, res, margin, cfg) else { return false };
-                let Ok(req) = b.required_vram() else { return false };
-                if req > free0 { return false; }
-                if let Some(cap) = ram_cap {
-                    let Ok(host) = b.total_host_bytes(m.ram_estimate(), gpu.name()) else { return false };
-                    if u64::try_from(host).map_or(true, |h| h > cap) { return false; }
-                }
-                true
-            };
-            let base_cfg = stream_configs.first().copied().unwrap_or_else(WeightStreamConfig::sync);
-            let max_sync = (0..=n_layer).rev().find(|&r| fits(r, base_cfg));
-            let Some(max_sync_fit) = max_sync else {
-                anyhow::bail!(
-                    "dense streaming does not fit in free VRAM ({} MiB) even at 0 resident layers with --ctx {} and --chunk {min_chunk}; lower --ctx or --vram-margin",
-                    free0 >> 20, s.ctx
-                );
-            };
-            let max_async2_fit = stream_configs
-                .iter()
-                .find(|c| c.mode == WeightStreamMode::Async && c.buffers == 2)
-                .and_then(|&cfg| (0..=max_sync_fit).rev().find(|&r| fits(r, cfg)));
-            let mut grid = calibrate::resident_layer_grid(n_layer, max_sync_fit, max_async2_fit);
-            // Stage C1: in auto-derived calibration (no explicit `--resident-layers`), prune avoidable
-            // near-full streaming candidates when full residency fits in <= the same complete VRAM.
-            if grid.contains(&n_layer) {
-                grid.retain(|&r| {
-                    r == n_layer || !stream_configs.iter().all(|&cfg| {
-                        GpuModel::assess_avoidable_staging(&m, &*gpu, s.ctx, min_chunk, r, margin, cfg, 0)
-                            .is_ok_and(|a| a.full_residency_feasible)
-                    })
-                });
-            }
-            grid
-        };
-        (stream_configs, resident_values)
-    };
-
-    let mut out = s.clone();
-    out.dense_stream = true;
-    out.stream_configs = stream_configs;
-    out.resident_layers_values = resident_values;
-    out.threads_values.clear();
-    Ok(out)
-}
-
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
@@ -5740,15 +5263,7 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
     let mut space = Vec::new();
     if let Some((chunks, _)) = chunk_candidates(arch, s) { space.push(KnobSpec::new("chunk", chunks, false)); }
-    if s.dense_stream_active() {
-        if s.resident_layers_values.len() > 1 {
-            space.push(KnobSpec::new("resident_layers", s.resident_layers_values.iter().map(|&r| r as f64), true));
-        }
-        if s.stream_configs.len() > 1 {
-            space.push(KnobSpec::new("stream_cfg", (0..s.stream_configs.len()).map(|i| i as f64), true));
-        }
-        return space;
-    }
+    if s.dense_stream_active() { s.add_search_knobs(&mut space); return space; }
     if !own {
         let mtp: Vec<f64> = if has_mtp { vec![0.0, 1.0, 2.0, 4.0] } else { vec![0.0] };
         // `short` skips chunked prefill for prompts shorter than the threshold. The old 16/32/64/128 candidates
@@ -5811,26 +5326,6 @@ fn baseline_knobs(space: &[KnobSpec], arch: &str) -> Knobs {
             "chunk" => default_chunk,
             "short" => 32.0,
             "mtp" => 0.0,
-            _ => s.values.first().copied().unwrap_or(0.0),
-        };
-        k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
-    }
-    k
-}
-
-/// Baseline knobs taking dense streaming into account: smallest safe chunk, highest feasible resident layers,
-/// and `sync` mode (if present in `s.stream_configs`), so `async` and larger chunks are scored against a safe baseline.
-fn baseline_knobs_for(space: &[KnobSpec], arch: &str, settings: &CalibSettings) -> Knobs {
-    if !settings.dense_stream_active() {
-        return baseline_knobs(space, arch);
-    }
-    let mut k = Knobs::default();
-    let sync_idx = settings.stream_configs.iter().position(|c| c.mode == WeightStreamMode::Sync).unwrap_or(0) as f64;
-    for s in space {
-        let v = match s.name.as_str() {
-            "chunk" => s.values.first().copied().unwrap_or(32.0),
-            "resident_layers" => s.values.last().copied().unwrap_or(0.0),
-            "stream_cfg" => sync_idx,
             _ => s.values.first().copied().unwrap_or(0.0),
         };
         k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
@@ -5929,71 +5424,6 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     Ok(path)
 }
 
-/// Pure merge used by dense streaming calibration: writes `dense_stream` without overwriting non-streaming
-/// top-level knobs (`chunk`, `mtp`, `short`, `threads`) or `spec`.
-fn merge_dense_stream_calibration(
-    mut old: serde_json::Value,
-    dense_stream: &serde_json::Value,
-    search: &serde_json::Value,
-    workloads: &serde_json::Value,
-    arch: &str,
-    gpu: &str,
-    bytes: u64,
-) -> serde_json::Value {
-    old["schema"] = json!(2);
-    old["arch"] = json!(arch);
-    old["gpu"] = json!(gpu);
-    old["bytes"] = json!(bytes);
-    old["dense_stream"] = dense_stream.clone();
-    old["dense_stream_search"] = search.clone();
-    if old.get("workloads").is_none() {
-        old["workloads"] = workloads.clone();
-    }
-    old
-}
-
-fn write_dense_stream_calibration(
-    s: &CalibSettings,
-    result: &calibrate::SearchResult,
-    workloads: &[Workload],
-    arch: &str,
-    backend: &str,
-    gpu: &str,
-) -> anyhow::Result<PathBuf> {
-    let path = calibration_path(&s.model, backend, &s.device);
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let old: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let best = &result.best;
-    let first = best.measurements.first().cloned().unwrap_or_default();
-    let res = s.resolve_resident_layers(&best.knobs).unwrap_or(0);
-    let cfg = s.resolve_stream_config(&best.knobs).unwrap_or_default();
-    let chunk = best.knobs.i("chunk").unwrap_or(32);
-    let ds = json!({
-        "resident_layers": res,
-        "weight_stream": cfg.mode.as_str(),
-        "buffers": cfg.buffers,
-        "chunk": chunk,
-        "short": 2,
-        "ctx": s.ctx,
-        "measured": {
-            "prefill_tok_s": round1(first.prefill_tok_s),
-            "decode_tok_s": round1(first.decode_tok_s),
-        },
-    });
-    let search = json!({
-        "samples_used": result.samples_used,
-        "score": round1(result.best.score * 1000.0) / 1000.0,
-        "stop_reason": result.stop_reason,
-        "elapsed_ms": result.elapsed_ms,
-        "seed": result.seed,
-    });
-    let wl = serde_json::to_value(workloads)?;
-    let v = merge_dense_stream_calibration(old, &ds, &search, &wl, arch, gpu, std::fs::metadata(&s.model)?.len());
-    std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
-    write_report(s, result)?;
-    Ok(path)
-}
-
 /// Pure merge used by a spec sweep: it must not replace the engine knobs measured by a previous run.
 fn merge_spec_calibration(mut old: serde_json::Value, spec: &serde_json::Value, arch: &str, gpu: &str, bytes: u64) -> serde_json::Value {
     old["schema"] = json!(2);
@@ -6027,7 +5457,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
     let prepared_ds;
     let s = if s.dense_stream_active() {
-        prepared_ds = prepare_dense_stream_settings(s, &g, &arch)?;
+        prepared_ds = stream_cli::prepare_dense_stream_settings(s, &g, &arch)?;
         &prepared_ds
     } else {
         s
@@ -6050,20 +5480,13 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
     let knob_desc = space.iter().map(|k| {
-        let vals = if k.name == "stream_cfg" {
-            k.values.iter().filter_map(|&v| s.stream_configs.get(v.round() as usize).map(|&c| stream_config_label(c))).collect::<Vec<_>>().join(",")
-        } else {
-            k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(",")
-        };
+        let vals = s.knob_values_label(k);
         format!("{}=[{vals}]", k.name)
     }).collect::<Vec<_>>().join("  ");
     say!("knobs: {knob_desc}");
-    if s.dense_stream_active() {
-        if let Some(res) = s.resident_layers { say!("  resident_layers fixed: {res}"); }
-        if s.stream_configs.len() == 1 { say!("  stream_cfg fixed: {}", stream_config_label(s.stream_configs[0])); }
-    }
+    s.log_fixed_stream_settings();
     if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
-    let base_knobs = baseline_knobs_for(&space, &arch, s);
+    let base_knobs = stream_cli::baseline_knobs_for(&space, &arch, s);
     say!("baseline (current defaults): {}", base_knobs.label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
 
@@ -6122,11 +5545,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         }
     }
     let path = if s.dense_stream_active() {
-        let res = s.resolve_resident_layers(&result.best.knobs).unwrap_or(0);
-        let cfg = s.resolve_stream_config(&result.best.knobs).unwrap_or_default();
-        let chunk = result.best.knobs.i("chunk").unwrap_or(32);
-        say!("dense stream best: --resident-layers {res} --weight-stream {} --chunk {chunk} --short 2 (buffers={})", cfg.mode.as_str(), cfg.buffers);
-        write_dense_stream_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
+        stream_cli::save_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
     } else {
         write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
     };
@@ -6135,15 +5554,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     if let Some((preset, _)) = PRESET.get() {
         let k = &result.best.knobs;
         let set: Vec<(&str, String)> = if s.dense_stream_active() {
-            let res = s.resolve_resident_layers(k).unwrap_or(0);
-            let cfg = s.resolve_stream_config(k).unwrap_or_default();
-            let chunk = k.i("chunk").unwrap_or(32);
-            vec![
-                ("resident-layers", res.to_string()),
-                ("weight-stream", cfg.mode.as_str().to_string()),
-                ("chunk", chunk.to_string()),
-                ("short", "2".to_string()),
-            ]
+            s.stream_preset_keys(k)
         } else {
             ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect()
         };
@@ -6247,13 +5658,7 @@ fn serve_calib_settings(model: &Path, engine: &Engine, margins_mb: &[usize]) -> 
     s.vram_margin = margins_mb.iter().map(usize::to_string).collect();
     s.samples = 12;
     s.pp = vec![512];
-    if engine.resident_layers.is_some() {
-        s.dense_stream = true;
-        s.resident_layers = engine.resident_layers;
-        s.weight_stream = engine.weight_stream;
-        s.chunk_values = vec![32, 64, 128, 256, 512];
-        s.pp = vec![512.min(engine.ctx.saturating_sub(s.tg)).max(1)];
-    }
+    s.apply_serve_stream_options(engine);
     s
 }
 
@@ -9185,231 +8590,6 @@ mod flag_tests {
         assert!(resolve_flags(true, 255, 0, 0).is_ok());
         assert_eq!(resolve_flags(true, 1, 0, 0).unwrap(), (vec![], 1, 0));
     }
-
-    #[test]
-    fn resident_layers_flag_parses_and_rejects_incompatible_options() {
-        for args in [
-            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--mtp", "0", "--resident-layers", "12"],
-            vec!["rustingstrata", "chat", "--model", "m.gguf", "--gpu", "--mtp", "0", "--resident-layers", "12"],
-            vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--mtp", "0", "--resident-layers", "12"],
-            vec!["rustingstrata", "score", "--model", "m.gguf", "--input", "in.json", "--gpu", "--mtp", "0", "--resident-layers", "12"],
-            vec!["rustingstrata", "perplexity", "--model", "m.gguf", "--file", "in.txt", "--gpu", "--mtp", "0", "--resident-layers", "12"],
-            vec!["rustingstrata", "serve", "--gpu", "--mtp", "0", "--resident-layers", "12"],
-            vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--resident-layers", "12", "--kv", "q2"],
-            vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--resident-layers", "12", "--kv", "q4"],
-            vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--resident-layers", "12", "--kv", "q8"],
-        ] {
-            let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
-            let engine = match &cmd {
-                super::Cmd::Generate { engine, .. }
-                | super::Cmd::Chat { engine, .. }
-                | super::Cmd::Bench { engine, .. }
-                | super::Cmd::Score { engine, .. }
-                | super::Cmd::Perplexity { engine, .. }
-                | super::Cmd::Serve { engine, .. } => engine,
-                _ => unreachable!(),
-            };
-            assert_eq!(engine.resident_layers, Some(12));
-            engine.validate_streaming_cli().unwrap();
-        }
-
-        for (bad_args, needle) in [
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--resident-layers", "12"], "--gpu"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--arena"], "--arena"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--rpc", "127.0.0.1:50052"], "--rpc"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--device", "0,1"], "single GPU"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--split", "100"], "--split"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--chunk", "dynamic"], "fixed --chunk"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--mtp", "1"], "--mtp 0"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--spec-type", "ngram"], "--spec-type none"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--lora", "a.gguf:1.0"], "--lora"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--draft-model", "d.gguf"], "--draft-model"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--mtp-model", "m.gguf"], "--mtp-model"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--prompt-cache", "c.stratapc"], "--prompt-cache"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--kv", "q5"], "f16 K and V"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--kv", "f16-q8"], "V=q8"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--k", "q8"], "K=q8"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--v", "q4"], "V=q4"),
-        ] {
-            let super::Cmd::Generate { engine, .. } = super::Cli::try_parse_from(bad_args).unwrap().cmd.unwrap() else { unreachable!() };
-            let msg = engine.validate_streaming_cli().unwrap_err().to_string();
-            assert!(msg.contains(needle), "expected {needle} in {msg}");
-        }
-
-        // Serve --parallel > 1 rejected via run validation check
-        let super::Cmd::Serve { host, mut engine, .. } = super::Cli::try_parse_from([
-            "rustingstrata", "serve", "--gpu", "--parallel", "2", "--resident-layers", "12",
-        ]).unwrap().cmd.unwrap() else { unreachable!() };
-        engine.parallel = host.parallel;
-        assert!(engine.validate_streaming_cli().unwrap_err().to_string().contains("--parallel > 1"));
-
-        let super::Cmd::Serve { engine, .. } = super::Cli::try_parse_from([
-            "rustingstrata", "serve", "--gpu", "--resident-layers", "12",
-        ]).unwrap().cmd.unwrap() else { unreachable!() };
-        engine.with(&serde_json::json!({"kv": "q8"})).unwrap().validate_streaming_cli().unwrap();
-        assert!(engine.with(&serde_json::json!({"kv": "q5"})).unwrap().validate_streaming_cli().unwrap_err().to_string().contains("f16 K and V"));
-
-        // Architecture-level OWN_ARCHS rejection via open_model_with_defer
-        let super::Cmd::Generate { mut engine, .. } = super::Cli::try_parse_from([
-            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--mtp", "0", "--resident-layers", "4",
-        ]).unwrap().cmd.unwrap() else { unreachable!() };
-        let own_path = std::env::temp_dir().join(format!("strata_stream_own_arch_{}.gguf", std::process::id()));
-        let mut gguf = Vec::new();
-        gguf.extend_from_slice(b"GGUF");
-        gguf.extend_from_slice(&3u32.to_le_bytes());
-        gguf.extend_from_slice(&0u64.to_le_bytes());
-        gguf.extend_from_slice(&1u64.to_le_bytes());
-        let k = b"general.architecture";
-        gguf.extend_from_slice(&(k.len() as u64).to_le_bytes());
-        gguf.extend_from_slice(k);
-        gguf.extend_from_slice(&8u32.to_le_bytes());
-        let v = b"gemma4";
-        gguf.extend_from_slice(&(v.len() as u64).to_le_bytes());
-        gguf.extend_from_slice(v);
-        gguf.resize(gguf.len().next_multiple_of(32), 0);
-        std::fs::write(&own_path, &gguf).unwrap();
-        let err = engine.open_model_with_defer(&own_path, true).err().unwrap().to_string();
-        let _ = std::fs::remove_file(&own_path);
-        assert!(err.contains("is not supported for 'gemma4' models"), "{err}");
-    }
-
-    #[test]
-    fn streamed_cache_respects_combined_host_cap() {
-        let mib = 1u64 << 20;
-        assert_eq!(super::stream_cache_ram_with_cap(512, 900 * mib, 700 * mib).unwrap(), 200);
-        assert_eq!(super::stream_cache_ram_with_cap(512, 900 * mib + 700_000, 700 * mib).unwrap(), 200);
-        assert_eq!(super::stream_cache_ram_with_cap(128, 900 * mib, 700 * mib).unwrap(), 128);
-        assert_eq!(super::stream_cache_ram_with_cap(512, 700 * mib, 700 * mib).unwrap(), 0);
-        assert!(super::stream_cache_ram_with_cap(0, 700 * mib - 1, 700 * mib).unwrap_err().to_string().contains("RAM cap"));
-    }
-
-    #[test]
-    fn weight_stream_flag_env_and_bench_json() {
-        use rusting_strata::backend::AsyncCopyCapability;
-        use rusting_strata::gpu_model::{DenseStreamStats, WeightStreamConfig, WeightStreamMode};
-
-        // 1. --weight-stream parses across subcommands with --resident-layers.
-        for mode_str in ["sync", "async"] {
-            let expected = WeightStreamMode::parse(mode_str).unwrap();
-            for args in [
-                vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--mtp", "0", "--resident-layers", "12", "--weight-stream", mode_str],
-                vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--mtp", "0", "--resident-layers", "12", "--weight-stream", mode_str],
-                vec!["rustingstrata", "score", "--model", "m.gguf", "--input", "in.json", "--gpu", "--mtp", "0", "--resident-layers", "12", "--weight-stream", mode_str],
-                vec!["rustingstrata", "perplexity", "--model", "m.gguf", "--file", "in.txt", "--gpu", "--mtp", "0", "--resident-layers", "12", "--weight-stream", mode_str],
-                vec!["rustingstrata", "serve", "--gpu", "--mtp", "0", "--resident-layers", "12", "--weight-stream", mode_str],
-            ] {
-                let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
-                let engine = match &cmd {
-                    super::Cmd::Generate { engine, .. }
-                    | super::Cmd::Bench { engine, .. }
-                    | super::Cmd::Score { engine, .. }
-                    | super::Cmd::Perplexity { engine, .. }
-                    | super::Cmd::Serve { engine, .. } => engine,
-                    _ => unreachable!(),
-                };
-                assert_eq!(engine.weight_stream, Some(expected));
-                engine.validate_streaming_cli().unwrap();
-            }
-        }
-
-        // 2. Invalid --weight-stream argument value rejected at parse time.
-        assert!(super::Cli::try_parse_from([
-            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--weight-stream", "turbo"
-        ]).is_err());
-
-        // 3. --weight-stream without --resident-layers must be rejected.
-        for mode_str in ["sync", "async"] {
-            let super::Cmd::Generate { engine, .. } = super::Cli::try_parse_from([
-                "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--weight-stream", mode_str,
-            ]).unwrap().cmd.unwrap() else { unreachable!() };
-            let msg = engine.validate_streaming_cli().unwrap_err().to_string();
-            assert!(msg.contains("--weight-stream requires --resident-layers"), "{msg}");
-        }
-
-        // 4. Default mode when --weight-stream is omitted is sync (1 buffer, prefetch 0).
-        let super::Cmd::Generate { engine: def_engine, .. } = super::Cli::try_parse_from([
-            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12",
-        ]).unwrap().cmd.unwrap() else { unreachable!() };
-        assert_eq!(def_engine.effective_weight_stream_config_with(None, None).unwrap(), Some(WeightStreamConfig::sync()));
-        assert_eq!(def_engine.effective_weight_stream_config_with(Some("1"), Some("0")).unwrap(), Some(WeightStreamConfig::sync()));
-        assert!(def_engine.effective_weight_stream_config_with(Some("2"), Some("0")).unwrap_err().to_string().contains("STRATA_WEIGHT_BUFFERS=1"));
-        assert!(def_engine.effective_weight_stream_config_with(Some("1"), Some("1")).unwrap_err().to_string().contains("requires STRATA_WEIGHT_PREFETCH=0"));
-
-        // 5. Async single-buffer, double-buffer, and invalid env rejection.
-        let super::Cmd::Generate { engine: async_engine, .. } = super::Cli::try_parse_from([
-            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--weight-stream", "async",
-        ]).unwrap().cmd.unwrap() else { unreachable!() };
-        assert_eq!(async_engine.effective_weight_stream_config_with(None, None).unwrap(), Some(WeightStreamConfig::async_double()));
-        assert_eq!(async_engine.effective_weight_stream_config_with(Some("1"), Some("0")).unwrap(), Some(WeightStreamConfig::async_single()));
-        assert_eq!(async_engine.effective_weight_stream_config_with(Some("2"), Some("0")).unwrap(), Some(WeightStreamConfig::async_double()));
-        assert!(async_engine.effective_weight_stream_config_with(Some("0"), Some("0")).is_err());
-        assert!(async_engine.effective_weight_stream_config_with(Some("3"), Some("0")).is_err());
-        assert_eq!(async_engine.effective_weight_stream_config_with(Some("2"), Some("1")).unwrap(), Some(WeightStreamConfig::async_double_prefetch()));
-        assert!(async_engine.effective_weight_stream_config_with(Some("1"), Some("1")).is_err());
-        assert!(async_engine.effective_weight_stream_config_with(Some("2"), Some("2")).is_err());
-
-        // 6. /api/load JSON support for weight_stream.
-        let super::Cmd::Serve { engine: srv, .. } = super::Cli::try_parse_from([
-            "rustingstrata", "serve", "--gpu", "--resident-layers", "12",
-        ]).unwrap().cmd.unwrap() else { unreachable!() };
-        let srv_async = srv.with(&serde_json::json!({"weight_stream": "async"})).unwrap();
-        assert_eq!(srv_async.weight_stream, Some(WeightStreamMode::Async));
-        srv_async.validate_streaming_cli().unwrap();
-        assert!(srv.with(&serde_json::json!({"weight_stream": "invalid"})).is_err());
-
-        // 7. Benchmark JSON reports effective configuration and telemetry cleanly.
-        let sample_stats = DenseStreamStats {
-            resident_layers: 12,
-            total_layers: 32,
-            mode: WeightStreamMode::Async,
-            buffers: 2,
-            prefetch: 0,
-            capability: AsyncCopyCapability::DedicatedCopyQueue,
-            copy_queue_overlap: true,
-            staging_slot_bytes: 62_555_136,
-            staging_total_bytes: 104_498_176,
-            staging_slot_capacities: [62_555_136, 41_943_040],
-            packed_host_bytes: 1_233_400_000,
-            host_slab_bytes: 1_233_403_904,
-            host_pinned: true,
-            pinned_host_bytes: 1_233_403_904,
-            htod_bytes: 2_466_800_000,
-            htod_transfers: 40,
-            per_layer_host_syncs: 0,
-            consumed_waits: 36,
-            ready_waits: 40,
-            slot_transfers: [20, 20],
-            overlap_opportunities: 38,
-            ping_pong_switches: 38,
-            transfer_submit_ns: 12_500_000,
-            sync_wait_ns: 3_200_000,
-            layer_compute_dispatch_ns: 45_000_000,
-            op_wall_ns: 60_000_000,
-            device_op_ns: 55_000_000,
-            device_op_samples: 2,
-            measured_rss_bytes: Some(2_000_000_000),
-            measured_hwm_bytes: Some(2_100_000_000),
-        };
-        let j = super::dense_stream_bench_json(
-            Some(sample_stats),
-            12,
-            32,
-            WeightStreamConfig::async_double(),
-            AsyncCopyCapability::DedicatedCopyQueue,
-        );
-        assert_eq!(j["active"], true);
-        assert_eq!(j["mode"], "async");
-        assert_eq!(j["buffers"], 2);
-        assert_eq!(j["prefetch"], 0);
-        assert_eq!(j["async_capability"], "dedicated_copy_queue");
-        assert_eq!(j["copy_queue_overlap"], true);
-        assert_eq!(j["per_layer_host_syncs"], 0);
-        assert_eq!(j["staging_slot_bytes"], 62_555_136);
-        assert_eq!(j["staging_bytes"], 104_498_176);
-        assert_eq!(j["staging_slot_capacities"], serde_json::json!([62_555_136, 41_943_040]));
-        assert_eq!(j["slot_transfers"], serde_json::json!([20, 20]));
-        assert_eq!(j["overlap_opportunities"], 38);
-    }
 }
 
 #[cfg(test)]
@@ -10210,150 +9390,6 @@ mod calibrate_cli_tests {
         let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
         assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
         assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
-    }
-
-    #[test]
-    fn dense_stream_margin_defaults_only_when_omitted() {
-        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
-        assert_eq!(s.stream_margin_mb().unwrap(), 512);
-        s.vram_margin = vec!["0".into()];
-        assert_eq!(s.stream_margin_mb().unwrap(), 0);
-        s.vram_margin = vec!["0:400".into()];
-        assert_eq!(s.stream_margin_mb().unwrap(), 400);
-        s.vram_margin = vec!["1:400".into()];
-        assert!(s.stream_margin_mb().is_err());
-    }
-
-    #[test]
-    fn calibrate_parses_dense_streaming_flags() {
-        let cli = Cli::try_parse_from([
-            "rustingstrata", "calibrate", "--model", "m.gguf",
-            "--dense-stream", "--weight-stream", "async", "--resident-layers-values", "0,6,12",
-        ]).unwrap();
-        let Some(Cmd::Calibrate { dense_stream, resident_layers_values, setup, .. }) = cli.cmd else {
-            panic!("expected calibrate");
-        };
-        assert!(dense_stream);
-        assert_eq!(resident_layers_values, Some(vec![0, 6, 12]));
-        assert_eq!(setup.resident_layers, None);
-        assert_eq!(setup.weight_stream, Some(WeightStreamMode::Async));
-
-        let cli2 = Cli::try_parse_from([
-            "rustingstrata", "calibrate", "--model", "m.gguf", "--resident-layers", "12",
-        ]).unwrap();
-        let Some(Cmd::Calibrate { dense_stream, resident_layers_values, setup, .. }) = cli2.cmd else {
-            panic!("expected calibrate");
-        };
-        assert!(!dense_stream);
-        assert_eq!(resident_layers_values, None);
-        assert_eq!(setup.resident_layers, Some(12));
-        // `CalibSetup::args()` does not emit --resident-layers or --weight-stream so bench_sample_args never duplicates them.
-        assert!(!setup.args().iter().any(|a| a == "--resident-layers" || a == "--weight-stream"));
-    }
-
-    #[test]
-    fn dense_stream_space_baseline_and_bench_args() {
-        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
-        s.dense_stream = true;
-        s.ctx = 256;
-        s.pp = vec![128];
-        s.tg = 64;
-        s.chunk_values = vec![32, 64, 128, 256, 512];
-        s.resident_layers_values = vec![0, 6, 12];
-        s.stream_configs = vec![
-            WeightStreamConfig::sync(),
-            WeightStreamConfig::async_single(),
-            WeightStreamConfig::async_double(),
-        ];
-
-        let space = build_space("qwen3", &s, true);
-        let names: Vec<&str> = space.iter().map(|k| k.name.as_str()).collect();
-        assert_eq!(names, vec!["chunk", "resident_layers", "stream_cfg"]);
-        assert_eq!(space[0].values, vec![32.0, 64.0, 128.0]); // 256 and 512 dropped (> max pp 128)
-        assert!(!space[0].reload);
-        assert!(space[1].reload);
-        assert!(space[2].reload);
-
-        let base = baseline_knobs_for(&space, "qwen3", &s);
-        assert_eq!(base.i("chunk"), Some(32));
-        assert_eq!(base.i("resident_layers"), Some(12));
-        assert_eq!(base.i("stream_cfg"), Some(0)); // sync
-
-        let mut cand = base.clone();
-        cand.set("chunk", 64.0);
-        cand.set("resident_layers", 6.0);
-        cand.set("stream_cfg", 2.0); // async-2
-        let args: Vec<String> = bench_sample_args(&s, &cand, &[128], 2, Path::new("out.json"), None)
-            .into_iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        let val = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str());
-        assert_eq!(val("--chunk"), Some("64"));
-        assert_eq!(val("--mtp"), Some("0"));
-        assert_eq!(val("--short"), Some("2"));
-        assert_eq!(val("--resident-layers"), Some("6"));
-        assert_eq!(val("--weight-stream"), Some("async"));
-        assert_eq!(s.resolve_stream_config(&cand), Some(WeightStreamConfig::async_double()));
-    }
-
-    #[test]
-    fn dense_stream_calibration_merge_and_load_preserve_existing_knobs() {
-        let old = serde_json::json!({
-            "schema": 2,
-            "chunk": 4096,
-            "mtp": 2,
-            "short": 32,
-            "spec": {"prose": {"spec_type": "ngram-simple"}}
-        });
-        let ds = serde_json::json!({
-            "resident_layers": 12,
-            "weight_stream": "async",
-            "buffers": 2,
-            "chunk": 64,
-            "short": 2,
-        });
-        let merged = merge_dense_stream_calibration(
-            old,
-            &ds,
-            &serde_json::json!({"samples_used": 10, "score": 2.1}),
-            &serde_json::json!([{"pp": 128, "tg": 64, "task": "prose"}]),
-            "qwen3",
-            "GTX 1050",
-            12345,
-        );
-        // Existing non-streaming knobs and spec section stay intact.
-        assert_eq!(merged["chunk"], 4096);
-        assert_eq!(merged["mtp"], 2);
-        assert_eq!(merged["spec"]["prose"]["spec_type"], "ngram-simple");
-        assert_eq!(merged["dense_stream"]["resident_layers"], 12);
-        assert_eq!(merged["dense_stream"]["chunk"], 64);
-
-        // Loader picks up calibrated async-2 when no CLI/env overrides are given.
-        assert_eq!(
-            calibrated_dense_stream_config(&merged, None, None, None).unwrap(),
-            WeightStreamConfig::async_double()
-        );
-        // Explicit env STRATA_WEIGHT_BUFFERS=1 overrides calibrated buffers=2.
-        assert_eq!(
-            calibrated_dense_stream_config(&merged, None, Some("1"), None).unwrap(),
-            WeightStreamConfig::async_single()
-        );
-        // Explicit CLI --weight-stream sync ignores incompatible calibrated buffers=2 cleanly.
-        assert_eq!(
-            calibrated_dense_stream_config(&merged, Some(WeightStreamMode::Sync), None, None).unwrap(),
-            WeightStreamConfig::sync()
-        );
-    }
-
-    #[test]
-    fn serve_calib_settings_forwards_dense_stream_options() {
-        let Cli { cmd: Some(Cmd::Serve { engine, .. }), .. } = Cli::try_parse_from([
-            "rustingstrata", "serve", "--gpu", "--ctx", "256", "--resident-layers", "12", "--weight-stream", "async",
-        ]).unwrap() else { panic!("expected serve") };
-        let s = serve_calib_settings(Path::new("m.gguf"), &engine, &[256]);
-        assert!(s.dense_stream_active());
-        assert_eq!(s.resident_layers, Some(12));
-        assert_eq!(s.weight_stream, Some(WeightStreamMode::Async));
-        assert_eq!(s.chunk_values, vec![32, 64, 128, 256, 512]);
-        assert_eq!(s.pp, vec![192]); // 256 - 64 = 192 fits ctx
     }
 }
 

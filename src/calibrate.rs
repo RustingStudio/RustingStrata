@@ -444,6 +444,57 @@ pub fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, 
     (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
 }
 
+/// Filter streaming calibration chunks against the prompt and context limits.
+#[doc(hidden)]
+pub fn stream_chunk_candidates(values: &[usize], ctx: usize, p: usize) -> (Vec<f64>, Vec<String>) {
+    let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
+    let mut drop = |c: usize, reason: String| match dropped.iter_mut().find(|(r, _)| *r == reason) {
+        Some((_, values)) => if !values.contains(&c) { values.push(c) },
+        None => dropped.push((reason, vec![c])),
+    };
+    let mut chunks: Vec<usize> = Vec::new();
+    let cap = p.max(32);
+    for &c in values {
+        if chunks.contains(&c) { continue; }
+        if c > ctx {
+            drop(c, format!("larger than --ctx {}", ctx));
+        } else if c > cap {
+            drop(c, format!("larger than max --pp {p} (adds VRAM scratch without splitting prompts)"));
+        } else {
+            chunks.push(c);
+        }
+    }
+    if chunks.is_empty() {
+        let v = p.min(ctx).max(1);
+        chunks.push(v);
+        added.push(format!("chunk {v} added: no given value fits --ctx {} and --pp", ctx));
+    }
+    chunks.sort_unstable();
+    let mut notes: Vec<String> = dropped.into_iter()
+        .map(|(reason, values)| format!("chunk {} dropped: {reason}", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")))
+        .collect();
+    notes.extend(added);
+    (chunks.into_iter().map(|c| c as f64).collect(), notes)
+}
+
+/// Streaming baseline with the smallest candidate chunk, highest residency and sync mode when available.
+#[doc(hidden)]
+pub fn stream_baseline_knobs(space: &[KnobSpec], configs: &[WeightStreamConfig]) -> Knobs {
+    let mut k = Knobs::default();
+    let sync_idx = configs.iter().position(|c| c.mode == WeightStreamMode::Sync).unwrap_or(0) as f64;
+    for s in space {
+        let v = match s.name.as_str() {
+            "chunk" => s.values.first().copied().unwrap_or(32.0),
+            "resident_layers" => s.values.last().copied().unwrap_or(0.0),
+            "stream_cfg" => sync_idx,
+            _ => s.values.first().copied().unwrap_or(0.0),
+        };
+        k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
+    }
+    k
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
