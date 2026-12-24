@@ -1,7 +1,7 @@
 //! Universal calibration search.
 //!
-//! This module is the model- and backend-agnostic half of `rustingstrata calibrate`. It knows nothing about GGUFs,
-//! GPUs or tokenizers: the caller supplies a `measure` closure that, given a set of knobs and a workload matrix,
+//! This module is the model- and backend-agnostic half of `rustingstrata calibrate`. It performs no GGUF reads,
+//! GPU probing or tokenization: the caller supplies a `measure` closure that, given a set of knobs and a workload matrix,
 //! returns throughput numbers. That makes the same search usable with every engine the binary supports.
 //!
 //! The search is deliberately small-budget and noise-aware:
@@ -11,6 +11,7 @@
 //!   * a hard sample budget with early stopping,
 //!   * a baseline measured with the settings a user gets today, not the first point of the search space.
 
+use crate::gpu_model::{WeightStreamConfig, WeightStreamMode};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -370,6 +371,130 @@ where F: FnMut(&Knobs, &[Workload]) -> Result<Vec<Measurement>>
     })
 }
 
+/// Valid `WeightStreamConfig` candidates to search for dense streaming, given optional pinned CLI `--weight-stream`,
+/// backend async support, and optional `STRATA_WEIGHT_BUFFERS`.
+#[doc(hidden)]
+pub fn stream_config_candidates(
+    mode: Option<WeightStreamMode>,
+    async_supported: bool,
+    pinned_buffers: Option<usize>,
+) -> anyhow::Result<Vec<WeightStreamConfig>> {
+    if let Some(b) = pinned_buffers {
+        anyhow::ensure!(b == 1 || b == 2, "invalid STRATA_WEIGHT_BUFFERS={b} (expected 1 or 2)");
+    }
+    match mode {
+        Some(WeightStreamMode::Sync) => {
+            anyhow::ensure!(pinned_buffers.is_none_or(|b| b == 1), "--weight-stream sync requires STRATA_WEIGHT_BUFFERS=1");
+            Ok(vec![WeightStreamConfig::sync()])
+        }
+        Some(WeightStreamMode::Async) => {
+            anyhow::ensure!(async_supported, "--weight-stream async is not supported on this backend/device");
+            Ok(match pinned_buffers {
+                Some(1) => vec![WeightStreamConfig::async_single()],
+                Some(2) => vec![WeightStreamConfig::async_double()],
+                _ => vec![WeightStreamConfig::async_single(), WeightStreamConfig::async_double()],
+            })
+        }
+        None => {
+            let mut v = Vec::new();
+            if pinned_buffers.is_none_or(|b| b == 1) {
+                v.push(WeightStreamConfig::sync());
+            }
+            if async_supported {
+                if pinned_buffers.is_none_or(|b| b == 1) { v.push(WeightStreamConfig::async_single()); }
+                if pinned_buffers.is_none_or(|b| b == 2) { v.push(WeightStreamConfig::async_double()); }
+            }
+            anyhow::ensure!(!v.is_empty(), "STRATA_WEIGHT_BUFFERS=2 requires an async-capable backend");
+            Ok(v)
+        }
+    }
+}
+
+/// Compact, sorted, deduplicated candidate grid of `resident_layers` in `0..=max_sync_fit`.
+/// Always includes `0`, `max_sync_fit`, and `max_async2_fit` (when smaller than `max_sync_fit`) so the search
+/// directly compares max-resident sync against max-resident double-buffered async.
+#[doc(hidden)]
+pub fn resident_layer_grid(n_layer: usize, max_sync_fit: usize, max_async2_fit: Option<usize>) -> Vec<usize> {
+    let hi = max_sync_fit.min(n_layer);
+    let mut v = vec![0, hi];
+    if let Some(a) = max_async2_fit.map(|x| x.min(hi)) {
+        v.push(a);
+    }
+    if hi >= 4 {
+        v.push(hi / 4);
+        v.push(hi / 2);
+        v.push((hi * 3) / 4);
+    } else if hi >= 2 {
+        v.push(hi / 2);
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Mean prefill and decode rates, with draft counts summed across valid samples.
+#[doc(hidden)]
+pub fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Option<(usize, usize)>) {
+    let valid: Vec<_> = samples.iter().filter(|m| m.valid()).collect();
+    if valid.is_empty() { return (None, None, None); }
+    let count = valid.len() as f64;
+    let (prefill, decode, offered, accepted) = valid.iter().fold((0.0, 0.0, 0usize, 0usize), |a, m| {
+        (a.0 + m.prefill_tok_s, a.1 + m.decode_tok_s, a.2 + m.drafts_offered, a.3 + m.drafts_accepted)
+    });
+    (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
+}
+
+/// Filter streaming calibration chunks against the prompt and context limits.
+#[doc(hidden)]
+pub fn stream_chunk_candidates(values: &[usize], ctx: usize, p: usize) -> (Vec<f64>, Vec<String>) {
+    let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
+    let mut drop = |c: usize, reason: String| match dropped.iter_mut().find(|(r, _)| *r == reason) {
+        Some((_, values)) => if !values.contains(&c) { values.push(c) },
+        None => dropped.push((reason, vec![c])),
+    };
+    let mut chunks: Vec<usize> = Vec::new();
+    let cap = p.max(32);
+    for &c in values {
+        if chunks.contains(&c) { continue; }
+        if c > ctx {
+            drop(c, format!("larger than --ctx {}", ctx));
+        } else if c > cap {
+            drop(c, format!("larger than max --pp {p} (adds VRAM scratch without splitting prompts)"));
+        } else {
+            chunks.push(c);
+        }
+    }
+    if chunks.is_empty() {
+        let v = p.min(ctx).max(1);
+        chunks.push(v);
+        added.push(format!("chunk {v} added: no given value fits --ctx {} and --pp", ctx));
+    }
+    chunks.sort_unstable();
+    let mut notes: Vec<String> = dropped.into_iter()
+        .map(|(reason, values)| format!("chunk {} dropped: {reason}", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")))
+        .collect();
+    notes.extend(added);
+    (chunks.into_iter().map(|c| c as f64).collect(), notes)
+}
+
+/// Streaming baseline with the smallest candidate chunk, highest residency and sync mode when available.
+#[doc(hidden)]
+pub fn stream_baseline_knobs(space: &[KnobSpec], configs: &[WeightStreamConfig]) -> Knobs {
+    let mut k = Knobs::default();
+    let sync_idx = configs.iter().position(|c| c.mode == WeightStreamMode::Sync).unwrap_or(0) as f64;
+    for s in space {
+        let v = match s.name.as_str() {
+            "chunk" => s.values.first().copied().unwrap_or(32.0),
+            "resident_layers" => s.values.last().copied().unwrap_or(0.0),
+            "stream_cfg" => sync_idx,
+            _ => s.values.first().copied().unwrap_or(0.0),
+        };
+        k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
+    }
+    k
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +664,35 @@ mod tests {
         let bases = [base(), base()];
         assert!((aggregate_score(&[base(), bad.clone()], &bases, &Objective::balanced()) - 1.0).abs() < 1e-9);
         assert_eq!(aggregate_score(&[bad], &bases, &Objective::balanced()), 0.0);
+    }
+
+    #[test]
+    fn stream_config_candidates_respect_backend_and_pins() {
+        assert_eq!(
+            stream_config_candidates(None, true, None).unwrap(),
+            vec![WeightStreamConfig::sync(), WeightStreamConfig::async_single(), WeightStreamConfig::async_double()]
+        );
+        assert_eq!(
+            stream_config_candidates(None, false, None).unwrap(),
+            vec![WeightStreamConfig::sync()]
+        );
+        assert_eq!(
+            stream_config_candidates(Some(WeightStreamMode::Async), true, None).unwrap(),
+            vec![WeightStreamConfig::async_single(), WeightStreamConfig::async_double()]
+        );
+        assert_eq!(
+            stream_config_candidates(Some(WeightStreamMode::Async), true, Some(2)).unwrap(),
+            vec![WeightStreamConfig::async_double()]
+        );
+        assert!(stream_config_candidates(Some(WeightStreamMode::Async), false, None).is_err());
+        assert!(stream_config_candidates(Some(WeightStreamMode::Sync), true, Some(2)).is_err());
+        assert!(stream_config_candidates(None, false, Some(2)).is_err());
+    }
+
+    #[test]
+    fn resident_layer_grid_includes_zero_sync_max_and_async2_max() {
+        assert_eq!(resident_layer_grid(32, 14, Some(12)), vec![0, 3, 7, 10, 12, 14]);
+        assert_eq!(resident_layer_grid(24, 0, Some(0)), vec![0]);
+        assert_eq!(resident_layer_grid(24, 3, Some(2)), vec![0, 1, 2, 3]);
     }
 }

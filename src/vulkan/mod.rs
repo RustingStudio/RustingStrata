@@ -360,6 +360,8 @@ struct State {
     tlag: u64,
     /// `tval` after the last `copy_beside` / `copy_independent`: `copy_join` folds it into `twait`.
     cwait: u64,
+    /// `cval` value recorded by `copy_waits` / `copy_beside` for the next `copy_independent` transfer.
+    copy_bwait: u64,
     pipes: HashMap<(&'static str, Vec<u32>), vk::Pipeline>,
     fence: vk::Fence,
     staging: (vk::Buffer, vk::DeviceMemory),
@@ -681,7 +683,7 @@ impl Vk {
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
-            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
+            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
@@ -966,6 +968,7 @@ impl Inner {
                 st.tring.clear();
                 st.cstaged = false;
                 st.cwait = 0;
+                st.copy_bwait = 0;
             }
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
                 let mut t = vec![0u64; 2 * names.len()];
@@ -1490,6 +1493,7 @@ impl Backend for Vk {
             self.0.ring_wait(&mut st, at, c.len())?;
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
             let cb = self.0.open_cb(&mut st)?;
+            if !st.batch { self.0.barrier(cb, false); }
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
             // Inside `batch` the copy may overlap the dispatches after it; the batch ends with a barrier.
@@ -1658,36 +1662,42 @@ impl Backend for Vk {
         Ok(())
     }
     fn copy_beside_overlaps(&self) -> bool { self.0.tq.is_some() && std::env::var_os("STRATA_VK_NO_COPY_BESIDE").is_none() }
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        if self.copy_beside_overlaps() {
+            crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+        } else {
+            crate::backend::AsyncCopyCapability::SingleQueueGpuAsync
+        }
+    }
+    fn main_mark(&self) -> anyhow::Result<usize> {
+        if !self.copy_beside_overlaps() { return Ok(0); }
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch, "main_mark inside a graph or batch");
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval as usize)
+    }
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return Ok(()); }
+        let mut st = self.0.st();
+        st.copy_bwait = st.copy_bwait.max(main_mark as u64);
+        Ok(())
+    }
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if !self.copy_beside_overlaps() { return f(); }
-        let (prev, prev_tval) = {
+        {
             let mut st = self.0.st();
             ensure!(st.rec.is_none() && !st.batch, "copy_beside inside a graph or batch");
             self.0.submit(&mut st, None, false)?;
-            st.bwait = st.cval;
-            (std::mem::replace(&mut st.beside, true), st.tval)
-        };
-        struct Off<'a>(&'a Inner, bool);
-        impl Drop for Off<'_> {
-            fn drop(&mut self) { self.0.st().beside = self.1; }
+            st.copy_bwait = st.copy_bwait.max(st.cval);
         }
-        let r = {
-            let _off = Off(&self.0, prev);
-            f()
-        };
-        let mut st = self.0.st();
-        self.0.tsubmit(&mut st)?;
-        if st.tval > prev_tval {
-            st.cwait = st.cwait.max(st.tval);
-        }
-        r
+        self.copy_independent(f)
     }
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if !self.copy_beside_overlaps() { return f(); }
         let (prev, prev_tval) = {
             let mut st = self.0.st();
             ensure!(st.rec.is_none() && !st.batch, "copy_independent inside a graph or batch");
-            st.bwait = 0;
+            st.bwait = std::mem::take(&mut st.copy_bwait);
             (std::mem::replace(&mut st.beside, true), st.tval)
         };
         struct Off<'a>(&'a Inner, bool);
@@ -1699,17 +1709,22 @@ impl Backend for Vk {
             f()
         };
         let mut st = self.0.st();
-        self.0.tsubmit(&mut st)?;
+        let tsub = self.0.tsubmit(&mut st);
+        st.bwait = 0;
         if st.tval > prev_tval {
             st.cwait = st.cwait.max(st.tval);
         }
-        r
+        r?;
+        tsub
     }
     fn copy_join(&self) -> anyhow::Result<()> {
         if !self.copy_beside_overlaps() { return Ok(()); }
         let mut st = self.0.st();
-        if st.cwait > 0 {
-            st.twait = st.twait.max(st.cwait);
+        let tv = st.cwait;
+        if tv > 0 {
+            // Submit any already-recorded compute first so only ops queued AFTER copy_join depend on `tv`.
+            self.0.submit(&mut st, None, false)?;
+            st.twait = st.twait.max(tv);
             st.cwait = 0;
         }
         Ok(())

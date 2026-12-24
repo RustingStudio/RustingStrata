@@ -104,7 +104,8 @@ table's path in the **n-gram table (PLE)** field. On the command line, use `--mo
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
 `"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk` (`"dynamic"` or a token count), `parallel`, `device` as a string such as
 `"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `ple_rows` (`auto`,
-`ram`, `disk`, or `""` for the `--router` section's or the server's own), `status_interval`, `pretty` and `graph`.
+`ram`, `disk`, or `""` for the `--router` section's or the server's own), `resident_layers`, `weight_stream`,
+`status_interval`, `pretty` and `graph`.
 
 ### Tools (MCP)
 
@@ -211,6 +212,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
+| `--resident-layers N` | all layers | Dense GPU models: keep the first `N` layers resident in VRAM and stream the rest from host RAM. |
+| `--weight-stream MODE` | One-buffer async when supported, otherwise one-buffer sync | Dense streaming transfer mode. Requires `--resident-layers N`. A saved streaming calibration can supply the mode and buffer count. |
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
   context the model was trained on.
@@ -228,6 +231,28 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   the most likely next token at 5% of positions. The run ends with a `tail skip: N of M CPU expert picks dropped` line.
 - `--tail-skip` works on the main engine and Inkling 2, not with `--parallel`, and on Inkling 2 not with
   `--fixed-experts`. The idea is PolyStrata's route tail skip.
+- `--resident-layers` / `--weight-stream`: keeps dense layer computation on a single GPU (`--gpu`) while streaming
+  layers `N..n_layer` from host RAM through reusable VRAM staging buffers. Streaming is opt-in through
+  `--resident-layers`. It requires fixed `--chunk` and `--parallel 1`,
+  with speculative decoding disabled (`--mtp 0`).
+  With no mode flag or calibrated mode, a supported GPU uses one-buffer async. Other backends fall back to
+  one-buffer sync. Explicit `--weight-stream async` defaults to two buffers. `STRATA_WEIGHT_BUFFERS=1|2` can override
+  the async buffer count. An explicit async request requires backend support. Explicit `--weight-stream sync` is the
+  one-buffer reference mode and waits for every upload to complete. Async uses GPU-side ordering, with transfer
+  overlap on dedicated copy queues. Each staging slot is sized to its largest assigned packed layer, so a single
+  streamed layer allocates one slot even when two are requested.
+  `--ple-rows` controls n-gram table reads independently. The owned host RAM budget includes packed layer weights
+  and the streaming reserve. Evictable GGUF pages, including PLE pages warmed by `--ple-rows ram`, are tracked
+  separately.
+  `STRATA_WEIGHT_PREFETCH=1` enables optional 1-layer lookahead on dedicated copy queues with 2 staging buffers
+  (default `0`; safely gated off on single-queue devices). When all dense layers fit within the streaming VRAM budget,
+  explicit `--resident-layers N` is preserved with a log note, while `calibrate --dense-stream` prunes avoidable
+  near-full streaming candidates automatically.
+  Experimental MoE support in the main GPU engine streams common layer weights, router and shared expert weights.
+  On Vulkan, all routed experts must remain resident in the GPU expert cache (partial expert caches and CPU expert
+  misses are rejected); CUDA and HIP allow partial expert caches with CPU miss recovery (mapped zero-copy caches are
+  still rejected). MoE streaming also accepts `--kv q8`, `--kv q4`, and `--kv q2` (matching K and V); dense models still require `f16` KV. Architectures
+  with separate inference engines are not supported by this option.
 
 ### K/V cache
 

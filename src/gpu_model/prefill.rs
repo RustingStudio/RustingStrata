@@ -256,6 +256,10 @@ impl Scratch {
         if j < STAGE_GROUPS { (&self.staging, j * self.sec) } else { (&self.slab, self.stage_off + (j - STAGE_GROUPS) * self.sec) }
     }
 
+    pub(super) fn clear_hc_output(&self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        gpu.memset(&self.slab.view(4 * self.lay.mo, 4 * (self.lay.emb - self.lay.mo))?)
+    }
+
     pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
 
     pub fn bytes_for(m: &Model, chunk: usize) -> usize {
@@ -289,12 +293,21 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(!tokens.is_empty() && tokens.len() <= self.ctx.saturating_sub(self.pos),
+                "streamed dense prefill requires a nonempty prompt that fits the remaining context");
+        }
+        self.stream_operation(|model| model.prefill_inner(tokens))
+    }
+
+    fn prefill_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
-            let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
+            let (logits, reused) = self.prefill_cached_with(tokens, 0, tokens.len() - 1, &mut |_| Ok(()))?;
             if reused > 0 {
                 crate::say!(
                     "warm start: reused {reused}/{} prompt tokens from cache (TTFT {:.1} ms)",
@@ -304,10 +317,13 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
-        let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        let r = self.prefill_with_inner(tokens, &mut |_| Ok(()));
         let done = self.pf_end().and_then(|rest| if rest { self.adapt_experts() } else { Ok(()) });
         let r = r?;
-        if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
+        if let Err(e) = done {
+            if self.stream.is_some() { return Err(e); }
+            crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has");
+        }
         if fresh {
             self.ext_draft_sync_prompt(tokens)?;
         } else if self.tail().ext_draft.is_some() {
@@ -320,7 +336,16 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(!tokens.is_empty() && tokens.len() <= self.ctx.saturating_sub(self.pos),
+                "streamed dense prefill requires a nonempty prompt that fits the remaining context");
+        }
+        self.stream_operation(|model| model.prefill_with_inner(tokens, between))
+    }
+
+    fn prefill_with_inner(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        let short = |s: &mut Self| { let r = s.step_all_inner(tokens); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
@@ -382,6 +407,8 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
+        #[cfg(test)]
+        s.inject_stream_fault(super::StreamFault::ReadLogits)?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
@@ -582,7 +609,8 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
-        let r = self.prefill_cached_body(tokens, sys, keep, between);
+        self.check_stream_ready()?;
+        let r = self.stream_operation(|model| model.prefill_cached_body(tokens, sys, keep, between));
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
@@ -596,19 +624,20 @@ impl GpuModel<'_> {
         let reused = self.cache_begin(tokens, keep)?;
         crate::term::reused(reused);
         if sys > reused {
-            self.prefill_with(&tokens[reused..sys], between)?;
-            self.stash(&tokens[..sys])?;
+            self.prefill_with_inner(&tokens[reused..sys], between)?;
+            self.stash_inner(&tokens[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            self.prefill_with(&tokens[from..keep], between)?;
-            self.save_state()?;
+            self.prefill_with_inner(&tokens[from..keep], between)?;
+            self.save_state_inner()?;
+            if let Some(stream) = &mut self.stream { stream.saved_valid = true; }
             (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), self.owner, self.cvec_enabled());
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        let logits = self.prefill_with(&tokens[keep..], between)?;
+        let logits = self.prefill_with_inner(&tokens[keep..], between)?;
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
@@ -677,6 +706,7 @@ impl GpuModel<'_> {
     /// the jobs' slots are reset.
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+        anyhow::ensure!(self.stream.is_none(), "prefill_slots is not supported with dense layer streaming");
         let r = self.prefill_slots_run(jobs, between);
         if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
         r
@@ -743,7 +773,7 @@ impl GpuModel<'_> {
         Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
     }
 
-    fn step_all(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+    fn step_all_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
         // Hyper-connection / mHC models: TMAX tokens per forward (prompts too short for the chunked GEMM prefill).
         if self.m.cfg.hc_n > 0 || self.m.cfg.mhc_streams > 0 {
@@ -753,7 +783,7 @@ impl GpuModel<'_> {
             for ch in tokens.chunks(self.tmax()) {
                 let fill = self.mtp_synced();
                 if fill && self.pos > 0 { let r = self.row_ptr(last); self.mtp_run(&ch[..1], r, false)?; }
-                logits = self.verify(ch)?.pop().unwrap();
+                logits = self.verify_inner(ch)?.pop().unwrap();
                 if fill && ch.len() > 1 { let r = self.row_ptr(0); self.mtp_run(&ch[1..], r, false)?; }
                 last = ch.len() - 1;
             }
@@ -762,7 +792,7 @@ impl GpuModel<'_> {
         for &t in tokens {
             // The draft head's entry for `t` pairs it with the hidden state of the token before (row 0 of `x`).
             if self.pos > 0 && self.mtp_synced() { let r = self.row_ptr(0); self.mtp_run(&[t], r, false)?; }
-            logits = self.step(t)?;
+            logits = self.step_inner(t)?;
         }
         Ok(logits)
     }
@@ -871,7 +901,7 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-        let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
+        let early_enabled = self.stream.is_none() && rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
@@ -913,6 +943,7 @@ impl GpuModel<'_> {
             })?;
             Ok(marks)
         };
+        self.prefetch_first_stream_layer(self.first)?;
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
@@ -933,6 +964,7 @@ impl GpuModel<'_> {
                 (Vec::new(), Vec::new())
             };
             if il < c.n_layer {
+                self.begin_stream_layer(il)?;
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
                         for r in 0..t {
@@ -1086,6 +1118,8 @@ impl GpuModel<'_> {
                     } else {
                         g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
+                    #[cfg(test)]
+                    self.inject_stream_fault(super::StreamFault::AfterRecurrent(il))?;
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
                     probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
@@ -1403,8 +1437,11 @@ impl GpuModel<'_> {
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
                     // (into the section group s - pf.groups used, done by step s - 1 or earlier). A step waits only for the copies of the
                     // step two before it (`beside`), so each copy has two steps of GEMMs to hide behind.
-                    // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
-                    let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
+                    // Without overlap (Vulkan without a transfer queue) or while dense layer streaming owns the copy
+                    // queue, keep one chunk and copy on the main queue so expert staging does not contend with
+                    // `dense_stream`'s transfer-queue state.
+                    let use_beside = self.stream.is_none() && g.beside_overlaps();
+                    let ns = if use_beside { staged.len().max(1) } else { 1 };
                     let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
                         .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, wa.map(|(w, st)| w + (s as usize * st) as u64))) }).collect();
                     let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
@@ -1503,7 +1540,7 @@ impl GpuModel<'_> {
                             // A copy into a section whose early group was dropped as unused (past ne0) waits for that
                             // early copy first, so the two queues never write one section at once.
                             if let Some(&m) = cp.filter(|&j| !pre_staged(j)).map(|j| j % pf.groups).filter(|&k| k >= ne0).and_then(|k| early_marks.get(k)) { g.copy_wait(m)?; }
-                            g.beside(&mut || {
+                            let mut run_step = || {
                                 if gu[0].1 > 0 {
                                     g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
                                     pp.mark(&**g, pf_prof::MOE_GATE)?;
@@ -1519,9 +1556,14 @@ impl GpuModel<'_> {
                                 if !downs.is_empty() { pp.mark(&**g, pf_prof::MOE_DOWN)?; }
                                 if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; pp.mark(&**g, pf_prof::MOE_COPY)?; } }
                                 Ok(())
-                            })?;
+                            };
+                            if use_beside {
+                                g.beside(&mut run_step)?;
+                            } else {
+                                run_step()?;
+                            }
                         }
-                        g.beside_join()?;
+                        if use_beside { g.beside_join()?; }
                         let gpu_time = if let Some(timer) = timer.as_mut() {
                             timer.stop()?;
                             None
@@ -1533,8 +1575,12 @@ impl GpuModel<'_> {
                     })?;
                     if let Some((o, cpu_time)) = cpu_out {
                         let dst = l.ye + (t * k * ne - o.len());
-                        g.copy_independent(&mut || g.put(&o, &pf.slab, dst))?;
-                        g.copy_join()?;
+                        if use_beside {
+                            g.copy_independent(&mut || g.put(&o, &pf.slab, dst))?;
+                            g.copy_join()?;
+                        } else {
+                            g.put(&o, &pf.slab, dst)?;
+                        }
                         if let Some(timer) = timer {
                             pending_timing = Some((timer, cpu_time));
                         } else if let Some(gpu_time) = gpu_time {
@@ -1593,6 +1639,7 @@ impl GpuModel<'_> {
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
             if il < c.n_layer {
+                self.finish_stream_layer(il)?;
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                         g.dflash_capture(&pf.slab, dff, &df.dfg, &df.dfm, ne, c.hc_n, t, idx, df.cfg.target_layer_ids.len())?;
@@ -1600,6 +1647,8 @@ impl GpuModel<'_> {
                 }
             }
             g.kick()?;
+            #[cfg(test)]
+            self.inject_stream_fault(super::StreamFault::BetweenLayers(il))?;
         }
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
@@ -1711,6 +1760,7 @@ impl GpuModel<'_> {
     /// every row is stored before attention reads it, and a row reads up to its own position). `all`: an answer for
     /// every row; else only for the rows that ask for logits (a prompt's last row), in row order.
     fn batch_rows(&mut self, rows: &[(usize, u32, bool)], all: bool) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        anyhow::ensure!(self.stream.is_none(), "step_batch is not supported with dense layer streaming");
         let t = rows.len();
         // ponytail: the attention-only branch below has no dense rotation; no such file exists yet (Bonsai has GDN).
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");
@@ -2068,6 +2118,10 @@ mod tests {
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
+        write_tiny_mtp_gguf_with_inject(tag, hc_n, true)
+    }
+
+    fn write_tiny_mtp_gguf_with_inject(tag: &str, hc_n: usize, with_block_inject: bool) -> TempFile {
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
         let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
@@ -2110,7 +2164,12 @@ mod tests {
         let add_hc = |add: &mut dyn FnMut(&str, &[u64]), p: &str| {
             let d = (hc_n * 64) as u64;
             add(&format!("{p}norm.weight"), &[d]);
-            add(&format!("{p}down.weight"), &[d, 16]);
+            // Per-layer blocks carry the fused down+inject tensor (PR #472 requires the injection weights).
+            if with_block_inject && (p.contains(".hc_attn_") || p.contains(".hc_ffn_")) {
+                add(&format!("{p}down_inject.weight"), &[d, 16 + hc_n as u64]);
+            } else {
+                add(&format!("{p}down.weight"), &[d, 16]);
+            }
             add(&format!("{p}up.weight"), &[16, d]);
         };
 
@@ -2638,5 +2697,17 @@ mod tests {
         gm.set_cvec_enabled(false).unwrap();
         let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
         assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
+    }
+
+    #[test]
+    fn hc_block_without_inject_weight_is_rejected() {
+        let path = write_tiny_mtp_gguf_with_inject("hc_missing_inject", 2, false);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let err = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).err().unwrap();
+        assert!(
+            err.to_string().contains("hc_attn_inject.weight"),
+            "unexpected error: {err}"
+        );
     }
 }

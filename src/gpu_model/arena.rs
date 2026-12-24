@@ -28,14 +28,24 @@ fn offset_in(chunk: usize, used: usize, len: usize) -> Option<usize> {
 /// `STRATA_WEIGHT_ARENA=0` restores one allocation per tensor.
 pub(crate) struct WeightArena {
     on: bool,
-    /// Chunks with the bytes used of each; a tensor takes the first with room. A view keeps its chunk alive: `Buf::new`
-    /// holds the owner (`chunk.clone()`) in an `Arc`, so the chunks may drop with this struct after the load.
+    /// Chunks with the bytes used of each; a tensor takes the first with room. A `Buf::view`
+    /// shares the chunk owner, so the chunks may drop with this struct after the load.
     chunks: RefCell<Vec<(Buf, usize)>>,
 }
 
 impl WeightArena {
+    /// Whether `WeightArena` 64 MiB chunk packing is enabled for `gpu_name` (`STRATA_WEIGHT_ARENA=0` disables it).
+    pub(crate) fn enabled_for(gpu_name: &str) -> bool {
+        gpu_name == "hip" && std::env::var("STRATA_WEIGHT_ARENA").map_or(true, |v| v != "0")
+    }
+
+    /// Whether a tensor of source type `ty` and upload byte length `bytes` is eligible for chunk packing.
+    pub(crate) fn can_pack(ty: crate::quant::GgmlType, bytes: usize) -> bool {
+        upload_type(ty) == ty && bytes < CHUNK / 2
+    }
+
     pub(crate) fn new(gpu: &dyn Backend) -> WeightArena {
-        let on = gpu.name() == "hip" && std::env::var("STRATA_WEIGHT_ARENA").map_or(true, |v| v != "0");
+        let on = Self::enabled_for(gpu.name());
         WeightArena { on, chunks: RefCell::new(vec![]) }
     }
 
@@ -49,7 +59,7 @@ impl WeightArena {
     /// `Backend::upload`, except that a tensor that fits goes in a slice of the current chunk on HIP. A type the
     /// backend converts (F16 to F32) and a tensor of at least half a chunk fall back to `Backend::upload`.
     pub(crate) fn upload(&self, gpu: &dyn Backend, t: &Tensor) -> anyhow::Result<GpuTensor> {
-        if !self.on || upload_type(t.ty) != t.ty || t.data.len() >= CHUNK / 2 { return gpu.upload(t); }
+        if !self.on || !Self::can_pack(t.ty, t.data.len()) { return gpu.upload(t); }
         let len = t.data.len().next_multiple_of(CHUNK_ALIGN);
         let mut chunks = self.chunks.borrow_mut();
         // First fit over every chunk: filling only the last one left 346 of 2240 MB in chunk tails on Qwen4, whose
@@ -63,7 +73,7 @@ impl WeightArena {
         };
         let (chunk, used) = &mut chunks[i];
         // The slice keeps the chunk alive: it is freed once this view and every other one drops.
-        let view = Buf::new(chunk.addr() + off as u64, t.data.len(), chunk.clone());
+        let view = chunk.view(off, t.data.len())?;
         *used = off + len;
         gpu.htod(t.data, &view, 0)?;
         Ok(GpuTensor::new(t.ty, t.rows, t.cols, view).with_scale(t.scale))

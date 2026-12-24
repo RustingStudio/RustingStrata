@@ -192,6 +192,11 @@ impl<'a> Cur<'a> {
 }
 
 impl Gguf {
+    /// Total byte length of memory-mapped/backed GGUF files (diagnostic estimate).
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.files.iter().map(|(map, _)| map.0.len()).sum()
+    }
+
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
     /// opened from the same directory.
     pub fn open(path: &Path) -> anyhow::Result<Gguf> {

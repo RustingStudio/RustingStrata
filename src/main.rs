@@ -8,13 +8,16 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::{GpuModel, rpc::Remote}};
+use rusting_strata::{backend, gpu_model::{GpuModel, WeightStreamConfig, WeightStreamMode, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::{Gguf, PleRows}, hf, ops, ops::{Sampler, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::json;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Ordering::Relaxed, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
+
+mod stream_cli;
 
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
@@ -224,7 +227,7 @@ struct Engine {
     #[arg(long, value_name = "auto|ram|disk", value_parser = ["auto", "ram", "disk"])]
     ple_rows: Option<String>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
-    /// (baked tensors, LoRA factors, `--cache-ram`); the mmapped model is evictable page cache and is not counted.
+    /// (baked tensors, LoRA factors, streamed weights and reserves, `--cache-ram`); mmapped GGUF pages are not counted.
     #[arg(long, default_value_t = 512)]
     ram_margin: usize,
     /// Absolute host RAM cap in MB; overrides `--ram-margin`. 0 uses the margin.
@@ -319,6 +322,16 @@ struct Engine {
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
     #[arg(long)]
     short: Option<usize>,
+    /// Dense layer streaming (GPU): keep the first N layers resident in VRAM and stream the rest from host RAM.
+    #[arg(long, value_name = "N")]
+    resident_layers: Option<usize>,
+    /// Dense weight streaming mode, used with `--resident-layers N`.
+    /// With no flag or calibrated mode, uses one-buffer async on supported GPUs and one-buffer sync otherwise.
+    /// Explicit async defaults to two buffers. Explicit sync waits for each upload.
+    #[arg(long, value_name = "sync|async", value_parser = stream_cli::parse_weight_stream_arg)]
+    weight_stream: Option<WeightStreamMode>,
+    #[arg(skip)]
+    loaded_stream_config: Option<WeightStreamConfig>,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
     #[arg(skip)]
     cpu_fallback: bool,
@@ -458,6 +471,12 @@ struct CalibSetup {
     /// As `--host-share` of the other commands.
     #[arg(long, value_name = "N", value_parser = parse_host_share)]
     host_share: Option<i32>,
+    /// Dense layer streaming (GPU): fix the first N layers resident in VRAM and stream the rest from host RAM.
+    #[arg(long, value_name = "N")]
+    resident_layers: Option<usize>,
+    /// Fixes the mode for dense streaming calibration. Async searches one and two buffers unless pinned.
+    #[arg(long, value_name = "sync|async", value_parser = stream_cli::parse_weight_stream_arg)]
+    weight_stream: Option<WeightStreamMode>,
 }
 
 impl CalibSetup {
@@ -698,6 +717,7 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            stream_cli::log_transfer_stats(g);
             if let Err(e) = g.sync_saved_to_prompt_cache() {
                 say!("warning: could not save prompt cache: {e:#}");
             }
@@ -760,11 +780,13 @@ impl Engine {
     }
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
+        self.validate_streaming_cli()?;
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload, ple_rows: self.ple_rows(),
         })?;
+        self.validate_streaming_model(&g)?;
         if kazet::is(&g) {
             self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
@@ -775,8 +797,8 @@ impl Engine {
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
-        // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+        // A model without an MTP head takes the head file next to it, unless a draft file is given, `--mtp 0`, or `--resident-layers`.
+        if self.gpu && self.resident_layers.is_none() && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
@@ -958,6 +980,11 @@ impl Engine {
             if e.parallel > 1 && n == 1 && v["mtp"].is_null() { e.mtp = None; }
             e.parallel = n;
         }
+        if let Some(n) = num("resident_layers", 0, 1024)? { e.resident_layers = Some(n); }
+        if !v["weight_stream"].is_null() {
+            let s = v["weight_stream"].as_str().context("weight_stream must be \"sync\" or \"async\"")?;
+            e.weight_stream = Some(WeightStreamMode::parse(s)?);
+        }
         if !v["device"].is_null() {
             // As `--device` takes it: `0` or `0,1`.
             e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
@@ -1013,7 +1040,8 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
-        if let Some(cap) = self.ram_cap() {
+        self.validate_streaming_cli()?;
+        if self.resident_layers.is_none() && let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
             let want = (self.cache_ram as u64) << 20;
@@ -1026,14 +1054,11 @@ impl Engine {
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
-        let open = || backend::open_all(self.backend.as_deref(), &self.device);
-        let bk = match self.gpu.then(open).transpose() {
-            Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
-            r => r?,
-        };
-        let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
+        let bk = self.open_runner_backends()?;
+        let first_gpu = bk.as_deref().and_then(|devices| devices.first());
+        let path = calibration_path(model, first_gpu.map_or("cuda", |gpu| gpu.name()), &self.device);
         let mut v = read_calibration(model, &path, true);
-        if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
+        if let Some(gpu) = first_gpu.map(|gpu| gpu.device()).filter(|gpu| !calibration_fits(&v, gpu)) {
             say!("warning: {} was measured on {}, not on {gpu}: ignored", path.display(), v["gpu"]);
             v = serde_json::Value::Null;
         }
@@ -1056,10 +1081,12 @@ impl Engine {
         let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
-        self.chunk = Some(match self.chunk {
-            Some(c) => c,
-            None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
-        });
+        let (chunk_cal, short_cal, stream_short) = if let Some((chunk_cal, short_cal, short)) = self.apply_stream_calibration(&v, m.cfg.n_layer) {
+            (chunk_cal, short_cal, Some(short))
+        } else {
+            self.chunk.get_or_insert_with(|| ChunkArg::Fixed(get("chunk").unwrap_or(4096)));
+            (get("chunk").is_some(), get("short").is_some(), None)
+        };
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
         let aux = self.aux_model_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let cal_mtp = get("mtp").filter(|_| v["aux"].as_str() == aux.as_deref());
@@ -1074,11 +1101,13 @@ impl Engine {
             self.mtp = Some(1);
         } else if ngram_cfg.is_enabled() && self.mtp.is_none() {
             self.mtp = Some(0);
+        } else if self.resident_layers.is_some() {
+            self.mtp = Some(0);
         } else if self.mtp.is_none() {
             self.mtp = Some(cal_mtp.unwrap_or(0));
             mtp_cal = cal_mtp.is_some();
         }
-        let short = self.short.unwrap_or_else(|| get("short").unwrap_or(32));
+        let short = stream_short.unwrap_or_else(|| self.short.unwrap_or_else(|| get("short").unwrap_or(32)));
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
         // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
@@ -1094,8 +1123,8 @@ impl Engine {
                 Err(_) => e.kv.clone(),
             };
             say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
-            setting_source("short", short_given, get("short").is_some()),
+            e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, chunk_cal), setting_source("mtp", mtp_given, mtp_cal),
+            setting_source("short", short_given, short_cal),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
@@ -1155,32 +1184,41 @@ impl Engine {
             self.rpc_load(m, &bk, k)?
         };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
+        let stream_cfg = if self.resident_layers.is_some() {
+            self.resolve_stream_load_config(&v, &bk)?
+        } else {
+            None
+        };
         let mut bk = Some(bk);
-        let mut g = loop {
-            match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
-                // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
-                // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
-                Err(e) if auto_chunk && vram_short(&e) => {
-                    let mut retried = false;
-                    if let Some((min, max)) = auto.as_mut() {
-                        let next = ((*max / 2) / 256 * 256).max(*min);
-                        if next < *max {
-                            say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
-                            *max = next;
+        let mut g = if let Some(res) = self.resident_layers {
+            self.load_streaming(m, bk.take().unwrap(), margins[0], k, res, stream_cfg.unwrap_or_default())?
+        } else {
+            loop {
+                match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
+                    // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
+                    // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
+                    Err(e) if auto_chunk && vram_short(&e) => {
+                        let mut retried = false;
+                        if let Some((min, max)) = auto.as_mut() {
+                            let next = ((*max / 2) / 256 * 256).max(*min);
+                            if next < *max {
+                                say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
+                                *max = next;
+                                retried = true;
+                            }
+                        }
+                        if !retried && self.load_chunk(m, ns) > 512 {
+                            let half = self.load_chunk(m, ns) / 2;
+                            say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.load_chunk(m, ns));
+                            self.chunk = Some(ChunkArg::Fixed(half));
+                            auto = None;
                             retried = true;
                         }
+                        if !retried { break Err(e).context(LOAD_HINT)? }
+                        bk = Some(backend::open_all(self.backend.as_deref(), &self.device)?);
                     }
-                    if !retried && self.load_chunk(m, ns) > 512 {
-                        let half = self.load_chunk(m, ns) / 2;
-                        say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.load_chunk(m, ns));
-                        self.chunk = Some(ChunkArg::Fixed(half));
-                        auto = None;
-                        retried = true;
-                    }
-                    if !retried { break Err(e).context(LOAD_HINT)? }
-                    bk = Some(backend::open_all(self.backend.as_deref(), &self.device)?);
+                    r => break r.context(LOAD_HINT)?,
                 }
-                r => break r.context(LOAD_HINT)?,
             }
         };
         match (auto_given, g.pf_chunk_bounds()) {
@@ -1213,6 +1251,7 @@ impl Engine {
             g.set_cvec(host)?;
         }
         settings(self, self.chunk(), mtp);
+        self.log_streaming_model(&g, m.cfg.n_layer, stream_cfg);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
         if let Some(p) = &self.prompt_cache {
@@ -1340,6 +1379,8 @@ impl Engine {
             prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac,
             host_share: (self.host_share != 0).then_some(self.host_share),
+            resident_layers: self.resident_layers,
+            weight_stream: self.weight_stream,
         }
     }
 
@@ -2443,9 +2484,15 @@ enum Cmd {
         /// Tokens greedily decoded per workload.
         #[arg(long, default_value_t = 64)]
         tg: usize,
-        /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096]
+        /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096; 32,64,128,256,512 for dense streaming]
         #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         chunk_values: Option<Vec<usize>>,
+        /// Enable dense weight streaming calibration (auto-derives feasible --resident-layers candidates from VRAM budget).
+        #[arg(long)]
+        dense_stream: bool,
+        /// Resident dense layer counts to search, comma-separated (activates dense streaming calibration).
+        #[arg(long, value_delimiter = ',')]
+        resident_layers_values: Option<Vec<usize>>,
         /// Extra task corpus: `user:PATH` (a prompt file), `coding` or `prose`. Repeatable.
         #[arg(long)]
         task: Vec<String>,
@@ -2961,6 +3008,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Update { check } => rusting_strata::update::run(check)?,
         Cmd::RpcWorker { model, addr, mut engine } => {
+            anyhow::ensure!(engine.resident_layers.is_none() && engine.weight_stream.is_none(), "--resident-layers / --weight-stream are not supported on rpc-worker");
             anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");
             anyhow::ensure!(engine.rpc.is_empty(), "rpc-worker does not take --rpc");
             engine.gpu = true;
@@ -3088,6 +3136,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Generate { model, prompt, n, image, video, mut engine } => {
             anyhow::ensure!(engine.rpc.is_empty() || (image.is_empty() && video.is_none()), "images do not work with --rpc");
+            anyhow::ensure!(engine.resident_layers.is_none() || (image.is_empty() && video.is_none()), "--resident-layers does not support --image or --video");
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
@@ -3472,6 +3521,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
+                stream_cli::add_bench_json(&mut record, &engine, &r, &m);
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
@@ -3479,7 +3529,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             print_bench_build();
         }
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, setup, lora, gpu: _, mtp_model, draft_model,
-                         samples, reps, warmup, pp, tg, chunk_values, task, seed,
+                         samples, reps, warmup, pp, tg, chunk_values, dense_stream, resident_layers_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
             let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), pretty)?;
             term::live(false, interval, pretty, graph);
@@ -3490,6 +3540,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
 
             if let Some(CalibrateSub::Spec { model, tasks, spec_types, draft_max, ngram_n, mtp, draft_model, backend,
                                              device, ctx, vram_margin, kv, setup, pp, tg, reps, samples, seed, out, dry_run }) = sub {
+                anyhow::ensure!(setup.resident_layers.is_none() && setup.weight_stream.is_none(), "calibrate spec is not supported with dense weight streaming");
                 set_kv_env_for(&kv, setup.k.as_deref(), setup.v.as_deref())?;
                 let mut s = CalibSettings::new(model);
                 s.extra = setup.args();
@@ -3509,8 +3560,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
-            if let Some(v) = chunk_values { settings.chunk_values = v; }
-            settings.threads_values = threads_to_search(setup.threads, physical_cores());
+            settings.apply_cli_search_options(&setup, dense_stream, resident_layers_values, chunk_values)?;
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -3646,6 +3696,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             std::process::exit(cmd.status()?.code().unwrap_or(1));
         }
         Cmd::Chat { model, system, n, image, video, mut engine } => {
+            anyhow::ensure!(engine.resident_layers.is_none() || (image.is_empty() && video.is_none()), "--resident-layers does not support --image or --video");
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let think = engine.think_default;
             let (interval, pretty, graph) = engine.status_options()?;
@@ -3880,6 +3931,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
+            engine.validate_streaming_cli()?;
             let dir = models_dir.unwrap_or_else(models_dir_default);
             // `--router`: find each model's file, downloading what is not on disk, before the server listens.
             let mut routed = Vec::new();
@@ -3888,6 +3940,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 for r in entries {
                     let mut e = r.engine.clone();
                     e.parallel = host.parallel;
+                    e.validate_streaming_cli().with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     let _ = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     let path = resolve_model(&r.model, file.parent().unwrap_or(Path::new("")), &dir).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     say!("router: {} = {}", r.alias, path.display());
@@ -4734,6 +4787,16 @@ struct CalibSettings {
     mtp_values: Vec<usize>,
     /// CPU-thread counts the pass after the main search measures (empty: no pass). See [`thread_candidates`].
     threads_values: Vec<usize>,
+    /// Whether dense weight streaming calibration is active.
+    dense_stream: bool,
+    /// Fixed resident layer count (`--resident-layers N`), if pinned.
+    resident_layers: Option<usize>,
+    /// Resident layer counts to search (auto-derived from VRAM budget when empty and `resident_layers` is `None`).
+    resident_layers_values: Vec<usize>,
+    /// Pinned streaming mode (`--weight-stream sync|async`), if given.
+    weight_stream: Option<WeightStreamMode>,
+    /// Valid `WeightStreamConfig` candidates indexed by the `stream_cfg` knob.
+    stream_configs: Vec<WeightStreamConfig>,
 }
 
 impl CalibSettings {
@@ -4744,8 +4807,12 @@ impl CalibSettings {
             chunk_values: vec![256, 512, 1024, 2048, 4096], small_chunks: false, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
+            dense_stream: false, resident_layers: None, resident_layers_values: vec![], weight_stream: None,
+            stream_configs: vec![],
         }
     }
+
+
 }
 
 fn calib_work_dir() -> anyhow::Result<PathBuf> {
@@ -4841,10 +4908,12 @@ fn parse_drafts(v: &serde_json::Value, stdout: &str) -> (usize, usize) {
 
 /// Build the `bench` child-process argument vector for one calibration measurement sample.
 fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usize, json: &Path, prompt: Option<&Path>) -> Vec<std::ffi::OsString> {
-    let chunk = knobs.i("chunk").unwrap_or(4096);
-    let short = knobs.i("short").unwrap_or(32);
+    let ds = s.dense_stream_active();
+    let chunk = knobs.i("chunk").unwrap_or(if ds { 32 } else { 4096 });
+    let short = knobs.i("short").unwrap_or(if ds { 2 } else { 32 });
     // In a spec sweep the mtp knob holds an index into --mtp; in the main search it is the value itself.
-    let mtp = if s.mtp_values.is_empty() { knobs.i("mtp").unwrap_or(0) }
+    let mtp = if ds { 0 }
+              else if s.mtp_values.is_empty() { knobs.i("mtp").unwrap_or(0) }
               else { s.mtp_values[knobs.i("mtp").unwrap_or(0).min(s.mtp_values.len() - 1)] };
     let mut args: Vec<std::ffi::OsString> = vec![
         "bench".into(),
@@ -4867,6 +4936,7 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
     if !s.vram_margin.is_empty() { args.extend(["--vram-margin".into(), s.vram_margin.join(",").into()]); }
+    s.append_stream_bench_args(knobs, &mut args);
     if !s.spec_types.is_empty() {
         let ti = knobs.i("spec_type").unwrap_or(0).min(s.spec_types.len() - 1);
         let di = knobs.i("draft_max").unwrap_or(0).min(s.draft_max.len() - 1);
@@ -4908,6 +4978,7 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
         c.env("STRATA_GLM_CHUNK", chunk.to_string());
         c.env("STRATA_G4_CHUNK", chunk.to_string());
         c.env("STRATA_NEMO_CHUNK", chunk.to_string());
+        s.set_stream_bench_env(knobs, &mut c);
         c
     };
     let run = |reps, seq| -> anyhow::Result<CappedOutput> {
@@ -5061,6 +5132,7 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
 fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<String>)> {
     let d = arch_default_chunk(arch)?;
     let p = s.pp.iter().max().copied().unwrap_or(0);
+    if s.dense_stream_active() { return Some(calibrate::stream_chunk_candidates(&s.chunk_values, s.ctx, p)); }
     let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
     let mut added: Vec<String> = Vec::new();
     let mut drop = |c: usize, reason: String| match dropped.iter_mut().find(|(r, _)| *r == reason) {
@@ -5187,10 +5259,13 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
+/// In dense streaming mode, searches `chunk`, `resident_layers` (when multiple candidates), and `stream_cfg`
+/// (sync / async-1 / async-2), fixing `mtp = 0` and `short = 2`.
 fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
     let mut space = Vec::new();
     if let Some((chunks, _)) = chunk_candidates(arch, s) { space.push(KnobSpec::new("chunk", chunks, false)); }
+    if s.dense_stream_active() { s.add_search_knobs(&mut space); return space; }
     if !own {
         let mtp: Vec<f64> = if has_mtp { vec![0.0, 1.0, 2.0, 4.0] } else { vec![0.0] };
         // `short` skips chunked prefill for prompts shorter than the threshold. The old 16/32/64/128 candidates
@@ -5377,40 +5452,44 @@ fn write_spec_calibration(s: &CalibSettings, result: &calibrate::SearchResult, a
 
 /// The universal calibration workflow. Every supported architecture goes through here; the measurement is delegated
 /// to `bench`, so there is no arch-specific timing code to keep in sync.
-fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Option<(usize, usize)>) {
-    let valid: Vec<_> = samples.iter().filter(|m| m.valid()).collect();
-    if valid.is_empty() { return (None, None, None); }
-    let count = valid.len() as f64;
-    let (prefill, decode, offered, accepted) = valid.iter().fold((0.0, 0.0, 0usize, 0usize), |a, m| {
-        (a.0 + m.prefill_tok_s, a.1 + m.decode_tok_s, a.2 + m.drafts_offered, a.3 + m.drafts_accepted)
-    });
-    (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
-}
-
 fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     backend::check_devices(s.backend.as_deref(), &s.device)?;  // before the GGUF is read: a bad --device fails here
     check_workload_ctx(s)?;
     let g = Gguf::open(&s.model)?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+    let prepared_ds;
+    let s = if s.dense_stream_active() {
+        prepared_ds = stream_cli::prepare_dense_stream_settings(s, &g, &arch)?;
+        &prepared_ds
+    } else {
+        s
+    };
     // The head file next to a model without one is measured too, as `--mtp-model`, the way later runs find it.
     let with_head;
-    let s = match (s.aux.is_none() && !model_has_mtp(&g, false)).then(|| find_mtp_head(&s.model, &g)).flatten() {
+    let s = match (!s.dense_stream_active() && s.aux.is_none() && !model_has_mtp(&g, false)).then(|| find_mtp_head(&s.model, &g)).flatten() {
         Some(p) => { say!("MTP head: {}", p.display()); with_head = CalibSettings { aux: Some(("--mtp-model", p)), ..s.clone() }; &with_head }
         None => s,
     };
-    let has_mtp = model_has_mtp(&g, s.aux.is_some());
+    let has_mtp = !s.dense_stream_active() && model_has_mtp(&g, s.aux.is_some());
     let mut space = build_space(&arch, s, has_mtp);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
     let workloads: Vec<Workload> = tasks.iter().flat_map(|task| {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
     }).collect();
-    say!("calibrate {arch}: {} workloads, {}-sample budget, scoring prefill and decode equally", workloads.len(), s.samples);
+    let mode_tag = if s.dense_stream_active() { " (dense stream)" } else { "" };
+    say!("calibrate {arch}{mode_tag}: {} workloads, {}-sample budget, scoring prefill and decode equally", workloads.len(), s.samples);
     // Each sample is a `bench` run of its own on every device given; this process opens only the first, for its name.
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
-    say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
+    let knob_desc = space.iter().map(|k| {
+        let vals = s.knob_values_label(k);
+        format!("{}=[{vals}]", k.name)
+    }).collect::<Vec<_>>().join("  ");
+    say!("knobs: {knob_desc}");
+    s.log_fixed_stream_settings();
     if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
-    say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
+    let base_knobs = stream_cli::baseline_knobs_for(&space, &arch, s);
+    say!("baseline (current defaults): {}", base_knobs.label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
 
     let _calibration_live = term::calibration_start(s.samples + 1);
@@ -5418,11 +5497,10 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
 
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
-    let base_knobs = baseline_knobs(&space, &arch);
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
     let (baseline, failed) = baseline_samples(measure(&base_knobs, &workloads))?;
-    let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
+    let (prefill_rate, decode_rate, draft_rates) = calibrate::calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
         let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
@@ -5463,17 +5541,25 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     }
     say!("best {}: score {:.3} vs baseline ({:.1} samples, {}, {:.1}s)", result.best.knobs.label(), result.best.score,
         result.samples_used, result.stop_reason, result.elapsed_ms as f64 / 1000.0);
-    if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
+    if !s.dense_stream_active() && !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
         if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure)? {
             result.best.knobs.set("threads", t as f64);
         }
     }
-    let path = write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?;
+    let path = if s.dense_stream_active() {
+        stream_cli::save_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
+    } else {
+        write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
+    };
     println!("{}\nwritten to {}", serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path)?)?)?, path.display());
     // `--preset`: the tuned values go into it, where later runs read them as flags.
     if let Some((preset, _)) = PRESET.get() {
         let k = &result.best.knobs;
-        let set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
+        let set: Vec<(&str, String)> = if s.dense_stream_active() {
+            s.stream_preset_keys(k)
+        } else {
+            ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect()
+        };
         std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
         say!("written to {}: {}", preset.display(), set.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
     }
@@ -5526,7 +5612,7 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let mut measure = measure_fn(s, &backend);
     let base = spec_baseline(s);
     let (baseline, failed) = baseline_samples(measure(&base, &workloads))?;
-    let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
+    let (prefill_rate, decode_rate, draft_rates) = calibrate::calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
         let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
@@ -5574,6 +5660,7 @@ fn serve_calib_settings(model: &Path, engine: &Engine, margins_mb: &[usize]) -> 
     s.vram_margin = margins_mb.iter().map(usize::to_string).collect();
     s.samples = 12;
     s.pp = vec![512];
+    s.apply_serve_stream_options(engine);
     s
 }
 
