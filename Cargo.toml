@@ -1,6 +1,6 @@
 [package]
 name = "rusting_strata"
-version = "1.8.7"
+version = "1.8.8"
 edition = "2024"
 # `if let` match guards are stable from 1.95.
 rust-version = "1.95"
@@ -12,6 +12,10 @@ keywords = ["llm", "gguf", "inference", "cuda", "vulkan"]
 categories = ["science", "command-line-utilities"]
 # CI files and the local-CPU build flag stay out of the crate (cargo install from crates.io ignores the latter anyway).
 exclude = [".github/", ".cargo/", ".dockerignore"]
+
+[features]
+default = ["cvec"]
+cvec = []
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ os-name }-{ target-arch }{ binary-ext }"

@@ -369,11 +369,11 @@ pub struct ModelConfig {
 }
 
 /// Architectures with their own forward and server outside `ModelConfig` (`src/main.rs` dispatches on them).
-pub const OWN_ARCHS: [&str; 11] = ["gemma4", "glm5-next", "deepseek41", crate::hy4::ARCH, crate::kolibri::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH, crate::inkling2::ARCH_RUNS, crate::raon::ARCH, crate::nemochonk::ARCH, crate::muse_glimmer::ARCH];
+pub const OWN_ARCHS: [&str; 12] = [crate::cascade::ARCH, "gemma4", "glm5-next", "deepseek41", crate::hy4::ARCH, crate::kolibri::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH, crate::inkling2::ARCH_RUNS, crate::raon::ARCH, crate::nemochonk::ARCH, crate::muse_glimmer::ARCH];
 
 /// Whether `serve` / `chat` / `generate` can load a model with this `general.architecture`.
 pub fn is_supported_arch(name: &str) -> bool {
-    arch(name).is_some() || OWN_ARCHS.contains(&name)
+    arch(name).is_some() || OWN_ARCHS.contains(&name) || name == crate::kazet::ARCH
 }
 
 impl ModelConfig {

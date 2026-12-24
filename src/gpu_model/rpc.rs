@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 /// Bumped when a frame changes: both machines must run the same protocol.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const MAGIC: &[u8] = b"STRATA-RPC";
 
 /// The shared key from `STRATA_RPC_KEY`, empty when unset. A worker with a key takes only clients that send the same.
@@ -44,6 +44,9 @@ pub const SAVE_STATE: u8 = 9;
 pub const RESTORE_STATE: u8 = 10;
 pub const ROLLBACK: u8 = 11;
 pub const ERR: u8 = 12;
+pub const SET_CVEC: u8 = 13;
+pub const SET_CVEC_ON: u8 = 14;
+pub const CVEC_OK: u8 = 15;
 
 pub fn write_frame(w: &mut impl Write, op: u8, body: &[u8]) -> io::Result<()> {
     if body.len() > MAX_FRAME { return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("message of {} bytes", body.len()))); }
@@ -200,6 +203,75 @@ impl Remote {
         }
         Ok(())
     }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec(&mut self, host: &crate::cvec::CvecHost) -> anyhow::Result<()> {
+        self.send(SET_CVEC, &encode_cvec(host))?;
+        let _ = self.recv(CVEC_OK)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec_enabled(&mut self, on: bool) -> anyhow::Result<()> {
+        self.send(SET_CVEC_ON, &Body::new().u8(u8::from(on)).0)
+    }
+}
+
+#[cfg(feature = "cvec")]
+fn encode_cvec(host: &crate::cvec::CvecHost) -> Vec<u8> {
+    let steered: Vec<u8> = host.steered.iter().map(|&b| u8::from(b)).collect();
+    Body::new()
+        .u8(host.mode as u8)
+        .u32(host.first as u32)
+        .u32(host.last as u32)
+        .u32(host.n_embd as u32)
+        .u8(u8::from(host.default_on))
+        .u64(host.digest)
+        .str(&host.summary)
+        .bytes(&steered)
+        .f32s(&host.s)
+        .f32s(&host.dir)
+        .0
+}
+
+#[cfg(feature = "cvec")]
+fn decode_cvec(r: &mut Rd) -> anyhow::Result<crate::cvec::CvecHost> {
+    let mode = match r.u8()? {
+        0 => crate::cvec::CvecMode::Project,
+        1 => crate::cvec::CvecMode::Add,
+        m => bail!("invalid cvec mode {m}"),
+    };
+    let first = r.u32()? as usize;
+    let last = r.u32()? as usize;
+    let n_embd = r.u32()? as usize;
+    let default_on_b = r.u8()?;
+    ensure!(default_on_b <= 1, "invalid cvec default_on flag {default_on_b}");
+    let default_on = default_on_b != 0;
+    let digest = r.u64()?;
+    let summary = r.str()?;
+    let steered_b = r.bytes()?;
+    ensure!(steered_b.iter().all(|&b| b <= 1), "invalid cvec steered mask");
+    let steered: Vec<bool> = steered_b.iter().map(|&b| b != 0).collect();
+    let s = r.f32s()?;
+    let dir = r.f32s()?;
+    let n_layer = steered.len();
+    ensure!(n_layer > 0 && n_embd > 0, "invalid cvec dimensions ({n_layer}x{n_embd})");
+    ensure!(s.len() == n_layer, "cvec scale length {} != {n_layer}", s.len());
+    ensure!(dir.len() == n_layer.checked_mul(n_embd).context("cvec dir size overflow")?, "cvec dir length mismatch");
+    ensure!(first <= last && last < n_layer, "cvec layer range {first}..={last} out of bounds for {n_layer}");
+    ensure!(s.iter().all(|v| v.is_finite()) && dir.iter().all(|v| v.is_finite()), "cvec contains non-finite values");
+    Ok(crate::cvec::CvecHost {
+        dir,
+        s,
+        steered,
+        mode,
+        first,
+        last,
+        n_embd,
+        default_on,
+        digest,
+        summary,
+    })
 }
 
 /// Check that a worker serves the same model file as this machine (`Gguf::header_hash`).
@@ -265,7 +337,7 @@ fn serve_client<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn 
         };
         // An error keeps the connection and the layers. One of a message without an answer waits for the next
         // message that has one, which it answers instead, so main sees it and the two stay in step.
-        let answered = matches!(op, HELLO | LOAD | STEP | PREFILL);
+        let answered = matches!(op, HELLO | LOAD | STEP | PREFILL | SET_CVEC);
         let (r, old) = match pending.take() {
             Some(e) if answered => (Err(anyhow::anyhow!(e)), true),
             p => { pending = p; (handle(m, open, opts, &mut gpu, &mut g, op, &b), false) }
@@ -331,6 +403,30 @@ fn handle<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn Backen
         SAVE_STATE => { loaded(g)?.save_state()?; None }
         RESTORE_STATE => { loaded(g)?.restore_state()?; None }
         ROLLBACK => { let (start, keep) = (r.u64()? as usize, r.u64()? as usize); loaded(g)?.rollback(start, keep)?; None }
+        SET_CVEC => {
+            #[cfg(feature = "cvec")]
+            {
+                let host = decode_cvec(&mut r)?;
+                let gm = loaded(g)?;
+                ensure!(host.n_embd == gm.m.cfg.n_embd && host.steered.len() == gm.m.cfg.n_layer,
+                    "cvec dimensions ({}x{}) do not match model ({}x{})", host.steered.len(), host.n_embd, gm.m.cfg.n_layer, gm.m.cfg.n_embd);
+                gm.set_cvec(&host)?;
+                Some((CVEC_OK, Vec::new()))
+            }
+            #[cfg(not(feature = "cvec"))]
+            { bail!("worker built without cvec feature"); }
+        }
+        SET_CVEC_ON => {
+            #[cfg(feature = "cvec")]
+            {
+                let on_b = r.u8()?;
+                ensure!(on_b <= 1, "invalid cvec flag {on_b}");
+                loaded(g)?.set_cvec_enabled(on_b != 0)?;
+                None
+            }
+            #[cfg(not(feature = "cvec"))]
+            { bail!("worker built without cvec feature"); }
+        }
         _ => bail!("unknown message {op}"),
     })
 }
@@ -499,6 +595,56 @@ mod tests {
         r.hello().unwrap();
         let e = r.step(0, 1, &mut vec![0.0; 4]).unwrap_err().to_string();
         assert_eq!(e, format!("worker {addr}: out of step"));
+        t.join().unwrap();
+    }
+
+    #[cfg(feature = "cvec")]
+    #[test]
+    fn cvec_frame_round_trip() {
+        let host = crate::cvec::CvecHost {
+            dir: vec![0.0, 0.0, 0.0, 0.0, 0.6, 0.8, 0.0, 0.0],
+            s: vec![0.0, 2.5],
+            steered: vec![false, true],
+            mode: crate::cvec::CvecMode::Project,
+            first: 1,
+            last: 1,
+            n_embd: 4,
+            default_on: true,
+            digest: 0xdead_beef,
+            summary: "project:1-1 (1 steered)".to_string(),
+        };
+        let enc = encode_cvec(&host);
+        let mut rd = Rd(&enc);
+        let dec = decode_cvec(&mut rd).unwrap();
+        assert!(rd.0.is_empty());
+        assert_eq!(dec.mode, host.mode);
+        assert_eq!((dec.first, dec.last, dec.n_embd, dec.default_on, dec.digest), (host.first, host.last, host.n_embd, host.default_on, host.digest));
+        assert_eq!(dec.summary, host.summary);
+        assert_eq!(dec.steered, host.steered);
+        assert_eq!(dec.s, host.s);
+        assert_eq!(dec.dir, host.dir);
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let expected_digest = host.digest;
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let (op, _) = read_frame(&mut s).unwrap();
+            assert_eq!(op, HELLO);
+            write_frame(&mut s, HELLO_OK, &Body::new().u32(VERSION).u64(10).u64(20).u32(2).u64(1 << 30).str("cuda").str("test").0).unwrap();
+            let (op, b) = read_frame(&mut s).unwrap();
+            assert_eq!(op, SET_CVEC);
+            let got = decode_cvec(&mut Rd(&b)).unwrap();
+            assert_eq!(got.digest, expected_digest);
+            write_frame(&mut s, CVEC_OK, &[]).unwrap();
+            let (op, b) = read_frame(&mut s).unwrap();
+            assert_eq!(op, SET_CVEC_ON);
+            assert_eq!(b, vec![0u8]);
+        });
+        let mut r = Remote::connect(&addr).unwrap();
+        r.hello().unwrap();
+        r.set_cvec(&host).unwrap();
+        r.set_cvec_enabled(false).unwrap();
         t.join().unwrap();
     }
 }

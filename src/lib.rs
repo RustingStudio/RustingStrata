@@ -12,6 +12,7 @@ pub fn ctx_limit(trained: usize) -> usize {
     match CTX.load(std::sync::atomic::Ordering::Relaxed) { 0 => trained, n => n }
 }
 pub mod config;
+pub mod kazet;
 pub mod gguf;
 pub mod quant;
 pub mod weights;
@@ -43,11 +44,14 @@ pub mod hy4;
 pub mod gigachat4;
 pub mod kolibri;
 pub mod nemochonk;
+pub mod cascade;
 pub mod inkling2;
 pub mod ngram;
 pub mod raon;
 pub mod muse_glimmer;
 pub mod kv_turbo;
+#[cfg(feature = "cvec")]
+pub mod cvec;
 
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
 #[cfg(test)]

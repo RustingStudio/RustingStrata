@@ -463,8 +463,21 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
         let Some(rel) = text[i..].find(MESSAGE) else { break };
         let mpos = i + rel;
         let header = &text[i..mpos];
-        let Some(rp) = header.rfind(" to=") else { i = mpos + MESSAGE.len(); continue };
-        let recip_raw = header[rp + 4..].trim();
+        let recip = if let Some(rp) = header.rfind(" to=") {
+            &header[rp + 4..]
+        } else if let Some(rest) = header.trim_start().strip_prefix("to=") {
+            // The first header can start with to= and no leading space.
+            rest
+        } else {
+            // A header with no recipient (bare <|start|>assistant or assistant) is a final reply to the user,
+            // as in llama.cpp where " to=user" is optional.
+            let h = header.trim();
+            let h = h.strip_prefix(START).map_or(h, str::trim);
+            if !(h.is_empty() || h == "assistant") { i = mpos + MESSAGE.len(); continue }
+            // Only the last segment of a turn is the final reply; an earlier bare segment is reasoning.
+            if text[mpos + MESSAGE.len()..].contains(MESSAGE) { "self" } else { "user" }
+        };
+        let recip_raw = recip.trim();
         // Tolerate a stray retained <start|assistant prefix before the recipient.
         let recip = recip_raw.rsplit_once(START).map_or(recip_raw, |x| x.1);
         let recip = recip.strip_prefix("assistant").map_or(recip, str::trim);
@@ -501,6 +514,23 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
 // Decoding
 // ---------------------------------------------------------------------------------------------------------------
 
+// Count the anchor in the block size. Grow only on a full match and back off
+// when most proposals were wasted. Keep the decision local to this response.
+fn next_block(block: usize, accepted: usize, max: usize) -> (usize, usize) {
+    // A miss even at one proposal costs a full draft pass. Decode four
+    // tokens directly before probing with one proposal again.
+    if accepted + 1 == block {
+        ((block * 2).min(max), 0)
+    } else if block == 2 {
+        (2, 4)
+    } else if accepted < block / 2 {
+        // Fall back to a single four-row GPU launch after a wide miss.
+        (if block > 4 { 4 } else { 2 }, 0)
+    } else {
+        (block, 0)
+    }
+}
+
 fn decode_tokens(
     m: &mut forward::MuseModel,
     mut df: Option<&mut dflash::MuseDFlash>,
@@ -514,6 +544,10 @@ fn decode_tokens(
     let eos = tok.eos_ids();
     let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").ok().as_deref() != Some("0");
     if lim.is_some() { df = None; }
+    let fixed = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
+    let max_block = df.as_ref().map_or(2, |d| d.block_size.max(2));
+    let mut block = fixed.unwrap_or(4).clamp(2, max_block);
+    let mut pause = 0;
     let has_drafter = df.is_some() && spec_on;
     if !has_drafter { m.take_pending_feats(); }
     let (mut out, mut shown) = (Vec::new(), 0usize);
@@ -532,15 +566,19 @@ fn decode_tokens(
         if !emit(&out, &mut shown) { break; }
         if out.len() >= n { break; }
         let rem = n - out.len();
-        if let Some(dflash) = df.as_deref_mut() && spec_on && rem >= 2 {
+        if pause > 0 {
+            // Keep the target features. The next draft commits them in a single batch.
+            pause -= 1;
+        } else if let Some(dflash) = df.as_deref_mut() && spec_on && rem >= 2 {
             let feats = m.take_pending_feats();
             dflash.commit_ctx(&feats);
-            let blk = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(4).clamp(2, dflash.block_size.max(2));
-            let k_eff = rem.min(blk - 1);
+            let k_eff = rem.min(block - 1);
             let draft = dflash.draft_block(next, m, k_eff);
             if !draft.is_empty() {
                 let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
+                if fixed.is_none() && draft.len() == block - 1 {
+                    (block, pause) = next_block(block, accepted.len(), max_block);
+                }
                 drafts.0 += draft.len();
                 drafts.1 += accepted.len();
                 logits = next_logits;
@@ -762,6 +800,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn muse_block_tracks_acceptance_within_drafter_limits() {
+        let mut b = 4;
+        for (accepted, expected) in [(3, 8), (7, 16), (15, 16), (11, 16), (3, 4),
+                                     (1, 2), (0, 2), (1, 4), (2, 4)] {
+            (b, _) = next_block(b, accepted, 16);
+            assert_eq!(b, expected);
+        }
+        assert_eq!(next_block(4, 3, 6), (6, 0));
+        assert_eq!(next_block(2, 1, 2), (2, 0));
+        assert_eq!(next_block(2, 0, 16), (2, 4));
+        assert_eq!(next_block(2, 1, 16), (4, 0));
+    }
+
+    #[test]
     fn renders_system_and_user_turns() {
         let p = render(&[Msg::new("user", "hi")], &[], "high");
         assert!(p.starts_with(BOS));
@@ -788,5 +840,47 @@ mod tests {
         let p = parse_reply(raw, true);
         assert_eq!(p.calls.len(), 1);
         assert_eq!(p.calls[0].0, "write");
+    }
+
+    #[test]
+    fn parses_bare_assistant_final_reply_as_content() {
+        let raw = " to=self<|message|>plan<|eom|><|start|>assistant<|message|>Sliding window attention is local.<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "Sliding window attention is local."));
+        let raw = " to=self<|message|>plan<|eom|>assistant<|message|>hi<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "hi"));
+        let p = parse_reply("<|message|>hi<|eot|>", false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("", "hi"));
+        // A multi-turn reply can open with a bare <|message|> reasoning segment.
+        let raw = "<|message|>plan<|eom|><|start|>assistant<|message|>Mistral 7B uses it.<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "Mistral 7B uses it."));
+    }
+
+    #[test]
+    fn parses_unspaced_recipient_at_header_start() {
+        let raw = r#"to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>checking<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>
+<atem:invoke name="get_weather">
+<atem:parameter name="city">Denver</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|>"#;
+        let p = parse_reply(raw, true);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "checking"));
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].0, "get_weather");
+        assert_eq!(p.calls[0].1.dump(), r#"{"city": "Denver"}"#);
+    }
+
+    #[test]
+    fn keeps_existing_recipients_and_skips_unknown_bare_headers() {
+        let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>hi<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "hi"));
+        let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>note<|eot|>";
+        let p = parse_reply(raw, false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "note"));
+        let p = parse_reply("<|start|>user<|message|>not a reply<|eot|>", false);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("", ""));
     }
 }

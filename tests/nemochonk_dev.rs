@@ -1,5 +1,6 @@
-//! The Vulkan kernels of NemoChonk's all-device decode (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`) against plain
-//! f32 host code that follows `src/nemochonk/forward.rs`.
+//! The GPU kernels of NemoChonk: the all-device decode (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`) and the
+//! prompt-chunk path (`nemo_attn_chunk`, `nemo_conv_chunk`, `nemo_gdp_scan`) against plain f32 host code that follows
+//! `src/nemochonk/forward.rs`. The CUDA IQ expert projections are checked against the CPU integer dots.
 mod common;
 use half::f16;
 use rusting_strata::backend::Backend;
@@ -15,8 +16,9 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn nemo_read_write_match_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (n, eps) = (3072usize, 1e-5f32);
     let mut s = 7;
     let x = rand(3 * n, &mut s, 2.0);
@@ -34,12 +36,14 @@ fn nemo_read_write_match_host() {
     let mut want = vec![0f32; 3 * n];
     for o in 0..3 { for e in 0..n { want[o * n + e] = (0..3).map(|i| mix[o * 3 + i] * x[i * n + e]).sum::<f32>() + wr[o] * u[e]; } }
     assert!(rel(&got, &want) < 1e-6, "nemo_write rel err {:e}", rel(&got, &want));
+    }
 }
 
 #[test]
 fn nemo_kv_and_attention_match_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (nh, hd, id, steps, eps) = (16usize, 256usize, 128usize, 40usize, 1e-5f32);
     let mut s = 11;
     let (nw, nb) = (rand(id, &mut s, 1.0), rand(id, &mut s, 0.3));
@@ -78,13 +82,15 @@ fn nemo_kv_and_attention_match_host() {
         for (j, x) in p.iter().enumerate() { let w = x / z; for d in 0..hd { want[h * hd + d] += w * hv[j * hd + d]; } }
     }
     assert!(rel(&got, &want) < 1e-5, "nemo_attn rel err {:e}", rel(&got, &want));
+    }
 }
 
 /// Attention of a chunk of queries (`nemo_attn_chunk`): plain causal attention over all preceding keys, f16-rounded K/V.
 #[test]
 fn nemo_attn_chunk_matches_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (nh, hd) = (16usize, 256usize);
     let mut s = 31;
     for (p0, nt) in [(19usize, 37usize), (0, 5)] {
@@ -115,13 +121,14 @@ fn nemo_attn_chunk_matches_host() {
         eprintln!("nemo_attn_chunk p0={p0} nt={nt}: rel err {e:e}");
         assert!(e < 1e-4, "nemo_attn_chunk p0={p0} nt={nt} rel err {e:e}");
     }
+    }
 }
 
 /// A chunk of the recurrent layer (`nemo_conv_chunk`, `nemo_conv_state`, `nemo_gdp_scan`) against the host's per-token code of
 /// `NemoModel::gdp`, over two chunks so that the conv state and the delta-net state carry over.
 #[test]
 fn nemo_gdp_chunk_matches_host() {
-    for (name, gpu) in common::backends_except(&["hip"]) {
+    for (name, gpu) in common::backends() {
         eprintln!("testing {name} recurrent scan");
         check_gdp(&*gpu);
     }
@@ -191,7 +198,7 @@ fn check_gdp(g: &dyn Backend) {
 fn nemo_relu_sqr_matches_host_with_partial_block() {
     let mut seed = 63;
     let input = rand(1031, &mut seed, 80.0);
-    for (name, gpu) in common::backends_except(&["hip"]) {
+    for (name, gpu) in common::backends() {
         for lim in [0.0f32, 16.0] {
             let buf = common::up(&*gpu, &input);
             gpu.relu_sqr(buf.addr(), input.len(), lim).unwrap();
@@ -267,6 +274,104 @@ fn nemo_sparse_keys_and_attention_match_host() {
             let err = rel(&got, &want);
             eprintln!("{name} n={n} nt={nt} relative error {err:e}");
             assert!(err < 1e-4);
+        }
+    }
+}
+
+/// `nemo_gdp` (one token) with a value width under the 64 invocations of a head: the extra invocations must not touch
+/// the next head's rows, the RMS norm or the memory after `o` and the state.
+#[test]
+fn nemo_gdp_narrow_value_width_matches_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
+    let (h, dk, dv, r, eps) = (3usize, 128usize, 32usize, 3usize, 1e-5f32);
+    let mut s = 33;
+    let mixed = rand(h * (dk + r * (dk + dv)), &mut s, 2.0);
+    let (al, be, gt) = (rand(h, &mut s, 1.0), rand(r * h, &mut s, 2.0), rand(h * dv, &mut s, 2.0));
+    let (a, dtb, norm) = (rand(h, &mut s, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>(), rand(h, &mut s, 0.5), rand(h * dv, &mut s, 1.0));
+    let st0 = rand(h * dv * dk, &mut s, 0.5);
+    let pad = 64usize; // sentinel floats after the state and the output
+    let mut st_in = st0.clone(); st_in.extend(vec![7.0f32; pad]);
+    let o_in = vec![7.0f32; h * dv + pad];
+    let (mb, alb, beb, gtb, ab, dtbb, nb) = (common::up(g, &mixed), common::up(g, &al), common::up(g, &be), common::up(g, &gt), common::up(g, &a), common::up(g, &dtb), common::up(g, &norm));
+    let (sb, ob) = (common::up(g, &st_in), common::up(g, &o_in));
+    g.nemo_gdp(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+    let silu = |x: f32| x / (1.0 + (-x).exp());
+    let sigm = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let (mut hs, mut want) = (st0.clone(), vec![0f32; h * dv]);
+    for hd in 0..h {
+        let l2 = |at: usize| { let v = &mixed[at..at + dk]; let inv = 1.0 / (v.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt(); v.iter().map(|x| x * inv).collect::<Vec<f32>>() };
+        let q = l2(hd * dk);
+        let ks: Vec<Vec<f32>> = (0..r).map(|step| l2(h * dk + step * h * dk + hd * dk)).collect();
+        let e = { let x = al[hd] + dtb[hd]; (if x > 20.0 { x } else { x.exp().ln_1p() } * a[hd]).exp() };
+        let mut res = vec![0f32; dv];
+        for j in 0..dv {
+            let row = &mut hs[(hd * dv + j) * dk..][..dk];
+            for x in row.iter_mut() { *x *= e; }
+            for step in 0..r {
+                let vv = mixed[h * dk * (1 + r) + step * h * dv + hd * dv + j];
+                let delta = (vv - row.iter().zip(&ks[step]).map(|(x, y)| x * y).sum::<f32>()) * sigm(be[step * h + hd]);
+                for (x, kk) in row.iter_mut().zip(&ks[step]) { *x += delta * kk; }
+            }
+            res[j] = row.iter().zip(&q).map(|(x, y)| x * y).sum::<f32>() / (dk as f32).sqrt() * silu(gt[hd * dv + j]);
+        }
+        let ms = res.iter().map(|x| x * x).sum::<f32>() / dv as f32;
+        for j in 0..dv { want[hd * dv + j] = res[j] / (ms + eps).sqrt() * norm[hd * dv + j]; }
+    }
+    let (got_o, got_s): (Vec<f32>, Vec<f32>) = (common::down(g, &ob), common::down(g, &sb));
+    assert!(rel(&got_o[..h * dv], &want) < 1e-4, "{bk}: output rel err {:e}", rel(&got_o[..h * dv], &want));
+    assert!(rel(&got_s[..h * dv * dk], &hs) < 1e-4, "{bk}: state rel err {:e}", rel(&got_s[..h * dv * dk], &hs));
+    assert!(got_o[h * dv..].iter().all(|&x| x == 7.0), "{bk}: wrote past the output");
+    assert!(got_s[h * dv * dk..].iter().all(|&x| x == 7.0), "{bk}: wrote past the state");
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+fn cuda_nemo_iq_matches_host_expert_rows() {
+    use rusting_strata::{deepseek::mat::{Mat, matvec_rows}, quant::GgmlType};
+    let _guard = common::gpu_lock();
+    if ["STRATA_CPU_REF", "STRATA_AVX512", "STRATA_SCALAR"].iter().any(|k| std::env::var_os(k).is_some()) {
+        return eprintln!("SKIP: non-default CPU dot products");
+    }
+    for (_, gpu) in common::backends_except(&["vulkan", "hip"]) {
+        let g = &*gpu;
+        let mut seed = 8941u64;
+        let rows = 32;
+        for (ty, cols) in [(GgmlType::IQ2XXS, 768usize), (GgmlType::IQ2XS, 768),
+                           (GgmlType::IQ2S, 4096), (GgmlType::IQ1S, 4096)] {
+            let mut weights = vec![0u8; rows * ty.row_bytes(cols as u64)];
+            for byte in &mut weights {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1);
+                *byte = (seed >> 32) as u8;
+            }
+            for b in weights.chunks_exact_mut(ty.block_bytes()) {
+                let d = f16::from_f32(0.001 + b[2] as f32 * 0.00001);
+                b[..2].copy_from_slice(&d.to_le_bytes());
+            }
+            let m = Mat { data: &weights, ty, rows, cols, cpu: true, gpu: None, scale: 1.0 };
+            let mut x = rand(7 * cols, &mut seed, 0.9);
+            x[..256].fill(0.0);
+            x[cols + 11] = -1.0;
+            x[cols + 32] = 1.0;
+            let w = common::up(g, &weights);
+            let xb = common::up(g, &x);
+            let q = g.zeros::<u32>(x.len() / 256 * 65).unwrap();
+            let tiles = common::up(g, &[w.addr(), 4u64 << 32, w.addr(), (3u64 << 32) | 4]);
+            for indexed in [false, true] {
+                let ids = if indexed { [3, 5, 1, 0, 3, 2, 6] } else { [0, 1, 2, 3, 4, 5, 6] };
+                let idx = common::up(g, &ids);
+                let out = g.zeros::<f32>(rows * ids.len()).unwrap();
+                g.nemo_iq(ty, tiles.addr(), 2, if indexed { idx.addr() } else { 0 }, xb.addr(),
+                    q.addr(), out.addr(), rows, cols, ids.len()).unwrap();
+                let xs = ids.map(|i| &x[i as usize * cols..(i as usize + 1) * cols]);
+                let want = matvec_rows(&m, &xs);
+                let got: Vec<f32> = common::down(g, &out);
+                for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{ty:?} indexed={indexed} at {i}: {a} vs {b}");
+                }
+            }
         }
     }
 }

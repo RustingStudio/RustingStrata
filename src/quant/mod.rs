@@ -44,8 +44,8 @@ impl GgmlType {
         }
     }
     /// Backend `backend` ("cuda", "hip" or "vulkan") has kernels for this type. F16 has none: `Backend::upload` converts
-    /// it to F32, which holds its values exactly. MXFP4 and MXFP8 have kernels on Vulkan only.
-    pub fn gpu(self, backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K) && (!matches!(self, MXFP4 | MXFP8) || backend == "vulkan") }
+    /// it to F32, which holds its values exactly. MXFP4 has kernels on Vulkan and HIP; MXFP8 on Vulkan only.
+    pub fn gpu(self, backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K) && (!matches!(self, MXFP4) || matches!(backend, "vulkan" | "hip")) && (self != MXFP8 || backend == "vulkan") }
     pub fn row_bytes(self, n: u64) -> usize { n as usize / self.block_elems() * self.block_bytes() }
     pub fn name(self) -> &'static str {
         match self {

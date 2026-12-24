@@ -1314,7 +1314,7 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
 /// Streams reply text but holds back everything from a `<tool_call>` tag on (unless `no_tag`), so a call is never
 /// sent as content, and ends the reply before the first of the `stops` strings.
 #[derive(Default)]
-pub struct Hold { pub text: String, sent: usize, held: bool, no_tag: bool, tag: &'static str, stops: Vec<String>, pub stopped: bool }
+pub struct Hold { pub text: String, sent: usize, held: bool, no_tag: bool, tag: &'static str, stops: Vec<String>, matched: Option<usize>, pub stopped: bool }
 
 impl Hold {
     pub fn new(tag: bool, stops: Vec<String>) -> Hold { Hold { no_tag: !tag, stops, ..Hold::default() } }
@@ -1326,8 +1326,11 @@ impl Hold {
         if self.stopped { return ""; }
         self.text += piece;
         // A stop string starts in the unsent text: a tail that could start one is never sent.
-        if let Some(p) = self.stops.iter().filter_map(|s| self.text[from..].find(s.as_str())).min() {
+        if let Some((p, i)) = self.stops.iter().enumerate()
+            .filter_map(|(i, s)| self.text[from..].find(s.as_str()).map(|p| (p, i))).min()
+        {
             self.text.truncate(from + p);
+            self.matched = Some(i);
             self.stopped = true;
         }
         if !self.held {
@@ -1339,6 +1342,8 @@ impl Hold {
         }
         &self.text[from..self.sent]
     }
+    /// The stop sequence that ended the reply, if any.
+    pub fn stop_sequence(&self) -> Option<&str> { self.matched.map(|i| self.stops[i].as_str()) }
     fn tag(&self) -> &'static str { if self.tag.is_empty() { TAG } else { self.tag } }
     /// The longest end of the text that could be the start of the tag or of a stop string.
     fn tail(&self) -> usize {

@@ -45,7 +45,7 @@ output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)
 HIP runs everything the Vulkan backend runs.
 
 - Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), Qwen4-35B-A3B,
-  GigaChat 4 37B-A4B and Inkling 2 Mini.
+  GigaChat 4 37B-A4B, Inkling 2 Mini and NemoChonk Nano (Q4_K_M and MXFP4).
 - `serve`, checked on Qwen3.5-9B: `GET /v1/models`, chat completions with and without `stream: true`, and the prompt
   cache across turns (`prompt_tokens_details.cached_tokens` on a follow-up request).
 
@@ -430,6 +430,8 @@ Environment variables for tests and tuning.
 |---|---|
 | `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. Prefill at pp 1024: 737 tok/s, against 1684. |
 | `STRATA_MMQ=types` | The weight types the dense int8 prefill GEMM keeps for. Empty is the f16 GEMM for all. |
+| `STRATA_Q6K_REPACK=1` | Dense Q6_K weights are repacked to int8 in a scratch of at most 34 MB before the int8 prefill GEMM. Same output; prefill about 1.5-2.5 % faster on Qwen3.8-Flash-Next, +34 MB VRAM. |
+| `STRATA_DS_ARENA=0` | DeepSeek-style models (NemoChonk, GigaChat 4, ...) on HIP: one allocation per cached expert matrix, dense matrix and small per-layer vector, instead of shared 64, 64 and 4 MiB chunks. Each allocation rounds up to 2 MiB. |
 | `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
@@ -441,7 +443,8 @@ Environment variables for tests and tuning.
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
 | `STRATA_QSA_GATHER_WMMA=1` | The QSA prefill gather runs the WMMA kernel instead of the fp32 one (gfx12, f16 or q8 cache, head_dim 256). Prefill 12-14 % faster at 16-32K; output not bit-identical. |
-| `STRATA_CUDA_QSA_GATHER=N` | Experimental CUDA-only QSA gather opt-in: from prompt position N on, eligible selected cells use the gather kernel. Unset or `0` preserves masked attention. `65536` is a measured starting threshold for Qwen4 GSQ on Ampere; measure other models and GPUs before use. Not with a turbo K/V cache. |
+| `STRATA_CUDA_QSA_GATHER=N` | Experimental CUDA-only QSA gather opt-in: from prompt position N on, eligible selected cells use the gather kernel. Unset or `0` preserves masked attention. `65536` is a measured starting threshold for Qwen4 GSQ on Ampere; measure other models and GPUs before use. `auto` resolves the model's QSA `idx_top_k` times `STRATA_CUDA_QSA_GATHER_FACTOR` with checked arithmetic; a missing top-k or overflow keeps gather off. All stored KV formats, TurboQuant K/V included. |
+| `STRATA_CUDA_QSA_GATHER_FACTOR=N` | The `auto` multiplier (default 50). A starting heuristic from Ampere/Qwen4 measurements, not a cross-GPU law; a numeric `STRATA_CUDA_QSA_GATHER` keeps precedence over it. |
 | `STRATA_QSA_PAR=N` | QSA decode: from N positions on, a step selects its blocks with 5 short launches spread over the card instead of one block a row (default: every step whose rows select, `0` off). Same cells; the select goes from 87 us to 20 us at 229K positions. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
 | `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
@@ -470,7 +473,8 @@ FP16 for its MMAs. This can change low-order values and eventually a greedy toke
 `STRATA_CUDA_QSA_GATHER` unset or zero, dispatch stays on the masked route. The CUDA test
 `cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries` compares both routes at sparse-selection
 and causal/chunk boundaries and currently requires relative RMS error below 0.02 and maximum absolute error below
-0.01. This is a numerical tolerance check, not a claim of bitwise parity.
+0.01. `cuda_qsa_gather_turbo_pairs_match_masked_attention` does the same for TurboQuant K, V and K+V against the
+masked route. This is a numerical tolerance check, not a claim of bitwise parity.
 
 ## Credits
 

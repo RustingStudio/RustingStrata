@@ -2,11 +2,16 @@
 layout(local_size_x = 64) in;
 #include "common.glsl"
 // Workgroup = token (each rotates its per heads). NEOX pairs (i, i + n_rot/2), only lo <= i < hi. Token t sits at position step[0] + t.
-layout(push_constant) uniform P { F32 x; I32 step; TS_T ts; uint stride; uint per; uint n_rot; uint lo; uint hi; } p;
+layout(push_constant) uniform P { F32 x; I32 step; TS_T ts; uint stride; uint per; uint n_rot; uint lo; uint hi; uint nt; uint ny; uint nx; uint period; uint mask; } p;
 void main() {
     uint t = gl_WorkGroupID.x, half_ = p.n_rot / 2;
     POS_T pos = POS_T(p.step.v[0] + int(t));
     for (uint i = p.lo + gl_LocalInvocationID.x; i < p.hi; i += 64) {
+        if (p.period != 0) {
+            uint j = i % p.period, axis = j % 3;
+            if (j / 3 >= (axis == 0 ? p.nt : axis == 1 ? p.ny : p.nx)) axis = 3;
+            pos = POS_T(p.step.v[2 * axis] + int(((p.mask >> axis) & 1) * t));
+        }
         float sn, cs;
         rope_cs(pos, p.ts, i, sn, cs);
         for (uint hd = 0; hd < p.per; hd++) {
