@@ -1110,6 +1110,10 @@ impl<'a> NemoModel<'a> {
         self.lend_end();
         // The device copies of the recurrent layers come first, as in a prompt: the experts get what is left.
         self.open_gdev();
+        // Fast mode's K/V rows on the card grow with the context, at the cost of experts: here all of it comes first.
+        if card_prompt() && self.gpu_attention() && let Err(e) = self.ensure_positions(self.cfg.n_ctx, 1) {
+            crate::say!("--fixed-experts: a longer context can still take the room of experts: {e:#}");
+        }
         let ne = self.cfg.n_expert;
         // Expert by expert across the layers, so that no layer is left without.
         'fill: for e in 0..ne {
@@ -2703,7 +2707,18 @@ impl<'a> NemoModel<'a> {
         let _ = d.parts[0].be.sync();
         drop(spare);
         // SAFETY: the lent and the listed matrices are this model's, whose file stays mapped while it lives.
-        let n = unsafe { d.restore(&fill) };
+        let mut n = unsafe { d.restore(&fill) };
+        // Experts of several sizes leave gaps that some no longer fit in. A settled placement is then packed anew: all of it
+        // out of the arena and in again, one after the other.
+        if self.held {
+            // SAFETY: as above.
+            let ms: Vec<&[u8]> = fill.iter().map(|f| unsafe { std::slice::from_raw_parts(f.0 as *const u8, f.1) }).collect();
+            if ms.iter().any(|m| !d.resident(m)) {
+                d.lend(&ms);
+                d.lent_free();
+                n += unsafe { d.restore(&fill) };
+            }
+        }
         crate::detail!("nemochonk: the expert cache takes back its slots after the prompt: {:.2} GiB copied in, {:.0} ms", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f64() * 1e3);
     }
 

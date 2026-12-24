@@ -26,6 +26,8 @@ fn a_repeated_prompt_gives_the_same_logits_with_fixed_experts() {
     // SAFETY: the only test of this binary, before any thread reads the environment.
     unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
     mat::dev_set_margin_mb(&[3000]);
+    // As `--ctx 16384`: in fast mode the K/V rows of the whole context come before the experts.
+    rusting_strata::CTX.store(16384, std::sync::atomic::Ordering::Relaxed);
     chat::gpu_defaults();
     // With STRATA_NEMO_FAST=1 on Vulkan also as `--arena`: a prompt then borrows the experts' slots and gives them back.
     let arena = std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1");
@@ -42,8 +44,10 @@ fn a_repeated_prompt_gives_the_same_logits_with_fixed_experts() {
     let other = tok.encode("Schreibe ein kurzes Gedicht über den Winter in Hamburg.").unwrap();
     assert!(short.len() < 48 && long.len() >= 48);
     let first = [run(&mut m, &short, 48), run(&mut m, &long, 48)];
+    // Fast mode's K/V rows on the card grow with a prompt past the indexer's 2,048 keys: that must not cost an expert its slot.
+    let grown: Vec<u32> = long.iter().copied().cycle().take(12_000).collect();
     for round in 0..2 {
-        run(&mut m, &other, 48);
+        run(&mut m, if round == 1 && arena { &grown } else { &other }, 48);
         for (ids, want) in [&short, &long].into_iter().zip(&first) {
             let got = run(&mut m, ids, 48);
             let at = got.iter().zip(want).position(|(a, b)| a != b);
