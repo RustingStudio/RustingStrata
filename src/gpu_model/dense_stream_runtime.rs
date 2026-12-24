@@ -280,69 +280,9 @@ impl GpuModel<'_> {
         Ok(())
     }
 
-    /// Submit streamed layer `il`'s packed weights onto the dedicated copy queue ahead of consumption
-    /// (without calling `copy_join()`), reusing the existing asymmetric staging slots.
-    pub(super) fn prefetch_stream_layer(&self, il: usize) -> anyhow::Result<()> {
-        let Some(ds) = &self.stream else { return Ok(()) };
-        if !ds.lookahead_enabled() {
-            return Ok(());
-        }
-        let Some(idx) = ds.stream_idx_for_layer(il) else {
-            return Ok(());
-        };
-        if self.m.cfg.is_moe() {
-            Self::check_moe_stream_cache(&*self.gpu, self.cache.as_ref())?;
-        }
-        ensure!(!self.gpu.capturing(), "dense layer streaming cannot run during GPU graph capture");
-        ensure!(!self.gpu.beside_active(), "dense layer streaming cannot run while an async side queue is active");
-        let slot_idx = ds.slot_for_stream_idx(idx);
-        let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
-        let state = slot.state.get();
-        match state {
-            SlotState::Prefetching(existing) if existing == il => return Ok(()),
-            SlotState::Prefetching(existing) => {
-                bail!("dense stream staging slot {slot_idx} already has pending prefetch for layer {existing} before layer {il}");
-            }
-            SlotState::InUse(layer) => {
-                bail!("dense stream staging slot {slot_idx} is still in use by layer {layer} (premature prefetch prevented before layer {il})");
-            }
-            SlotState::Idle | SlotState::Consumed | SlotState::Marked(_) => {}
-        }
-        let bytes = ds.layer_slice(idx)?;
-        ensure!(bytes.len() <= slot.buf.len(), "dense stream layer {il} ({} B) exceeds staging slot {slot_idx} ({} B)", bytes.len(), slot.buf.len());
-
-        let switched = ds.last_slot.get().is_some_and(|prev| prev != slot_idx);
-        let mut wait_ns = 0;
-        if let SlotState::Marked(mark) = state {
-            let start = std::time::Instant::now();
-            self.gpu.copy_waits(mark)?;
-            wait_ns = start.elapsed().as_nanos() as u64;
-        }
-        let start = std::time::Instant::now();
-        let mut upload = || self.gpu.htod(bytes, &slot.buf, 0);
-        if state == SlotState::Consumed {
-            self.gpu.copy_beside(&mut upload)?;
-        } else {
-            self.gpu.copy_independent(&mut upload)?;
-        }
-        let submit_ns = start.elapsed().as_nanos() as u64;
-        slot.state.set(SlotState::Prefetching(il));
-        let overlapping_resident = ds.streamed_layers.first() == Some(&il) && il > 0;
-        let overlapping_alternate = ds.slots.iter().enumerate().any(|(i, s)| {
-            i != slot_idx && matches!(s.state.get(), SlotState::InUse(_))
-        });
-        ds.record_transfer(
-            slot_idx,
-            bytes.len(),
-            submit_ns,
-            wait_ns,
-            0,
-            u64::from(state != SlotState::Idle),
-            0,
-            overlapping_resident || overlapping_alternate || switched,
-            switched,
-        )?;
-        Ok(())
+    /// Submit the next streamed layer without joining the copy queue yet.
+    fn prefetch_stream_layer(&self, il: usize) -> anyhow::Result<()> {
+        self.prepare_stream_layer(il, true)
     }
 
     /// Early-submit the first streamed layer before resident-layer compute when lookahead is active.
@@ -372,92 +312,101 @@ impl GpuModel<'_> {
         Ok(())
     }
 
-    /// Transfer streamed layer `il`'s packed weights into its assigned reusable staging slot.
-    /// - `sync`: waits before reusing slot 0 and after each upload.
-    /// - `async` (1 or 2 slots): enforces slot consumed-before-overwrite and upload-ready-before-compute
-    ///   using GPU-side event/semaphore waits without per-layer global CPU-GPU sync.
+    /// Acquire the layer's staging slot and order its upload before compute.
     pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
+        self.prepare_stream_layer(il, false)
+    }
+
+    /// The same slot transition handles immediate use and lookahead. Sync waits on the host for
+    /// both slot reuse and upload completion. Async uses queue ordering and can defer its join.
+    fn prepare_stream_layer(&self, il: usize, lookahead: bool) -> anyhow::Result<()> {
         let Some(ds) = &self.stream else { return Ok(()) };
-        if self.m.cfg.is_moe() {
+        if lookahead && !ds.lookahead_enabled() { return Ok(()); }
+        let idx = ds.stream_idx_for_layer(il);
+        if self.m.cfg.is_moe() && (!lookahead || idx.is_some()) {
             Self::check_moe_stream_cache(&*self.gpu, self.cache.as_ref())?;
         }
-        let Some(idx) = ds.stream_idx_for_layer(il) else { return Ok(()); };
+        let Some(idx) = idx else { return Ok(()); };
         ensure!(!self.gpu.capturing(), "dense layer streaming cannot run during GPU graph capture");
         ensure!(!self.gpu.beside_active(), "dense layer streaming cannot run while an async side queue is active");
         let slot_idx = ds.slot_for_stream_idx(idx);
         let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
         let state = slot.state.get();
-        if let SlotState::Prefetching(prefetched) = state {
-            ensure!(
-                prefetched == il,
-                "dense stream staging slot {slot_idx} holds prefetched layer {prefetched}, expected layer {il}"
-            );
-            #[cfg(test)]
-            self.inject_stream_fault(StreamFault::BeforeCopyJoin(il))?;
-            let start = std::time::Instant::now();
-            self.gpu.copy_join()?;
-            ds.record_ready_wait(start.elapsed().as_nanos() as u64);
-            slot.state.set(SlotState::InUse(il));
-            ds.last_slot.set(Some(slot_idx));
-            ds.active_layer_start.set(Some(std::time::Instant::now()));
-            #[cfg(test)]
-            self.inject_stream_fault(StreamFault::AfterUpload(il))?;
-            return Ok(());
-        }
-        if let SlotState::InUse(layer) = state {
-            bail!("dense stream staging slot {slot_idx} is still in use by layer {layer} (premature reuse prevented before layer {il})");
-        }
-        let bytes = ds.layer_slice(idx)?;
-        ensure!(bytes.len() <= slot.buf.len(), "dense stream layer {il} ({} B) exceeds staging slot {slot_idx} ({} B)", bytes.len(), slot.buf.len());
-
-        match ds.config.mode {
-            WeightStreamMode::Sync => {
-                // The first upload after an operation drain has no previous reader.
-                let reuse = state == SlotState::Consumed;
-                let mut wait_ns = 0;
-                if reuse {
-                    let start = std::time::Instant::now();
-                    self.gpu.sync()?;
-                    wait_ns = start.elapsed().as_nanos() as u64;
-                }
-                let start = std::time::Instant::now();
-                self.gpu.htod(bytes, &slot.buf, 0)?;
-                let submit_ns = start.elapsed().as_nanos() as u64;
-                let start = std::time::Instant::now();
-                self.gpu.sync()?;
-                wait_ns += start.elapsed().as_nanos() as u64;
-                ds.record_transfer(slot_idx, bytes.len(), submit_ns, wait_ns, 1 + u64::from(reuse), 0, 0, false, false)?;
-            }
-            WeightStreamMode::Async => {
-                let switched = ds.last_slot.get().is_some_and(|prev| prev != slot_idx);
-                let mut wait_ns = 0;
-                if let SlotState::Marked(mark) = state {
-                    let start = std::time::Instant::now();
-                    self.gpu.copy_waits(mark)?;
-                    wait_ns = start.elapsed().as_nanos() as u64;
-                }
-                let start = std::time::Instant::now();
-                let mut upload = || self.gpu.htod(bytes, &slot.buf, 0);
-                if !ds.copy_queue_overlap {
-                    // Single-queue Vulkan orders transfers and readers with its native barriers.
-                    upload()?;
-                } else if state == SlotState::Consumed {
-                    self.gpu.copy_beside(&mut upload)?;
-                } else {
-                    self.gpu.copy_independent(&mut upload)?;
-                }
-                let submit_ns = start.elapsed().as_nanos() as u64;
+        let synchronous = ds.config.mode == WeightStreamMode::Sync;
+        let ready_wait = || -> anyhow::Result<u64> {
+            if !synchronous {
                 #[cfg(test)]
                 self.inject_stream_fault(StreamFault::BeforeCopyJoin(il))?;
-                if ds.copy_queue_overlap {
-                    let start = std::time::Instant::now();
-                    self.gpu.copy_join()?;
-                    wait_ns += start.elapsed().as_nanos() as u64;
-                }
-                ds.record_transfer(slot_idx, bytes.len(), submit_ns, wait_ns, 0,
-                    u64::from(state != SlotState::Idle), u64::from(ds.copy_queue_overlap),
-                    ds.copy_queue_overlap && switched, switched)?;
+                if !ds.copy_queue_overlap { return Ok(0); }
             }
+            let start = std::time::Instant::now();
+            if synchronous { self.gpu.sync()?; } else { self.gpu.copy_join()?; }
+            Ok(start.elapsed().as_nanos() as u64)
+        };
+
+        if let SlotState::Prefetching(prefetched) = state {
+            if lookahead {
+                ensure!(prefetched == il,
+                    "dense stream staging slot {slot_idx} already has pending prefetch for layer {prefetched} before layer {il}");
+                return Ok(());
+            }
+            ensure!(prefetched == il,
+                "dense stream staging slot {slot_idx} holds prefetched layer {prefetched}, expected layer {il}");
+            ds.record_ready_wait(ready_wait()?);
+        } else {
+            if let SlotState::InUse(layer) = state {
+                let action = if lookahead { "prefetch" } else { "reuse" };
+                bail!("dense stream staging slot {slot_idx} is still in use by layer {layer} (premature {action} prevented before layer {il})");
+            }
+            let bytes = ds.layer_slice(idx)?;
+            ensure!(bytes.len() <= slot.buf.len(),
+                "dense stream layer {il} ({} B) exceeds staging slot {slot_idx} ({} B)", bytes.len(), slot.buf.len());
+
+            let reuse = state == SlotState::Consumed;
+            let start = std::time::Instant::now();
+            let mut wait_ns = match state {
+                SlotState::Marked(mark) => {
+                    self.gpu.copy_waits(mark)?;
+                    start.elapsed().as_nanos() as u64
+                }
+                SlotState::Consumed if synchronous => {
+                    self.gpu.sync()?;
+                    start.elapsed().as_nanos() as u64
+                }
+                _ => 0,
+            };
+
+            let start = std::time::Instant::now();
+            let mut upload = || self.gpu.htod(bytes, &slot.buf, 0);
+            if !ds.copy_queue_overlap {
+                // Sync uploads directly, and single-queue async orders copies with native barriers.
+                upload()?;
+            } else if reuse {
+                self.gpu.copy_beside(&mut upload)?;
+            } else {
+                self.gpu.copy_independent(&mut upload)?;
+            }
+            let submit_ns = start.elapsed().as_nanos() as u64;
+
+            let switched = ds.last_slot.get().is_some_and(|prev| prev != slot_idx);
+            let overlap = if lookahead {
+                slot.state.set(SlotState::Prefetching(il));
+                switched || (ds.streamed_layers.first() == Some(&il) && il > 0)
+                    || ds.slots.iter().enumerate().any(|(i, s)| {
+                        i != slot_idx && matches!(s.state.get(), SlotState::InUse(_))
+                    })
+            } else {
+                wait_ns += ready_wait()?;
+                ds.copy_queue_overlap && switched
+            };
+            ds.record_transfer(
+                slot_idx, bytes.len(), submit_ns, wait_ns,
+                if synchronous { 1 + u64::from(reuse) } else { 0 },
+                u64::from(!synchronous && state != SlotState::Idle),
+                u64::from(!lookahead && ds.copy_queue_overlap),
+                overlap, switched,
+            )?;
+            if lookahead { return Ok(()); }
         }
         slot.state.set(SlotState::InUse(il));
         ds.last_slot.set(Some(slot_idx));
@@ -660,6 +609,29 @@ mod tests {
             assert_eq!(st.consumed_waits, 0);
             assert_eq!(st.overlap_opportunities, 0);
             assert_eq!(st.slot_transfers, [4, 0]);
+            let slot = &gm.stream.as_ref().unwrap().slots[0].buf;
+            let in_slot = |addr: u64| (slot.addr()..slot.addr() + slot.len() as u64).contains(&addr);
+            let events = mock.take_events();
+            let uploads: Vec<_> = events.iter().enumerate().filter_map(|(i, ev)| match ev {
+                MockEvent::Htod { dst_addr, in_copy, .. } if in_slot(*dst_addr) => {
+                    assert!(!in_copy);
+                    Some(i)
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(uploads.len(), 4);
+            for (i, &upload) in uploads.iter().enumerate() {
+                let next = uploads.get(i + 1).copied();
+                let segment = &events[upload + 1..next.unwrap_or(events.len())];
+                let reads = |ev: &MockEvent| matches!(ev, MockEvent::ComputeWeightRead { weight_addr } if in_slot(*weight_addr));
+                let sync = |ev: &MockEvent| *ev == MockEvent::Sync;
+                assert!(segment.iter().position(sync).unwrap() < segment.iter().position(reads).unwrap(),
+                    "sync must complete the upload before compute reads the slot");
+                if next.is_some() {
+                    assert!(segment.iter().rposition(sync).unwrap() > segment.iter().rposition(reads).unwrap(),
+                        "sync must drain readers before the next upload overwrites the slot");
+                }
+            }
         }
 
         // 2. Async single-buffer (1 buffer, prefetch 0) on DedicatedCopyQueue:

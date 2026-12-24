@@ -325,9 +325,11 @@ struct Engine {
     /// Dense layer streaming (GPU): keep the first N layers resident in VRAM and stream the rest from host RAM.
     #[arg(long, value_name = "N")]
     resident_layers: Option<usize>,
-    /// Dense weight streaming transfer mode (`sync` or `async`, default `sync`). Requires `--resident-layers N`.
+    /// Dense weight streaming transfer mode. Defaults to async on supported GPUs. Requires `--resident-layers N`.
     #[arg(long, value_name = "sync|async", value_parser = stream_cli::parse_weight_stream_arg)]
     weight_stream: Option<WeightStreamMode>,
+    #[arg(skip)]
+    loaded_stream_config: Option<WeightStreamConfig>,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
     #[arg(skip)]
     cpu_fallback: bool,
@@ -1186,8 +1188,8 @@ impl Engine {
             self.rpc_load(m, &bk, k)?
         };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
+        let stream_cfg = self.resolve_stream_load_config(&v, &*bk[0])?;
         let mut bk = Some(bk);
-        let stream_cfg = self.effective_weight_stream_config_calibrated(&v)?;
         let mut g = if let Some(res) = self.resident_layers {
             self.load_streaming(m, bk.take().unwrap(), margins[0], k, res, stream_cfg.unwrap_or_default())?
         } else {
@@ -3519,7 +3521,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
-                stream_cli::add_bench_json(&mut record, &engine, &r, &m)?;
+                stream_cli::add_bench_json(&mut record, &engine, &r, &m);
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;

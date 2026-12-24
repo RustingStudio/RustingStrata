@@ -6,6 +6,7 @@ use super::{
 };
 use anyhow::Context;
 use rusting_strata::{backend, memory, say};
+use rusting_strata::backend::AsyncCopyCapability;
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Workload};
 use rusting_strata::gguf::Gguf;
 use rusting_strata::gpu_model::{DenseStreamStats, GpuModel, WeightStreamConfig, WeightStreamMode};
@@ -96,17 +97,19 @@ fn dense_stream_bench_json(
 fn calibrated_dense_stream_config(
     cal: &serde_json::Value,
     mode_flag: Option<WeightStreamMode>,
+    capability: AsyncCopyCapability,
     buffers_env: Option<&str>,
     prefetch_env: Option<&str>,
 ) -> anyhow::Result<WeightStreamConfig> {
     let ds = cal["dense_stream"].as_object();
-    let mode = mode_flag
-        .or_else(|| {
-            ds.and_then(|d| d.get("weight_stream"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| WeightStreamMode::parse(s).ok())
-        })
-        .unwrap_or(WeightStreamMode::Sync);
+    let requested = mode_flag.or_else(|| {
+        ds.and_then(|d| d.get("weight_stream"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| WeightStreamMode::parse(s).ok())
+    });
+    let mode = requested.unwrap_or(if capability.is_supported() { WeightStreamMode::Async } else { WeightStreamMode::Sync });
+    // Keep the implicit staging budget at one slot. Explicit and calibrated async retain their defaults.
+    let default_buffers = (requested.is_none() && mode == WeightStreamMode::Async).then_some("1");
     let cal_buf = ds
         .and_then(|d| d.get("buffers"))
         .and_then(|v| v.as_u64())
@@ -116,7 +119,7 @@ fn calibrated_dense_stream_config(
             WeightStreamMode::Async => b == 1 || b == 2,
         })
         .map(|b| b.to_string());
-    WeightStreamConfig::resolve(mode, buffers_env.or(cal_buf.as_deref()), prefetch_env)
+    WeightStreamConfig::resolve(mode, buffers_env.or(cal_buf.as_deref()).or(default_buffers), prefetch_env)
 }
 
 /// Whole MiB of optional cache that fit after the model and streaming host reserve.
@@ -167,12 +170,12 @@ pub(super) fn log_transfer_stats(g: &GpuModel<'_>) {
 
 pub(super) fn add_bench_json(
     record: &mut serde_json::Value, engine: &Engine, runner: &Runner<'_>, model: &TextModel<'_>,
-) -> anyhow::Result<()> {
+) {
     if let Runner::Gpu(g) = runner
         && let TextModel::Standard(m) = model
         && let Some(res) = engine.resident_layers
     {
-        let cfg = engine.effective_weight_stream_config()?.unwrap_or_default();
+        let cfg = engine.loaded_stream_config.unwrap_or_default();
         record["dense_stream"] = dense_stream_bench_json(
             g.stream_stats(),
             res,
@@ -181,7 +184,6 @@ pub(super) fn add_bench_json(
             g.gpu.async_copy_capability(),
         );
     }
-    Ok(())
 }
 
 /// Human-readable label for a `WeightStreamConfig` candidate.
@@ -378,46 +380,42 @@ pub(super) fn save_calibration(
 }
 
 impl Engine {
-    fn effective_weight_stream_config_with(
+    fn stream_config_with(
         &self,
+        cal: &serde_json::Value,
+        capability: AsyncCopyCapability,
         buffers_env: Option<&str>,
         prefetch_env: Option<&str>,
     ) -> anyhow::Result<Option<WeightStreamConfig>> {
         if self.resident_layers.is_none() {
-            anyhow::ensure!(
-                self.weight_stream.is_none(),
-                "--weight-stream requires --resident-layers N"
-            );
+            anyhow::ensure!(self.weight_stream.is_none(), "--weight-stream requires --resident-layers N");
             return Ok(None);
         }
-        let mode = self.weight_stream.unwrap_or(WeightStreamMode::Sync);
-        Ok(Some(WeightStreamConfig::resolve(mode, buffers_env, prefetch_env)?))
+        Ok(Some(calibrated_dense_stream_config(cal, self.weight_stream, capability, buffers_env, prefetch_env)?))
     }
 
-    pub(super) fn effective_weight_stream_config(&self) -> anyhow::Result<Option<WeightStreamConfig>> {
-        let buffers = std::env::var("STRATA_WEIGHT_BUFFERS").ok();
-        let prefetch = std::env::var("STRATA_WEIGHT_PREFETCH").ok();
-        self.effective_weight_stream_config_with(buffers.as_deref(), prefetch.as_deref())
-    }
-
-    /// Resolve `WeightStreamConfig` when `--resident-layers` is active, applying calibrated `dense_stream`
-    /// `weight_stream` and `buffers` unless explicitly overridden by CLI flags or environment variables.
-    pub(super) fn effective_weight_stream_config_calibrated(&self, cal: &serde_json::Value) -> anyhow::Result<Option<WeightStreamConfig>> {
-        if self.resident_layers.is_none() {
-            return self.effective_weight_stream_config();
-        }
-        let buffers_env = std::env::var("STRATA_WEIGHT_BUFFERS").ok();
-        let prefetch_env = std::env::var("STRATA_WEIGHT_PREFETCH").ok();
-        Ok(Some(calibrated_dense_stream_config(
-            cal,
-            self.weight_stream,
-            buffers_env.as_deref(),
-            prefetch_env.as_deref(),
-        )?))
+    /// Resolve the mode against the actual backend before budgeting or loading any weights.
+    pub(super) fn resolve_stream_load_config(&mut self, cal: &serde_json::Value, gpu: &dyn backend::Backend) -> anyhow::Result<Option<WeightStreamConfig>> {
+        self.loaded_stream_config = if self.resident_layers.is_some() {
+            self.stream_config_with(
+                cal, gpu.async_copy_capability(),
+                std::env::var("STRATA_WEIGHT_BUFFERS").ok().as_deref(),
+                std::env::var("STRATA_WEIGHT_PREFETCH").ok().as_deref(),
+            )?
+        } else {
+            None
+        };
+        Ok(self.loaded_stream_config)
     }
 
     pub(super) fn validate_streaming_cli(&self) -> anyhow::Result<()> {
-        let _ = self.effective_weight_stream_config()?;
+        if self.weight_stream.is_some() {
+            self.stream_config_with(
+                &serde_json::Value::Null, AsyncCopyCapability::Unsupported,
+                std::env::var("STRATA_WEIGHT_BUFFERS").ok().as_deref(),
+                std::env::var("STRATA_WEIGHT_PREFETCH").ok().as_deref(),
+            )?;
+        }
         let Some(res) = self.resident_layers else { return Ok(()); };
         anyhow::ensure!(self.gpu, "--resident-layers {res} requires --gpu (no CPU execution of streamed dense layers)");
         anyhow::ensure!(self.rpc.is_empty(), "--resident-layers does not support --rpc");
@@ -796,27 +794,37 @@ mod tests {
             assert!(msg.contains("--weight-stream requires --resident-layers"), "{msg}");
         }
 
-        // 4. Default mode when --weight-stream is omitted is sync (1 buffer, prefetch 0).
+        // 4. An omitted mode uses one async slot on supported GPUs and sync elsewhere.
         let Cmd::Generate { engine: def_engine, .. } = Cli::try_parse_from([
             "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12",
         ]).unwrap().cmd.unwrap() else { unreachable!() };
-        assert_eq!(def_engine.effective_weight_stream_config_with(None, None).unwrap(), Some(WeightStreamConfig::sync()));
-        assert_eq!(def_engine.effective_weight_stream_config_with(Some("1"), Some("0")).unwrap(), Some(WeightStreamConfig::sync()));
-        assert!(def_engine.effective_weight_stream_config_with(Some("2"), Some("0")).unwrap_err().to_string().contains("STRATA_WEIGHT_BUFFERS=1"));
-        assert!(def_engine.effective_weight_stream_config_with(Some("1"), Some("1")).unwrap_err().to_string().contains("requires STRATA_WEIGHT_PREFETCH=0"));
+        let cap = AsyncCopyCapability::DedicatedCopyQueue;
+        let no_cal = &serde_json::Value::Null;
+        assert_eq!(def_engine.stream_config_with(no_cal, cap, None, None).unwrap(), Some(WeightStreamConfig::async_single()));
+        assert_eq!(def_engine.stream_config_with(no_cal, AsyncCopyCapability::SingleQueueGpuAsync, None, None).unwrap(), Some(WeightStreamConfig::async_single()));
+        assert_eq!(def_engine.stream_config_with(no_cal, AsyncCopyCapability::Unsupported, None, None).unwrap(), Some(WeightStreamConfig::sync()));
+        assert_eq!(def_engine.stream_config_with(no_cal, cap, Some("2"), None).unwrap(), Some(WeightStreamConfig::async_double()));
+        let mut ordinary = def_engine.clone();
+        ordinary.resident_layers = None;
+        assert_eq!(ordinary.stream_config_with(no_cal, cap, Some("invalid"), None).unwrap(), None);
+        let sync_engine = def_engine.with(&serde_json::json!({"weight_stream": "sync"})).unwrap();
+        assert_eq!(sync_engine.stream_config_with(no_cal, cap, None, None).unwrap(), Some(WeightStreamConfig::sync()));
+        assert_eq!(sync_engine.stream_config_with(no_cal, cap, Some("1"), Some("0")).unwrap(), Some(WeightStreamConfig::sync()));
+        assert!(sync_engine.stream_config_with(no_cal, cap, Some("2"), Some("0")).unwrap_err().to_string().contains("STRATA_WEIGHT_BUFFERS=1"));
+        assert!(sync_engine.stream_config_with(no_cal, cap, Some("1"), Some("1")).unwrap_err().to_string().contains("requires STRATA_WEIGHT_PREFETCH=0"));
 
         // 5. Async single-buffer, double-buffer, and invalid env rejection.
         let Cmd::Generate { engine: async_engine, .. } = Cli::try_parse_from([
             "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--weight-stream", "async",
         ]).unwrap().cmd.unwrap() else { unreachable!() };
-        assert_eq!(async_engine.effective_weight_stream_config_with(None, None).unwrap(), Some(WeightStreamConfig::async_double()));
-        assert_eq!(async_engine.effective_weight_stream_config_with(Some("1"), Some("0")).unwrap(), Some(WeightStreamConfig::async_single()));
-        assert_eq!(async_engine.effective_weight_stream_config_with(Some("2"), Some("0")).unwrap(), Some(WeightStreamConfig::async_double()));
-        assert!(async_engine.effective_weight_stream_config_with(Some("0"), Some("0")).is_err());
-        assert!(async_engine.effective_weight_stream_config_with(Some("3"), Some("0")).is_err());
-        assert_eq!(async_engine.effective_weight_stream_config_with(Some("2"), Some("1")).unwrap(), Some(WeightStreamConfig::async_double_prefetch()));
-        assert!(async_engine.effective_weight_stream_config_with(Some("1"), Some("1")).is_err());
-        assert!(async_engine.effective_weight_stream_config_with(Some("2"), Some("2")).is_err());
+        assert_eq!(async_engine.stream_config_with(no_cal, cap, None, None).unwrap(), Some(WeightStreamConfig::async_double()));
+        assert_eq!(async_engine.stream_config_with(no_cal, cap, Some("1"), Some("0")).unwrap(), Some(WeightStreamConfig::async_single()));
+        assert_eq!(async_engine.stream_config_with(no_cal, cap, Some("2"), Some("0")).unwrap(), Some(WeightStreamConfig::async_double()));
+        assert!(async_engine.stream_config_with(no_cal, cap, Some("0"), Some("0")).is_err());
+        assert!(async_engine.stream_config_with(no_cal, cap, Some("3"), Some("0")).is_err());
+        assert_eq!(async_engine.stream_config_with(no_cal, cap, Some("2"), Some("1")).unwrap(), Some(WeightStreamConfig::async_double_prefetch()));
+        assert!(async_engine.stream_config_with(no_cal, cap, Some("1"), Some("1")).is_err());
+        assert!(async_engine.stream_config_with(no_cal, cap, Some("2"), Some("2")).is_err());
 
         // 6. /api/load JSON support for weight_stream.
         let Cmd::Serve { engine: srv, .. } = Cli::try_parse_from([
@@ -997,17 +1005,17 @@ mod tests {
 
         // Loader picks up calibrated async-2 when no CLI/env overrides are given.
         assert_eq!(
-            calibrated_dense_stream_config(&merged, None, None, None).unwrap(),
+            calibrated_dense_stream_config(&merged, None, AsyncCopyCapability::DedicatedCopyQueue, None, None).unwrap(),
             WeightStreamConfig::async_double()
         );
         // Explicit env STRATA_WEIGHT_BUFFERS=1 overrides calibrated buffers=2.
         assert_eq!(
-            calibrated_dense_stream_config(&merged, None, Some("1"), None).unwrap(),
+            calibrated_dense_stream_config(&merged, None, AsyncCopyCapability::DedicatedCopyQueue, Some("1"), None).unwrap(),
             WeightStreamConfig::async_single()
         );
         // Explicit CLI --weight-stream sync ignores incompatible calibrated buffers=2 cleanly.
         assert_eq!(
-            calibrated_dense_stream_config(&merged, Some(WeightStreamMode::Sync), None, None).unwrap(),
+            calibrated_dense_stream_config(&merged, Some(WeightStreamMode::Sync), AsyncCopyCapability::DedicatedCopyQueue, None, None).unwrap(),
             WeightStreamConfig::sync()
         );
     }
