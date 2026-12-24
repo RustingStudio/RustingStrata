@@ -586,6 +586,13 @@ pub trait Backend: Send {
     }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
+    /// Hy4 flash attention with compressed KV (512+64), rotated queries (192+64)
+    /// and one sink per head. idx holds nt+1 absolute offsets followed by row
+    /// numbers, between 1 and 2048 per token. Output is [nt, nh, 512].
+    #[allow(unused_variables)]
+    fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("Hy4 attention unavailable")
+    }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`

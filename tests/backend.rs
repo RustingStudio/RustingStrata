@@ -376,3 +376,47 @@ fn cuda_arena_registration_is_shared() {
         assert_ne!(register(&*next), 0);
     }
 }
+
+#[test]
+fn hy4_compressed_attention_with_sinks() {
+    let _guard = common::gpu_lock();
+    let lengths = [1, 7, 512, 2047, 2048];
+    let (nt, nh) = (lengths.len(), 3);
+    let make = |n, m| (0..n).map(|i: usize| ((i * m % 997) as f32 - 498.) * 0.002).collect::<Vec<_>>();
+    let qn = make(nt * nh * 512, 71);
+    let q = make(nt * nh * 256, 23);
+    let kv = make(2051 * 576, 17);
+    let sink = [-4f32, 1., 9.];
+    let mut idx = vec![0u32; nt + 1];
+    let mut want = vec![0f32; qn.len()];
+    for (t, n) in lengths.into_iter().enumerate() {
+        idx[t] = idx.len() as u32;
+        idx.extend((0..n).map(|j| (37 * j + 13) % 2051));
+        idx[t + 1] = idx.len() as u32;
+        for h in 0..nh {
+            let i = t * nh + h;
+            let mut z = sink[h].exp();
+            let y = &mut want[i * 512..][..512];
+            for &row in &idx[idx[t] as usize..] {
+                let k = &kv[row as usize * 576..][..576];
+                let score = qn[i * 512..][..512].iter().chain(&q[i * 256 + 192..][..64])
+                    .zip(k).map(|(x, k)| x * k).sum::<f32>();
+                let w = (score / 16.).exp();
+                z += w;
+                for (o, v) in y.iter_mut().zip(k) { *o += w * v; }
+            }
+            for o in y { *o /= z; }
+        }
+    }
+    for (bk, g) in common::backends() {
+        if !matches!(bk, "cuda" | "vulkan") { continue; }
+        let (qn, q, kv) = (common::up(&*g, &qn), common::up(&*g, &q), common::up(&*g, &kv));
+        let (sink, idx) = (common::up(&*g, &sink), common::up(&*g, &idx));
+        let out = g.zeros::<f32>(want.len()).unwrap();
+        g.hy4_attn(qn.addr(), q.addr(), kv.addr(), sink.addr(), idx.addr(), out.addr(), nh, nt).unwrap();
+        let got = g.get::<f32>(&out, 0, want.len()).unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() < 2e-5, "{bk} at {i}: {a} vs {b}");
+        }
+    }
+}

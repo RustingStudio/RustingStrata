@@ -32,6 +32,87 @@ pub fn softmax_sink(x: &mut [f32], sink: Option<f32>) {
     for v in x { *v /= s; }
 }
 
+/// Precomputed split-half (NeoX / YaRN) rotary frequencies in F64 and final F32 cos/sin gain.
+///
+/// Built once at model load for each layer RoPE profile. The supplied `gain` is the final cos/sin
+/// multiplier, including any logarithmic correction already present in the model metadata.
+#[derive(Clone, Debug)]
+pub struct RopeFreq {
+    pub inv_freq: Vec<f64>,
+    pub gain: f32,
+}
+
+impl RopeFreq {
+    /// Standard NeoX inverse frequencies `base^(-2i / dim)` in F64 with unit gain.
+    pub fn neox(dim: usize, base: f32) -> Self {
+        let base = base as f64;
+        let pairs = dim / 2;
+        let inv_freq = (0..pairs).map(|i| base.powf(-2.0 * i as f64 / dim as f64)).collect();
+        Self { inv_freq, gain: 1.0 }
+    }
+
+    /// YaRN inverse frequencies in F64 with the final attention `gain` applied to sin/cos.
+    pub fn yarn(dim: usize, base: f32, context: usize, factor: f32, fast: f32, slow: f32, gain: f32) -> Self {
+        let base = base as f64;
+        let pairs = dim / 2;
+        let correction = |turns: f32| pairs as f64 * (context as f64 / (std::f64::consts::TAU * turns as f64)).ln() / base.ln();
+        let low = correction(fast).floor().max(0.0);
+        let high = correction(slow).ceil().min(pairs.saturating_sub(1) as f64);
+        let span = (high - low).max(1.0);
+        let inv_freq = (0..pairs).map(|i| {
+            let freq = base.powf(-2.0 * i as f64 / dim as f64);
+            let ramp = ((i as f64 - low) / span).clamp(0.0, 1.0);
+            freq * ((1.0 - ramp) + ramp / factor as f64)
+        }).collect();
+        Self { inv_freq, gain }
+    }
+
+    /// Fill `out` with `(gain * sin, gain * cos)` in F32 from F64 angles for `pos`,
+    /// avoiding heap allocation when reusing a caller buffer across Q and K heads.
+    pub fn fill_sin_cos(&self, pos: usize, out: &mut [(f32, f32)]) {
+        assert_eq!(out.len(), self.inv_freq.len());
+        let p = pos as f64;
+        for (dst, &freq) in out.iter_mut().zip(&self.inv_freq) {
+            let (sin, cos) = (p * freq).sin_cos();
+            *dst = (self.gain * sin as f32, self.gain * cos as f32);
+        }
+    }
+
+    /// Compute `(gain * sin, gain * cos)` in F32 from F64 angles once for `pos`, to be reused
+    /// across every Q and K head sharing this layer profile.
+    pub fn sin_cos(&self, pos: usize) -> Vec<(f32, f32)> {
+        let mut out = vec![(0.0, 0.0); self.inv_freq.len()];
+        self.fill_sin_cos(pos, &mut out);
+        out
+    }
+
+    /// Rotate one head in F32 at `pos` without allocating.
+    pub fn apply(&self, x: &mut [f32], pos: usize) {
+        let half = self.inv_freq.len();
+        debug_assert!(x.len() >= 2 * half);
+        let p = pos as f64;
+        for (i, &freq) in self.inv_freq.iter().enumerate() {
+            let (sin, cos) = (p * freq).sin_cos();
+            let (s, c) = (self.gain * sin as f32, self.gain * cos as f32);
+            let (a, b) = (x[i], x[i + half]);
+            x[i] = a * c - b * s;
+            x[i + half] = a * s + b * c;
+        }
+    }
+}
+
+/// Apply precomputed NeoX `(sin, cos)` pairs in F32 to one head: pairs `(i, i + n_rot/2)`.
+#[inline]
+pub fn apply_rope_neox_cs(x: &mut [f32], cs: &[(f32, f32)]) {
+    let half = cs.len();
+    debug_assert!(x.len() >= 2 * half);
+    for (i, &(s, c)) in cs.iter().enumerate() {
+        let (a, b) = (x[i], x[i + half]);
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+
 /// NEOX-style rotary embedding on the first `n_rot` dims: pairs (i, i + n_rot/2).
 pub fn rope_neox(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
     let half = n_rot / 2;
@@ -827,5 +908,52 @@ mod tests {
         bad_topk[0].1 = f32::NAN;
         let mut s_clean = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, ..Sampler::greedy() };
         assert_eq!(s_clean.pick_topk(&bad_topk).unwrap(), None);
+    }
+
+    #[test]
+    fn rope_freq_neox_matches_rope_neox_bits() {
+        for (head_dim, n_rot, base) in [(32usize, 32usize, 10_000.0f32), (128, 64, 1e6), (128, 128, 1e7)] {
+            let profile = RopeFreq::neox(n_rot, base);
+            assert_eq!(profile.inv_freq.len(), n_rot / 2);
+            assert_eq!(profile.gain, 1.0);
+            let mut cs_buf = vec![(0.0f32, 0.0f32); n_rot / 2];
+            for pos in [0usize, 1, 7, 123, 4097, 131_072, 262_144] {
+                let src: Vec<f32> = (0..head_dim).map(|i| ((i as f32 + pos as f32) * 0.17).sin()).collect();
+                let mut ref_x = src.clone();
+                let mut prof_x = src.clone();
+                let mut cached_x = src.clone();
+                rope_neox(&mut ref_x, n_rot, pos, base);
+                profile.apply(&mut prof_x, pos);
+                profile.fill_sin_cos(pos, &mut cs_buf);
+                apply_rope_neox_cs(&mut cached_x, &cs_buf);
+                for i in 0..head_dim {
+                    assert_eq!(prof_x[i].to_bits(), ref_x[i].to_bits(), "hd={head_dim} n_rot={n_rot} pos={pos} i={i}");
+                    assert_eq!(cached_x[i].to_bits(), ref_x[i].to_bits(), "cached hd={head_dim} n_rot={n_rot} pos={pos} i={i}");
+                    if i >= n_rot {
+                        assert_eq!(cached_x[i].to_bits(), src[i].to_bits(), "partial rot touched dim {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rope_freq_yarn_scales_frequencies_and_gain() {
+        let (dim, base, ctx, factor, fast, slow, gain) = (64usize, 10_000.0f32, 4096usize, 4.0f32, 32.0f32, 1.0f32, 1.2f32);
+        let neox = RopeFreq::neox(dim, base);
+        let unity = RopeFreq::yarn(dim, base, ctx, 1.0, fast, slow, 1.0);
+        for (a, b) in neox.inv_freq.iter().zip(&unity.inv_freq) {
+            assert!((a - b).abs() < 1e-15, "{a} vs {b}");
+        }
+        let yarn = RopeFreq::yarn(dim, base, ctx, factor, fast, slow, gain);
+        assert_eq!(yarn.inv_freq.len(), dim / 2);
+        assert_eq!(yarn.gain, gain);
+        assert!((yarn.inv_freq[0] - neox.inv_freq[0]).abs() < 1e-15);
+        let last = dim / 2 - 1;
+        assert!((yarn.inv_freq[last] - neox.inv_freq[last] / factor as f64).abs() < 1e-15);
+        let cs = yarn.sin_cos(13);
+        assert_eq!(cs.len(), dim / 2);
+        let (s, c) = cs[0];
+        assert!(((s * s + c * c).sqrt() - gain).abs() < 1e-5);
     }
 }

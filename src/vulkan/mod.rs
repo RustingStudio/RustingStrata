@@ -100,6 +100,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("situ_q", include_bytes!("spv/situ_q.spv")),
     ("softcap", include_bytes!("spv/softcap.spv")),
     ("swiglu", include_bytes!("spv/swiglu.spv")),
+    ("hy4_attn", include_bytes!("spv/hy4_attn.spv")),
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
@@ -478,6 +479,13 @@ fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &
     vk::PhysicalDeviceFeatures2::default().push_next(f11).push_next(f12).push_next(f13)
 }
 
+/// The first queue family with compute that has graphics too (`gfx`) or has none, else the first with compute.
+fn compute_family(q: &[vk::QueueFamilyProperties], gfx: bool) -> Option<usize> {
+    let has = |q: &vk::QueueFamilyProperties, f| q.queue_flags.contains(f);
+    q.iter().position(|q| has(q, vk::QueueFlags::COMPUTE) && has(q, vk::QueueFlags::GRAPHICS) == gfx)
+        .or_else(|| q.iter().position(|q| has(q, vk::QueueFlags::COMPUTE)))
+}
+
 impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
@@ -522,17 +530,18 @@ impl Vk {
         crate::say!("vulkan device {device}: {name}");
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg).push_next(&mut drv)) };
         let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
         // A compute-only family (AMD's async compute rings) first: the graphics ring is the desktop's, and a long
-        // prefill dispatch there holds the compositor's frames back. STRATA_VK_GFX_QUEUE=1 takes the first family
-        // with compute, the graphics one on AMD, as before.
+        // prefill dispatch there holds the compositor's frames back. STRATA_VK_GFX_QUEUE=1 takes the graphics one, as
+        // before. NVIDIA's driver always gets that one: on its compute-only family (550.163.01, GTX 1660 SUPER)
+        // vkCmdBeginConditionalRenderingEXT crashes in a command buffer that used conditional rendering before it was
+        // reset, and `submit` reuses them all that way.
         let qfp = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-        let compute = |q: &vk::QueueFamilyProperties| q.queue_flags.contains(vk::QueueFlags::COMPUTE);
-        let qf = qfp.iter().position(|q| compute(q) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            .filter(|_| std::env::var_os("STRATA_VK_GFX_QUEUE").is_none())
-            .or_else(|| qfp.iter().position(compute)).context("no compute queue")? as u32;
+        let gfx = drv.driver_id == vk::DriverId::NVIDIA_PROPRIETARY || std::env::var_os("STRATA_VK_GFX_QUEUE").is_some();
+        let qf = compute_family(&qfp, gfx).context("no compute queue")? as u32;
         crate::detail!("vulkan: queue family {qf} ({:?})", qfp[qf as usize].queue_flags);
         let dexts = unsafe { instance.enumerate_device_extension_properties(pd) }?;
         let has = |n: &std::ffi::CStr| dexts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
@@ -559,8 +568,7 @@ impl Vk {
         // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (issue #148). STRATA_VK_DP4=0
         // or 1 overrides the choice.
         let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
-        let mut drv = vk::PhysicalDeviceDriverProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv)) };
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp)) };
         let dp4 = match std::env::var("STRATA_VK_DP4").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
@@ -1335,7 +1343,16 @@ impl Vk {
         }
         let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &y, &(nd as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
         let (gk, gks) = match self.0.coop_i8 { 32 => ("gemmi", "gemmi_s"), 16 => ("gemmi_16", "gemmi_s_16"), _ => ("gemmi_dp", "gemmi_dp") };
-        self.run(if self.0.coop_i8 == 0 { if self.0.mm { "gemmi_mm" } else { "gemmi_dp" } } else if sm { gks } else { gk }, &spec, grid, &args)?;
+        let kernel = if self.0.coop_i8 == 0 { if self.0.mm { "gemmi_mm" } else { "gemmi_dp" } } else if sm { gks } else { gk };
+        if kernel == "gemmi_dp" {
+            // Opt-in single-buffered gemmi_dp (STRATA_VK_GEMMI_SINGLE=1): default stays double-buffered on every device.
+            static SINGLE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            let single = *SINGLE.get_or_init(|| (std::env::var("STRATA_VK_GEMMI_SINGLE").as_deref() == Ok("1")) as u32);
+            let spec6 = [spec[0], spec[1], spec[2], spec[3], spec[4], single];
+            self.run("gemmi_dp", &spec6, grid, &args)?;
+        } else {
+            self.run(kernel, &spec, grid, &args)?;
+        }
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
     }
@@ -1956,7 +1973,20 @@ impl Backend for Vk {
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
-    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
+    fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("hy4_attn", &[], [nh, nt, 1], &[&qn, &q, &kv, &sink, &idx, &out])
+    }
+    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        // Hy4.1 selects 16 experts per token. A 1024-token chunk exceeds
+        // Vulkan's guaranteed 65535 workgroups in X.
+        const STEP: usize = 65535 * 256;
+        for i in (0..n).step_by(STEP) {
+            let count = STEP.min(n - i);
+            let off = (4 * i) as u64;
+            self.run("swiglu_clamp", &[], [count.div_ceil(256), 1, 1], &[&(g + off), &(u + off), &(count as u32), &lim])?;
+        }
+        Ok(())
+    }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         self.run("situ", &[], [(n * rows).div_ceil(256), 1, 1], &[&y, &scale, &(n as u32), &(rows as u32), &beta, &lb])
     }
@@ -2393,6 +2423,19 @@ mod tests {
         assert_eq!(super::vk_qsa_gather_min(Some("no"), true), None);
         assert_eq!(super::vk_qsa_gather_min(Some(" 8192 "), true), Some(8192));
         assert_eq!(super::vk_qsa_gather_min(Some("8192"), false), None);
+    }
+
+    /// The asked kind of queue family wins wherever the driver lists it; without one, any family with compute does.
+    #[test]
+    fn compute_family_takes_the_asked_kind() {
+        use vk::QueueFlags as F;
+        let pick = |flags: &[F], gfx| super::compute_family(&flags.iter()
+            .map(|&f| vk::QueueFamilyProperties { queue_flags: f, ..Default::default() }).collect::<Vec<_>>(), gfx);
+        let (both, compute, copy) = (F::GRAPHICS | F::COMPUTE, F::COMPUTE, F::TRANSFER);
+        assert_eq!((pick(&[both, copy, compute], true), pick(&[both, copy, compute], false)), (Some(0), Some(2)));
+        assert_eq!((pick(&[compute, both], true), pick(&[compute, both], false)), (Some(1), Some(0)));
+        assert_eq!((pick(&[copy, compute], true), pick(&[copy, both], false)), (Some(1), Some(1)));
+        assert_eq!(pick(&[copy], true), None);
     }
 
     /// `attn_prefill_gather` on the device against an fp32 CPU reference built from the same cache words (as the HIP

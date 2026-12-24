@@ -1,8 +1,6 @@
 //! Hy4-flash forward, mirroring llama.cpp `src/models/hy-v4-flash.cpp` (trace names are its callback names, so
 //! `STRATA_DS_DUMP` output lines up with `llama-eval-callback`). Decode is one token at a time; prefill runs a chunk
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
-//! ponytail: the attention scores and the Engram projection of a chunk still run on the CPU one position at a time;
-//! a GPU kernel for the scores is the next step when prompt speed matters more.
 use super::Hy4Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_many_opt, matvec_rows, vec_f32};
 use crate::deepseek::ops::{Rope, hc_collapse, rms_norm, rms_norm_w, swiglu_clamp};
@@ -93,8 +91,11 @@ pub struct Hy4Model<'a> {
     out_w: Mat<'a>,
     engram_tab: Option<Mat<'a>>,
     layers: Vec<Layer<'a>>,
+    placement: super::placement::Placement,
+    warmup: Option<super::warmup::Warmup>,
     /// Per layer: one row of kv_rank + n_rot floats per position (normed compressed KV, then the rotated key part).
     keys: Vec<Vec<f32>>,
+    device_keys: Vec<DeviceKeys>,
     /// Per indexer layer: value|gate rows of the open group, and the pooled keys of the complete groups.
     idx_open: Vec<Vec<f32>>,
     idx_pools: Vec<Vec<f32>>,
@@ -177,8 +178,12 @@ pub(crate) fn run_experts(list: &[(Mat, Mat, Mat, f32)], x: &[f32], clamp: f32, 
 fn route(logits: &[f32], bias: &[f32], cfg: &Hy4Config) -> Vec<(usize, f32)> {
     let probs: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
     let mut sel: Vec<usize> = (0..probs.len()).collect();
-    sel.sort_by(|&a, &b| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap().then(a.cmp(&b)));
-    sel.truncate(cfg.n_used);
+    let cmp = |&a: &usize, &b: &usize| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap().then(a.cmp(&b));
+    if cfg.n_used < sel.len() {
+        sel.select_nth_unstable_by(cfg.n_used, cmp);
+        sel.truncate(cfg.n_used);
+    }
+    sel.sort_unstable_by(cmp);
     // llama.cpp clamps the sum to the smallest F16 before dividing.
     let sum = if cfg.exp_norm { sel.iter().map(|&e| probs[e]).sum::<f32>().max(6.103515625e-5) } else { 1.0 };
     sel.into_iter().map(|e| (e, probs[e] / sum * cfg.exp_scale)).collect()
@@ -201,12 +206,100 @@ fn head_mix(keys: &[&[f32]], qa: &[f32], qp: &[f32], sink: f32, scale: f32, o: &
     }
 }
 
+// Keep at least the previous window for the first query of a chunk. Amortize
+// compaction over a window of decode steps. RoPE still uses absolute positions.
+fn window_base(keys: &mut Vec<f32>, pos: usize, window: usize, width: usize) -> usize {
+    if keys.len() / width >= 2 * window {
+        keys.drain(..keys.len() - window * width);
+    }
+    pos - keys.len() / width
+}
+
+fn grouped_experts() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("STRATA_HY4_GROUPED").as_deref() != Ok("0")
+        && std::env::var_os("STRATA_LLAMA_NUMERICS").is_none())
+}
+
 /// The key rows position `pos` attends: the indexer's groups plus its own open group, or every row from `w0`.
 fn key_rows<'k>(all: &'k [f32], sel: Option<&[usize]>, pos: usize, w0: usize, kp: usize, kw: usize) -> Vec<&'k [f32]> {
     match sel {
         Some(groups) => groups.iter().flat_map(|&g| g * kp..(g + 1) * kp).chain(pos / kp * kp..=pos).map(|t| &all[t * kw..(t + 1) * kw]).collect(),
         None => all.chunks_exact(kw).take(pos + 1).skip(w0).collect(),
     }
+}
+
+/// Per-model cache. A window compaction changes the row numbering and
+/// invalidates the device copy. Sparse layers only append new rows.
+#[derive(Clone, Default)]
+struct DeviceKeys {
+    buf: Option<crate::backend::Buf>,
+    uploaded: usize,
+    base: usize,
+}
+
+impl DeviceKeys {
+    fn attention(&mut self, owner: &Mat, base: usize, all: &[f32], qn: &[f32], q: &[f32], sinks: &[f32], idx: &[u32], nt: usize) -> Option<Vec<f32>> {
+        use crate::deepseek::mat::dev;
+        let dev = dev::get()?.lock().unwrap();
+        let p = dev.parts.get(dev.part_of(owner).unwrap_or(0))?;
+        let be = &p.be;
+        if !matches!(be.name(), "cuda" | "vulkan") { return None; }
+        let (b, off) = dev::sections(p, &[4 * qn.len(), 4 * q.len(), 4 * sinks.len(), 4 * idx.len(), 4 * qn.len()])?;
+        if self.buf.as_ref().is_none_or(|b| b.len() < 4 * all.len()) {
+            self.buf = None;
+            self.uploaded = 0;
+            self.buf = Some(be.alloc(4 * (all.len() + (all.len() / 4).max(512 * 576))).ok()?);
+        }
+        let kv = self.buf.as_ref()?;
+        if base != self.base { self.uploaded = 0; self.base = base; }
+        be.put(&all[self.uploaded..], kv, self.uploaded).ok()?;
+        self.uploaded = all.len();
+        be.put(qn, &b, 0).ok()?;
+        be.put(q, &b, off[1] / 4).ok()?;
+        be.put(sinks, &b, off[2] / 4).ok()?;
+        be.put(idx, &b, off[3] / 4).ok()?;
+        let at = |i: usize| b.addr() + off[i] as u64;
+        be.hy4_attn(at(0), at(1), kv.addr(), at(2), at(3), at(4), sinks.len(), nt).ok()?;
+        be.get(&b, off[4] / 4, qn.len()).ok()
+    }
+}
+
+fn mix_attention(cache: &mut DeviceKeys, cfg: &Hy4Config, l: &Layer, all: &[f32], base: usize,
+                 sels: &[Option<Vec<usize>>], qn: &[f32], q: &[f32]) -> Vec<f32> {
+    let (nt, nh, kr, kl, kw) = (sels.len(), l.nh, cfg.kv_rank, cfg.key_len, cfg.kv_rank + cfg.n_rot);
+    let p0 = all.len() / kw - nt;
+    let start = |pos: usize| if l.swa { (pos + 1).saturating_sub(cfg.n_swa) } else { 0 };
+    if (kr, kl, kw) == (512, 256, 576) && (1..=65535).contains(&nt) && (1..=65535).contains(&nh)
+        && qn.len() == nt * nh * kr && q.len() == nt * nh * kl && qn.len() <= i32::MAX as usize
+        && l.sinks.len() == nh && all.len() <= u32::MAX as usize
+        && (nt > 1 || p0 >= 256) && std::env::var_os("STRATA_LLAMA_NUMERICS").is_none()
+        && std::env::var("STRATA_HY4_ATTN").as_deref() != Ok("0") && crate::deepseek::mat::dev::get().is_some() {
+        let mut idx = vec![0u32; nt + 1];
+        for (t, sel) in sels.iter().enumerate() {
+            let pos = p0 + t;
+            idx[t] = idx.len() as u32;
+            if let Some(groups) = sel {
+                let kp = cfg.kpool;
+                for &g in groups { idx.extend((g * kp) as u32..((g + 1) * kp) as u32); }
+                idx.extend((pos / kp * kp) as u32..=pos as u32);
+            } else {
+                idx.extend(start(pos) as u32..=pos as u32);
+            }
+            if !(1..=2048).contains(&(idx.len() - idx[t] as usize)) { break; }
+            idx[t + 1] = idx.len() as u32;
+        }
+        if idx[nt] != 0 && let Some(y) = cache.attention(&l.q_b, base, all, qn, q, &l.sinks, &idx, nt) { return y; }
+    }
+    let keys: Vec<_> = sels.iter().enumerate().map(|(t, s)| {
+        key_rows(all, s.as_deref(), p0 + t, start(p0 + t), cfg.kpool, kw)
+    }).collect();
+    let mut att = vec![0f32; nt * nh * kr];
+    let scale = 1.0 / (kl as f32).sqrt();
+    att.par_chunks_mut(kr).enumerate().for_each(|(i, o)| {
+        head_mix(&keys[i / nh], &qn[i * kr..(i + 1) * kr], &q[(i + 1) * kl - cfg.n_rot..(i + 1) * kl], l.sinks[i % nh], scale, o);
+    });
+    att
 }
 
 /// The shared key/value row of a position from its `kv_a` projection: normed compressed KV, then the rotated key part.
@@ -258,8 +351,25 @@ impl<'a> Hy4Model<'a> {
         let hcw = |p: &str| -> Result<Hcw<'a>> {
             Ok(Hcw { f: Mat::load(g, &format!("{p}_fn.weight"))?, base: vec_f32(g, &format!("{p}_base.weight"))?, scale: vec_f32(g, &format!("{p}_scale.weight"))? })
         };
+        // Include grouped K/V projections, exclude routed stacks and host-only vectors.
+        let mut sizes = vec![0; cfg.n_layer];
+        if let Some(device) = crate::deepseek::mat::dev::get() {
+            let mut d = device.lock().unwrap();
+            if d.parts.len() > 1 {
+                for (name, tensor) in &g.tensors {
+                    if tensor.dims.len() < 2 || name.contains("_exps") { continue; }
+                    if let Some(il) = name.strip_prefix("blk.").and_then(|n| n.split('.').next()?.parse::<usize>().ok())
+                        && let Some(size) = sizes.get_mut(il) {
+                        let ty = GgmlType::from_u32(tensor.ty)?;
+                        *size += ty.row_bytes(tensor.dims[0]) * tensor.dims[1..].iter().product::<u64>() as usize;
+                    }
+                }
+                d.split_layers(&sizes);
+            }
+        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for il in 0..cfg.n_layer {
+        for (il, size) in sizes.into_iter().enumerate() {
+            if size > 0 { crate::deepseek::mat::dev_pick(size); }
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}.weight"));
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}.weight"));
             let nh = cfg.n_head[il];
@@ -317,13 +427,20 @@ impl<'a> Hy4Model<'a> {
                 swa: cfg.swa[il],
             });
         }
+        let engram_tab = if cfg.engram.is_some() { Some(host_mat(g, "per_layer_token_embd.weight")?) } else { None };
+        // Engram reads scattered 96-byte rows. Avoid fetching an entire readahead
+        // window for each, even when the main shard alone fits in RAM.
+        if let Some(t) = &engram_tab { crate::weights::random_access_always(t.data); }
         Ok(Hy4Model {
             tok_embd: host_mat(g, "token_embd.weight")?,
             out_hc: hcw("output_hc")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
-            engram_tab: if cfg.engram.is_some() { Some(host_mat(g, "per_layer_token_embd.weight")?) } else { None },
+            engram_tab,
+            placement: super::placement::Placement::new(cfg.n_expert),
+            warmup: super::warmup::Warmup::plan(g, cfg.n_layer),
             keys: vec![vec![]; cfg.n_layer],
+            device_keys: vec![DeviceKeys::default(); cfg.n_layer],
             idx_open: vec![vec![]; cfg.n_layer],
             idx_pools: vec![vec![]; cfg.n_layer],
             cpu_share: std::cell::Cell::new(0.5),
@@ -361,6 +478,7 @@ impl<'a> Hy4Model<'a> {
 
     pub fn reset(&mut self) {
         for v in self.keys.iter_mut().chain(&mut self.idx_open).chain(&mut self.idx_pools) { v.clear(); }
+        for k in &mut self.device_keys { k.uploaded = 0; }
         self.toks.clear();
     }
 
@@ -429,7 +547,7 @@ impl<'a> Hy4Model<'a> {
     fn attention_batch(&mut self, il: usize, curs: &[Vec<f32>], p0: usize) -> Vec<Vec<f32>> {
         let (cfg, l) = (&self.cfg, &self.layers[il]);
         let (nh, kl, kr, nr, eps, nt) = (l.nh, cfg.key_len, cfg.kv_rank, cfg.n_rot, cfg.eps, curs.len());
-        let (nope, kw, nq) = (kl - nr, kr + nr, l.q_a.rows);
+        let (kw, nq) = (kr + nr, l.q_a.rows);
         let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
         let rows = |m: &Mat, x: &[f32], w: usize| matvec_rows(m, &x.chunks_exact(w).collect::<Vec<_>>());
         let normed = |x: &[f32], w: &[f32]| -> Vec<f32> {
@@ -455,6 +573,7 @@ impl<'a> Hy4Model<'a> {
         for (t, qt) in q.chunks_exact_mut(nh * kl).enumerate() {
             for qh in qt.chunks_exact_mut(kl) { l.rope.apply(qh, p0 + t, false); }
         }
+        let base = if l.swa { window_base(&mut self.keys[il], p0, cfg.n_swa, kw) } else { 0 };
         for (t, kv) in matvec_rows(&l.kv_a, &xs).chunks_exact(kw).enumerate() {
             self.keys[il].extend(key_row(l, kv, p0 + t, kr, eps));
         }
@@ -475,28 +594,25 @@ impl<'a> Hy4Model<'a> {
             None => vec![None; nt],
         };
         let qn = grouped(&l.k_b, &q, kl);
-        let (scale, all) = (1.0 / (kl as f32).sqrt(), &self.keys[il]);
-        let keys: Vec<Vec<&[f32]>> = (0..nt).map(|t| {
-            let w0 = if l.swa { (p0 + t + 1).saturating_sub(cfg.n_swa) } else { 0 };
-            key_rows(all, sels[t].as_deref(), p0 + t, w0, cfg.kpool, kw)
-        }).collect();
-        let mut att = vec![0f32; nt * nh * kr];
-        att.par_chunks_mut(kr).enumerate().for_each(|(i, o)| {
-            head_mix(&keys[i / nh], &qn[i * kr..(i + 1) * kr], &q[i * kl + nope..(i + 1) * kl], l.sinks[i % nh], scale, o);
-        });
+        let att = mix_attention(&mut self.device_keys[il], cfg, l, &self.keys[il], base, &sels, &qn, &q);
         let mut a = grouped(&l.v_b, &att, kr);
         for (a, g) in a.iter_mut().zip(&matvec_rows(&l.gate, &xs)) { *a *= sigmoid(*g); }
         let o = rows(&l.out, &a, a.len() / nt);
         normed(&o, &l.post_attn_norm).chunks_exact(l.out.rows).map(|r| r.to_vec()).collect()
     }
 
-    fn engram(&self, il: usize, e: usize, pos: usize, x: &mut [f32]) {
+    fn engram(&self, il: usize, e: usize, p0: usize, xs: &mut [Vec<f32>]) {
         let (en, l, tab) = (self.cfg.engram.as_ref().unwrap(), self.layers[il].engram.as_ref().unwrap(), self.engram_tab.as_ref().unwrap());
         let n = self.cfg.n_embd;
         let cid = |t: u32| -> i64 { en.token_map.get(t as usize).map_or(-1, |&c| c as i64) };
-        let c0 = cid(self.toks[pos]);
-        // A token without a compressed id gets no Engram signal at all.
-        if c0 >= 0 {
+        // Only project mapped tokens. Unmapped tokens still occupy a position
+        // in the n-gram history, but receive no signal.
+        let mut inputs = vec![];
+        let mut active = Vec::with_capacity(xs.len());
+        for pos in p0..p0 + xs.len() {
+            let c0 = cid(self.toks[pos]);
+            active.push(c0 >= 0);
+            if c0 < 0 { continue; }
             let (ng, nh, hd) = (en.ngram, en.heads_per_ngram, en.head_dim);
             let ncol = (ng - 1) * nh;
             // Context tokens before the sequence start or without a compressed id read as the pad id.
@@ -524,11 +640,24 @@ impl<'a> Hy4Model<'a> {
                 rms_norm_w(&rows[s.clone()], &l.lookup_norm[s.clone()], ENGRAM_EPS, &mut r[s]);
             }
             self.tr("engram_rows_normed", il as i32, &r);
-            // 4 keys (one per stream) then the value.
-            let mut kv = vec![0f32; l.kv.rows];
-            l.kv.matvec(&r, &mut kv);
+            inputs.push(r);
+        }
+        let mut projected = match inputs.as_slice() {
+            [] => vec![],
+            [r] => {
+                let mut y = vec![0.0; l.kv.rows];
+                l.kv.matvec(r, &mut y);
+                y
+            }
+            _ => matvec_rows(&l.kv, &inputs.iter().map(Vec::as_slice).collect::<Vec<_>>()),
+        };
+        let mut rows = projected.chunks_exact_mut(l.kv.rows);
+        for (x, mapped) in xs.iter_mut().zip(active) {
+            if !mapped { self.tr("engram_out", il as i32, x); continue; }
+            // Four keys (one per stream) then the value.
+            let kv = rows.next().unwrap();
             for (a, b) in kv.iter_mut().zip(&l.kv_b) { *a += b; }
-            self.tr("engram_kv", il as i32, &kv);
+            self.tr("engram_kv", il as i32, kv);
             let mut signal = vec![0f32; n];
             rms_norm_w(&kv[4 * n..], &l.pre_gamma, ENGRAM_EPS, &mut signal);
             let (mut xn, mut kn) = (vec![0f32; n], vec![0f32; n]);
@@ -539,14 +668,14 @@ impl<'a> Hy4Model<'a> {
                 let gate = sigmoid(d.signum() * d.abs().max(1e-6).sqrt());
                 for j in 0..n { x[s * n + j] += signal[j] * (gate + l.hc_scale[s * n + j]); }
             }
+            self.tr("engram_out", il as i32, x);
         }
-        self.tr("engram_out", il as i32, x);
     }
 
     fn attention(&mut self, il: usize, cur: &[f32], pos: usize) -> Vec<f32> {
         let (cfg, l) = (&self.cfg, &self.layers[il]);
         let (nh, kl, kr, nr, eps) = (l.nh, cfg.key_len, cfg.kv_rank, cfg.n_rot, cfg.eps);
-        let (nope, kw) = (kl - nr, kr + nr);
+        let kw = kr + nr;
         // The three projections of the normed input share one GPU round trip.
         let y = matvec_many(&[l.q_a, l.kv_a, l.gate], cur, 0);
         let (qa, rest) = y.split_at(l.q_a.rows);
@@ -562,11 +691,11 @@ impl<'a> Hy4Model<'a> {
         let krow = key_row(l, kv, pos, kr, eps);
         self.tr("kv_cmpr", il as i32, &krow[..kr]);
         self.tr("k_pe", il as i32, &krow[kr..]);
+        let base = if l.swa { window_base(&mut self.keys[il], pos, cfg.n_swa, kw) } else { 0 };
         self.keys[il].extend_from_slice(&krow);
         // Absorb k_b into the query, so scores are taken against the compressed row directly.
         let kb: Vec<Mat> = (0..nh).map(|h| l.k_b.group(h, nh)).collect();
         let qn = matvec_many(&kb, &q, kl);
-        let w0 = if l.swa { (pos + 1).saturating_sub(cfg.n_swa) } else { 0 };
         let sel = l.idx.as_ref().and_then(|ix| {
             let n = ix.k_norm.len();
             let (mut k, mut ik) = (vec![0f32; n], vec![0f32; n]);
@@ -581,12 +710,7 @@ impl<'a> Hy4Model<'a> {
             })
         });
         if let Some(groups) = &sel { self.tr("indexer_sel", il as i32, &groups.iter().map(|&g| g as f32).collect::<Vec<_>>()); }
-        let keys = key_rows(&self.keys[il], sel.as_deref(), pos, w0, cfg.kpool, kw);
-        let scale = 1.0 / (kl as f32).sqrt();
-        let mut att = vec![0f32; nh * kr];
-        att.par_chunks_mut(kr).enumerate().for_each(|(h, o)| {
-            head_mix(&keys, &qn[h * kr..(h + 1) * kr], &q[h * kl + nope..(h + 1) * kl], l.sinks[h], scale, o);
-        });
+        let att = mix_attention(&mut self.device_keys[il], cfg, l, &self.keys[il], base, &[sel], &qn, &q);
         let vb: Vec<Mat> = (0..nh).map(|h| l.v_b.group(h, nh)).collect();
         let mut a = matvec_many(&vb, &att, kr);
         self.tr("attn_kqv", il as i32, &a);
@@ -617,7 +741,7 @@ impl<'a> Hy4Model<'a> {
                 let (rin, sh) = rest.split_at(routed_down.rows);
                 self.tr("ffn_moe_logits", il as i32, logits);
                 let sel = route(logits, bias, cfg);
-                if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+                if self.warmup.as_ref().is_none_or(|w| !w.done()) && !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
                     for &(e, _) in &sel {
                         for m in [gexps, uexps, dexps] { m.prefetch_expert(e, cfg.n_expert); }
                     }
@@ -632,8 +756,12 @@ impl<'a> Hy4Model<'a> {
                 let (share, fixed) = self.share();
                 // A miss the GPU takes replaces the least recently used VRAM slot, so the expert is resident the next
                 // time it is picked (`STRATA_DS_NOEVICT`: a copy per use instead). The upload is part of the GPU side.
-                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, true); if x.gpu.is_some() { x } else { x.staged() } };
-                let gates: Vec<Mat> = sel.iter().map(|s| gexps.expert_opt(s.0, ne, share == 0.0)).collect();
+                let placement = &self.placement;
+                let on = |m: &Mat<'a>, e: usize| {
+                    let x = placement.lookup(m, e, ne, true);
+                    if x.gpu.is_some() { x } else { x.staged() }
+                };
+                let gates: Vec<Mat> = sel.iter().map(|s| placement.lookup(gexps, s.0, ne, share == 0.0)).collect();
                 let n_miss = gates.iter().filter(|m| m.gpu.is_none()).count();
                 let mut left = (share * n_miss as f32).round() as usize;
                 let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
@@ -650,6 +778,18 @@ impl<'a> Hy4Model<'a> {
                 let gpu_side = || {
                     let t = std::time::Instant::now();
                     let list: Vec<_> = on_gpu.iter().map(|&(g, e, w)| (if g.gpu.is_some() { g } else { on(gexps, e) }, on(uexps, e), on(dexps, e), w)).collect();
+                    if grouped_experts() && clamp > 1e-6 && !list.is_empty() {
+                        let gs: Vec<_> = list.iter().map(|e| e.0).collect();
+                        let us: Vec<_> = list.iter().map(|e| e.1).collect();
+                        let ds: Vec<_> = list.iter().map(|e| e.2).collect();
+                        if let Some(y) = placement.run(on_gpu.iter().map(|e| e.1), &gs, &us, &ds, rin, clamp, None) {
+                            let mut mix = vec![0.0; nl];
+                            for (e, row) in list.iter().zip(y.chunks_exact(nl)) {
+                                for j in 0..nl { mix[j] += e.3 * row[j]; }
+                            }
+                            return (mix, t.elapsed().as_secs_f32());
+                        }
+                    }
                     (run_experts(&list, rin, clamp, nl), t.elapsed().as_secs_f32())
                 };
                 let ((a, tg), (b, tc)) = rayon::join(gpu_side, || timed(&on_cpu));
@@ -699,20 +839,26 @@ impl<'a> Hy4Model<'a> {
                 let (nf, nl, nin, clamp) = (gexps.rows / ne, dexps.rows / ne, routed_down.rows, cfg.clamp_exp[il]);
                 let logits = matvec_rows(gate_inp, &xs);
                 let rin = matvec_rows(routed_down, &xs);
-                let sels: Vec<Vec<(usize, f32)>> = logits.chunks_exact(ne).map(|l| route(l, bias, cfg)).collect();
+                let sels: Vec<Vec<(usize, f32)>> = logits.par_chunks_exact(ne).map(|l| route(l, bias, cfg)).collect();
                 // Per expert: the (token, rank in the token's selection) pairs that use it.
                 let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
                 for (t, sel) in sels.iter().enumerate() {
                     for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
                 }
-                if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+                if self.warmup.as_ref().is_none_or(|w| !w.done()) && !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
                     for &e in by_e.keys() {
-                        for m in [gexps, uexps, dexps] { m.prefetch_expert(e, ne); }
+                        for m in [gexps, uexps, dexps] { m.prefetch_expert_whole(e, ne); }
                     }
                 }
                 let (share, fixed) = self.share();
-                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, share == 0.0); if x.gpu.is_some() { x } else { x.staged() } };
-                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, share == 0.0))).collect();
+                // A chunk can touch all 512 experts. Never evict weights while
+                // collecting handles for this dispatch. Stream the misses instead.
+                let placement = &self.placement;
+                let on = |m: &Mat<'a>, e: usize| {
+                    let x = placement.lookup(m, e, ne, false);
+                    if x.gpu.is_some() { x } else { x.staged() }
+                };
+                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, placement.lookup(gexps, e, ne, false))).collect();
                 let n_miss = gates.iter().filter(|g| g.1.gpu.is_none()).count();
                 let mut left = (share * n_miss as f32).round() as usize;
                 let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
@@ -727,13 +873,24 @@ impl<'a> Hy4Model<'a> {
                 let rows_of = |e: usize| -> Vec<&[f32]> { by_e[&e].iter().map(|&(t, _)| &rin[t * nin..(t + 1) * nin]).collect() };
                 let gpu = || {
                     let t = std::time::Instant::now();
+                    if grouped_experts() && !on_gpu.is_empty() {
+                        let gs: Vec<_> = on_gpu.iter().map(|e| e.1).collect();
+                        let us: Vec<_> = on_gpu.iter().map(|e| e.2).collect();
+                        let ds: Vec<_> = on_gpu.iter().map(|e| e.3).collect();
+                        let pairs: Vec<Vec<_>> = on_gpu.iter().map(|(e, ..)| {
+                            by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect()
+                        }).collect();
+                        if let Some(mix) = placement.run(on_gpu.iter().map(|e| e.0), &gs, &us, &ds, &rin, clamp, Some((pairs, cfg.n_used))) {
+                            return (vec![], Some(mix), t.elapsed().as_secs_f32());
+                        }
+                    }
                     let out: Vec<(usize, Vec<f32>)> = on_gpu.iter().map(|(e, g, u, d)| {
                         let x = rows_of(*e);
                         let (gy, uy) = (matvec_rows(g, &x), matvec_rows(u, &x));
                         let a: Vec<f32> = gy.iter().zip(&uy).map(|(g, u)| act(*g, *u, clamp)).collect();
                         (*e, matvec_rows(d, &a.chunks_exact(nf).collect::<Vec<_>>()))
                     }).collect();
-                    (out, t.elapsed().as_secs_f32())
+                    (out, None, t.elapsed().as_secs_f32())
                 };
                 let cpu = || {
                     let t = std::time::Instant::now();
@@ -750,17 +907,20 @@ impl<'a> Hy4Model<'a> {
                     }).collect();
                     (out, t.elapsed().as_secs_f32())
                 };
-                let ((a, tg), (b, tc)) = rayon::join(gpu, cpu);
+                let ((a, grouped, tg), (b, tc)) = rayon::join(gpu, cpu);
                 if !fixed && n_miss > 0 { self.balance(tg, tc); }
-                // Each token sums its experts in its own selection order, as `ffn` does.
-                let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
-                for (e, dy) in a.iter().chain(&b) {
-                    for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
-                }
-                let mut mix = vec![0f32; curs.len() * nl];
-                for (t, m) in mix.chunks_exact_mut(nl).enumerate() {
-                    for (d, &(_, w)) in ds[t].iter().zip(&sels[t]) {
-                        for j in 0..nl { m[j] += w * d[j]; }
+                // Grouped GPU results already include their routing weights.
+                // Add any CPU contribution in rank order, skipping GPU slots.
+                let mut mix = grouped.unwrap_or_else(|| vec![0f32; curs.len() * nl]);
+                if !a.is_empty() || !b.is_empty() {
+                    let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
+                    for (e, dy) in a.iter().chain(&b) {
+                        for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
+                    }
+                    for (t, m) in mix.chunks_exact_mut(nl).enumerate() {
+                        for (d, &(_, w)) in ds[t].iter().zip(&sels[t]) {
+                            for (v, &y) in m.iter_mut().zip(*d) { *v += w * y; }
+                        }
                     }
                 }
                 let up = matvec_rows(routed_up, &mix.chunks_exact(nl).collect::<Vec<_>>());
@@ -793,7 +953,7 @@ impl<'a> Hy4Model<'a> {
         for il in 0..self.cfg.n_layer {
             let t = std::time::Instant::now();
             if let Some(e) = self.cfg.engram_index(il) {
-                for (i, x) in xs.iter_mut().enumerate() { self.engram(il, e, p0 + i, x); }
+                self.engram(il, e, p0, &mut xs);
             }
             let (hs, posts) = self.hc_in_rows(il, &xs, &self.layers[il].hc_attn, &self.layers[il].attn_norm);
             for ((x, post), y) in xs.iter_mut().zip(&posts).zip(self.attention_batch(il, &hs, p0)) { add(x, &y, post); }
@@ -827,6 +987,7 @@ impl<'a> Hy4Model<'a> {
     /// once, so on a machine whose RAM does not hold the experts a larger chunk means less disk traffic per token.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         let Some((&last, head)) = toks.split_last() else { return vec![] };
+        if let Some(w) = &mut self.warmup { w.start(); }
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         if chunk > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
             for c in head.chunks(chunk) { self.prefill_chunk(c); crate::term::prefilled(c.len()); }
@@ -848,7 +1009,7 @@ impl<'a> Hy4Model<'a> {
         let (mut cur, mut h) = (vec![0f32; n], vec![0f32; n]);
         let (mut t_attn, mut t_ffn) = (0f64, 0f64);
         for il in 0..self.cfg.n_layer {
-            if let Some(e) = self.cfg.engram_index(il) { self.engram(il, e, pos, &mut x); }
+            if let Some(e) = self.cfg.engram_index(il) { self.engram(il, e, pos, std::slice::from_mut(&mut x)); }
             let t = std::time::Instant::now();
             let post = self.hc_in(il, &x, &self.layers[il].hc_attn, &mut cur);
             rms_norm_w(&cur, &self.layers[il].attn_norm, self.cfg.eps, &mut h);
@@ -896,5 +1057,24 @@ impl<'a> Hy4Model<'a> {
                 t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get());
         }
         logits
+    }
+}
+
+#[test]
+fn sliding_cache_survives_chunk_boundaries() {
+    let mut keys = vec![];
+    let mut p = 0;
+    for n in [511, 1, 1, 1024, 9, 512, 2048, 4096, 1] {
+        let base = window_base(&mut keys, p, 512, 2);
+        assert!(keys.len() < 2 * 1024);
+        for i in p..p+n { keys.extend([i as f32, 0.0]); }
+        for i in p..p+n {
+            let start = (i + 1).saturating_sub(512);
+            let rows = key_rows(&keys, None, i - base, start - base, 4, 2);
+            assert_eq!(rows.len(), i + 1 - start);
+            assert_eq!(rows[0][0], start as f32);
+            assert_eq!(rows.last().unwrap()[0], i as f32);
+        }
+        p += n;
     }
 }

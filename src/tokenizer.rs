@@ -133,6 +133,9 @@ impl Tokenizer {
                 special: (0..vocab).map(|id| id >= 8183).collect(), spm: false,
                 bytes: Default::default(), gbytes: Default::default() });
         }
+        if Gguf::is_ple_only(&g.tensors) && !g.meta.contains_key("tokenizer.ggml.model") {
+            bail!("this GGUF holds only the PLE n-gram table. Load the matching model GGUF and pass this file with --ple or set its path in the n-gram table field in Settings");
+        }
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
         if model == "gemma4" { return Self::gemma4(g); }
         if model != "gpt2" { bail!("unsupported tokenizer model '{model}'"); }

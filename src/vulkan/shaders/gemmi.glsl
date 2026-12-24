@@ -13,6 +13,7 @@
 #endif
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
+layout(constant_id = 5) const uint SINGLE = 0;
 #include "common.glsl"
 // The IQ tables are read from the buffer, not a spec-constant-sized shared array: with KS = 16 that array makes the
 // pipeline ask for 49168 bytes, 16 over the 48 KB of a 3060 or V100 (V100 first chunked prefill: Xid 13 L1_CONFIG_TOO_SMALL).
@@ -35,9 +36,12 @@ const uint KS = T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 ||
 // On RDNA 3/3.5 (COOP_K 16), 16x16x16 coopmat consumes KS = 16 directly without padding (PW = 20).
 const uint PX = 20, PW = (COOP != 0 && COOP_K == 16) || KS == 32 ? 20 : 36;
 const uint WS = PW == 20 ? 4 : 8;
-// X and W are double buffered: step kb + 1 is stored while step kb's products run, so one barrier per step.
-shared uint xq[2 * XM * PX], wq[2 * 64 * PW];
-shared float xd[2][XM][2], xsum[2][XM][4], wsc[2][64][4], wmn[2][64][4];
+// Double buffered by default (step kb + 1 is loaded while step kb's products run). Opt-in single-buffered mode
+// (SINGLE = 1, STRATA_VK_GEMMI_SINGLE=1, non-cooperative kernels): 24 KiB instead of 48 KiB of shared memory so two
+// workgroups fit a CU (measured on RDNA2); keeps two barriers per K step instead of prefetching.
+const uint DB = (COOP != 0 || SINGLE == 0u) ? 2u : 1u;
+shared uint xq[DB * XM * PX], wq[DB * 64 * PW];
+shared float xd[DB][XM][2], xsum[DB][XM][4], wsc[DB][64][4], wmn[DB][64][4];
 // The int32 sums start at I2F_BIAS, so a sum c is held as I2F_BIAS + c: for |c| < 2^22 its float is then the
 // bits minus 2^23 + 2^22, without the quarter-rate I2F (i2f_small in kernels.cu).
 const int I2F_BIAS = 0x4B400000;
@@ -101,7 +105,7 @@ void main() {
     const uint IX = XM * PX;
     for (uint i = tid; i < 256; i += 256) { xq[IX + i] = i / 16; xq[IX + 256 + i] = i % 16; }
 #endif
-    if (PW == 36) for (uint i = tid; i < 2 * 64 * PW; i += 256) wq[i] = 0;
+    if (PW == 36) for (uint i = tid; i < uint(wq.length()); i += 256) wq[i] = 0;
     load_tables();
     barrier();
     // Subgroup w multiplies rows bm .. bm + 31 by columns bn .. bn + 31 of the tile, or with sm (at most 32 positions,
@@ -146,10 +150,10 @@ void main() {
     [[unroll]] for (uint j = 0; j < 4; j++) wq[wr * PW + wi * WS + j] = wv[j];
     wsc[0][wr][wi] = d; wmn[0][wr][wi] = m;
     for (uint kb = k0; kb < k1; kb++) {
-        uint xb = (kb - k0) & 1;
+        uint xb = (DB == 2u) ? ((kb - k0) & 1u) : 0u;
         barrier();
-        if (kb + 1 < k1 && xr < XM) ldx(xr, xh, xok, xo, cols, kb + 1, xb ^ 1);
-        if (kb + 1 < k1) ldw(wt, wr, wi, wok, n0, kb + 1, wv, d, m);
+        if (DB == 2u && kb + 1 < k1 && xr < XM) ldx(xr, xh, xok, xo, cols, kb + 1, xb ^ 1);
+        if (DB == 2u && kb + 1 < k1) ldw(wt, wr, wi, wok, n0, kb + 1, wv, d, m);
         // Expert tiles are often part full; a subgroup whose 32 positions are all past cnt has nothing to multiply.
         if (bm < cnt)
         [[unroll]] for (uint h = 0; h < 64 / KS; h++) {
@@ -228,8 +232,16 @@ void main() {
                 }
         }
         if (kb + 1 < k1) {
-            [[unroll]] for (uint j = 0; j < 4; j++) wq[((xb ^ 1) * 64 + wr) * PW + wi * WS + j] = wv[j];
-            wsc[xb ^ 1][wr][wi] = d; wmn[xb ^ 1][wr][wi] = m;
+            if (DB == 2u) {
+                [[unroll]] for (uint j = 0; j < 4; j++) wq[((xb ^ 1) * 64 + wr) * PW + wi * WS + j] = wv[j];
+                wsc[xb ^ 1][wr][wi] = d; wmn[xb ^ 1][wr][wi] = m;
+            } else {
+                barrier();
+                if (xr < XM) ldx(xr, xh, xok, xo, cols, kb + 1, 0);
+                ldw(wt, wr, wi, wok, n0, kb + 1, wv, d, m);
+                [[unroll]] for (uint j = 0; j < 4; j++) wq[wr * PW + wi * WS + j] = wv[j];
+                wsc[0][wr][wi] = d; wmn[0][wr][wi] = m;
+            }
         }
     }
     [[unroll]] for (uint mt = 0; mt < 2; mt++)

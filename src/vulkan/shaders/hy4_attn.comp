@@ -1,0 +1,42 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 qn; F32 q; F32 kv; F32 sink; U32 idx; F32 outp; } p;
+
+// One workgroup per (token, head). The first nt+1 words of idx are
+// offsets into the remaining list of key rows. See hy4_attn in kernels.cu.
+shared float score[2048];
+shared float maxima[8];
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, i = t * gl_NumWorkGroups.x + h;
+    uint a = p.idx.v[t], n = p.idx.v[t + 1] - a, tid = gl_LocalInvocationID.x;
+    float q[18];
+    for (uint j = 0; j < 16; ++j) q[j] = p.qn.v[i * 512 + j * 32 + LANE];
+    for (uint j = 0; j < 2; ++j) q[j + 16] = p.q.v[i * 256 + 192 + j * 32 + LANE];
+    float mx = p.sink.v[h];
+    for (uint r = 0; r < n; r += 8) {
+        uint j = r + WARP;
+        uint row = p.idx.v[a + min(j, n - 1)] * 576;
+        float d = 0;
+        for (uint k = 0; k < 18; ++k) d += q[k] * p.kv.v[row + k * 32 + LANE];
+        d = warp_sum(d) * 0.0625;
+        if (j < n && LANE == 0) score[j] = d;
+        mx = max(mx, d);
+    }
+    if (LANE == 0) maxima[WARP] = mx;
+    barrier();
+    mx = warp_max(maxima[LANE & 7]);
+    float z = tid == 0 ? exp(p.sink.v[h] - mx) : 0;
+    for (uint j = tid; j < n; j += 256) {
+        score[j] = exp(score[j] - mx);
+        z += score[j];
+    }
+    z = block_sum(z);
+    vec2 acc = vec2(0);
+    for (uint j = 0; j < n; ++j) {
+        uint row = p.idx.v[a + j] * 576 + tid;
+        acc += score[j] * vec2(p.kv.v[row], p.kv.v[row + 256]);
+    }
+    p.outp.v[i * 512 + tid] = acc.x / z;
+    p.outp.v[i * 512 + tid + 256] = acc.y / z;
+}
