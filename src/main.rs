@@ -1305,10 +1305,10 @@ impl Engine {
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
 
     /// Whether a MoE model's MTP head drafts without `--mtp` or a calibration. Only on CUDA: with experts outside VRAM,
-    /// drafts against plain greedy decoding is not checked on HIP yet, and on Vulkan drafts garble the text on some AMD
-    /// cards (#269). Not with a head file found next to the model (Qwen3.8-Flash-Next with most experts on the CPU decodes
-    /// slower with it), not with `STRATA_KV_WINDOW` (a loaded head keeps the window from opening), and not for MiniCPM5,
-    /// whose load refuses MTP drafts.
+    /// drafts against plain greedy decoding is not checked yet on HIP, nor on Vulkan with the AMD cards that garbled the
+    /// text before 1.8.3 (#269). Not with a head file found next to the model (Qwen3.8-Flash-Next with most experts on the
+    /// CPU decodes slower with it), not with `STRATA_KV_WINDOW` (a loaded head keeps the window from opening), and not for
+    /// MiniCPM5, whose load refuses MTP drafts.
     fn drafts_by_default(&self, arch: &str, cuda: bool, kv_window: bool) -> bool {
         self.head_drafts && !self.mtp_auto && self.parallel <= 1 && cuda && !kv_window && arch != "minicpm5_moe"
     }
@@ -9401,7 +9401,7 @@ mod effort_levels_tests {
         assert!(!engine.drafts_by_default("qwen35moe", true, false), "bench and the others");
         let e = Engine { head_drafts: true, ..engine };
         assert!(e.drafts_by_default("qwen35moe", true, false));
-        assert!(!e.drafts_by_default("qwen35moe", false, false), "HIP: not checked; Vulkan: garbled text on some AMD cards, #269");
+        assert!(!e.drafts_by_default("qwen35moe", false, false), "HIP: not checked; Vulkan: not rechecked on AMD cards since #269");
         assert!(!e.drafts_by_default("qwen35moe", true, true), "a loaded head keeps the K/V window from opening");
         assert!(!e.drafts_by_default("minicpm5_moe", true, false), "its load refuses MTP drafts");
         assert!(!Engine { mtp_auto: true, ..e.clone() }.drafts_by_default("qwen4exp", true, false), "a head file next to the model");

@@ -370,7 +370,8 @@ flags work with the Qwen-family models only.
   1660 SUPER) decoded 15% faster with `--mtp 1` than without drafts, 7% faster with `--mtp 2` and 3% slower with
   `--mtp 3`. With every expert in VRAM (L4), `--mtp 2` decoded 59% faster. `--mtp 0` turns the default drafts off.
 - On HIP and Vulkan nothing drafts by default, `--mtp 1` turns drafts on. HIP is not checked yet with experts outside
-  VRAM. On Vulkan drafts repeat words on some AMD cards ([#269](https://github.com/RustingStudio/RustingStrata/issues/269)).
+  VRAM. On Vulkan two AMD cards repeated words with drafts before 1.8.3
+  ([#269](https://github.com/RustingStudio/RustingStrata/issues/269)), not rechecked there since.
 - An MTP head file next to the model drafts only with `--mtp N`. Qwen3.8-Flash-Next IQ2_XS on a 12 GB card, with CPU
   experts on most tokens, decodes slower with `--mtp 1` than without drafts.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit
