@@ -329,7 +329,7 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
   weights do not cross PCIe.
 - `--arena` on a discrete card moves the routed experts at load into host memory the GPU copies from directly, layer by
   layer while 6 GB of RAM stay free and the driver has room. The MXFP4 file needs 48 GB for it, and all of them fit with
-  64 GB of RAM. The file does not have to fit: experts without room are read from the mapped file as without the flag.
+  64 GB of RAM. Only the experts take RAM, the rest of the file stays mapped. Experts without room are read from the mapped file as without the flag.
   The output does not change without fast mode. On RADV the GTT size is a limit too, half of the RAM by default
   (`ttm.pages_limit`).
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no

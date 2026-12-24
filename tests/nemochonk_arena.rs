@@ -192,12 +192,16 @@ fn arena_keeps_every_bit() {
         assert_eq!(n, homes, "expert tensors in host memory with a cap of {cap} bytes");
         assert!(got == want, "cap {cap}: the logits differ from the mapped file's");
     }
-    // `--arena` as the engine opens it: the file is in anonymous memory first, and stays readable after the experts left it.
-    let ga = Gguf::open_with_moe_options(&path, MoeOptions { arena: true, ..Default::default() }).unwrap();
-    let (n, got) = run(&ga, None);
-    if cfg!(target_os = "linux") { assert_eq!(n, 6); }
-    assert!(got == want, "--arena: the logits differ from the mapped file's");
-    for t in g.tensors.values() { assert!(g.bytes(t) == ga.bytes(&ga.tensors[&t.name]), "{}", t.name); }
-    drop((g, ga));
+    // `--arena` with the file in anonymous memory first, and as the engine opens it for such a card, the file only mapped. It
+    // stays readable after the experts left it.
+    for arena_moves in [false, true] {
+        let ga = Gguf::open_with_moe_options(&path, MoeOptions { arena: true, arena_moves, ..Default::default() }).unwrap();
+        if arena_moves { assert!(ga.anon_spans().is_empty(), "the file was read into RAM"); }
+        let (n, got) = run(&ga, None);
+        if arena_moves || cfg!(target_os = "linux") { assert_eq!(n, 6); }
+        assert!(got == want, "--arena, arena_moves {arena_moves}: the logits differ from the mapped file's");
+        for t in g.tensors.values() { assert!(g.bytes(t) == ga.bytes(&ga.tensors[&t.name]), "{}", t.name); }
+    }
+    drop(g);
     let _ = std::fs::remove_dir_all(&dir);
 }

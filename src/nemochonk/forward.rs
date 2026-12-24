@@ -330,6 +330,7 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backen
     let d = d.lock().unwrap();
     let Some(p) = d.parts.first() else { return vec![] };
     let t0 = std::time::Instant::now();
+    let offered = matches!(p.be.alloc_host_mapped(1 << 20), Ok(Some(_)));
     let (mut homes, mut bytes, mut all, mut full) = (vec![], 0usize, 0usize, false);
     for (il, l) in layers.iter_mut().enumerate() {
         let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut l.ffn else { continue };
@@ -355,6 +356,10 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backen
     }
     if p.be.name() == "vulkan" {
         crate::say!("arena: {} of {} MB of NemoChonk's experts in host memory the GPU copies from, {:.1} s", bytes >> 20, all >> 20, t0.elapsed().as_secs_f64());
+        if fast() && offered && bytes < all {
+            crate::say!("note: a prompt borrows the expert cache only with all of them there, so long prompts are read more slowly; {} MB more free RAM \
+                or driver memory (on AMD the GTT size, `ttm.pages_limit`) would hold them", (all - bytes) >> 20);
+        }
     }
     homes
 }

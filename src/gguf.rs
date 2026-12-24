@@ -54,6 +54,9 @@ pub struct TensorInfo { pub name: String, pub dims: Vec<u64>, pub ty: u32, pub o
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeOptions {
     pub arena: bool,
+    /// The model moves its routed experts to memory of the GPU driver at load (`Backend::alloc_host_mapped`), straight
+    /// from the file: `--arena` then reads nothing else into RAM, and the file stays mapped.
+    pub arena_moves: bool,
     pub pin: bool,
     pub prefill_cpu: bool,
     pub cpu_frac: Option<f64>,
@@ -510,7 +513,7 @@ impl Gguf {
         // (`STRATA_PRELOAD_PLE` with `STRATA_PRELOAD=1`, which skips `fits_ram`) counts the model twice.
         if read { crate::weights::ram_budget(); }
         let ple_only = Self::is_ple_only(&tensors);
-        let use_arena = read && !ple_only && moe.arena && arena_wanted(mmap.0.len());
+        let use_arena = read && !ple_only && moe.arena && !moe.arena_moves && arena_wanted(mmap.0.len());
         let mut preload_state = PreloadState::default();
         if !ple_only {
             // When `--arena` copies the file into anonymous memory right below, count its bytes in `MAPPED` without

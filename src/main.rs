@@ -763,9 +763,17 @@ impl Engine {
         self.open_model_with_defer(path, false)
     }
 
+    /// Whether `--arena` moves the experts of the model at `path` from the file to host memory the GPU copies from
+    /// (`nemochonk::forward::expert_homes`): NemoChonk on a card whose backend has such memory.
+    fn arena_moves(&self, path: &Path) -> bool {
+        if !self.arena || std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") || Gguf::arch(path).as_deref() != Some(rusting_strata::nemochonk::ARCH) { return false; }
+        let kind = self.backend.clone().or_else(|| std::env::var("STRATA_DS_BACKEND").ok());
+        self.device.first().and_then(|&d| backend::open(kind.as_deref(), d).ok()).is_some_and(|b| matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_))))
+    }
+
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
-            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            arena: self.arena, arena_moves: self.arena_moves(path), pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
         })?;
