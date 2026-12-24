@@ -257,6 +257,8 @@ pub enum Template {
     /// last user query in a think block; `hybrid` (Qwen3, which has `enable_thinking`) closes an empty think block
     /// when thinking is off.
     Json { reasoning: bool, hybrid: bool },
+    /// Mellum Instruct uses JSON calls and strips past reasoning from assistant text.
+    MellumInstruct,
     /// DeepSeek-V4.1: `<｜User｜>`/`<｜Assistant｜>` turns, think mode with a reasoning-effort line. Plain chat only;
     // ponytail: no DSML tool calls, add when serving DeepSeek tools matters.
     Ds,
@@ -721,6 +723,7 @@ impl Template {
             Some(s) if s.contains("<tool_sep>") && s.contains("Tool usage guidelines:") && s.contains("<function name=") => Template::MiniCpm5,
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
+            Some(s) if s.contains("macro normalize_content(") && s.contains("content.split('</think>')") && s.contains("<|im_start|>assistant") => Template::MellumInstruct,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
             _ => Template::Xml,
         }
@@ -788,7 +791,9 @@ impl Template {
                 }
                 if generate { s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; }
             }
-            Template::Json { reasoning, hybrid } => {
+            Template::Json { .. } | Template::MellumInstruct => {
+                let reasoning = matches!(self, Template::Json { reasoning: true, .. });
+                let hybrid = matches!(self, Template::Json { hybrid: true, .. });
                 let sys = msgs.first().filter(|m| m.role == "system").map(|m| m.content.as_str());
                 if !tools.is_empty() {
                     s += "<|im_start|>system\n";
@@ -806,7 +811,10 @@ impl Template {
                         "user" => s += &format!("<|im_start|>user\n{c}<|im_end|>\n"),
                         "system" if i > 0 => s += &format!("<|im_start|>system\n{c}<|im_end|>\n"),
                         "assistant" => {
-                            let (r, c) = if reasoning { split_think(m, c) } else { ("", c) };
+                            let (r, c) = if reasoning { split_think(m, c) }
+                                else if *self == Template::MellumInstruct {
+                                    ("", c.rsplit_once("</think>").map_or(c, |(_, text)| text.trim_start_matches('\n')))
+                                } else { ("", c) };
                             if reasoning && i > lq && (i + 1 == msgs.len() || !r.is_empty()) {
                                 s += &format!("<|im_start|>assistant\n<think>\n{}\n</think>\n\n{}", r.trim_matches('\n'), c.trim_start_matches('\n'));
                             } else {
@@ -902,7 +910,7 @@ impl Template {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, false); }
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
-        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
+        if matches!(self, Template::Json { .. } | Template::MellumInstruct) { return parse_json_calls(text, false); }
         let start = text.find(TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
@@ -920,7 +928,7 @@ impl Template {
     pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
-        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
+        if matches!(self, Template::Json { .. } | Template::MellumInstruct) { return parse_json_calls(text, true); }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
         self.parse_calls(&text[..end], tools)
     }
@@ -933,7 +941,7 @@ impl Template {
         if let Template::MiniCpm5 = self { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
-        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
+        if matches!(self, Template::Json { .. } | Template::MellumInstruct) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
         let Some(start) = text.find(TAG) else { return out };
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
