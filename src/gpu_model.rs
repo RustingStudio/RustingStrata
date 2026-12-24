@@ -1164,6 +1164,7 @@ fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool
         }
     }
     (win, true)
+}
 
 /// The resolved K/V cache mode identifiers from `STRATA_KV_K`/`STRATA_KV_V` (set by `set_kv_env_for` before load),
 /// falling back to f16/f16 when unset. Part of the prompt-cache compatibility identity: q4 and turbo4 can share a row
@@ -1172,7 +1173,6 @@ fn kv_kind() -> (String, String) {
     let k = std::env::var("STRATA_KV_K").unwrap_or_else(|_| "f16".to_string());
     let v = std::env::var("STRATA_KV_V").unwrap_or_else(|_| "f16".to_string());
     (k, v)
-
 }
 
 impl<'a> GpuModel<'a> {
@@ -3709,6 +3709,8 @@ impl<'a> GpuModel<'a> {
         b.extend_from_slice(&(self.kv_kind.1.len() as u32).to_le_bytes());
         b.extend_from_slice(self.kv_kind.1.as_bytes());
         b.extend_from_slice(&(self.ctx as u32).to_le_bytes());
+        #[cfg(feature = "cvec")]
+        if let Some(cv) = &self.cvec { b.extend_from_slice(&cv.digest.to_le_bytes()); }
         // Adapter identity: scale, alpha, entry names, rank and dims (structural; content hash deferred).
         b.extend_from_slice(&(self.m.loras.len() as u32).to_le_bytes());
         for lora in &self.m.loras {
@@ -3771,16 +3773,13 @@ impl<'a> GpuModel<'a> {
         let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
-        let ver = if self.has_cvec() { 2u32 } else { 1u32 };
         w.write_all(b"STRATAPC")?;
         w.write_all(&2u32.to_le_bytes())?; // format version 2
 
         w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
-            if ver >= 2 {
-                w.write_all(&[u8::from(pk.cvec)])?;
-            }
+            w.write_all(&[u8::from(pk.cvec)])?;
             w.write_all(&pk.owner.to_le_bytes())?;
             w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
             for &id in &pk.ids {
