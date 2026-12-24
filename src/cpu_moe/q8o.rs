@@ -205,6 +205,7 @@ pub(crate) fn ggml_uses_q8o(t: &Tensor) -> bool {
 }
 
 /// `y = t · x` for a single vector using Q8_0 activation quantization.
+#[cfg(test)]
 pub(crate) fn matvec_q8o(t: &Tensor, x: &[f32], y: &mut [f32]) {
     assert!(ggml_uses_q8o(t));
     assert_eq!(t.cols, x.len());
