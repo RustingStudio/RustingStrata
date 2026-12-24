@@ -263,6 +263,7 @@ pub trait Backend: Send {
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
     /// Free and total device memory in bytes.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
+    fn mem_probe(&self) -> Option<usize> { None }
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.

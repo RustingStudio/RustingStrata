@@ -247,6 +247,8 @@ struct Inner {
     margin: std::sync::atomic::AtomicUsize,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
+    /// Nvidia (vendor 0x10DE): Nvidia driver under-reports the VRAM budget on Windows, controls memory probe to recover
+    nvidia: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Whether compute pipelines may request an explicit subgroup size.
@@ -687,6 +689,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
+        let nvidia = dev_props.vendor_id == 0x10DE;
         let gemv_wgs = if intel { 128 } else { 0 };
         let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
@@ -697,7 +700,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, nvidia, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1585,6 +1588,21 @@ impl Backend for Vk {
         Ok((free, total))
     }
 
+    fn mem_probe(&self) -> Option<usize> {
+        if !cfg!(target_os = "windows") || std::env::var_os("STRATA_VRAM_PROBE").is_none() { return None; }
+        if !self.0.nvidia || !self.0.budget || self.0.drm.is_some() || self.0.igpu { return None; }
+        let (free, total) = self.mem_info().ok()?;
+        if free < (1 << 20) || total <= free { return None; }
+        let found = probe_largest(
+            |bytes| match self.0.buffer(bytes, DEVICE) {
+                Ok((buf, mem)) => { unsafe { self.0.dev.destroy_buffer(buf, None); self.0.dev.free_memory(mem, None) }; true }
+                Err(_) => false,
+            },
+            free, total);
+        crate::detail!("vram probe: {} MB allocatable, the budget reports {} MB", found.unwrap_or(free) >> 20, free >> 20);
+        found
+    }
+
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
     fn batch_overlaps(&self) -> bool { true }
@@ -2396,6 +2414,23 @@ fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
     v
 }
 
+fn probe_largest(mut grant: impl FnMut(usize) -> bool, start: usize, cap: usize) -> Option<usize> {
+    const STEP: usize = 64 << 20;
+    if !grant(start) { return None; }
+    let mut lo = start;
+    let mut hi = start.saturating_add(start / 2);
+    while hi < cap && grant(hi) { lo = hi; hi = hi.saturating_add(hi / 2); }
+    if hi >= cap {
+        hi = cap;
+        if grant(cap) { return Some(cap); }
+    }
+    while hi - lo > STEP {
+        let mid = lo + (hi - lo) / 2;
+        if grant(mid) { lo = mid; } else { hi = mid; }
+    }
+    Some(lo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2662,6 +2697,20 @@ mod tests {
         for n in 0..=4 { assert_eq!(buffer_size(n), 4); }
         for n in 5..=8 { assert_eq!(buffer_size(n), 8); }
         assert_eq!(buffer_size((1usize << 32) + 1), (1u64 << 32) + 4);
+    }
+
+    #[test]
+    fn the_vram_probe_finds_the_grant_limit() {
+        const STEP: usize = 64 << 20;
+        let cap = 16 << 30;
+        let found = probe_largest(|b| b <= 7 << 30, 6 << 30, cap).unwrap();
+        assert!(found <= 7 << 30 && found > (7 << 30) - STEP, "{found}");
+        assert_eq!(probe_largest(|b| b < 5 << 30, 6 << 30, cap), None);
+        assert_eq!(probe_largest(|_| true, 6 << 30, cap), Some(cap));
+        let found = probe_largest(|b| b <= cap - (1 << 30), cap - (2 << 30), cap).unwrap();
+        assert!(found <= cap - (1 << 30) && found > cap - (1 << 30) - STEP, "{found}");
+        let found = probe_largest(|b| b <= (6 << 30) + 3 * STEP, 6 << 30, cap).unwrap();
+        assert!(found <= (6 << 30) + 3 * STEP && found > (6 << 30) + 2 * STEP, "{found}");
     }
 
     #[test]
