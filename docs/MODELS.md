@@ -18,6 +18,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
+| [Hy4.1-flash](#hy41-flash) | `hy_v4_flash` | CUDA or Vulkan | greedy only | text, pass the first shard |
 | [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb) | `hy_v4_flash` | CUDA or Vulkan | greedy only | pass the first shard |
 | [Kolibri 1.1](#kolibri-11-q4_k_m-434-gb) | `kolibri1` | CUDA or Vulkan | greedy only | |
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
@@ -61,10 +62,10 @@ a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and
 | FP4 | MXFP4, NVFP4 |
 | Trellis types of agentionai's llama.cpp fork | TQ2_T, TQK6, TQK7 |
 
-MXFP4 runs on Vulkan, HIP and the CPU; CUDA has no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
+MXFP4 runs on CUDA, Vulkan, HIP and the CPU. On Vulkan it matches the CPU decode bit for bit
 except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values below 2^-123): their halved scale is an
 f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there. HIP keeps those subnormals
-(`mxfp4_scale_exponents_match_cpu` passes on both GPU backends).
+(`mxfp4_scale_exponents_match_cpu` checks the available GPU backends).
 
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types.
@@ -136,7 +137,9 @@ rustingstrata chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
 rustingstrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
 ```
 
-- Pass the `-00001-of-00002` file. The second shard holds the 14.3 GiB n-gram table, which stays in RAM.
+- Pass the `-00001-of-00002` file. The second shard holds the 14.3 GiB n-gram table, read through the page cache.
+  `--ple-rows disk` reads its rows from the drive instead, which leaves the RAM to other programs. See
+  [Page cache](USAGE.md#page-cache).
 - The file does not fit in 12 GB of VRAM. The most used experts stay on the card. The rest run on the CPU.
 - `--mtp N` drafts N tokens a step with the MTP layer of the file. See [USAGE.md](USAGE.md).
 - `serve --parallel N` works.
@@ -253,8 +256,8 @@ continuations.
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
 makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan, HIP
-and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA has no MXFP4 kernels and
-stops at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
+and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA also supports MXFP4 experts.
+Use `STRATA_DS_GPU=0` to run on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
@@ -374,6 +377,7 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
+| `STRATA_FIXED_EXPERTS` | unset | Same as `--fixed-experts`: the experts in VRAM stay as they are after the first prompt (the warm-up in `serve`), so a repeated prompt gives the same text |
 | `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
@@ -505,6 +509,39 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 Quality: fed llama.cpp's own 64 tokens per prompt, the GPU path picks the same top token on 188 of 192 steps.
 Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 
+## Hy4.1-flash
+
+For [Tencent Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash), use the
+[AngelSlim GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF). Put both Q4_K_M shards
+in one directory and pass the first one. They total about 168 GB (157 GiB).
+
+```bash
+M=Hy4.1-flash-Q4_K_M-00001-of-00002.gguf
+rustingstrata check --model "$M"
+rustingstrata chat --model "$M" --backend cuda
+rustingstrata serve --model "$M" --backend vulkan --addr 127.0.0.1:8080
+rustingstrata bench --model "$M" --backend cuda --pp 32,511,513,2048,2049,4096,8192,8192 --tg 32 --reps 2
+```
+
+Text only, greedy decode. Chat and serve pick the reasoning and tool markers from the tokenizer.
+The vision encoder and MTP draft block are unused. `score` accepts token IDs for teacher-forced
+comparisons. For a cache check with the complete weights, run the following from the source tree.
+
+```bash
+STRATA_HY4_MODEL="$M" STRATA_DS_GPU=1 STRATA_DS_BACKEND=cuda STRATA_FIXED_EXPERTS=1 \
+  cargo test --release --test hy4_forward reset_discards_device_and_host_history -- --ignored
+```
+
+The 63 GB Engram lookup table stays memory-mapped on the host. Leave RAM for it, the KV cache
+and any expert weights that miss VRAM. The engine caches experts on demand. By default it budgets
+80% of free VRAM for weights. On a large card, `STRATA_DS_GPU_EXPERTS` sets that budget in decimal
+GB. Leave room for prompt buffers and KV. Use `--device 0,1` to spread weights across two GPUs.
+
+CUDA and Vulkan batch routed experts and compute compressed attention with sinks. Sliding layers
+discard old KV rows in blocks. Sparse layers keep their history. To compare with CPU attention set
+`STRATA_HY4_ATTN=0`. Set `STRATA_HY4_GROUPED=0` to use the previous expert kernels. Floating-point
+rounding can change greedy choices. For more options see [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb).
+
 ## Hy4-flash (IQ2_S/IQ2_XXS, 85 GB)
 
 ```bash
@@ -597,4 +634,5 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | `STRATA_Q4K_X8` | `0` turns off the 8-row CPU kernels for Q4_K and Q6_K experts |
 | `STRATA_NO_PAGEOUT` | `1` keeps uploaded experts in the page cache |
 | `STRATA_BENCH_LAYER` | Layer of the ignored test `gemm_expert_throughput` in `tests/kernels.rs` |
+| `STRATA_HY41_MODEL` | First AngelSlim Hy4.1-flash shard for the tokenizer and metadata test |
 | `STRATA_QWEN4_TOKENIZER`, `STRATA_HY4_MODEL`, `STRATA_INKLING2_MODEL` | Files for `tests/qwen4_tokenizer.rs`, `tests/hy4_forward.rs` and `tests/inkling2_forward.rs` |

@@ -1300,14 +1300,9 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 #endif
 
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
-#if STRATA_HIP
-#define ITYPES_EXTRA(X) X(39, mxfp4, 136)
-#else
-#define ITYPES_EXTRA(X)
-#endif
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
-    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144) ITYPES_EXTRA(X)
+    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144) X(39, mxfp4, 136)
 #define QTYPES(X) FTYPES(X) ITYPES(X)
 
 #define DEF_DEQUANT(T, NAME, SBB)                                                                                 \
@@ -10028,3 +10023,42 @@ extern "C" __global__ void nemo_gdp_norm(float* o, const float* norm, int h, int
     if (j < dv) o[at] = res * (1.0f / sqrtf(ms + eps)) * norm[hd * dv + j];
 }
 #endif
+
+// Hy4 compressed attention. idx[t]..idx[t+1] names the selected key rows,
+// including the open group. The sink contributes only to the denominator.
+extern "C" __global__ void hy4_attn(const float* qn, const float* q, const float* kv,
+                                    const float* sink, const unsigned* idx, float* out) {
+    __shared__ float score[2048];
+    int h = blockIdx.x, t = blockIdx.y, i = t * gridDim.x + h;
+    int a = idx[t], n = idx[t + 1] - a, tid = threadIdx.x, lane = tid & 31;
+    float query[18];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) query[j] = qn[i * 512 + j * 32 + lane];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) query[j + 16] = q[i * 256 + 192 + j * 32 + lane];
+    float mx = sink[h];
+    for (int j = tid / 32; j < n; j += 8) {
+        unsigned row = idx[a + j] * 576;
+        float d = 0;
+        #pragma unroll
+        for (int k = 0; k < 18; ++k) d += query[k] * kv[row + k * 32 + lane];
+        d = warp_sum(d) * 0.0625f;
+        if (lane == 0) score[j] = d;
+        mx = fmaxf(mx, d);
+    }
+    mx = block_max(mx);
+    float z = tid == 0 ? expf(sink[h] - mx) : 0;
+    for (int j = tid; j < n; j += 256) {
+        score[j] = expf(score[j] - mx);
+        z += score[j];
+    }
+    z = block_sum(z);
+    float x = 0, y = 0;
+    for (int j = 0; j < n; ++j) {
+        unsigned row = idx[a + j] * 576 + tid;
+        x += score[j] * kv[row];
+        y += score[j] * kv[row + 256];
+    }
+    out[i * 512 + tid] = x / z;
+    out[i * 512 + tid + 256] = y / z;
+}

@@ -1055,7 +1055,7 @@ pub(crate) mod dev {
         up.ty == GgmlType::MXFP4 && down.ty == GgmlType::MXFP4 && up.cols % 64 == 0 && down.cols % 64 == 0 && up.rows % 8 == 0 && down.rows % 8 == 0
             && be.moe_f8_ok()
     }
-    fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
+    pub(crate) fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
         let mut n = 0;
         // 16-byte sections: float4 loads (deltanet_seq)
         let offs = sizes.iter().map(|s| { n += s.next_multiple_of(16); n - s.next_multiple_of(16) }).collect();

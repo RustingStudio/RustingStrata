@@ -1526,12 +1526,11 @@ fn moe_mailbox_round_trip() {
                 }
             }
         }
-        // A round with no miss raises only the skip flag on CUDA and HIP, which run the same kernel (Vulkan raises the
-        // request flag: no gain there, #128).
+        // A round with no miss raises only the skip flag on CUDA, HIP and Vulkan.
         gpu.put(&[5i32, 1, 2, 3], &dtable, 0).unwrap();
         gpu.put(&[0i32, 4], &step, 0).unwrap();
         ops(&step, 4).unwrap();
-        let want = if bk == "vulkan" { (0, 4) } else { (4, 3) };
+        let want = (4, 3);
         assert_eq!(unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) }, want);
         gpu.put(&table, &dtable, 0).unwrap();
         // #34 R2: `mb = 0` (a fully resident cache) still routes, and writes no mailbox word, even with missed
@@ -1860,7 +1859,7 @@ fn gemv_partial_superblocks_and_q2_0() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
         for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
-            if !ty.gpu(bk) { continue; }  // MXFP8: Vulkan only; MXFP4: Vulkan and HIP
+            if !ty.gpu(bk) { continue; }  // MXFP8: Vulkan only
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
                 let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)
@@ -1989,7 +1988,7 @@ fn int8_gemm_dense_matches_reference() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
         for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::MXFP4] {
-            if !ty.gpu(bk) { continue; }  // MXFP4 has no CUDA kernel.
+            if !ty.gpu(bk) { continue; }
             if !gpu.int8_gemm(ty) { eprintln!("{bk} {}: f16 path, int8_gemm false", ty.name()); continue; }
             for cols in [640, 2560] {
                 if cols % ty.block_elems() != 0 || cols % 128 != 0 { continue; }
