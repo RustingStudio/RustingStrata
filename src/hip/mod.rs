@@ -20,9 +20,13 @@ use std::ffi::c_void;
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// `STRATA_STAGE_EARLY=N` (N > 0): prefill copies the next layer's predicted missed experts on a copy queue of their
-/// own beside the layer's mixer (`copy_beside`). Unset, HIP keeps the copies on the kernels' stream and prefill stages
-/// nothing early, as before; `gpu_model::prefill` reads the same variable for the window size.
+/// own beside the layer's mixer (`copy_beside`). `gpu_model::prefill` reads the same variable for the window size.
 static STAGE_EARLY: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_STAGE_EARLY").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > 0));
+
+fn copy_queue_enabled(stage_early: bool, stream_copy: bool) -> bool {
+    stage_early || stream_copy
+}
+
 /// `copy_mark` events: more than the staging sections of one layer (`STRATA_STAGE_EARLY` up to 1024 experts).
 const COPY_MARKS: usize = 64;
 /// `STRATA_HIP_SYNC`: one sync per launch (see `Gpu::launch`).
@@ -1527,7 +1531,9 @@ impl Backend for Gpu {
         r
     }
 
-    fn copy_beside_overlaps(&self) -> bool { *STAGE_EARLY }
+    fn copy_beside_overlaps(&self) -> bool {
+        copy_queue_enabled(*STAGE_EARLY, self.stream_copy.load(std::sync::atomic::Ordering::Relaxed))
+    }
 
     fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
         crate::backend::AsyncCopyCapability::DedicatedCopyQueue
@@ -1541,10 +1547,10 @@ impl Backend for Gpu {
         self.wait_mark(self.copyq, main_mark)
     }
 
-    /// `STRATA_STAGE_EARLY`: the copies of `f` on `copyq`, after the kernels queued so far and beside those queued
-    /// after, until `copy_join`. Unset: `f` as is, on the kernels' stream.
+    /// With early expert staging or async weight streaming, the copies of `f` run on `copyq` after the kernels
+    /// queued so far and beside those queued after, until `copy_join`.
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if !*STAGE_EARLY && !self.stream_copy.load(std::sync::atomic::Ordering::Relaxed) { return f() }
+        if !self.copy_beside_overlaps() { return f() }
         let start = self.mark(self.stream)?;
         self.wait_mark(self.copyq, start)?;
         self.copy_independent(f)
@@ -1552,7 +1558,7 @@ impl Backend for Gpu {
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
-        if !*STAGE_EARLY && !self.stream_copy.load(std::sync::atomic::Ordering::Relaxed) { return f() }
+        if !self.copy_beside_overlaps() { return f() }
         self.use_dev();
         let prev = self.copying.swap(true, Relaxed);
         let r = f();
@@ -2477,6 +2483,19 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_queue_enabled_for_early_staging_or_streaming() {
+        for (stage_early, stream_copy, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            assert_eq!(copy_queue_enabled(stage_early, stream_copy), expected,
+                "stage_early={stage_early}, stream_copy={stream_copy}");
+        }
+    }
 
     /// The dense GEMV's launch is sized to ~2 blocks per CU: check the shapes the measurement covered on gfx1201
     /// (64 CUs, 8 warps per 256-thread block).
