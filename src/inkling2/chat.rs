@@ -518,6 +518,10 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     // The images in the model's state and in the checkpoint, by hash of their source, in prompt order: a prefix is
     // reused only when the images that start in it are the same ones. `encoded` keeps the last request's encodings.
     let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
+    // Text-only checkpoints at ~25/50/75% of prompt length: when a follow-up turn edits or drops prior assistant
+    // reasoning mid-prompt (so the previous prompt is not a literal token prefix), it restores the nearest matching
+    // quarter checkpoint and re-prefills at most ~25% of the prompt instead of resetting a 50K+ prompt from 0.
+    let mut ck_marks: Vec<(Checkpoint, Vec<u64>)> = Vec::new();
     let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
     let mut req_seq = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
@@ -553,20 +557,53 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let t = std::time::Instant::now();
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         if let Some(st) = &stats { st.lock().unwrap().start_prefill(ids.len()); }
-        let (keep, logits) = crate::serve::alive_prompt(c, q, name, ids.len(), || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
-            let k = m.toks.len();
-            crate::term::reused(k);
-            (k, m.prefill_embds(&seq[k..]))
-        } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
-            let k = ck.toks.len();
-            m.restore(ck);
-            crate::term::reused(k);
-            (k, if k == ids.len() { ck_logits.clone() } else { m.prefill_embds(&seq[k..]) })
-        } else {
-            m.reset();
-            crate::term::reused(0);
-            (0, m.prefill_embds(&seq))
+        let mut pool: Vec<&Checkpoint> = Vec::with_capacity(4);
+        let mut cands: Vec<(usize, &[u32])> = Vec::with_capacity(4);
+        if let Some((ck, _)) = &turn_ckpt && !ck.toks.is_empty() && same(ck.toks.len(), &ckpt_imgs) {
+            cands.push((pool.len(), ck.toks.as_slice()));
+            pool.push(ck);
+        }
+        for (ck, imgs) in &ck_marks {
+            if !ck.toks.is_empty() && same(ck.toks.len(), imgs) {
+                cands.push((pool.len(), ck.toks.as_slice()));
+                pool.push(ck);
+            }
+        }
+        let live_toks: &[u32] = if same(m.toks.len(), &cur_imgs) { &m.toks } else { &[] };
+        let (kind, chosen_k, chosen_id) = pick_prefix_reuse(&ids, live_toks, &cands);
+        let mut new_marks: Vec<(Checkpoint, Vec<u64>)> = Vec::new();
+        let (keep, logits) = crate::serve::alive_prompt(c, q, name, ids.len(), || match kind {
+            PrefixChoice::Live => {
+                crate::term::reused(chosen_k);
+                (chosen_k, m.prefill_embds(&seq[chosen_k..]))
+            }
+            PrefixChoice::Checkpoint => {
+                m.restore(pool[chosen_id]);
+                crate::term::reused(chosen_k);
+                (chosen_k, m.prefill_embds(&seq[chosen_k..]))
+            }
+            PrefixChoice::Reset => {
+                m.reset();
+                crate::term::reused(0);
+                if !has_images && seq.len() >= 4096 {
+                    let n = seq.len();
+                    let mut cuts = vec![n / 4, n / 2, 3 * n / 4];
+                    cuts.dedup();
+                    cuts.retain(|&c| c > 0 && c < n);
+                    let mut prev = 0usize;
+                    for cut in &cuts {
+                        m.prefill_embds(&seq[prev..*cut]);
+                        new_marks.push((m.checkpoint(), hashes.clone()));
+                        prev = *cut;
+                    }
+                    let lg = m.prefill_embds(&seq[prev..]);
+                    (0, lg)
+                } else {
+                    (0, m.prefill_embds(&seq))
+                }
+            }
         });
+        if kind == PrefixChoice::Reset { ck_marks = new_marks; }
         cur_imgs = hashes;
         ckpt_imgs = cur_imgs.clone();
         turn_ckpt = Some((m.checkpoint(), logits.clone()));
@@ -647,6 +684,38 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
     smp.rng = crate::ops::seed(q.seed.or(seed));
     smp.limit = crate::grammar::Constraint::new(q, tok)?;
     Ok(smp)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PrefixChoice { Live, Checkpoint, Reset }
+
+/// Pick the most tokens of prompt `ids` that can be served from an exact saved state: the live sequence when it
+/// is a literal prefix, otherwise the longest saved checkpoint whose `.toks` is a literal prefix of `ids`.
+/// Always leaves at least one token to prefill so fresh logits are computed. Candidate list entries are `(id, ck_toks)`.
+fn pick_prefix_reuse(ids: &[u32], live: &[u32], cands: &[(usize, &[u32])]) -> (PrefixChoice, usize, usize) {
+    if !live.is_empty() && live.len() < ids.len() && ids.starts_with(live) { return (PrefixChoice::Live, live.len(), 0); }
+    let best = cands.iter().filter(|(_, t)| !t.is_empty() && t.len() < ids.len() && ids.starts_with(t)).max_by_key(|(id, t)| (t.len(), *id));
+    match best {
+        Some((id, t)) => (PrefixChoice::Checkpoint, t.len(), *id),
+        None => (PrefixChoice::Reset, 0, 0),
+    }
+}
+
+#[test]
+fn prefix_reuse_picks_live_then_matching_checkpoint() {
+    let live = vec![1, 2, 3, 4, 5, 6];
+    let ck_end = vec![1, 2, 3, 4, 5, 9];
+    let ck_tail = vec![1, 2, 3, 4];
+    let ids = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(pick_prefix_reuse(&ids, &live, &[(10, &ck_end[..]), (20, &ck_tail[..])]), (PrefixChoice::Live, 6, 0));
+    let ids2 = vec![1, 2, 3, 4, 5, 9, 77];
+    assert_eq!(pick_prefix_reuse(&ids2, &live, &[(10, &ck_end[..]), (20, &ck_tail[..])]), (PrefixChoice::Checkpoint, 6, 10));
+    let ids3 = vec![1, 2, 3, 4, 99, 88];
+    assert_eq!(pick_prefix_reuse(&ids3, &live, &[(10, &ck_end[..]), (20, &ck_tail[..])]), (PrefixChoice::Checkpoint, 4, 20));
+    assert_eq!(pick_prefix_reuse(&ck_end, &live, &[(10, &ck_end[..])]), (PrefixChoice::Reset, 0, 0));
+    // Empty live state must NOT short-circuit via starts_with(&[]) == true (it must take Reset to build checkpoints).
+    assert_eq!(pick_prefix_reuse(&ids, &[], &[]), (PrefixChoice::Reset, 0, 0));
+    assert_eq!(pick_prefix_reuse(&ids3, &[], &[(10, &ck_end[..]), (20, &ck_tail[..])]), (PrefixChoice::Checkpoint, 4, 20));
 }
 
 #[test]
