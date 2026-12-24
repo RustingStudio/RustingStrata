@@ -246,6 +246,19 @@ pub fn matmul_q8o_packed(t: &Tensor, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
     matmul_q8o_with_mode(t, inputs, true)
 }
 
+thread_local! {
+    static Q8O_SCRATCH: std::cell::RefCell<Q8OScratch> = std::cell::RefCell::new(Q8OScratch::new());
+}
+
+/// `matmul_q8o_packed` reusing a thread-local `Q8OScratch` buffer across compatible calls
+/// (falls back to a fresh buffer if already borrowed).
+pub(crate) fn matmul_q8o_packed_reuse(t: &Tensor, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
+    Q8O_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => matmul_q8o_with_scratch(t, inputs, &mut scratch, true),
+        Err(_) => matmul_q8o_packed(t, inputs),
+    })
+}
+
 /// `matmul_q8o` using caller-owned reusable scratch storage.
 pub fn matmul_q8o_with_scratch(
     t: &Tensor,

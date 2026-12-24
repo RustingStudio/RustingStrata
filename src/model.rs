@@ -235,7 +235,7 @@ impl<'a> Model<'a> {
         }
         let mut ys = if cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-            cpu_moe::matmul_q8o_packed(t, &refs)
+            cpu_moe::q8o::matmul_q8o_packed_reuse(t, &refs)
         } else if let Some(dot) = self.integer_kernel(t) {
             cpu_moe::matmul_q8k(t, xq.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
         } else {
