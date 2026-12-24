@@ -1372,14 +1372,23 @@ QTYPES(DEF_DEQUANT)
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,     \
                                                long long w2, long long y2) {                                   \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, k = blockIdx.y;                                 \
-        w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2);                                         \
-        if (ids[k] < 0) return;                                                                                 \
+        int e = ids[k];                                                                                         \
+        if (e < 0) return;                                                                                      \
+        const u8* we;                                                                                           \
+        if (stride < 0) {                                                                                       \
+            unsigned long long sb = ((const unsigned long long*)w)[e];                                          \
+            if (!sb) return;                                                                                    \
+            we = (const u8*)(sb + ((unsigned long long)stride & ~(1ULL << 63))) + blockIdx.z * w2;              \
+        } else {                                                                                                \
+            we = w + (size_t)e * (size_t)stride + blockIdx.z * w2;                                              \
+        }                                                                                                       \
+        y = (float*)((char*)y + blockIdx.z * y2);                                                               \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
-            tq_rows<T, SBB, P>(w + ids[k] * stride, x + (size_t)(k / xg) * x_stride, y + (size_t)k * rows,      \
+            tq_rows<T, SBB, P>(we, x + (size_t)(k / xg) * x_stride, y + (size_t)k * rows,                       \
                                blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw);                    \
         } else if (row < rows)                                                                                  \
-            gemv_row<T, SBB, P>(w + ids[k] * stride + row * ROWB(cols, SBB), x + (size_t)(k / xg) * x_stride,    \
+            gemv_row<T, SBB, P>(we + row * ROWB(cols, SBB), x + (size_t)(k / xg) * x_stride,                    \
                              y + (size_t)k * rows, row, cols);                                                   \
     }                                                                                                           \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs, float* y, int ys, int rows, int cols, \
@@ -1442,8 +1451,15 @@ FTYPES(DEF_FGEMV)
         extern __shared__ __align__(16) signed char sx[];                                                       \
         int k = blockIdx.y, e = ids[k];                                                                         \
         if (e < 0) return;                                                                                      \
+        const u8* we;                                                                                           \
+        if (stride < 0) {                                                                                       \
+            unsigned long long sb = ((const unsigned long long*)w)[e];                                          \
+            if (!sb) return;                                                                                    \
+            we = (const u8*)(sb + ((unsigned long long)stride & ~(1ULL << 63))) + blockIdx.z * w2;              \
+        } else {                                                                                                \
+            we = w + (size_t)e * (size_t)stride + blockIdx.z * w2;                                              \
+        }                                                                                                       \
         QS<T>::load();                                                                                          \
-        const u8* we = w + e * stride + blockIdx.z * w2;                                                        \
         y = (float*)((char*)y + blockIdx.z * y2);                                                               \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \

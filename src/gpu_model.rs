@@ -2657,6 +2657,7 @@ impl<'a> GpuModel<'a> {
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        self.ensure_expert_caches_available()?;
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
@@ -2707,6 +2708,7 @@ impl<'a> GpuModel<'a> {
     /// The forward of `step_rows` (input in `x`) through this part and the parts after it, as `pass`. Each forward
     /// is graphed by its slots and attention regimes; the last part's is left running.
     fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize]) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let nt = rows.len();
         #[cfg(feature = "cvec")]
         if self.cvec.is_some() {
@@ -2739,6 +2741,13 @@ impl<'a> GpuModel<'a> {
     /// This part and the parts after it.
     /// Layers per part: the split of the layers over the devices.
     pub fn part_layers(&self) -> Vec<usize> { self.parts().map(|p| p.layers.len()).collect() }
+    fn ensure_expert_caches_available(&self) -> anyhow::Result<()> {
+        for part in self.parts() {
+            if let Some(cache) = &part.cache { cache.ensure_available()?; }
+        }
+        Ok(())
+    }
+
     pub fn parts(&self) -> impl Iterator<Item = &GpuModel<'a>> { std::iter::successors(Some(self), |p| p.next.as_deref()) }
 
     /// `POST /v1/vram`: resize each part's expert cache so that `reserve` bytes of its device stay free, counting
@@ -3095,6 +3104,7 @@ impl<'a> GpuModel<'a> {
 
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.ensure_expert_caches_available()?;
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_room(1)?;
         self.dflash_commit_ctx()?;
@@ -3241,6 +3251,7 @@ impl<'a> GpuModel<'a> {
 
     /// Enqueue the forward of `verify` (no logits copy).
     fn verify_run(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let nt = tokens.len();
         if !(1..=self.tmax()).contains(&nt) { bail!("verify: {nt} tokens (1 to {})", self.tmax()); }
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -3994,7 +4005,11 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
+    #[cfg(test)]
+    pub(crate) fn run_test_graph(&self) -> anyhow::Result<()> { self.run(1) }
+
     fn run(&self, nt: usize) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let gq = gq_min(self.pos, nt);
         if self.forward_graph_allowed() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
@@ -4006,6 +4021,7 @@ impl<'a> GpuModel<'a> {
     /// Enqueue (or record into a graph) the forward of `nt` tokens; per-token values come from `step_buf`. `from`:
     /// resume at that layer's MoE combine (see `finish`).
     fn forward(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
@@ -4209,6 +4225,7 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn dflash_commit_ctx(&mut self) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         if self.next.is_some() {
             return self.tail_mut().dflash_commit_ctx();
         }
@@ -4436,6 +4453,7 @@ impl<'a> GpuModel<'a> {
     /// over `6` DFlash layers, verifies all `b_len` tokens `[t, d_1..]` on the target model in parallel, and
     /// preserves lossless output (`--temp 0` greedy / `--temp > 0` Leviathan residual rejection sampling).
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        self.ensure_expert_caches_available()?;
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
         // Acceptance-following draft length (the #154 controller): `STRATA_DFLASH_GATE` replaces the fixed
@@ -5127,6 +5145,7 @@ impl<'a> GpuModel<'a> {
     }
 
     fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
+        self.ensure_expert_caches_available()?;
         if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short); }
         let nt = tokens.len();
         // The head's KV grows with the slot's (#150).
@@ -5203,6 +5222,7 @@ impl<'a> GpuModel<'a> {
 
     /// Enqueue the draft head (see `mtp_run`).
     fn mtp_forward(&self, hid: u64, nt: usize, head: bool, gq: i32, resume: bool, short_on: bool) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let (c, g, h) = (&self.m.cfg, &self.gpu, self.mtp.as_ref().unwrap());
         if let Some(eg) = &h.eagle {
             let ec = &eg.cfg;
@@ -5742,7 +5762,8 @@ impl<'a> GpuModel<'a> {
                         && shared.as_ref().is_some_and(|s| !s.down.ty.float_x());
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
-                            let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
+                            let w2 = if cache.indirect() { (mu.off as i64) - (mg.off as i64) } else { wu.wrapping_sub(wg) as i64 };
+                            let pair = (w2, p("ue") as i64 - p("ge") as i64);
                             g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), Some(pair), p("hq"))?;
                         } else {
                             g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;
