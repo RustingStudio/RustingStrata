@@ -146,6 +146,44 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 #[derive(Clone, Copy)]
 struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
 
+/// The PLE gates and normalized conv input for `nt` rows at `x` with PLE input `emb`, into `a.pk`..`pn`.
+fn ple_prep(g: &dyn Backend, c: &crate::config::ModelConfig, pl: &Ple, x: u64, emb: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
+    let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
+    let hmv = |w: &GpuTensor, xs: u64, xstr: usize, y: u64, ys: usize| -> anyhow::Result<()> {
+        if a.gemm { g.gemm_dense(w, nt, xs, xstr, y, ys, 0) } else if nt == 1 { g.gemv(w, xs, y) } else { g.gemvn(w, xs, xstr, y, ys, nt) }
+    };
+    hmv(&pl.key, emb, ne, a.xn, d)?;
+    g.rms_norm_streams(a.xn, pl.norm_key.ptr, a.pk, ne, hc, nt, c.eps, 0)?;
+    g.rms_norm_streams(x, pl.norm_query.ptr, a.pq, ne, hc, nt, c.eps, 0)?;
+    hmv(&pl.value, emb, ne, a.pv, ne)?;
+    g.ple_gate(a.pk, a.pq, a.pv, a.pg, ne, hc, nt)?;
+    g.rms_norm_streams(a.pg, pl.norm_conv.ptr, a.pn, ne, hc, nt, c.eps, 0)?;
+    Ok(())
+}
+
+/// The PLE block for `nt` rows at `x`, PLE input `emb`, conv ring `ring`. `step` holds the position of row 0. `tile` > 0
+/// runs `tile` rows a slice from position `pos0`, so `a.pk`..`pv` need only `tile` rows.
+#[allow(clippy::too_many_arguments)]
+fn ple_block(g: &dyn Backend, c: &crate::config::ModelConfig, pl: &Ple, x: u64, emb: u64, ring: u64, step: u64,
+             ple_step: &Buf, pos0: i32, nt: usize, tile: usize, a: &HcAt) -> anyhow::Result<()> {
+    let (ne, d) = (c.n_embd, c.hc_n * c.n_embd);
+    if tile > 0 && tile < nt {
+        // Tiled: the PLE temporaries (`pk`..`pv`) hold `tile` rows, so the block runs `tile` rows at a time in place.
+        // The conv ring carries across slices as it does across chunks; the per-row math is unchanged.
+        for r0 in (0..nt).step_by(tile) {
+            let cnt = tile.min(nt - r0);
+            let (xs, es) = (x + 4 * (r0 * d) as u64, emb + 4 * (r0 * ne) as u64);
+            g.put(&[pos0 + r0 as i32, 0], ple_step, 0)?;
+            ple_prep(g, c, pl, xs, es, cnt, a)?;
+            g.ple_conv(xs, a.pg, a.pn, pl.conv.ptr, ring, ple_step.addr(), d, cnt)?;
+        }
+        return Ok(());
+    }
+    ple_prep(g, c, pl, x, emb, nt, a)?;
+    g.ple_conv(x, a.pg, a.pn, pl.conv.ptr, ring, step, d, nt)
+}
+
+
 enum Mixer {
     Delta {
         qkv: GpuTensor, gate: GpuTensor, beta: GpuTensor, alpha: GpuTensor, dt_bias: GpuTensor, a: GpuTensor,
@@ -174,10 +212,11 @@ const QSA_H: usize = 4;
 const QSA_RING: usize = 32 * QSA_D;
 /// Query rows per `qsa_select` launch in prefill (score rows).
 const QSA_ROWS: usize = 64;
-/// CUDA and HIP backends can select the QSA gather kernel from an eligible prompt position; a windowed slot or a
+/// CUDA, HIP and Vulkan can select the QSA gather kernel from an eligible prompt position; a windowed slot or a
 /// backend without a compatible gather implementation stays on the masked/tile path. HIP retains its existing
 /// `STRATA_QSA_GATHER` policy and default. CUDA is experimental and opt-in through `STRATA_CUDA_QSA_GATHER`; unset
-/// or zero leaves masked attention as the default. Vulkan has no gather implementation and always uses the tile path.
+/// or zero leaves masked attention as the default. Vulkan is experimental and opt-in through `STRATA_VK_QSA_GATHER`;
+/// unset or zero leaves the tile sweep as the default.
 
 struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, down: GpuTensor }
 
@@ -264,7 +303,7 @@ fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
 /// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
 #[derive(Clone)]
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool }
+struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool, cvec: bool }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 #[derive(Clone)]
@@ -765,6 +804,9 @@ fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
 struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
+             saved_cvec: bool, sys_cvec: bool,
+             #[cfg(feature = "cvec")]
+             cvec_on: bool,
              ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
 /// See `GpuModel::sys`.
@@ -809,6 +851,8 @@ pub struct GpuModel<'a> {
     slots: Buf,
     /// [position, CPU worker seq] for the current token, read by kernels so the graph can replay.
     step_buf: Buf,
+    /// One [position, 0] pair for a PLE slice of a prefill chunk (`STRATA_PLE_TILE`).
+    ple_step: Buf,
     /// [RoPE position, seq] for the current token when the RoPE position differs from the KV row (image prompts).
     rope_buf: Buf,
     /// RoPE position minus KV row for the next token (0 for text-only).
@@ -844,6 +888,12 @@ pub struct GpuModel<'a> {
     /// The owners of the saved and the stashed state.
     saved_owner: u64,
     sys_owner: u64,
+    saved_cvec: bool,
+    sys_cvec: bool,
+    #[cfg(feature = "cvec")]
+    slot_cvec: bool,
+    #[cfg(feature = "cvec")]
+    cvec: Option<crate::cvec::GpuCvec>,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
@@ -1229,7 +1279,6 @@ impl<'a> GpuModel<'a> {
             Ok(HcRead { norm: t("norm")?, down: t("down")?, up: t("up")?, inject: t("inject").ok() })
         };
         let hcn = c.hc_n.max(1);
-        if c.hc_n > 0 && !c.is_moe() { bail!("hyper-connections without MoE are not supported on the GPU"); }
         let (free0, _) = gpu.mem_info()?;
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let channels = c.ssm_d_inner + 2 * nk * dk;
@@ -1664,6 +1713,7 @@ impl<'a> GpuModel<'a> {
         let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
         let amax = gpu.zeros::<i32>(TMAX)?;
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
+        let ple_step = gpu.zeros::<i32>(2)?;
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         let pf_min = chunk.min(ctx);
@@ -1850,10 +1900,11 @@ impl<'a> GpuModel<'a> {
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
         let kv_stage = match layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
-            .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max() {
-            Some(b) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(b), gpu.alloc(b)) {
+            .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, vc, .. } => Some((kc.first()?.len(), vc.first()?.len())), _ => None })
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1))) {
+            Some((bk, bv)) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(bk), gpu.alloc(bv)) {
                 (Ok(k), Ok(v)) => Some((k, v)),
-                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", 2 * b >> 20); None }
+                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", (bk + bv) >> 20); None }
             },
             _ => None,
         };
@@ -1985,7 +2036,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2160,7 +2211,7 @@ impl<'a> GpuModel<'a> {
         if keep > from {
             self.prefill_image_range(p, embs, from, keep, between)?;
             self.save_state()?;
-            (self.saved_ids, self.saved_owner) = (keys[..keep].to_vec(), self.owner);
+            (self.saved_ids, self.saved_owner, self.saved_cvec) = (keys[..keep].to_vec(), self.owner, self.cvec_enabled());
         }
         let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), between)?;
         self.rope_offset = p.next_position - self.pos as i32;
@@ -2293,12 +2344,22 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
         std::mem::swap(&mut self.sys, &mut q.sys);
         std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
+        std::mem::swap(&mut self.saved_cvec, &mut q.saved_cvec);
+        std::mem::swap(&mut self.sys_cvec, &mut q.sys_cvec);
+        #[cfg(feature = "cvec")]
+        std::mem::swap(&mut self.slot_cvec, &mut q.cvec_on);
         std::mem::swap(&mut self.reply_kept, &mut q.reply_kept);
         std::mem::swap(&mut self.ple_prev, &mut q.ple_prev);
         std::mem::swap(&mut self.saved_ple_prev, &mut q.saved_ple_prev);
         std::mem::swap(&mut self.ple_undo, &mut q.ple_undo);
         self.seqs[self.cur] = q;
         self.cur = s;
+        #[cfg(feature = "cvec")]
+        if let Some(cv) = self.cvec.as_mut()
+            && let Err(e) = cv.set_enabled(&*self.gpu, self.slot_cvec)
+        {
+            crate::say!("warning: failed to update control vector state for slot {s}: {e:#}");
+        }
     }
 
     /// Whether slot `s` holds an image prompt (its RoPE positions are offset from its KV rows) or a sliding K/V window
@@ -2327,6 +2388,96 @@ impl<'a> GpuModel<'a> {
 
     /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
     pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
+
+    pub fn has_cvec(&self) -> bool {
+        #[cfg(feature = "cvec")]
+        { self.cvec.is_some() }
+        #[cfg(not(feature = "cvec"))]
+        { false }
+    }
+
+    pub fn slot_saved_cvec(&self, s: usize) -> bool {
+        if s == self.cur { self.saved_cvec } else { self.seqs[s].saved_cvec }
+    }
+
+    pub fn cvec_enabled(&self) -> bool {
+        #[cfg(feature = "cvec")]
+        { self.cvec.is_some() && self.slot_cvec }
+        #[cfg(not(feature = "cvec"))]
+        { false }
+    }
+
+    pub fn slot_cvec_state(&self, s: usize) -> bool {
+        #[cfg(feature = "cvec")]
+        { if s == self.cur { self.slot_cvec } else { self.seqs[s].cvec_on } }
+        #[cfg(not(feature = "cvec"))]
+        { let _ = s; false }
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_slot_cvec(&mut self, s: usize, on: bool) -> anyhow::Result<()> {
+        let mut p = Some(self);
+        while let Some(q) = p {
+            if s == q.cur {
+                q.slot_cvec = on;
+                if let Some(cv) = q.cvec.as_mut() {
+                    cv.set_enabled(&*q.gpu, on)?;
+                }
+            } else {
+                q.seqs[s].cvec_on = on;
+            }
+            p = q.next.as_deref_mut();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec(&mut self, host: &crate::cvec::CvecHost) -> anyhow::Result<()> {
+        for r in &mut self.rpc {
+            r.set_cvec(host)?;
+        }
+        let mut p = Some(self);
+        while let Some(q) = p {
+            let rows_cap = q.bt.as_ref().map_or(step_rows_max(), |b| b.rows.max(step_rows_max()));
+            q.cvec = Some(crate::cvec::GpuCvec::upload_with_rows(&*q.gpu, host, rows_cap)?);
+            q.slot_cvec = host.default_on;
+            for seq in &mut q.seqs { seq.cvec_on = host.default_on; }
+            q.gpu.graph_clear()?;
+            p = q.next.as_deref_mut();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec_enabled(&mut self, on: bool) -> anyhow::Result<()> {
+        if self.slot_cvec != on {
+            for r in &mut self.rpc {
+                r.set_cvec_enabled(on)?;
+            }
+        }
+        let mut p = Some(self);
+        while let Some(q) = p {
+            q.slot_cvec = on;
+            if let Some(cv) = q.cvec.as_mut() {
+                cv.set_enabled(&*q.gpu, on)?;
+            }
+            p = q.next.as_deref_mut();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn cvec_info(&self) -> Option<serde_json::Value> {
+        let cv = self.cvec.as_ref()?;
+        Some(serde_json::json!({
+            "loaded": true,
+            "enabled": cv.enabled,
+            "mode": if cv.mode == 0 { "project" } else { "add" },
+            "layers": [cv.first, cv.last],
+            "steered": cv.steered.iter().filter(|&&b| b).count(),
+            "summary": cv.summary,
+        }))
+    }
 
 
 
@@ -2557,6 +2708,13 @@ impl<'a> GpuModel<'a> {
     /// is graphed by its slots and attention regimes; the last part's is left running.
     fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize]) -> anyhow::Result<()> {
         let nt = rows.len();
+        #[cfg(feature = "cvec")]
+        if self.cvec.is_some() {
+            let flags: Vec<i32> = rows.iter().map(|&(s, ..)| i32::from(self.slot_cvec_state(s))).collect();
+            if self.cvec.as_mut().unwrap().set_row_flags(&*self.gpu, &flags)? {
+                self.gpu.graph_clear()?;
+            }
+        }
         let seq = self.begin_seq();
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32, seq as i32]).collect::<Vec<_>>(), &self.step_buf, 0)?;
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32 + self.rope_offset, seq as i32]).collect::<Vec<_>>(), &self.rope_buf, 0)?;
@@ -2874,11 +3032,11 @@ impl<'a> GpuModel<'a> {
         let keys = image_reuse_keys(tokens, keep, t.mtp.is_some() || t.dflash.is_some());
         // As `cache_begin`: a slot whose K/V slid starts over.
         if keys.is_empty() || self.windowed(self.cur) { return 0; }
-        let (hit, own) = (self.saved_ids.len(), self.owner);
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own)
+        let (hit, own, cv) = (self.saved_ids.len(), self.owner, self.cvec_enabled());
+        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own && self.sys_cvec == cv)
             .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
-        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && keys.starts_with(&self.saved_ids);
-        let best = self.parked.iter().filter(|p| p.owner == own && keys.starts_with(&p.ids) && self.parked_fits(p))
+        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && self.saved_cvec == cv && keys.starts_with(&self.saved_ids);
+        let best = self.parked.iter().filter(|p| p.owner == own && p.cvec == cv && keys.starts_with(&p.ids) && self.parked_fits(p))
             .map(|p| p.ids.len()).max()
             .filter(|&n| n > stashed && !(extends && n <= hit));
         if let Some(n) = best { n } else if extends { hit } else { stashed }
@@ -3155,7 +3313,7 @@ impl<'a> GpuModel<'a> {
             let mut ids = std::mem::take(&mut self.reply_base);
             ids.extend_from_slice(&fed[..fed.len() - drop]);
             crate::detail!("reply cache: kept {} tokens ({} of reply, {drop} trailing dropped)", ids.len(), fed.len() - drop);
-            (self.saved_ids, self.saved_owner) = (ids, self.owner);
+            (self.saved_ids, self.saved_owner, self.saved_cvec) = (ids, self.owner, self.cvec_enabled());
             self.reply_kept = true;
             return Ok(());
         } else { (fed, row) };
@@ -3176,7 +3334,7 @@ impl<'a> GpuModel<'a> {
         let mut ids = std::mem::take(&mut self.reply_base);
         ids.extend_from_slice(fed);
         crate::detail!("reply cache: kept {} tokens ({} of reply)", ids.len(), fed.len());
-        (self.saved_ids, self.saved_owner) = (ids, self.owner);
+        (self.saved_ids, self.saved_owner, self.saved_cvec) = (ids, self.owner, self.cvec_enabled());
         self.reply_kept = true;
         Ok(())
     }
@@ -3195,13 +3353,14 @@ impl<'a> GpuModel<'a> {
     /// `save_state` inside a reply (`row`: the hidden row of the last token fed). The state saved at the end of the
     /// history moves to the host stash first.
     fn save_reply_state(&mut self, row: usize) -> anyhow::Result<()> {
-        if self.rpc.is_empty() && !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_owner == self.owner {
-            let (ids, owner) = (self.saved_ids.clone(), self.saved_owner);
+        if self.rpc.is_empty() && !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_owner == self.owner && self.saved_cvec == self.cvec_enabled() {
+            let (ids, owner, scv) = (self.saved_ids.clone(), self.saved_owner, self.saved_cvec);
             let mut p = Some(&mut *self);
             while let Some(q) = p {
                 let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
                 q.sys = Some((data, q.saved_pos, q.saved_ple_prev, ids.clone()));
                 q.sys_owner = owner;
+                q.sys_cvec = scv;
                 p = q.next.as_deref_mut();
             }
         }
@@ -3246,12 +3405,13 @@ impl<'a> GpuModel<'a> {
             while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
             return Ok(());
         }
+        let cv = self.cvec_enabled();
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
             q.saved_ids = ids.to_vec();
             q.sys = Some((data, q.saved_pos, q.saved_ple_prev, q.saved_ids.clone()));
-            (q.saved_owner, q.sys_owner) = (q.owner, q.owner);
+            (q.saved_owner, q.sys_owner, q.saved_cvec, q.sys_cvec) = (q.owner, q.owner, cv, cv);
             p = q.next.as_deref_mut();
         }
         // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
@@ -3303,15 +3463,15 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false, cvec: self.saved_cvec }))
     }
 
     fn insert_parked(&mut self, mut pk: Parked) {
         // A system-prompt state stays when a longer conversation that starts with it is parked. Only a state of the
         // same shape is replaced or shadowed: a state parked with the draft head aside must not drop the one parked
         // with it, which a later text prompt can still use.
-        pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.owner == pk.owner && old.ids == pk.ids);
-        self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner
+        pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.owner == pk.owner && old.cvec == pk.cvec && old.ids == pk.ids);
+        self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner && old.cvec == pk.cvec
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
         let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
@@ -3324,6 +3484,7 @@ impl<'a> GpuModel<'a> {
     /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
     pub(super) fn reply_on_stash(&self) -> bool {
         self.reply_kept && self.sys.as_ref().is_some_and(|s| self.sys_owner == self.saved_owner
+            && self.sys_cvec == self.saved_cvec
             && s.3.len() < self.saved_ids.len() && self.saved_ids.starts_with(&s.3))
     }
 
@@ -3347,7 +3508,7 @@ impl<'a> GpuModel<'a> {
         if self.tail().drafts_off.is_some() { return Ok(()) }
         if !self.saved_ids.is_empty()
             && path.exists()
-            && self.parked.iter().take(2).any(|pk| pk.owner == self.saved_owner && pk.ids == self.saved_ids)
+            && self.parked.iter().take(2).any(|pk| pk.owner == self.saved_owner && pk.cvec == self.saved_cvec && pk.ids == self.saved_ids)
         {
             return Ok(());
         }
@@ -3376,6 +3537,8 @@ impl<'a> GpuModel<'a> {
         self.m.cfg.ssm_d_inner.hash(&mut h);
         self.m.cfg.ssm_d_state.hash(&mut h);
         if let Some(q) = &self.qsa { q.ring[0].len().hash(&mut h); }
+        #[cfg(feature = "cvec")]
+        if let Some(cv) = &self.cvec { cv.digest.hash(&mut h); }
         let mut p = Some(self);
         while let Some(q) = p {
             q.layers.len().hash(&mut h);
@@ -3390,7 +3553,8 @@ impl<'a> GpuModel<'a> {
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
-        self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
+        let entries: Vec<&Parked> = self.parked.iter().take(4).collect();
+        self.write_states(path, &entries)
     }
 
     /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
@@ -3404,11 +3568,15 @@ impl<'a> GpuModel<'a> {
         let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
+        let ver = if self.has_cvec() { 2u32 } else { 1u32 };
         w.write_all(b"STRATAPC")?;
-        w.write_all(&1u32.to_le_bytes())?;
+        w.write_all(&ver.to_le_bytes())?;
         w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
+            if ver >= 2 {
+                w.write_all(&[u8::from(pk.cvec)])?;
+            }
             w.write_all(&pk.owner.to_le_bytes())?;
             w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
             for &id in &pk.ids {
@@ -3489,16 +3657,24 @@ impl<'a> GpuModel<'a> {
         let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
         let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1, "unsupported prompt cache version {ver}");
+        ensure!(ver == 1 || ver == 2, "unsupported prompt cache version {ver}");
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
-        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model or --kv changed)");
+        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model, --kv, or --control-vector changed)");
         r.read_exact(&mut u4)?;
         let n_entries = u32::from_le_bytes(u4) as usize;
         let n_parts_expected = self.parts().count();
         let mut loaded = Vec::new();
         for _ in 0..n_entries {
+            let cvec = if ver >= 2 {
+                let mut b = [0u8; 1];
+                r.read_exact(&mut b)?;
+                ensure!(b[0] <= 1, "corrupt prompt cache cvec flag");
+                b[0] != 0
+            } else {
+                false
+            };
             r.read_exact(&mut u8b)?;
             let owner = u64::from_le_bytes(u8b);
             r.read_exact(&mut u4)?;
@@ -3544,7 +3720,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts, sys: false });
+            loaded.push(Parked { ids, owner, parts, sys: false, cvec });
         }
         Ok(loaded)
     }
@@ -3553,7 +3729,7 @@ impl<'a> GpuModel<'a> {
     /// state of its own: its KV rows are `pk`'s first ones. None when the saved state does not continue the stash.
     /// ponytail: a second state with its KV rows again; a stash-only record would be smaller.
     fn stash_parked(&self, pk: &Parked) -> anyhow::Result<Option<Parked>> {
-        let Some(s) = self.sys.as_ref().filter(|s| self.sys_owner == self.saved_owner && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3))
+        let Some(s) = self.sys.as_ref().filter(|s| self.sys_owner == self.saved_owner && self.sys_cvec == self.saved_cvec && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3))
             else { return Ok(None) };
         let n = s.3.len();
         let (mut parts, mut p) = (vec![], Some(self));
@@ -3563,7 +3739,7 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false }))
+        Ok(Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false, cvec: pk.cvec }))
     }
 
     /// Write slot `s`'s saved state (its cached prompt) to `path` (`serve --slot-save-path`); returns its tokens and
@@ -3600,7 +3776,7 @@ impl<'a> GpuModel<'a> {
             let mut q = Some(&mut *self);
             for c in st.parts {
                 let Some(m) = q else { break };
-                (m.sys, m.sys_owner) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner);
+                (m.sys, m.sys_owner, m.sys_cvec) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner, st.cvec);
                 q = m.next.as_deref_mut();
             }
         }
@@ -3632,7 +3808,7 @@ impl<'a> GpuModel<'a> {
             let Some(m) = q else { break };
             for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
             for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
-            (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
+            (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner, m.saved_cvec) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner, p.cvec);
             q = m.next.as_deref_mut();
         }
         self.reply_kept = false;
@@ -3645,7 +3821,7 @@ impl<'a> GpuModel<'a> {
         while let Some(q) = p {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
             for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d, b, 0)?; }
-            (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
+            (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner, q.saved_cvec) = (s.1, s.2, s.3.clone(), q.sys_owner, q.sys_cvec);
             p = q.next.as_deref_mut();
         }
         self.reply_kept = false;
@@ -3839,7 +4015,11 @@ impl<'a> GpuModel<'a> {
         let vg = self.verify_gemm(nt);
         let mut res = 0;
         // Nothing reads the stacks between layers but the next layer (no EAGLE features, no DFlash taps, no resume).
-        self.hc_defer.set(c.hc_n > 0 && from.is_none() && self.dflash.is_none() && self.mtp.as_ref().is_none_or(|h| h.eagle.is_none()));
+        let no_cvec = {
+            #[cfg(feature = "cvec")] { self.cvec.is_none() }
+            #[cfg(not(feature = "cvec"))] { true }
+        };
+        self.hc_defer.set(no_cvec && c.hc_n > 0 && from.is_none() && self.dflash.is_none() && self.mtp.as_ref().is_none_or(|h| h.eagle.is_none()));
         let flush = || -> anyhow::Result<()> {
             self.hc_defer.set(false);
             let pend = self.hc_pend.take();
@@ -3862,6 +4042,17 @@ impl<'a> GpuModel<'a> {
                 }
             }
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && cv.covers(il) {
+                if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
+                let (on_addr, on_stride) = cv.active_on(!self.rows.is_empty());
+                let (target, hc_streams) = match &l.mhc {
+                    Some((mk, _, _)) if mk & 2 == 0 => (p("mr"), c.mhc_streams),
+                    Some(_) => (x, 1),
+                    None => (x, c.hc_n.max(1)),
+                };
+                g.cvec_apply(target, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, hc_streams, nt, on_stride)?;
+            }
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -3905,12 +4096,6 @@ impl<'a> GpuModel<'a> {
         } else {
             g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)
         }
-    }
-
-    /// Per-stream RMSNorm of nt stacks (rows of hc * n_embd) at `x` with the hc * n_embd gamma `w` into `out`.
-    fn gnorm(&self, x: u64, w: u64, out: u64, nt: usize) -> anyhow::Result<()> {
-        let c = &self.m.cfg;
-        self.gpu.rms_norm_streams(x, w, out, c.n_embd, c.hc_n, nt, c.eps, 0)
     }
 
     fn hc_at(&self) -> HcAt {
@@ -3989,17 +4174,16 @@ impl<'a> GpuModel<'a> {
     }
 
     /// The PLE block (see `Model::ple`) on the stacks at `x`, PLE input in `a.emb`.
-    fn ple(&self, pl: &Ple, x: u64, step: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
-        let (c, g) = (&self.m.cfg, &self.gpu);
-        let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
-        self.hmv(a, &pl.key, a.emb, ne, a.xn, d, nt)?;
-        self.gnorm(a.xn, pl.norm_key.ptr, a.pk, nt)?;
-        self.gnorm(x, pl.norm_query.ptr, a.pq, nt)?;
-        self.hmv(a, &pl.value, a.emb, ne, a.pv, ne, nt)?;
-        g.ple_gate(a.pk, a.pq, a.pv, a.pg, ne, hc, nt)?;
-        self.gnorm(a.pg, pl.norm_conv.ptr, a.pn, nt)?;
+    /// `tile`: rows a PLE slice (`STRATA_PLE_TILE`, 0: the whole chunk, the untiled layout).
+    fn ple(&self, pl: &Ple, x: u64, step: u64, nt: usize, a: &HcAt, tile: usize) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let g = self.gpu.as_ref();
         let ring = self.ple_ring.as_ref().unwrap();
-        if self.rows.is_empty() { return g.ple_conv(x, a.pg, a.pn, pl.conv.ptr, ring[self.cur].0.addr(), step, d, nt); }
+        if self.rows.is_empty() {
+            return ple_block(g, c, pl, x, a.emb, ring[self.cur].0.addr(), step, &self.ple_step, if tile > 0 { self.kv_row(self.pos) as i32 } else { 0 }, nt, tile, a);
+        }
+        ple_prep(g, c, pl, x, a.emb, nt, a)?;
+        let d = c.hc_n * c.n_embd;
         // `step_rows`: each row convolves over its own slot's ring.
         for (r, &(sl, _)) in self.rows.iter().enumerate() {
             let o = (4 * r * d) as u64;
@@ -5178,7 +5362,7 @@ impl<'a> GpuModel<'a> {
                 g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?;
             }
             let pre = pre.filter(|_| l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
-            if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; }
+            if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha, 0)?; }
             if let Some((mk, mhc_a, _)) = &l.mhc {
                 let s = c.mhc_streams;
                 let d = s * ne;
@@ -5467,6 +5651,10 @@ impl<'a> GpuModel<'a> {
                         if mk & 2 != 0 {
                             g.dtod(&self.bufs["ye"], 0, &self.x, 0, 4 * nt * ne)?;
                         }
+                        return Ok(0);
+                    }
+                    if l.hc.is_some() {
+                        g.hc_write(x, p("ye"), p("inj"), ne, c.hc_n, nt, false)?;
                         return Ok(0);
                     }
                     return Ok(p("ye"));
@@ -5822,8 +6010,82 @@ mod tests {
         adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
+    use crate::backend::GpuTensor;
     use crate::gguf::Gguf;
     use crate::model::Model;
+    use crate::quant::GgmlType;
+
+    /// PLE tiled in slices (`STRATA_PLE_TILE`) gives the bits of the untiled block on the same input, and the conv
+    /// ring state carries across the slice boundary.
+    #[test]
+    fn ple_tiled_matches_untiled_bits() {
+        let dir = std::env::temp_dir().join(format!("strata_ple_tile_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let gg = Gguf::open(&path).unwrap();
+        let mut m = Model::load(&gg).unwrap();
+        m.cfg.hc_n = 4;
+        m.cfg.hc_rank = 16;
+        let c = &m.cfg;
+        let (ne, hc) = (c.n_embd, c.hc_n);
+        let d = hc * ne;
+        let devs: Vec<Box<dyn crate::backend::Backend>> =
+            [crate::hip::Gpu::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>),
+             crate::cuda::Gpu::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>),
+             crate::vulkan::Vk::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>)].into_iter().flatten().collect();
+        if devs.is_empty() { eprintln!("SKIP: no GPU backend"); return; }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let vals = |n: usize, seed: f32| -> Vec<f32> { (0..n).map(|i| (((i as f32 * 0.7548777 + seed).fract()) - 0.5) * 2.0).collect() };
+        for gpu in devs {
+            let g = gpu.as_ref();
+            let mk = |ty: GgmlType, rows: usize, cols: usize, v: Vec<f32>| -> GpuTensor {
+                let b = g.zeros::<f32>(v.len()).unwrap();
+                g.put(&v, &b, 0).unwrap();
+                GpuTensor::new(ty, rows, cols, b)
+            };
+            let pl = super::Ple {
+                key: mk(GgmlType::F32, d, ne, vals(d * ne, 0.1)),
+                value: mk(GgmlType::F32, ne, ne, vals(ne * ne, 0.2)),
+                norm_key: mk(GgmlType::F32, d, 1, vals(d, 0.3).into_iter().map(|v| v + 1.0).collect()),
+                norm_query: mk(GgmlType::F32, d, 1, vals(d, 0.4).into_iter().map(|v| v + 1.0).collect()),
+                norm_conv: mk(GgmlType::F32, d, 1, vals(d, 0.5).into_iter().map(|v| v + 1.0).collect()),
+                conv: mk(GgmlType::F32, d, 4, vals(d * 4, 0.6)),
+            };
+            let nt = 2048;
+            let x0 = vals(nt * d, 0.7);
+            let e0 = vals(nt * ne, 0.8);
+            let run = |tile: usize| -> (Vec<f32>, Vec<f32>) {
+                let xb = g.zeros::<f32>(nt * d).unwrap();
+                let eb = g.zeros::<f32>(nt * ne).unwrap();
+                g.put(&x0, &xb, 0).unwrap();
+                g.put(&e0, &eb, 0).unwrap();
+                let ring = g.zeros::<f32>(16 * d).unwrap();
+                let ple_step = g.zeros::<i32>(2).unwrap();
+                let pt = if tile == 0 { nt } else { tile.min(nt).max(1) };
+                let mut off = 0usize;
+                let mut take = |n: usize| { let o = off; off += n; o };
+                let (xn, lo, hg, h, pk, pq, pg, pn, pv) = (take(d * nt), take(m.cfg.hc_rank * nt), take(d * nt), take(d * nt),
+                    take(d * pt), take(d * pt), take(d * pt), take(d * pt), take(ne * pt));
+                let slab = g.zeros::<f32>(off).unwrap();
+                let sb = slab.addr();
+                let a = super::HcAt { xn: sb + 4 * xn as u64, xnq: 0, lo: sb + 4 * lo as u64, hg: sb + 4 * hg as u64, inj: 0,
+                    h: sb + 4 * h as u64, hq: 0, emb: eb.addr(), pk: sb + 4 * pk as u64, pq: sb + 4 * pq as u64,
+                    pg: sb + 4 * pg as u64, pn: sb + 4 * pn as u64, pv: sb + 4 * pv as u64, gemm: true };
+                g.put(&[0i32, 0], &ple_step, 0).unwrap();
+                super::ple_block(g, c, &pl, xb.addr(), eb.addr(), ring.addr(), ple_step.addr(), &ple_step, 0, nt, tile, &a).unwrap();
+                (g.get::<f32>(&xb, 0, nt * d).unwrap(), g.get::<f32>(&ring, 0, 16 * d).unwrap())
+            };
+            let (xw, rw) = run(0);
+            for tile in [1024usize, 333, 1] {
+                let (xt, rt) = run(tile);
+                assert!(bits(&xw) == bits(&xt), "PLE tiled in {tile} rows differs from the untiled block");
+                assert!(bits(&rw) == bits(&rt), "PLE ring after tiling in {tile} rows differs");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn dflash_shortens_after_misses_and_recovers_within_cap() {
@@ -5847,7 +6109,7 @@ mod tests {
     #[test]
     fn parked_shape_is_the_buffers_not_the_token_count() {
         // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
-        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false,
+        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false, cvec: false,
             parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
                 kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
         let base = parked(10, &[4], &[80]);

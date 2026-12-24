@@ -183,6 +183,11 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
         anyhow::ensure!(!ids.is_empty(), "cannot encode prompt");
         anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
         let t = std::time::Instant::now();
+        #[cfg(feature = "cvec")]
+        if m.has_cvec() {
+            let want = q.cvec.unwrap_or_else(crate::cvec::active_enabled);
+            if m.cvec_kv_on() != want { m.reset(); m.set_cvec_enabled(want); }
+        }
         let keep = if images.is_empty() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let mut logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], &features) })?;

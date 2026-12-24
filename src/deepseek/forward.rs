@@ -109,6 +109,12 @@ pub struct DsModel<'a> {
     cpu_share: std::cell::Cell<f32>,
     host: host::Workspace,
     prefill_chain_enabled: bool,
+    #[cfg(feature = "cvec")]
+    cvec: Option<crate::cvec::CvecHost>,
+    #[cfg(feature = "cvec")]
+    cvec_on: bool,
+    #[cfg(feature = "cvec")]
+    cvec_kv_on: bool,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -167,10 +173,17 @@ impl<'a> DsModel<'a> {
             .map(|_| Box::new(Gkv { rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
         let mut m = DsModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
-            engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
+            engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(),
             cpu_share: std::cell::Cell::new(0.5), gkv, card, host: Default::default(),
             prefill_chain_enabled: on && host::enabled("STRATA_DS_PREFILL_CHAIN")
                 && super::mat::dev::get().is_some_and(|g| g.lock().unwrap().chain_enabled()),
+            #[cfg(feature = "cvec")]
+            cvec: crate::cvec::load_for_own(n, cfg.n_embd, "deepseek41")?,
+            #[cfg(feature = "cvec")]
+            cvec_on: crate::cvec::active_enabled(),
+            #[cfg(feature = "cvec")]
+            cvec_kv_on: crate::cvec::active_enabled(),
+            cfg,
         };
         let groups: Vec<_> = m.layers.iter().map(|l| {
             let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
@@ -179,6 +192,25 @@ impl<'a> DsModel<'a> {
         super::mat::plan_deepseek(&groups);
         m.gkv_build();
         Ok(m)
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec(&mut self, host: crate::cvec::CvecHost) {
+        self.cvec_on = host.default_on;
+        self.cvec_kv_on = host.default_on;
+        self.cvec = Some(host);
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn has_cvec(&self) -> bool { self.cvec.is_some() }
+
+    #[cfg(feature = "cvec")]
+    pub fn cvec_kv_on(&self) -> bool { self.cvec_kv_on }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec_enabled(&mut self, on: bool) {
+        self.cvec_on = on;
+        self.cvec_kv_on = on;
     }
 
     /// (Re)build the GPU key rows from the caches, leaving out raw rows outside every window; all go up again.
@@ -934,6 +966,12 @@ impl<'a> DsModel<'a> {
                 hc_post(ff, x, f, &mut x2);
                 *x = x2;
                 *p = f.pre;
+            }
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                for x in xs.iter_mut() {
+                    crate::cvec::apply_cpu(x, cv, il, 4, 1, true);
+                }
             }
             prof(5, th);
             if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }

@@ -31,9 +31,12 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
+    ("attn_prefill_gather", include_bytes!("spv/attn_prefill_gather.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
     ("conv_seq", include_bytes!("spv/conv_seq.spv")),
     ("conv_state", include_bytes!("spv/conv_state.spv")),
+    #[cfg(feature = "cvec")]
+    ("cvec_apply", include_bytes!("spv/cvec_apply.spv")),
     ("deltanet", include_bytes!("spv/deltanet.spv")),
     ("dequant", include_bytes!("spv/dequant.spv")),
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
@@ -354,6 +357,8 @@ struct State {
     twait: u64,
     /// `tval` after the last `beside`: the compute submit after the next `beside` waits for it.
     tlag: u64,
+    /// `tval` after the last `copy_beside` / `copy_independent`: `copy_join` folds it into `twait`.
+    cwait: u64,
     pipes: HashMap<(&'static str, Vec<u32>), vk::Pipeline>,
     fence: vk::Fence,
     staging: (vk::Buffer, vk::DeviceMemory),
@@ -668,7 +673,7 @@ impl Vk {
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
-            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0,
+            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
@@ -952,6 +957,7 @@ impl Inner {
                 }
                 st.tring.clear();
                 st.cstaged = false;
+                st.cwait = 0;
             }
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
                 let mut t = vec![0u64; 2 * names.len()];
@@ -999,16 +1005,18 @@ impl Inner {
         let (Some(c), Some(q)) = (st.tcur.take(), self.tq) else { return Ok(()) };
         unsafe { self.dev.end_command_buffer(c) }?;
         st.tused.push(c);
-        st.tval += 1;
-        let (a, b, v) = (st.tstart, st.staged, st.tval);
-        st.tring.push_back((a, b, v));
+        let (a, b) = (st.tstart, st.staged);
         st.tbytes = 0;
-        let (wv, sv, ws, ss, wst) = ([st.bwait], [st.tval], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
-        let cs = [c];
-        let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }?;
+        submit_signal(&mut st.tval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([st.bwait], [signal], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
+            let nw = (st.bwait > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..nw]).signal_semaphore_values(&sv);
+            let cs = [c];
+            let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws[..nw]).wait_dst_stage_mask(&wst[..nw])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }
+        })?;
+        st.tring.push_back((a, b, st.tval));
         st.busy = true;
         Ok(())
     }
@@ -1333,6 +1341,12 @@ impl Vk {
     }
 }
 
+/// Vulkan's QSA gather threshold: `STRATA_VK_QSA_GATHER=N` must be set to a positive position (opt-in; unset, zero
+/// or an invalid value keeps the tile sweep), and the K/V cache must be one the gather reads.
+fn vk_qsa_gather_min(value: Option<&str>, has: bool) -> Option<usize> {
+    has.then(|| value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)).flatten()
+}
+
 /// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
 fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
 
@@ -1418,7 +1432,7 @@ impl Backend for Vk {
         if st.step_pos.is_some_and(|(a, _)| dst.addr() + off as u64 == a) { st.step_pos = None; }
         // A small copy goes inline into the open command buffer, with no staging round trip and no wait: the next
         // submit (a graph replay or a flush) carries it.
-        if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() {
+        if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() && !st.beside {
             let (b, o) = st.find(dst.addr() + off as u64, src.len())?;
             if o % 4 == 0 {
                 let cb = self.0.open_cb(&mut st)?;
@@ -1596,7 +1610,7 @@ impl Backend for Vk {
         self.0.tsubmit(&mut st)?;
         self.0.submit(&mut st, None, false)?;
         let tv = st.tval;
-        st.twait = std::mem::replace(&mut st.tlag, tv);
+        st.twait = st.twait.max(std::mem::replace(&mut st.tlag, tv));
         r
     }
     fn kick(&self) -> anyhow::Result<()> {
@@ -1622,8 +1636,65 @@ impl Backend for Vk {
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }
         let mut st = self.0.st();
-        st.twait = st.tval;
+        st.twait = st.twait.max(st.tval);
         st.tlag = 0;
+        Ok(())
+    }
+    fn copy_beside_overlaps(&self) -> bool { self.0.tq.is_some() && std::env::var_os("STRATA_VK_NO_COPY_BESIDE").is_none() }
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return f(); }
+        let (prev, prev_tval) = {
+            let mut st = self.0.st();
+            ensure!(st.rec.is_none() && !st.batch, "copy_beside inside a graph or batch");
+            self.0.submit(&mut st, None, false)?;
+            st.bwait = st.cval;
+            (std::mem::replace(&mut st.beside, true), st.tval)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
+        }
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        if st.tval > prev_tval {
+            st.cwait = st.cwait.max(st.tval);
+        }
+        r
+    }
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return f(); }
+        let (prev, prev_tval) = {
+            let mut st = self.0.st();
+            ensure!(st.rec.is_none() && !st.batch, "copy_independent inside a graph or batch");
+            st.bwait = 0;
+            (std::mem::replace(&mut st.beside, true), st.tval)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
+        }
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        if st.tval > prev_tval {
+            st.cwait = st.cwait.max(st.tval);
+        }
+        r
+    }
+    fn copy_join(&self) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return Ok(()); }
+        let mut st = self.0.st();
+        if st.cwait > 0 {
+            st.twait = st.twait.max(st.cwait);
+            st.cwait = 0;
+        }
         Ok(())
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -1827,7 +1898,14 @@ impl Backend for Vk {
     }
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
-        self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &step, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &(lo as u32), &(hi as u32)])
+        self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &step, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &(lo as u32), &(hi as u32), &0u32, &0u32, &0u32, &0u32, &0u32])
+    }
+    fn rope_interleaved(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        let [t, y, z, _] = sections.map(|n| n as u32);
+        let period = sections.iter().sum::<usize>() as u32;
+        let mask = inc.iter().enumerate().fold(0u32, |m, (i, &v)| m | ((v as u32) << i));
+        let ts = (base as f64).powf(-2.0 / n_rot as f64);
+        self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &pos, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &0u32, &((n_rot / 2) as u32), &t, &y, &z, &period, &mask])
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
@@ -2123,6 +2201,25 @@ impl Backend for Vk {
         }
         Ok(())
     }
+    /// attn_prefill_gather.comp: one workgroup per (token, KV head), flat in depth (about idx_top_k cells a token),
+    /// so a chunk is one dispatch; the sweep's query slicing against amdgpu's job timeout is not needed.
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        ensure!(crate::cuda::attn_prefill_gather_reads_kv(self.0.kv_k_mode, self.0.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
+                "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        if t == 0 { return Ok(()); }
+        self.run("attn_prefill_gather", &[0, (nh / nkv) as u32], [t, nkv, 1],
+                 &[&q, &kc, &vc, &qg, &out, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale])
+    }
+    /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
+    fn has_qsa_gather(&self) -> bool { crate::cuda::attn_prefill_gather_reads_kv(self.0.kv_k_mode, self.0.kv_v_mode) }
+    /// Vulkan's QSA gather is opt-in: `STRATA_VK_QSA_GATHER=N` with N > 0 is the prompt-position threshold; unset or
+    /// `0` keeps the tile sweep.
+    fn qsa_gather_min(&self, _idx_top_k: usize) -> Option<usize> {
+        let value = std::env::var("STRATA_VK_QSA_GATHER").ok();
+        vk_qsa_gather_min(value.as_deref(), self.has_qsa_gather())
+    }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
         self.run("moe_combine_seq", &[], [(t * n).div_ceil(256), 1, 1], &[&x, &ye, &wts, &inv, &sh, &sg, &(k as u32), &(n as u32), &(t as u32)])
     }
@@ -2146,6 +2243,10 @@ impl Backend for Vk {
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
+    }
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, r: u64, dir: u64, s: u64, on: u64, mode: i32, layer: i32, n: usize, hc: usize, nt: usize, on_stride: i32) -> anyhow::Result<()> {
+        self.run("cvec_apply", &[], [hc, nt, 1], &[&r, &dir, &s, &on, &(mode as u32), &(layer as u32), &(n as u32), &(hc as u32), &(on_stride as u32)])
     }
     fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("ple_gate", &[], [hc, nt, 1], &[&key, &query, &value, &gated, &(n as u32)])
@@ -2282,6 +2383,240 @@ fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Vulkan's QSA gather is opt-in: unset, zero and invalid values keep the tile sweep, a positive threshold turns
+    /// it on, and an unsupported K/V layout keeps it off.
+    #[test]
+    fn vk_qsa_gather_requires_a_positive_explicit_threshold() {
+        assert_eq!(super::vk_qsa_gather_min(None, true), None);
+        assert_eq!(super::vk_qsa_gather_min(Some("0"), true), None);
+        assert_eq!(super::vk_qsa_gather_min(Some("no"), true), None);
+        assert_eq!(super::vk_qsa_gather_min(Some(" 8192 "), true), Some(8192));
+        assert_eq!(super::vk_qsa_gather_min(Some("8192"), false), None);
+    }
+
+    /// `attn_prefill_gather` on the device against an fp32 CPU reference built from the same cache words (as the HIP
+    /// test `attn_prefill_gather_matches`): f16, q8, q4 and q2 K/V rows (`ldkv`/`ldkv4`: the block's f16 scale, the
+    /// product rounded once to f16), fp32 dots over ascending dims and cells, softmax, gate. Runs once per K/V layout
+    /// in a child process (the layout is fixed when the device opens): f16, q8, q4, q2 and mixed q4/q2. Cell lists
+    /// with gaps, dense rows (count -1), a later chunk (steps 40, 3000) and the query groups 1, 2, 8 (Qwen4), 12 and
+    /// 16 (three and two score scatters a chunk).
+    #[test]
+    fn attn_prefill_gather_matches() {
+        if std::env::var_os("VK_GATHER_KV").is_none() {
+            if Vk::new(0).is_err() { eprintln!("skipping: no Vulkan device"); return }
+            for (k, v) in [("f16", "f16"), ("q8", "q8"), ("q4", "q4"), ("q2", "q2"), ("q4", "q2")] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "vulkan::tests::attn_prefill_gather_matches", "--nocapture", "--test-threads=1"])
+                    .env("VK_GATHER_KV", format!("{k}-{v}")).env("STRATA_KV_K", k).env("STRATA_KV_V", v)
+                    .env_remove("STRATA_KV").env_remove("STRATA_KV_Q8").env_remove("STRATA_QSA_GATHER")
+                    .output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                eprintln!("--- {k}/{v} ---\n{err}");
+                assert!(out.status.success() && err.contains("gather vs the fp32 reference"), "gather with {k}/{v} K/V failed");
+            }
+            return;
+        }
+        let Ok(vk) = Vk::new(0) else { eprintln!("skipping: no Vulkan device"); return };
+        let (km, vm) = (vk.0.kv_k_mode, vk.0.kv_v_mode);
+        assert!(km <= 3 && vm <= 3, "the gather test needs f16/q8/q4/q2 K/V, got {km}/{vm}");
+        for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (16, 2, 40, true), (8, 4, 40, true), (32, 2, 40, true), (16, 2, 3000, true)] {
+            gather_case(&vk, km, vm, nh, nkv, step0, gated);
+        }
+    }
+
+    fn put_byte(buf: &mut [u16], at: usize, v: u8) {
+        let sh = (at & 1) * 8;
+        buf[at / 2] = (buf[at / 2] & !(0xff << sh)) | ((v as u16) << sh);
+    }
+
+    fn get_byte(buf: &[u16], at: usize) -> u8 { ((buf[at / 2] >> ((at & 1) * 8)) & 0xff) as u8 }
+
+    /// Dequantized cache value `off` of row `row` at head width `hd` in K/V mode `m` (0 f16, 1 q8, 2 q4, 3 q2), as
+    /// `ldkv`/`ldkv4` in common.glsl.
+    fn kv_val(buf: &[u16], row: usize, hd: usize, off: usize, m: u32) -> f32 {
+        let rw = crate::cuda::kv_mode_words(m, hd, hd);
+        let rb = row * rw * 2;
+        let h16 = |i: usize| half::f16::from_bits(buf[i]).to_f32();
+        match m {
+            0 => h16(row * rw + off),
+            1 => {
+                let sc = h16(row * rw + hd / 2 + off / 32);
+                let qv = get_byte(buf, rb + off) as i8 as f32;
+                half::f16::from_f32(qv * sc).to_f32()
+            }
+            2 => {
+                let b = get_byte(buf, rb + off / 2);
+                let q = (if off & 1 == 0 { b & 15 } else { b >> 4 }) as i32 - 8;
+                let d = h16(row * rw + hd / 4 + off / 32);
+                half::f16::from_f32(q as f32 * d).to_f32()
+            }
+            3 => {
+                let b = get_byte(buf, rb + off / 4);
+                let q = (b >> (2 * (off & 3))) & 3;
+                let d = h16(row * rw + hd / 8 + off / 32);
+                let mn = h16(row * rw + hd / 8 + hd / 32 + off / 32);
+                half::f16::from_f32((q as f32).mul_add(d, mn)).to_f32()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn fill_cache(dst: &mut [u16], rows: usize, hd: usize, m: u32, rnd: &mut impl FnMut() -> f32) {
+        let rw = crate::cuda::kv_mode_words(m, hd, hd);
+        let h16 = |f: f32| half::f16::from_f32(f).to_bits();
+        for r in 0..rows {
+            let rb = r * rw * 2;
+            match m {
+                0 => for d in 0..hd { dst[r * rw + d] = h16(rnd() * 0.1); },
+                1 => for b in 0..hd / 32 {
+                    dst[r * rw + hd / 2 + b] = h16((rnd().abs() + 0.05) * 0.01);
+                    for d in 0..32 { put_byte(dst, rb + 32 * b + d, (rnd() * 25.0) as i8 as u8); }
+                },
+                2 => {
+                    for b in 0..hd / 32 { dst[r * rw + hd / 4 + b] = h16((rnd().abs() + 0.05) * 0.02); }
+                    for j in 0..hd / 2 { put_byte(dst, rb + j, ((rnd() + 0.5) * 255.0) as u8); }
+                }
+                3 => {
+                    for b in 0..hd / 32 {
+                        dst[r * rw + hd / 8 + b] = h16((rnd().abs() + 0.05) * 0.05);
+                        dst[r * rw + hd / 8 + hd / 32 + b] = h16(rnd() * 0.05);
+                    }
+                    for j in 0..hd / 4 { put_byte(dst, rb + j, ((rnd() + 0.5) * 255.0) as u8); }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn gather_case(g: &dyn Backend, km: u32, vm: u32, nh: usize, nkv: usize, step0: usize, gated: bool) {
+        let (hd, t) = (256usize, 64usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 7u32 + (nh * 131 + step0) as u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+        let qg: Vec<f32> = if gated { (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect() } else { vec![] };
+        let rows = (step0 + t) * nkv;
+        let mut kc = vec![0u16; rows * crate::cuda::kv_mode_words(km, hd, hd)];
+        let mut vc = vec![0u16; rows * crate::cuda::kv_mode_words(vm, hd, hd)];
+        fill_cache(&mut kc, rows, hd, km, &mut rnd);
+        fill_cache(&mut vc, rows, hd, vm, &mut rnd);
+        // Whole 4-cell blocks, ascending, up to sst's 2052 cells; every 16th row dense (qsa_select's count -1).
+        let sst = 1 + 2052 + 4;
+        let mut sel = vec![0i32; t * sst];
+        for r in 0..t {
+            let p = (step0 + r) as i32;
+            if r % 16 == 15 { sel[r * sst] = -1; continue; }
+            let cells: Vec<i32> = (0..=p / 4).filter(|&b| b == 0 || b % 5 != 0)
+                .flat_map(|b| [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]).filter(|&c| c <= p).take(2052).collect();
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+        }
+        let mut cpu = vec![0f32; q.len()];
+        for r in 0..t {
+            let dense = sel[r * sst] < 0;
+            let n = if dense { step0 + r + 1 } else { sel[r * sst] as usize };
+            let own: Vec<i32> = (0..=(step0 + r) as i32).collect();
+            let cells: &[i32] = if dense { &own } else { &sel[r * sst + 1..r * sst + 1 + n] };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let qrow = &q[r * nh * hd + h * hd..r * nh * hd + (h + 1) * hd];
+                let sc: Vec<f32> = cells.iter().map(|&c| (0..hd).map(|d| qrow[d] * kv_val(&kc, c as usize * nkv + kh, hd, d, km)).sum::<f32>() * scale).collect();
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let den: f32 = e.iter().sum();
+                for d in 0..hd {
+                    let a: f32 = cells.iter().enumerate().map(|(j, &c)| e[j] * kv_val(&vc, c as usize * nkv + kh, hd, d, vm)).sum();
+                    let gate = if gated { 1.0 / (1.0 + (-qg[r * nh * 2 * hd + h * 2 * hd + hd + d]).exp()) } else { 1.0 };
+                    cpu[r * nh * hd + h * hd + d] = a / den * gate;
+                }
+            }
+        }
+        let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+        let (go, gsel, gs) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * sel.len()).unwrap(), g.alloc(4).unwrap());
+        let gg = g.alloc(4 * qg.len().max(1)).unwrap();
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[step0 as i32], &gs, 0).unwrap();
+        if gated { g.put(&qg, &gg, 0).unwrap(); }
+        let qga = if gated { gg.addr() } else { 0 };
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), qga, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+        let wg = gather.iter().zip(&cpu).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let mag = cpu.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        eprintln!("G {} step {step0} gate {gated} K/V {km}/{vm}: gather vs the fp32 reference: max |diff| {wg:e} (max |out| {mag:e})", nh / nkv);
+        assert!(mag > 1e-3 && wg < 1e-4, "G {} step {step0} gate {gated} K/V {km}/{vm}: gather vs the fp32 reference: max |diff| = {wg}", nh / nkv);
+    }
+
+    /// `attn_prefill_gather` against the masked tile sweep (`attn_prefill_m`) on the same Q/K/V and the same selected
+    /// cells, compared on the attention output itself (before the output projection and the following layers). One
+    /// block selection per row feeds both the sweep's block mask and the gather's cell list, with selected 4-cell
+    /// blocks on both sides of a 32-key tile boundary (blocks 7 and 8 around key 32) and of a 128-key mask word
+    /// boundary (blocks 31 and 32 around key 128); 128 queries starting at 96 cross the 64-query tile boundary.
+    /// Gather reduces in fp32 while the sweep rounds q and the softmax weights to f16, so the two agree only to that
+    /// rounding.
+    #[test]
+    fn attn_prefill_gather_matches_sweep_across_tile_boundary() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("skipping: no Vulkan device"); return };
+        let g: &dyn Backend = &vk;
+        let (km, vm) = (vk.0.kv_k_mode, vk.0.kv_v_mode);
+        assert!(km <= 3 && vm <= 3, "the gather test needs f16/q8/q4/q2 K/V, got {km}/{vm}");
+        let (hd, nh, nkv, step0, t) = (256usize, 24usize, 2usize, 96usize, 128usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 0x5eedu32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| 4.0 * rnd()).collect();
+        let qg: Vec<f32> = (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect();
+        let rows = (step0 + t) * nkv;
+        let mut kc = vec![0u16; rows * crate::cuda::kv_mode_words(km, hd, hd)];
+        let mut vc = vec![0u16; rows * crate::cuda::kv_mode_words(vm, hd, hd)];
+        fill_cache(&mut kc, rows, hd, km, &mut rnd);
+        fill_cache(&mut vc, rows, hd, vm, &mut rnd);
+        let (sst, mw) = (1 + 2052 + 4, (step0 + t).div_ceil(128) + 1);
+        let mrows = t.next_multiple_of(64);
+        let mut sel = vec![0i32; t * sst];
+        let mut mask = vec![0u32; mrows * mw];
+        let (mut cross32, mut cross128) = (0usize, 0usize);
+        for r in 0..t {
+            let p = step0 + r;
+            let blocks: Vec<usize> = (0..=p / 4)
+                .filter(|&b| 4 * b + 3 <= p && (b == 0 || b % 3 == 0 || matches!(b, 7 | 8 | 15 | 16 | 31 | 32))).collect();
+            if blocks.iter().any(|&b| 4 * b + 3 < 32) && blocks.iter().any(|&b| 4 * b >= 32) { cross32 += 1; }
+            if blocks.iter().any(|&b| 4 * b + 3 < 128) && blocks.iter().any(|&b| 4 * b >= 128) { cross128 += 1; }
+            let cells: Vec<i32> = blocks.iter().flat_map(|&b| [4 * b as i32, 4 * b as i32 + 1, 4 * b as i32 + 2, 4 * b as i32 + 3]).collect();
+            assert!(!cells.is_empty() && cells.len() < sst);
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+            for &b in &blocks { mask[r * mw + (b >> 5)] |= 1u32 << (b & 31); }
+        }
+        assert!(cross32 > 0 && cross128 > 0, "no row selects cells on both sides of the 32-key and 128-key boundaries");
+        let (gq, gk, gv, gg) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap(), g.alloc(4 * qg.len()).unwrap());
+        let (gm, gsel, gs) = (g.alloc(4 * mask.len()).unwrap(), g.alloc(4 * sel.len()).unwrap(), g.alloc(4).unwrap());
+        let (gom, gog) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&qg, &gg, 0).unwrap();
+        g.put(&mask, &gm, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[step0 as i32], &gs, 0).unwrap();
+        g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), gg.addr(), gom.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+        g.sync().unwrap();
+        let sweep: Vec<f32> = g.get(&gom, 0, q.len()).unwrap();
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), gg.addr(), gog.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&gog, 0, q.len()).unwrap();
+        assert!(sweep.iter().all(|v| v.is_finite()), "sweep output contains non-finite values");
+        assert!(gather.iter().all(|v| v.is_finite()), "gather output contains non-finite values");
+        let diff = gather.iter().zip(&sweep).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let mag = gather.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        eprintln!("gather vs sweep across the 32/128-key and 64-query tile boundaries: max |diff| {diff:e} (max |out| {mag:e})");
+        assert!(mag > 1e-3, "attention output is too small to compare: max |out| {mag:e}");
+        assert!(diff <= 5e-3 * mag.max(1e-3), "gather vs sweep across tile boundaries: max |diff| {diff:e} of max |out| {mag:e}");
+    }
 
     #[test]
     fn fixed_subgroup_without_size_requests() {
@@ -2485,13 +2820,17 @@ fn host_readback_requires_pending_work_outside_recording() {
 #[ignore = "requires Vulkan hardware"]
 fn host_readback_waits_only_for_the_requested_submission() -> anyhow::Result<()> {
     let gpu = Vk::new(0)?;
-    assert!(!gpu.copy_beside_overlaps());
     gpu.sync()?;
     assert!(gpu.kick_signal().is_err());
     gpu.batch(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
     gpu.graph(42, &mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
     if gpu.beside_overlaps() {
         gpu.beside(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    }
+    if gpu.copy_beside_overlaps() {
+        gpu.copy_beside(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+        gpu.copy_independent(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+        gpu.copy_join()?;
     }
     let (a, pa) = gpu.host_mailbox(64)?;
     let (b, pb) = gpu.host_mailbox(64)?;
@@ -2521,4 +2860,73 @@ fn host_readback_waits_only_for_the_requested_submission() -> anyhow::Result<()>
     wait(second)?;
     for i in 0..64 { assert_eq!(unsafe { pb.cast::<f32>().add(i).read_volatile() }, 1.0); }
     Ok(())
+}
+
+#[test]
+fn vulkan_copy_beside_and_independent_round_trip() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let overlaps = vk.copy_beside_overlaps();
+    eprintln!("vulkan_copy_beside_and_independent_round_trip: copy_beside_overlaps={overlaps} tq={}", vk.0.tq.is_some());
+    let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+    let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+        let mut out = vec![0f32; n];
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+        vk.dtoh(b, 0, dst).unwrap();
+        out
+    };
+    // Small (<= 64 KB, would otherwise inline via cmd_update_buffer) and large (> 64 KB, staged).
+    let n_small = 1024usize;
+    let n_large = 32768usize;
+    let small_src: Vec<f32> = (0..n_small).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let large_src: Vec<f32> = (0..n_large).map(|i| ((i % 97) as f32) * 0.5 - 10.0).collect();
+    let ones_s = vec![2.0f32; n_small];
+    let ones_l = vec![3.0f32; n_large];
+    let dst_s = vk.alloc(n_small * 4).unwrap();
+    let dst_l = vk.alloc(n_large * 4).unwrap();
+    let acc_s = vk.alloc(n_small * 4).unwrap();
+    let acc_l = vk.alloc(n_large * 4).unwrap();
+    vk.htod(to_bytes(&ones_s), &acc_s, 0).unwrap();
+    vk.htod(to_bytes(&ones_l), &acc_l, 0).unwrap();
+    // 1. copy_beside orders after prior compute and routes both small (<= 64 KB) and large copies to the transfer queue.
+    let t0 = vk.0.st().tval;
+    vk.add(acc_s.addr(), acc_s.addr(), n_small).unwrap();
+    vk.copy_beside(&mut || vk.htod(to_bytes(&small_src), &dst_s, 0)).unwrap();
+    let (t1, cw1) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_beside(&mut || vk.htod(to_bytes(&large_src), &dst_l, 0)).unwrap();
+    let (t2, cw2) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_join().unwrap();
+    let tw1 = vk.0.st().twait;
+    if overlaps {
+        assert!(t1 > t0 && cw1 == t1, "small copy_beside did not submit to transfer queue: t0={t0} t1={t1} cw1={cw1}");
+        assert!(t2 > t1 && cw2 == t2 && tw1 >= t2, "large copy_beside/copy_join did not arm twait: t1={t1} t2={t2} cw2={cw2} tw1={tw1}");
+    }
+    vk.add(acc_s.addr(), dst_s.addr(), n_small).unwrap();
+    vk.add(acc_l.addr(), dst_l.addr(), n_large).unwrap();
+    let got_s = read_f32(&vk, &acc_s, n_small);
+    let got_l = read_f32(&vk, &acc_l, n_large);
+    for i in 0..n_small { assert_eq!(got_s[i], 4.0 + small_src[i], "copy_beside small[{i}]"); }
+    for i in 0..n_large { assert_eq!(got_l[i], 3.0 + large_src[i], "copy_beside large[{i}]"); }
+
+    // 2. copy_independent overlaps independent transfers with queued compute and preserves twait across copy_join.
+    let small2: Vec<f32> = (0..n_small).map(|i| (i as f32) * 0.125 - 5.0).collect();
+    let large2: Vec<f32> = (0..n_large).map(|i| ((i % 53) as f32) * 0.25 + 7.0).collect();
+    let t3 = vk.0.st().tval;
+    vk.add(acc_s.addr(), acc_s.addr(), n_small).unwrap();
+    vk.copy_independent(&mut || {
+        vk.htod(to_bytes(&small2), &dst_s, 0)?;
+        vk.htod(to_bytes(&large2), &dst_l, 0)
+    }).unwrap();
+    let (t4, cw4) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_join().unwrap();
+    let tw2 = vk.0.st().twait;
+    if overlaps {
+        assert!(t4 > t3 && cw4 == t4 && tw2 >= t4, "copy_independent/copy_join did not arm twait: t3={t3} t4={t4} cw4={cw4} tw2={tw2}");
+    }
+    eprintln!("vulkan_copy_beside_and_independent_round_trip: tval={t0}->{t1}->{t2}->{t4} twait=({tw1},{tw2})");
+    vk.add(acc_s.addr(), dst_s.addr(), n_small).unwrap();
+    vk.add(acc_l.addr(), dst_l.addr(), n_large).unwrap();
+    let got_s2 = read_f32(&vk, &acc_s, n_small);
+    let got_l2 = read_f32(&vk, &acc_l, n_large);
+    for i in 0..n_small { assert_eq!(got_s2[i], 2.0 * (4.0 + small_src[i]) + small2[i], "copy_independent small[{i}]"); }
+    for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
 }

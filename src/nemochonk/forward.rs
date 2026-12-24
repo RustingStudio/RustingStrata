@@ -10,6 +10,7 @@ use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::hy4::forward::{sigmoid, silu};
+use crate::ops::{grouped_attention, pack_heads, packed_dots};
 use anyhow::Result;
 use half::f16;
 use rayon::prelude::*;
@@ -113,11 +114,12 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 }
 
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
-/// A weight type without kernels on the open backend (MXFP4 on CUDA and HIP, F16 experts) is an error: the expert paths
+/// A weight type without kernels on the open backend (MXFP4 on CUDA, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
 /// bytes go to `packs`.
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
+    let src = m.data;
     let heap = if let Some(b) = repack_fp8(name, &m) {
         let mut p = packs.borrow_mut();
         (p.bf16, p.fp8) = (p.bf16 + m.data.len(), p.fp8 + b.len());
@@ -135,7 +137,7 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Resul
     if !name.contains("_exps") {
         m.gpu = crate::deepseek::mat::dev::get().and_then(|d| {
             let mut d = d.lock().unwrap();
-            if heap { d.upload_heap(m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
+            if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
         });
     }
     Ok(m)
@@ -220,23 +222,44 @@ fn relu_sqr(x: f32) -> f32 {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() }
 
-// Each key serves all query heads. Pack one query once and vectorize across
-// heads, preserving the original accumulation order within each dot product.
-fn pack_heads<const H: usize>(q: &[f32], width: usize) -> Vec<[f32; H]> {
-    debug_assert_eq!(q.len(), width * H);
-    (0..width).map(|i| std::array::from_fn(|h| q[h * width + i])).collect()
+// Keep independent recurrent rows side by side. Each lane still visits the
+// state dimension in order, and the next token sees all three updates.
+fn scan_rows<const W: usize>(
+    state: &mut [f32], mixed: &[f32], q: &[f32], k: &[f32], decay: &[f32], beta: &[f32],
+    h: usize, d: usize, dv: usize, scale: f32,
+) -> Vec<Vec<f32>> {
+    debug_assert_eq!(dv % W, 0);
+    let nt = decay.len() / h;
+    let r = HOUSEHOLDER;
+    let channels = h * (d + r * (d + dv));
+    let blocks: Vec<_> = state.par_chunks_mut(W * d).enumerate().map(|(index, block)| {
+        let hd = index * W / dv;
+        let j = index * W % dv;
+        let mut packed = pack_heads::<W>(block, d);
+        let mut result = vec![[0.0; W]; nt];
+        for t in 0..nt {
+            let e = decay[t * h + hd];
+            for row in &mut packed { for x in row { *x *= e; } }
+            for step in 0..r {
+                let i = (t * r + step) * h + hd;
+                let kh = &k[i * d..(i + 1) * d];
+                let start = t * channels + h * d * (1 + r) + (step * h + hd) * dv + j;
+                let mut delta = crate::ops::head_dots(&packed, kh);
+                for lane in 0..W { delta[lane] = (mixed[start + lane] - delta[lane]) * beta[i]; }
+                for (row, &v) in packed.iter_mut().zip(kh) {
+                    for lane in 0..W { row[lane] += delta[lane] * v; }
+                }
+            }
+            let i = (t * h + hd) * d;
+            result[t] = crate::ops::head_dots(&packed, &q[i..i + d]).map(|v| v * scale);
+        }
+        for (i, row) in packed.iter().enumerate() {
+            for lane in 0..W { block[lane * d + i] = row[lane]; }
+        }
+        result
+    }).collect();
+    (0..nt).map(|t| blocks.iter().flat_map(|b| b[t]).collect()).collect()
 }
-
-#[inline]
-fn head_dots<const H: usize>(q: &[[f32; H]], key: &[f32]) -> [f32; H] {
-    debug_assert_eq!(q.len(), key.len());
-    let mut scores = [0.0; H];
-    for (row, &k) in q.iter().zip(key) {
-        for h in 0..H { scores[h] += row[h] * k; }
-    }
-    scores
-}
-
 
 fn rows_of(v: &[Vec<f32>]) -> Vec<&[f32]> { v.iter().map(|x| x.as_slice()).collect() }
 
@@ -252,6 +275,8 @@ fn proj_x(jobs: &[(&Mat, &[&[f32]])]) -> Vec<Vec<f32>> {
 
 /// Several matrices applied to the same activations.
 fn proj(ms: &[&Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+    if xs.len() >= 16 && let Some(dev) = crate::deepseek::mat::dev::get()
+        && let Some(y) = dev.lock().unwrap().nemo_projections(ms, xs) { return y; }
     proj_x(&ms.iter().map(|m| (*m, xs)).collect::<Vec<_>>())
 }
 
@@ -398,7 +423,7 @@ impl<'a> NemoModel<'a> {
         if cuda {
             if !fast()
                 || self.cfg.d_state != 128 || self.cfg.d_value != 64 || HOUSEHOLDER != 3 { return; }
-        } else if d.info().0 != "vulkan" { return; }
+        } else if !matches!(d.info().0, "vulkan" | "hip") { return; }  // the other backends keep the recurrent state on the host
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
@@ -818,27 +843,31 @@ impl<'a> NemoModel<'a> {
             cfg.decay_min.map_or(g, |m| g.clamp(m, 0.0)).exp()
         }).collect();
         let bs: Vec<f32> = be.iter().map(|&x| sigmoid(x)).collect();
-        // Every row of a head's state evolves on its own, so a task takes one row through all the tokens: the row stays
-        // in cache, and a head's 64 rows run on different threads.
-        let rows: Vec<Vec<f32>> = rec.state.par_chunks_mut(d).enumerate().map(|(idx, row)| {
-            let (hd, j) = (idx / dv, idx % dv);
-            let mut res = vec![0f32; nt];
-            for t in 0..nt {
-                // The decay is applied on the first update only.
-                let e = gs[t * h + hd];
-                for x in row.iter_mut() { *x *= e; }
-                for step in 0..r {
-                    let kh = &kn[((t * r + step) * h + hd) * d..][..d];
-                    let vv = mixed[t * channels + h * d * (1 + r) + step * h * dv + hd * dv + j];
-                    let delta = (vv - dot(row, kh)) * bs[(t * r + step) * h + hd];
-                    for (x, kk) in row.iter_mut().zip(kh) { *x += delta * kk; }
+        let outs = if nt >= 16 && dv % 32 == 0 {
+            scan_rows::<32>(&mut rec.state, &mixed, &qn, &kn, &gs, &bs, h, d, dv, scale)
+        } else {
+            // Every row of a head's state evolves on its own, so a task takes one row through all the tokens: the row stays
+            // in cache, and a head's 64 rows run on different threads.
+            let rows: Vec<Vec<f32>> = rec.state.par_chunks_mut(d).enumerate().map(|(idx, row)| {
+                let (hd, j) = (idx / dv, idx % dv);
+                let mut res = vec![0f32; nt];
+                for t in 0..nt {
+                    // The decay is applied on the first update only.
+                    let e = gs[t * h + hd];
+                    for x in row.iter_mut() { *x *= e; }
+                    for step in 0..r {
+                        let kh = &kn[((t * r + step) * h + hd) * d..][..d];
+                        let vv = mixed[t * channels + h * d * (1 + r) + step * h * dv + hd * dv + j];
+                        let delta = (vv - dot(row, kh)) * bs[(t * r + step) * h + hd];
+                        for (x, kk) in row.iter_mut().zip(kh) { *x += delta * kk; }
+                    }
+                    // The state is read after the last update.
+                    res[t] = dot(row, &qn[(t * h + hd) * d..][..d]) * scale;
                 }
-                // The state is read after the last update.
-                res[t] = dot(row, &qn[(t * h + hd) * d..][..d]) * scale;
-            }
-            res
-        }).collect();
-        let outs: Vec<Vec<f32>> = (0..nt).map(|t| rows.iter().map(|r| r[t]).collect()).collect();
+                res
+            }).collect();
+            (0..nt).map(|t| rows.iter().map(|r| r[t]).collect()).collect()
+        };
         CORE_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if self.dumping() {
             // llama.cpp's `attn_output` holds the read of every update ([128, heads, 3 * tokens]); only the last update of
@@ -922,22 +951,29 @@ impl<'a> NemoModel<'a> {
                 let qs = &iq[t * ih * id..(t + 1) * ih * id];
                 let ws = &iw[t * ih..(t + 1) * ih];
                 let packed = (ih == 4).then(|| pack_heads::<4>(qs, id));
-                let score = |p: usize| {
-                    let key = &ic[p * id..(p + 1) * id];
-                    let s: f32 = if let Some(q) = &packed {
-                        head_dots(q, key).into_iter().zip(ws).map(|(v, &w)| v.max(0.0) * w * wscale).sum()
+                let key = |p: usize| &ic[p * id..(p + 1) * id];
+                let weight = |dots: [f32; 4]| -> f32 {
+                    dots.into_iter().zip(ws).map(|(v, &w)| v.max(0.0) * w * wscale).sum()
+                };
+                let fill = |base: usize, out: &mut [(f32, u32)]| {
+                    if let Some(q) = &packed {
+                        packed_dots(q, out.len(), |i| key(base + i), |i, row| {
+                            out[i] = (weight(row), (base + i) as u32);
+                        });
                     } else {
-                        (0..ih).map(|h| dot(&qs[h * id..(h + 1) * id], key).max(0.0) * ws[h] * wscale).sum()
-                    };
-                    (s, p as u32)
+                        for (i, dst) in out.iter_mut().enumerate() {
+                            let p = base + i;
+                            let s = (0..ih).map(|h| dot(&qs[h * id..(h + 1) * id], key(p)).max(0.0) * ws[h] * wscale).sum();
+                            *dst = (s, p as u32);
+                        }
+                    }
                 };
-                // A prompt has enough independent queries to keep the pool busy. Only
-                // split one query across workers for decode and short prompt tails.
-                let mut scored: Vec<_> = if nt >= 4 {
-                    (0..valid).map(score).collect()
+                let mut scored = vec![(0.0, 0); valid];
+                if nt >= 4 {
+                    fill(0, &mut scored);
                 } else {
-                    (0..valid).into_par_iter().map(score).collect()
-                };
+                    scored.par_chunks_mut(64).enumerate().for_each(|(i, out)| fill(i * 64, out));
+                }
                 scored.select_nth_unstable_by(cfg.idx_top_k - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
                 scored.truncate(cfg.idx_top_k);
                 let mut p: Vec<u32> = scored.into_iter().map(|s| s.1).collect();
@@ -969,25 +1005,32 @@ impl<'a> NemoModel<'a> {
         att.par_chunks_mut(nh * hd).zip(picks.into_par_iter()).enumerate().for_each(|(t, (out, picked))| {
             let keys = picked.unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
             let n = keys.len();
+            let query = &qp[t * nh * hd..(t + 1) * nh * hd];
+            let normalize = |p: &mut [f32]| {
+                let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                let mut z = 0f32;
+                for s in p.iter_mut() { *s = (*s - mx).exp(); z += *s; }
+                for s in p.iter_mut() { *s /= z; }
+            };
+            if nh == 16 && n > 0 {
+                let offset = |i: usize| keys[i] as usize * hd;
+                if nt >= 4 {
+                    grouped_attention::<16>(query, out, kc, vc, n, scale, offset, normalize);
+                } else {
+                    // For short chunks, parallelize across groups of heads sharing the same KV rows.
+                    out.par_chunks_mut(4 * hd).zip(query.par_chunks(4 * hd)).for_each(|(rows, q)| {
+                        grouped_attention::<4>(q, rows, kc, vc, n, scale, offset, normalize);
+                    });
+                }
+                return;
+            }
             if nt >= 4 {
-                // A chunk has a task for every token; the heads share the keys, so each K and V row is read once for all of them.
                 let mut sc = vec![0f32; nh * n];
-                let query = &qp[t * nh * hd..(t + 1) * nh * hd];
-                let packed = (nh == 16).then(|| pack_heads::<16>(query, hd));
                 for (i, &k) in keys.iter().enumerate() {
-                    let kr = &kc[k as usize * hd..(k as usize + 1) * hd];
-                    if let Some(q) = &packed {
-                        for (h, v) in head_dots(q, kr).into_iter().enumerate() { sc[h * n + i] = v * scale; }
-                    } else {
-                        for h in 0..nh { sc[h * n + i] = dot(&query[h * hd..(h + 1) * hd], kr) * scale; }
-                    }
+                    let key = &kc[k as usize * hd..(k as usize + 1) * hd];
+                    for h in 0..nh { sc[h * n + i] = dot(&query[h * hd..(h + 1) * hd], key) * scale; }
                 }
-                for p in sc.chunks_exact_mut(n) {
-                    let mx = p.iter().cloned().fold(f32::MIN, f32::max);
-                    let mut z = 0f32;
-                    for s in p.iter_mut() { *s = (*s - mx).exp(); z += *s; }
-                    for s in p.iter_mut() { *s /= z; }
-                }
+                for p in sc.chunks_exact_mut(n) { normalize(p); }
                 for (i, &k) in keys.iter().enumerate() {
                     let vr = &vc[k as usize * hd..(k as usize + 1) * hd];
                     for h in 0..nh {
@@ -1068,6 +1111,14 @@ impl<'a> NemoModel<'a> {
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
         let budget = 192usize << 20;
+        // Match the AVX2 Q8_K dots. Keep the CPU activation and combine, including
+        // the original order of small staged experts at the end of the sum.
+        use crate::quant::GgmlType::{IQ1S, IQ2S, IQ2XS, IQ2XXS};
+        let supported = |m: &Mat| matches!(m.ty, IQ1S | IQ2S | IQ2XS | IQ2XXS);
+        let exact_iq = !self.device_moe && supported(up_exps) && supported(down_exps)
+            && cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))
+            && ["STRATA_SCALAR", "STRATA_AVX512", "STRATA_CPU_REF", "STRATA_NEMO_CUDA_MOE"]
+                .iter().all(|name| std::env::var_os(name).is_none());
         let sums_gpu = || {
             let mut sums = vec![vec![0f32; nl]; nt];
             let exs = &gpu_exs;
@@ -1081,12 +1132,30 @@ impl<'a> NemoModel<'a> {
                 let g = &exs[i..j];
                 let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
                 let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
-                let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
                 let t_r2 = std::time::Instant::now();
                 let got = if self.device_moe {
+                    let pairs: Vec<Vec<_>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
                     crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
                 } else { None };
+                let iq_rows = || {
+                    let dev = crate::deepseek::mat::dev::get()?;
+                    let counts: Vec<_> = g.iter().map(|x| x.1.len()).collect();
+                    let ids: Vec<_> = g.iter().flat_map(|x| x.1.iter().map(|&(t, _)| t as i32)).collect();
+                    let mut h = dev.lock().unwrap().nemo_iq_rows(&ups, &counts, Some(&ids), lat)?;
+                    h.par_iter_mut().for_each(|v| *v = relu_sqr(*v));
+                    dev.lock().unwrap().nemo_iq_rows(&downs, &counts, None, &h)
+                };
+                let rows = exact_iq.then(iq_rows).flatten();
                 R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                if let Some(y) = rows {
+                    let uses = g.iter().flat_map(|x| x.1.iter());
+                    for (&(t, kk), row) in uses.zip(y.chunks_exact(nl)) {
+                        let w = sels[t][kk].1;
+                        for (a, b) in sums[t].iter_mut().zip(row) { *a += w * b; }
+                    }
+                    i = j;
+                    continue;
+                }
                 match got {
                     Some(y) => {
                         if std::env::var_os("STRATA_NEMO_CHECK").is_some() {
@@ -1370,20 +1439,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packed_scores_match_scalar_attention_and_indexer() {
-        fn check<const H: usize>(width: usize) {
-            let query: Vec<_> = (0..H * width).map(|i| (i as f32 * 0.031).sin()).collect();
-            let packed = pack_heads::<H>(&query, width);
-            for offset in [0, 1, 23] {
-                let key = &query[offset..offset + width];
-                let scores = head_dots(&packed, key);
-                for (score, q) in scores.iter().zip(query.chunks_exact(width)) {
-                    assert_eq!(score.to_bits(), dot(q, key).to_bits());
-                }
-            }
-        }
-        check::<4>(128);
-        check::<16>(256);
+    fn recurrent_prompt_groups_match_single_rows() {
+        let (h, d, dv, nt) = (2, 128, 64, 37);
+        let make = |n, f: f32| (0..n).map(|i| (i as f32 * f).sin() * 0.05).collect::<Vec<_>>();
+        let mut a = make(h * d * dv, 0.012);
+        let mut b = a.clone();
+        let mixed = make(nt * h * (d + HOUSEHOLDER * (d + dv)), 0.01);
+        let q = make(nt * h * d, 0.029);
+        let k = make(nt * HOUSEHOLDER * h * d, 0.047);
+        let decay = vec![0.95; nt * h];
+        let beta = make(nt * HOUSEHOLDER * h, 0.031);
+        let scale = 1.0 / (d as f32).sqrt();
+        let want = scan_rows::<1>(&mut a, &mixed, &q, &k, &decay, &beta, h, d, dv, scale);
+        let got = scan_rows::<32>(&mut b, &mixed, &q, &k, &decay, &beta, h, d, dv, scale);
+        assert_eq!(got, want);
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -1402,7 +1472,7 @@ mod tests {
         use crate::quant::GgmlType::*;
         assert!(gpu_ok(F16, "vulkan", false) && gpu_ok(F16, "cuda", false));
         assert!(!gpu_ok(F16, "vulkan", true) && !gpu_ok(F16, "cuda", true), "F16 experts have no kernels");
-        assert!(gpu_ok(MXFP4, "vulkan", true) && !gpu_ok(MXFP4, "cuda", true) && !gpu_ok(MXFP4, "hip", false));
+        assert!(gpu_ok(MXFP4, "vulkan", true) && gpu_ok(MXFP4, "hip", true) && !gpu_ok(MXFP4, "cuda", true));
         assert!(gpu_ok(BF16, "vulkan", true) && gpu_ok(Q4K, "cuda", true));
     }
 

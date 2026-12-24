@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 // Weight rows of cols values of type T to f32: one workgroup per row (CUDA dequant_*).
 layout(local_size_x = 256) in;
 #include "common.glsl"

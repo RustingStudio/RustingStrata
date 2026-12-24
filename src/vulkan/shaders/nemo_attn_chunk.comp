@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 layout(local_size_x = 256) in;
 #include "common.glsl"
 // NemoChonk attention, a chunk of queries: workgroup (query head h, token t) attends keys 0 .. p0 + t (n = p0 + t + 1,

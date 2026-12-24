@@ -1,4 +1,5 @@
 #version 460
+#pragma use_vulkan_memory_model
 // gemm_f_dp with a small per-invocation tile, after llama.cpp's mul_mm (see gemmi_mm.comp): a 128 position x 64 row workgroup
 // tile of 512 invocations, each computing 4 positions x 4 rows. Same push constants, grid, tile lists and activations, and per
 // output the same f16 products summed with fma in k order as gemm_f_dp: the same bits. No subgroup operation.

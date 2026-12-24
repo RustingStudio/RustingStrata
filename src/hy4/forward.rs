@@ -102,6 +102,12 @@ pub struct Hy4Model<'a> {
     cpu_share: std::cell::Cell<f32>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    #[cfg(feature = "cvec")]
+    cvec: Option<crate::cvec::CvecHost>,
+    #[cfg(feature = "cvec")]
+    cvec_on: bool,
+    #[cfg(feature = "cvec")]
+    cvec_kv_on: bool,
 }
 
 /// A table that is only read row by row: never uploaded (the Engram table is 36 GB).
@@ -322,10 +328,35 @@ impl<'a> Hy4Model<'a> {
             idx_pools: vec![vec![]; cfg.n_layer],
             cpu_share: std::cell::Cell::new(0.5),
             layers,
-            cfg,
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            #[cfg(feature = "cvec")]
+            cvec: crate::cvec::load_for_own(cfg.n_layer, cfg.n_embd, super::ARCH)?,
+            #[cfg(feature = "cvec")]
+            cvec_on: crate::cvec::active_enabled(),
+            #[cfg(feature = "cvec")]
+            cvec_kv_on: crate::cvec::active_enabled(),
+            cfg,
         })
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec(&mut self, host: crate::cvec::CvecHost) {
+        self.cvec_on = host.default_on;
+        self.cvec_kv_on = host.default_on;
+        self.cvec = Some(host);
+    }
+
+    #[cfg(feature = "cvec")]
+    pub fn has_cvec(&self) -> bool { self.cvec.is_some() }
+
+    #[cfg(feature = "cvec")]
+    pub fn cvec_kv_on(&self) -> bool { self.cvec_kv_on }
+
+    #[cfg(feature = "cvec")]
+    pub fn set_cvec_enabled(&mut self, on: bool) {
+        self.cvec_on = on;
+        self.cvec_kv_on = on;
     }
 
     pub fn reset(&mut self) {
@@ -773,6 +804,12 @@ impl<'a> Hy4Model<'a> {
                 rms_norm_w(&f, &self.layers[il].post_ffw_norm, self.cfg.eps, &mut cur);
                 add(x, &cur, post);
             }
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                for x in xs.iter_mut() {
+                    crate::cvec::apply_cpu(x, cv, il, 4, 1, true);
+                }
+            }
             t_ffn += t.elapsed().as_secs_f64();
         }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
@@ -831,6 +868,10 @@ impl<'a> Hy4Model<'a> {
             self.tr("ffn_out", il as i32, &cur);
             for s in 0..4 {
                 for j in 0..n { x[s * n + j] += cur[j] * post[s]; }
+            }
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                crate::cvec::apply_cpu(&mut x, cv, il, 4, 1, true);
             }
             self.tr("l_out", il as i32, &x);
             t_ffn += t.elapsed().as_secs_f64();
