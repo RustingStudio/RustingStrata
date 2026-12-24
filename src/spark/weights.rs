@@ -12,7 +12,7 @@ pub(super) struct Loader<'a> {
 
 impl<'a> Loader<'a> {
     pub fn new(g: &'a Gguf, ctx: usize) -> Result<Self> {
-        ensure!(is(g), "expected a KazeT GGUF");
+        ensure!(is(g), "expected a Spark GGUF");
         let string = |k: &str| {
             g.meta
                 .get(k)
@@ -25,23 +25,23 @@ impl<'a> Loader<'a> {
                 "F8_E4M3FN" => GgmlType::F8E4M3,
                 "Q4_K" => GgmlType::Q4K,
                 "Q6_K" => GgmlType::Q6K,
-                x => anyhow::bail!("unsupported KazeT encoding {x}"),
+                x => anyhow::bail!("unsupported Spark encoding {x}"),
             },
-            _ => anyhow::bail!("unsupported KazeT layout"),
+            _ => anyhow::bail!("unsupported Spark layout"),
         };
         ensure!(
             matches!(string("kazet.variant")?, "chat" | "base"),
-            "unsupported KazeT variant"
+            "unsupported Spark variant"
         );
         let model: Value = serde_json::from_str(string("kazet.model_json")?)?;
         let ng: Value = serde_json::from_str(string("kazet.ngram_json")?)?;
-        // These are the dimensions and operations of the Kaze-T1 forward below.
+        // These are the dimensions and operations of the Spark V1 forward below.
         // Optimizer fields and the optional Base MTP head don't affect next-token logits.
         let cfg = &model["config"];
         let limit = g
             .get("kazet.context_length")?
             .as_u64()
-            .context("invalid KazeT context length")?;
+            .context("invalid Spark context length")?;
         check_context(limit, ctx)?;
         let expected = json!({
             "vocab_size":VOCAB,"d_model":256,"n_layers":6,"n_heads":4,"n_kv_heads":4,"head_dim":64,
@@ -57,16 +57,16 @@ impl<'a> Loader<'a> {
             "ngram_memory":{"orders":[2,3],"heads":4,"rows":131072,"width":16,"pad_id":8191,"seed":0,"fuse_before":[1,2]}
         });
         for (k, v) in expected.as_object().unwrap() {
-            ensure!(cfg.get(k) == Some(v), "unsupported KazeT config field {k}");
+            ensure!(cfg.get(k) == Some(v), "unsupported Spark config field {k}");
         }
         let mor = &cfg["mor"];
         ensure!(
             mor["gate"] == "Plain" && mor["exited"] == "Visible" && mor["alpha"] == 1.0,
-            "unsupported KazeT depth routing"
+            "unsupported Spark depth routing"
         );
         ensure!(
             ng["config"] == cfg["ngram_memory"] && ng["vocab_size"] == VOCAB,
-            "inconsistent KazeT memory config"
+            "inconsistent Spark memory config"
         );
         let thresholds: [f32; 2] = serde_json::from_value(model["depth_thresholds"].clone())?;
         ensure!(
@@ -194,11 +194,11 @@ impl Tensor<'_> {
 fn check_context(limit: u64, ctx: usize) -> Result<()> {
     ensure!(
         limit == 2048 || limit == MAX_CTX as u64,
-        "unsupported KazeT context length {limit}"
+        "unsupported Spark context length {limit}"
     );
     ensure!(
         (1..=limit as usize).contains(&ctx),
-        "KazeT context must be 1..={limit}"
+        "Spark context must be 1..={limit}"
     );
     Ok(())
 }

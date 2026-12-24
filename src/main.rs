@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
 mod score;
-use rusting_strata::{kazet, memory};
+use rusting_strata::{spark, memory};
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
 use std::process::{Command, Stdio};
@@ -89,7 +89,7 @@ struct Engine {
     /// Use the two-pass CPU expert path for decode and prefill.
     #[arg(long)]
     no_fused: bool,
-    /// GPU context length (KV cache size) in tokens. Kaze-T1, Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
+    /// GPU context length (KV cache size) in tokens. Spark V1, Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
     /// limit, the model's trained context when not given (their caches grow with the text).
     #[arg(long, default_value_t = 4096)]
     ctx: usize,
@@ -543,27 +543,27 @@ struct Hosting {
 
 enum TextModel<'a> {
     Standard(Model<'a>),
-    KazeT(&'a Gguf),
+    Spark(&'a Gguf),
 }
 
 impl TextModel<'_> {
     fn vocab(&self) -> usize {
-        match self { Self::Standard(m) => m.cfg.n_vocab, Self::KazeT(_) => kazet::VOCAB }
+        match self { Self::Standard(m) => m.cfg.n_vocab, Self::Spark(_) => spark::VOCAB }
     }
 }
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
-enum Runner<'a> { KazeT(Box<kazet::KazeT<'a>>), Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
+enum Runner<'a> { Spark(Box<spark::Spark<'a>>), Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
 
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::KazeT(m) => m.prefill(&[t]), Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self { Runner::Spark(m) => m.prefill(&[t]), Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
         match self {
-            Runner::KazeT(m) => m.prefill_with(ts, term::prefilled),
+            Runner::Spark(m) => m.prefill_with(ts, term::prefilled),
             Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
             Runner::Gpu(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
@@ -586,7 +586,7 @@ impl Runner<'_> {
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
-            Runner::KazeT(m) => {
+            Runner::Spark(m) => {
                 let reused = m.reuse_prefix(&ids);
                 term::reused(reused);
                 (m.prefill_with(&ids[reused..], term::prefilled)?, reused)
@@ -605,7 +605,7 @@ impl Runner<'_> {
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
-            Runner::KazeT(_) => anyhow::bail!("Kaze-T1 is text only"),
+            Runner::Spark(_) => anyhow::bail!("Spark V1 is text only"),
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
@@ -630,7 +630,7 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::KazeT(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self { Runner::Spark(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -648,7 +648,7 @@ impl Runner<'_> {
     /// Backend name of the first part (`"cpu"` on the CPU, `"slot"` for a serve slot).
     fn backend_name(&self) -> &'static str {
         match self {
-            Runner::Cpu(..) | Runner::KazeT(_) => "cpu",
+            Runner::Cpu(..) | Runner::Spark(_) => "cpu",
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
             Runner::Own(_) => "own",
@@ -765,11 +765,11 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload, ple_rows: self.ple_rows(),
         })?;
-        if kazet::is(&g) {
-            self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
+        if spark::is(&g) {
+            self.ctx = rusting_strata::ctx_limit(spark::WINDOW);
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
-                && self.mtp.unwrap_or(0) == 0, "Kaze-T1 does not support RPC, speculative decoding or LoRA");
-            if self.gpu { say!("Kaze-T1 runs on CPU"); self.gpu = false; }
+                && self.mtp.unwrap_or(0) == 0, "Spark V1 does not support RPC, speculative decoding or LoRA");
+            if self.gpu { say!("Spark V1 runs on CPU"); self.gpu = false; }
             return Ok(g);
         }
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
@@ -2054,14 +2054,14 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 
 impl Engine {
     fn load_text_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<TextModel<'a>> {
-        if kazet::is(g) { return Ok(TextModel::KazeT(g)); }
+        if spark::is(g) { return Ok(TextModel::Spark(g)); }
         self.load_inference_model(g, aux).map(TextModel::Standard)
     }
 
     fn text_runner<'a>(&mut self, model: &'a TextModel<'a>, path: &Path) -> anyhow::Result<Runner<'a>> {
         match model {
             TextModel::Standard(m) => self.runner(m, path),
-            TextModel::KazeT(g) => Ok(Runner::KazeT(Box::new(kazet::KazeT::new(g, self.ctx)?))),
+            TextModel::Spark(g) => Ok(Runner::Spark(Box::new(spark::Spark::new(g, self.ctx)?))),
         }
     }
 
@@ -2487,7 +2487,7 @@ enum Cmd {
     Bench {
         #[arg(long)]
         model: PathBuf,
-        /// Prompt lengths in tokens. Defaults to 512,4096 or 32,384 for Kaze-T1.
+        /// Prompt lengths in tokens. Defaults to 512,4096 or 32,384 for Spark V1.
         #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         pp: Vec<usize>,
         #[arg(long, default_value_t = 128)]
@@ -3000,14 +3000,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
-            if kazet::is(&g) {
-                println!("Kaze-T1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
+            if spark::is(&g) {
+                println!("Spark V1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
             } else if g.get("general.architecture")?.as_str() == Some(rusting_strata::cascade::ARCH) {
                 println!("{:#?}", rusting_strata::cascade::Config::from_gguf(&g)?);
             } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
             let mut hist = BTreeMap::<String, usize>::new();
             for t in g.tensors.values() {
-                let name = if kazet::is(&g) && t.ty == 24 { "F8_E4M3FN".into() } else {
+                let name = if spark::is(&g) && t.ty == 24 { "F8_E4M3FN".into() } else {
                     GgmlType::from_u32(t.ty).map(|ty| ty.name().to_string()).unwrap_or(format!("type{}", t.ty))
                 };
                 *hist.entry(name).or_default() += 1;
@@ -3364,7 +3364,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
-            let pp = if !pp.is_empty() { pp } else if kazet::is(&g) { vec![32, 384] } else { vec![512, 4096] };
+            let pp = if !pp.is_empty() { pp } else if spark::is(&g) { vec![32, 384] } else { vec![512, 4096] };
             let needed = pp.iter().max().unwrap().checked_add(tg).context("benchmark context overflow")?;
             engine.ctx = engine.ctx.max(needed);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
@@ -3428,8 +3428,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
                     let t = Instant::now();
-                    let k = if let Runner::KazeT(m) = &mut r {
-                        // On prose Kaze-T1 Chat often emits an end marker immediately.
+                    let k = if let Runner::Spark(m) = &mut r {
+                        // On prose Spark V1 Chat often emits an end marker immediately.
                         // Time exactly tg forward steps, including after a marker.
                         let mut logits = l;
                         for _ in 0..tg { logits = m.prefill(&[ops::argmax(&logits) as u32])?; }
@@ -3536,11 +3536,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Check { model, backend, device } => {
             let g = Gguf::open(&model)?;
-            if kazet::is(&g) {
-                let mut m = kazet::KazeT::new(&g, kazet::WINDOW)?;
+            if spark::is(&g) {
+                let mut m = spark::Spark::new(&g, spark::WINDOW)?;
                 let tok = Tokenizer::from_gguf(&g)?;
                 m.prefill(&tok.encode("Hello")?)?;
-                println!("check: Kaze-T1 CPU ok, {} tensors, tokenizer and forward verified", g.tensors.len());
+                println!("check: Spark V1 CPU ok, {} tensors, tokenizer and forward verified", g.tensors.len());
                 return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
@@ -5725,7 +5725,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 ahead = None;
                 match r {
                     Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
-                    Runner::KazeT(_) | Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
+                    Runner::Spark(_) | Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
                 }
@@ -5838,7 +5838,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
     let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let t = Template::detect(own);
     detail!("chat template: {t:?}");
-    let (name, src) = match (&e.chat_template, e.jinja || kazet::is(g)) {
+    let (name, src) = match (&e.chat_template, e.jinja || spark::is(g)) {
         (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
         (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
         (None, false) => return Ok((t, None)),
@@ -5861,7 +5861,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
 fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<String> {
     let lv = |v: &[&str]| v.iter().map(|&s| s.to_string()).collect::<Vec<_>>();
     match arch {
-        kazet::ARCH => lv(&["none"]),
+        spark::ARCH => lv(&["none"]),
         rusting_strata::raon::ARCH => match names {
             Some(n) => { let mut v = lv(&["none"]); for s in n { if !v.contains(s) { v.push(s.clone()); } } v }
             None => lv(&["none", "high"]),
@@ -7079,7 +7079,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         Runner::Gpu(g) => g.cvec_info(),
                         Runner::Cpu(m, _) => m.cvec_info(),
                         Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                        Runner::KazeT(_) => None,
+                        Runner::Spark(_) => None,
                     }).map(|mut v| {
                         v["enabled"] = json!(s.cvec_on.load(Relaxed));
                         v
@@ -7110,7 +7110,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
                 Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                Runner::KazeT(_) => None,
+                Runner::Spark(_) => None,
             })
             .map(|mut v| {
                 v["enabled"] = json!(s.cvec_on.load(Relaxed));
@@ -7126,7 +7126,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
                 Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                Runner::KazeT(_) => None,
+                Runner::Spark(_) => None,
             }) else {
                 return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
             };
@@ -7163,7 +7163,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Some(b) => { s.cvec_on.store(b, Relaxed); b }
                     None => !s.cvec_on.fetch_xor(true, std::sync::atomic::Ordering::AcqRel),
                 },
-                Runner::KazeT(_) => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
+                Runner::Spark(_) => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
             };
             meta["enabled"] = json!(on);
             if matches!(l.r, Runner::Slot(_)) {

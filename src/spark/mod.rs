@@ -1,4 +1,4 @@
-//! Native Kaze-T1 text inference. Transformer weights are decoded once. Memory
+//! Native Spark V1 text inference. Transformer weights are decoded once. Memory
 //! tables stay in their original GGUF storage and only touched rows are decoded.
 mod mixer;
 mod weights;
@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use mixer::{Cache, Mixer};
 use weights::{Loader, Tensor};
 
+// Spark V1 GGUFs retain the original architecture ID and metadata namespace.
 pub const ARCH: &str = "kazet";
 pub const VOCAB: usize = 8192;
 pub const WINDOW: usize = 512;
@@ -204,7 +205,7 @@ fn memory_rows(history: &[u32], mult: &[u64; 3], primes: &[usize; 8]) -> [usize;
     std::array::from_fn(|i| ((if i < 4 { bi } else { tri }) % primes[i] as u64) as usize)
 }
 
-pub struct KazeT<'a> {
+pub struct Spark<'a> {
     embedding: Matrix,
     norm: Vec<f32>,
     blocks: Vec<Block>,
@@ -218,7 +219,7 @@ pub struct KazeT<'a> {
     history: Vec<u32>,
     ctx: usize,
 }
-impl<'a> KazeT<'a> {
+impl<'a> Spark<'a> {
     pub fn new(g: &'a Gguf, ctx: usize) -> Result<Self> {
         let l = Loader::new(g, ctx)?;
         let blocks = (0..6)
@@ -263,15 +264,15 @@ impl<'a> KazeT<'a> {
         ids: &[u32],
         mut progress: impl FnMut(usize),
     ) -> Result<Vec<f32>> {
-        ensure!(!ids.is_empty(), "empty KazeT prompt");
+        ensure!(!ids.is_empty(), "empty Spark prompt");
         ensure!(
             ids.len() <= self.ctx - self.history.len(),
-            "KazeT context limit of {} exceeded",
+            "Spark context limit of {} exceeded",
             self.ctx
         );
         ensure!(
             ids.iter().all(|&id| (id as usize) < VOCAB),
-            "KazeT token out of range"
+            "Spark token out of range"
         );
         let mut x = Vec::new();
         for &id in ids {
@@ -284,7 +285,7 @@ impl<'a> KazeT<'a> {
             }
             if !mem.iter().all(|v| v.is_finite()) {
                 self.reset();
-                anyhow::bail!("nonfinite KazeT memory row");
+                anyhow::bail!("nonfinite Spark memory row");
             }
             x = self.embedding.row(id as usize).to_vec();
             self.blocks[0].run(&mut x, &mut self.cache[0], pos, 0, true);
@@ -321,7 +322,7 @@ impl<'a> KazeT<'a> {
         let logits = self.embedding.mv(&x);
         if !logits.iter().all(|v| v.is_finite()) {
             self.reset();
-            anyhow::bail!("nonfinite KazeT logits");
+            anyhow::bail!("nonfinite Spark logits");
         }
         Ok(logits)
     }
@@ -356,31 +357,33 @@ mod tests {
     /// The reference scorer uses each file's own decoded weights. Quantizing
     /// the same checkpoint can change both the routed depth and the reply.
     #[test]
-    #[ignore = "set STRATA_KAZET_DIR to the four Kaze-T1 Chat GGUFs"]
+    #[ignore = "set STRATA_SPARK_DIR to the four Spark V1 Chat GGUFs"]
     fn chat_reference() -> Result<()> {
-        let dir = std::path::PathBuf::from(std::env::var("STRATA_KAZET_DIR")?);
-        let venus = &[
-            361, 2680, 472, 524, 261, 392, 362, 4628, 1164, 1144, 2688, 13, 8186,
+        let dir = std::path::PathBuf::from(std::env::var("STRATA_SPARK_DIR")?);
+        // Greedy tokens and log likelihood from the standalone CPU scorer
+        // after decoding each published Spark V1 GGUF to FP32.
+        let reply = &[
+            481, 390, 489, 998, 362, 271, 7365, 288, 7553, 472, 6039, 13, 8186,
         ][..];
         for (fmt, reply, expected_ll) in [
-            ("F32", venus, -309.348403),
+            ("F32", reply, -313.395224),
             (
                 "F8",
-                &[1438, 288, 286, 502, 392, 841, 2767, 4331, 82, 13, 8186],
-                -310.424133,
+                &[361, 6916, 310, 594, 593, 3684, 6172, 13, 8186],
+                -316.375492,
             ),
-            ("Q6_K", venus, -307.352654),
             (
-                "Q4_K",
-                &[361, 2680, 472, 524, 261, 392, 362, 4628, 13, 8186],
-                -327.171277,
+                "Q6_K",
+                &[361, 5561, 594, 2628, 1076, 253, 3312, 13, 8186],
+                -314.447268,
             ),
+            ("Q4_K", reply, -344.276957),
         ] {
-            let mut g = Gguf::open(&dir.join(format!("Kaze-T1-10M-A7M-chat-{fmt}.gguf")))?;
+            let mut g = Gguf::open(&dir.join(format!("SparkV1-10M-A7M-chat-{fmt}.gguf")))?;
             let tok = Tokenizer::from_gguf(&g)?;
             let ids = tok.encode_special("<|user|>Tell me something cool<|assistant|>", true)?;
             assert_eq!(ids, [8183, 332, 854, 1030, 3812, 375, 341, 8184]);
-            let mut model = KazeT::new(&g, WINDOW)?;
+            let mut model = Spark::new(&g, WINDOW)?;
             let baseline = model.prefill(&ids)?;
             model.reset();
             model.prefill(&ids[..4])?;
@@ -417,7 +420,7 @@ mod tests {
             } else {
                 g.tensors.get_mut("ngram.table.7.weight").unwrap().dims[1] += 1;
             }
-            assert!(KazeT::new(&g, WINDOW).is_err());
+            assert!(Spark::new(&g, WINDOW).is_err());
         }
         Ok(())
     }

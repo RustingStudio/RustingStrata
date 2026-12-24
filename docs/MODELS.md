@@ -14,7 +14,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | Recursive Flint | `flint` | same | sampling | |
-| [Kaze-T1-10M-A7M](#kaze-t1-10m-a7m) | `kazet` | CPU only | sampling | Chat and Base, text only |
+| [SparkV1-10M-A7M](#sparkv1-10m-a7m) | `kazet` | CPU only | sampling | Chat, text only |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
@@ -36,7 +36,7 @@ The rows from Gemma 4 down have their own forward:
 - `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek and Cascade. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
-GigaChat 4, Cascade, NemoChonk Nano, Kaze-T1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
+GigaChat 4, Cascade, NemoChonk Nano, Spark V1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
 
 VRAM variables of these models:
 
@@ -74,28 +74,26 @@ types.
 - `Gyro-M-TQ2_0` (TQ2_T) has the same layout but was not run here.
 - Gyro-L (TQP5 to TQP7) is not supported yet.
 
-## Kaze-T1-10M-A7M
+## SparkV1-10M-A7M
 
-Use the Chat GGUF for interactive chat and the server. It includes the tokenizer, template and n-gram memory.
-The Base model works with raw prompts in `generate`, `score` and `perplexity`. Its auxiliary MTP head is unused.
+Use the [Spark V1 Chat GGUF](https://huggingface.co/rusting-studio/SparkV1-10M-A7M) for interactive chat and the server. It includes the tokenizer, template and n-gram memory.
 
 ```bash
-M=Kaze-T1-10M-A7M-chat-F32.gguf
+M=SparkV1-10M-A7M-chat-F32.gguf
 rustingstrata check --model "$M"
 rustingstrata chat --model "$M" --temp 0
 rustingstrata serve --model "$M" --addr 127.0.0.1:8080
 rustingstrata bench --model "$M" --pp 32,384 --tg 128
 ```
 
-With F32 and greedy decoding, asking `Tell me something cool` gives `A day on Venus is longer than its year.`
-F8, Q6_K and Q4_K can give different replies. The CPU forward expands the transformer weights to F32 once
-and reads only the needed rows of the memory tables from the GGUF. Passing `--gpu` still runs KazeT on the CPU.
+With F32 and greedy decoding, asking `Tell me something cool` gives `The Pacific is the largest ocean on Earth.`
+Other quantizations can give different replies. The CPU forward expands the transformer weights to F32 once
+and reads only the needed rows of the memory tables from the GGUF. Passing `--gpu` still runs Spark on the CPU.
 
-The default context is 512 tokens including the reply. Explicit `--ctx` values up to 2048 are supported,
-but the model was trained at 512. The benchmark counts all requested decode steps even across end markers.
+The default context is 512 tokens including the reply. Explicit `--ctx` values can reach the checkpoint limit, up to 32,768 tokens. Recall at long lengths is experimental. The benchmark counts all requested decode steps even across end markers.
 
-To check all four Chat files against native reference results, set `STRATA_KAZET_DIR` to their folder and run
-`cargo test --release --lib kazet:: -- --include-ignored`.
+To check all four Chat files against native reference results, set `STRATA_SPARK_DIR` to their folder and run
+`cargo test --release --lib spark:: -- --include-ignored`.
 
 ## MiniCPM5-15B-A2.5B
 
