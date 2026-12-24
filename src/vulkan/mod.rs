@@ -1342,7 +1342,16 @@ impl Vk {
         }
         let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &y, &(nd as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
         let (gk, gks) = match self.0.coop_i8 { 32 => ("gemmi", "gemmi_s"), 16 => ("gemmi_16", "gemmi_s_16"), _ => ("gemmi_dp", "gemmi_dp") };
-        self.run(if self.0.coop_i8 == 0 { if self.0.mm { "gemmi_mm" } else { "gemmi_dp" } } else if sm { gks } else { gk }, &spec, grid, &args)?;
+        let kernel = if self.0.coop_i8 == 0 { if self.0.mm { "gemmi_mm" } else { "gemmi_dp" } } else if sm { gks } else { gk };
+        if kernel == "gemmi_dp" {
+            // Opt-in single-buffered gemmi_dp (STRATA_VK_GEMMI_SINGLE=1): default stays double-buffered on every device.
+            static SINGLE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            let single = *SINGLE.get_or_init(|| (std::env::var("STRATA_VK_GEMMI_SINGLE").as_deref() == Ok("1")) as u32);
+            let spec6 = [spec[0], spec[1], spec[2], spec[3], spec[4], single];
+            self.run("gemmi_dp", &spec6, grid, &args)?;
+        } else {
+            self.run(kernel, &spec, grid, &args)?;
+        }
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
     }
