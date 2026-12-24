@@ -831,7 +831,8 @@ impl Engine {
         let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
         let looks = if arch == rusting_strata::nemochonk::ARCH { self.mtp.is_some_and(|n| n > 0) && !has_nextn_block(&g) }
             else { self.gpu && self.mtp != Some(0) && !model_has_mtp(&g, false) && !arch.is_empty() && !rusting_strata::config::OWN_ARCHS.contains(&arch) };
-        if looks && self.aux_model_path().is_none()
+        let given = if arch == rusting_strata::nemochonk::ARCH { self.nemo_head_path() } else { self.aux_model_path() };
+        if looks && given.is_none()
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -1419,6 +1420,8 @@ impl Engine {
     fn nemo_head<'a>(&self, g: &'a Gguf, aux: &'a Option<Gguf>) -> Option<&'a Gguf> {
         aux.as_ref().or_else(|| (self.mtp.is_some_and(|n| n > 0) && has_nextn_block(g)).then_some(g))
     }
+    /// The head file to open for NemoChonk: `--mtp-model` only, since `own_warn` says `--draft-model` is ignored.
+    fn nemo_head_path(&self) -> Option<&Path> { self.mtp_model.as_deref() }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -3317,7 +3320,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                let aux_g = open_mtp_gguf(engine.aux_model_path())?;
+                let aux_g = open_mtp_gguf(engine.nemo_head_path())?;
                 return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), engine.nemo_head(&g, &aux_g));
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
@@ -3887,7 +3890,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
-                let aux_g = open_mtp_gguf(engine.aux_model_path())?;
+                let aux_g = open_mtp_gguf(engine.nemo_head_path())?;
                 return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, engine.nemo_head(&g, &aux_g));
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
@@ -4709,7 +4712,7 @@ fn bench_nemochonk(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize,
     use rusting_strata::nemochonk::{chat, forward::NemoModel};
     rusting_strata::deepseek::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let aux = open_mtp_gguf(engine.aux_model_path())?;
+    let aux = open_mtp_gguf(engine.nemo_head_path())?;
     let mut m = NemoModel::new(g)?;
     let head = engine.nemo_head(g, &aux);
     if let Some(h) = head { m.attach_mtp(h)?; }
@@ -6976,7 +6979,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
-        aux_g = if arch == rusting_strata::nemochonk::ARCH { open_mtp_gguf(engine.aux_model_path())? } else { None };
+        aux_g = if arch == rusting_strata::nemochonk::ARCH { open_mtp_gguf(engine.nemo_head_path())? } else { None };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
@@ -8565,6 +8568,16 @@ mod flag_tests {
         let given = <T as clap::Parser>::parse_from(["t", "--vram-margin", "0"]).e;
         assert!(given.margin_given());
         assert_eq!(given.margin_spec(), ["0"]);
+    }
+
+    /// NemoChonk ignores `--draft-model`: the file must not be opened as its MTP head, nor hide `--mtp-model`.
+    #[test]
+    fn nemochonk_takes_its_head_from_mtp_model_only() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let head = |args: &[&str]| <T as clap::Parser>::parse_from([&["t"], args].concat()).e.nemo_head_path().map(|p| p.to_path_buf());
+        assert_eq!(head(&["--draft-model", "d.gguf"]), None);
+        assert_eq!(head(&["--draft-model", "d.gguf", "--mtp-model", "h.gguf"]), Some("h.gguf".into()));
     }
 
     #[test]
