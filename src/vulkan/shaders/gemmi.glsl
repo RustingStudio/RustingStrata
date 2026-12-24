@@ -123,6 +123,13 @@ void main() {
     bool nv = ri.length() == 8;
     [[unroll]] for (uint i = 0; i < ri.length(); i++) nv = nv && ri[i] == g + 8 * (i >> 2) && ci[i] == 2 * t + (i & 1) + 8 * ((i >> 1) & 1);
     nv = subgroupAll(nv);
+#if COOP_K == 16
+    // rd: the layout of RADV on RDNA4: a lane holds 8 rows next to each other of one column.
+    uint rr = 8 * (LANE >> 4), rc = LANE & 15;
+    bool rd = ri.length() == 8;
+    [[unroll]] for (uint i = 0; i < ri.length(); i++) rd = rd && ri[i] == rr + i && ci[i] == rc;
+    rd = subgroupAll(rd);
+#endif
 #else
     const bool nv = true;
 #endif
@@ -194,6 +201,23 @@ void main() {
                         if (MIN) mb[nt][e] = wmn[xb][n][h * KS / 16];
                     }
             }
+#if COOP && COOP_K == 16
+            // RDNA layout: a lane's weight scale is that of one row per nt, its x scales those of 8 rows per mt, loaded once per h.
+            float ra[2][8], rs[2][8], rb[2], rm[2];
+            if (rd) {
+                [[unroll]] for (uint mt = 0; mt < 2; mt++) if (!sm || mt == 0)
+                    [[unroll]] for (uint i = 0; i < 8; i++) {
+                        uint r = bm + 16 * mt + rr + i;
+                        ra[mt][i] = xd[xb][r][h * KS / 32];
+                        if (MIN) rs[mt][i] = KS == 32 ? xsum[xb][r][2 * h] + xsum[xb][r][2 * h + 1] : xsum[xb][r][h];
+                    }
+                [[unroll]] for (uint nt = 0; nt < 2; nt++) {
+                    uint n = bn + 16 * nt + rc;
+                    rb[nt] = wsc[xb][n][h * KS / 16];
+                    if (MIN) rm[nt] = wmn[xb][n][h * KS / 16];
+                }
+            }
+#endif
             [[unroll]] for (uint mt = 0; mt < 2; mt++)
                 [[unroll]] for (uint nt = 0; nt < 2; nt++) if (!sm || mt == 0 && (nt == 0 || SM == 2)) {
 #if COOP
@@ -220,6 +244,11 @@ void main() {
                         [[unroll]] for (uint i = 0; i < 8; i++)
                             scale_add(acc[mt][nt][i], c[i], da[mt][i >> 2], db[nt][i & 3], sa[mt][i >> 2], mb[nt][i & 3]);
                     }
+#if COOP && COOP_K == 16
+                    else if (rd) {
+                        [[unroll]] for (uint i = 0; i < 8; i++) scale_add(acc[mt][nt][i], c[i], ra[mt][i], rb[nt], rs[mt][i], rm[nt]);
+                    }
+#endif
 #if COOP
                     else {
                         [[unroll]] for (uint i = 0; i < c.length(); i++) {

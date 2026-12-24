@@ -20,11 +20,11 @@ wave64 path was tested on Radeon VII (Vega 20) with RADV Mesa 26.0.8. Expect pro
 `STRATA_VERBOSE=1` prints one line with what the driver has:
 
 ```
-vulkan: AMD Radeon RX 9070 XT (radv Mesa 26.2.5), device-coherent memory yes, cooperative matrix f16 yes int8 no, conditional rendering yes
+vulkan: AMD Radeon RX 9070 XT (radv Mesa 26.2.5), device-coherent memory yes, cooperative matrix f16 yes int8 yes (16x16x16), conditional rendering yes
 ```
 
 - `device-coherent memory` must be `yes` when not all experts fit in VRAM.
-- `cooperative matrix` speeds up prefill. `int8 no` is normal on RDNA.
+- `cooperative matrix` speeds up prefill. On RADV, `int8 yes (16x16x16)` is normal on RDNA4 and `int8 no` on RDNA2 and older.
 - `conditional rendering`: with `no`, a slow CPU expert worker is an error.
 
 Current builds add `int8 dot product` and `maxComputeSharedMemorySize` to the line.

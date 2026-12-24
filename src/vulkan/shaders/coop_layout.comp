@@ -1,0 +1,27 @@
+#version 460
+// Whether the elements of a 16 x 16 cooperative matrix are where gemmi_r expects them (Vulkan leaves that to the driver): invocation l of
+// 32 holds in element e of an int32 accumulator row 8 (l / 16) + e of column l % 16, and in element e of an int8 B matrix the same.
+// o = 1 if so, else 2.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 32) in;
+#include "common.glsl"
+layout(push_constant) uniform P { U32 o; } p;
+shared uint ix[256], ib[64];
+void main() {
+    uint l = gl_LocalInvocationID.x;
+    for (uint i = l; i < 256; i += 32) ix[i] = i;
+    for (uint i = l; i < 64; i += 32) ib[i] = pack4(int(4 * i), int(4 * i + 1), int(4 * i + 2), int(4 * i + 3));
+    barrier();
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(c, ix, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, ib, 0, 4, gl_CooperativeMatrixLayoutRowMajor);
+    bool ok = gl_SubgroupSize == 32 && c.length() == 8 && b.length() == 8;
+    if (ok) for (uint e = 0; e < 8; e++) {
+        uint want = 16 * (8 * (LANE >> 4) + e) + (LANE & 15);
+        ok = ok && uint(c[e]) == want && (uint(int(b[e])) & 255) == want;
+    }
+    uint bad = subgroupAdd(ok ? 0u : 1u);
+    if (l == 0) p.o.v[0] = bad == 0 ? 1 : 2;
+}
