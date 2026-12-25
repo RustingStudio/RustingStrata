@@ -13,7 +13,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v
 layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
 const uint XM = 128, BK = 64, PW = (BK + 8) / 2;  // positions of a tile; smem pitch in words (2 halves each)
 shared uint xh[XM * PW], wh[64 * PW];
+#ifdef NO_FP16
+uint h2(float a, float b) { return packHalf2x16(vec2(a, b)); }
+#else
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+#endif
 // W step kb as halves: invocation decodes values 8 j .. 8 j + 7 of row tid / 8 (512 invocations: 64 rows x 8 parts).
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
     uint sb = kb / 4, part = kb % 4, r = tid / 8, j = tid % 8;

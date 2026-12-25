@@ -11,7 +11,15 @@ const uint PER = HD / 32;                     // dimensions per lane
 const uint BK = 8192 / HD;                    // keys per tile: 32, 64 or 128; 32 KB of f16 K plus V
 layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
 // K and V rows of the current key tile, all f16 (also with KV_Q8: ldkv rounds to f16, so this is exact).
+#ifdef NO_FP16
+shared uint16_t sk[8192], sv[8192];
+#define F32_TO_SH(x) uint16_t(packHalf2x16(vec2((x), 0.0)))
+#define SH_TO_F32(v) unpackHalf2x16(uint(v)).x
+#else
 shared float16_t sk[8192], sv[8192];
+#define F32_TO_SH(x) float16_t(x)
+#define SH_TO_F32(x) float(x)
+#endif
 uint tq_idx(uint j, uint lane, uint mode) {
     if (mode >= 4u && mode < 7) return PER == 2u ? 2u * lane + (j & 1u) : (j >> 2u) * 128u + 4u * lane + (j & 3u);
     return lane + 32u * j;
@@ -59,20 +67,20 @@ void main() {
             uint r = i / HD, c = i % HD, k = k0 + r;
             bool ok = k <= last_max;
             uint off = ok ? k * kvd + kvo + c : 0;
-            sk[i] = ok ? float16_t(ldkv_k(p.kc, off, HD)) : float16_t(0.0);
-            sv[i] = ok ? float16_t(ldkv_v(p.vc, off, HD)) : float16_t(0.0);
+            sk[i] = ok ? F32_TO_SH(ldkv_k(p.kc, off, HD)) : F32_TO_SH(0.0);
+            sv[i] = ok ? F32_TO_SH(ldkv_v(p.vc, off, HD)) : F32_TO_SH(0.0);
         }
         barrier();
         if (live) for (uint r = 0; r < BK; r++) {
             uint k = k0 + r;
             if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + q, k))) continue;
             float s = 0.0;
-            [[unroll]] for (uint j = 0; j < PER; j++) s += qv[j] * float(sk[r * HD + tq_idx(j, lane, KV_MODE)]);
+            [[unroll]] for (uint j = 0; j < PER; j++) s += qv[j] * SH_TO_F32(sk[r * HD + tq_idx(j, lane, KV_MODE)]);
             s = W64 ? warp_sum(s) : subgroupAdd(s);
             float mn = first ? s : max(m, s), c = first ? 0.0 : expf_(m - mn), e = expf_(s - mn);
             l = first ? e : fma(l, c, e);
             first = false;
-            [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = fma(e, float(sv[r * HD + tq_idx(j, lane, VKV_MODE)]), acc[j] * c);
+            [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = fma(e, SH_TO_F32(sv[r * HD + tq_idx(j, lane, VKV_MODE)]), acc[j] * c);
             m = mn;
         }
     }

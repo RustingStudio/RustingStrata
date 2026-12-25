@@ -120,6 +120,26 @@ const SPV: &[(&str, &[u8])] = &[
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
 ];
 
+/// Kernels using half/f16 helpers, built with `-DNO_FP16` by `tools/gen_spirv.sh` for devices without `shaderFloat16`.
+const SPV_NOFP16: &[(&str, &[u8])] = &[
+    ("attn_decode", include_bytes!("spv/attn_decode_nofp16.spv")),
+    ("attn_decode_llama", include_bytes!("spv/attn_decode_llama_nofp16.spv")),
+    ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp_nofp16.spv")),
+    ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama_nofp16.spv")),
+    ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile_nofp16.spv")),
+    ("attn_sel", include_bytes!("spv/attn_sel_nofp16.spv")),
+    ("dequant", include_bytes!("spv/dequant_nofp16.spv")),
+    ("gemm_f_dp", include_bytes!("spv/gemm_f_dp_nofp16.spv")),
+    ("gemm_f_mm", include_bytes!("spv/gemm_f_mm_nofp16.spv")),
+    ("gemv_f", include_bytes!("spv/gemv_f_nofp16.spv")),
+    ("ink_attn", include_bytes!("spv/ink_attn_nofp16.spv")),
+    ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill_nofp16.spv")),
+    ("ink_clip", include_bytes!("spv/ink_clip_nofp16.spv")),
+    ("kv_store", include_bytes!("spv/kv_store_nofp16.spv")),
+    ("moe_gemv_f", include_bytes!("spv/moe_gemv_f_nofp16.spv")),
+    ("rms_norm", include_bytes!("spv/rms_norm_nofp16.spv")),
+];
+
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
 const SPV_NOFP64: &[(&str, &[u8])] = &[
@@ -269,6 +289,8 @@ struct Inner {
     gemv_wgs: u32,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
+    /// Device has shaderFloat16; without it the `SPV_NOFP16` variants run when available.
+    fp16: bool,
     /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
     /// NaN from it on Vega. AMD devices off RADV, unless STRATA_ATT_GQA_MIN is set.
     gqa1: bool,
@@ -465,7 +487,7 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     let missing: Vec<_> = [
         ("shaderInt16", int16), ("shaderInt64", int64), ("storageBuffer16BitAccess", f11.storage_buffer16_bit_access),
         ("bufferDeviceAddress", f12.buffer_device_address), ("storageBuffer8BitAccess", f12.storage_buffer8_bit_access),
-        ("shaderInt8", f12.shader_int8), ("shaderFloat16", f12.shader_float16), ("vulkanMemoryModel", f12.vulkan_memory_model),
+        ("shaderInt8", f12.shader_int8), ("vulkanMemoryModel", f12.vulkan_memory_model),
         ("vulkanMemoryModelDeviceScope", f12.vulkan_memory_model_device_scope),
         ("subgroupSizeControl", f13.subgroup_size_control), ("computeFullSubgroups", f13.compute_full_subgroups),
         ("shaderIntegerDotProduct", f13.shader_integer_dot_product),
@@ -585,6 +607,12 @@ impl Vk {
             unsafe { instance.get_physical_device_features2(pd, &mut f) };
             f.features.shader_float64 == vk::TRUE
         };
+        let fp16 = std::env::var_os("STRATA_VK_NO_FP16").is_none() && {
+            let mut f12_q = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f_q = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_q);
+            unsafe { instance.get_physical_device_features2(pd, &mut f_q) };
+            f12_q.shader_float16 == vk::TRUE
+        };
         let name_up = name.to_ascii_uppercase();
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
@@ -614,7 +642,7 @@ impl Vk {
         let mut fcoop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
-            .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
+            .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(fp16).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true)
             .shader_integer_dot_product(true);
         let mut f = features(&mut f11, &mut f12, &mut f13);
@@ -698,7 +726,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, fp16, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1053,7 +1081,8 @@ impl Inner {
     /// The pipeline of kernel `name` with specialization constants `spec` (ids 0, 1, ...), created on first use.
     fn pipeline(&self, st: &mut State, name: &'static str, spec: &[u32]) -> anyhow::Result<vk::Pipeline> {
         if let Some(&p) = st.pipes.get(&(name, spec.to_vec())) { return Ok(p); }
-        let code: &[u8] = (if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) })
+        let code: &[u8] = (if self.fp16 { None } else { SPV_NOFP16.iter().find(|s| s.0 == name) })
+            .or_else(|| if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) })
             .or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;
@@ -2660,6 +2689,34 @@ mod tests {
         assert!(mag > 1e-3, "attention output is too small to compare: max |out| {mag:e}");
         assert!(diff <= 5e-3 * mag.max(1e-3), "gather vs sweep across tile boundaries: max |diff| {diff:e} of max |out| {mag:e}");
     }
+
+    #[test]
+    fn nofp16_spv_capabilities() {
+        const OP_CAPABILITY: u16 = 17;
+        const CAP_FLOAT16: u32 = 9;
+        const CAP_FLOAT64: u32 = 10;
+
+        for (name, bytes) in SPV_NOFP16 {
+            assert!(bytes.len() >= 20 && bytes.len() % 4 == 0, "{name}: invalid SPIR-V size");
+            let forbid_fp64 = matches!(*name, "ink_clip" | "kv_store" | "rms_norm");
+            let mut i = 20; // skip 5-word SPIR-V header
+            while i < bytes.len() {
+                let word = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+                let opcode = (word & 0xffff) as u16;
+                let count = (word >> 16) as usize;
+                assert!(count > 0 && i + count * 4 <= bytes.len(), "{name}: truncated instruction");
+                if opcode == OP_CAPABILITY && count >= 2 {
+                    let cap = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap());
+                    assert_ne!(cap, CAP_FLOAT16, "{name} declares OpCapability Float16");
+                    if forbid_fp64 {
+                        assert_ne!(cap, CAP_FLOAT64, "{name} declares OpCapability Float64");
+                    }
+                }
+                i += count * 4;
+            }
+        }
+    }
+
 
     #[test]
     fn fixed_subgroup_without_size_requests() {
