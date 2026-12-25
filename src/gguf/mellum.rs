@@ -393,6 +393,67 @@ fn cpu_logits() {
 }
 
 #[test]
+fn swa_boundary_and_kv_precision_self_parity() {
+    use crate::model::{CpuKvPrecision, LayerState};
+
+    let g = tiny("swa_parity");
+    let mut m = Model::load_with_matvec(&g, None, &[], false).unwrap();
+    // Exercise the production 1024-token SWA boundary across positions 1023..=1025.
+    m.cfg.n_swa = 1024;
+    let ids: Vec<u32> = (0..1026u32).map(|i| (i * 17 + 3) % 256).collect();
+
+    // Verify default CPU KV precision is F32.
+    let default_st = State::new(&m.cfg);
+    match &default_st.layers[0] {
+        LayerState::Attn { k, v, .. } => {
+            assert_eq!(k.precision(), CpuKvPrecision::F32);
+            assert_eq!(v.precision(), CpuKvPrecision::F32);
+        }
+        _ => panic!("expected attention layer"),
+    }
+
+    let mut f32_final = Vec::new();
+    let mut f16_final = Vec::new();
+    for kv in [CpuKvPrecision::F32, CpuKvPrecision::F16] {
+        let mut seq = State::new_with_kv(&m.cfg, kv);
+        let mut batch = State::new_with_kv(&m.cfg, kv);
+        // Batched prefill through 1023 tokens matches sequential stepping.
+        let mut seq_1023 = Vec::new();
+        for &id in &ids[..1023] {
+            seq_1023 = m.step(&mut seq, id);
+        }
+        let batch_1023 = m.prefill(&mut batch, &ids[..1023], &mut |_| {});
+        assert_eq!(batch.pos, 1023);
+        let diff_1023 = seq_1023.iter().zip(&batch_1023).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff_1023 < 1e-5, "kv={kv:?} pos=1022 max_diff={diff_1023}");
+
+        // Cross the 1024-token SWA boundary (positions 1023, 1024, 1025).
+        for pos in 1023..=1025 {
+            let ls = m.step(&mut seq, ids[pos]);
+            let lb = m.step(&mut batch, ids[pos]);
+            let diff = ls.iter().zip(&lb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(diff < 1e-5, "kv={kv:?} pos={pos} max_diff={diff}");
+            if pos == 1025 {
+                if kv == CpuKvPrecision::F32 { f32_final = lb; } else { f16_final = lb; }
+            }
+        }
+
+        // Full batched prefill over 0..=1025 agrees with sequential stepping at pos=1025.
+        let mut full_batch = State::new_with_kv(&m.cfg, kv);
+        let full_out = m.prefill(&mut full_batch, &ids, &mut |_| {});
+        assert_eq!(full_batch.pos, 1026);
+        let target = if kv == CpuKvPrecision::F32 { &f32_final } else { &f16_final };
+        let full_diff = full_out.iter().zip(target).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(full_diff < 1e-5, "kv={kv:?} full prefill vs step max_diff={full_diff}");
+    }
+
+    // F16 KV stays close to F32 KV across the SWA boundary.
+    assert!(f32_final.iter().all(|x| x.is_finite()) && f16_final.iter().all(|x| x.is_finite()));
+    let kv_diff = f32_final.iter().zip(&f16_final).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(kv_diff < 2e-2, "F32 vs F16 KV max_diff={kv_diff}");
+}
+
+#[test]
 fn instruct_chat() {
     use crate::chat::{Call, Jinja, Json, Msg, Template};
     // JetBrains Mellum2.1 Instruct GGUF @a7b59537ac5f9405d641b1dbef6ba3a6ba8c0ab1 (Apache-2.0).

@@ -1680,11 +1680,11 @@ impl<'a> Model<'a> {
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
-        if flash_attention::try_attention(
-            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks,
-            ops::reductions::ReductionPolicy::FP32,
+        if flash_attention::try_attention_if(
+            mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled(),
+            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks, red,
         ) {
-            // Handled by opt-in blocked CPU Flash Attention (`STRATA_CPU_FLASH_ATTN=1`).
+            // Handled by blocked CPU Flash Attention (Mellum default or STRATA_CPU_FLASH_ATTN=1).
         } else if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
             && let (KvBuf::F32(keys), KvBuf::F32(values)) = (&*kc, &*vc) {
             out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
