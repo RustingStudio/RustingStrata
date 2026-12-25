@@ -804,6 +804,33 @@ pub(crate) mod dev {
         assert_eq!(d.expert_grouped((0x1000, 64), &data, GgmlType::F32, 0, 0, 1.0, false), Some(0));
         assert!(d.group.is_none());
     }
+    /// Test only: this process's GPUs are stubs with `scratch` floats of input and of output and `free` bytes each, and hold `resident[i]` = (GPU,
+    /// matrix) under the ids returned.
+    #[cfg(test)]
+    pub(in crate::deepseek) fn stub_gpus(gpus: usize, scratch: usize, free: usize, resident: &[(usize, Mat)], like: impl Fn(usize) -> crate::expert_cache::tests::RowsGpu) -> (Vec<u32>, Vec<std::sync::Arc<crate::expert_cache::tests::RowsGpu>>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (mut d, mut seen) = (Dev::default(), vec![]);
+        for index in 0..gpus {
+            let gpu = std::sync::Arc::new(like(index));
+            gpu.left.store(usize::MAX / 2, SeqCst);
+            let (be, empty) = (crate::expert_cache::tests::rows_stub(gpu.clone()), || Buf::new(0, 0, ()));
+            let [x, y, stage] = [4 * scratch, 4 * scratch, 1 << 14].map(|n| be.alloc(n).unwrap());
+            gpu.asked.lock().unwrap().clear();
+            (gpu.left.store(free, SeqCst), gpu.least.store(free, SeqCst));
+            d.parts.push(Part { index, be, ts: vec![], x, y, stage, bytes: 0, budget: 0, room: 0, device: index, hits: 0, fills: 0,
+                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+            seen.push(gpu);
+        }
+        let ids = resident.iter().map(|(g, m)| {
+            let ts = &mut d.parts[*g].ts;
+            ts.push(GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(m.data.as_ptr() as u64, m.data.len(), ())).with_scale(m.scale));
+            seen[*g].held.lock().unwrap().push((m.data.as_ptr() as u64, m.data.len()));
+            (*g as u32) << SHIFT | (ts.len() - 1) as u32
+        }).collect();
+        DEV.clear_poison();
+        (*OPEN.lock().unwrap(), *DEV.lock().unwrap()) = (Some(true), d);
+        (ids, seen)
+    }
     #[test]
     fn placed_lru_matches_scan() {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -2692,6 +2719,76 @@ pub(crate) mod dev {
             drop(owned);
             Some(y)
         }
+        /// Whether a chunk's experts, whose first gate is `m`, can be queued at all: only on a split whose GPUs can say what grows.
+        pub(in crate::deepseek) fn queues(&self, m: &Mat) -> bool { self.parts.len() > 1 && self.parts.iter().any(|p| p.be.rows_ready(m.ty, m.cols, 1)) }
+        /// How many experts from the first on, each with its input rows, can be queued before anything is waited for, so that nothing but the
+        /// waiting changes: every matrix lies on a GPU, its rows fit the scratch, and no launch allocates. What is staged,
+        /// too large, or needs a larger buffer ends the run: it allocates, and so has to come where it always came. So does an expert of
+        /// another shape than the first: `rows_queued` packs rows of one width.
+        pub(in crate::deepseek) fn ready_run(&self, experts: &[([Mat; 3], Vec<&[f32]>)]) -> usize {
+            let ready = |m: &Mat, n: usize| m.gpu.filter(|&i| i != STAGED).is_some_and(|i| {
+                let p = &self.parts[gpu_of(i)];
+                // Every input and output starts on 16 bytes.
+                (m.rows | m.cols) % 4 == 0 && n * m.cols <= p.x.len() / 4 && n * m.rows <= p.y.len() / 4 && p.be.rows_ready(m.ty, m.cols, n)
+            });
+            experts.iter().take_while(|(m, xs)| {
+                let [g, u, d] = m;
+                let first = &experts[0].0[0];
+                (g.rows, g.cols) == (first.rows, first.cols) && !xs.is_empty() && xs.iter().all(|x| x.len() == g.cols) && u.cols == g.cols && (u.rows, d.cols) == (g.rows, g.rows) && m.iter().all(|m| ready(m, xs.len()))
+            }).count()
+        }
+        /// Rows did not reach a GPU or did not come back. What is queued may still use the buffers: try to wait for it (that can fail too), then give up.
+        fn lost(&self, e: anyhow::Error) -> ! {
+            for p in &self.parts { let _ = p.be.sync(); }
+            panic!("DeepSeek experts' rows were lost between host and GPU: {e:#}")
+        }
+        /// `rows` of each job, (matrix, its input in `sets`), by the launch `rows` makes for it on the same GPU, with one wait for as many jobs
+        /// as the scratch of a GPU holds. The jobs are those of a `ready_run`. None: the GPU refused the launch. A copy to or from a GPU
+        /// that fails is no refusal: it ends the request like one in `gemv`, and the poisoned lock keeps the GPUs from the next one.
+        pub(in crate::deepseek) fn rows_queued(&self, sets: &[&[&[f32]]], jobs: &[(Mat, usize)]) -> Vec<Option<Vec<f32>>> {
+            let mut out = vec![None; jobs.len()];
+            let mut left = vec![vec![]; self.parts.len()];
+            for (i, (m, _)) in jobs.iter().enumerate() { left[gpu_of(m.gpu.unwrap())].push(i); }
+            let mut left: Vec<&[usize]> = left.iter().map(|l| l.as_slice()).collect();
+            while left.iter().any(|l| !l.is_empty()) {
+                // Every GPU's launches are queued before the first readback, so the GPUs compute at the same time.
+                let queued: Vec<_> = left.iter_mut().zip(&self.parts).map(|(l, p)| {
+                    // (job, start of its input, start of its output), the inputs, and the floats of both.
+                    let (mut wave, mut inputs, mut nx, mut ny) = (vec![], vec![], 0, 0);
+                    for &i in l.iter() {
+                        let (m, s) = &jobs[i];
+                        let n = sets[*s].len();
+                        // A gate and its up read the same rows.
+                        let new = inputs.last().is_none_or(|&(last, _)| last != *s);
+                        let x = if new { n * m.cols } else { 0 };
+                        if nx + x > p.x.len() / 4 || ny + n * m.rows > p.y.len() / 4 { break; }
+                        if new { inputs.push((*s, nx)); }
+                        wave.push((i, inputs.last().unwrap().1, ny));
+                        (nx, ny) = (nx + x, ny + n * m.rows);
+                    }
+                    *l = &l[wave.len()..];
+                    if wave.is_empty() { return (wave, 0); }
+                    let rows: Vec<&[f32]> = inputs.iter().flat_map(|&(s, _)| sets[s]).copied().collect();
+                    let mut x = vec![0f32; nx];
+                    x.par_chunks_mut(rows[0].len()).zip(&rows).for_each(|(x, r)| x.copy_from_slice(r));
+                    p.be.put(&x, &p.x, 0).unwrap_or_else(|e| self.lost(e));
+                    wave.retain(|&(i, xo, yo)| {
+                        let (m, s) = &jobs[i];
+                        let (w, n, x, y) = (self.tensor(m.gpu.unwrap()), sets[*s].len(), p.x.addr() + 4 * xo as u64, p.y.addr() + 4 * yo as u64);
+                        if n <= 4 { p.be.gemvn(w, x, m.cols, y, m.rows, n) } else { p.be.gemm_dense(w, n, x, m.cols, y, m.rows, 0) }.is_ok()
+                    });
+                    (wave, ny)
+                }).collect();
+                for ((wave, ny), p) in queued.into_iter().zip(&self.parts) {
+                    if wave.is_empty() { continue; }
+                    trip();
+                    let y: Vec<f32> = p.be.get(&p.y, 0, ny).unwrap_or_else(|e| self.lost(e));
+                    let rows: Vec<_> = wave.par_iter().map(|&(i, _, yo)| { let (m, s) = &jobs[i]; (i, y[yo..yo + sets[*s].len() * m.rows].to_vec()) }).collect();
+                    for (i, y) in rows { out[i] = Some(y); }
+                }
+            }
+            out
+        }
         /// The routed experts of a chunk of tokens, all on the device. `x`: one row of activations a token. Expert i
         /// (`gus[i]`: its gate rows then its up rows, both times `gs[i]`; `downs[i]`) runs on `pairs[i]`, a list of (token, slot of the
         /// expert among the `k` of that token, router weight). Returns per token the weighted sum of these experts'
@@ -4291,6 +4388,18 @@ pub fn situ_experts_split(gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], beta
 pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
     // A host matrix does not take the device lock: its rows run while another thread holds the device.
     if let Some(y) = dev::get().filter(|_| m.gpu.is_some()).and_then(|d| d.lock().unwrap().rows(m, xs)) { return y; }
+    matvec_rows_refused(m, xs)
+}
+
+/// `matvec_rows` of the jobs of a `dev::ready_run`, (matrix, its input in `sets`), with the same values and fewer waits.
+pub(super) fn matvec_rows_queued(sets: &[&[&[f32]]], jobs: &[(Mat, usize)]) -> Vec<Vec<f32>> {
+    let y = dev::get().unwrap().lock().unwrap().rows_queued(sets, jobs);
+    // The lock is free again: what a GPU refused goes on as in `matvec_rows`, without asking for the same launch twice.
+    jobs.iter().zip(y).map(|((m, s), y)| y.unwrap_or_else(|| matvec_rows_refused(m, sets[*s]))).collect()
+}
+
+/// `matvec_rows` where no GPU takes the rows together: a row at a time on the matrix's GPU, or on the CPU.
+fn matvec_rows_refused(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     if m.ty == GgmlType::MXFP4 && m.gpu.is_none() && m.int_dot().is_some()
         && let Some(y) = crate::cpu_moe::mxfp4::rows(m.data, m.rows, m.cols, m.scale, xs) { return y; }
