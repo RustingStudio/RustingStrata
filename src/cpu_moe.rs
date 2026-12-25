@@ -4,6 +4,8 @@
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod mxfp4;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod avx_vnni;
 
 use crate::model::Model;
 use crate::ops;
@@ -4297,6 +4299,15 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
+        // AVX-VNNI K-quants keep the AVX2 bits; `has_avx_vnni` also honours STRATA_NO_AVXVNNI=1.
+        if avx_vnni::has_avx_vnni() {
+            match ty {
+                GgmlType::Q4K => return Some(avx_vnni::dot_q4k),
+                GgmlType::Q5K => return Some(avx_vnni::dot_q5k),
+                GgmlType::Q6K => return Some(avx_vnni::dot_q6k),
+                _ => {}
+            }
+        }
         return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
     }
     // A build without AVX2 gets here with STRATA_SCALAR: the SSSE3 kernels have the bits of the scalar ones below.
@@ -4365,6 +4376,15 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
             match ty {
                 GgmlType::IQ2XXS => return Some(avx2::z::dot4_iq2xxs), GgmlType::IQ2XS => return Some(avx2::z::dot4_iq2xs), GgmlType::IQ2S => return Some(avx2::z::dot4_iq2s),
                 GgmlType::IQ3XXS => return Some(avx2::z::dot4_iq3xxs), GgmlType::IQ3S => return Some(avx2::z::dot4_iq3s), _ => {}
+            }
+        }
+        // AVX-VNNI without AVX-512VL (Core 12th–14th gen, Core Ultra, Arrow Lake): VEX vpdpbusd, same bits as AVX2.
+        if !vl && avx_vnni::has_avx_vnni() {
+            match ty {
+                GgmlType::Q4K => return Some(avx_vnni::dot4_q4k),
+                GgmlType::Q5K => return Some(avx_vnni::dot4_q5k),
+                GgmlType::Q6K => return Some(avx_vnni::dot4_q6k),
+                _ => {}
             }
         }
         macro_rules! k { ($f:ident) => { Some(if vl { avx2::vl::$f } else { avx2::$f }) } }
