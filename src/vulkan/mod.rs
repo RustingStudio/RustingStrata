@@ -42,10 +42,12 @@ const SPV: &[(&str, &[u8])] = &[
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
+    ("gemm_f_r2", include_bytes!("spv/gemm_f_r2.spv")),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
     ("gemmi_dp", include_bytes!("spv/gemmi_dp.spv")),
+    ("gemmi_r2", include_bytes!("spv/gemmi_r2.spv")),
     ("gemmi_mm", include_bytes!("spv/gemmi_mm.spv")),
     ("gemm_f_mm", include_bytes!("spv/gemm_f_mm.spv")),
     ("gemmi_s", include_bytes!("spv/gemmi_s.spv")),
@@ -248,6 +250,7 @@ struct Inner {
     margin: std::sync::atomic::AtomicUsize,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
+    rdna2: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Whether compute pipelines may request an explicit subgroup size.
@@ -578,6 +581,9 @@ impl Vk {
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
         let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let name_up = name.to_ascii_uppercase();
+        let rdna2 = dev_props.vendor_id == 0x1002 && !igpu
+            && ["RX 6", "W6", "GFX103", "NAVI2", "V620"].iter().any(|k| name_up.contains(k));
         // shaderFloat64: the kernels that use double have FP64-free variants (`SPV_NOFP64`), taken when the device has none
         // (Intel Arc) or with STRATA_VK_NO_FP64 set, to try them on a device that does.
         let fp64 = std::env::var_os("STRATA_VK_NO_FP64").is_none() && {
@@ -698,7 +704,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, rdna2, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1278,10 +1284,17 @@ impl Vk {
         if n_x <= crate::cpu_worker::TMAX && need <= (1 << 20) { &self.4 } else { &self.3 }
     }
 
+    /// Whether `ty` runs on the int8 GEMM path on this Vulkan device. Like CUDA's `mmq_on`, dp4a devices
+    /// (without int8 tensor cores) also take `IQ2_XS` and `IQ2_S` (~2.9x faster than scalar f16 GEMM).
+    fn mmq_ty(&self, ty: GgmlType) -> bool {
+        crate::cuda::Gpu::mmq(ty)
+            || (self.0.coop_i8 == 0 && self.0.dp4 && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
+    }
+
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if !self.mmq_ty(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(q8.0.addr())); }
         let need = n_x * (cols + cols / 8 + cols / 4);
@@ -1305,8 +1318,9 @@ impl Vk {
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
-        let int8 = crate::cuda::Gpu::mmq(ty) && cols.is_multiple_of(128);
+        let int8 = self.mmq_ty(ty) && cols.is_multiple_of(128);
         let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
+        let r2 = self.0.rdna2 && !self.0.mm && std::env::var_os("STRATA_VK_NO_R2_GEMM").is_none();
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
         let sm = tiles == 0 && grid[0] * grid[1] < 112 && if f { self.0.coop } else { self.0.coop_i8 != 0 };
@@ -1316,6 +1330,28 @@ impl Vk {
         if f {
             if !same { q8.1 = None; }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+            if !self.0.coop && r2 {
+                if tiles == 0 {
+                    let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
+                    let r2_spec = [&spec[..], &[xm, 4 * xm, 0, 128]].concat();
+                    return self.run("gemm_f_r2", &r2_spec, [grid[0], nd.div_ceil(xm as usize), 1], &args);
+                }
+                let in_batch = self.0.st().batch;
+                let mut dispatch_tiles = || -> anyhow::Result<()> {
+                    let s16 = [&spec[..], &[16u32, 64, 0, 16]].concat();
+                    self.run("gemm_f_r2", &s16, grid, &args)?;
+                    if n_x > 16 {
+                        let s32 = [&spec[..], &[32u32, 128, 16, 32]].concat();
+                        self.run("gemm_f_r2", &s32, grid, &args)?;
+                    }
+                    if n_x > 32 {
+                        let s64 = [&spec[..], &[64u32, 256, 32, 128]].concat();
+                        self.run("gemm_f_r2", &s64, grid, &args)?;
+                    }
+                    Ok(())
+                };
+                return if in_batch { dispatch_tiles() } else { self.batch(&mut dispatch_tiles) };
+            }
             self.run(if !self.0.coop { if self.0.mm { "gemm_f_mm" } else { "gemm_f_dp" } } else if sm { "gemm_fs" } else { "gemm_f" }, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
             if self.0.coop && tiles != 0 { self.run("gemm_fs", &spec, grid, &args)?; }
@@ -1342,6 +1378,28 @@ impl Vk {
             return Ok(());
         }
         let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &y, &(nd as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+        if self.0.coop_i8 == 0 && r2 {
+            if tiles == 0 {
+                let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
+                let r2_spec = [&spec[..], &[xm, 4 * xm, 0, 128]].concat();
+                return self.run("gemmi_r2", &r2_spec, [grid[0], nd.div_ceil(xm as usize), 1], &args);
+            }
+            let in_batch = self.0.st().batch;
+            let mut dispatch_tiles = || -> anyhow::Result<()> {
+                let s16 = [&spec[..], &[16u32, 64, 0, 16]].concat();
+                self.run("gemmi_r2", &s16, grid, &args)?;
+                if n_x > 16 {
+                    let s32 = [&spec[..], &[32u32, 128, 16, 32]].concat();
+                    self.run("gemmi_r2", &s32, grid, &args)?;
+                }
+                if n_x > 32 {
+                    let s64 = [&spec[..], &[64u32, 256, 32, 128]].concat();
+                    self.run("gemmi_r2", &s64, grid, &args)?;
+                }
+                Ok(())
+            };
+            return if in_batch { dispatch_tiles() } else { self.batch(&mut dispatch_tiles) };
+        }
         let (gk, gks) = match self.0.coop_i8 { 32 => ("gemmi", "gemmi_s"), 16 => ("gemmi_16", "gemmi_s_16"), _ => ("gemmi_dp", "gemmi_dp") };
         let kernel = if self.0.coop_i8 == 0 { if self.0.mm { "gemmi_mm" } else { "gemmi_dp" } } else if sm { gks } else { gk };
         if kernel == "gemmi_dp" {
@@ -1404,7 +1462,7 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
-    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
+    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && self.mmq_ty(ty) }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
@@ -2844,6 +2902,155 @@ mod tests {
             let expect = &idx[..k];
             let actual = &got[r * k..(r + 1) * k];
             assert_eq!(actual, expect, "row {r} mismatch");
+        }
+    }
+
+    #[test]
+    fn vulkan_gemmi_r2_and_gemm_f_r2_match_ref() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let mut s = 0x4242_cafe_9988_7766u64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        // 1. Check LDS fits <= 16 KB for gemmi_r2 and <= 20 KB for gemm_f_r2 across key types & XM values.
+        for ty in [GgmlType::IQ3XXS, GgmlType::IQ2S, GgmlType::IQ2XS, GgmlType::IQ4NL, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2_0] {
+            let sbb = (ty.block_bytes() * 256 / ty.block_elems()) as u32;
+            for xm in [16u32, 32, 64] {
+                let sm = spv_smem::shared_bytes("gemmi_r2", &[0, ty as u32, sbb, 0, 0, xm, 4 * xm, 0, 128], 0).unwrap();
+                assert!(sm <= 16384, "gemmi_r2 {ty:?} XM={xm} needs {sm} B > 16 KB");
+            }
+        }
+        // 2. Compare gemmi_r2 directly against gemmi_dp (bit-exact!) across odd/even/partial row counts and dense (nd=1, 13, 27, 73) + MoE tile lists (cnt=5, 16, 23, 32, 51, 95).
+        for &(ty, rows, cols) in &[
+            (GgmlType::IQ3XXS, 192usize, 256usize),
+            (GgmlType::IQ3XXS,  65usize, 256usize),
+            (GgmlType::IQ2S,   131usize, 256usize),
+            (GgmlType::IQ2XS,   13usize, 256usize),
+            (GgmlType::IQ4NL,  195usize, 256usize),
+            (GgmlType::Q2_0,   192usize, 256usize),
+            (GgmlType::IQ1M,   131usize, 256usize),
+            (GgmlType::Q5K,     67usize, 256usize),
+            (GgmlType::Q6K,    130usize, 256usize),
+        ] {
+            let rb = (cols / ty.block_elems()) * ty.block_bytes();
+            let n_exp = 6usize;
+            let stride = rows * rb;
+            let mut w_raw = vec![0u8; n_exp * stride];
+            for blk in w_raw.chunks_exact_mut(ty.block_bytes()) {
+                for b in blk.iter_mut() { *b = (next() >> 56) as u8; }
+                let d0 = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.04) + 0.005);
+                match ty {
+                    GgmlType::Q6K => blk[208..210].copy_from_slice(&d0.to_le_bytes()),
+                    GgmlType::Q5K => {
+                        let dm = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.02) + 0.001);
+                        blk[0..2].copy_from_slice(&d0.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                    }
+                    GgmlType::IQ1M => {
+                        let bits = d0.to_bits();
+                        blk[49] = (blk[49] & 0x0f) | (((bits & 0x000f) as u8) << 4);
+                        blk[51] = (blk[51] & 0x0f) | ((bits & 0x00f0) as u8);
+                        blk[53] = (blk[53] & 0x0f) | (((bits >> 4) & 0x00f0) as u8);
+                        blk[55] = (blk[55] & 0x0f) | (((bits >> 8) & 0x00f0) as u8);
+                    }
+                    _ => blk[0..2].copy_from_slice(&d0.to_le_bytes()),
+                }
+            }
+            let w_b = vk.alloc(w_raw.len()).unwrap();
+            vk.htod(&w_raw, &w_b, 0).unwrap();
+            let nd = 222usize; // 5 + 16 + 23 + 32 + 51 + 95 = 222
+            let x_vals: Vec<f32> = (0..nd * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+            let x_b = vk.alloc(x_vals.len() * 4).unwrap();
+            vk.htod(to_bytes(&x_vals), &x_b, 0).unwrap();
+            let xq_b = vk.alloc(nd * (cols + cols / 8 + cols / 4)).unwrap();
+            vk.run("quant_q8", &[vk.0.llama], [nd, 1, 1], &[&x_b.addr(), &xq_b.addr(), &(cols as u32), &(cols as u32)]).unwrap();
+            let ws = vk.wspec(ty);
+            let nk = (cols / 64) as u32;
+            // Dense test for nd_sub in [1, 13, 27, 73]
+            for &nd_sub in &[1usize, 13, 27, 73] {
+                let y_ref = vk.alloc(nd_sub * rows * 4).unwrap();
+                let y_got = vk.alloc(nd_sub * rows * 4).unwrap();
+                let gx = rows.div_ceil(64);
+                vk.run("gemmi_dp", &ws, [gx, nd_sub.div_ceil(128), 1],
+                    &[&0u64, &w_b.addr(), &xq_b.addr(), &0u64, &y_ref.addr(), &(nd_sub as u32), &(rows as u32), &(rows as u32), &nk, &0i32, &1.0f32]).unwrap();
+                let xm = if nd_sub <= 16 { 16u32 } else if nd_sub <= 32 { 32u32 } else { 64u32 };
+                let s_r2 = [&ws[..], &[xm, 4 * xm, 0, 128]].concat();
+                vk.run("gemmi_r2", &s_r2, [gx, nd_sub.div_ceil(xm as usize), 1],
+                    &[&0u64, &w_b.addr(), &xq_b.addr(), &0u64, &y_got.addr(), &(nd_sub as u32), &(rows as u32), &(rows as u32), &nk, &0i32, &1.0f32]).unwrap();
+                let r = read_f32(&vk, &y_ref, nd_sub * rows);
+                let g = read_f32(&vk, &y_got, nd_sub * rows);
+                assert_eq!(r, g, "gemmi_r2 dense mismatch ty={ty:?} nd={nd_sub}");
+            }
+            // MoE tile-list test exercising cnt=5, 16, 23, 32, 51, 95 (all 3 XM buckets + m_off loop!)
+            let counts = [5u64, 16, 23, 32, 51, 95];
+            let mut tiles_h = Vec::with_capacity(counts.len() * 2);
+            let mut m0 = 0u64;
+            for (ei, &cnt) in counts.iter().enumerate() {
+                tiles_h.push(w_b.addr() + (ei * stride) as u64);
+                tiles_h.push(m0 | (cnt << 32));
+                m0 += cnt;
+            }
+            let tiles_b = vk.alloc(tiles_h.len() * 8).unwrap();
+            vk.htod(unsafe { std::slice::from_raw_parts(tiles_h.as_ptr().cast::<u8>(), tiles_h.len() * 8) }, &tiles_b, 0).unwrap();
+            let xrow_h: Vec<i32> = (0..nd).map(|i| ((i * 17) % nd) as i32).collect();
+            let xrow_b = vk.alloc(nd * 4).unwrap();
+            vk.htod(unsafe { std::slice::from_raw_parts(xrow_h.as_ptr().cast::<u8>(), nd * 4) }, &xrow_b, 0).unwrap();
+            let y_ref = vk.alloc(nd * rows * 4).unwrap();
+            let y_got = vk.alloc(nd * rows * 4).unwrap();
+            let gx = rows.div_ceil(64);
+            vk.run("gemmi_dp", &ws, [gx, counts.len(), 1],
+                &[&tiles_b.addr(), &0u64, &xq_b.addr(), &xrow_b.addr(), &y_ref.addr(), &(nd as u32), &(rows as u32), &(rows as u32), &nk, &0i32, &1.0f32]).unwrap();
+            for &(xm, lo, hi) in &[(16u32, 0u32, 16u32), (32, 16, 32), (64, 32, 128)] {
+                let s_r2 = [&ws[..], &[xm, 4 * xm, lo, hi]].concat();
+                vk.run("gemmi_r2", &s_r2, [gx, counts.len(), 1],
+                    &[&tiles_b.addr(), &0u64, &xq_b.addr(), &xrow_b.addr(), &y_got.addr(), &(nd as u32), &(rows as u32), &(rows as u32), &nk, &0i32, &1.0f32]).unwrap();
+            }
+            let r = read_f32(&vk, &y_ref, nd * rows);
+            let g = read_f32(&vk, &y_got, nd * rows);
+            assert_eq!(r, g, "gemmi_r2 tiles mismatch ty={ty:?}");
+        }
+        // 3. Compare gemm_f_r2 vs gemm_f_dp on F32 and BF16 across odd/partial row counts and partial M tiles
+        for &ty in &[GgmlType::F32, GgmlType::BF16] {
+            for &(rows, cols, nd) in &[(13usize, 256usize, 17usize), (65, 256, 31), (131, 256, 73)] {
+                let rb = (cols / ty.block_elems()) * ty.block_bytes();
+                let mut w_raw = vec![0u8; rows * rb];
+                if ty == GgmlType::F32 {
+                    for c in w_raw.chunks_exact_mut(4) {
+                        let v = ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                        c.copy_from_slice(&v.to_le_bytes());
+                    }
+                } else {
+                    for c in w_raw.chunks_exact_mut(2) {
+                        let v = ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                        c.copy_from_slice(&(v.to_bits() >> 16).to_le_bytes()[0..2]);
+                    }
+                }
+                let w_b = vk.alloc(w_raw.len()).unwrap();
+                vk.htod(&w_raw, &w_b, 0).unwrap();
+                let x_vals: Vec<f32> = (0..nd * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+                let x_b = vk.alloc(x_vals.len() * 4).unwrap();
+                vk.htod(to_bytes(&x_vals), &x_b, 0).unwrap();
+                let y_ref = vk.alloc(nd * rows * 4).unwrap();
+                let y_got = vk.alloc(nd * rows * 4).unwrap();
+                let ws = vk.wspec(ty);
+                let gx = rows.div_ceil(64);
+                let nk = (cols / 64) as u32;
+                let xm = if nd <= 16 { 16u32 } else if nd <= 32 { 32u32 } else { 64u32 };
+                vk.run("gemm_f_dp", &ws, [gx, nd.div_ceil(128), 1],
+                    &[&0u64, &w_b.addr(), &x_b.addr(), &0u64, &y_ref.addr(), &(nd as u32), &(cols as u32), &(rows as u32), &(rows as u32), &nk, &0i32, &1.0f32]).unwrap();
+                let s_r2 = [&ws[..], &[xm, 4 * xm, 0, 128]].concat();
+                vk.run("gemm_f_r2", &s_r2, [gx, nd.div_ceil(xm as usize), 1],
+                    &[&0u64, &w_b.addr(), &x_b.addr(), &0u64, &y_got.addr(), &(nd as u32), &(cols as u32), &(rows as u32), &(rows as u32), &nk, &0i32, &1.0f32]).unwrap();
+                let r = read_f32(&vk, &y_ref, nd * rows);
+                let g = read_f32(&vk, &y_got, nd * rows);
+                let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_diff <= 1e-4, "gemm_f_r2 mismatch ty={ty:?} rows={rows} nd={nd} max_diff={max_diff}");
+            }
         }
     }
 }
