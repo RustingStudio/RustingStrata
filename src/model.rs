@@ -1643,7 +1643,8 @@ impl<'a> Model<'a> {
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
         if flash_attention::try_attention(
-            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks, red,
+            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks,
+            ops::reductions::ReductionPolicy::FP32,
         ) {
             // Handled by opt-in blocked CPU Flash Attention (`STRATA_CPU_FLASH_ATTN=1`).
         } else if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
