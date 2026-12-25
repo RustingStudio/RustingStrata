@@ -5495,6 +5495,8 @@ impl<'a> GpuModel<'a> {
                                 }
                             } else if nt == 1 {
                                 g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?;
+                            } else if nn == 0 {
+                                g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?;
                             }
                             if !gate_paired { mv(gate, "h", ne, "z", c.ssm_d_inner)?; }
                             if dense.is_some() {
@@ -5504,7 +5506,7 @@ impl<'a> GpuModel<'a> {
                             g.gemvq2(beta, alpha, p("h"), ne, p("hq"), b_dst, g_dst, nt)
                         })?;
                     }
-                    if nn == 0 { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }
+                    if nn == 0 && (mixer_gemm || rows || nt == 1) { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }
                     let scale = 1.0 / (dk as f32).sqrt();
                     if rows {
                         g.batch(&mut || {

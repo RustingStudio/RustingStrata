@@ -1,0 +1,137 @@
+#version 460
+// Per-stream RMSNorm of nt stacks of hc rows of n (rms_norm_streams), optionally fused with a preceding
+// hc_write (when out_ != 0) and inline Q8_0 quantization (when xq != 0).
+// Grid = (hc, nt, 1): workgroup (c, t) owns stream c of token t.
+// Caches updated r[0..n) in 8 KB LDS for n <= 2048 so pass 2 avoids a global memory round-trip and memoryBarrierBuffer.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32C { uint v[]; };
+layout(push_constant) uniform P {
+    F32 r;
+    F32 out_;
+    F32 inj;
+    F32 w;
+    F32 xn;
+    U32 xq;
+    U32C cnt;
+    uint n;
+    uint hc;
+    uint clear;
+    float eps;
+} p;
+
+shared uint s_ticket;
+shared float sr[2048u];
+
+void main() {
+    uint c = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint row = t * p.hc + c;
+    uint ro = row * p.n, oo = t * p.n;
+    float s = 0.0;
+    uint tid = gl_LocalInvocationID.x;
+    uint i = tid;
+    bool use_lds = p.n <= 2048u;
+    if (uint64_t(p.out_) != 0ul) {
+        float gc = 2.0 * sigmoid(fdiv(p.inj.v[row], float(p.hc)));
+        for (; i + 768u < p.n; i += 1024u) {
+            float v[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) v[j] = p.r.v[ro + i + 256u * j] + p.out_.v[oo + i + 256u * j] * gc;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                p.r.v[ro + i + 256u * j] = v[j];
+                if (use_lds) sr[i + 256u * j] = v[j];
+                s += v[j] * v[j];
+            }
+        }
+        for (; i < p.n; i += 256u) {
+            float a = p.r.v[ro + i] + p.out_.v[oo + i] * gc;
+            p.r.v[ro + i] = a;
+            if (use_lds) sr[i] = a;
+            s += a * a;
+        }
+        if (!use_lds) {
+            memoryBarrierBuffer();
+            barrier();
+        }
+    } else {
+        for (; i + 768u < p.n; i += 1024u) {
+            float a = p.r.v[ro + i], b = p.r.v[ro + i + 256u], c0 = p.r.v[ro + i + 512u], e = p.r.v[ro + i + 768u];
+            if (use_lds) { sr[i] = a; sr[i + 256u] = b; sr[i + 512u] = c0; sr[i + 768u] = e; }
+            s += a * a; s += b * b; s += c0 * c0; s += e * e;
+        }
+        for (; i < p.n; i += 256u) {
+            float a = p.r.v[ro + i];
+            if (use_lds) sr[i] = a;
+            s += a * a;
+        }
+    }
+    // block_sum has two barriers inside, so sr[] is visible to all invocations after it.
+    float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(p.n)) + p.eps));
+    F32 w = F32(uint64_t(p.w) + uint64_t(c) * uint64_t(p.n) * 4ul);
+    if (uint64_t(p.xq) != 0ul) {
+        if (use_lds) {
+            U32 q = p.xq;
+            uint qo = row * p.n / 4u;
+            F32 d = F32(uint64_t(p.xq) + uint64_t(gl_NumWorkGroups.y) * uint64_t(p.hc) * uint64_t(p.n));
+            uint do_ = row * (p.n / 32u);
+            for (uint idx = tid * 8u; idx < p.n; idx += 256u * 8u) {
+                float v[8], mx = 0.0;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    v[j] = sr[idx + j] * sc * w.v[idx + j];
+                    mx = max(mx, abs(v[j]));
+                }
+                [[unroll]] for (uint j = 0u; j < 8u; j++) p.xn.v[ro + idx + j] = v[j];
+                float dd, id;
+                if (LLAMA_Q8) {
+                    float sv = 0.0; uint si = 1u << 30;
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) if (abs(v[j]) == mx && si > idx + j) { sv = v[j]; si = idx + j; }
+                    [[unroll]] for (uint o = 1u; o < 32u; o <<= 1u) {
+                        float ov = subgroupShuffleXor(sv, o); uint oi = subgroupShuffleXor(si, o);
+                        if (abs(ov) > abs(sv) || (abs(ov) == abs(sv) && oi < si)) { sv = ov; si = oi; }
+                    }
+                    id = sv != 0.0 ? rcp_d(-127.0, sv) : 0.0;
+                    dd = sv != 0.0 ? rcp_d(1.0, id) : 0.0;
+                } else {
+                    mx = max(mx, subgroupShuffleXor(mx, 1u));
+                    mx = max(mx, subgroupShuffleXor(mx, 2u));
+                    dd = rcp_d(mx, 127.0); id = mx > 0.0 ? rcp_d(127.0, mx) : 0.0;
+                }
+                int r[8];
+                [[unroll]] for (uint j = 0u; j < 8u; j++) r[j] = int(roundEven(v[j] * id));
+                q.v[qo + idx / 4u] = pack4(r[0], r[1], r[2], r[3]);
+                q.v[qo + idx / 4u + 1u] = pack4(r[4], r[5], r[6], r[7]);
+                if ((tid & 3u) == 0u) d.v[do_ + idx / 32u] = dd;
+            }
+        } else {
+            quant_x(p.r, ro, p.n, w, sc, F32(0ul),
+                    p.xq, row * p.n / 4u,
+                    F32(uint64_t(p.xq) + uint64_t(gl_NumWorkGroups.y) * uint64_t(p.hc) * uint64_t(p.n)),
+                    row * (p.n / 32u), p.xn, ro);
+        }
+    } else if (use_lds) {
+        for (i = tid; i + 768u < p.n; i += 1024u) {
+            float v[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) v[j] = sr[i + 256u * j] * sc * w.v[i + 256u * j];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) p.xn.v[ro + i + 256u * j] = v[j];
+        }
+        for (; i < p.n; i += 256u) p.xn.v[ro + i] = sr[i] * sc * w.v[i];
+    } else {
+        for (i = tid; i + 768u < p.n; i += 1024u) {
+            float v[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) v[j] = p.r.v[ro + i + 256u * j] * sc * w.v[i + 256u * j];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) p.xn.v[ro + i + 256u * j] = v[j];
+        }
+        for (; i < p.n; i += 256u) p.xn.v[ro + i] = p.r.v[ro + i] * sc * w.v[i];
+    }
+    if (uint64_t(p.out_) != 0ul && p.clear != 0u) {
+        memoryBarrierBuffer();
+        barrier();
+        if (tid == 0u) s_ticket = atomicAdd(p.cnt.v[t], 1u);
+        memoryBarrierShared();
+        barrier();
+        if (s_ticket == p.hc - 1u) {
+            for (uint j = tid; j < p.n; j += 256u) p.out_.v[oo + j] = 0.0;
+            if (tid == 0u) p.cnt.v[t] = 0u;
+        }
+    }
+}

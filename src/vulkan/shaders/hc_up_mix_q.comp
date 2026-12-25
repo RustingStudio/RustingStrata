@@ -1,0 +1,136 @@
+#version 460
+// Fused multi-token Q8_0 `hr.up` GEMV + hc_mix + quant_xq for hyper-connection reads (runs 80x/decode step on Qwen 4).
+// Reads `p.w` ONCE across all `NT` tokens (`NT` specialized via constant_id 1, 1..4) with 8 warps (256 threads/WG):
+//   1. Quantize `lo[t_base .. t_base + NT)` into LDS `sx[NT][256]` + `sxd[NT][32]`.
+//   2. 8 warps split all `hc * 32` rows: each Q8_0 row is read ONCE and dotted against all `NT` tokens in registers.
+//   3. `NT` warps mix `xn` with `sigmoid(sg) / hc`, write `out_`, and optionally quantize into `xq` in parallel.
+// Total LDS at NT=4: 12.9 KB (<= 16 KB, 4-5 WGs/CU on RDNA2).
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#extension GL_EXT_integer_dot_product : require
+
+layout(constant_id = 1) const uint NT = 1u;
+
+layout(push_constant) uniform P {
+    U8 w;
+    F32 lo;
+    F32 xn;
+    F32 out_;
+    U32 xq;
+    uint cols;
+    uint n;
+    uint hc;
+    float sc;
+    uint nt_total;
+} p;
+
+shared uint sx[NT * 256u];       // up to NT x 1024 int8 values (<= 4096 B at NT=4)
+shared float sxd[NT * 32u];      // up to NT x 32 per-32 scales (<= 512 B at NT=4)
+shared float sg[NT * 16u * 32u]; // up to NT x 16 streams x 32 channels (<= 8192 B at NT=4)
+
+float ld_f16(U8 buf, uint off) {
+    uint16_t h = U16(uint64_t(buf)).v[off >> 1u];
+    return float(uint16BitsToFloat16(h));
+}
+
+uvec2 ld_u32x2_u2(U8 buf, uint off) {
+    uint64_t a = uint64_t(buf) + uint64_t(off);
+    uint64_t b4 = a & ~3ul;
+    uint w0 = U32(b4).v[0], w1 = U32(b4 + 4ul).v[0], w2 = U32((a + 7ul) & ~3ul).v[0];
+    return (uint(a) & 2u) != 0u ? uvec2((w0 >> 16u) | (w1 << 16u), (w1 >> 16u) | (w2 << 16u)) : uvec2(w0, w1);
+}
+
+void main() {
+    uint i0 = gl_WorkGroupID.x * 32u;
+    uint t_base = (NT == 1u) ? gl_WorkGroupID.y : 0u;
+    uint tid = gl_LocalInvocationID.x;
+    uint w = WARP, lane = LANE;
+
+    // 1. Quantize `lo[(t_base + tt) * cols .. +cols]` for all tt in 0..NT into LDS.
+    // p.cols is a multiple of 256, so every 4-lane quad handles 32 consecutive floats of the same token.
+    uint total = NT * p.cols;
+    for (uint pos = tid * 8u; pos < total; pos += 256u * 8u) {
+        uint tt = pos / p.cols;
+        uint c = pos - tt * p.cols;
+        uint base = (t_base + tt) * p.cols + c;
+        float v[8], mx = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            v[j] = p.lo.v[base + j];
+            mx = max(mx, abs(v[j]));
+        }
+        mx = max(mx, subgroupShuffleXor(mx, 1u));
+        mx = max(mx, subgroupShuffleXor(mx, 2u));
+        float dd = rcp_d(mx, 127.0);
+        float id = mx > 0.0 ? rcp_d(127.0, mx) : 0.0;
+        int r[8];
+        [[unroll]] for (uint j = 0u; j < 8u; j++) r[j] = int(roundEven(v[j] * id));
+        uint sbase = tt * 256u + (c >> 2u);
+        sx[sbase]      = pack4(r[0], r[1], r[2], r[3]);
+        sx[sbase + 1u] = pack4(r[4], r[5], r[6], r[7]);
+        if ((tid & 3u) == 0u) sxd[tt * 32u + (c >> 5u)] = dd;
+    }
+    barrier();
+
+    // 2. Q8_0 GEMV across hc streams x 32 rows (8 warps split all hc * 32 rows), reading each weight row ONCE.
+    uint nsb = p.cols >> 8u;
+    uint rb = (p.cols >> 5u) * 34u;
+    uint blk_in_sb = lane >> 2u;
+    uint sub_off = 2u + (lane & 3u) * 8u;
+    uint total_rows = p.hc * 32u;
+    for (uint idx = w; idx < total_rows; idx += 8u) {
+        uint k = idx >> 5u;
+        uint row = idx & 31u;
+        U8 wrow = U8(uint64_t(p.w) + uint64_t(k * p.n + i0 + row) * uint64_t(rb));
+        precise float acc[NT];
+        [[unroll]] for (uint tt = 0u; tt < NT; tt++) acc[tt] = 0.0;
+        for (uint s = 0u; s < nsb; s++) {
+            uint bo = (s * 8u + blk_in_sb) * 34u;
+            float d = ld_f16(wrow, bo);
+            uvec2 qv = ld_u32x2_u2(wrow, bo + sub_off);
+            uint qi = (s << 6u) + (lane << 1u);
+            uint di = (s << 3u) + blk_in_sb;
+            [[unroll]] for (uint tt = 0u; tt < NT; tt++) {
+                int dot = dotPacked4x8EXT(int(qv.x), int(sx[tt * 256u + qi]))
+                        + dotPacked4x8EXT(int(qv.y), int(sx[tt * 256u + qi + 1u]));
+                acc[tt] = fma(d * sxd[tt * 32u + di], float(dot), acc[tt]);
+            }
+        }
+        [[unroll]] for (uint tt = 0u; tt < NT; tt++) {
+            float a = warp_sum(acc[tt]) * p.sc;
+            if (lane == 0u) sg[(tt * p.hc + k) * 32u + row] = a;
+        }
+    }
+    barrier();
+
+    // 3. Mix xn[t, k, i0 + lane] with sigmoid(sg[tt, k, lane]) / hc, write out, and quantize into xq.
+    // Warp `tt` handles token `t_base + tt` in parallel across all NT tokens (subgroup-uniform on Wave32 & Wave64).
+    if (W64 ? (gl_SubgroupID * 2u < NT) : (w < NT)) {
+        bool live = w < NT;
+        uint tt = live ? w : 0u;
+        uint t = t_base + tt;
+        float val = 0.0;
+        if (live) {
+            // Same term-by-term arithmetic as hc_mix_q (one fdiv per stream): bit-exact with gemv then hc_mix_q.
+            uint b = t * p.hc * p.n + i0 + lane;
+            for (uint k = 0u; k < p.hc; k++) {
+                val += fdiv(p.xn.v[b + k * p.n] * sigmoid(sg[(tt * p.hc + k) * 32u + lane]), float(p.hc));
+            }
+            p.out_.v[t * p.n + i0 + lane] = val;
+        }
+        if (uint64_t(p.xq) != 0ul) {
+            float amx = warp_max(abs(val));
+            float dd = rcp_d(amx, 127.0);
+            float id = amx > 0.0 ? rcp_d(127.0, amx) : 0.0;
+            int q = int(roundEven(val * id));
+            int q1 = subgroupShuffleXor(q, 1u);
+            int q2 = subgroupShuffleXor(q, 2u);
+            int q3 = subgroupShuffleXor(q, 3u);
+            if (live && (lane & 3u) == 0u) {
+                p.xq.v[(t * p.n + i0 + lane) >> 2u] = pack4(q, q1, q2, q3);
+            }
+            if (live && lane == 0u) {
+                F32(uint64_t(p.xq) + uint64_t(p.nt_total) * uint64_t(p.n)).v[(t * p.n + i0) >> 5u] = dd;
+            }
+        }
+    }
+}
