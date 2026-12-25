@@ -17,6 +17,13 @@ pub(super) fn uses_q8o(cfg: &ModelConfig, t: &Tensor) -> bool {
     (cfg.mellum_rope.is_some() || q8o::q8o_opt_in()) && q8o::ggml_uses_q8o(t)
 }
 
+/// Mellum uses blocked CPU Flash Attention on compatible CPU paths.
+/// Non-Mellum models remain behind the explicit `STRATA_CPU_FLASH_ATTN=1` opt-in.
+#[inline]
+pub(super) fn uses_flash_attn(cfg: &ModelConfig) -> bool {
+    cfg.mellum_rope.is_some()
+}
+
 /// Mellum opts into `KQuantAccumPolicy::SimdFma` (`Q4_K`/`Q6_K` x `Q8_K` matching `llama.cpp` `7b923e6`).
 /// Non-Mellum models keep `kquant_fma::default_policy()`.
 #[inline]

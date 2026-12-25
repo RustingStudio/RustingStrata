@@ -143,7 +143,39 @@ pub(super) fn try_attention(
     has_sinks: bool,
     reduction: ReductionPolicy,
 ) -> bool {
-    if !cpu_flash_attn_enabled() {
+    try_attention_if(
+        cpu_flash_attn_enabled(),
+        q,
+        out,
+        kc,
+        vc,
+        n_head,
+        n_head_kv,
+        head_dim,
+        scale,
+        cells,
+        has_sinks,
+        reduction,
+    )
+}
+
+/// Like [`try_attention`], gated by an explicit caller flag instead of `STRATA_CPU_FLASH_ATTN`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_attention_if(
+    enabled: bool,
+    q: &[f32],
+    out: &mut [f32],
+    kc: &KvBuf,
+    vc: &KvBuf,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    scale: f32,
+    cells: &[usize],
+    has_sinks: bool,
+    reduction: ReductionPolicy,
+) -> bool {
+    if !enabled {
         return false;
     }
     try_attention_with_caps(
