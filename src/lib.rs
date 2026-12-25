@@ -41,6 +41,7 @@ pub mod deepseek;
 pub mod gemma4;
 pub mod glm;
 pub mod hy4;
+pub mod mellum;
 pub mod gigachat4;
 pub mod kolibri;
 pub mod nemochonk;

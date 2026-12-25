@@ -125,43 +125,14 @@ struct FlashScratch {
 
 /// Attempt single-query blocked CPU Flash Attention over `cells`.
 ///
-/// Returns `true` when the opt-in path handled the call and populated `out`, or `false`
-/// (without modifying `out`) when disabled or when the configuration/layout is unsupported
-/// (attention sinks, invalid geometry, non-finite scale, or out-of-bounds physical cell
-/// offsets), signaling the caller to fall back cleanly to the standard attention path.
+/// Returns `true` when the path handled the call and populated `out`, or `false`
+/// (without modifying `out`) when `enabled` is `false` or when the configuration/layout is
+/// unsupported (attention sinks, invalid geometry, non-finite scale, or out-of-bounds
+/// physical cell offsets), signaling the caller to fall back cleanly to the standard
+/// attention path. Callers pass an explicit enable policy (Mellum enables automatically on
+/// compatible CPU paths; other models pass [`cpu_flash_attn_enabled`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_attention(
-    q: &[f32],
-    out: &mut [f32],
-    kc: &KvBuf,
-    vc: &KvBuf,
-    n_head: usize,
-    n_head_kv: usize,
-    head_dim: usize,
-    scale: f32,
-    cells: &[usize],
-    has_sinks: bool,
-    reduction: ReductionPolicy,
-) -> bool {
-    try_attention_if(
-        cpu_flash_attn_enabled(),
-        q,
-        out,
-        kc,
-        vc,
-        n_head,
-        n_head_kv,
-        head_dim,
-        scale,
-        cells,
-        has_sinks,
-        reduction,
-    )
-}
-
-/// Like [`try_attention`], gated by an explicit caller flag instead of `STRATA_CPU_FLASH_ATTN`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn try_attention_if(
     enabled: bool,
     q: &[f32],
     out: &mut [f32],
