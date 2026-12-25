@@ -374,6 +374,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let mut m = NemoModel::new(g)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     m.hold_experts();
+    super::forward::LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
     let max_ctx = m.cfg.n_ctx;
     // numbers the call ids of a request, so they differ across the turns of a conversation
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {

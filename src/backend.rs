@@ -546,14 +546,16 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }
-    /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
-    /// (`n` floats each).
-    fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
-    /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
-    fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
-    /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
+    /// NemoChonk block input of `nt` tokens: `o[t] = rms_norm(w[0] x[t][0] + w[1] x[t][1] + w[2] x[t][2]) * norm` over the
+    /// three streams of each token. `x` is [nt][3n] (token-major, `n` floats per stream), `o` is [nt][n].
+    fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _nt: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
+    /// NemoChonk block output of `nt` tokens: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major), in place.
+    /// `x` is [nt][3n], `u` is [nt][n].
+    fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// NemoChonk attention layer of `nt` tokens: rows `pos .. pos + nt` of the K, V (f16-rounded) and indexer-key
+    /// (layer-normed with `nw`, `nb`) caches. `k` and `v` are [nt][hd], `ik` is [nt][id].
     #[allow(clippy::too_many_arguments)]
-    fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
+    fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _nt: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv not implemented", self.name())
     }
     /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)

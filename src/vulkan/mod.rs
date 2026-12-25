@@ -1927,15 +1927,31 @@ impl Backend for Vk {
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
-    fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
-        self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
+    // The nemo shaders are single-token; the batched calls loop them over the rows (the HIP kernels take nt natively).
+    fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
+        let (xs, os) = ((12 * n) as u64, (4 * n) as u64);
+        for t in 0..nt {
+            let (xa, oa) = (x + xs * t as u64, o + os * t as u64);
+            self.run("nemo_read", &[], [1, 1, 1], &[&xa, &w, &norm, &oa, &(n as u32), &eps])?;
+        }
+        Ok(())
     }
-    fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
-        self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
+    fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, nt: usize) -> anyhow::Result<()> {
+        let (xs, us) = ((12 * n) as u64, (4 * n) as u64);
+        for t in 0..nt {
+            let (xa, ua) = (x + xs * t as u64, u + us * t as u64);
+            self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&xa, &mix, &wr, &ua, &(n as u32)])?;
+        }
+        Ok(())
     }
-    fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+    fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
-        self.run("nemo_kv", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
+        let (ks, is_) = ((4 * hd) as u64, (4 * id) as u64);
+        for t in 0..nt {
+            let (ka, va, ia, p) = (k + ks * t as u64, v + ks * t as u64, ik + is_ * t as u64, (pos + t) as u32);
+            self.run("nemo_kv", &[], [1, 1, 1], &[&ka, &va, &ia, &nw, &nb, &kc, &vc, &ic, &p, &(hd as u32), &(id as u32), &eps])?;
+        }
+        Ok(())
     }
     fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");

@@ -3321,7 +3321,6 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
     }
 }
 
-#if !STRATA_HIP
 // Nano's four index heads share each 128-wide key. One warp scores a
 // query/key pair. Only the causal prefix is consumed by nemo_select.
 extern "C" __global__ void nemo_scores(const float* q, const float* w, const float* k,
@@ -3427,7 +3426,6 @@ extern "C" __global__ void nemo_attend(const float* q, const float* k, const flo
     for (int j = 0; j < n; ++j) acc += sc[j] * v[sel[j]*256+i];
     out[at+i] = acc/z;
 }
-#endif
 
 // Q and the three keys use sqrt(sum(x*x) + eps), unlike conv_silu's floor.
 extern "C" __global__ void nemo_l2(float* mixed, int ch) {
@@ -9783,24 +9781,29 @@ extern "C" __global__ void relu_sqr(float* x, int n, float lim) {
     x[i] = v * v;
 }
 
-// NemoChonk block input, one token: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
-// x[s * n ..]. One workgroup, 256 threads.
-extern "C" __global__ void nemo_read(const float* x, const float* w, const float* norm, float* o, int n, float eps) {
+// NemoChonk block input, nt tokens: o[t] = rms_norm(w[0] x[t][0] + w[1] x[t][1] + w[2] x[t][2]) * norm, over the three
+// streams of each token. x is [nt][3n] (token-major, n floats per stream), o is [nt][n]. One workgroup per token, 256 threads.
+extern "C" __global__ void nemo_read(const float* x, const float* w, const float* norm, float* o, int n, int nt, float eps) {
+    const float* xt = x + (size_t)blockIdx.x * 3 * n;
+    float* ot = o + (size_t)blockIdx.x * n;
     float w0 = w[0], w1 = w[1], w2 = w[2];
     float s = 0.0f;
-    for (int i = threadIdx.x; i < n; i += 256) { float v = w0 * x[i] + w1 * x[n + i] + w2 * x[2 * n + i]; s += v * v; }
+    for (int i = threadIdx.x; i < n; i += 256) { float v = w0 * xt[i] + w1 * xt[n + i] + w2 * xt[2 * n + i]; s += v * v; }
     float inv = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) { float v = w0 * x[i] + w1 * x[n + i] + w2 * x[2 * n + i]; o[i] = v * inv * norm[i]; }
+    for (int i = threadIdx.x; i < n; i += 256) { float v = w0 * xt[i] + w1 * xt[n + i] + w2 * xt[2 * n + i]; ot[i] = v * inv * norm[i]; }
 }
 
-// NemoChonk block output, one token: x'[o] = sum_i mix[o * 3 + i] x[i] + wr[o] u, per element, on the three streams in place.
-extern "C" __global__ void nemo_write(float* x, const float* mix, const float* wr, const float* u, int n) {
+// NemoChonk block output, nt tokens: x'[t][o] = sum_i mix[o * 3 + i] x[t][i] + wr[o] u[t], per element, on the three
+// streams in place. x is [nt][3n], u is [nt][n]. Grid (n / 256, nt).
+extern "C" __global__ void nemo_write(float* x, const float* mix, const float* wr, const float* u, int n, int nt) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n) return;
-    float old0 = x[e], old1 = x[n + e], old2 = x[2 * n + e], uu = u[e];
+    float* xt = x + (size_t)blockIdx.y * 3 * n;
+    const float* ut = u + (size_t)blockIdx.y * n;
+    float old0 = xt[e], old1 = xt[n + e], old2 = xt[2 * n + e], uu = ut[e];
     for (int o = 0; o < 3; o++) {
         float m = mix[o * 3] * old0 + mix[o * 3 + 1] * old1 + mix[o * 3 + 2] * old2;
-        x[o * n + e] = m + wr[o] * uu;
+        xt[o * n + e] = m + wr[o] * uu;
     }
 }
 
@@ -9813,17 +9816,22 @@ __device__ __forceinline__ float nemo_r16(float x) {
     return __uint_as_float(sign | ((a + 0x0fffu + ((a >> 13) & 1u)) & 0xffffe000u));
 }
 
-// NemoChonk attention layer, one token: row `pos` of the K, V and indexer-key caches. K and V are rounded to f16 and
-// stored as f32; the indexer key goes through a layer norm with weight and bias first, then the same rounding.
+// NemoChonk attention layer, nt tokens: rows `pos .. pos + nt` of the K, V and indexer-key caches. K and V are rounded
+// to f16 and stored as f32; the indexer key goes through a layer norm with weight and bias first, then the same rounding.
+// k and v are [nt][hd], ik is [nt][id]. One workgroup per token, 256 threads.
 extern "C" __global__ void nemo_kv(const float* k, const float* v, const float* ik, const float* nw, const float* nb,
-                                   float* kc, float* vc, float* ic, int pos, int hd, int id, float eps) {
+                                   float* kc, float* vc, float* ic, int pos, int hd, int id, int nt, float eps) {
     int t = threadIdx.x;
-    for (int i = t; i < hd; i += 256) { kc[(size_t)pos * hd + i] = nemo_r16(k[i]); vc[(size_t)pos * hd + i] = nemo_r16(v[i]); }
-    float x = t < id ? ik[t] : 0.0f;
+    const float* kt = k + (size_t)blockIdx.x * hd;
+    const float* vt = v + (size_t)blockIdx.x * hd;
+    size_t row = (size_t)pos + blockIdx.x;
+    for (int i = t; i < hd; i += 256) { kc[row * hd + i] = nemo_r16(kt[i]); vc[row * hd + i] = nemo_r16(vt[i]); }
+    const float* ikt = ik + (size_t)blockIdx.x * id;
+    float x = t < id ? ikt[t] : 0.0f;
     float mean = block_sum(x) / (float)id;
     float d = t < id ? x - mean : 0.0f;
     float inv = 1.0f / sqrtf(block_sum(d * d) / (float)id + eps);
-    if (t < id) ic[(size_t)pos * id + t] = nemo_r16(d * inv * nw[t] + nb[t]);
+    if (t < id) ic[row * id + t] = nemo_r16(d * inv * nw[t] + nb[t]);
 }
 
 // NemoChonk attention, one token: block = query head. One K/V head, no positions, softmax over the n cached keys

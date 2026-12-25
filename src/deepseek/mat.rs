@@ -128,6 +128,12 @@ pub(crate) mod dev {
 
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`).
     pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf }
+    /// Local patch (NemoChonk): a fixed region of expert slots on GPU 0 outside the LRU cache (`STRATA_NEMO_HOTBUF`).
+    /// Experts placed here are `pin`ned: lookups find them, the cache never evicts them and a chunk does not
+    /// re-upload them. `counts` holds the use counts the swaps go by, keyed like `ex`.
+    pub struct HotPool { buf: std::sync::Arc<SlabBuf>, slot: usize, up: usize, dn_off: usize, owner: Vec<Option<(usize, usize)>>, counts: std::collections::HashMap<usize, f32> }
+    /// One expert offered to the hot pool: its two matrices as `admit` takes them, and this chunk's use count.
+    pub struct HotOffer<'a> { pub m: [(&'a [u8], GgmlType, usize, usize, f32); 2], pub count: f32 }
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
@@ -163,6 +169,9 @@ pub(crate) mod dev {
         seen: std::collections::HashMap<usize, f32>,
         /// Entries that are views of slots someone else owns (`pin`): never evicted or released here.
         pinned: std::collections::HashSet<usize>,
+        /// Local patch (NemoChonk): the hot expert pool and whether its allocation was already tried.
+        hot: Option<HotPool>,
+        hot_tried: bool,
     }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
@@ -589,8 +598,8 @@ pub(crate) mod dev {
         // A reserve and margin larger than free VRAM: no weight budget, not a wrapped one.
         assert_eq!(capped_budget(8 << 30, 1 << 30, 512 * mib, 1 << 30), 0);
     }
-    /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
-    /// without one keep the budget `free - margin`, which no `--ctx` or chunk changes.
+    /// Gemma 4, Kolibri and Raon have a measured reserve and NemoChonk an analytical one, both growing with `--ctx`
+    /// and the chunk; the architectures without one keep the budget `free - margin`, which no `--ctx` or chunk changes.
     #[test]
     fn measured_reserves_cover_the_measured_points() {
         let mib = 1usize << 20;
@@ -601,6 +610,11 @@ pub(crate) mod dev {
             let est = super::reserve_for(arch, ctx, chunk);
             assert!(est >= got * mib && est <= 2 * got * mib, "{arch} ctx {ctx} chunk {chunk}: {} MiB for {got}", est / mib);
         }
+        // NemoChonk's is analytical: at the 256k context and its default chunk it must cover the whole K/V cache
+        // (6 attention layers of 640 f32 rows), the selection scratch and a chunk's working buffers, with room left
+        // for the expert staging and the recurrent state.
+        let est = super::reserve_for(crate::nemochonk::ARCH, 262144, 1024);
+        assert!(est >= (3840 + 72 + 133 + 250) * mib, "{est}");
         // Not measured yet: 0, the fraction's room alone.
         for arch in ["glm5-next", "deepseek41", crate::hy4::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH] {
             assert_eq!(super::reserve_for(arch, 65536, 4096), 0, "{arch}");
@@ -992,6 +1006,212 @@ pub(crate) mod dev {
         }
         Some(Dev { parts, deepseek: layer_bytes.is_some(), ..Default::default() })
     }
+    /// `nemo_sparse` batches its queries when a chunk outgrows the scratch bound, re-basing each batch's causal
+    /// window and position; a shape the old single launch rejected (`nt > 1024`) must equal one launch over all
+    /// queries. The index weights make every selection score grow with the key position by far more than f32 noise
+    /// (a ramp in `ik[:, 0]` against a dominant positive `iq[t, 0, 0]`), so the reference's top-2048 set is provably
+    /// the kernel's; q, k and v are random and exercise the attention itself.
+    #[test]
+    fn nemo_sparse_matches_reference() {
+        use rayon::prelude::*;
+        let Ok(be) = crate::backend::open(Some("hip"), 0).or_else(|_| crate::backend::open(None, 0)) else { eprintln!("skipping: no GPU backend"); return };
+        let d = Dev { parts: vec![Part {
+            index: 0, be, ts: vec![], x: Buf::new(0, 0, ()), y: Buf::new(0, 0, ()), stage: Buf::new(0, 0, ()),
+            bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())),
+            free_ts: FreeTs::new(), arena: vec![], dense: None,
+        }], ..Default::default() };
+        let mut st = 13u64;
+        let mut rnd = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((st >> 33) as f32 / (1u64 << 31) as f32) - 0.5 };
+        for (nt, n) in [(512usize, 2560usize), (1025, 2560), (2100, 2560), (1025, 20480)] {
+            let k: Vec<f32> = (0..n * 256).map(|_| 2.0 * rnd()).collect();
+            let v: Vec<f32> = (0..n * 256).map(|_| 2.0 * rnd()).collect();
+            let mut ik: Vec<f32> = (0..n * 128).map(|_| 2.0 * rnd()).collect();
+            for j in 0..n { ik[j * 128] = j as f32; }
+            let q: Vec<f32> = (0..nt * 4096).map(|_| 2.0 * rnd()).collect();
+            let mut iq = vec![0f32; nt * 512];
+            for t in 0..nt { iq[t * 512] = 32.0 + (t % 7) as f32; }
+            let mut iw = vec![0f32; nt * 4];
+            for t in 0..nt { iw[t * 4] = 1.0; }
+            // The scores are (32 + t % 7) * j / sqrt(512), increasing in j: a query's top min(2048, valid) keys are
+            // its last ones, and attend is the softmax of q . k / 16 over those keys' v rows.
+            let want: Vec<f32> = (0..nt).into_par_iter().flat_map(|t| {
+                let valid = n - nt + t + 1;
+                let first = valid.saturating_sub(2048);
+                let mut row = vec![0f32; 4096];
+                for head in 0..16 {
+                    let at = head * 256;
+                    let mut sc: Vec<f64> = (first..valid).map(|j| (0..256).map(|i| q[(t * 16 + head) * 256 + i] as f64 * k[j * 256 + i] as f64).sum::<f64>() / 16.0).collect();
+                    let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+                    for x in &mut sc { *x = (*x - mx).exp(); }
+                    let z: f64 = sc.iter().sum();
+                    let mut acc = [0f64; 256];
+                    for (jj, &x) in sc.iter().enumerate() {
+                        let j = first + jj;
+                        for i in 0..256 { acc[i] += x * v[j * 256 + i] as f64; }
+                    }
+                    for i in 0..256 { row[at + i] = (acc[i] / z) as f32; }
+                }
+                row
+            }).collect();
+            let mut cache = None;
+            for round in 0..2 {
+                let got = d.nemo_sparse(&mut cache, &k, &v, &ik, &q, &iq, &iw, nt, n).unwrap_or_else(|| panic!("nt {nt} n {n} round {round}: nemo_sparse returned None"));
+                let mut worst = 0f64;
+                for (i, &g) in got.iter().enumerate() { worst = worst.max((g as f64 - want[i] as f64).abs()); }
+                eprintln!("nt {nt} n {n} round {round}: max |diff| {worst:e}");
+                assert!(worst <= 1e-5, "nt {nt} n {n} round {round}: max |diff| {worst:e}");
+            }
+        }
+    }
+
+    /// Timing decomposition of the GPU sparse path at prefill shapes against a CPU picks replica on identical data;
+    /// asserts only that the GPU path returns Some. `total` includes the per-call cache re-allocation and the full
+    /// k/v/ik upload it forces (the 2048-row headroom is below an 8192 chunk); `suffix` is what enough headroom
+    /// would upload. The replica reads each key row once per query like the packed production dots, in plain code.
+    #[test]
+    fn nemo_sparse_prefill_cost() {
+        use rayon::prelude::*;
+        let Ok(be) = crate::backend::open(Some("hip"), 0).or_else(|_| crate::backend::open(None, 0)) else { eprintln!("skipping: no GPU backend"); return };
+        if !matches!(be.name(), "cuda" | "hip" | "vulkan") { eprintln!("skipping: backend {}", be.name()); return; }
+        let d = Dev { parts: vec![Part {
+            index: 0, be, ts: vec![], x: Buf::new(0, 0, ()), y: Buf::new(0, 0, ()), stage: Buf::new(0, 0, ()),
+            bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())),
+            free_ts: FreeTs::new(), arena: vec![], dense: None,
+        }], ..Default::default() };
+        let mut st = 13u64;
+        let mut rnd = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((st >> 33) as f32 / (1u64 << 31) as f32) - 0.5 };
+        eprintln!("total = nemo_sparse end to end (min of 3, incl. cache re-alloc + full k/v/ik upload); stage = host puts, drain = DMA wait;");
+        eprintln!("suffix = nt-row k/v/ik only (what enough headroom would upload), kern = select+attend+sync, down = out readback, cpu = picks+attention replica; GB/s effective");
+        for (nt, n) in [(8192usize, 8192usize), (8192, 16384), (8192, 24576), (8192, 32768)] {
+            let p0 = n - nt;
+            let k: Vec<f32> = (0..n * 256).map(|_| 2.0 * rnd()).collect();
+            let v: Vec<f32> = (0..n * 256).map(|_| 2.0 * rnd()).collect();
+            let ik: Vec<f32> = (0..n * 128).map(|_| 2.0 * rnd()).collect();
+            let q: Vec<f32> = (0..nt * 4096).map(|_| 2.0 * rnd()).collect();
+            let iq: Vec<f32> = (0..nt * 512).map(|_| 2.0 * rnd()).collect();
+            let iw: Vec<f32> = (0..nt * 4).map(|_| 2.0 * rnd()).collect();
+            let mut cache = None;
+            let _ = d.nemo_sparse(&mut cache, &k, &v, &ik, &q, &iq, &iw, nt, n);
+            let mut total = f64::MAX;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                let got = d.nemo_sparse(&mut cache, &k, &v, &ik, &q, &iq, &iw, nt, n);
+                total = total.min(t0.elapsed().as_secs_f64() * 1e3);
+                assert!(got.is_some(), "nt {nt} n {n}: nemo_sparse returned None");
+            }
+            let part = &d.parts[0];
+            let be = &*part.be;
+            let capacity = (n + 128).next_multiple_of(2048).min(32768);
+            let m = capacity * 256;
+            let cb = be.alloc(4 * capacity * 640).expect("cache alloc");
+            let b = (16 * 1024 * 1024 / n).min(1024);
+            let (scr, off) = sections(part, &[4 * q.len(), 4 * iq.len(), 4 * iw.len(), 4 * b * n, 4 * b * 2048, 4 * q.len()]).expect("sections");
+            let addr = |i: usize| scr.addr() + off[i] as u64;
+            let (ka, va, ia) = (cb.addr(), cb.addr() + (4 * m) as u64, cb.addr() + (8 * m) as u64);
+            let mut suffix = f64::MAX;
+            for _ in 0..2 {
+                let t0 = std::time::Instant::now();
+                be.put(&k[..nt * 256], &cb, 0).expect("put k");
+                be.put(&v[..nt * 256], &cb, m).expect("put v");
+                be.put(&ik[..nt * 128], &cb, 2 * m).expect("put ik");
+                be.sync().expect("sync");
+                suffix = suffix.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let (mut stage, mut drain) = (f64::MAX, f64::MAX);
+            for _ in 0..2 {
+                let t0 = std::time::Instant::now();
+                be.put(&k, &cb, 0).expect("put k");
+                be.put(&v, &cb, m).expect("put v");
+                be.put(&ik, &cb, 2 * m).expect("put ik");
+                be.put(&q, &scr, off[0] / 4).expect("put q");
+                be.put(&iq, &scr, off[1] / 4).expect("put iq");
+                be.put(&iw, &scr, off[2] / 4).expect("put iw");
+                let t1 = std::time::Instant::now();
+                be.sync().expect("sync");
+                let t2 = std::time::Instant::now();
+                stage = stage.min(t1.duration_since(t0).as_secs_f64() * 1e3);
+                drain = drain.min(t2.duration_since(t1).as_secs_f64() * 1e3);
+            }
+            let mut kern = f64::MAX;
+            for _ in 0..2 {
+                let t0 = std::time::Instant::now();
+                let mut start = 0;
+                while start < nt {
+                    let len = b.min(nt - start);
+                    let bp0 = n - nt + start;
+                    be.nemo_select(addr(1) + (start * 512 * 4) as u64, addr(2) + (start * 4 * 4) as u64, ia, addr(3), addr(4), len, bp0 + len, 1.0 / 512f32.sqrt()).expect("select");
+                    be.nemo_attend(addr(0) + (start * 4096 * 4) as u64, ka, va, addr(4), addr(5) + (start * 4096 * 4) as u64, bp0, len, 16, 1.0 / 16.0).expect("attend");
+                    start += len;
+                }
+                be.sync().expect("sync");
+                kern = kern.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut down = f64::MAX;
+            for _ in 0..2 {
+                let t0 = std::time::Instant::now();
+                be.get::<f32>(&scr, off[5] / 4, q.len()).expect("get out");
+                down = down.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let wscale = 1.0 / 512f32.sqrt();
+            let scale = 1.0 / 16.0;
+            let t0 = std::time::Instant::now();
+            let picks: Vec<Option<Vec<u32>>> = (0..nt).into_par_iter().map(|t| {
+                let valid = p0 + t + 1;
+                (valid > 2048).then(|| {
+                    let qs = &iq[t * 512..(t + 1) * 512];
+                    let ws = &iw[t * 4..(t + 1) * 4];
+                    let mut scored: Vec<(f32, u32)> = (0..valid).map(|p| {
+                        let key = &ik[p * 128..(p + 1) * 128];
+                        let mut acc = [0f32; 4];
+                        for j in 0..128 { let x = key[j]; for h in 0..4 { acc[h] += qs[h * 128 + j] * x; } }
+                        let s: f32 = acc.iter().zip(ws).map(|(&a, &w)| a.max(0.0) * w * wscale).sum();
+                        (s, p as u32)
+                    }).collect();
+                    scored.select_nth_unstable_by(2047, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    scored.truncate(2048);
+                    let mut p: Vec<u32> = scored.into_iter().map(|s| s.1).collect();
+                    p.sort_unstable();
+                    p
+                })
+            }).collect();
+            let mut att = vec![0f32; nt * 4096];
+            att.par_chunks_mut(4096).zip(picks.into_par_iter()).enumerate().for_each(|(t, (out, picked))| {
+                let valid = p0 + t + 1;
+                let keys: Vec<u32> = match picked { Some(p) => p, None => (0..valid as u32).collect() };
+                let nk = keys.len();
+                let qr = &q[t * 4096..(t + 1) * 4096];
+                let mut sc = vec![0f32; 16 * nk];
+                for (i, &key) in keys.iter().enumerate() {
+                    let kr = &k[key as usize * 256..(key as usize + 1) * 256];
+                    let mut acc = [0f32; 16];
+                    for j in 0..256 { let x = kr[j]; for h in 0..16 { acc[h] += qr[h * 256 + j] * x; } }
+                    for h in 0..16 { sc[h * nk + i] = acc[h] * scale; }
+                }
+                for p in sc.chunks_exact_mut(nk) {
+                    let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                    let mut z = 0f32;
+                    for s in p.iter_mut() { *s = (*s - mx).exp(); z += *s; }
+                    for s in p.iter_mut() { *s /= z; }
+                }
+                for (i, &key) in keys.iter().enumerate() {
+                    let vr = &v[key as usize * 256..(key as usize + 1) * 256];
+                    for h in 0..16 {
+                        let w = sc[h * nk + i];
+                        for (x, vv) in out[h * 256..(h + 1) * 256].iter_mut().zip(vr) { *x += w * vv; }
+                    }
+                }
+            });
+            let cpu = t0.elapsed().as_secs_f64() * 1e3;
+            let up_bytes = ((n * 640 + nt * 4612) * 4) as f64;
+            let down_bytes = (q.len() * 4) as f64;
+            let sum = stage + drain + kern + down;
+            eprintln!("nt {nt} n {n}: total {total:.1} ms | stage {stage:.1} + drain {drain:.1} ({:.1} GB/s up) | suffix {suffix:.1} | kern {kern:.1} | down {down:.1} ({:.1} GB/s) | phases {sum:.1} | cpu {cpu:.1} ms | gpu/cpu {:.2}",
+                up_bytes / ((stage + drain).max(1e-9) * 1e-3) / 1e9, down_bytes / (down.max(1e-9) * 1e-3) / 1e9, total / cpu);
+        }
+    }
+
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
     /// The calls run one at a time under the `Dev` lock, and each reads its results back before returning.
@@ -1485,14 +1705,75 @@ pub(crate) mod dev {
             self.pinned.insert(k);
         }
         /// Drop the `pin` of the matrix at `data`.
-        pub fn unpin(&mut self, data: &[u8]) {
-            let k = data.as_ptr() as usize;
+        pub fn unpin(&mut self, data: &[u8]) { self.unpin_at(data.as_ptr() as usize) }
+        fn unpin_at(&mut self, k: usize) {
             if !self.pinned.remove(&k) { return; }
             self.placed_lru = None;
             let p = self.ex.remove(&k).unwrap();
             let (i, ..) = self.exs.swap_remove(p);
             if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
             { let Part { ts, free_ts, .. } = &mut self.parts[gpu_of(i)]; give_ts(ts, free_ts, (i & (1 << SHIFT) - 1) as usize) }
+        }
+        /// Local patch (NemoChonk): place the offered experts (hottest first) into the hot pool of `mib` MiB on GPU 0.
+        /// Free slots take them; a full pool swaps the least used slot when the offer's count leads it by more than
+        /// one. Returns how many were placed; the caller finds them in `ex` and points their matrices at the slots.
+        /// An allocation that does not fit turns the pool off for the rest of the run.
+        pub fn hot_offer(&mut self, mib: usize, offers: &[HotOffer<'_>]) -> usize {
+            const KEEP: f32 = 0.9;
+            const SWAPS: usize = 4;
+            if self.hot.is_none() {
+                if self.hot_tried { return 0; }
+                self.hot_tried = true;
+                let Some(o) = offers.first() else { return 0 };
+                let (up, dn_off) = (o.m[0].0.len(), o.m[0].0.len().next_multiple_of(64));
+                let slot = (dn_off + o.m[1].0.len()).next_multiple_of(64);
+                let t = std::time::Instant::now();
+                let Some(buf) = self.alloc_room(mib << 20, 0, max_margin()) else {
+                    eprintln!("deepseek: hot pool of {mib} MiB does not fit; leaving it off");
+                    return 0;
+                };
+                if std::env::var_os("STRATA_DS_PROF").is_some() {
+                    eprintln!("deepseek: hot pool of {mib} MiB ({}) allocated in {:.0} ms", buf.len() / slot, t.elapsed().as_secs_f64() * 1e3);
+                }
+                let n = buf.len() / slot;
+                self.hot = Some(HotPool { buf, slot, up, dn_off, owner: vec![None; n], counts: Default::default() });
+            }
+            let mut pool = self.hot.take().unwrap();
+            let (up, dn_off, slot) = (pool.up, pool.dn_off, pool.slot);
+            let (mut placed, mut swaps) = (0, 0);
+            for o in offers {
+                if o.m[0].0.len() != up || dn_off + o.m[1].0.len() > slot { continue; }
+                let (k, kd) = (o.m[0].0.as_ptr() as usize, o.m[1].0.as_ptr() as usize);
+                // Every expert is offered once per chunk by its own layer, so the decay lands once per chunk.
+                let c = pool.counts.get(&k).copied().unwrap_or(0.0) * KEEP + o.count;
+                pool.counts.insert(k, c);
+                if self.ex.contains_key(&k) { continue; }
+                let sl = match pool.owner.iter().position(|o| o.is_none()) {
+                    Some(s) => s,
+                    None => {
+                        if swaps >= SWAPS { continue; }
+                        let Some((s, _)) = pool.owner.iter().enumerate()
+                            .filter_map(|(s, o)| o.map(|o| (s, o.0)))
+                            .min_by(|x, y| pool.counts.get(&x.1).copied().unwrap_or(0.0).total_cmp(&pool.counts.get(&y.1).copied().unwrap_or(0.0)))
+                            .filter(|&(_, vk)| c > pool.counts.get(&vk).copied().unwrap_or(0.0) * 1.1 + 1.0)
+                        else { continue; };
+                        swaps += 1;
+                        let (oup, odn) = pool.owner[s].take().unwrap();
+                        self.unpin_at(oup);
+                        self.unpin_at(odn);
+                        s
+                    },
+                };
+                let (at, be) = (pool.buf.addr() + (sl * slot) as u64, &self.parts[0].be);
+                if be.htod(o.m[0].0, &Buf::new(at, up, ()), 0).is_err() { continue; }
+                if be.htod(o.m[1].0, &Buf::new(at + dn_off as u64, o.m[1].0.len(), ()), 0).is_err() { continue; }
+                self.pin(o.m[0].0, o.m[0].1, o.m[0].2, o.m[0].3, o.m[0].4, at);
+                self.pin(o.m[1].0, o.m[1].1, o.m[1].2, o.m[1].3, o.m[1].4, at + dn_off as u64);
+                pool.owner[sl] = Some((k, kd));
+                placed += 1;
+            }
+            self.hot = Some(pool);
+            placed
         }
         pub fn gemv(&self, i: u32, x: &[f32], y: &mut [f32], staged: Option<(&[u8], GgmlType, usize, usize, f32)>) {
             let p = &self.parts[if i == STAGED { 0 } else { gpu_of(i) }];
@@ -2218,6 +2499,52 @@ pub(crate) mod dev {
             let latent = v.split_off(nt * ne);
             Some((v, latent, shared))
         }
+        /// Like `nemo_moe_chunk_in`, but the router input and the block input are already on the device at `xr` and
+        /// `xc`; only the logits, the latent and the shared expert's rows come back. None unless the four matrices
+        /// are in VRAM on the first GPU or the shape is empty.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_moe_chunk_in_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64, nt: usize, lim: f32) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let t0 = std::time::Instant::now();
+            let p = self.parts.first()?;
+            let all = [*gate, *lat, *up_sh, *down_sh];
+            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (ne, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
+            if nt == 0 || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu { return None; }
+            // Scratch floats: the up rows, then the logits, latent and shared down rows (contiguous outputs).
+            let sizes = [nt * nu, nt * ne, nt * nl, nt * nd];
+            let total: usize = sizes.iter().sum();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let at = |i: usize| base + 4 * sizes[..i].iter().sum::<usize>() as u64;
+            let (act, lg, la, sh) = (at(0), at(1), at(2), at(3));
+            let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            if nt <= 4 {
+                p.be.gemvn(&ts[0], xr, gate.cols, lg, ne, nt).ok()?;
+                p.be.gemvn(&ts[1], xr, lat.cols, la, nl, nt).ok()?;
+                p.be.gemvn(&ts[2], xc, up_sh.cols, act, nu, nt).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+                p.be.gemvn(&ts[3], act, nu, sh, nd, nt).ok()?;
+            } else {
+                p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0).ok()?;
+                p.be.gemm_dense(&ts[1], nt, xr, lat.cols, la, nl, 0).ok()?;
+                p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, act, nu, 0).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+                p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, 0).ok()?;
+            }
+            let t1 = std::time::Instant::now();
+            trip();
+            let t2 = std::time::Instant::now();
+            let mut v = p.be.get(sc.as_ref()?, (lg - base) as usize / 4, nt * (ne + nl + nd)).ok()?;
+            drop(owned);
+            let shared = v.split_off(nt * (ne + nl));
+            let latent = v.split_off(nt * ne);
+            let t3 = std::time::Instant::now();
+            MOE_IN_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            MOE_IN_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            MOE_IN_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            Some((v, latent, shared))
+        }
         /// One token through a NemoChonk recurrent layer in one round trip: `nemo_gdp_dev` on the host slice `x`, read back.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_step(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
@@ -2289,6 +2616,40 @@ pub(crate) mod dev {
             drop(owned);
             y
         }
+        /// A NemoChonk recurrent layer on a chunk of `nt` tokens, entirely on the device: the block input is the `nt` rows
+        /// at device address `x` (stride `n_in`), the six projections land in scratch, `nemo_conv_chunk` and
+        /// `nemo_gdp_scan` advance the state, and the output projection writes the `nt` rows to device address `y`
+        /// (stride `o.rows`). No transfers. None unless all seven matrices are in VRAM on the first GPU.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize,
+                                  h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
+            let p = self.parts.first()?;
+            let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
+            if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (owned, ts) = self.tensors(p, &[&all])?;
+            let ch = h * (dk + r * (dk + dv));
+            // Scratch floats: qkv, conv out, alpha, beta, gate, read (each a block of nt rows).
+            let sizes = [ch, ch, h, r * h, h * dv, h * dv];
+            let total: usize = sizes.iter().map(|s| s * nt).sum();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let mut at = [0u64; 6];
+            let mut off = 0u64;
+            for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
+            let [qkv, mixed, al, be, gt, rd] = at;
+            // (matrix, output address, output row stride)
+            let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
+            for (i, (out, st)) in outs.iter().enumerate() {
+                if nt <= 4 { p.be.gemvn(&ts[i], x, n_in, *out, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, x, n_in, *out, *st, 0).ok()?; }
+            }
+            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
+            drop(owned);
+            Some(())
+        }
         /// The persistent buffer holds the keys, values and index keys of just
         /// this layer. Only the appended suffix crosses PCIe after the first call.
         #[allow(clippy::too_many_arguments)]
@@ -2296,11 +2657,12 @@ pub(crate) mod dev {
                                   q: &[f32], iq: &[f32], iw: &[f32], nt: usize, n: usize) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
             let be = &*p.be;
-            // Bound temporary memory and use the CPU path for larger shapes.
-            if !matches!(be.name(), "cuda" | "vulkan") || n > 32768 || nt == 0 || nt > n
-                || nt > 1024 || nt * n > 16 * 1024 * 1024
+            // Bound temporary memory and use the CPU path for larger shapes. The queries run in batches of at most
+            // `b`, so the score scratch stays under 16M floats however long the chunk is.
+            if !matches!(be.name(), "cuda" | "hip" | "vulkan") || n > 32768 || nt == 0 || nt > n
                 || k.len() != n * 256 || v.len() != k.len() || ik.len() != n * 128
                 || q.len() != nt * 4096 || iq.len() != nt * 512 || iw.len() != nt * 4 { return None; }
+            let b = (16 * 1024 * 1024 / n).min(1024);
             if cache.as_ref().is_none_or(|c| c.capacity < n || c.rows > n - nt) {
                 *cache = None;
                 // Leave room for decode even at exact prompt chunk boundaries.
@@ -2313,14 +2675,22 @@ pub(crate) mod dev {
             be.put(&v[c.rows * 256..], &c.buf, m + c.rows * 256).ok()?;
             be.put(&ik[c.rows * 128..], &c.buf, 2 * m + c.rows * 128).ok()?;
             c.rows = n;
-            let (tmp, off) = sections(p, &[4*q.len(), 4*iq.len(), 4*iw.len(), 4*nt*n, 4*nt*2048, 4*q.len()])?;
+            let (tmp, off) = sections(p, &[4*q.len(), 4*iq.len(), 4*iw.len(), 4*b*n, 4*b*2048, 4*q.len()])?;
             let addr = |i: usize| tmp.addr() + off[i] as u64;
             for (i, src) in [q, iq, iw].into_iter().enumerate() { be.put(src, &tmp, off[i] / 4).ok()?; }
             let ka = c.buf.addr();
             let va = ka + (4 * m) as u64;
             let ia = ka + (8 * m) as u64;
-            be.nemo_select(addr(1), addr(2), ia, addr(3), addr(4), nt, n, 1.0 / 512f32.sqrt()).ok()?;
-            be.nemo_attend(addr(0), ka, va, addr(4), addr(5), n - nt, nt, 16, 1.0 / 16.0).ok()?;
+            // Each batch re-bases the causal window (nk = p0 + len) and the position (p0), so the launches together
+            // are exactly one launch over all nt queries.
+            let mut start = 0;
+            while start < nt {
+                let len = b.min(nt - start);
+                let p0 = n - nt + start;
+                be.nemo_select(addr(1) + (start * 512 * 4) as u64, addr(2) + (start * 4 * 4) as u64, ia, addr(3), addr(4), len, p0 + len, 1.0 / 512f32.sqrt()).ok()?;
+                be.nemo_attend(addr(0) + (start * 4096 * 4) as u64, ka, va, addr(4), addr(5) + (start * 4096 * 4) as u64, p0, len, 16, 1.0 / 16.0).ok()?;
+                start += len;
+            }
             trip();
             be.get(&tmp, off[5] / 4, q.len()).ok()
         }
@@ -2938,6 +3308,8 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 /// Expert cache lookups since the last PROF print: [hit, miss].
 /// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// `nemo_moe_chunk_in_dev` phases: enqueue (GEMMs), trip (drains everything queued before it), readback.
+pub static MOE_IN_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
@@ -3031,7 +3403,8 @@ pub fn dev_margin() -> usize { dev::max_margin() }
 pub fn dev_set_reserve(bytes: usize) { dev::set_reserve(bytes) }
 /// The reserve an architecture needs from `--ctx` and its prefill chunk, in bytes: the buffers that the weight budget
 /// does not cover (K/V, state, prompt scratch), as a `fixed + per_chunk_token * chunk + per_ctx_token * ctx` form.
-/// Gemma 4, Kolibri and Raon have measured constants; the others return 0 until a model is at hand to measure on.
+/// Gemma 4, Kolibri and Raon have measured constants, NemoChonk an analytical one; the others return 0 until a model
+/// is at hand to measure on.
 pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     // Measured as the process's own VRAM (DRM fdinfo) less a full weight budget, on Vulkan, with about a quarter on
     // top. The other architectures have no model to measure on yet and keep 0, which is the
@@ -3050,6 +3423,11 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
         crate::gigachat4::ARCH => (0, 0, 0),
         // 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens.
         crate::raon::ARCH => (100 * MIB, 116 * KIB, 0),
+        // Analytical, not measured: K/V is 6 attention layers of (head_dim + head_dim + idx_dim) f32 rows per context
+        // token; the chunk term is the device working buffers' 33,924 f32 per row; the fixed part covers the selection
+        // scratch (72 MiB), the expert staging (the 192 MiB group bound), the recurrent state and the norm uploads.
+        // The cache growth's transient (old and new caches alive together) is left to the release retry near `--ctx`.
+        crate::nemochonk::ARCH => (512 * MIB, 135_696, 15_360),
         // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
         _ => (0, 0, 0),
     };

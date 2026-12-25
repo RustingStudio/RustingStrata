@@ -24,18 +24,54 @@ fn nemo_read_write_match_host() {
     let x = rand(3 * n, &mut s, 2.0);
     let (w, norm, mix, wr, u) = (rand(3, &mut s, 1.0), rand(n, &mut s, 1.5), rand(9, &mut s, 1.0), rand(3, &mut s, 1.0), rand(n, &mut s, 1.0));
     let (xb, wb, nb, ob) = (common::up(g, &x), common::up(g, &w), common::up(g, &norm), g.zeros::<f32>(n).unwrap());
-    g.nemo_read(xb.addr(), wb.addr(), nb.addr(), ob.addr(), n, eps).unwrap();
+    g.nemo_read(xb.addr(), wb.addr(), nb.addr(), ob.addr(), n, 1, eps).unwrap();
     let got: Vec<f32> = common::down(g, &ob);
     let sum: Vec<f32> = (0..n).map(|e| (0..3).map(|s| w[s] * x[s * n + e]).sum()).collect();
     let inv = 1.0 / (sum.iter().map(|v| v * v).sum::<f32>() / n as f32 + eps).sqrt();
     let want: Vec<f32> = sum.iter().zip(&norm).map(|(v, w)| v * inv * w).collect();
     assert!(rel(&got, &want) < 1e-5, "nemo_read rel err {:e}", rel(&got, &want));
     let (mb, wrb, ub) = (common::up(g, &mix), common::up(g, &wr), common::up(g, &u));
-    g.nemo_write(xb.addr(), mb.addr(), wrb.addr(), ub.addr(), n).unwrap();
+    g.nemo_write(xb.addr(), mb.addr(), wrb.addr(), ub.addr(), n, 1).unwrap();
     let got: Vec<f32> = common::down(g, &xb);
     let mut want = vec![0f32; 3 * n];
     for o in 0..3 { for e in 0..n { want[o * n + e] = (0..3).map(|i| mix[o * 3 + i] * x[i * n + e]).sum::<f32>() + wr[o] * u[e]; } }
     assert!(rel(&got, &want) < 1e-6, "nemo_write rel err {:e}", rel(&got, &want));
+    }
+}
+
+/// The block input and output of a chunk of tokens (`nemo_read`, `nemo_write` with nt > 1) against the host's per-token code.
+#[test]
+fn nemo_read_write_batched_match_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
+    let (n, eps) = (3072usize, 1e-5f32);
+    let mut s = 17;
+    for nt in [1usize, 5, 64] {
+        let (mut x, mut u) = (vec![], vec![]);
+        for _ in 0..nt { x.extend(rand(3 * n, &mut s, 2.0)); u.extend(rand(n, &mut s, 1.0)); }
+        let (w, norm, mix, wr) = (rand(3, &mut s, 1.0), rand(n, &mut s, 1.5), rand(9, &mut s, 1.0), rand(3, &mut s, 1.0));
+        let (xb, wb, nb, mb, wrb, ub) = (common::up(g, &x), common::up(g, &w), common::up(g, &norm), common::up(g, &mix), common::up(g, &wr), common::up(g, &u));
+        let ob = g.zeros::<f32>(nt * n).unwrap();
+        g.nemo_read(xb.addr(), wb.addr(), nb.addr(), ob.addr(), n, nt, eps).unwrap();
+        let got: Vec<f32> = common::down(g, &ob);
+        let mut want = vec![0f32; nt * n];
+        for t in 0..nt {
+            let sum: Vec<f32> = (0..n).map(|e| (0..3).map(|s| w[s] * x[t * 3 * n + s * n + e]).sum()).collect();
+            let inv = 1.0 / (sum.iter().map(|v| v * v).sum::<f32>() / n as f32 + eps).sqrt();
+            for e in 0..n { want[t * n + e] = sum[e] * inv * norm[e]; }
+        }
+        assert!(rel(&got, &want) < 1e-5, "{bk} nt={nt}: nemo_read rel err {:e}", rel(&got, &want));
+        g.nemo_write(xb.addr(), mb.addr(), wrb.addr(), ub.addr(), n, nt).unwrap();
+        let got: Vec<f32> = common::down(g, &xb);
+        let mut want = vec![0f32; nt * 3 * n];
+        for t in 0..nt {
+            for o in 0..3 { for e in 0..n {
+                want[t * 3 * n + o * n + e] = (0..3).map(|i| mix[o * 3 + i] * x[t * 3 * n + i * n + e]).sum::<f32>() + wr[o] * u[t * n + e];
+            } }
+        }
+        assert!(rel(&got, &want) < 1e-6, "{bk} nt={nt}: nemo_write rel err {:e}", rel(&got, &want));
+    }
     }
 }
 
@@ -53,7 +89,7 @@ fn nemo_kv_and_attention_match_host() {
     for pos in 0..steps {
         let (k, v, ik) = (rand(hd, &mut s, 3.0), rand(hd, &mut s, 3.0), rand(id, &mut s, 3.0));
         let (kb, vb, ib) = (common::up(g, &k), common::up(g, &v), common::up(g, &ik));
-        g.nemo_kv(kb.addr(), vb.addr(), ib.addr(), nwb.addr(), nbb.addr(), kc.addr(), vc.addr(), ic.addr(), pos, hd, id, eps).unwrap();
+        g.nemo_kv(kb.addr(), vb.addr(), ib.addr(), nwb.addr(), nbb.addr(), kc.addr(), vc.addr(), ic.addr(), pos, hd, id, 1, eps).unwrap();
         hk.extend(k.iter().map(|&x| r16(x)));
         hv.extend(v.iter().map(|&x| r16(x)));
         let mean = ik.iter().sum::<f32>() / id as f32;
@@ -82,6 +118,43 @@ fn nemo_kv_and_attention_match_host() {
         for (j, x) in p.iter().enumerate() { let w = x / z; for d in 0..hd { want[h * hd + d] += w * hv[j * hd + d]; } }
     }
     assert!(rel(&got, &want) < 1e-5, "nemo_attn rel err {:e}", rel(&got, &want));
+    }
+}
+
+/// The K/V and indexer-key rows of a chunk of tokens (`nemo_kv` with nt > 1) in one call, against the host's per-token code.
+#[test]
+fn nemo_kv_batched_match_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
+    let (hd, id, eps, pos0) = (256usize, 128usize, 1e-5f32, 37usize);
+    let mut s = 19;
+    for nt in [1usize, 8] {
+        let (mut k, mut v, mut ik) = (vec![], vec![], vec![]);
+        for _ in 0..nt { k.extend(rand(hd, &mut s, 3.0)); v.extend(rand(hd, &mut s, 3.0)); ik.extend(rand(id, &mut s, 3.0)); }
+        let (nw, nb) = (rand(id, &mut s, 1.0), rand(id, &mut s, 0.3));
+        let (nwb, nbb) = (common::up(g, &nw), common::up(g, &nb));
+        let rows = pos0 + nt;
+        let (kc, vc, ic) = (g.zeros::<f32>(rows * hd).unwrap(), g.zeros::<f32>(rows * hd).unwrap(), g.zeros::<f32>(rows * id).unwrap());
+        let (kb, vb, ib) = (common::up(g, &k), common::up(g, &v), common::up(g, &ik));
+        g.nemo_kv(kb.addr(), vb.addr(), ib.addr(), nwb.addr(), nbb.addr(), kc.addr(), vc.addr(), ic.addr(), pos0, hd, id, nt, eps).unwrap();
+        let (mut hk, mut hv, mut hi) = (vec![], vec![], vec![]);
+        for t in 0..nt {
+            let (kt, vt, it) = (&k[t * hd..(t + 1) * hd], &v[t * hd..(t + 1) * hd], &ik[t * id..(t + 1) * id]);
+            hk.extend(kt.iter().map(|&x| r16(x)));
+            hv.extend(vt.iter().map(|&x| r16(x)));
+            let mean = it.iter().sum::<f32>() / id as f32;
+            let var = it.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / id as f32;
+            let inv = 1.0 / (var + eps).sqrt();
+            hi.extend(it.iter().zip(&nw).zip(&nb).map(|((x, w), b)| r16((x - mean) * inv * w + b)));
+        }
+        let (gk, gv, gi): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &kc), common::down(g, &vc), common::down(g, &ic));
+        assert!(gk[..pos0 * hd].iter().all(|&x| x == 0.0) && gv[..pos0 * hd].iter().all(|&x| x == 0.0) && gi[..pos0 * id].iter().all(|&x| x == 0.0), "{bk} nt={nt}: wrote rows before pos");
+        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        assert_eq!(diff(&gk[pos0 * hd..], &hk), 0, "{bk} nt={nt}: K rows are not the host's f16 values");
+        assert_eq!(diff(&gv[pos0 * hd..], &hv), 0, "{bk} nt={nt}: V rows are not the host's f16 values");
+        assert!(rel(&gi[pos0 * id..], &hi) < 1e-3, "{bk} nt={nt}: indexer key rel err {:e}", rel(&gi[pos0 * id..], &hi));
+    }
     }
 }
 
@@ -216,7 +289,7 @@ fn nemo_relu_sqr_matches_host_with_partial_block() {
 /// decode. Integer-valued projections give exact rankings including ties.
 #[test]
 fn nemo_sparse_keys_and_attention_match_host() {
-    for (name, gpu) in common::backends_except(&["hip"]) {
+    for (name, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
         eprintln!("checking sparse attention on {name}");
         let g = &*gpu;
         for (n, nt) in [(2051usize, 6usize), (4099, 3), (8193, 1)] {
