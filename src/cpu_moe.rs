@@ -4299,7 +4299,8 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
-        // AVX-VNNI K-quants keep the AVX2 bits; `has_avx_vnni` also honours STRATA_NO_AVXVNNI=1.
+        // AVX-VNNI K-quants: Q4_K / Q6_K keep the AVX2 bits; default Q5_K Pack matches the integer block sum
+        // and differs from AVX2 only by f32 rounding order. `has_avx_vnni` also honours STRATA_NO_AVXVNNI=1.
         if avx_vnni::has_avx_vnni() {
             match ty {
                 GgmlType::Q4K => return Some(avx_vnni::dot_q4k),
@@ -4378,7 +4379,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
                 GgmlType::IQ3XXS => return Some(avx2::z::dot4_iq3xxs), GgmlType::IQ3S => return Some(avx2::z::dot4_iq3s), _ => {}
             }
         }
-        // AVX-VNNI without AVX-512VL (Core 12th–14th gen, Core Ultra, Arrow Lake): VEX vpdpbusd, same bits as AVX2.
+        // AVX-VNNI without AVX-512VL (Core 12th–14th gen, Core Ultra, Arrow Lake): VEX vpdpbusd + vpdpwssd.
         if !vl && avx_vnni::has_avx_vnni() {
             match ty {
                 GgmlType::Q4K => return Some(avx_vnni::dot4_q4k),

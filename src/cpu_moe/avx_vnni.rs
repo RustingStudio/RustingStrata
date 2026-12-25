@@ -1,50 +1,52 @@
-//! AVX-VNNI (`vpdpbusd`, VEX) K-quant × Q8_K decode kernels.
+//! AVX-VNNI (`vpdpbusd` / `vpdpwssd`, VEX) K-quant × Q8_K decode kernels.
 //!
 //! Intel Core 12th–14th gen, Core Ultra, Raptor Lake, and Arrow Lake expose
-//! AVX-VNNI without AVX-512. On those CPUs the AVX2 kernels form each 32-byte
-//! integer dot as `vpmaddubsw` + `vpmaddwd` + `vpaddd`. VEX `vpdpbusd`
-//! (`_mm256_dpbusd_avx_epi32`) does the same 8×i32 accumulate in one
-//! instruction. Q4_K codes are in `0..=15`, Q5_K in `0..=31`, and Q6_K in
-//! `0..=63`, so `vpmaddubsw` never saturates.
+//! AVX-VNNI without AVX-512. CPUID leaf 7 subleaf 1 EAX bit 4 (Rust target
+//! feature `avxvnni`) includes **both** `vpdpbusd` (`_mm256_dpbusd_avx_epi32`)
+//! and `vpdpwssd` (`_mm256_dpwssd_avx_epi32`). That is base AVX-VNNI, not
+//! AVX-VNNI-INT16.
 //!
-//! Scaling those VNNI lanes with `vpmulld` is a net loss on Intel Core: the
-//! 32-bit multiply has ~10-cycle latency and 0.5–1/cycle throughput, while
-//! AVX2 `vpmaddwd` is 5-cycle / 2-per-cycle. The default kernels therefore
-//! apply the sub-block scales with a **lane-preserving** `vpmaddwd`:
+//! Q4_K codes are in `0..=15`, Q5_K in `0..=31`, and Q6_K in `0..=63`. Each
+//! VNNI i32 lane is four unsigned×signed products, so:
 //!
-//! * Every VNNI i32 lane of these formats fits in a signed i16:
-//!   Q4_K `|lane| <= 4*15*128 = 7,680`, Q5_K `<= 15,872`, Q6_K `<= 32,256`.
-//! * `_mm256_madd_epi16(a, b)` writes, per 32-bit lane,
-//!   `a.i16[2k]*b.i16[2k] + a.i16[2k+1]*b.i16[2k+1]`.
-//! * If `b` holds the scale in the **low** i16 of each 32-bit lane and **0**
-//!   in the high i16, the product is `(dots lane as i16) * scale`. The high
-//!   16 bits of `dots` are 0 or sign bits and drop out because they multiply
-//!   by 0. Because `|lane|` fits in i16, `dots lane as i16` equals the i32
-//!   lane, so the eight scaled lanes keep the AVX2 order and values.
-//! * Q4_K / Q5_K scales are `0..=63`, so `_mm256_set1_epi32(s)` already has
-//!   a zero high i16. Q6_K scales are i8 and may be negative: they **must**
-//!   be zero-extended into the i32 lane (`s as i16 as u16`). A raw
-//!   `_mm_set1_epi32(negative_scale)` sign-extends, and a negative VNNI lane
-//!   then contributes an extra `(-1)*(-1) = +1`. See [`q6k_scale_lanes`].
+//! * Q4_K `|lane| <= 4 * 15 * 128 = 7,680 <= 32,767`
+//! * Q5_K `|lane| <= 4 * 31 * 128 = 15,872 <= 32,767`
+//! * Q6_K `|lane| <= 4 * 63 * 128 = 32,256 <= 32,767`
 //!
-//! Per 32-weight group that is `vpdpbusd` + scale broadcast + `vpmaddwd` +
-//! `vpaddd`, versus AVX2 `vpmaddubsw` + `vpmaddwd` + `vpaddd`. Q5_K then
-//! feeds the same eight i32 lanes into the AVX2 per-lane `fmadd` reduction,
-//! so the float bits match. The [`add_epi32_unfused`] barrier stops LLVM
-//! from rewriting `vpmaddwd`+`vpaddd` as AVX-VNNI-INT16 `vpdpwssd`, which
-//! x86-64-v3 release builds cannot assume.
+//! Every lane therefore fits in a signed i16 with **zero saturation**, which
+//! is the bound that lets `_mm256_packs_epi32` feed `vpdpwssd`.
 //!
-//! Two older scale paths stay available for microbench comparison through
-//! `STRATA_AVXVNNI_VARIANT=pack|fma|madd` (default `madd`):
+//! The default path is [`VnniVariant::Pack`]. For each pair of 32-weight
+//! sub-blocks `(w0, q0, s0)` and `(w1, q1, s1)`:
 //!
-//! * **`pack`.** Q4_K / Q6_K pack two VNNI groups with `_mm256_packs_epi32`
-//!   and scale the i16 pairs with `vpmaddwd`. Packed lane order differs from
-//!   AVX2, which is fine because those kernels only consume `hsum_i32`.
-//!   Q5_K cannot pack (the later `fmadd` is per-lane), so `pack` keeps the
-//!   FMA-scaled Q5_K path.
-//! * **`fma`.** Convert VNNI dots to `f32`, scale with `_mm256_fmadd_ps`,
-//!   and convert back with `_mm256_cvtps_epi32`. Every partial sum stays an
-//!   exact integer below `2^24`.
+//! * `d0 = vpdpbusd(0, w0, q0)` and `d1 = vpdpbusd(0, w1, q1)` (Port 0/1)
+//! * `p16 = vpackssdw(d0, d1)` (Port 5 shuffle; does not touch Port 0/1)
+//! * `sumi = vpdpwssd(sumi, p16, scale_pair(s0, s1))` (Port 0/1)
+//!
+//! `vpdpwssd` fuses the scale multiply, the adjacent-pair add, and the
+//! accumulate into one instruction, so the inner loop issues **zero**
+//! `vpaddd`. Per 64 weights that is 3 Port 0/1 ops + 1 Port 5 op, versus
+//! AVX2's 4 Port 0/1 ops + 2 `vpaddd`.
+//!
+//! Q4_K and Q6_K consume only `hsum_i32(sumi)`, so packed lane order is
+//! irrelevant and the float bits match AVX2. Q5_K uses the same packed
+//! integer pipeline and the same scalar reduction as Q4_K
+//! (`sumf += d * y.d * hsum_i32(sumi) as f32 - dm * y.d * m as f32`).
+//! AVX2 `dot_q5k` instead `fmadd`s the eight i32 lanes into a `__m256` and
+//! horizontally sums at the end. The integer block sum is bit-exact; the
+//! `f32` result differs only by rounding order and stays inside the scalar
+//! tolerance (`1e-4` relative / `1e-5` absolute).
+//!
+//! [`VnniVariant::Dpwssd`] (`STRATA_AVXVNNI_VARIANT=dpwssd`) keeps AVX2
+//! `vpmaddubsw` and replaces `vpmaddwd`+`vpaddd` with `vpdpwssd`. That is
+//! 4 Port 0/1 ops, zero `vpaddd`, and bit-exact with AVX2 including Q5_K.
+//! It exists so microbenchmarks can compare against Pack.
+//!
+//! Multi-row decode (`dot2_rows_*`, `dot4_rows_*`) walks several weight rows
+//! against one shared `&[Q8K]` activation. Activation loads are reused, the
+//! independent `vpdpbusd`/`vpdpwssd` chains hide the 5-cycle VNNI latency on
+//! Raptor Cove (2/cycle on Ports 0 and 1), and the next superblock of each
+//! row is software-prefetched into L1.
 //!
 //! The kernels are compiled into x86-64-v3 binaries (`avx2`+`fma`, no
 //! `avxvnni`) and selected at run time by [`has_avx_vnni`]. Set
@@ -58,15 +60,13 @@ use std::sync::OnceLock;
 /// Scale path used by the AVX-VNNI K-quant kernels.
 ///
 /// Selected once from `STRATA_AVXVNNI_VARIANT`. Unknown values fall back to
-/// [`VnniVariant::Madd`].
+/// [`VnniVariant::Pack`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VnniVariant {
-    /// Lane-preserving `vpmaddwd` (default).
-    Madd,
-    /// Packed `vpmaddwd` for Q4_K / Q6_K; FMA-scaled Q5_K.
+    /// Packed `vpdpbusd` + `vpackssdw` + `vpdpwssd` (default).
     Pack,
-    /// FMA-scaled VNNI for every format.
-    Fma,
+    /// `vpmaddubsw` + `vpdpwssd`, bit-exact with AVX2 including Q5_K.
+    Dpwssd,
 }
 
 /// Returns whether this process should run the AVX-VNNI K-quant kernels.
@@ -77,7 +77,8 @@ enum VnniVariant {
 ///
 /// # Returns
 ///
-/// `true` if `int_dot` / `int_dot4` may call the kernels in this module.
+/// `true` if `int_dot` / `int_dot4` / `DecodeExpertScratch` may call the
+/// kernels in this module.
 pub fn has_avx_vnni() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -89,9 +90,9 @@ pub fn has_avx_vnni() -> bool {
 
 /// Scale path for this process, cached after the first read of the environment.
 ///
-/// `STRATA_AVXVNNI_VARIANT=pack` selects the previous packed / FMA mix,
-/// `fma` selects FMA-scaled VNNI for every format, and any other value
-/// (including unset) selects lane-preserving `madd`.
+/// `STRATA_AVXVNNI_VARIANT=dpwssd` selects the AVX2-exact `maddubs`+`vpdpwssd`
+/// path. Any other value (including unset and `pack`) selects packed
+/// `vpdpbusd`+`vpackssdw`+`vpdpwssd`.
 ///
 /// # Returns
 ///
@@ -99,18 +100,18 @@ pub fn has_avx_vnni() -> bool {
 fn vnni_variant() -> VnniVariant {
     static VARIANT: OnceLock<VnniVariant> = OnceLock::new();
     *VARIANT.get_or_init(|| match std::env::var("STRATA_AVXVNNI_VARIANT").as_deref() {
-        Ok("pack") => VnniVariant::Pack,
-        Ok("fma") => VnniVariant::Fma,
-        _ => VnniVariant::Madd,
+        Ok("dpwssd") => VnniVariant::Dpwssd,
+        _ => VnniVariant::Pack,
     })
 }
 
-/// Q4_K row · one Q8_K activation, with the bits of [`super::avx2::dot_q4k`].
+/// Q4_K row · one Q8_K activation.
 ///
-/// Default (`madd`): decode each 144-byte superblock, VNNI-dot each 32-weight
-/// group, scale the eight i32 lanes with lane-preserving `vpmaddwd`, then
-/// apply the AVX2 scalar float reduction
-/// (`d * y.d * sumi - dmin * y.d * min_dot`).
+/// Default ([`VnniVariant::Pack`]): decode each 144-byte superblock, VNNI-dot
+/// each pair of 32-weight groups, pack the i32 lanes to i16, and accumulate
+/// the scaled pairs with `vpdpwssd`. The float reduction is the AVX2 Q4_K
+/// scalar form (`d * y.d * sumi - dmin * y.d * min_dot`), so the bits match
+/// [`super::avx2::dot_q4k`].
 ///
 /// # Arguments
 ///
@@ -119,7 +120,7 @@ fn vnni_variant() -> VnniVariant {
 ///
 /// # Returns
 ///
-/// The `f32` dot product, bit-identical to the AVX2 Q4_K kernel.
+/// The `f32` dot product. Pack and Dpwssd are both bit-identical to AVX2.
 ///
 /// # Panics
 ///
@@ -131,10 +132,10 @@ pub fn dot_q4k(row: &[u8], xq: &[Q8K]) -> f32 {
     unsafe { dot_q4k_dispatch::<1>(row, [xq], vnni_variant())[0] }
 }
 
-/// Q4_K row · four Q8_K activations, with the bits of [`super::avx2::dot4_q4k`].
+/// Q4_K row · four Q8_K activations.
 ///
 /// The weight block is unpacked once; each activation keeps its own i32
-/// accumulator so the four dots do not wait on each other.
+/// accumulator so the four `vpdpwssd` chains do not wait on each other.
 ///
 /// # Arguments
 ///
@@ -154,12 +155,53 @@ pub fn dot4_q4k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
     unsafe { dot_q4k_dispatch::<4>(row, xq, vnni_variant()) }
 }
 
-/// Q5_K row · one Q8_K activation, with the bits of [`super::avx2::dot_q5k`].
+/// Two Q4_K rows · one shared Q8_K activation.
 ///
-/// Same nibble decode as Q4_K plus the fifth bit from `qh`. Default (`madd`)
-/// writes the eight scaled i32 lanes in AVX2 order, then matches AVX2
-/// `dot_q5k`: per-block `fmadd` of those lanes into a `__m256`, then a
-/// horizontal sum, with the min term subtracted as a scalar.
+/// Activation `q8` loads are issued once and reused by both rows. Each row
+/// keeps an independent accumulator so the two VNNI chains overlap.
+///
+/// # Arguments
+///
+/// * `row0` / `row1` - Packed Q4_K rows of equal superblock count.
+/// * `xq` - Shared Q8_K activation covering those superblocks.
+///
+/// # Returns
+///
+/// `[dot(row0), dot(row1)]`, each equal to [`dot_q4k`] on that row.
+#[allow(dead_code)]
+pub fn dot2_rows_q4k(row0: &[u8], row1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+    // SAFETY: see [`dot_q4k`].
+    unsafe { dot_q4k_rows::<2>([row0, row1], xq, vnni_variant()) }
+}
+
+/// Four Q4_K rows · one shared Q8_K activation.
+///
+/// On 16-YMM AVX2 / AVX-VNNI hardware, single-row [`dot_q4k`] is faster in
+/// `DecodeExpertScratch` because four live rows spill the 16 YMM registers.
+///
+/// # Arguments
+///
+/// * `row0`..`row3` - Packed Q4_K rows of equal superblock count.
+/// * `xq` - Shared Q8_K activation covering those superblocks.
+///
+/// # Returns
+///
+/// Four `f32` dots, each equal to [`dot_q4k`] on that row.
+#[allow(dead_code)]
+pub fn dot4_rows_q4k(row0: &[u8], row1: &[u8], row2: &[u8], row3: &[u8], xq: &[Q8K]) -> [f32; 4] {
+    // SAFETY: see [`dot_q4k`].
+    unsafe { dot_q4k_rows::<4>([row0, row1, row2, row3], xq, vnni_variant()) }
+}
+
+/// Q5_K row · one Q8_K activation.
+///
+/// Same nibble decode as Q4_K plus the fifth bit from `qh`. Default Pack
+/// uses the Q4_K integer pipeline and scalar `hsum_i32` reduction. That
+/// differs from AVX2 `dot_q5k` only in `f32` rounding order: AVX2 `fmadd`s
+/// eight i32 lanes per block, while Pack converts the already-reduced
+/// integer block sum. The integer sum itself is bit-exact.
+///
+/// Dpwssd keeps the AVX2 per-lane `fmadd` and is bit-identical to AVX2.
 ///
 /// # Arguments
 ///
@@ -168,7 +210,7 @@ pub fn dot4_q4k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
 ///
 /// # Returns
 ///
-/// The `f32` dot product, bit-identical to the AVX2 Q5_K kernel.
+/// The `f32` dot product.
 ///
 /// # Panics
 ///
@@ -176,15 +218,10 @@ pub fn dot4_q4k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
 /// matching the AVX2 kernel's indexed zip.
 pub fn dot_q5k(row: &[u8], xq: &[Q8K]) -> f32 {
     // SAFETY: see [`dot_q4k`].
-    unsafe {
-        match vnni_variant() {
-            VnniVariant::Madd => dot_q5k_madd(row, xq),
-            VnniVariant::Pack | VnniVariant::Fma => dot_q5k_fma(row, xq),
-        }
-    }
+    unsafe { dot_q5k_dispatch::<1>(row, [xq], vnni_variant())[0] }
 }
 
-/// Q5_K row · four Q8_K activations, with the bits of [`super::avx2::dot4_q5k`].
+/// Q5_K row · four Q8_K activations.
 ///
 /// # Arguments
 ///
@@ -193,27 +230,58 @@ pub fn dot_q5k(row: &[u8], xq: &[Q8K]) -> f32 {
 ///
 /// # Returns
 ///
-/// Four `f32` dots, each bit-identical to [`dot_q5k`] on that activation.
+/// Four `f32` dots, each equal to [`dot_q5k`] on that activation.
 ///
 /// # Panics
 ///
 /// Panics if any `xq[k]` is shorter than the number of superblocks in `row`.
 pub fn dot4_q5k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
     // SAFETY: see [`dot_q4k`].
-    unsafe {
-        match vnni_variant() {
-            VnniVariant::Madd => dot4_q5k_madd(row, xq),
-            VnniVariant::Pack | VnniVariant::Fma => dot4_q5k_fma(row, xq),
-        }
-    }
+    unsafe { dot_q5k_dispatch::<4>(row, xq, vnni_variant()) }
 }
 
-/// Q6_K row · one Q8_K activation, with the bits of [`super::avx2::dot_q6k`].
+/// Two Q5_K rows · one shared Q8_K activation.
+///
+/// # Arguments
+///
+/// * `row0` / `row1` - Packed Q5_K rows of equal superblock count.
+/// * `xq` - Shared Q8_K activation covering those superblocks.
+///
+/// # Returns
+///
+/// `[dot(row0), dot(row1)]`, each equal to [`dot_q5k`] on that row.
+#[allow(dead_code)]
+pub fn dot2_rows_q5k(row0: &[u8], row1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+    // SAFETY: see [`dot_q4k`].
+    unsafe { dot_q5k_rows::<2>([row0, row1], xq, vnni_variant()) }
+}
+
+/// Four Q5_K rows · one shared Q8_K activation.
+///
+/// On 16-YMM AVX2 / AVX-VNNI hardware, single-row [`dot_q5k`] is faster in
+/// `DecodeExpertScratch` because four live rows spill the 16 YMM registers.
+///
+/// # Arguments
+///
+/// * `row0`..`row3` - Packed Q5_K rows of equal superblock count.
+/// * `xq` - Shared Q8_K activation covering those superblocks.
+///
+/// # Returns
+///
+/// Four `f32` dots, each equal to [`dot_q5k`] on that row.
+#[allow(dead_code)]
+pub fn dot4_rows_q5k(row0: &[u8], row1: &[u8], row2: &[u8], row3: &[u8], xq: &[Q8K]) -> [f32; 4] {
+    // SAFETY: see [`dot_q4k`].
+    unsafe { dot_q5k_rows::<4>([row0, row1, row2, row3], xq, vnni_variant()) }
+}
+
+/// Q6_K row · one Q8_K activation.
 ///
 /// Weights stay unsigned `0..=63`; the −32 offset is applied through the Q8_K
 /// group sums, exactly as in the AVX2 kernel. Each 32-weight group uses two
-/// i8 scales (low 16 and high 16). Default (`madd`) scales the eight VNNI
-/// lanes in place; `|lane| <= 32,256` so the i16 view of each lane is exact.
+/// i8 scales (low 16 and high 16). `|lane| <= 32,256`, so `vpackssdw` does
+/// not saturate. Only `hsum_i32` is consumed, so Pack is bit-identical to
+/// AVX2.
 ///
 /// # Arguments
 ///
@@ -229,16 +297,10 @@ pub fn dot4_q5k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
 /// Stops at the shorter of `row` superblocks and `xq`, matching `zip`.
 pub fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
     // SAFETY: see [`dot_q4k`].
-    unsafe {
-        match vnni_variant() {
-            VnniVariant::Madd => dot_q6k_madd(row, xq),
-            VnniVariant::Pack => dot_q6k_pack(row, xq),
-            VnniVariant::Fma => dot_q6k_fma(row, xq),
-        }
-    }
+    unsafe { dot_q6k_dispatch::<1>(row, [xq], vnni_variant())[0] }
 }
 
-/// Q6_K row · four Q8_K activations, with the bits of [`super::avx2::dot4_q6k`].
+/// Q6_K row · four Q8_K activations.
 ///
 /// # Arguments
 ///
@@ -254,13 +316,42 @@ pub fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
 /// Panics if any `xq[k]` is shorter than the number of superblocks in `row`.
 pub fn dot4_q6k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
     // SAFETY: see [`dot_q4k`].
-    unsafe {
-        match vnni_variant() {
-            VnniVariant::Madd => dot4_q6k_madd(row, xq),
-            VnniVariant::Pack => dot4_q6k_pack(row, xq),
-            VnniVariant::Fma => dot4_q6k_fma(row, xq),
-        }
-    }
+    unsafe { dot_q6k_dispatch::<4>(row, xq, vnni_variant()) }
+}
+
+/// Two Q6_K rows · one shared Q8_K activation.
+///
+/// # Arguments
+///
+/// * `row0` / `row1` - Packed Q6_K rows of equal superblock count.
+/// * `xq` - Shared Q8_K activation covering those superblocks.
+///
+/// # Returns
+///
+/// `[dot(row0), dot(row1)]`, each equal to [`dot_q6k`] on that row.
+#[allow(dead_code)]
+pub fn dot2_rows_q6k(row0: &[u8], row1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+    // SAFETY: see [`dot_q4k`].
+    unsafe { dot_q6k_rows::<2>([row0, row1], xq, vnni_variant()) }
+}
+
+/// Four Q6_K rows · one shared Q8_K activation.
+///
+/// On 16-YMM AVX2 / AVX-VNNI hardware, single-row [`dot_q6k`] is faster in
+/// `DecodeExpertScratch` because four live rows spill the 16 YMM registers.
+///
+/// # Arguments
+///
+/// * `row0`..`row3` - Packed Q6_K rows of equal superblock count.
+/// * `xq` - Shared Q8_K activation covering those superblocks.
+///
+/// # Returns
+///
+/// Four `f32` dots, each equal to [`dot_q6k`] on that row.
+#[allow(dead_code)]
+pub fn dot4_rows_q6k(row0: &[u8], row1: &[u8], row2: &[u8], row3: &[u8], xq: &[Q8K]) -> [f32; 4] {
+    // SAFETY: see [`dot_q4k`].
+    unsafe { dot_q6k_rows::<4>([row0, row1, row2, row3], xq, vnni_variant()) }
 }
 
 /// Dispatches the Q4_K inner kernel for `T` activations and one scale path.
@@ -284,24 +375,19 @@ pub fn dot4_q6k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
 unsafe fn dot_q4k_dispatch<const T: usize>(row: &[u8], xq: [&[Q8K]; T], variant: VnniVariant) -> [f32; T] {
     unsafe {
         match variant {
-            VnniVariant::Madd => dot_q4k_n_madd::<T>(row, xq),
             VnniVariant::Pack => dot_q4k_n_pack::<T>(row, xq),
-            VnniVariant::Fma => dot_q4k_n_fma::<T>(row, xq),
+            VnniVariant::Dpwssd => dot_q4k_n_dpwssd::<T>(row, xq),
         }
     }
 }
 
-/// Inner Q4_K kernel: VNNI + lane-preserving `vpmaddwd`.
-///
-/// Walks superblocks, unpacks scales/mins once, and for each 32-weight group
-/// runs `vpdpbusd` then scales the eight i32 lanes with [`vnni_scale_1`].
-/// `|lane| <= 7,680`, so the i16 view of each lane is the i32 value. Only
-/// `hsum_i32` of the accumulator is consumed.
+/// Dispatches the Q5_K inner kernel for `T` activations and one scale path.
 ///
 /// # Arguments
 ///
-/// * `row` - Packed Q4_K bytes.
+/// * `row` - Packed Q5_K bytes.
 /// * `xq` - `T` Q8_K streams.
+/// * `variant` - Scale path to run.
 ///
 /// # Returns
 ///
@@ -309,271 +395,50 @@ unsafe fn dot_q4k_dispatch<const T: usize>(row: &[u8], xq: [&[Q8K]; T], variant:
 ///
 /// # Safety
 ///
-/// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k]` must hold
-/// at least `nb` blocks, where `nb` is the walked superblock count.
+/// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k][i]` must
+/// exist for every superblock index `i` walked from `row`.
+#[inline(always)]
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot_q4k_n_madd<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
+unsafe fn dot_q5k_dispatch<const T: usize>(row: &[u8], xq: [&[Q8K]; T], variant: VnniVariant) -> [f32; T] {
     unsafe {
-        let m4 = _mm256_set1_epi8(0x0F);
-        let mut sumf = [0f32; T];
-        let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 144);
-        let rp = row.as_ptr();
-        for i in 0..nb {
-            let b = rp.add(i * 144);
-            let (sc, mn) = unpack_k4_sm_ptr(b.add(4));
-            let mut sumi = [_mm256_setzero_si256(); T];
-            for j in 0..4 {
-                let bits = loadu(b.add(16 + 32 * j));
-                let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
-                let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
-                let w0 = _mm256_and_si256(bits, m4);
-                let w1 = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
-                for k in 0..T {
-                    let y = xq[k].get_unchecked(i);
-                    sumi[k] = add_epi32_unfused(sumi[k], vnni_scale_1(w0, q8(y, 64 * j), s0));
-                    sumi[k] = add_epi32_unfused(sumi[k], vnni_scale_1(w1, q8(y, 64 * j + 32), s1));
-                }
-            }
-            let (d, dm) = (d16_ptr(b), d16_ptr(b.add(2)));
-            for k in 0..T {
-                let y = xq[k].get_unchecked(i);
-                let m = k4_min_dot(mn, y);
-                sumf[k] += d * y.d * hsum_i32(sumi[k]) as f32 - dm * y.d * m as f32;
-            }
+        match variant {
+            VnniVariant::Pack => dot_q5k_n_pack::<T>(row, xq),
+            VnniVariant::Dpwssd => dot_q5k_n_dpwssd::<T>(row, xq),
         }
-        sumf
     }
 }
 
-/// Inner Q5_K × one-activation kernel: VNNI + lane-preserving `vpmaddwd`.
-///
-/// Eight scaled groups accumulate into one i32 YMM, matching AVX2 `dot_q5k`.
-/// Q5_K codes are in `0..=31`, so `|lane| <= 15,872` and the i16 view is
-/// exact. The later per-lane `fmadd` therefore sees the same bits as AVX2.
+/// Dispatches the Q6_K inner kernel for `T` activations and one scale path.
 ///
 /// # Arguments
 ///
-/// * `row` - Packed Q5_K bytes.
-/// * `xq` - One Q8_K stream.
+/// * `row` - Packed Q6_K bytes.
+/// * `xq` - `T` Q8_K streams.
+/// * `variant` - Scale path to run.
 ///
 /// # Returns
 ///
-/// The `f32` dot, reduced with the AVX2 `dot_q5k` `fmadd` + `hsum` order.
-///
-/// # Safety
-///
-/// The CPU must support `avx2`, `fma`, and `avxvnni`. `xq` must cover every
-/// 176-byte block of `row`.
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot_q5k_madd(row: &[u8], xq: &[Q8K]) -> f32 {
-    unsafe {
-        let (m4, m16) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(16));
-        let mut acc = _mm256_setzero_ps();
-        let mut sumf = 0.0;
-        let nb = xq.len().min(row.len() / 176);
-        let rp = row.as_ptr();
-        for i in 0..nb {
-            let b = rp.add(i * 176);
-            let y = xq.get_unchecked(i);
-            let (sc, mn) = unpack_k4_sm_ptr(b.add(4));
-            let qh = loadu(b.add(16));
-            let mut sumi = _mm256_setzero_si256();
-            let mut qh_s = qh;
-            for j in 0..4 {
-                let bits = loadu(b.add(48 + 32 * j));
-                let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
-                let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
-                let h0 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 4), m16);
-                let h1 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 3), m16);
-                let w0 = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
-                let w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
-                sumi = add_epi32_unfused(sumi, vnni_scale_1(w0, q8(y, 64 * j), s0));
-                sumi = add_epi32_unfused(sumi, vnni_scale_1(w1, q8(y, 64 * j + 32), s1));
-                if j < 3 {
-                    qh_s = _mm256_srli_epi16(qh_s, 2);
-                }
-            }
-            let m = k4_min_dot(mn, y);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(y.d * d16_ptr(b)), _mm256_cvtepi32_ps(sumi), acc);
-            sumf -= y.d * d16_ptr(b.add(2)) * m as f32;
-        }
-        hsum_ps(acc) + sumf
-    }
-}
-
-/// Inner Q5_K × four-activation kernel: VNNI + lane-preserving `vpmaddwd`.
-///
-/// # Arguments
-///
-/// * `row` - Packed Q5_K bytes.
-/// * `xq` - Four Q8_K streams.
-///
-/// # Returns
-///
-/// Four `f32` dots with the AVX2 `dot4_q5k` float order.
+/// `T` `f32` dots.
 ///
 /// # Safety
 ///
 /// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k][i]` must
 /// exist for every superblock index `i` walked from `row`.
+#[inline(always)]
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot4_q5k_madd(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+unsafe fn dot_q6k_dispatch<const T: usize>(row: &[u8], xq: [&[Q8K]; T], variant: VnniVariant) -> [f32; T] {
     unsafe {
-        let (m4, m16) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(16));
-        let (mut acc, mut sumf) = ([_mm256_setzero_ps(); 4], [0f32; 4]);
-        let nb = row.len() / 176;
-        let rp = row.as_ptr();
-        for i in 0..nb {
-            let b = rp.add(i * 176);
-            let (sc, mn) = unpack_k4_sm_ptr(b.add(4));
-            let qh = loadu(b.add(16));
-            let mut sumi = [_mm256_setzero_si256(); 4];
-            let mut qh_s = qh;
-            for j in 0..4 {
-                let bits = loadu(b.add(48 + 32 * j));
-                let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
-                let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
-                let h0 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 4), m16);
-                let h1 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 3), m16);
-                let w0 = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
-                let w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
-                for k in 0..4 {
-                    let y = xq[k].get_unchecked(i);
-                    sumi[k] = add_epi32_unfused(sumi[k], vnni_scale_1(w0, q8(y, 64 * j), s0));
-                    sumi[k] = add_epi32_unfused(sumi[k], vnni_scale_1(w1, q8(y, 64 * j + 32), s1));
-                }
-                if j < 3 {
-                    qh_s = _mm256_srli_epi16(qh_s, 2);
-                }
-            }
-            let (d, dm) = (d16_ptr(b), d16_ptr(b.add(2)));
-            for k in 0..4 {
-                let y = xq[k].get_unchecked(i);
-                let m = k4_min_dot(mn, y);
-                acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(y.d * d), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
-                sumf[k] -= y.d * dm * m as f32;
-            }
+        match variant {
+            VnniVariant::Pack => dot_q6k_n_pack::<T>(row, xq),
+            VnniVariant::Dpwssd => dot_q6k_n_dpwssd::<T>(row, xq),
         }
-        std::array::from_fn(|k| hsum_ps(acc[k]) + sumf[k])
     }
 }
 
-/// Inner Q6_K × one-activation kernel: VNNI + lane-preserving `vpmaddwd`.
+/// Inner Q4_K kernel: packed `vpdpbusd` + `vpackssdw` + `vpdpwssd`.
 ///
-/// Q6_K codes are in `0..=63`, so `|lane| <= 4 * 63 * 128 = 32,256`. Each
-/// group is scaled with [`vnni_scale_q6`], which puts the low-16 scale in
-/// YMM lanes 0..3 and the high-16 scale in lanes 4..7.
-///
-/// # Arguments
-///
-/// * `row` - Packed Q6_K bytes.
-/// * `xq` - One Q8_K stream.
-///
-/// # Returns
-///
-/// The `f32` dot, including the `−32 * scale · bs` correction.
-///
-/// # Safety
-///
-/// The CPU must support `avx2`, `fma`, and `avxvnni`.
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot_q6k_madd(row: &[u8], xq: &[Q8K]) -> f32 {
-    unsafe {
-        let m4 = _mm256_set1_epi8(0x0F);
-        let mut sumf = 0.0;
-        let nb = xq.len().min(row.len() / 210);
-        let rp = row.as_ptr();
-        for i in 0..nb {
-            let b = rp.add(i * 210);
-            let y = xq.get_unchecked(i);
-            let sc = (b.add(192) as *const [i8; 16]).read_unaligned();
-            let mut sumi = _mm256_setzero_si256();
-            for n in 0..2 {
-                let (la, lb, qh) = (loadu(b.add(64 * n)), loadu(b.add(64 * n + 32)), loadu(b.add(128 + 32 * n)));
-                let w = [
-                    _mm256_or_si256(_mm256_and_si256(la, m4), _mm256_slli_epi16(crumb_c::<0>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(lb, m4), _mm256_slli_epi16(crumb_c::<1>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), _mm256_slli_epi16(crumb_c::<2>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), _mm256_slli_epi16(crumb_c::<3>(qh), 4)),
-                ];
-                for (kk, wk) in w.into_iter().enumerate() {
-                    let g = 8 * n + 2 * kk;
-                    let scaled = vnni_scale_q6(wk, q8(y, 128 * n + 32 * kk), sc[g] as i32, sc[g + 1] as i32);
-                    sumi = add_epi32_unfused(sumi, scaled);
-                }
-            }
-            let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.add(192) as *const __m128i));
-            let bs = _mm256_loadu_si256(y.bs.as_ptr() as *const __m256i);
-            let m = hsum_i32(_mm256_madd_epi16(sc16, bs));
-            sumf += d16_ptr(b.add(208)) * y.d * (hsum_i32(sumi) - 32 * m) as f32;
-        }
-        sumf
-    }
-}
-
-/// Inner Q6_K × four-activation kernel: VNNI + lane-preserving `vpmaddwd`.
-///
-/// # Arguments
-///
-/// * `row` - Packed Q6_K bytes.
-/// * `xq` - Four Q8_K streams.
-///
-/// # Returns
-///
-/// Four `f32` dots with the AVX2 `dot4_q6k` float order.
-///
-/// # Safety
-///
-/// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k][i]` must
-/// exist for every superblock index `i` walked from `row`.
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot4_q6k_madd(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
-    unsafe {
-        let m4 = _mm256_set1_epi8(0x0F);
-        let mut sumf = [0f32; 4];
-        let nb = row.len() / 210;
-        let rp = row.as_ptr();
-        for i in 0..nb {
-            let b = rp.add(i * 210);
-            let sc = (b.add(192) as *const [i8; 16]).read_unaligned();
-            let mut sumi = [_mm256_setzero_si256(); 4];
-            for n in 0..2 {
-                let (la, lb, qh) = (loadu(b.add(64 * n)), loadu(b.add(64 * n + 32)), loadu(b.add(128 + 32 * n)));
-                let w = [
-                    _mm256_or_si256(_mm256_and_si256(la, m4), _mm256_slli_epi16(crumb_c::<0>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(lb, m4), _mm256_slli_epi16(crumb_c::<1>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), _mm256_slli_epi16(crumb_c::<2>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), _mm256_slli_epi16(crumb_c::<3>(qh), 4)),
-                ];
-                for (kk, wk) in w.into_iter().enumerate() {
-                    let g = 8 * n + 2 * kk;
-                    let (lo, hi) = (sc[g] as i32, sc[g + 1] as i32);
-                    for k in 0..4 {
-                        let y = xq[k].get_unchecked(i);
-                        let scaled = vnni_scale_q6(wk, q8(y, 128 * n + 32 * kk), lo, hi);
-                        sumi[k] = add_epi32_unfused(sumi[k], scaled);
-                    }
-                }
-            }
-            let d6 = d16_ptr(b.add(208));
-            let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.add(192) as *const __m128i));
-            for k in 0..4 {
-                let y = xq[k].get_unchecked(i);
-                let bs = _mm256_loadu_si256(y.bs.as_ptr() as *const __m256i);
-                let m = hsum_i32(_mm256_madd_epi16(sc16, bs));
-                sumf[k] += d6 * y.d * (hsum_i32(sumi[k]) - 32 * m) as f32;
-            }
-        }
-        sumf
-    }
-}
-
-/// Inner Q4_K kernel for the packed `vpmaddwd` variant (`T` is 1 or 4).
-///
-/// Packs two VNNI groups to i16 (`|lane| <= 7,680`) and scales with
-/// `vpmaddwd`. Only `hsum_i32` of the accumulator is consumed, so the packed
-/// lane order need not match AVX2. The single-activation path finishes every
-/// `vpdpbusd` / pack first and applies the scales afterwards.
+/// `|lane| <= 7,680`, so packing to i16 does not saturate. Only `hsum_i32`
+/// of the accumulator is consumed. `T` is 1 or 4.
 ///
 /// # Arguments
 ///
@@ -596,39 +461,22 @@ unsafe fn dot_q4k_n_pack<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T
         let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 144);
         let rp = row.as_ptr();
         for i in 0..nb {
+            if i + 1 < nb {
+                prefetch_block(rp.add((i + 1) * 144), 144);
+            }
             let b = rp.add(i * 144);
             let (sc, mn) = unpack_k4_sm_ptr(b.add(4));
             let mut sumi = [_mm256_setzero_si256(); T];
-            if T == 1 {
-                let y = xq[0].get_unchecked(i);
-                let mut packed = [_mm256_setzero_si256(); 4];
-                for (j, slot) in packed.iter_mut().enumerate() {
-                    let bits = loadu(b.add(16 + 32 * j));
-                    let w0 = _mm256_and_si256(bits, m4);
-                    let w1 = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
-                    let d0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w0, q8(y, 64 * j));
-                    let d1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w1, q8(y, 64 * j + 32));
-                    *slot = _mm256_packs_epi32(d0, d1);
-                }
-                for (j, packed_j) in packed.iter().enumerate() {
-                    let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
-                    let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
-                    let scaled = _mm256_madd_epi16(*packed_j, q4k_scale_pair(s0, s1));
-                    sumi[0] = add_epi32_unfused(sumi[0], scaled);
-                }
-            } else {
-                for j in 0..4 {
-                    let bits = loadu(b.add(16 + 32 * j));
-                    let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
-                    let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
-                    let w0 = _mm256_and_si256(bits, m4);
-                    let w1 = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
-                    let scv = q4k_scale_pair(s0, s1);
-                    for k in 0..T {
-                        let y = xq[k].get_unchecked(i);
-                        let scaled = vnni_pack_madd(w0, q8(y, 64 * j), w1, q8(y, 64 * j + 32), scv);
-                        sumi[k] = add_epi32_unfused(sumi[k], scaled);
-                    }
+            for j in 0..4 {
+                let bits = loadu(b.add(16 + 32 * j));
+                let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
+                let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
+                let w0 = _mm256_and_si256(bits, m4);
+                let w1 = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
+                let scv = q4k_scale_pair(s0, s1);
+                for k in 0..T {
+                    let y = xq[k].get_unchecked(i);
+                    sumi[k] = pack_dpwssd(sumi[k], w0, q8(y, 64 * j), w1, q8(y, 64 * j + 32), scv);
                 }
             }
             let (d, dm) = (d16_ptr(b), d16_ptr(b.add(2)));
@@ -642,11 +490,11 @@ unsafe fn dot_q4k_n_pack<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T
     }
 }
 
-/// Inner Q4_K kernel for the FMA-scaled variant (`T` is 1 or 4).
+/// Inner Q4_K kernel: `vpmaddubsw` + `vpdpwssd` (AVX2-exact).
 ///
-/// Each VNNI group is converted to `f32`, scaled, and converted back to i32
-/// before the integer accumulate. `|lane * sc| <= 7,680 * 63 = 483,840`, so
-/// the `f32` product is exact and `_mm256_cvtps_epi32` recovers the i32.
+/// Each 32-weight group produces 16 i16 pair-sums. `vpdpwssd` multiplies
+/// those by the broadcast scale, adds adjacent pairs, and accumulates,
+/// matching AVX2 `vpmaddwd`+`vpaddd` bit for bit.
 ///
 /// # Arguments
 ///
@@ -662,13 +510,16 @@ unsafe fn dot_q4k_n_pack<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T
 /// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k]` must hold
 /// at least `nb` blocks, where `nb` is the walked superblock count.
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot_q4k_n_fma<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
+unsafe fn dot_q4k_n_dpwssd<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
     unsafe {
         let m4 = _mm256_set1_epi8(0x0F);
         let mut sumf = [0f32; T];
         let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 144);
         let rp = row.as_ptr();
         for i in 0..nb {
+            if i + 1 < nb {
+                prefetch_block(rp.add((i + 1) * 144), 144);
+            }
             let b = rp.add(i * 144);
             let (sc, mn) = unpack_k4_sm_ptr(b.add(4));
             let mut sumi = [_mm256_setzero_si256(); T];
@@ -680,8 +531,8 @@ unsafe fn dot_q4k_n_fma<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T]
                 let w1 = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
                 for k in 0..T {
                     let y = xq[k].get_unchecked(i);
-                    sumi[k] = _mm256_add_epi32(sumi[k], vnni_fma_scale_1(w0, q8(y, 64 * j), s0));
-                    sumi[k] = _mm256_add_epi32(sumi[k], vnni_fma_scale_1(w1, q8(y, 64 * j + 32), s1));
+                    sumi[k] = maddubs_dpwssd_1(sumi[k], w0, q8(y, 64 * j), s0);
+                    sumi[k] = maddubs_dpwssd_1(sumi[k], w1, q8(y, 64 * j + 32), s1);
                 }
             }
             let (d, dm) = (d16_ptr(b), d16_ptr(b.add(2)));
@@ -695,93 +546,194 @@ unsafe fn dot_q4k_n_fma<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T]
     }
 }
 
-/// Inner Q5_K × one-activation kernel: FMA-scaled VNNI.
-///
-/// Eight FMA-scaled groups, split across two accumulators. Q5_K codes are in
-/// `0..=31`, so `|lane| <= 4 * 31 * 128 = 15,872`, `|lane * sc| <= 999,936`,
-/// four groups per accumulator `<= 3,999,744`, and the pair `<= 7,999,488 <
-/// 2^24`.
+/// Multi-row Q4_K kernel for `R` rows against one shared activation.
 ///
 /// # Arguments
 ///
-/// * `row` - Packed Q5_K bytes.
-/// * `xq` - One Q8_K stream.
+/// * `rows` - `R` packed Q4_K rows.
+/// * `xq` - Shared Q8_K stream.
+/// * `variant` - Scale path to run.
 ///
 /// # Returns
 ///
-/// The `f32` dot, reduced with the AVX2 `dot_q5k` `fmadd` + `hsum` order.
+/// `R` `f32` dots.
 ///
 /// # Safety
 ///
 /// The CPU must support `avx2`, `fma`, and `avxvnni`. `xq` must cover every
-/// 176-byte block of `row`.
+/// superblock walked from the shortest row.
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot_q5k_fma(row: &[u8], xq: &[Q8K]) -> f32 {
+unsafe fn dot_q4k_rows<const R: usize>(rows: [&[u8]; R], xq: &[Q8K], variant: VnniVariant) -> [f32; R] {
     unsafe {
-        let (m4, m16) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(16));
-        let mut acc = _mm256_setzero_ps();
-        let mut sumf = 0.0;
-        let nb = xq.len().min(row.len() / 176);
-        let rp = row.as_ptr();
-        for i in 0..nb {
-            let b = rp.add(i * 176);
-            let y = xq.get_unchecked(i);
-            let (sc, mn) = unpack_k4_sm_ptr(b.add(4));
-            let qh = loadu(b.add(16));
-            let mut acc0 = _mm256_setzero_ps();
-            let mut acc1 = _mm256_setzero_ps();
-            let mut qh_s = qh;
-            for j in 0..4 {
-                let bits = loadu(b.add(48 + 32 * j));
-                let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
-                let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
-                let h0 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 4), m16);
-                let h1 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 3), m16);
-                let w0 = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
-                let w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
-                acc0 = vnni_fmadd1(acc0, w0, q8(y, 64 * j), s0);
-                acc1 = vnni_fmadd1(acc1, w1, q8(y, 64 * j + 32), s1);
-                if j < 3 {
-                    qh_s = _mm256_srli_epi16(qh_s, 2);
-                }
-            }
-            let m = k4_min_dot(mn, y);
-            let sumi = fma_lanes_to_i32(acc0, acc1);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(y.d * d16_ptr(b)), _mm256_cvtepi32_ps(sumi), acc);
-            sumf -= y.d * d16_ptr(b.add(2)) * m as f32;
+        match variant {
+            VnniVariant::Pack => dot_q4k_rows_pack::<R>(rows, xq),
+            VnniVariant::Dpwssd => dot_q4k_rows_dpwssd::<R>(rows, xq),
         }
-        hsum_ps(acc) + sumf
     }
 }
 
-/// Inner Q5_K × four-activation kernel: FMA-scaled VNNI.
+/// Multi-row Q4_K Pack kernel.
+///
+/// Shared `q8` loads feed `R` independent packed VNNI chains. The next
+/// 144-byte superblock of every row is prefetched into L1.
+///
+/// # Arguments
+///
+/// * `rows` - `R` packed Q4_K rows.
+/// * `xq` - Shared Q8_K stream.
+///
+/// # Returns
+///
+/// `R` `f32` dots.
+///
+/// # Safety
+///
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn dot_q4k_rows_pack<const R: usize>(rows: [&[u8]; R], xq: &[Q8K]) -> [f32; R] {
+    unsafe {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let mut sumf = [0f32; R];
+        let nb = rows.iter().map(|r| r.len() / 144).min().unwrap_or(0).min(xq.len());
+        for i in 0..nb {
+            let y = xq.get_unchecked(i);
+            if i + 1 < nb {
+                for r in 0..R {
+                    prefetch_block(rows[r].as_ptr().add((i + 1) * 144), 144);
+                }
+            }
+            let mut sc = [0u64; R];
+            let mut mn = [0u64; R];
+            let mut d = [0f32; R];
+            let mut dm = [0f32; R];
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 144);
+                let (s, m) = unpack_k4_sm_ptr(b.add(4));
+                sc[r] = s;
+                mn[r] = m;
+                d[r] = d16_ptr(b);
+                dm[r] = d16_ptr(b.add(2));
+            }
+            let mut sumi = [_mm256_setzero_si256(); R];
+            for j in 0..4 {
+                let q0 = q8(y, 64 * j);
+                let q1 = q8(y, 64 * j + 32);
+                for r in 0..R {
+                    let bits = loadu(rows[r].as_ptr().add(i * 144 + 16 + 32 * j));
+                    let s0 = ((sc[r] >> (16 * j)) & 0xFF) as i32;
+                    let s1 = ((sc[r] >> (16 * j + 8)) & 0xFF) as i32;
+                    let w0 = _mm256_and_si256(bits, m4);
+                    let w1 = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
+                    sumi[r] = pack_dpwssd(sumi[r], w0, q0, w1, q1, q4k_scale_pair(s0, s1));
+                }
+            }
+            for r in 0..R {
+                let m = k4_min_dot(mn[r], y);
+                sumf[r] += d[r] * y.d * hsum_i32(sumi[r]) as f32 - dm[r] * y.d * m as f32;
+            }
+        }
+        sumf
+    }
+}
+
+/// Multi-row Q4_K Dpwssd kernel.
+///
+/// # Arguments
+///
+/// * `rows` - `R` packed Q4_K rows.
+/// * `xq` - Shared Q8_K stream.
+///
+/// # Returns
+///
+/// `R` `f32` dots, bit-identical to AVX2 `dot_q4k` on each row.
+///
+/// # Safety
+///
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn dot_q4k_rows_dpwssd<const R: usize>(rows: [&[u8]; R], xq: &[Q8K]) -> [f32; R] {
+    unsafe {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let mut sumf = [0f32; R];
+        let nb = rows.iter().map(|r| r.len() / 144).min().unwrap_or(0).min(xq.len());
+        for i in 0..nb {
+            let y = xq.get_unchecked(i);
+            if i + 1 < nb {
+                for r in 0..R {
+                    prefetch_block(rows[r].as_ptr().add((i + 1) * 144), 144);
+                }
+            }
+            let mut sc = [0u64; R];
+            let mut mn = [0u64; R];
+            let mut d = [0f32; R];
+            let mut dm = [0f32; R];
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 144);
+                let (s, m) = unpack_k4_sm_ptr(b.add(4));
+                sc[r] = s;
+                mn[r] = m;
+                d[r] = d16_ptr(b);
+                dm[r] = d16_ptr(b.add(2));
+            }
+            let mut sumi = [_mm256_setzero_si256(); R];
+            for j in 0..4 {
+                let q0 = q8(y, 64 * j);
+                let q1 = q8(y, 64 * j + 32);
+                for r in 0..R {
+                    let bits = loadu(rows[r].as_ptr().add(i * 144 + 16 + 32 * j));
+                    let s0 = ((sc[r] >> (16 * j)) & 0xFF) as i32;
+                    let s1 = ((sc[r] >> (16 * j + 8)) & 0xFF) as i32;
+                    let w0 = _mm256_and_si256(bits, m4);
+                    let w1 = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
+                    sumi[r] = maddubs_dpwssd_1(sumi[r], w0, q0, s0);
+                    sumi[r] = maddubs_dpwssd_1(sumi[r], w1, q1, s1);
+                }
+            }
+            for r in 0..R {
+                let m = k4_min_dot(mn[r], y);
+                sumf[r] += d[r] * y.d * hsum_i32(sumi[r]) as f32 - dm[r] * y.d * m as f32;
+            }
+        }
+        sumf
+    }
+}
+
+/// Inner Q5_K kernel: packed VNNI with the Q4_K scalar reduction.
+///
+/// `|lane| <= 15,872`, so `vpackssdw` does not saturate. Unlike AVX2
+/// `dot_q5k`, this kernel does **not** `fmadd` the eight i32 lanes. It
+/// reduces each block with `hsum_i32` and applies one scalar multiply, the
+/// same float form as Q4_K. The integer block sum is identical to AVX2;
+/// the `f32` result differs only by rounding order.
 ///
 /// # Arguments
 ///
 /// * `row` - Packed Q5_K bytes.
-/// * `xq` - Four Q8_K streams.
+/// * `xq` - `T` Q8_K streams.
 ///
 /// # Returns
 ///
-/// Four `f32` dots with the AVX2 `dot4_q5k` float order.
+/// `T` `f32` dots.
 ///
 /// # Safety
 ///
 /// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k][i]` must
 /// exist for every superblock index `i` walked from `row`.
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot4_q5k_fma(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+unsafe fn dot_q5k_n_pack<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
     unsafe {
         let (m4, m16) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(16));
-        let (mut acc, mut sumf) = ([_mm256_setzero_ps(); 4], [0f32; 4]);
-        let nb = row.len() / 176;
+        let mut sumf = [0f32; T];
+        let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 176);
         let rp = row.as_ptr();
         for i in 0..nb {
+            if i + 1 < nb {
+                prefetch_block(rp.add((i + 1) * 176), 176);
+            }
             let b = rp.add(i * 176);
             let (sc, mn) = unpack_k4_sm_ptr(b.add(4));
             let qh = loadu(b.add(16));
-            let mut acc0 = [_mm256_setzero_ps(); 4];
-            let mut acc1 = [_mm256_setzero_ps(); 4];
+            let mut sumi = [_mm256_setzero_si256(); T];
             let mut qh_s = qh;
             for j in 0..4 {
                 let bits = loadu(b.add(48 + 32 * j));
@@ -791,21 +743,82 @@ unsafe fn dot4_q5k_fma(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
                 let h1 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 3), m16);
                 let w0 = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
                 let w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
-                for k in 0..4 {
+                let scv = q4k_scale_pair(s0, s1);
+                for k in 0..T {
                     let y = xq[k].get_unchecked(i);
-                    acc0[k] = vnni_fmadd1(acc0[k], w0, q8(y, 64 * j), s0);
-                    acc1[k] = vnni_fmadd1(acc1[k], w1, q8(y, 64 * j + 32), s1);
+                    sumi[k] = pack_dpwssd(sumi[k], w0, q8(y, 64 * j), w1, q8(y, 64 * j + 32), scv);
                 }
                 if j < 3 {
                     qh_s = _mm256_srli_epi16(qh_s, 2);
                 }
             }
             let (d, dm) = (d16_ptr(b), d16_ptr(b.add(2)));
-            for k in 0..4 {
+            for k in 0..T {
                 let y = xq[k].get_unchecked(i);
                 let m = k4_min_dot(mn, y);
-                let sumi = fma_lanes_to_i32(acc0[k], acc1[k]);
-                acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(y.d * d), _mm256_cvtepi32_ps(sumi), acc[k]);
+                sumf[k] += d * y.d * hsum_i32(sumi[k]) as f32 - dm * y.d * m as f32;
+            }
+        }
+        sumf
+    }
+}
+
+/// Inner Q5_K kernel: `vpmaddubsw` + `vpdpwssd` with the AVX2 `fmadd` reduction.
+///
+/// Lane order matches AVX2, so the later per-lane `fmadd` produces the same
+/// bits as [`super::avx2::dot_q5k`].
+///
+/// # Arguments
+///
+/// * `row` - Packed Q5_K bytes.
+/// * `xq` - `T` Q8_K streams.
+///
+/// # Returns
+///
+/// `T` `f32` dots with the AVX2 `dot_q5k` float order.
+///
+/// # Safety
+///
+/// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k][i]` must
+/// exist for every superblock index `i` walked from `row`.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn dot_q5k_n_dpwssd<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
+    unsafe {
+        let (m4, m16) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(16));
+        let (mut acc, mut sumf) = ([_mm256_setzero_ps(); T], [0f32; T]);
+        let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 176);
+        let rp = row.as_ptr();
+        for i in 0..nb {
+            if i + 1 < nb {
+                prefetch_block(rp.add((i + 1) * 176), 176);
+            }
+            let b = rp.add(i * 176);
+            let (sc, mn) = unpack_k4_sm_ptr(b.add(4));
+            let qh = loadu(b.add(16));
+            let mut sumi = [_mm256_setzero_si256(); T];
+            let mut qh_s = qh;
+            for j in 0..4 {
+                let bits = loadu(b.add(48 + 32 * j));
+                let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
+                let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
+                let h0 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 4), m16);
+                let h1 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 3), m16);
+                let w0 = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
+                let w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
+                for k in 0..T {
+                    let y = xq[k].get_unchecked(i);
+                    sumi[k] = maddubs_dpwssd_1(sumi[k], w0, q8(y, 64 * j), s0);
+                    sumi[k] = maddubs_dpwssd_1(sumi[k], w1, q8(y, 64 * j + 32), s1);
+                }
+                if j < 3 {
+                    qh_s = _mm256_srli_epi16(qh_s, 2);
+                }
+            }
+            let (d, dm) = (d16_ptr(b), d16_ptr(b.add(2)));
+            for k in 0..T {
+                let y = xq[k].get_unchecked(i);
+                let m = k4_min_dot(mn, y);
+                acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(y.d * d), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
                 sumf[k] -= y.d * dm * m as f32;
             }
         }
@@ -813,96 +826,203 @@ unsafe fn dot4_q5k_fma(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
     }
 }
 
-/// Inner Q6_K × one-activation kernel: packed `vpmaddwd`.
-///
-/// Q6_K codes are in `0..=63`, so `|lane| <= 4 * 63 * 128 = 32,256` and the
-/// VNNI i32 lanes pack to i16 without saturation. Two groups are packed and
-/// scaled with `vpmaddwd`; only `hsum_i32` of the accumulator is consumed.
+/// Multi-row Q5_K kernel for `R` rows against one shared activation.
 ///
 /// # Arguments
 ///
-/// * `row` - Packed Q6_K bytes.
-/// * `xq` - One Q8_K stream.
+/// * `rows` - `R` packed Q5_K rows.
+/// * `xq` - Shared Q8_K stream.
+/// * `variant` - Scale path to run.
 ///
 /// # Returns
 ///
-/// The `f32` dot, including the `−32 * scale · bs` correction.
+/// `R` `f32` dots.
 ///
 /// # Safety
 ///
 /// The CPU must support `avx2`, `fma`, and `avxvnni`.
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot_q6k_pack(row: &[u8], xq: &[Q8K]) -> f32 {
+unsafe fn dot_q5k_rows<const R: usize>(rows: [&[u8]; R], xq: &[Q8K], variant: VnniVariant) -> [f32; R] {
     unsafe {
-        let m4 = _mm256_set1_epi8(0x0F);
-        let mut sumf = 0.0;
-        let nb = xq.len().min(row.len() / 210);
-        let rp = row.as_ptr();
+        match variant {
+            VnniVariant::Pack => dot_q5k_rows_pack::<R>(rows, xq),
+            VnniVariant::Dpwssd => dot_q5k_rows_dpwssd::<R>(rows, xq),
+        }
+    }
+}
+
+/// Multi-row Q5_K Pack kernel with the Q4_K scalar reduction.
+///
+/// # Arguments
+///
+/// * `rows` - `R` packed Q5_K rows.
+/// * `xq` - Shared Q8_K stream.
+///
+/// # Returns
+///
+/// `R` `f32` dots matching [`dot_q5k`] Pack on each row.
+///
+/// # Safety
+///
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn dot_q5k_rows_pack<const R: usize>(rows: [&[u8]; R], xq: &[Q8K]) -> [f32; R] {
+    unsafe {
+        let (m4, m16) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(16));
+        let mut sumf = [0f32; R];
+        let nb = rows.iter().map(|r| r.len() / 176).min().unwrap_or(0).min(xq.len());
         for i in 0..nb {
-            let b = rp.add(i * 210);
             let y = xq.get_unchecked(i);
-            let sc = (b.add(192) as *const [i8; 16]).read_unaligned();
-            let mut packed = [_mm256_setzero_si256(); 4];
-            for n in 0..2 {
-                let (la, lb, qh) = (loadu(b.add(64 * n)), loadu(b.add(64 * n + 32)), loadu(b.add(128 + 32 * n)));
-                let w = [
-                    _mm256_or_si256(_mm256_and_si256(la, m4), _mm256_slli_epi16(crumb_c::<0>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(lb, m4), _mm256_slli_epi16(crumb_c::<1>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), _mm256_slli_epi16(crumb_c::<2>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), _mm256_slli_epi16(crumb_c::<3>(qh), 4)),
-                ];
-                for pair in 0..2 {
-                    let k0 = 2 * pair;
-                    let d0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w[k0], q8(y, 128 * n + 32 * k0));
-                    let d1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w[k0 + 1], q8(y, 128 * n + 32 * (k0 + 1)));
-                    packed[2 * n + pair] = _mm256_packs_epi32(d0, d1);
+            if i + 1 < nb {
+                for r in 0..R {
+                    prefetch_block(rows[r].as_ptr().add((i + 1) * 176), 176);
                 }
             }
-            let mut sumi = _mm256_setzero_si256();
-            for n in 0..2 {
-                for pair in 0..2 {
-                    let k0 = 2 * pair;
-                    let g0 = 8 * n + 2 * k0;
-                    let g1 = g0 + 2;
-                    let scv = q6k_scale_pair(sc[g0] as i32, sc[g0 + 1] as i32, sc[g1] as i32, sc[g1 + 1] as i32);
-                    sumi = add_epi32_unfused(sumi, _mm256_madd_epi16(packed[2 * n + pair], scv));
+            let mut sc = [0u64; R];
+            let mut mn = [0u64; R];
+            let mut d = [0f32; R];
+            let mut dm = [0f32; R];
+            let mut qh = [_mm256_setzero_si256(); R];
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 176);
+                let (s, m) = unpack_k4_sm_ptr(b.add(4));
+                sc[r] = s;
+                mn[r] = m;
+                d[r] = d16_ptr(b);
+                dm[r] = d16_ptr(b.add(2));
+                qh[r] = loadu(b.add(16));
+            }
+            let mut sumi = [_mm256_setzero_si256(); R];
+            for j in 0..4 {
+                let q0 = q8(y, 64 * j);
+                let q1 = q8(y, 64 * j + 32);
+                for r in 0..R {
+                    let bits = loadu(rows[r].as_ptr().add(i * 176 + 48 + 32 * j));
+                    let s0 = ((sc[r] >> (16 * j)) & 0xFF) as i32;
+                    let s1 = ((sc[r] >> (16 * j + 8)) & 0xFF) as i32;
+                    let h0 = _mm256_and_si256(_mm256_slli_epi16(qh[r], 4), m16);
+                    let h1 = _mm256_and_si256(_mm256_slli_epi16(qh[r], 3), m16);
+                    let w0 = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
+                    let w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
+                    sumi[r] = pack_dpwssd(sumi[r], w0, q0, w1, q1, q4k_scale_pair(s0, s1));
+                    if j < 3 {
+                        qh[r] = _mm256_srli_epi16(qh[r], 2);
+                    }
                 }
             }
-            let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.add(192) as *const __m128i));
-            let bs = _mm256_loadu_si256(y.bs.as_ptr() as *const __m256i);
-            let m = hsum_i32(_mm256_madd_epi16(sc16, bs));
-            sumf += d16_ptr(b.add(208)) * y.d * (hsum_i32(sumi) - 32 * m) as f32;
+            for r in 0..R {
+                let m = k4_min_dot(mn[r], y);
+                sumf[r] += d[r] * y.d * hsum_i32(sumi[r]) as f32 - dm[r] * y.d * m as f32;
+            }
         }
         sumf
     }
 }
 
-/// Inner Q6_K × four-activation kernel: packed `vpmaddwd`.
+/// Multi-row Q5_K Dpwssd kernel with the AVX2 per-lane `fmadd` reduction.
+///
+/// # Arguments
+///
+/// * `rows` - `R` packed Q5_K rows.
+/// * `xq` - Shared Q8_K stream.
+///
+/// # Returns
+///
+/// `R` `f32` dots, bit-identical to AVX2 `dot_q5k` on each row.
+///
+/// # Safety
+///
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn dot_q5k_rows_dpwssd<const R: usize>(rows: [&[u8]; R], xq: &[Q8K]) -> [f32; R] {
+    unsafe {
+        let (m4, m16) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(16));
+        let (mut acc, mut sumf) = ([_mm256_setzero_ps(); R], [0f32; R]);
+        let nb = rows.iter().map(|r| r.len() / 176).min().unwrap_or(0).min(xq.len());
+        for i in 0..nb {
+            let y = xq.get_unchecked(i);
+            if i + 1 < nb {
+                for r in 0..R {
+                    prefetch_block(rows[r].as_ptr().add((i + 1) * 176), 176);
+                }
+            }
+            let mut sc = [0u64; R];
+            let mut mn = [0u64; R];
+            let mut d = [0f32; R];
+            let mut dm = [0f32; R];
+            let mut qh = [_mm256_setzero_si256(); R];
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 176);
+                let (s, m) = unpack_k4_sm_ptr(b.add(4));
+                sc[r] = s;
+                mn[r] = m;
+                d[r] = d16_ptr(b);
+                dm[r] = d16_ptr(b.add(2));
+                qh[r] = loadu(b.add(16));
+            }
+            let mut sumi = [_mm256_setzero_si256(); R];
+            for j in 0..4 {
+                let q0 = q8(y, 64 * j);
+                let q1 = q8(y, 64 * j + 32);
+                for r in 0..R {
+                    let bits = loadu(rows[r].as_ptr().add(i * 176 + 48 + 32 * j));
+                    let s0 = ((sc[r] >> (16 * j)) & 0xFF) as i32;
+                    let s1 = ((sc[r] >> (16 * j + 8)) & 0xFF) as i32;
+                    let h0 = _mm256_and_si256(_mm256_slli_epi16(qh[r], 4), m16);
+                    let h1 = _mm256_and_si256(_mm256_slli_epi16(qh[r], 3), m16);
+                    let w0 = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
+                    let w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
+                    sumi[r] = maddubs_dpwssd_1(sumi[r], w0, q0, s0);
+                    sumi[r] = maddubs_dpwssd_1(sumi[r], w1, q1, s1);
+                    if j < 3 {
+                        qh[r] = _mm256_srli_epi16(qh[r], 2);
+                    }
+                }
+            }
+            for r in 0..R {
+                let m = k4_min_dot(mn[r], y);
+                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(y.d * d[r]), _mm256_cvtepi32_ps(sumi[r]), acc[r]);
+                sumf[r] -= y.d * dm[r] * m as f32;
+            }
+        }
+        std::array::from_fn(|r| hsum_ps(acc[r]) + sumf[r])
+    }
+}
+
+/// Inner Q6_K kernel: packed `vpdpbusd` + `vpackssdw` + `vpdpwssd`.
+///
+/// `|lane| <= 32,256`. Two 32-weight groups are packed; the matching scale
+/// vector holds `lo`/`hi` of each group in the `vpackssdw` i16 layout.
+/// Packed `vpdpwssd` multiplies i16 lanes, so a negative i8 scale is
+/// sign-extended and is correct without the i32 zero-extend that a
+/// lane-preserving `vpmaddwd` would need.
 ///
 /// # Arguments
 ///
 /// * `row` - Packed Q6_K bytes.
-/// * `xq` - Four Q8_K streams.
+/// * `xq` - `T` Q8_K streams.
 ///
 /// # Returns
 ///
-/// Four `f32` dots with the AVX2 `dot4_q6k` float order.
+/// `T` `f32` dots, including the `−32 * scale · bs` correction.
 ///
 /// # Safety
 ///
-/// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k][i]` must
-/// exist for every superblock index `i` walked from `row`.
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot4_q6k_pack(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+unsafe fn dot_q6k_n_pack<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
     unsafe {
         let m4 = _mm256_set1_epi8(0x0F);
-        let mut sumf = [0f32; 4];
-        let nb = row.len() / 210;
+        let mut sumf = [0f32; T];
+        let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 210);
         let rp = row.as_ptr();
         for i in 0..nb {
+            if i + 1 < nb {
+                prefetch_block(rp.add((i + 1) * 210), 210);
+            }
             let b = rp.add(i * 210);
             let sc = (b.add(192) as *const [i8; 16]).read_unaligned();
-            let mut sumi = [_mm256_setzero_si256(); 4];
+            let mut sumi = [_mm256_setzero_si256(); T];
             for n in 0..2 {
                 let (la, lb, qh) = (loadu(b.add(64 * n)), loadu(b.add(64 * n + 32)), loadu(b.add(128 + 32 * n)));
                 let w = [
@@ -916,22 +1036,22 @@ unsafe fn dot4_q6k_pack(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
                     let g0 = 8 * n + 2 * k0;
                     let g1 = g0 + 2;
                     let scv = q6k_scale_pair(sc[g0] as i32, sc[g0 + 1] as i32, sc[g1] as i32, sc[g1 + 1] as i32);
-                    for k in 0..4 {
+                    for k in 0..T {
                         let y = xq[k].get_unchecked(i);
-                        let scaled = vnni_pack_madd(
+                        sumi[k] = pack_dpwssd(
+                            sumi[k],
                             w[k0],
                             q8(y, 128 * n + 32 * k0),
                             w[k0 + 1],
                             q8(y, 128 * n + 32 * (k0 + 1)),
                             scv,
                         );
-                        sumi[k] = add_epi32_unfused(sumi[k], scaled);
                     }
                 }
             }
             let d6 = d16_ptr(b.add(208));
             let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.add(192) as *const __m128i));
-            for k in 0..4 {
+            for k in 0..T {
                 let y = xq[k].get_unchecked(i);
                 let bs = _mm256_loadu_si256(y.bs.as_ptr() as *const __m256i);
                 let m = hsum_i32(_mm256_madd_epi16(sc16, bs));
@@ -942,84 +1062,34 @@ unsafe fn dot4_q6k_pack(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
     }
 }
 
-/// Inner Q6_K × one-activation kernel: FMA-scaled VNNI.
-///
-/// Each group is converted back to i32 after scaling. `|lane * sc|` is at
-/// most `32,256 * 128 = 4,128,768 < 2^24`, so the per-group conversion is
-/// exact. Summing eight groups in `f32` would exceed `2^24`.
+/// Inner Q6_K kernel: `vpmaddubsw` + `vpdpwssd` (AVX2-exact).
 ///
 /// # Arguments
 ///
 /// * `row` - Packed Q6_K bytes.
-/// * `xq` - One Q8_K stream.
+/// * `xq` - `T` Q8_K streams.
 ///
 /// # Returns
 ///
-/// The `f32` dot, including the `−32 * scale · bs` correction.
+/// `T` `f32` dots with the AVX2 `dot_q6k` float order.
 ///
 /// # Safety
 ///
 /// The CPU must support `avx2`, `fma`, and `avxvnni`.
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot_q6k_fma(row: &[u8], xq: &[Q8K]) -> f32 {
+unsafe fn dot_q6k_n_dpwssd<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
     unsafe {
         let m4 = _mm256_set1_epi8(0x0F);
-        let mut sumf = 0.0;
-        let nb = xq.len().min(row.len() / 210);
+        let mut sumf = [0f32; T];
+        let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 210);
         let rp = row.as_ptr();
         for i in 0..nb {
-            let b = rp.add(i * 210);
-            let y = xq.get_unchecked(i);
-            let sc = (b.add(192) as *const [i8; 16]).read_unaligned();
-            let mut sumi = _mm256_setzero_si256();
-            for n in 0..2 {
-                let (la, lb, qh) = (loadu(b.add(64 * n)), loadu(b.add(64 * n + 32)), loadu(b.add(128 + 32 * n)));
-                let w = [
-                    _mm256_or_si256(_mm256_and_si256(la, m4), _mm256_slli_epi16(crumb_c::<0>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(lb, m4), _mm256_slli_epi16(crumb_c::<1>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), _mm256_slli_epi16(crumb_c::<2>(qh), 4)),
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), _mm256_slli_epi16(crumb_c::<3>(qh), 4)),
-                ];
-                for (kk, wk) in w.into_iter().enumerate() {
-                    let g = 8 * n + 2 * kk;
-                    sumi = _mm256_add_epi32(sumi, vnni_fma_scale_q6(wk, q8(y, 128 * n + 32 * kk), sc[g] as i32, sc[g + 1] as i32));
-                }
+            if i + 1 < nb {
+                prefetch_block(rp.add((i + 1) * 210), 210);
             }
-            let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.add(192) as *const __m128i));
-            let bs = _mm256_loadu_si256(y.bs.as_ptr() as *const __m256i);
-            let m = hsum_i32(_mm256_madd_epi16(sc16, bs));
-            sumf += d16_ptr(b.add(208)) * y.d * (hsum_i32(sumi) - 32 * m) as f32;
-        }
-        sumf
-    }
-}
-
-/// Inner Q6_K × four-activation kernel: FMA-scaled VNNI.
-///
-/// # Arguments
-///
-/// * `row` - Packed Q6_K bytes.
-/// * `xq` - Four Q8_K streams.
-///
-/// # Returns
-///
-/// Four `f32` dots with the AVX2 `dot4_q6k` float order.
-///
-/// # Safety
-///
-/// The CPU must support `avx2`, `fma`, and `avxvnni`. Each `xq[k][i]` must
-/// exist for every superblock index `i` walked from `row`.
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn dot4_q6k_fma(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
-    unsafe {
-        let m4 = _mm256_set1_epi8(0x0F);
-        let mut sumf = [0f32; 4];
-        let nb = row.len() / 210;
-        let rp = row.as_ptr();
-        for i in 0..nb {
             let b = rp.add(i * 210);
             let sc = (b.add(192) as *const [i8; 16]).read_unaligned();
-            let mut sumi = [_mm256_setzero_si256(); 4];
+            let mut sumi = [_mm256_setzero_si256(); T];
             for n in 0..2 {
                 let (la, lb, qh) = (loadu(b.add(64 * n)), loadu(b.add(64 * n + 32)), loadu(b.add(128 + 32 * n)));
                 let w = [
@@ -1031,15 +1101,15 @@ unsafe fn dot4_q6k_fma(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
                 for (kk, wk) in w.into_iter().enumerate() {
                     let g = 8 * n + 2 * kk;
                     let (lo, hi) = (sc[g] as i32, sc[g + 1] as i32);
-                    for k in 0..4 {
+                    for k in 0..T {
                         let y = xq[k].get_unchecked(i);
-                        sumi[k] = _mm256_add_epi32(sumi[k], vnni_fma_scale_q6(wk, q8(y, 128 * n + 32 * kk), lo, hi));
+                        sumi[k] = maddubs_dpwssd_q6(sumi[k], wk, q8(y, 128 * n + 32 * kk), lo, hi);
                     }
                 }
             }
             let d6 = d16_ptr(b.add(208));
             let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.add(192) as *const __m128i));
-            for k in 0..4 {
+            for k in 0..T {
                 let y = xq[k].get_unchecked(i);
                 let bs = _mm256_loadu_si256(y.bs.as_ptr() as *const __m256i);
                 let m = hsum_i32(_mm256_madd_epi16(sc16, bs));
@@ -1050,42 +1120,233 @@ unsafe fn dot4_q6k_fma(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
     }
 }
 
-/// 32 unsigned weights × 32 signed activations, scaled by uniform `s`.
-///
-/// `vpdpbusd` writes eight i32 lanes. Each lane fits in i16 for Q4_K / Q5_K
-/// (`|lane| <= 15,872`). `_mm256_set1_epi32(s)` places `s` (`0..=63`) in the
-/// low i16 of every 32-bit lane and 0 in the high i16, so
-/// `_mm256_madd_epi16(dots, scale)` equals `lane * s` and keeps AVX2 order.
+/// Multi-row Q6_K kernel for `R` rows against one shared activation.
 ///
 /// # Arguments
 ///
-/// * `w` - 32 unsigned weight bytes.
-/// * `q` - 32 signed activation bytes.
-/// * `s` - Sub-block scale, `0..=63` for Q4_K / Q5_K.
+/// * `rows` - `R` packed Q6_K rows.
+/// * `xq` - Shared Q8_K stream.
+/// * `variant` - Scale path to run.
 ///
 /// # Returns
 ///
-/// Eight i32 lanes, each equal to the VNNI dot times `s`.
+/// `R` `f32` dots.
 ///
 /// # Safety
 ///
-/// Requires `avx2` and `avxvnni`. `|lane|` must fit in i16.
-#[inline(always)]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn vnni_scale_1(w: __m256i, q: __m256i, s: i32) -> __m256i {
-    let dots = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w, q);
-    _mm256_madd_epi16(dots, _mm256_set1_epi32(s))
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn dot_q6k_rows<const R: usize>(rows: [&[u8]; R], xq: &[Q8K], variant: VnniVariant) -> [f32; R] {
+    unsafe {
+        match variant {
+            VnniVariant::Pack => dot_q6k_rows_pack::<R>(rows, xq),
+            VnniVariant::Dpwssd => dot_q6k_rows_dpwssd::<R>(rows, xq),
+        }
+    }
 }
 
-/// 32 unsigned Q6_K weights × 32 signed activations, scaled by `lo` / `hi`.
-///
-/// Lanes 0..3 of the VNNI result are the first 16 weights (low 128 bits) and
-/// lanes 4..7 the last 16. [`q6k_scale_lanes`] broadcasts those two i8 scales
-/// with a zero high i16 so negative scales stay correct when a lane is also
-/// negative.
+/// Multi-row Q6_K Pack kernel.
 ///
 /// # Arguments
 ///
+/// * `rows` - `R` packed Q6_K rows.
+/// * `xq` - Shared Q8_K stream.
+///
+/// # Returns
+///
+/// `R` `f32` dots matching [`dot_q6k`] on each row.
+///
+/// # Safety
+///
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn dot_q6k_rows_pack<const R: usize>(rows: [&[u8]; R], xq: &[Q8K]) -> [f32; R] {
+    unsafe {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let mut sumf = [0f32; R];
+        let nb = rows.iter().map(|r| r.len() / 210).min().unwrap_or(0).min(xq.len());
+        for i in 0..nb {
+            let y = xq.get_unchecked(i);
+            if i + 1 < nb {
+                for r in 0..R {
+                    prefetch_block(rows[r].as_ptr().add((i + 1) * 210), 210);
+                }
+            }
+            let mut sc = [[0i8; 16]; R];
+            let mut d6 = [0f32; R];
+            let mut wrows = [[_mm256_setzero_si256(); 8]; R];
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 210);
+                sc[r] = (b.add(192) as *const [i8; 16]).read_unaligned();
+                d6[r] = d16_ptr(b.add(208));
+                for n in 0..2 {
+                    let (la, lb, qh) = (loadu(b.add(64 * n)), loadu(b.add(64 * n + 32)), loadu(b.add(128 + 32 * n)));
+                    wrows[r][4 * n] = _mm256_or_si256(_mm256_and_si256(la, m4), _mm256_slli_epi16(crumb_c::<0>(qh), 4));
+                    wrows[r][4 * n + 1] = _mm256_or_si256(_mm256_and_si256(lb, m4), _mm256_slli_epi16(crumb_c::<1>(qh), 4));
+                    wrows[r][4 * n + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), _mm256_slli_epi16(crumb_c::<2>(qh), 4));
+                    wrows[r][4 * n + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), _mm256_slli_epi16(crumb_c::<3>(qh), 4));
+                }
+            }
+            let mut sumi = [_mm256_setzero_si256(); R];
+            for n in 0..2 {
+                for pair in 0..2 {
+                    let k0 = 2 * pair;
+                    let q0 = q8(y, 128 * n + 32 * k0);
+                    let q1 = q8(y, 128 * n + 32 * (k0 + 1));
+                    for r in 0..R {
+                        let g0 = 8 * n + 2 * k0;
+                        let g1 = g0 + 2;
+                        let scv = q6k_scale_pair(sc[r][g0] as i32, sc[r][g0 + 1] as i32, sc[r][g1] as i32, sc[r][g1 + 1] as i32);
+                        sumi[r] = pack_dpwssd(sumi[r], wrows[r][4 * n + k0], q0, wrows[r][4 * n + k0 + 1], q1, scv);
+                    }
+                }
+            }
+            let bs = _mm256_loadu_si256(y.bs.as_ptr() as *const __m256i);
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 210);
+                let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.add(192) as *const __m128i));
+                let m = hsum_i32(_mm256_madd_epi16(sc16, bs));
+                sumf[r] += d6[r] * y.d * (hsum_i32(sumi[r]) - 32 * m) as f32;
+            }
+        }
+        sumf
+    }
+}
+
+/// Multi-row Q6_K Dpwssd kernel.
+///
+/// # Arguments
+///
+/// * `rows` - `R` packed Q6_K rows.
+/// * `xq` - Shared Q8_K stream.
+///
+/// # Returns
+///
+/// `R` `f32` dots, bit-identical to AVX2 `dot_q6k` on each row.
+///
+/// # Safety
+///
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn dot_q6k_rows_dpwssd<const R: usize>(rows: [&[u8]; R], xq: &[Q8K]) -> [f32; R] {
+    unsafe {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let mut sumf = [0f32; R];
+        let nb = rows.iter().map(|r| r.len() / 210).min().unwrap_or(0).min(xq.len());
+        for i in 0..nb {
+            let y = xq.get_unchecked(i);
+            if i + 1 < nb {
+                for r in 0..R {
+                    prefetch_block(rows[r].as_ptr().add((i + 1) * 210), 210);
+                }
+            }
+            let mut sc = [[0i8; 16]; R];
+            let mut d6 = [0f32; R];
+            let mut wrows = [[_mm256_setzero_si256(); 8]; R];
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 210);
+                sc[r] = (b.add(192) as *const [i8; 16]).read_unaligned();
+                d6[r] = d16_ptr(b.add(208));
+                for n in 0..2 {
+                    let (la, lb, qh) = (loadu(b.add(64 * n)), loadu(b.add(64 * n + 32)), loadu(b.add(128 + 32 * n)));
+                    wrows[r][4 * n] = _mm256_or_si256(_mm256_and_si256(la, m4), _mm256_slli_epi16(crumb_c::<0>(qh), 4));
+                    wrows[r][4 * n + 1] = _mm256_or_si256(_mm256_and_si256(lb, m4), _mm256_slli_epi16(crumb_c::<1>(qh), 4));
+                    wrows[r][4 * n + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), _mm256_slli_epi16(crumb_c::<2>(qh), 4));
+                    wrows[r][4 * n + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), _mm256_slli_epi16(crumb_c::<3>(qh), 4));
+                }
+            }
+            let mut sumi = [_mm256_setzero_si256(); R];
+            for n in 0..2 {
+                for kk in 0..4 {
+                    let q = q8(y, 128 * n + 32 * kk);
+                    for r in 0..R {
+                        let g = 8 * n + 2 * kk;
+                        sumi[r] = maddubs_dpwssd_q6(sumi[r], wrows[r][4 * n + kk], q, sc[r][g] as i32, sc[r][g + 1] as i32);
+                    }
+                }
+            }
+            let bs = _mm256_loadu_si256(y.bs.as_ptr() as *const __m256i);
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 210);
+                let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.add(192) as *const __m128i));
+                let m = hsum_i32(_mm256_madd_epi16(sc16, bs));
+                sumf[r] += d6[r] * y.d * (hsum_i32(sumi[r]) - 32 * m) as f32;
+            }
+        }
+        sumf
+    }
+}
+
+/// Two VNNI 32-byte dots, packed to i16, scaled and accumulated by `vpdpwssd`.
+///
+/// `|lane| <= 32,256` for every K-quant in this module, so `_mm256_packs_epi32`
+/// does not saturate. `_mm256_dpwssd_avx_epi32` then multiplies adjacent
+/// packed i16 lanes by the matching scales, adds the pair, and accumulates
+/// into `sumi` in one Port 0/1 instruction.
+///
+/// Port math per 64 weights: two `vpdpbusd` (Port 0/1) + one `vpackssdw`
+/// (Port 5) + one `vpdpwssd` (Port 0/1).
+///
+/// # Arguments
+///
+/// * `sumi` - Running i32 accumulator.
+/// * `w0` / `q0` - First 32-weight group and its activations.
+/// * `w1` / `q1` - Second 32-weight group and its activations.
+/// * `sc` - Sixteen i16 scales in packed order from [`q4k_scale_pair`] or
+///   [`q6k_scale_pair`].
+///
+/// # Returns
+///
+/// Updated eight i32 lanes. The horizontal sum equals the previous sum plus
+/// the two scaled dots.
+///
+/// # Safety
+///
+/// Requires `avx2` and `avxvnni`.
+#[inline(always)]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn pack_dpwssd(sumi: __m256i, w0: __m256i, q0: __m256i, w1: __m256i, q1: __m256i, sc: __m256i) -> __m256i {
+    let zero = _mm256_setzero_si256();
+    let d0 = _mm256_dpbusd_avx_epi32(zero, w0, q0);
+    let d1 = _mm256_dpbusd_avx_epi32(zero, w1, q1);
+    let p16 = _mm256_packs_epi32(d0, d1);
+    _mm256_dpwssd_avx_epi32(sumi, p16, sc)
+}
+
+/// One 32-weight group: `vpmaddubsw` then `vpdpwssd` with a uniform scale.
+///
+/// This is the AVX2 `udot32_1` sequence with `vpmaddwd`+`vpaddd` fused into
+/// `vpdpwssd`. Lane order and integer values match AVX2.
+///
+/// # Arguments
+///
+/// * `sumi` - Running i32 accumulator.
+/// * `w` - 32 unsigned weight bytes.
+/// * `q` - 32 signed activation bytes.
+/// * `s` - Uniform sub-block scale.
+///
+/// # Returns
+///
+/// Updated eight i32 lanes.
+///
+/// # Safety
+///
+/// Requires `avx2` and `avxvnni`.
+#[inline(always)]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn maddubs_dpwssd_1(sumi: __m256i, w: __m256i, q: __m256i, s: i32) -> __m256i {
+    let p = _mm256_maddubs_epi16(w, q);
+    _mm256_dpwssd_avx_epi32(sumi, p, _mm256_set1_epi16(s as i16))
+}
+
+/// One Q6_K 32-weight group: `vpmaddubsw` then `vpdpwssd` with `lo`/`hi` scales.
+///
+/// Lanes 0..7 of the maddubs result are the first 16 weights (scale `lo`) and
+/// lanes 8..15 the last 16 (scale `hi`), matching AVX2 `udot32`.
+///
+/// # Arguments
+///
+/// * `sumi` - Running i32 accumulator.
 /// * `w` - 32 unsigned weight bytes in `0..=63`.
 /// * `q` - 32 signed activation bytes.
 /// * `lo` - i8 scale of the first 16 weights.
@@ -1093,160 +1354,17 @@ unsafe fn vnni_scale_1(w: __m256i, q: __m256i, s: i32) -> __m256i {
 ///
 /// # Returns
 ///
-/// Eight i32 lanes in AVX2 `udot32` order.
+/// Updated eight i32 lanes in AVX2 order.
 ///
 /// # Safety
 ///
-/// Requires `avx2` and `avxvnni`. `|lane|` must fit in i16 (`<= 32,256`).
+/// Requires `avx2` and `avxvnni`.
 #[inline(always)]
 #[target_feature(enable = "avx2,avxvnni")]
-unsafe fn vnni_scale_q6(w: __m256i, q: __m256i, lo: i32, hi: i32) -> __m256i {
-    unsafe {
-        let dots = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w, q);
-        _mm256_madd_epi16(dots, q6k_scale_lanes(lo, hi))
-    }
-}
-
-/// Broadcasts Q6_K i8 scales into i32 lanes with a zero high i16.
-///
-/// `_mm256_set_m128i(hi, lo)` puts `lo` in YMM lanes 0..3 and `hi` in lanes
-/// 4..7. Each scale is zero-extended from i16: a negative i8 such as `-5`
-/// becomes `0x0000FFFB`, so the low i16 is `-5` and the high i16 is `0`.
-///
-/// Sign-extending with a raw `_mm_set1_epi32(-5)` would write `0xFFFFFFFB`.
-/// `vpmaddwd` would then add `dots.high_i16 * (-1)`. That extra term is 0
-/// when the VNNI lane is non-negative, but a negative lane has high i16
-/// `-1`, and `(-1)*(-1) = +1`. Zero-extension is therefore required.
-///
-/// # Arguments
-///
-/// * `lo` - Scale of the first 16 weights, as a sign-extended i8.
-/// * `hi` - Scale of the last 16 weights, as a sign-extended i8.
-///
-/// # Returns
-///
-/// Eight i32 lanes whose low i16 is the matching scale and whose high i16 is 0.
-///
-/// # Safety
-///
-/// Requires `avx2`.
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-unsafe fn q6k_scale_lanes(lo: i32, hi: i32) -> __m256i {
-    let lo_z = i32::from(lo as i16 as u16);
-    let hi_z = i32::from(hi as i16 as u16);
-    _mm256_set_m128i(_mm_set1_epi32(hi_z), _mm_set1_epi32(lo_z))
-}
-
-/// 32 unsigned weights × 32 signed activations, FMA-scaled by uniform `s`.
-///
-/// VNNI writes eight i32 lanes (four products each). Those lanes match
-/// `maddubs`+`madd` with a vector of ones. Converting them to `f32` is exact
-/// (`|lane| <= 4 * 31 * 128 = 15,872` for Q5_K). Multiplying by an integer
-/// scale and adding into `acc` with FMA stays exact while every lane of `acc`
-/// remains an integer with magnitude `< 2^24` (16,777,216), the largest
-/// integer that `f32` represents without rounding.
-///
-/// Q5_K: `|lane| <= 15,872`, scale `0..=63`, `|lane * sc| <= 999,936`. Four
-/// groups in one accumulator stay `<= 3,999,744`; the pair of accumulators
-/// sums to `<= 7,999,488 < 2^24`.
-///
-/// # Arguments
-///
-/// * `acc` - Eight `f32` lanes holding the running exact integer sum.
-/// * `w` - 32 unsigned weight bytes.
-/// * `q` - 32 signed activation bytes.
-/// * `s` - Sub-block scale applied to every lane.
-///
-/// # Returns
-///
-/// `acc + cvt(dots) * s`, still eight exact integer-valued `f32` lanes.
-///
-/// # Safety
-///
-/// Requires `avx2`, `fma`, and `avxvnni`.
-#[inline(always)]
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn vnni_fmadd1(acc: __m256, w: __m256i, q: __m256i, s: i32) -> __m256 {
-    let dots = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w, q);
-    _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots), _mm256_set1_ps(s as f32), acc)
-}
-
-/// One VNNI group, FMA-scaled by uniform `s`, converted back to i32 lanes.
-///
-/// Used by the Q4_K `fma` variant. `|lane * s| <= 483,840 < 2^24`.
-///
-/// # Arguments
-///
-/// * `w` - 32 unsigned weight bytes.
-/// * `q` - 32 signed activation bytes.
-/// * `s` - Uniform sub-block scale.
-///
-/// # Returns
-///
-/// Eight i32 lanes equal to `dots * s`.
-///
-/// # Safety
-///
-/// Requires `avx2`, `fma`, and `avxvnni`.
-#[inline(always)]
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn vnni_fma_scale_1(w: __m256i, q: __m256i, s: i32) -> __m256i {
-    unsafe {
-        let scaled = vnni_fmadd1(_mm256_setzero_ps(), w, q, s);
-        _mm256_cvtps_epi32(scaled)
-    }
-}
-
-/// One Q6_K VNNI group, FMA-scaled by `lo` / `hi`, converted back to i32.
-///
-/// `|lane * scale| <= 4,128,768 < 2^24`, so the conversion is exact.
-///
-/// # Arguments
-///
-/// * `w` - 32 unsigned weight bytes.
-/// * `q` - 32 signed activation bytes.
-/// * `lo` - Scale of the first 16 weights.
-/// * `hi` - Scale of the last 16 weights.
-///
-/// # Returns
-///
-/// Eight i32 lanes in AVX2 order.
-///
-/// # Safety
-///
-/// Requires `avx2`, `fma`, and `avxvnni`.
-#[inline(always)]
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn vnni_fma_scale_q6(w: __m256i, q: __m256i, lo: i32, hi: i32) -> __m256i {
-    let dots = _mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w, q));
-    let scales = _mm256_cvtepi32_ps(_mm256_set_m128i(_mm_set1_epi32(hi), _mm_set1_epi32(lo)));
-    _mm256_cvtps_epi32(_mm256_mul_ps(dots, scales))
-}
-
-/// Converts two exact integer-valued `f32` accumulators back to i32 lanes.
-///
-/// Each accumulator must hold values with magnitude `< 2^24`. The conversion
-/// `_mm256_cvtps_epi32` is then exact, and the i32 add matches the AVX2
-/// integer reduction. Used by the Q5_K FMA path, whose later float `fmadd`
-/// is per-lane.
-///
-/// # Arguments
-///
-/// * `a` - First eight exact `f32` lanes.
-/// * `b` - Second eight exact `f32` lanes.
-///
-/// # Returns
-///
-/// Eight i32 lane sums.
-///
-/// # Safety
-///
-/// Requires `avx2`.
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-unsafe fn fma_lanes_to_i32(a: __m256, b: __m256) -> __m256i {
-    _mm256_add_epi32(_mm256_cvtps_epi32(a), _mm256_cvtps_epi32(b))
+unsafe fn maddubs_dpwssd_q6(sumi: __m256i, w: __m256i, q: __m256i, lo: i32, hi: i32) -> __m256i {
+    let p = _mm256_maddubs_epi16(w, q);
+    let sc = _mm256_set_m128i(_mm_set1_epi16(hi as i16), _mm_set1_epi16(lo as i16));
+    _mm256_dpwssd_avx_epi32(sumi, p, sc)
 }
 
 /// Broadcasts Q4_K / Q5_K scales `s0` and `s1` into the `vpackssdw` i16 layout.
@@ -1264,7 +1382,7 @@ unsafe fn fma_lanes_to_i32(a: __m256, b: __m256) -> __m256i {
 ///
 /// # Returns
 ///
-/// Sixteen i16 scales ready for `_mm256_madd_epi16`.
+/// Sixteen i16 scales ready for `_mm256_dpwssd_avx_epi32`.
 ///
 /// # Safety
 ///
@@ -1279,9 +1397,8 @@ unsafe fn q4k_scale_pair(s0: i32, s1: i32) -> __m256i {
 ///
 /// After `_mm256_packs_epi32(g0, g1)`, the low 128 bits hold the first 16
 /// products of each group (scale `lo`) and the high 128 bits hold the last 16
-/// (scale `hi`). Packed `vpmaddwd` multiplies i16 lanes, so a negative i8
-/// scale is sign-extended to i16 and is correct without the i32 zero-extend
-/// that [`q6k_scale_lanes`] needs.
+/// (scale `hi`). Packed `vpdpwssd` multiplies i16 lanes, so a negative i8
+/// scale is sign-extended to i16 and is correct.
 ///
 /// # Arguments
 ///
@@ -1290,7 +1407,7 @@ unsafe fn q4k_scale_pair(s0: i32, s1: i32) -> __m256i {
 ///
 /// # Returns
 ///
-/// Sixteen i16 scales ready for `_mm256_madd_epi16`.
+/// Sixteen i16 scales ready for `_mm256_dpwssd_avx_epi32`.
 ///
 /// # Safety
 ///
@@ -1304,68 +1421,29 @@ unsafe fn q6k_scale_pair(g0_lo: i32, g0_hi: i32, g1_lo: i32, g1_hi: i32) -> __m2
     _mm256_set_m128i(hi, lo)
 }
 
-/// Two VNNI 32-byte dots, packed to i16 and scaled with `vpmaddwd`.
+/// Prefetches one K-quant superblock into L1 (`_MM_HINT_T0`).
 ///
-/// `|lane| <= 32,256` for every K-quant in this module, so `_mm256_packs_epi32`
-/// does not saturate. `vpmaddwd` then multiplies adjacent packed lanes by the
-/// matching scales and writes i32. The lane order differs from AVX2, but
-/// Q4_K and Q6_K only consume the horizontal sum.
+/// Touches every 64-byte cache line covering `bytes` so a 144 / 176 / 210-byte
+/// block is fully requested before the next loop iteration.
 ///
 /// # Arguments
 ///
-/// * `w0` / `q0` - First 32-weight group and its activations.
-/// * `w1` / `q1` - Second 32-weight group and its activations.
-/// * `sc` - Sixteen i16 scales in packed order from [`q4k_scale_pair`] or
-///   [`q6k_scale_pair`].
-///
-/// # Returns
-///
-/// Eight i32 partial sums whose horizontal sum equals the two scaled dots.
+/// * `p` - Pointer to the first byte of the superblock.
+/// * `bytes` - Superblock size in bytes.
 ///
 /// # Safety
 ///
-/// Requires `avx2` and `avxvnni`.
+/// `p` must be a valid address for prefetch; the instruction does not fault
+/// on unmapped pages, but the caller still passes a live row pointer.
 #[inline(always)]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn vnni_pack_madd(w0: __m256i, q0: __m256i, w1: __m256i, q1: __m256i, sc: __m256i) -> __m256i {
-    let d0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w0, q0);
-    let d1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w1, q1);
-    _mm256_madd_epi16(_mm256_packs_epi32(d0, d1), sc)
-}
-
-/// `acc + v` as `vpaddd`, without fusing into `vpdpwssd`.
-///
-/// LLVM rewrites `vpaddd(acc, vpmaddwd(...))` to AVX-VNNI-INT16 `vpdpwssd`.
-/// Dispatch in this module only checks `avxvnni`, so the fused form is not
-/// portable. The empty asm barrier keeps the add as a separate instruction
-/// and stays in a YMM register.
-///
-/// # Arguments
-///
-/// * `acc` - Running i32 accumulator.
-/// * `v` - Newly scaled i32 lanes.
-///
-/// # Returns
-///
-/// Eight i32 lane sums.
-///
-/// # Safety
-///
-/// Requires `avx2`.
-#[inline(always)]
-#[target_feature(enable = "avx2")]
-unsafe fn add_epi32_unfused(acc: __m256i, v: __m256i) -> __m256i {
-    let mut out = acc;
-    // SAFETY: `vpaddd` is AVX2; both operands stay in YMM registers.
+unsafe fn prefetch_block(p: *const u8, bytes: usize) {
     unsafe {
-        core::arch::asm!(
-            "vpaddd {out}, {out}, {v}",
-            out = inout(ymm_reg) out,
-            v = in(ymm_reg) v,
-            options(pure, nomem, nostack),
-        );
+        let mut off = 0;
+        while off < bytes {
+            _mm_prefetch(p.add(off) as *const i8, _MM_HINT_T0);
+            off += 64;
+        }
     }
-    out
 }
 
 /// Unpacks the eight `(scale, min)` pairs of a Q4_K / Q5_K block.
@@ -1529,7 +1607,8 @@ unsafe fn hsum_i32(v: __m256i) -> i32 {
 
 /// Horizontal sum of eight f32 lanes, matching AVX2 `hsum`.
 ///
-/// Used by the Q5_K kernels so the float reduction order stays bit-identical.
+/// Used by the Q5_K Dpwssd kernels so the float reduction order stays
+/// bit-identical to AVX2.
 ///
 /// # Arguments
 ///
@@ -1550,6 +1629,66 @@ unsafe fn hsum_ps(v: __m256) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)))
 }
 
+/// Per-block Q5_K integer sums (`hsum` of the scaled i32 lanes) for tests.
+///
+/// Pack and Dpwssd must produce the same integers even though Pack's float
+/// reduction differs from AVX2.
+///
+/// # Arguments
+///
+/// * `row` - Packed Q5_K bytes.
+/// * `xq` - Q8_K stream.
+/// * `variant` - Scale path whose integer pipeline is measured.
+///
+/// # Returns
+///
+/// One i32 scaled sum per superblock.
+///
+/// # Safety
+///
+/// The CPU must support `avx2`, `fma`, and `avxvnni`.
+#[cfg(test)]
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn q5k_block_isums(row: &[u8], xq: &[Q8K], variant: VnniVariant) -> Vec<i32> {
+    unsafe {
+        let (m4, m16) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(16));
+        let nb = xq.len().min(row.len() / 176);
+        let rp = row.as_ptr();
+        let mut out = Vec::with_capacity(nb);
+        for i in 0..nb {
+            let b = rp.add(i * 176);
+            let y = xq.get_unchecked(i);
+            let (sc, _) = unpack_k4_sm_ptr(b.add(4));
+            let qh = loadu(b.add(16));
+            let mut sumi = _mm256_setzero_si256();
+            let mut qh_s = qh;
+            for j in 0..4 {
+                let bits = loadu(b.add(48 + 32 * j));
+                let s0 = ((sc >> (16 * j)) & 0xFF) as i32;
+                let s1 = ((sc >> (16 * j + 8)) & 0xFF) as i32;
+                let h0 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 4), m16);
+                let h1 = _mm256_and_si256(_mm256_slli_epi16(qh_s, 3), m16);
+                let w0 = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
+                let w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
+                match variant {
+                    VnniVariant::Pack => {
+                        sumi = pack_dpwssd(sumi, w0, q8(y, 64 * j), w1, q8(y, 64 * j + 32), q4k_scale_pair(s0, s1));
+                    }
+                    VnniVariant::Dpwssd => {
+                        sumi = maddubs_dpwssd_1(sumi, w0, q8(y, 64 * j), s0);
+                        sumi = maddubs_dpwssd_1(sumi, w1, q8(y, 64 * j + 32), s1);
+                    }
+                }
+                if j < 3 {
+                    qh_s = _mm256_srli_epi16(qh_s, 2);
+                }
+            }
+            out.push(hsum_i32(sumi));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,6 +1699,10 @@ mod tests {
     type Dot1 = fn(&[u8], &[Q8K]) -> f32;
     /// Four-activation K-quant kernel.
     type Dot4 = fn(&[u8], [&[Q8K]; 4]) -> [f32; 4];
+    /// Two-row K-quant kernel.
+    type Dot2Rows = fn(&[u8], &[u8], &[Q8K]) -> [f32; 2];
+    /// Four-row K-quant kernel.
+    type Dot4Rows = fn(&[u8], &[u8], &[u8], &[u8], &[Q8K]) -> [f32; 4];
 
     /// Skip note used when the host cannot execute AVX-VNNI.
     ///
@@ -1663,6 +1806,19 @@ mod tests {
         let bb = ty.block_bytes();
         let mut state = seed | 1;
         let mut row: Vec<u8> = (0..nb * bb).map(|_| rnd_u8(&mut state)).collect();
+        fix_row_scales(ty, &mut row, scale_mode);
+        row
+    }
+
+    /// Writes finite f16 scales into an already-filled packed row.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - `Q4K`, `Q5K`, or `Q6K`.
+    /// * `row` - Packed bytes, multiple of the type's block size.
+    /// * `scale_mode` - Same encoding as [`packed_row`].
+    fn fix_row_scales(ty: GgmlType, row: &mut [u8], scale_mode: u8) {
+        let bb = ty.block_bytes();
         for (bi, b) in row.chunks_exact_mut(bb).enumerate() {
             match ty {
                 GgmlType::Q4K | GgmlType::Q5K => {
@@ -1687,7 +1843,6 @@ mod tests {
                 _ => unreachable!(),
             }
         }
-        row
     }
 
     /// Packs `nb` all-max K-quant superblocks for the magnitude bound.
@@ -1738,6 +1893,26 @@ mod tests {
         assert!((got - scalar).abs() <= tol, "{tag}: vnni {got} vs scalar {scalar}");
     }
 
+    /// Asserts Q5_K Pack is close to AVX2 / scalar without requiring identical bits.
+    ///
+    /// Pack reduces each block with `hsum_i32` while AVX2 `fmadd`s eight lanes,
+    /// so the integer sum is exact and the float differs only by rounding.
+    ///
+    /// # Arguments
+    ///
+    /// * `tag` - Label printed on failure.
+    /// * `got` - Pack result.
+    /// * `avx2` - AVX2 reference.
+    /// * `scalar` - Scalar reference.
+    fn assert_q5_pack_close(tag: &str, got: f32, avx2: f32, scalar: f32) {
+        let close = |a: f32, b: f32| {
+            let abs = (a - b).abs();
+            abs <= 1e-5 || abs <= 1e-4 * b.abs().max(a.abs())
+        };
+        assert!(close(got, avx2), "{tag}: pack {got} vs avx2 {avx2}");
+        assert!(close(got, scalar), "{tag}: pack {got} vs scalar {scalar}");
+    }
+
     /// Runs one Q4_K / Q5_K / Q6_K kernel for an explicit scale path.
     ///
     /// The public entry points cache `STRATA_AVXVNNI_VARIANT` in a `OnceLock`,
@@ -1761,15 +1936,8 @@ mod tests {
         unsafe {
             match ty {
                 GgmlType::Q4K => dot_q4k_dispatch::<1>(row, [xq], variant)[0],
-                GgmlType::Q5K => match variant {
-                    VnniVariant::Madd => dot_q5k_madd(row, xq),
-                    VnniVariant::Pack | VnniVariant::Fma => dot_q5k_fma(row, xq),
-                },
-                GgmlType::Q6K => match variant {
-                    VnniVariant::Madd => dot_q6k_madd(row, xq),
-                    VnniVariant::Pack => dot_q6k_pack(row, xq),
-                    VnniVariant::Fma => dot_q6k_fma(row, xq),
-                },
+                GgmlType::Q5K => dot_q5k_dispatch::<1>(row, [xq], variant)[0],
+                GgmlType::Q6K => dot_q6k_dispatch::<1>(row, [xq], variant)[0],
                 _ => unreachable!(),
             }
         }
@@ -1795,39 +1963,112 @@ mod tests {
         unsafe {
             match ty {
                 GgmlType::Q4K => dot_q4k_dispatch::<4>(row, xq, variant),
-                GgmlType::Q5K => match variant {
-                    VnniVariant::Madd => dot4_q5k_madd(row, xq),
-                    VnniVariant::Pack | VnniVariant::Fma => dot4_q5k_fma(row, xq),
-                },
-                GgmlType::Q6K => match variant {
-                    VnniVariant::Madd => dot4_q6k_madd(row, xq),
-                    VnniVariant::Pack => dot4_q6k_pack(row, xq),
-                    VnniVariant::Fma => dot4_q6k_fma(row, xq),
-                },
+                GgmlType::Q5K => dot_q5k_dispatch::<4>(row, xq, variant),
+                GgmlType::Q6K => dot_q6k_dispatch::<4>(row, xq, variant),
                 _ => unreachable!(),
             }
         }
     }
 
-    /// Bit-exact AVX2 parity and scalar closeness for Q4_K / Q5_K / Q6_K.
+    /// Two-row counterpart of [`dot_variant`].
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX-VNNI.
+    unsafe fn dot2_rows_variant(ty: GgmlType, row0: &[u8], row1: &[u8], xq: &[Q8K], variant: VnniVariant) -> [f32; 2] {
+        unsafe {
+            match ty {
+                GgmlType::Q4K => dot_q4k_rows::<2>([row0, row1], xq, variant),
+                GgmlType::Q5K => dot_q5k_rows::<2>([row0, row1], xq, variant),
+                GgmlType::Q6K => dot_q6k_rows::<2>([row0, row1], xq, variant),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Four-row counterpart of [`dot_variant`].
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX-VNNI.
+    unsafe fn dot4_rows_variant(
+        ty: GgmlType,
+        rows: [&[u8]; 4],
+        xq: &[Q8K],
+        variant: VnniVariant,
+    ) -> [f32; 4] {
+        unsafe {
+            match ty {
+                GgmlType::Q4K => dot_q4k_rows::<4>(rows, xq, variant),
+                GgmlType::Q5K => dot_q5k_rows::<4>(rows, xq, variant),
+                GgmlType::Q6K => dot_q6k_rows::<4>(rows, xq, variant),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Checks one result against AVX2 / scalar for the given type and variant.
+    ///
+    /// Q4_K and Q6_K are bit-exact. Q5_K Dpwssd is bit-exact. Q5_K Pack is
+    /// within the documented float tolerance.
+    fn check_dot(tag: &str, ty: GgmlType, variant: VnniVariant, got: f32, avx2: f32, scalar: f32) {
+        if ty == GgmlType::Q5K && variant == VnniVariant::Pack {
+            assert_q5_pack_close(tag, got, avx2, scalar);
+        } else {
+            assert_parity(tag, got, avx2, scalar);
+        }
+    }
+
+    /// AVX2 / scalar parity for Q4_K / Q5_K / Q6_K `dot`, `dot4`, `dot2_rows`,
+    /// and `dot4_rows`.
     ///
     /// Covers 1/4/16/32 superblocks, random payloads, min/max i8 activations,
-    /// zero scales, and negative scales. The public entry points use the
-    /// process default (`madd` unless `STRATA_AVXVNNI_VARIANT` is set).
+    /// zero scales, and negative scales. Public entry points use the process
+    /// default (Pack unless `STRATA_AVXVNNI_VARIANT=dpwssd`).
     #[test]
     fn avx_vnni_kquant_matches_avx2_and_scalar() {
         if !vnni_ready() {
             return;
         }
-        let cases: &[(GgmlType, Dot1, Dot1, Dot1, Dot4, Dot4)] = &[
-            (GgmlType::Q4K, dot_q4k, super::super::avx2::dot_q4k, super::super::dot_q4k, dot4_q4k, super::super::avx2::dot4_q4k),
-            (GgmlType::Q5K, dot_q5k, super::super::avx2::dot_q5k, super::super::dot_q5k, dot4_q5k, super::super::avx2::dot4_q5k),
-            (GgmlType::Q6K, dot_q6k, super::super::avx2::dot_q6k, super::super::dot_q6k, dot4_q6k, super::super::avx2::dot4_q6k),
+        let variant = vnni_variant();
+        let cases: &[(GgmlType, Dot1, Dot1, Dot1, Dot4, Dot4, Dot2Rows, Dot4Rows)] = &[
+            (
+                GgmlType::Q4K,
+                dot_q4k,
+                super::super::avx2::dot_q4k,
+                super::super::dot_q4k,
+                dot4_q4k,
+                super::super::avx2::dot4_q4k,
+                dot2_rows_q4k,
+                dot4_rows_q4k,
+            ),
+            (
+                GgmlType::Q5K,
+                dot_q5k,
+                super::super::avx2::dot_q5k,
+                super::super::dot_q5k,
+                dot4_q5k,
+                super::super::avx2::dot4_q5k,
+                dot2_rows_q5k,
+                dot4_rows_q5k,
+            ),
+            (
+                GgmlType::Q6K,
+                dot_q6k,
+                super::super::avx2::dot_q6k,
+                super::super::dot_q6k,
+                dot4_q6k,
+                super::super::avx2::dot4_q6k,
+                dot2_rows_q6k,
+                dot4_rows_q6k,
+            ),
         ];
-        for &(ty, vnni, avx2, scalar, vnni4, avx24) in cases {
+        for &(ty, vnni, avx2, scalar, vnni4, avx24, vnni2r, vnni4r) in cases {
             for &nb in &[1usize, 4, 16, 32] {
                 for scale_mode in 0u8..3 {
-                    let row = packed_row(ty, nb, 0x9E37_79B9_7F4A_7C15 ^ (nb as u64) ^ ((ty as u64) << 8) ^ scale_mode as u64, scale_mode);
+                    let rows: Vec<Vec<u8>> = (0..4)
+                        .map(|r| packed_row(ty, nb, 0x9E37_79B9_7F4A_7C15 ^ (nb as u64) ^ ((ty as u64) << 8) ^ scale_mode as u64 ^ ((r as u64) << 16), scale_mode))
+                        .collect();
                     let streams = [
                         q8k_random(nb, 0xA5A5_0001 ^ nb as u64),
                         q8k_filled(nb, 127, 0.03),
@@ -1836,56 +2077,70 @@ mod tests {
                     ];
                     for (si, xq) in streams.iter().enumerate() {
                         let tag = format!("{ty:?} nb={nb} mode={scale_mode} stream={si}");
-                        assert_parity(&tag, vnni(&row, xq), avx2(&row, xq), scalar(&row, xq));
+                        check_dot(&tag, ty, variant, vnni(&rows[0], xq), avx2(&rows[0], xq), scalar(&rows[0], xq));
+                        let two = vnni2r(&rows[0], &rows[1], xq);
+                        check_dot(&format!("{tag} row2_0"), ty, variant, two[0], avx2(&rows[0], xq), scalar(&rows[0], xq));
+                        check_dot(&format!("{tag} row2_1"), ty, variant, two[1], avx2(&rows[1], xq), scalar(&rows[1], xq));
+                        assert_eq!(two[0].to_bits(), vnni(&rows[0], xq).to_bits(), "{tag} dot2 vs vnni1 row0");
+                        assert_eq!(two[1].to_bits(), vnni(&rows[1], xq).to_bits(), "{tag} dot2 vs vnni1 row1");
+                        let four = vnni4r(&rows[0], &rows[1], &rows[2], &rows[3], xq);
+                        for r in 0..4 {
+                            check_dot(&format!("{tag} row4_{r}"), ty, variant, four[r], avx2(&rows[r], xq), scalar(&rows[r], xq));
+                            assert_eq!(four[r].to_bits(), vnni(&rows[r], xq).to_bits(), "{tag} dot4_rows vs vnni1 row{r}");
+                        }
                     }
                     let refs = [&streams[0][..], &streams[1][..], &streams[2][..], &streams[3][..]];
-                    let got4 = vnni4(&row, refs);
-                    let want4 = avx24(&row, refs);
+                    let got4 = vnni4(&rows[0], refs);
+                    let want4 = avx24(&rows[0], refs);
                     for k in 0..4 {
                         let tag = format!("{ty:?} dot4 nb={nb} mode={scale_mode} k={k}");
-                        assert_parity(&tag, got4[k], want4[k], scalar(&row, refs[k]));
-                        assert_eq!(got4[k].to_bits(), vnni(&row, refs[k]).to_bits(), "{tag} vs vnni1");
+                        check_dot(&tag, ty, variant, got4[k], want4[k], scalar(&rows[0], refs[k]));
+                        assert_eq!(got4[k].to_bits(), vnni(&rows[0], refs[k]).to_bits(), "{tag} vs vnni1");
                     }
                 }
             }
         }
     }
 
-    /// All-max codes, scales, and ±128 activations stay bit-exact with AVX2.
-    ///
-    /// This is the adversarial case for the i16 lane bound (`|lane| <= 32,256`)
-    /// and for the FMA `2^24` bound on the older Q5_K path.
+    /// All-max codes, scales, and ±128 activations stay within the documented
+    /// Q4_K / Q5_K / Q6_K bounds (`|lane| <= 32,256`).
     #[test]
     fn avx_vnni_kquant_max_magnitude_matches_avx2() {
         if !vnni_ready() {
             return;
         }
-        let cases: &[(GgmlType, Dot1, Dot1, Dot1)] = &[
-            (GgmlType::Q4K, dot_q4k, super::super::avx2::dot_q4k, super::super::dot_q4k),
-            (GgmlType::Q5K, dot_q5k, super::super::avx2::dot_q5k, super::super::dot_q5k),
-            (GgmlType::Q6K, dot_q6k, super::super::avx2::dot_q6k, super::super::dot_q6k),
+        let variant = vnni_variant();
+        let cases: &[(GgmlType, Dot1, Dot1, Dot1, Dot2Rows, Dot4Rows)] = &[
+            (GgmlType::Q4K, dot_q4k, super::super::avx2::dot_q4k, super::super::dot_q4k, dot2_rows_q4k, dot4_rows_q4k),
+            (GgmlType::Q5K, dot_q5k, super::super::avx2::dot_q5k, super::super::dot_q5k, dot2_rows_q5k, dot4_rows_q5k),
+            (GgmlType::Q6K, dot_q6k, super::super::avx2::dot_q6k, super::super::dot_q6k, dot2_rows_q6k, dot4_rows_q6k),
         ];
-        for &(ty, vnni, avx2, scalar) in cases {
+        for &(ty, vnni, avx2, scalar, vnni2r, vnni4r) in cases {
             let q6_scales: &[u8] = if ty == GgmlType::Q6K { &[127, 0x80] } else { &[0] };
             for &q6_scale in q6_scales {
-                let row = packed_row_max(ty, 4, q6_scale);
+                let rows: Vec<Vec<u8>> = (0..4).map(|_| packed_row_max(ty, 4, q6_scale)).collect();
                 for &fill in &[127i8, -128] {
                     let xq = q8k_filled(4, fill, 0.03);
                     let tag = format!("{ty:?} max q6_scale={q6_scale} fill={fill}");
-                    assert_parity(&tag, vnni(&row, &xq), avx2(&row, &xq), scalar(&row, &xq));
+                    check_dot(&tag, ty, variant, vnni(&rows[0], &xq), avx2(&rows[0], &xq), scalar(&rows[0], &xq));
+                    let two = vnni2r(&rows[0], &rows[1], &xq);
+                    check_dot(&format!("{tag} row2"), ty, variant, two[0], avx2(&rows[0], &xq), scalar(&rows[0], &xq));
+                    let four = vnni4r(&rows[0], &rows[1], &rows[2], &rows[3], &xq);
+                    check_dot(&format!("{tag} row4"), ty, variant, four[0], avx2(&rows[0], &xq), scalar(&rows[0], &xq));
                 }
             }
         }
     }
 
-    /// Packed and FMA variants stay bit-exact with AVX2, including Q6_K
-    /// negative scales against `-128` activations (the sign-extend trap).
+    /// Pack and Dpwssd stay within the documented AVX2 contract, including
+    /// Q6_K negative scales against `-128` activations (the sign-extend trap)
+    /// and Q5_K Pack integer block sums.
     #[test]
     fn avx_vnni_kquant_legacy_variants_match_avx2() {
         if !vnni_ready() {
             return;
         }
-        let variants = [VnniVariant::Madd, VnniVariant::Pack, VnniVariant::Fma];
+        let variants = [VnniVariant::Pack, VnniVariant::Dpwssd];
         for &variant in &variants {
             for &ty in &[GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
                 let avx2: Dot1 = match ty {
@@ -1901,7 +2156,9 @@ mod tests {
                     _ => unreachable!(),
                 };
                 for scale_mode in 0u8..3 {
-                    let row = packed_row(ty, 4, 0xC0FFEE ^ (ty as u64) ^ scale_mode as u64, scale_mode);
+                    let rows: Vec<Vec<u8>> = (0..4)
+                        .map(|r| packed_row(ty, 4, 0xC0FFEE ^ (ty as u64) ^ scale_mode as u64 ^ ((r as u64) << 12), scale_mode))
+                        .collect();
                     let streams = [
                         q8k_random(4, 0xBEEF ^ scale_mode as u64),
                         q8k_filled(4, 127, 0.03),
@@ -1910,18 +2167,38 @@ mod tests {
                     ];
                     for (si, xq) in streams.iter().enumerate() {
                         // SAFETY: `vnni_ready` checked `avxvnni`.
-                        let got = unsafe { dot_variant(ty, &row, xq, variant) };
+                        let got = unsafe { dot_variant(ty, &rows[0], xq, variant) };
                         let tag = format!("{variant:?} {ty:?} mode={scale_mode} stream={si}");
-                        assert_parity(&tag, got, avx2(&row, xq), scalar(&row, xq));
+                        check_dot(&tag, ty, variant, got, avx2(&rows[0], xq), scalar(&rows[0], xq));
+                        // SAFETY: `vnni_ready` checked `avxvnni`.
+                        let two = unsafe { dot2_rows_variant(ty, &rows[0], &rows[1], xq, variant) };
+                        check_dot(&format!("{tag} row2_0"), ty, variant, two[0], avx2(&rows[0], xq), scalar(&rows[0], xq));
+                        check_dot(&format!("{tag} row2_1"), ty, variant, two[1], avx2(&rows[1], xq), scalar(&rows[1], xq));
+                        assert_eq!(two[0].to_bits(), got.to_bits(), "{tag} dot2 vs vnni1");
+                        // SAFETY: `vnni_ready` checked `avxvnni`.
+                        let four = unsafe { dot4_rows_variant(ty, [&rows[0], &rows[1], &rows[2], &rows[3]], xq, variant) };
+                        for r in 0..4 {
+                            // SAFETY: `vnni_ready` checked `avxvnni`.
+                            let one = unsafe { dot_variant(ty, &rows[r], xq, variant) };
+                            check_dot(&format!("{tag} row4_{r}"), ty, variant, four[r], avx2(&rows[r], xq), scalar(&rows[r], xq));
+                            assert_eq!(four[r].to_bits(), one.to_bits(), "{tag} dot4_rows vs vnni1 row{r}");
+                        }
+                        if ty == GgmlType::Q5K {
+                            // SAFETY: `vnni_ready` checked `avxvnni`.
+                            let pack_i = unsafe { q5k_block_isums(&rows[0], xq, VnniVariant::Pack) };
+                            // SAFETY: `vnni_ready` checked `avxvnni`.
+                            let dpw_i = unsafe { q5k_block_isums(&rows[0], xq, VnniVariant::Dpwssd) };
+                            assert_eq!(pack_i, dpw_i, "{tag} Q5_K integer block sums");
+                        }
                     }
                     let refs = [&streams[0][..], &streams[1][..], &streams[2][..], &streams[3][..]];
                     // SAFETY: `vnni_ready` checked `avxvnni`.
-                    let got4 = unsafe { dot4_variant(ty, &row, refs, variant) };
+                    let got4 = unsafe { dot4_variant(ty, &rows[0], refs, variant) };
                     for k in 0..4 {
                         let tag = format!("{variant:?} {ty:?} dot4 mode={scale_mode} k={k}");
                         // SAFETY: `vnni_ready` checked `avxvnni`.
-                        let one = unsafe { dot_variant(ty, &row, refs[k], variant) };
-                        assert_parity(&tag, got4[k], avx2(&row, refs[k]), scalar(&row, refs[k]));
+                        let one = unsafe { dot_variant(ty, &rows[0], refs[k], variant) };
+                        check_dot(&tag, ty, variant, got4[k], avx2(&rows[0], refs[k]), scalar(&rows[0], refs[k]));
                         assert_eq!(got4[k].to_bits(), one.to_bits(), "{tag} vs vnni1");
                     }
                 }
@@ -1933,37 +2210,117 @@ mod tests {
                             // SAFETY: `vnni_ready` checked `avxvnni`.
                             let got = unsafe { dot_variant(ty, &row, &xq, variant) };
                             let tag = format!("{variant:?} Q6K max scale={q6_scale} fill={fill}");
-                            assert_parity(&tag, got, avx2(&row, &xq), scalar(&row, &xq));
+                            check_dot(&tag, ty, variant, got, avx2(&row, &xq), scalar(&row, &xq));
                         }
+                    }
+                }
+                if ty == GgmlType::Q5K {
+                    let row = packed_row_max(ty, 4, 0);
+                    for &fill in &[127i8, -128] {
+                        let xq = q8k_filled(4, fill, 0.03);
+                        // SAFETY: `vnni_ready` checked `avxvnni`.
+                        let pack_i = unsafe { q5k_block_isums(&row, &xq, VnniVariant::Pack) };
+                        // SAFETY: `vnni_ready` checked `avxvnni`.
+                        let dpw_i = unsafe { q5k_block_isums(&row, &xq, VnniVariant::Dpwssd) };
+                        assert_eq!(pack_i, dpw_i, "{variant:?} Q5K max fill={fill} integer block sums");
                     }
                 }
             }
         }
     }
 
-    /// Times AVX-VNNI against AVX2 on realistic MoE row shapes.
+    /// Median of a non-empty sample. Even counts take the lower middle value
+    /// after sorting, which is stable for the odd rep counts used here.
     ///
-    /// Prints ns/row, GB/s, and the VNNI/AVX2 speedup. Ignored in the default
-    /// test run; invoke with `--ignored --nocapture`. Honours
-    /// `STRATA_AVXVNNI_VARIANT` so pack / fma / madd can be compared, and
-    /// `STRATA_BENCH_AVX2_FIRST=1` to time the AVX2 kernel first.
+    /// # Arguments
+    ///
+    /// * `xs` - Sample values.
+    ///
+    /// # Returns
+    ///
+    /// The median.
+    fn median(xs: &mut [f64]) -> f64 {
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs[xs.len() / 2]
+    }
+
+    /// Thread counts for the microbenchmark.
+    ///
+    /// `STRATA_BENCH_THREADS` may be a single integer or a comma-separated
+    /// list. Unset runs 1-thread and 8-thread.
+    ///
+    /// # Returns
+    ///
+    /// Distinct positive thread counts, in the order they will run.
+    fn bench_thread_counts() -> Vec<usize> {
+        match std::env::var("STRATA_BENCH_THREADS") {
+            Ok(s) if !s.is_empty() => {
+                let mut out: Vec<usize> = s.split(',').filter_map(|p| p.trim().parse().ok()).filter(|&n| n > 0).collect();
+                if out.is_empty() {
+                    out = vec![1, 8];
+                }
+                out
+            }
+            _ => vec![1, 8],
+        }
+    }
+
+    /// Fills a cold-DRAM working set of packed K-quant rows.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - Weight type.
+    /// * `rb` - Bytes per row.
+    /// * `rows` - Row count.
+    /// * `seed` - PRNG seed.
+    ///
+    /// # Returns
+    ///
+    /// Contiguous `rows * rb` packed bytes with finite f16 scales.
+    fn cold_weight_buffer(ty: GgmlType, rb: usize, rows: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut buf = vec![0u8; rows * rb];
+        for b in &mut buf {
+            *b = rnd_u8(&mut state);
+        }
+        fix_row_scales(ty, &mut buf, 0);
+        buf
+    }
+
+    /// Times AVX-VNNI against AVX2 on realistic MoE row shapes with a
+    /// cold-DRAM working set larger than 256 MB.
+    ///
+    /// Prints median ns/row, median GB/s, min–max ns/row spread, and the
+    /// `avx2_med / vnni_med` speedup. Ignored in the default test run; invoke
+    /// with `--ignored --nocapture`. Honours `STRATA_AVXVNNI_VARIANT` and
+    /// `STRATA_BENCH_THREADS` (default 1 and 8).
     #[test]
     #[ignore]
     fn bench_avx_vnni_vs_avx2() {
         if !vnni_ready() {
             return;
         }
-        const ROWS: usize = 256;
-        const ITERS: usize = 8;
+        const TARGET_BYTES: usize = 288 * 1024 * 1024;
+        const REPS: usize = 7;
         let variant = vnni_variant();
-        eprintln!("STRATA_AVXVNNI_VARIANT path = {variant:?}");
-        for &(ty, cols) in &[(GgmlType::Q4K, 2048usize), (GgmlType::Q4K, 4096), (GgmlType::Q5K, 2048), (GgmlType::Q5K, 4096), (GgmlType::Q6K, 2048), (GgmlType::Q6K, 4096)] {
+        let threads = bench_thread_counts();
+        eprintln!("STRATA_AVXVNNI_VARIANT path = {variant:?}; threads = {threads:?}; working set target = {TARGET_BYTES} bytes");
+
+        let shapes: &[(GgmlType, usize)] = &[
+            (GgmlType::Q4K, 2048),
+            (GgmlType::Q5K, 512),
+            (GgmlType::Q6K, 512),
+            (GgmlType::Q4K, 4096),
+            (GgmlType::Q5K, 2048),
+        ];
+
+        for &(ty, cols) in shapes {
             let nb = cols / 256;
             let rb = ty.block_bytes() * nb;
-            let mut rows = Vec::with_capacity(ROWS);
-            for r in 0..ROWS {
-                rows.push(packed_row(ty, nb, 0xC0FFEE ^ (r as u64) ^ cols as u64, 0));
-            }
+            let rows = TARGET_BYTES.div_ceil(rb).max(8);
+            let weight_bytes = rows * rb;
+            assert!(weight_bytes > 256 * 1024 * 1024, "working set {weight_bytes} must exceed 256 MB");
+            let weights = cold_weight_buffer(ty, rb, rows, 0xC0FFEE ^ cols as u64 ^ (ty as u64));
             let x1 = q8k_random(nb, 0x1111);
             let x4 = [q8k_random(nb, 0x2001), q8k_random(nb, 0x2002), q8k_random(nb, 0x2003), q8k_random(nb, 0x2004)];
             let x4s = [&x4[0][..], &x4[1][..], &x4[2][..], &x4[3][..]];
@@ -1973,59 +2330,228 @@ mod tests {
                 GgmlType::Q6K => (dot_q6k, super::super::avx2::dot_q6k, dot4_q6k, super::super::avx2::dot4_q6k),
                 _ => unreachable!(),
             };
-
-            let time1 = |f: Dot1| {
-                let t0 = std::time::Instant::now();
-                let mut sink = 0f32;
-                for _ in 0..ITERS {
-                    for row in &rows {
-                        sink += f(std::hint::black_box(row), std::hint::black_box(&x1));
-                    }
-                }
-                std::hint::black_box(sink);
-                t0.elapsed()
-            };
-            let time4 = |f: Dot4| {
-                let t0 = std::time::Instant::now();
-                let mut sink = 0f32;
-                for _ in 0..ITERS {
-                    for row in &rows {
-                        let v = f(std::hint::black_box(row), std::hint::black_box(x4s));
-                        sink += v[0] + v[1] + v[2] + v[3];
-                    }
-                }
-                std::hint::black_box(sink);
-                t0.elapsed()
+            let (vnni2r, vnni4r): (Dot2Rows, Dot4Rows) = match ty {
+                GgmlType::Q4K => (dot2_rows_q4k, dot4_rows_q4k),
+                GgmlType::Q5K => (dot2_rows_q5k, dot4_rows_q5k),
+                GgmlType::Q6K => (dot2_rows_q6k, dot4_rows_q6k),
+                _ => unreachable!(),
             };
 
-            let report = |label: &str, vnni: std::time::Duration, avx2: std::time::Duration, acts: usize| {
-                let n = (ROWS * ITERS) as f64;
-                let vnni_ns = vnni.as_secs_f64() * 1e9 / n;
-                let avx2_ns = avx2.as_secs_f64() * 1e9 / n;
-                let bytes = (rb + acts * nb * 256) as f64;
-                let vnni_gbs = bytes / vnni_ns;
-                let avx2_gbs = bytes / avx2_ns;
+            fn row_at(buf: &[u8], r: usize, rb: usize) -> &[u8] {
+                &buf[r * rb..(r + 1) * rb]
+            }
+
+            let time_1row = |nthreads: usize, f: Dot1, start: usize| -> f64 {
+                let t0 = std::time::Instant::now();
+                let sink = std::sync::atomic::AtomicU32::new(0);
+                std::thread::scope(|scope| {
+                    let chunk = rows.div_ceil(nthreads);
+                    for t in 0..nthreads {
+                        let weights = &weights;
+                        let x1 = &x1;
+                        let sink = &sink;
+                        scope.spawn(move || {
+                            let mut local = 0f32;
+                            let begin = t * chunk;
+                            let end = (begin + chunk).min(rows);
+                            for k in begin..end {
+                                let r = (start + k) % rows;
+                                local += f(std::hint::black_box(row_at(weights, r, rb)), std::hint::black_box(x1));
+                            }
+                            sink.fetch_add(local.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                });
+                std::hint::black_box(sink.load(std::sync::atomic::Ordering::Relaxed));
+                t0.elapsed().as_secs_f64() * 1e9 / rows as f64
+            };
+
+            let time_4act = |nthreads: usize, f: Dot4, start: usize| -> f64 {
+                let t0 = std::time::Instant::now();
+                let sink = std::sync::atomic::AtomicU32::new(0);
+                std::thread::scope(|scope| {
+                    let chunk = rows.div_ceil(nthreads);
+                    for t in 0..nthreads {
+                        let weights = &weights;
+                        let sink = &sink;
+                        scope.spawn(move || {
+                            let mut local = 0f32;
+                            let begin = t * chunk;
+                            let end = (begin + chunk).min(rows);
+                            for k in begin..end {
+                                let r = (start + k) % rows;
+                                let v = f(std::hint::black_box(row_at(weights, r, rb)), std::hint::black_box(x4s));
+                                local += v[0] + v[1] + v[2] + v[3];
+                            }
+                            sink.fetch_add(local.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                });
+                std::hint::black_box(sink.load(std::sync::atomic::Ordering::Relaxed));
+                t0.elapsed().as_secs_f64() * 1e9 / rows as f64
+            };
+
+            let time_multirow_vnni = |nthreads: usize, start: usize| -> f64 {
+                let t0 = std::time::Instant::now();
+                let sink = std::sync::atomic::AtomicU32::new(0);
+                std::thread::scope(|scope| {
+                    let chunk = rows.div_ceil(nthreads);
+                    for t in 0..nthreads {
+                        let weights = &weights;
+                        let x1 = &x1;
+                        let sink = &sink;
+                        scope.spawn(move || {
+                            let mut local = 0f32;
+                            let begin = t * chunk;
+                            let end = (begin + chunk).min(rows);
+                            let mut k = begin;
+                            while k + 4 <= end {
+                                let r0 = (start + k) % rows;
+                                let r1 = (start + k + 1) % rows;
+                                let r2 = (start + k + 2) % rows;
+                                let r3 = (start + k + 3) % rows;
+                                // Keep the four rows contiguous when the wrap does not split the group.
+                                if r0 + 3 == r3 {
+                                    let v = vnni4r(
+                                        std::hint::black_box(row_at(weights, r0, rb)),
+                                        std::hint::black_box(row_at(weights, r1, rb)),
+                                        std::hint::black_box(row_at(weights, r2, rb)),
+                                        std::hint::black_box(row_at(weights, r3, rb)),
+                                        std::hint::black_box(x1),
+                                    );
+                                    local += v[0] + v[1] + v[2] + v[3];
+                                    k += 4;
+                                } else {
+                                    local += vnni1(row_at(weights, r0, rb), x1);
+                                    k += 1;
+                                }
+                            }
+                            if k + 2 <= end {
+                                let r0 = (start + k) % rows;
+                                let r1 = (start + k + 1) % rows;
+                                if r0 + 1 == r1 {
+                                    let v = vnni2r(row_at(weights, r0, rb), row_at(weights, r1, rb), x1);
+                                    local += v[0] + v[1];
+                                    k += 2;
+                                }
+                            }
+                            while k < end {
+                                let r = (start + k) % rows;
+                                local += vnni1(row_at(weights, r, rb), x1);
+                                k += 1;
+                            }
+                            sink.fetch_add(local.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                });
+                std::hint::black_box(sink.load(std::sync::atomic::Ordering::Relaxed));
+                t0.elapsed().as_secs_f64() * 1e9 / rows as f64
+            };
+
+            let time_multirow_avx2 = |nthreads: usize, start: usize| -> f64 {
+                let t0 = std::time::Instant::now();
+                let sink = std::sync::atomic::AtomicU32::new(0);
+                std::thread::scope(|scope| {
+                    let chunk = rows.div_ceil(nthreads);
+                    for t in 0..nthreads {
+                        let weights = &weights;
+                        let x1 = &x1;
+                        let sink = &sink;
+                        scope.spawn(move || {
+                            let mut local = 0f32;
+                            let begin = t * chunk;
+                            let end = (begin + chunk).min(rows);
+                            let mut k = begin;
+                            match ty {
+                                GgmlType::Q4K => {
+                                    while k + 2 <= end {
+                                        let r0 = (start + k) % rows;
+                                        let r1 = (start + k + 1) % rows;
+                                        if r0 + 1 == r1 {
+                                            let v = super::super::avx2::dot2_rows_q4k(
+                                                std::hint::black_box(row_at(weights, r0, rb)),
+                                                std::hint::black_box(row_at(weights, r1, rb)),
+                                                std::hint::black_box(x1),
+                                            );
+                                            local += v[0] + v[1];
+                                            k += 2;
+                                        } else {
+                                            local += avx21(row_at(weights, r0, rb), x1);
+                                            k += 1;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            while k < end {
+                                let r = (start + k) % rows;
+                                local += avx21(std::hint::black_box(row_at(weights, r, rb)), std::hint::black_box(x1));
+                                k += 1;
+                            }
+                            sink.fetch_add(local.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                });
+                std::hint::black_box(sink.load(std::sync::atomic::Ordering::Relaxed));
+                t0.elapsed().as_secs_f64() * 1e9 / rows as f64
+            };
+
+            let report = |label: &str, nthreads: usize, mut vnni_ns: Vec<f64>, mut avx2_ns: Vec<f64>, bytes_per_row: f64| {
+                let vnni_med = median(&mut vnni_ns);
+                let avx2_med = median(&mut avx2_ns);
+                let vnni_min = vnni_ns.iter().copied().fold(f64::INFINITY, f64::min);
+                let vnni_max = vnni_ns.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let avx2_min = avx2_ns.iter().copied().fold(f64::INFINITY, f64::min);
+                let avx2_max = avx2_ns.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let vnni_gbs = bytes_per_row / vnni_med;
+                let avx2_gbs = bytes_per_row / avx2_med;
                 eprintln!(
-                    "{label} {ty:?} cols={cols}: vnni {vnni_ns:.1} ns/row ({vnni_gbs:.2} GB/s)  avx2 {avx2_ns:.1} ns/row ({avx2_gbs:.2} GB/s)  speedup {:.3}x",
-                    avx2_ns / vnni_ns
+                    "{label} {ty:?} cols={cols} {nthreads}T rows={rows} bytes={weight_bytes}: vnni {vnni_med:.1} ns/row ({vnni_gbs:.2} GB/s, {vnni_min:.1}-{vnni_max:.1})  avx2 {avx2_med:.1} ns/row ({avx2_gbs:.2} GB/s, {avx2_min:.1}-{avx2_max:.1})  speedup {:.3}x",
+                    avx2_med / vnni_med
                 );
             };
 
-            // Warm I-cache / branch predictors before the timed loops.
-            let _ = vnni1(&rows[0], &x1);
-            let _ = avx21(&rows[0], &x1);
-            // `STRATA_BENCH_AVX2_FIRST=1` times AVX2 before VNNI so repeated
-            // runs can alternate which kernel goes first.
-            if std::env::var("STRATA_BENCH_AVX2_FIRST").as_deref() == Ok("1") {
-                let avx2_d = time1(avx21);
-                let vnni_d = time1(vnni1);
-                report("dot ", vnni_d, avx2_d, 1);
-                let avx2_d4 = time4(avx24);
-                let vnni_d4 = time4(vnni4);
-                report("dot4", vnni_d4, avx2_d4, 4);
-            } else {
-                report("dot ", time1(vnni1), time1(avx21), 1);
-                report("dot4", time4(vnni4), time4(avx24), 4);
+            let act_bytes = (nb * std::mem::size_of::<Q8K>()) as f64;
+            let bytes_1 = rb as f64 + act_bytes;
+            let bytes_4act = rb as f64 + 4.0 * act_bytes;
+            let bytes_4row = rb as f64 + act_bytes / 4.0;
+
+            for &nthreads in &threads {
+                // Warm-up sweep of the full cold buffer for every kernel pair.
+                let _ = time_1row(nthreads, vnni1, 0);
+                let _ = time_1row(nthreads, avx21, rows / 3);
+                let _ = time_multirow_vnni(nthreads, rows / 5);
+                let _ = time_multirow_avx2(nthreads, rows / 7);
+                let _ = time_4act(nthreads, vnni4, rows / 11);
+                let _ = time_4act(nthreads, avx24, rows / 13);
+
+                let mut vnni_1 = Vec::with_capacity(REPS);
+                let mut avx2_1 = Vec::with_capacity(REPS);
+                let mut vnni_mr = Vec::with_capacity(REPS);
+                let mut avx2_mr = Vec::with_capacity(REPS);
+                let mut vnni_4 = Vec::with_capacity(REPS);
+                let mut avx2_4 = Vec::with_capacity(REPS);
+                for rep in 0..REPS {
+                    let start = (rep * (rows / REPS + 17)) % rows;
+                    if rep % 2 == 0 {
+                        vnni_1.push(time_1row(nthreads, vnni1, start));
+                        avx2_1.push(time_1row(nthreads, avx21, start + 1));
+                        vnni_mr.push(time_multirow_vnni(nthreads, start + 2));
+                        avx2_mr.push(time_multirow_avx2(nthreads, start + 3));
+                        vnni_4.push(time_4act(nthreads, vnni4, start + 4));
+                        avx2_4.push(time_4act(nthreads, avx24, start + 5));
+                    } else {
+                        avx2_1.push(time_1row(nthreads, avx21, start));
+                        vnni_1.push(time_1row(nthreads, vnni1, start + 1));
+                        avx2_mr.push(time_multirow_avx2(nthreads, start + 2));
+                        vnni_mr.push(time_multirow_vnni(nthreads, start + 3));
+                        avx2_4.push(time_4act(nthreads, avx24, start + 4));
+                        vnni_4.push(time_4act(nthreads, vnni4, start + 5));
+                    }
+                }
+                report("dot     ", nthreads, vnni_1, avx2_1, bytes_1);
+                report("dot4rows", nthreads, vnni_mr, avx2_mr, bytes_4row);
+                report("dot4    ", nthreads, vnni_4, avx2_4, bytes_4act);
             }
         }
     }
