@@ -64,6 +64,52 @@ pub(super) fn cpu_flash_attn_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("STRATA_CPU_FLASH_ATTN").as_deref() == Ok("1"))
 }
 
+/// Resolved SIMD capabilities for one `try_attention` invocation.
+///
+/// Resolved once per call before processing heads or KV tiles so hot loops perform zero
+/// environment lookups and zero repeated feature checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimdCaps {
+    #[cfg(target_arch = "x86_64")]
+    avx: bool,
+    #[cfg(target_arch = "x86_64")]
+    avx2_fma: bool,
+    #[cfg(target_arch = "x86_64")]
+    avx_f16c: bool,
+}
+
+impl SimdCaps {
+    const SCALAR: Self = Self {
+        #[cfg(target_arch = "x86_64")]
+        avx: false,
+        #[cfg(target_arch = "x86_64")]
+        avx2_fma: false,
+        #[cfg(target_arch = "x86_64")]
+        avx_f16c: false,
+    };
+
+    #[inline]
+    fn detect() -> Self {
+        if std::env::var_os("STRATA_SCALAR").is_some() {
+            return Self::SCALAR;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx = std::is_x86_feature_detected!("avx");
+            Self {
+                avx,
+                avx2_fma: std::is_x86_feature_detected!("avx2")
+                    && std::is_x86_feature_detected!("fma"),
+                avx_f16c: avx && std::is_x86_feature_detected!("f16c"),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::SCALAR
+        }
+    }
+}
+
 /// Call/worker-scoped scratch buffers reused across sub-groups and tiles within one
 /// `try_attention` call and dropped immediately on return (no persistent TLS retention
 /// and no reentrant `RefCell` borrow hazard).
@@ -97,8 +143,42 @@ pub(super) fn try_attention(
     has_sinks: bool,
     reduction: ReductionPolicy,
 ) -> bool {
+    if !cpu_flash_attn_enabled() {
+        return false;
+    }
+    try_attention_with_caps(
+        q,
+        out,
+        kc,
+        vc,
+        n_head,
+        n_head_kv,
+        head_dim,
+        scale,
+        cells,
+        has_sinks,
+        reduction,
+        SimdCaps::detect(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_attention_with_caps(
+    q: &[f32],
+    out: &mut [f32],
+    kc: &KvBuf,
+    vc: &KvBuf,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    scale: f32,
+    cells: &[usize],
+    has_sinks: bool,
+    reduction: ReductionPolicy,
+    caps: SimdCaps,
+) -> bool {
     // Perform every eligibility and bounds check before mutating `out`.
-    if !cpu_flash_attn_enabled() || has_sinks {
+    if has_sinks {
         return false;
     }
     if head_dim == 0 || n_head == 0 || n_head_kv == 0 || n_head % n_head_kv != 0 {
@@ -157,6 +237,7 @@ pub(super) fn try_attention(
                         scale,
                         cells,
                         precision,
+                        caps,
                         &mut scratch.packed4,
                         &mut scratch.tile_k,
                         &mut scratch.row_v,
@@ -178,6 +259,7 @@ pub(super) fn try_attention(
                     scale,
                     cells,
                     precision,
+                    caps,
                     &mut scratch.packed4,
                     &mut scratch.tile_k,
                     &mut scratch.row_v,
@@ -196,7 +278,7 @@ pub(super) fn try_attention(
                     let q_kv = &q[kv_head * kv_group_elems..(kv_head + 1) * kv_group_elems];
                     run_kv_head_general(
                         q_kv, out_kv, kc, vc, kv_head, n_head_kv, head_dim, gqa, scale, cells,
-                        precision, scratch,
+                        precision, caps, scratch,
                     );
                 });
         } else {
@@ -205,7 +287,7 @@ pub(super) fn try_attention(
                 let q_kv = &q[kv_head * kv_group_elems..(kv_head + 1) * kv_group_elems];
                 run_kv_head_general(
                     q_kv, out_kv, kc, vc, kv_head, n_head_kv, head_dim, gqa, scale, cells,
-                    precision, &mut scratch,
+                    precision, caps, &mut scratch,
                 );
             }
         }
@@ -227,6 +309,7 @@ fn run_kv_head_general(
     scale: f32,
     cells: &[usize],
     precision: ReductionPrecision,
+    caps: SimdCaps,
     scratch: &mut FlashScratch,
 ) {
     let mut head = 0;
@@ -244,6 +327,7 @@ fn run_kv_head_general(
             scale,
             cells,
             precision,
+            caps,
             &mut scratch.packed4,
             &mut scratch.tile_k,
             &mut scratch.row_v,
@@ -266,6 +350,7 @@ fn run_kv_head_general(
                 scale,
                 cells,
                 precision,
+                caps,
                 &mut scratch.packed3,
                 &mut scratch.tile_k,
                 &mut scratch.row_v,
@@ -281,6 +366,7 @@ fn run_kv_head_general(
                 scale,
                 cells,
                 precision,
+                caps,
                 &mut scratch.packed2,
                 &mut scratch.tile_k,
                 &mut scratch.row_v,
@@ -296,6 +382,7 @@ fn run_kv_head_general(
                 scale,
                 cells,
                 precision,
+                caps,
                 &mut scratch.packed1,
                 &mut scratch.tile_k,
                 &mut scratch.row_v,
@@ -318,6 +405,7 @@ fn flash_group<const H: usize>(
     scale: f32,
     cells: &[usize],
     precision: ReductionPrecision,
+    caps: SimdCaps,
     packed_q: &mut Vec<[f32; H]>,
     tile_k: &mut Vec<f32>,
     row_v: &mut Vec<f32>,
@@ -361,7 +449,11 @@ fn flash_group<const H: usize>(
                 }
                 for (j, &cell) in tile_cells.iter().enumerate() {
                     let off = (cell * n_head_kv + kv_head) * hd;
-                    f16_slice_to_f32(&keys[off..off + hd], &mut tile_k[j * hd..(j + 1) * hd]);
+                    f16_slice_to_f32(
+                        &keys[off..off + hd],
+                        &mut tile_k[j * hd..(j + 1) * hd],
+                        caps,
+                    );
                 }
                 let tk = &tile_k[..needed];
                 ops::packed_dots::<H>(
@@ -395,7 +487,7 @@ fn flash_group<const H: usize>(
                 0.0f32
             } else if new_max > old_max {
                 let a = (old_max - new_max).exp();
-                scale_f32_slice(&mut out[h * hd..(h + 1) * hd], a);
+                scale_f32_slice(&mut out[h * hd..(h + 1) * hd], a, caps);
                 a
             } else {
                 1.0f32
@@ -435,7 +527,7 @@ fn flash_group<const H: usize>(
                     let off = (cell * n_head_kv + kv_head) * hd;
                     let v_row = &values[off..off + hd];
                     let weights = std::array::from_fn(|h| tile_scores[h][j]);
-                    axpy_heads::<H>(out, hd, v_row, weights);
+                    axpy_heads::<H>(out, hd, v_row, weights, caps);
                 }
             }
             KvBuf::F16(values) => {
@@ -445,9 +537,9 @@ fn flash_group<const H: usize>(
                 let v_buf = &mut row_v[..hd];
                 for (j, &cell) in tile_cells.iter().enumerate() {
                     let off = (cell * n_head_kv + kv_head) * hd;
-                    f16_slice_to_f32(&values[off..off + hd], v_buf);
+                    f16_slice_to_f32(&values[off..off + hd], v_buf, caps);
                     let weights = std::array::from_fn(|h| tile_scores[h][j]);
-                    axpy_heads::<H>(out, hd, v_buf, weights);
+                    axpy_heads::<H>(out, hd, v_buf, weights, caps);
                 }
             }
         }
@@ -465,58 +557,23 @@ fn flash_group<const H: usize>(
                 if s == 0.0 { 0.0 } else { 1.0f32 / s }
             }
         };
-        scale_f32_slice(&mut out[h * hd..(h + 1) * hd], inv);
+        scale_f32_slice(&mut out[h * hd..(h + 1) * hd], inv, caps);
     }
 }
 
-/// Respect the repository-wide `STRATA_SCALAR` override so SIMD helpers can be forced off.
-#[cfg(target_arch = "x86_64")]
+/// Widen a slice of `f16` values into `dst`, using AVX+F16C when enabled by `caps`,
+/// with a portable scalar fallback.
 #[inline]
-fn simd_allowed() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    *ALLOWED.get_or_init(|| std::env::var_os("STRATA_SCALAR").is_none())
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx() -> bool {
-    static HAS: OnceLock<bool> = OnceLock::new();
-    *HAS.get_or_init(|| simd_allowed() && std::is_x86_feature_detected!("avx"))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx2_fma() -> bool {
-    static HAS: OnceLock<bool> = OnceLock::new();
-    *HAS.get_or_init(|| {
-        simd_allowed()
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-    })
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx_f16c() -> bool {
-    static HAS: OnceLock<bool> = OnceLock::new();
-    *HAS.get_or_init(|| {
-        simd_allowed()
-            && std::is_x86_feature_detected!("avx")
-            && std::is_x86_feature_detected!("f16c")
-    })
-}
-
-/// Widen a slice of `f16` values into `dst`, using runtime-detected AVX+F16C on `x86_64`
-/// (unless `STRATA_SCALAR` is set) with a portable scalar fallback.
-#[inline]
-fn f16_slice_to_f32(src: &[f16], dst: &mut [f32]) {
+fn f16_slice_to_f32(src: &[f16], dst: &mut [f32], caps: SimdCaps) {
     debug_assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
-    if has_avx_f16c() {
-        // Safety: runtime check verified AVX and F16C support, and lengths match.
+    if caps.avx_f16c {
+        // Safety: `caps.avx_f16c` was verified via `is_x86_feature_detected!` in `SimdCaps::detect`.
         unsafe { f16_slice_to_f32_f16c(src, dst) };
         return;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = caps;
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = s.to_f32();
     }
@@ -544,16 +601,18 @@ unsafe fn f16_slice_to_f32_f16c(src: &[f16], dst: &mut [f32]) {
     }
 }
 
-/// Multiply every element in `dst` by `factor`, using runtime-detected AVX on `x86_64`
-/// (unless `STRATA_SCALAR` is set) with a portable scalar fallback.
+/// Multiply every element in `dst` by `factor`, using AVX when enabled by `caps`,
+/// with a portable scalar fallback.
 #[inline]
-fn scale_f32_slice(dst: &mut [f32], factor: f32) {
+fn scale_f32_slice(dst: &mut [f32], factor: f32, caps: SimdCaps) {
     #[cfg(target_arch = "x86_64")]
-    if has_avx() {
-        // Safety: runtime check verified AVX support.
+    if caps.avx {
+        // Safety: `caps.avx` was verified via `is_x86_feature_detected!` in `SimdCaps::detect`.
         unsafe { scale_f32_slice_avx(dst, factor) };
         return;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = caps;
     for x in dst.iter_mut() {
         *x *= factor;
     }
@@ -582,17 +641,25 @@ unsafe fn scale_f32_slice_avx(dst: &mut [f32], factor: f32) {
 }
 
 /// Accumulate `out[h * hd + d] += weights[h] * v[d]` for `h in 0..H`, reusing `v` across all
-/// `H` heads. Uses runtime-detected AVX2+FMA on `x86_64` (unless `STRATA_SCALAR` is set).
+/// `H` heads. Uses AVX2+FMA when enabled by `caps`, with a portable scalar fallback.
 #[inline]
-fn axpy_heads<const H: usize>(out: &mut [f32], hd: usize, v: &[f32], weights: [f32; H]) {
+fn axpy_heads<const H: usize>(
+    out: &mut [f32],
+    hd: usize,
+    v: &[f32],
+    weights: [f32; H],
+    caps: SimdCaps,
+) {
     debug_assert_eq!(out.len(), H * hd);
     debug_assert_eq!(v.len(), hd);
     #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() {
-        // Safety: runtime check verified AVX2+FMA support and slice bounds match H * hd / hd.
+    if caps.avx2_fma {
+        // Safety: `caps.avx2_fma` was verified via `is_x86_feature_detected!` and bounds match.
         unsafe { axpy_heads_avx2_fma::<H>(out, hd, v, weights) };
         return;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = caps;
     for (h, row) in out.chunks_exact_mut(hd).take(H).enumerate() {
         let w = weights[h];
         for (o, &vv) in row.iter_mut().zip(v) {
@@ -639,5 +706,349 @@ unsafe fn axpy_heads_avx2_fma<const H: usize>(
             out[h * hd + i] += weights[h] * vv;
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CpuKvPrecision;
+
+    /// Reference two-pass CPU attention matching `Model::attn_mix`'s standard scalar path.
+    fn two_pass_attention(
+        q: &[f32],
+        kc: &KvBuf,
+        vc: &KvBuf,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        scale: f32,
+        cells: &[usize],
+        reduction: ReductionPolicy,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; n_head * hd];
+        let mut sc = vec![0.0f32; cells.len()];
+        let gqa = n_head / n_head_kv;
+        for i in 0..n_head {
+            let g = i / gqa;
+            let qh = &q[i * hd..(i + 1) * hd];
+            for (&t, score) in cells.iter().zip(sc.iter_mut()) {
+                *score = kc.dot_slice((t * n_head_kv + g) * hd, qh) * scale;
+            }
+            ops::reductions::softmax_sink_with(&mut sc, None, reduction.attn_softmax);
+            let oh = &mut out[i * hd..(i + 1) * hd];
+            for (&t, p) in cells.iter().zip(&sc) {
+                vc.axpy_slice((t * n_head_kv + g) * hd, *p, oh);
+            }
+        }
+        out
+    }
+
+    fn make_vec(len: usize, seed: u32, amp: f32) -> Vec<f32> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                (((s >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0) * amp
+            })
+            .collect()
+    }
+
+    fn make_kv(prec: CpuKvPrecision, rows: usize, n_head_kv: usize, hd: usize, seed: u32) -> KvBuf {
+        let mut buf = KvBuf::new(prec);
+        let data = make_vec(rows * n_head_kv * hd, seed, 1.5);
+        buf.push_f32(&data);
+        buf
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn matches_two_pass_across_kv_formats_reductions_gqa_and_partial_tiles() {
+        let shapes = [
+            // (n_head, n_head_kv, head_dim) — covers MHA, non-%4 GQA, %4 GQA, and non-%8 head_dim tail.
+            (2usize, 2usize, 12usize),
+            (3, 1, 16),
+            (6, 2, 32),
+            (8, 2, 64),
+            (16, 2, 128),
+        ];
+        let tile_lengths = [1usize, 17, 63, 64, 65, 130];
+
+        for &(nh, nkv, hd) in &shapes {
+            let max_rows = 140;
+            let q = make_vec(nh * hd, 0x101 + nh as u32, 1.25);
+            let scale = 1.0 / (hd as f32).sqrt();
+
+            for (kp, vp) in [
+                (CpuKvPrecision::F32, CpuKvPrecision::F32),
+                (CpuKvPrecision::F16, CpuKvPrecision::F16),
+                (CpuKvPrecision::F32, CpuKvPrecision::F16),
+                (CpuKvPrecision::F16, CpuKvPrecision::F32),
+            ] {
+                let kc = make_kv(kp, max_rows, nkv, hd, 0x202 + kp as u32);
+                let vc = make_kv(vp, max_rows, nkv, hd, 0x303 + vp as u32);
+
+                for policy in [ReductionPolicy::FP32, ReductionPolicy::FP64_ACCUM] {
+                    for &len in &tile_lengths {
+                        let cells: Vec<usize> = (0..len).collect();
+                        let expected = two_pass_attention(&q, &kc, &vc, nh, nkv, hd, scale, &cells, policy);
+
+                        for caps in [SimdCaps::SCALAR, SimdCaps::detect()] {
+                            let mut got = vec![-999.0f32; nh * hd];
+                            let ok = try_attention_with_caps(
+                                &q, &mut got, &kc, &vc, nh, nkv, hd, scale, &cells, false, policy,
+                                caps,
+                            );
+                            assert!(ok);
+                            let diff = max_abs_diff(&got, &expected);
+                            assert!(
+                                diff < 1e-5,
+                                "mismatch nh={nh} nkv={nkv} hd={hd} len={len} kp={kp:?} vp={vp:?} policy={policy:?} caps={caps:?}: max_diff={diff}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f32_kv_is_not_downcast_to_f16() {
+        // Values that exceed F16 precision (distinguishable at ~1e-6) and F16 max (65504)
+        // must remain accurate under KvBuf::F32.
+        let (nh, nkv, hd) = (4, 1, 16);
+        let q = vec![1.0f32; nh * hd];
+        let mut kc = KvBuf::new(CpuKvPrecision::F32);
+        let mut vc = KvBuf::new(CpuKvPrecision::F32);
+        // Two rows: one with V = 100_000.0 (would overflow to inf in F16!), one with V = 100_000.5.
+        kc.push_f32(&vec![0.0f32; hd]);
+        kc.push_f32(&vec![0.0f32; hd]);
+        vc.push_f32(&vec![100_000.0f32; hd]);
+        vc.push_f32(&vec![100_000.5f32; hd]);
+
+        let cells = [0usize, 1usize];
+        let mut out = vec![0.0f32; nh * hd];
+        let ok = try_attention_with_caps(
+            &q,
+            &mut out,
+            &kc,
+            &vc,
+            nh,
+            nkv,
+            hd,
+            1.0 / (hd as f32).sqrt(),
+            &cells,
+            false,
+            ReductionPolicy::FP64_ACCUM,
+            SimdCaps::detect(),
+        );
+        assert!(ok);
+        for &v in &out {
+            assert!(v.is_finite(), "F32 V must not overflow via F16 cast: got {v}");
+            assert!((v - 100_000.25).abs() < 1e-3, "expected 100000.25, got {v}");
+        }
+    }
+
+    #[test]
+    fn handles_sparse_non_contiguous_and_wrapped_ring_offsets() {
+        let (nh, nkv, hd, physical_cap) = (8, 2, 32, 96);
+        let q = make_vec(nh * hd, 0x555, 1.0);
+        let kc = make_kv(CpuKvPrecision::F32, physical_cap, nkv, hd, 0x666);
+        let vc = make_kv(CpuKvPrecision::F16, physical_cap, nkv, hd, 0x777);
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        // Wrapped ring order (e.g. physical slots 70..96 followed by 0..45) plus sparse duplicates.
+        let mut cells: Vec<usize> = (70..physical_cap).chain(0..45).collect();
+        cells.push(13);
+        cells.push(95);
+        assert!(cells.len() > TILE_KV);
+
+        for policy in [ReductionPolicy::FP32, ReductionPolicy::FP64_ACCUM] {
+            let expected = two_pass_attention(&q, &kc, &vc, nh, nkv, hd, scale, &cells, policy);
+            let mut got = vec![0.0f32; nh * hd];
+            assert!(try_attention_with_caps(
+                &q,
+                &mut got,
+                &kc,
+                &vc,
+                nh,
+                nkv,
+                hd,
+                scale,
+                &cells,
+                false,
+                policy,
+                SimdCaps::detect(),
+            ));
+            let diff = max_abs_diff(&got, &expected);
+            assert!(diff < 1e-5, "wrapped/sparse cells max_diff={diff}");
+        }
+    }
+
+    #[test]
+    fn handles_empty_visibility_all_neg_inf_and_nan_propagation() {
+        let (nh, nkv, hd) = (4, 1, 16);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let kc = make_kv(CpuKvPrecision::F32, 4, nkv, hd, 0x11);
+        let vc = make_kv(CpuKvPrecision::F32, 4, nkv, hd, 0x22);
+        let q = make_vec(nh * hd, 0x33, 1.0);
+
+        // Empty cells -> zero output, returns true.
+        let mut out = vec![42.0f32; nh * hd];
+        assert!(try_attention_with_caps(
+            &q,
+            &mut out,
+            &kc,
+            &vc,
+            nh,
+            nkv,
+            hd,
+            scale,
+            &[],
+            false,
+            ReductionPolicy::FP64_ACCUM,
+            SimdCaps::detect(),
+        ));
+        assert!(out.iter().all(|&x| x == 0.0));
+
+        // All-`-inf` scores -> zero output without NaN (matching `softmax_fp64_inner`).
+        let mut kc_ninf = KvBuf::new(CpuKvPrecision::F32);
+        kc_ninf.push_f32(&vec![f32::NEG_INFINITY; 2 * hd]);
+        let q_pos = vec![1.0f32; nh * hd];
+        let mut out_ninf = vec![7.0f32; nh * hd];
+        assert!(try_attention_with_caps(
+            &q_pos,
+            &mut out_ninf,
+            &kc_ninf,
+            &vc,
+            nh,
+            nkv,
+            hd,
+            scale,
+            &[0, 1],
+            false,
+            ReductionPolicy::FP64_ACCUM,
+            SimdCaps::detect(),
+        ));
+        assert!(out_ninf.iter().all(|&x| x == 0.0));
+
+        // NaN in query propagates NaN (never silently zeroed).
+        let mut q_nan = q.clone();
+        q_nan[0] = f32::NAN;
+        let mut out_nan = vec![0.0f32; nh * hd];
+        assert!(try_attention_with_caps(
+            &q_nan,
+            &mut out_nan,
+            &kc,
+            &vc,
+            nh,
+            nkv,
+            hd,
+            scale,
+            &[0, 1],
+            false,
+            ReductionPolicy::FP64_ACCUM,
+            SimdCaps::detect(),
+        ));
+        assert!(out_nan[..hd].iter().all(|x| x.is_nan()));
+        assert!(out_nan[hd..].iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn unsupported_cases_fall_back_without_mutating_output() {
+        let (nh, nkv, hd) = (4, 1, 16);
+        let q = make_vec(nh * hd, 0x99, 1.0);
+        let kc = make_kv(CpuKvPrecision::F32, 4, nkv, hd, 0xaa);
+        let vc = make_kv(CpuKvPrecision::F32, 4, nkv, hd, 0xbb);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let sentinel = vec![123.5f32; nh * hd];
+
+        // 1. Attention sinks unsupported.
+        let mut out = sentinel.clone();
+        assert!(!try_attention_with_caps(
+            &q, &mut out, &kc, &vc, nh, nkv, hd, scale, &[0, 1], true, ReductionPolicy::FP32,
+            SimdCaps::detect(),
+        ));
+        assert_eq!(out, sentinel);
+
+        // 2. Non-finite scale.
+        for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut out = sentinel.clone();
+            assert!(!try_attention_with_caps(
+                &q, &mut out, &kc, &vc, nh, nkv, hd, bad_scale, &[0, 1], false,
+                ReductionPolicy::FP32, SimdCaps::detect(),
+            ));
+            assert_eq!(out, sentinel);
+        }
+
+        // 3. Out-of-bounds physical cell index.
+        let mut out = sentinel.clone();
+        assert!(!try_attention_with_caps(
+            &q, &mut out, &kc, &vc, nh, nkv, hd, scale, &[0, 4], false, ReductionPolicy::FP32,
+            SimdCaps::detect(),
+        ));
+        assert_eq!(out, sentinel);
+
+        // 4. Invalid geometry (nh % nkv != 0, hd == 0).
+        let mut out = sentinel.clone();
+        assert!(!try_attention_with_caps(
+            &q, &mut out, &kc, &vc, 5, 2, hd, scale, &[0], false, ReductionPolicy::FP32,
+            SimdCaps::detect(),
+        ));
+        assert_eq!(out, sentinel);
+
+        let mut out = sentinel.clone();
+        assert!(!try_attention_with_caps(
+            &q, &mut out, &kc, &vc, nh, nkv, 0, scale, &[0], false, ReductionPolicy::FP32,
+            SimdCaps::detect(),
+        ));
+        assert_eq!(out, sentinel);
+    }
+
+    #[test]
+    fn fp64_accum_policy_tracks_fp64_two_pass_on_peaked_and_long_tiles() {
+        // Exercise multiple tile max updates (rising scores across >2 tiles) and verify
+        // both Fp64Accum and Fp32 policies match their two-pass references tightly.
+        let (nh, nkv, hd, len) = (8, 1, 64, 200);
+        let q = make_vec(nh * hd, 0x1234, 1.0);
+        let mut kc = KvBuf::new(CpuKvPrecision::F32);
+        let mut vc = KvBuf::new(CpuKvPrecision::F32);
+        for t in 0..len {
+            // Monotonically increasing amplitude forces repeated running-max rescalings.
+            let k_row = make_vec(hd, 0x2000 + t as u32, 0.2 + 0.02 * t as f32);
+            let v_row = make_vec(hd, 0x4000 + t as u32, 1.0);
+            kc.push_f32(&k_row);
+            vc.push_f32(&v_row);
+        }
+        let cells: Vec<usize> = (0..len).collect();
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for policy in [ReductionPolicy::FP32, ReductionPolicy::FP64_ACCUM] {
+            let expected = two_pass_attention(&q, &kc, &vc, nh, nkv, hd, scale, &cells, policy);
+            let mut got = vec![0.0f32; nh * hd];
+            assert!(try_attention_with_caps(
+                &q,
+                &mut got,
+                &kc,
+                &vc,
+                nh,
+                nkv,
+                hd,
+                scale,
+                &cells,
+                false,
+                policy,
+                SimdCaps::detect(),
+            ));
+            let diff = max_abs_diff(&got, &expected);
+            assert!(diff < 1e-5, "rising-max multi-tile policy={policy:?} max_diff={diff}");
+        }
     }
 }
