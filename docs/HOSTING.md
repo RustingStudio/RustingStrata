@@ -315,9 +315,15 @@ docker run --rm --gpus all -v /srv/models:/models -v /srv/strata-cache:/cache ru
 |---|---|
 | `200 {"status": "ok", "waiting": N, "slots": S}` | a model is loaded |
 | `200 {"status": "ok", "unloaded": true, "waiting": N}` | `--auto-unload` freed the model; the next chat request loads it |
+| `503 {"status": "degraded", "last_error": "out of memory"}` | a load or generation ran out of memory |
 | `503 {"status": "loading"}` | a model loads, also after `--auto-unload` |
 | `503 {"status": "no model"}` | no model is loaded |
 | `503` with an `error` body, no `status` | `--max-waiting` connections are open, or the server stops |
+
+A successful generation or reload clears the memory error. A failed warmup stops the load.
+For a loaded model, `notes` on both `/health` and `/api/stats` lists flag warnings, including when parallel slots
+disable MTP. In `/api/stats`, expert counters belong to the loaded model. Request and token totals, including
+`cached_tokens`, span model reloads.
 
 `waiting` counts the requests being read, generated or queued besides this one. `slots` is the `--parallel` value. A
 load balancer can send the next request to the server with the lowest `waiting / slots`.

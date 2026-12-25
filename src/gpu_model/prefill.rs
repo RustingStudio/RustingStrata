@@ -601,7 +601,15 @@ impl GpuModel<'_> {
         }
         let from = reused.max(sys);
         if keep > from {
-            self.prefill_with(&tokens[from..keep], between)?;
+            // Save at existing chunk boundaries, without copying the growing KV cache.
+            let mut last = from;
+            self.prefill_with(&tokens[from..keep], &mut |g| {
+                if g.pos >= last + 4096 && g.pos < keep {
+                    g.save_branch(&tokens[..g.pos])?;
+                    last = g.pos;
+                }
+                between(g)
+            })?;
             self.save_state()?;
             (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), self.owner, self.cvec_enabled());
             if let Err(e) = self.sync_saved_to_prompt_cache() {
@@ -640,7 +648,13 @@ impl GpuModel<'_> {
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
-        let reused = if let Some((i, n)) = best {
+        let floor = best.map_or(if extends { hit } else { stashed }, |(_, n)| n);
+        let branch = self.branches.iter().rposition(|b| b.ids.len() > floor && b.owner == own && b.cvec == cv
+            && self.saved_owner == own && self.saved_cvec == cv && self.saved_ids.starts_with(&b.ids)
+            && tokens[..keep].starts_with(&b.ids));
+        let reused = if let Some(i) = branch {
+            self.rewind_branch(i)?
+        } else if let Some((i, n)) = best {
             let copy = self.parked[i].sys.then(|| self.parked[i].clone());
             self.unpark(i)?;
             if let Some(c) = copy { self.insert_parked(c); }
@@ -662,6 +676,7 @@ impl GpuModel<'_> {
             self.reset()?;
             0
         };
+        self.branches.retain(|b| b.ids.len() <= reused && b.owner == own && b.cvec == cv);
         self.reply_kept = false;
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
@@ -2065,6 +2080,41 @@ mod tests {
         assert_eq!(dec.len(), 2);
         assert_eq!(*gm.slot_pos(1), p1.len() + 1);
         assert_eq!(*gm.slot_pos(2), p2.len() + 1);
+    }
+
+    #[test]
+    fn interrupted_prefill_reuses_completed_checkpoint() {
+        let path = write_tiny_mtp_gguf("interrupted_prefix", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 4200, 512, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        let tokens = vec![1; 4100];
+        let result = gm.prefill_cached_with(&tokens, 0, 4099, &mut |g| {
+            anyhow::ensure!(g.pos < 4096, "interrupt");
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "interrupt");
+        assert_eq!(gm.prefill_cached(&tokens, 0, 4099).unwrap().1, 4096);
+    }
+
+    #[test]
+    fn live_prefix_survives_diverging_tails() {
+        let path = write_tiny_mtp_gguf("live_prefix", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.prefill(&[1, 2, 3]).unwrap();
+        gm.save_branch(&[1, 2, 3]).unwrap();
+        for tail in [4, 5, 6] {
+            assert_eq!(gm.prefill_cached(&[1, 2, 3, tail, 7], 0, 4).unwrap().1, 3);
+        }
+        gm.owner += 1;
+        assert_eq!(gm.prefill_cached(&[1, 2, 3, 5, 7], 0, 4).unwrap().1, 0);
+        assert!(gm.branches.is_empty());
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {

@@ -308,6 +308,11 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 
 ### Sampling
 
+At `temperature=0` the sampler picks the highest logit and ignores `seed`. A positive phase-specific temperature
+can still enable sampling in that phase. Greedy output is best effort. Adaptive expert placement, batch size and
+floating-point rounding can change close decisions. For repeatability on Qwen4, keep the same backend, weights
+and prompt, use `--fixed-experts --llama-numerics --parallel 1 --mtp 0` and compare from the same cache state.
+
 The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `top_k`, `top_p`, `min_p`, `temp`,
 `penalty_repeat`, `penalty_last_n`); a flag given on the command line overrides its key, and a request field
 overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp` and no `--temp` is given (with
@@ -531,6 +536,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | Route | What it does |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions, streamed or not. |
+| `GET /v1/models/{id}` | One model visible to this key, or 404. |
 | `GET /v1/models` | The loaded model first, then every other model the chat page offers. |
 | `POST /v1/messages` | Anthropic Messages API: text, `tool_use` and `tool_result` blocks, the key in `x-api-key`. |
 | `POST /v1/messages/count_tokens` | Token count of a Messages request. |
@@ -639,6 +645,9 @@ in [MODELS.md](MODELS.md).
 When a request repeats the previous request's messages and adds new ones, only the new part is prefilled. The reply
 reports it as `usage.prompt_tokens_details.cached_tokens`.
 
+- For edits to long text prompts, the single-slot GPU engine keeps up to eight checkpoints within `--cache-ram`.
+  It saves at chunk boundaries roughly every 4096 tokens and reuses the longest matching checkpoint still available.
+  These checkpoints depend on live KV rows. They skip sliding windows, RPC and pipelined prefill.
 - Qwen3.6's template drops the think block of earlier replies, which forces a full prefill on each new user message.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory

@@ -882,6 +882,8 @@ pub struct GpuModel<'a> {
     sys: Option<Stash>,
     /// Saved states that a request with another history replaced, most recent first (`park`).
     parked: Vec<Parked>,
+    // Only the recurrent state. KV rows belong to the live text prefix.
+    branches: Vec<Parked>,
     /// Whose request `prefill_cached` serves (an API key's number): it reuses only states of the same owner, so one
     /// key cannot learn from the cached-token count or the response time what another key sent.
     pub owner: u64,
@@ -1947,7 +1949,7 @@ impl<'a> GpuModel<'a> {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
                     let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
-                    free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
+                    free1.min(gpu.mem_info()?.0).saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
                 }
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
@@ -2036,7 +2038,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], branches: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2044,6 +2046,7 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.branches.clear();
         crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
         self.saved_ids.clear();
         self.reply_base.clear();
@@ -2174,6 +2177,7 @@ impl<'a> GpuModel<'a> {
 
     fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        self.branches.clear();
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
         // aside until the next text prompt (`drafts_back`).
@@ -2740,6 +2744,25 @@ impl<'a> GpuModel<'a> {
     /// Layers per part: the split of the layers over the devices.
     pub fn part_layers(&self) -> Vec<usize> { self.parts().map(|p| p.layers.len()).collect() }
     pub fn parts(&self) -> impl Iterator<Item = &GpuModel<'a>> { std::iter::successors(Some(self), |p| p.next.as_deref()) }
+
+    /// Only during load. A failed resize invalidates the cache, so the caller must drop the model.
+    pub fn shrink_for_warmup(&mut self) -> anyhow::Result<bool> {
+        let mut changed = false;
+        let mut part = Some(self);
+        while let Some(g) = part {
+            if g.pf_arena.is_none() && let Some(cache) = g.cache.as_mut() {
+                let before = cache.slot_bytes_total();
+                let target = before.saturating_sub((before / 8).max(128 << 20));
+                if before > 0 && cache.resize(g.m, &*g.gpu, target)? {
+                    g.gpu.graph_clear()?;
+                    g.gpu.sync_freed()?;
+                    changed |= cache.slot_bytes_total() < before;
+                }
+            }
+            part = g.next.as_deref_mut();
+        }
+        Ok(changed)
+    }
 
     /// `POST /v1/vram`: resize each part's expert cache so that `reserve` bytes of its device stay free, counting
     /// every program's use (`None`: the `--vram-margin` the part loaded with), between one slot a pool and the size
@@ -3466,6 +3489,54 @@ impl<'a> GpuModel<'a> {
         Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false, cvec: self.saved_cvec }))
     }
 
+    fn trim_branches(&mut self) {
+        let room = self.cache_ram.saturating_sub(self.parked.iter().map(Parked::bytes).sum());
+        let mut bytes = self.branches.iter().map(|p| p.bytes() + p.ids.len() * 4).sum::<usize>();
+        while self.branches.len() > 8 || bytes > room {
+            // Preserve coverage of early and late edits even on very long prompts.
+            let i = (0..self.branches.len().saturating_sub(1)).min_by_key(|&i| {
+                let left = if i == 0 { 0 } else { self.branches[i - 1].ids.len() };
+                self.branches[i + 1].ids.len() - left
+            }).unwrap_or(0);
+            let p = self.branches.remove(i);
+            bytes -= p.bytes() + p.ids.len() * 4;
+        }
+    }
+
+    fn save_branch(&mut self, ids: &[u32]) -> anyhow::Result<()> {
+        if self.cache_ram == 0 || self.slots() != 1 || self.windowed(self.cur) || !self.rpc.is_empty() { return Ok(()); }
+        let bytes = ids.len() * 4 + self.parts().flat_map(|q| q.slot_lens()).sum::<usize>();
+        if bytes + self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { return Ok(()); }
+        self.save_state()?;
+        (self.saved_ids, self.saved_owner, self.saved_cvec) = (ids.to_vec(), self.owner, self.cvec_enabled());
+        let mut parts = vec![];
+        for q in self.parts() {
+            let slot = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+            parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv: vec![] });
+        }
+        self.branches.push(Parked { ids: ids.to_vec(), owner: self.owner, parts, sys: false, cvec: self.saved_cvec });
+        self.trim_branches();
+        Ok(())
+    }
+
+    fn rewind_branch(&mut self, i: usize) -> anyhow::Result<usize> {
+        self.branches.truncate(i + 1);
+        let b = self.branches.pop().unwrap();
+        let n = b.ids.len();
+        let mut part = Some(&mut *self);
+        for copy in &b.parts {
+            let q = part.take().context("missing checkpoint device")?;
+            q.saved_ids.clear();
+            for (buf, data) in q.slot().iter().zip(&copy.slot) { q.gpu.put(data, buf, 0)?; }
+            (q.saved_pos, q.saved_ple_prev, q.saved_owner, q.saved_cvec) = (n, copy.ple_prev, b.owner, b.cvec);
+            part = q.next.as_deref_mut();
+        }
+        self.restore_state()?;
+        self.saved_ids = b.ids.clone();
+        self.branches.push(b);
+        Ok(n)
+    }
+
     fn insert_parked(&mut self, mut pk: Parked) {
         // A system-prompt state stays when a longer conversation that starts with it is parked. Only a state of the
         // same shape is replaced or shadowed: a state parked with the draft head aside must not drop the one parked
@@ -3474,6 +3545,7 @@ impl<'a> GpuModel<'a> {
         self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner && old.cvec == pk.cvec
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
+        self.trim_branches();
         let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
         while total > self.cache_ram {
             match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
@@ -3794,6 +3866,7 @@ impl<'a> GpuModel<'a> {
 
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
+        self.branches.clear();
         let p = self.parked.remove(i);
         // As `cache_begin`: park the history before a kept reply, not the reply.
         if self.reply_on_stash() { self.unstash()?; }

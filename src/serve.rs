@@ -143,6 +143,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
         r.by_ref().take(len as u64).read_to_end(&mut body)?;
         if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
     }
+    if q.json && body.starts_with(b"\xef\xbb\xbf") { body.drain(..3); }
     q.body = body;
     Ok(q)
 }
@@ -252,11 +253,15 @@ pub fn too_long(prompt: usize, limit: usize) -> String {
 /// during the first request (GigaChat 4: 33 tok/s instead of ~400); this fills the VRAM expert cache and the page
 /// cache before a request waits on them.
 pub fn warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32])) -> anyhow::Result<()> {
+    try_warm_up(tok, |ids| { prefill(ids); Ok(()) })
+}
+
+pub fn try_warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32]) -> anyhow::Result<()>) -> anyhow::Result<()> {
     if std::env::var("STRATA_WARMUP").as_deref() == Ok("0") { return Ok(()); }
     let t = std::time::Instant::now();
     let text = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. ";
     let ids: Vec<u32> = tok.encode(&text.repeat(16))?.into_iter().take(512).collect();
-    prefill(&ids);
+    prefill(&ids)?;
     crate::say!("warm-up: {} tokens in {:.1} s", ids.len(), t.elapsed().as_secs_f32());
     Ok(())
 }
@@ -1113,6 +1118,8 @@ impl SlotSnapshot {
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
 #[derive(Clone, serde::Serialize)]
 pub struct Stats {
+    pub notes: Vec<String>,
+    pub last_error: Option<&'static str>,
     /// The loaded model's name, or the one loading.
     pub model: Option<String>,
     /// The file name of `model` without `.gguf`, which `--alias` hides.
@@ -1376,7 +1383,7 @@ mod usage_tests {
 impl Default for Stats {
     fn default() -> Self {
         Stats {
-            model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
+            notes: vec![], last_error: None, model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             slot_list: Vec::new(),
@@ -1433,6 +1440,7 @@ impl Stats {
     }
 
     pub fn record(&mut self, l: Last) {
+        if matches!(l.finish.as_str(), "stop" | "length" | "tool_calls" | "end_turn" | "max_tokens") { self.last_error = None; }
         self.requests += 1;
         self.prompt_tokens += l.prompt_tokens as u64;
         self.cached_tokens += l.cached_tokens as u64;
@@ -1984,6 +1992,19 @@ mod stats_tests {
         assert_eq!(v["live_prompt_read"], 0);
         assert_eq!(v["live_prefill_tok_s"], 0.0);
         assert_eq!(v["draft_kind"], "mtp");
+    }
+
+    #[test]
+    fn oom_clears_after_success_or_unload() {
+        use super::Last;
+        let mut s = Stats { last_error: Some("out of memory"), notes: vec!["no drafts".into()], ..Default::default() };
+        s.record(Last { finish: "error".into(), ..Default::default() });
+        assert!(s.last_error.is_some());
+        s.record(Last { finish: "stop".into(), ..Default::default() });
+        assert!(s.last_error.is_none());
+        s.last_error = Some("out of memory");
+        s.unload(None);
+        assert!(s.last_error.is_none() && s.notes.is_empty());
     }
 
     /// A model becoming "loading" shows as `state: "loading"`, and unloading it returns to idle.
