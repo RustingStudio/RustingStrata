@@ -1023,8 +1023,24 @@ impl Engine {
         Ok(())
     }
 
+    fn discovery_backend(&self) -> Option<&str> {
+        (self.gpu && !self.cpu_fallback).then(|| self.backend.as_deref().unwrap_or("cuda"))
+    }
+
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
-        let use_gpu = check_runner_admission(&m.cfg, self.gpu, self.cpu_fallback)?;
+        let use_gpu = check_runner_admission(&m.cfg, self.gpu, self.cpu_fallback, self.backend.as_deref())?;
+        if use_gpu && m.cfg.arch == rusting_strata::mellum::config::ARCH {
+            let (kk, kv_v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            rusting_strata::mellum::gpu::validate_engine_gpu(
+                self.device.len(),
+                self.parallel,
+                !self.rpc.is_empty(),
+                self.llama_numerics,
+                &kk,
+                &kv_v,
+                self.mtp() != 0 || self.aux_model_path().is_some() || self.ngram_config()?.is_enabled(),
+            )?;
+        }
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
@@ -3973,7 +3989,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
             let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|m| m.section.is_none()).map(|m| m.path.clone()).collect::<Vec<_>>()));
-            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone(), engine.gpu && !engine.cpu_fallback));
+            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone(), engine.discovery_backend().map(str::to_owned)));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
             // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
@@ -4180,7 +4196,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             // ponytail: the folders are read for every list; cache the names if a client polls hard.
                             if who.as_ref().is_some_and(|w| w.admin) {
                                 let mut seen: Vec<String> = m.into_iter().collect();
-                                for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3, offer.4) {
+                                for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3, offer.4.as_deref()) {
                                     let id = if p.section.is_some() { id } else {
                                         let id = stem(&p.path);
                                         if id == file { continue; }
@@ -6113,7 +6129,7 @@ impl Serving {
     fn name(&self, target: &ModelTarget) -> String {
         target.route(&self.routed).map(|r| r.alias.clone()).or_else(|| self.alias.clone()).unwrap_or_else(|| stem(&target.path))
     }
-    fn models(&self) -> Vec<(String, ModelTarget, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed, self.base.gpu && !self.base.cpu_fallback) }
+    fn models(&self) -> Vec<(String, ModelTarget, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed, self.base.discovery_backend()) }
     /// The model a chat request names when it is not `loaded` and the server offers it (by file name, as
     /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
     /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
@@ -6626,24 +6642,30 @@ fn model_name(file: &str) -> String {
 
 /// Whether a runner should use the GPU for `cfg`, rejecting explicit GPU requests on CPU-only architectures before
 /// opening backends, preflighting pipelines, or contacting RPC workers.
-fn check_runner_admission(cfg: &rusting_strata::config::ModelConfig, gpu: bool, cpu_fallback: bool) -> anyhow::Result<bool> {
+fn check_runner_admission(cfg: &rusting_strata::config::ModelConfig, gpu: bool, cpu_fallback: bool, backend: Option<&str>) -> anyhow::Result<bool> {
     if !gpu { return Ok(false); }
-    if !cfg.supports_gpu() {
+    let supported = backend.map_or_else(
+        || cfg.supports_gpu(),
+        |b| rusting_strata::config::supports_gpu_arch_on(&cfg.arch, b),
+    );
+    if !supported {
         if cpu_fallback {
-            say!("{}: GPU execution is not supported yet, running on the CPU", cfg.arch);
+            say!("{} does not support GPU execution on {}, running on the CPU", cfg.arch, backend.unwrap_or("default"));
             return Ok(false);
         }
-        cfg.ensure_gpu_supported()?;
+        if let Some(b) = backend {
+            cfg.ensure_gpu_supported_on(b)?;
+        }
     }
     Ok(true)
 }
 
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
 /// files `/api/load` was given by path, if they are elsewhere. The `--router` models come first, in file order, under
-/// their aliases. When `gpu_only` is true, CPU-only architectures are excluded from folder/cache discovery.
-fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed], gpu_only: bool) -> Vec<(String, ModelTarget, u64)> {
-    let mut v = serve::list_models_for(dir, gpu_only);
-    for m in serve::cached_models_for(gpu_only) { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
+/// their aliases. When `backend` is `Some(...)`, architectures unsupported on that backend are excluded from discovery.
+fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed], backend: Option<&str>) -> Vec<(String, ModelTarget, u64)> {
+    let mut v = serve::list_models_on(dir, backend);
+    for m in serve::cached_models_on(backend) { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
     for p in model.into_iter().chain(extra) {
         if !v.iter().any(|x| same_file(&x.1, p)) { v.push((p.display().to_string(), p.clone(), std::fs::metadata(p).map_or(0, |m| m.len()))); }
     }
@@ -8080,14 +8102,14 @@ mod preset_tests {
         assert_eq!(super::default_target("b.gguf", &routed, &d, &d).unwrap().path, d.join("b.gguf"));
         let err = super::default_target("missing.gguf", &routed, &d, &d).unwrap_err();
         assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
-        let ids: Vec<_> = super::offered(&d, None, &[], &routed, false).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
+        let ids: Vec<_> = super::offered(&d, None, &[], &routed, None).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         // A relative or dot-segment router path to the same file must still deduplicate against `--models-dir`.
         let sub = d.join("cfg");
         std::fs::create_dir_all(&sub).unwrap();
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
         let routed_dot = [super::Routed { alias: "fast".into(), path: sub.join("../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
-        let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot, false).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
+        let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot, None).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         assert!(super::same_file(&d.join("a.gguf"), &sub.join("../a.gguf")));
         let _ = std::fs::remove_dir_all(&d);
@@ -8208,14 +8230,14 @@ mod preset_tests {
         std::fs::write(path, g).unwrap();
     }
     #[test]
-    fn mellum_runner_admission_rejects_explicit_gpu_before_backend_open() {
+    fn mellum_runner_admission_enforces_backend_and_engine_contract() {
         use rusting_strata::config::{MellumRope, ModelConfig};
         let p = std::env::temp_dir().join(format!("strata-mellum-admit-{}.gguf", std::process::id()));
         write_tiny_qwen3_gguf(&p);
         let g = rusting_strata::gguf::Gguf::open(&p).unwrap();
         let qwen_cfg = ModelConfig::from_gguf(&g).unwrap();
-        assert_eq!(super::check_runner_admission(&qwen_cfg, true, false).unwrap(), true);
-        assert_eq!(super::check_runner_admission(&qwen_cfg, false, false).unwrap(), false);
+        assert!(super::check_runner_admission(&qwen_cfg, true, false, None).unwrap());
+        assert!(!super::check_runner_admission(&qwen_cfg, false, false, None).unwrap());
 
         let mut mellum_model = rusting_strata::model::Model::load(&g).unwrap();
         mellum_model.cfg.arch = "mellum".into();
@@ -8223,10 +8245,13 @@ mod preset_tests {
             local_base: 500000.0, factor: 16.0, original_context: 256, context: 4096,
             beta_fast: 32.0, beta_slow: 1.0, attention_factor: 1.2772589,
         });
-        assert_eq!(super::check_runner_admission(&mellum_model.cfg, false, false).unwrap(), false);
-        assert_eq!(super::check_runner_admission(&mellum_model.cfg, true, true).unwrap(), false);
-        let err = super::check_runner_admission(&mellum_model.cfg, true, false).unwrap_err();
-        assert!(format!("{err:#}").contains("CPU execution"), "{err:#}");
+        assert!(!super::check_runner_admission(&mellum_model.cfg, false, false, None).unwrap());
+        for backend in [None, Some("cuda"), Some("vulkan"), Some("hip")] {
+            assert!(super::check_runner_admission(&mellum_model.cfg, true, false, backend).unwrap(), "{backend:?}");
+        }
+        assert!(!super::check_runner_admission(&mellum_model.cfg, true, true, Some("nonexistent-gpu")).unwrap());
+        let err = super::check_runner_admission(&mellum_model.cfg, true, false, Some("nonexistent-gpu")).unwrap_err();
+        assert!(format!("{err:#}").contains("CUDA, Vulkan, and HIP"), "{err:#}");
 
         // Explicit GPU request with an invalid backend and RPC worker must fail at admission,
         // before attempting to open GPU backends, run preflight, or connect to RPC workers.
@@ -8236,7 +8261,15 @@ mod preset_tests {
         ]).unwrap().cmd else { panic!() };
         assert!(engine.gpu && !engine.cpu_fallback);
         let err = engine.runner(&mellum_model, &p).err().expect("explicit Mellum GPU request must fail");
-        assert!(format!("{err:#}").contains("CPU execution"), "expected Mellum CPU-only error before backend open, got: {err:#}");
+        assert!(format!("{err:#}").contains("CUDA, Vulkan, and HIP"), "expected Mellum admission error before backend open, got: {err:#}");
+
+        // Unsupported engine options (multi-device, multi-slot, llama-numerics, non-F16 KV, spec) are rejected.
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(2, 1, false, false, "f16", "f16", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 2, false, false, "f16", "f16", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 1, true, false, "f16", "f16", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 1, false, true, "f16", "f16", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 1, false, false, "q8", "q8", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 1, false, false, "f16", "f16", true).is_err());
 
         // Explicit CPU request (without `--gpu`) is admitted and constructs a CPU runner.
         engine.gpu = false;

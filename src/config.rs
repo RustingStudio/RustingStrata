@@ -380,9 +380,18 @@ pub fn is_supported_arch(name: &str) -> bool {
     arch(name).is_some() || OWN_ARCHS.contains(&name) || name == crate::spark::ARCH
 }
 
-/// Whether `name` is supported for GPU execution (currently all supported architectures except CPU-only Mellum).
+/// Whether `name` is supported for GPU execution across admitted GPU backends.
 pub fn supports_gpu_arch(name: &str) -> bool {
-    is_supported_arch(name) && name != mellum::ARCH
+    is_supported_arch(name)
+}
+
+/// Whether `name` is supported on a specific GPU backend (`cuda`, `vulkan`, or `hip`).
+pub fn supports_gpu_arch_on(name: &str, backend: &str) -> bool {
+    if name == mellum::ARCH {
+        crate::mellum::gpu::supports_backend(backend)
+    } else {
+        is_supported_arch(name)
+    }
 }
 
 /// Whether `name` is supported for the requested execution mode (`gpu == true` requires GPU support).
@@ -573,10 +582,14 @@ impl ModelConfig {
 
     pub fn is_moe(&self) -> bool { self.n_expert > 0 }
     /// Whether this model architecture can be executed on a GPU backend.
-    pub fn supports_gpu(&self) -> bool { self.mellum_rope.is_none() && supports_gpu_arch(&self.arch) }
-    /// Reject GPU execution for CPU-only architectures with an actionable error.
-    pub fn ensure_gpu_supported(&self) -> anyhow::Result<()> {
-        ensure!(self.supports_gpu(), "Mellum requires CPU execution (omit --gpu) until GPU YaRN is supported");
+    pub fn supports_gpu(&self) -> bool { supports_gpu_arch(&self.arch) }
+    /// Reject GPU execution when `backend` does not admit this architecture.
+    pub fn ensure_gpu_supported_on(&self, backend: &str) -> anyhow::Result<()> {
+        ensure!(
+            supports_gpu_arch_on(&self.arch, backend),
+            "{} GPU execution is unsupported on {backend}; Mellum GPU execution supports CUDA, Vulkan, and HIP",
+            self.arch
+        );
         Ok(())
     }
     /// Layer `il` uses the MoE FFN (dense-lead architectures start with `n_dense` dense layers).

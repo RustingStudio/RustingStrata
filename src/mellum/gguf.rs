@@ -105,7 +105,7 @@ fn make_mellum_tiny(path: &Path) {
     write_gguf_file(path, &kv, count, &tensors).unwrap();
 }
 
-fn tiny(label: &str) -> Gguf {
+pub(crate) fn tiny(label: &str) -> Gguf {
     let path = std::env::temp_dir().join(format!("strata-mellum-{}-{label}.gguf", std::process::id()));
     make_mellum_tiny(&path);
     let g = Gguf::open(&path).unwrap();
@@ -504,12 +504,16 @@ fn yarn_log_multiplier_policy() {
 }
 
 #[test]
-fn cpu_only_admission_and_discovery() {
-    use crate::config::{is_supported_arch, is_supported_arch_for, supports_gpu_arch};
+fn backend_admission_and_discovery() {
+    use crate::config::{is_supported_arch, is_supported_arch_for, supports_gpu_arch, supports_gpu_arch_on};
     assert!(is_supported_arch("mellum"));
-    assert!(!supports_gpu_arch("mellum"));
+    assert!(supports_gpu_arch("mellum"));
     assert!(is_supported_arch_for("mellum", false));
-    assert!(!is_supported_arch_for("mellum", true));
+    assert!(is_supported_arch_for("mellum", true));
+    for backend in ["cuda", "vulkan", "hip"] {
+        assert!(supports_gpu_arch_on("mellum", backend), "mellum on {backend}");
+    }
+    assert!(!supports_gpu_arch_on("mellum", "generic"));
     for arch in ["qwen3", "qwen3moe", "flint"] {
         assert!(is_supported_arch_for(arch, false), "{arch} cpu");
         assert!(is_supported_arch_for(arch, true), "{arch} gpu");
@@ -517,12 +521,15 @@ fn cpu_only_admission_and_discovery() {
 
     let g = tiny("admission");
     let cfg = ModelConfig::from_gguf(&g).unwrap();
-    assert!(!cfg.supports_gpu());
-    let err = cfg.ensure_gpu_supported().unwrap_err();
-    assert!(format!("{err:#}").contains("CPU execution"), "{err:#}");
+    assert!(cfg.supports_gpu());
+    for backend in ["cuda", "vulkan", "hip"] {
+        assert!(cfg.ensure_gpu_supported_on(backend).is_ok(), "mellum on {backend}");
+    }
+    let err = cfg.ensure_gpu_supported_on("unknown").unwrap_err();
+    assert!(format!("{err:#}").contains("CUDA, Vulkan, and HIP"), "{err:#}");
 
-    // Server discovery must hide Mellum in GPU-only mode and expose it in CPU mode,
-    // while keeping non-Mellum supported architectures visible in both modes.
+    // Server discovery exposes Mellum on CPU and on every admitted GPU backend (CUDA, Vulkan, HIP),
+    // while hiding it for an unknown backend name and keeping non-Mellum models visible everywhere.
     let dir = std::env::temp_dir().join(format!("strata-mellum-discover-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -531,9 +538,14 @@ fn cpu_only_admission_and_discovery() {
     let qwen_path = dir.join("qwen3-tiny.gguf");
     crate::testutil::make_qwen3(&qwen_path, 1);
 
-    let cpu_ids: Vec<String> = crate::serve::list_models_for(&dir, false).into_iter().map(|m| m.0).collect();
-    let gpu_ids: Vec<String> = crate::serve::list_models_for(&dir, true).into_iter().map(|m| m.0).collect();
-    assert_eq!(cpu_ids, ["mellum-tiny.gguf", "qwen3-tiny.gguf"]);
-    assert_eq!(gpu_ids, ["qwen3-tiny.gguf"]);
+    let all_ids: Vec<String> = crate::serve::list_models_on(&dir, None).into_iter().map(|m| m.0).collect();
+    let qwen_only: Vec<String> = vec!["qwen3-tiny.gguf".into()];
+    assert_eq!(all_ids, ["mellum-tiny.gguf", "qwen3-tiny.gguf"]);
+    for backend in ["cuda", "vulkan", "hip"] {
+        let ids: Vec<_> = crate::serve::list_models_on(&dir, Some(backend)).into_iter().map(|m| m.0).collect();
+        assert_eq!(ids, all_ids, "{backend}");
+    }
+    let unknown_ids: Vec<_> = crate::serve::list_models_on(&dir, Some("generic")).into_iter().map(|m| m.0).collect();
+    assert_eq!(unknown_ids, qwen_only);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -674,11 +674,16 @@ impl Keys {
 /// GGUF models under `dir` and two folder levels below it, as (name relative to `dir` with `/` separators, path,
 /// bytes over all shards), sorted by name; see `models`.
 pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
-    list_models_for(dir, false)
+    list_models_on(dir, None)
 }
 
-/// Like `list_models`, filtering out CPU-only architectures when `gpu_only` is true.
+/// Like `list_models`, filtering out architectures unsupported in GPU-only mode when `gpu_only` is true.
 pub fn list_models_for(dir: &Path, gpu_only: bool) -> Vec<(String, PathBuf, u64)> {
+    list_models_on(dir, gpu_only.then_some("generic"))
+}
+
+/// Like `list_models`, filtering for a specific GPU backend (`Some("cuda" | "vulkan" | "hip")`) or CPU (`None`).
+pub fn list_models_on(dir: &Path, backend: Option<&str>) -> Vec<(String, PathBuf, u64)> {
     let (mut files, mut dirs) = (Vec::new(), vec![(dir.to_path_buf(), 0)]);
     while let Some((d, depth)) = dirs.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -688,7 +693,7 @@ pub fn list_models_for(dir: &Path, gpu_only: bool) -> Vec<(String, PathBuf, u64)
             files.push((id, std::fs::metadata(&p).map_or(0, |m| m.len())));
         }
     }
-    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).filter(|m| loads(&m.1, gpu_only)).collect();
+    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).filter(|m| loads(&m.1, backend)).collect();
     out.sort();
     out
 }
@@ -697,11 +702,11 @@ pub fn list_models_for(dir: &Path, gpu_only: bool) -> Vec<(String, PathBuf, u64)
 /// `--mmproj` (`general.type` "mmproj"), `--draft-model` (a DFlash drafter), or `--mtp-model` (an MTP head) takes,
 /// nor an architecture or tokenizer `serve` cannot load (issues #211, #473).
 /// A file whose header does not read stays listed, so loading it says why.
-fn loads(p: &Path, gpu_only: bool) -> bool {
+fn loads(p: &Path, backend: Option<&str>) -> bool {
     let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
     let s = |k| g.meta.get(k).and_then(|v| v.as_str());
     g.meta.get("general.type").is_none_or(|v| v.as_str() == Some("model"))
-        && s("general.architecture").is_some_and(|a| crate::config::is_supported_arch_for(a, gpu_only))
+        && s("general.architecture").is_some_and(|a| backend.map_or_else(|| crate::config::is_supported_arch(a), |b| crate::config::supports_gpu_arch_on(a, b)))
         && crate::tokenizer::Tokenizer::supports_gguf(&g)
         && !g.is_mtp_head()
 }
@@ -711,18 +716,23 @@ fn loads(p: &Path, gpu_only: bool) -> bool {
 /// `hf/<org>/<repo>/<file>` preferring `refs/main` and falling through newer snapshots so files downloaded across
 /// commits are all offered once each; llama.cpp's cache appears as `llama.cpp/<file>`.
 pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
-    cached_models_for(false)
+    cached_models_on(None)
 }
 
-/// Like `cached_models`, filtering out CPU-only architectures when `gpu_only` is true.
+/// Like `cached_models`, filtering out architectures unsupported in GPU-only mode when `gpu_only` is true.
 pub fn cached_models_for(gpu_only: bool) -> Vec<(String, PathBuf, u64)> {
+    cached_models_on(gpu_only.then_some("generic"))
+}
+
+/// Like `cached_models`, filtering for a specific GPU backend (`Some("cuda" | "vulkan" | "hip")`) or CPU (`None`).
+pub fn cached_models_on(backend: Option<&str>) -> Vec<(String, PathBuf, u64)> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = env("HOME").or_else(|| env("USERPROFILE")).unwrap_or_default();
     let cache = env("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
     let hub = env("HF_HUB_CACHE").or_else(|| env("HF_HOME").map(|h| h.join("hub"))).unwrap_or_else(|| cache.join("huggingface/hub"));
-    let mut out = hub_models_for(&hub, gpu_only);
+    let mut out = hub_models_on(&hub, backend);
     let llama = env("LLAMA_CACHE").unwrap_or_else(|| cache.join("llama.cpp"));
-    out.extend(list_models_for(&llama, gpu_only).into_iter().map(|(id, p, n)| (format!("llama.cpp/{id}"), p, n)));
+    out.extend(list_models_on(&llama, backend).into_iter().map(|(id, p, n)| (format!("llama.cpp/{id}"), p, n)));
     out
 }
 
@@ -731,11 +741,16 @@ pub fn cached_models_for(gpu_only: bool) -> Vec<(String, PathBuf, u64)> {
 /// the first complete, loadable model seen for each relative file path so incomplete or multi-commit
 /// snapshots neither hide nor duplicate cached models (issue #473).
 pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
-    hub_models_for(hub, false)
+    hub_models_on(hub, None)
 }
 
-/// Like `hub_models`, filtering out CPU-only architectures when `gpu_only` is true.
+/// Like `hub_models`, filtering out architectures unsupported in GPU-only mode when `gpu_only` is true.
 pub fn hub_models_for(hub: &Path, gpu_only: bool) -> Vec<(String, PathBuf, u64)> {
+    hub_models_on(hub, gpu_only.then_some("generic"))
+}
+
+/// Like `hub_models`, filtering for a specific GPU backend (`Some("cuda" | "vulkan" | "hip")`) or CPU (`None`).
+pub fn hub_models_on(hub: &Path, backend: Option<&str>) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
     for repo in std::fs::read_dir(hub).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("models--")) else { continue };
@@ -758,7 +773,7 @@ pub fn hub_models_for(hub: &Path, gpu_only: bool) -> Vec<(String, PathBuf, u64)>
         let mut seen = std::collections::HashSet::new();
         let mut found = Vec::new();
         for snap in main.into_iter().chain(dirs) {
-            for (id, p, n) in list_models_for(&snap, gpu_only) {
+            for (id, p, n) in list_models_on(&snap, backend) {
                 if seen.insert(id.clone()) {
                     found.push((format!("hf/{prefix}/{id}"), p, n));
                 }

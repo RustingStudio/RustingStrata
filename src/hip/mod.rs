@@ -1813,6 +1813,13 @@ impl Backend for Gpu {
         self.rope_pairs(x, stride, heads, per, n_rot, step, base, 0, n_rot / 2)
     }
 
+    fn rope_table(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, fr: u64, gain: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(per > 0 && heads % per == 0 && n_rot > 0 && n_rot <= stride && n_rot % 2 == 0 && n_rot <= 2048,
+            "invalid HIP RoPE geometry: {heads} heads, {per} per token, {n_rot} of {stride} dimensions");
+        launch!(self, "rope_table", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, step, fr, gain);
+        Ok(())
+    }
+
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
         launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, step, base, lo as i32, hi as i32, 0u32, 0u32, 0u32, 0u32, 0u32);
         Ok(())
@@ -3786,5 +3793,24 @@ mod tests {
                       1e6 * secs / launches as f64, bytes * launches as f64 / secs / 1e9);
         }
         eprintln!("attn gemv per instance: {:.0} us, x48 instances a token: {:.1} ms", token, token * 48.0 / 1e3);
+    }
+
+    #[test]
+    fn mellum_hip_kernel_registration_and_partial_gemv_dispatch() -> anyhow::Result<()> {
+        use crate::quant::GgmlType;
+        for wmma in [false, true] {
+            let names = super::kernel_names(wmma);
+            assert!(names.contains(&"rope_table".to_string()), "wmma={wmma}");
+            for (ty, suffix) in [(GgmlType::Q4_0, "q4_0"), (GgmlType::Q5_0, "q5_0"), (GgmlType::Q8_0, "q8_0")] {
+                for prefix in ["gemv", "moe_gemv"] {
+                    let (cols, kernel) = Gpu::gemv_cols(prefix, ty, 896)?;
+                    assert_eq!(cols, 896);
+                    assert_eq!(kernel, format!("{prefix}_{suffix}_p"));
+                    assert!(names.contains(&kernel), "wmma={wmma} {kernel}");
+                }
+                assert!(names.contains(&format!("gemvn_{suffix}_p")), "wmma={wmma}");
+            }
+        }
+        Ok(())
     }
 }

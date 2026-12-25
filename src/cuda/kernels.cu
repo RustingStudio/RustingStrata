@@ -3321,6 +3321,23 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
     }
 }
 
+__device__ __forceinline__ void rope_neox_rotate(float* x, int stride, int per, int half, int i, float s, float c) {
+    for (int hd = 0; hd < per; hd++) {
+        float* h = x + (size_t)(blockIdx.x * per + hd) * stride;
+        float a = h[i], b = h[i + half];
+        h[i] = a * c - b * s;
+        h[i + half] = a * s + b * c;
+    }
+}
+
+// Same position and pair layout as rope_neox, with a model-owned frequency table and final sin/cos gain.
+// Compiled for both CUDA and HIP so Mellum shares one prepared-table RoPE kernel across both backends.
+extern "C" __global__ void rope_table(float* x, int stride, int per, const int* step, const double* fr, float gain) {
+    int pos = step[0] + blockIdx.x, i = threadIdx.x;
+    double theta = (double)pos * fr[i];
+    rope_neox_rotate(x, stride, per, blockDim.x, i, gain * (float)sin(theta), gain * (float)cos(theta));
+}
+
 #if !STRATA_HIP
 // Nano's four index heads share each 128-wide key. One warp scores a
 // query/key pair. Only the causal prefix is consumed by nemo_select.
