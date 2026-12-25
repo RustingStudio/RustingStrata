@@ -792,6 +792,8 @@ impl Engine {
             let cal = read_calibration(path, &path_cal, "cuda", false);  // `runner` reads it again and says why it is ignored
             if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
         }
+        // `has_avx_vnni` caches the first read, so the calibration choice has to land before model load.
+        self.apply_calibrated_avx_vnni(path);
         Ok(g)
     }
 
@@ -823,6 +825,28 @@ impl Engine {
     /// The `--vram-margin` value as the engine reads it: the 512 MB default when the flag was not given.
     fn margin_spec(&self) -> Vec<String> {
         if self.margin_given() { self.vram_margin.clone() } else { vec!["512".into()] }
+    }
+
+    /// Applies the calibration file's `avx_vnni` choice before the first kernel dispatch.
+    ///
+    /// A calibration child and an explicit `STRATA_NO_AVXVNNI` keep the environment they were given.
+    fn apply_calibrated_avx_vnni(&self, model: &Path) {
+        if std::env::var_os("STRATA_CALIB_CHILD").is_some() || std::env::var_os("STRATA_NO_AVXVNNI").is_some() {
+            return;
+        }
+        let backend = if self.gpu {
+            self.device.first().and_then(|&d| backend::open(self.backend.as_deref(), d).ok()).map(|b| b.name().to_string())
+        } else {
+            None
+        };
+        let backend = backend.as_deref().unwrap_or("cuda");
+        let path = calibration_path(model, backend, &self.device);
+        let v = read_calibration(model, &path, backend, false);
+        if v.is_null() { return; }
+        if let Some(gpu) = self.device.first().and_then(|&d| backend::open(self.backend.as_deref(), d).ok()).map(|b| b.device().to_string()) {
+            if !calibration_fits(&v, &gpu) { return; }
+        }
+        apply_calibrated_avx_vnni(&v);
     }
 
     /// Update the vision encoder's GPU target and VRAM margin (the first `--device` and its margin, or 0 when
@@ -1044,6 +1068,7 @@ impl Engine {
             let device = if devices.is_empty() { String::new() } else { format!(" --device {devices}") };
             say!("note: using defaults. In the same shell as serve (same PATH and STRATA_NVRTC), run `rustingstrata calibrate --model \"{}\" --backend {}{device}`", model.display(), b[0].name());
         }
+        apply_calibrated_avx_vnni(&v);
         let get = |k: &str| v[k].as_u64().map(|x| x as usize);
         if let Some(dp) = &self.draft_model {
             anyhow::ensure!(dp.exists(), "draft model path does not exist: {}", dp.display());
@@ -1102,6 +1127,11 @@ impl Engine {
             e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
+            if rusting_strata::cpu_moe::avx_vnni_supported() {
+                let vnni_on = std::env::var("STRATA_NO_AVXVNNI").as_deref() != Ok("1");
+                let src = if get("avx_vnni").is_some() { "calibration" } else if !vnni_on { "flag" } else { "default" };
+                say!("avx-vnni {} ({src})", if vnni_on { "on" } else { "off" });
+            }
         };
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
@@ -2053,6 +2083,37 @@ fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>) -> Vec<serde_
         }
     }
     v
+}
+
+/// Turns a calibration `avx_vnni` value into the process override the kernels read.
+///
+/// `0` forces the stock AVX2 path. `1` leaves the runtime default (VNNI on when the CPU has it).
+/// A missing key leaves the environment unchanged. `STRATA_CALIB_CHILD` and an already-set
+/// `STRATA_NO_AVXVNNI` win, so a measurement sample and a user override are not rewritten.
+fn apply_calibrated_avx_vnni(v: &serde_json::Value) {
+    if std::env::var_os("STRATA_CALIB_CHILD").is_some() || std::env::var_os("STRATA_NO_AVXVNNI").is_some() {
+        return;
+    }
+    if v["avx_vnni"].as_u64() == Some(0) {
+        // SAFETY: called during model open, before worker threads read the kernels' OnceLock.
+        unsafe { std::env::set_var("STRATA_NO_AVXVNNI", "1"); }
+    }
+}
+
+/// Writes `avx_vnni` when this run measured it, and drops a stale value when it did not.
+fn set_calibrated_avx_vnni(v: &mut serde_json::Value, knobs: &Knobs) {
+    match knobs.i("avx_vnni") {
+        Some(n) => v["avx_vnni"] = json!(n),
+        None => { if let Some(o) = v.as_object_mut() { o.remove("avx_vnni"); } }
+    }
+}
+
+/// Picks AVX-VNNI unless the stock AVX2 path beats it by [`calibrate::MIN_GAIN`].
+///
+/// The default without a calibration file is VNNI on, so AVX2 has to clear the same 2 % bar as a
+/// thread-count change. A missing or non-positive score keeps the default.
+fn pick_avx_vnni(vnni: f64, avx2: f64) -> usize {
+    if vnni > 0.0 && avx2 > vnni * calibrate::MIN_GAIN { 0 } else { 1 }
 }
 
 fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
@@ -4931,6 +4992,11 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
         c.env("STRATA_GLM_CHUNK", chunk.to_string());
         c.env("STRATA_G4_CHUNK", chunk.to_string());
         c.env("STRATA_NEMO_CHUNK", chunk.to_string());
+        match knobs.i("avx_vnni") {
+            Some(0) => { c.env("STRATA_NO_AVXVNNI", "1"); }
+            Some(_) => { c.env_remove("STRATA_NO_AVXVNNI"); }
+            None => {}
+        }
         c
     };
     let run = |reps, seq| -> anyhow::Result<CappedOutput> {
@@ -5214,6 +5280,45 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
     Ok(picked)
 }
 
+/// After the search, measure AVX-VNNI on and off with the winner's other knobs held.
+///
+/// Skipped when the CPU cannot run the kernels, or when the user already set `STRATA_NO_AVXVNNI`.
+/// Returns `Some(1)` for VNNI and `Some(0)` for AVX2. `None` means the pass did not run.
+fn avx_vnni_pass<F>(winner: &Knobs, workloads: &[Workload], baseline: &[Measurement], measure: &mut F) -> anyhow::Result<Option<usize>>
+where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
+    if !rusting_strata::cpu_moe::avx_vnni_supported() {
+        say!("avx_vnni: CPU has no AVX-VNNI K-quant path, skipping");
+        return Ok(None);
+    }
+    if std::env::var_os("STRATA_NO_AVXVNNI").is_some() {
+        say!("avx_vnni: STRATA_NO_AVXVNNI is set, leaving the override in place");
+        return Ok(None);
+    }
+    let fallback = baseline.iter().find(|m| m.valid()).cloned().unwrap_or(Measurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, ..Default::default() });
+    let mut bases = baseline.to_vec();
+    while bases.len() < workloads.len() { bases.push(fallback.clone()); }
+    say!("avx_vnni: measuring on, off with the winner's chunk, mtp, short and threads");
+    let mut scores = [0.0; 2];
+    for on in [1usize, 0] {
+        let mut k = winner.clone();
+        k.set("avx_vnni", on as f64);
+        let ms = match measure(&k, workloads) {
+            Ok(ms) if ms.iter().any(|m| m.valid()) => ms,
+            Err(e) if serve::gpu_dead(&e) => return Err(e),
+            _ => { say!("avx_vnni {on}: no valid measurement"); continue }
+        };
+        let score = calibrate::aggregate_score(&ms, &bases, &Objective::balanced());
+        say!("avx_vnni {on}: score {score:.3}");
+        scores[on] = score;
+    }
+    let picked = pick_avx_vnni(scores[1], scores[0]);
+    match picked {
+        1 => say!("avx_vnni: keeping VNNI (AVX2 did not beat it by {:.0}%)", (calibrate::MIN_GAIN - 1.0) * 100.0),
+        _ => say!("avx_vnni: AVX2 beats VNNI by more than {:.0}%, writing 0", (calibrate::MIN_GAIN - 1.0) * 100.0),
+    }
+    Ok(Some(picked))
+}
+
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
@@ -5341,7 +5446,7 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
         "decode_tok_s": round1(first.decode_tok_s),
     });
     v["workloads"] = serde_json::to_value(workloads)?;
-    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "best", "search"] { o.remove(k); } }
+    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "avx_vnni", "best", "search"] { o.remove(k); } }
     std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
     Ok(path)
 }
@@ -5360,6 +5465,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     v["mtp"] = json!(best.knobs.i("mtp").unwrap_or(0));
     v["short"] = json!(best.knobs.i("short").unwrap_or(32));
     set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
+    set_calibrated_avx_vnni(&mut v, &best.knobs);
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
@@ -5442,6 +5548,9 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
     say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
+    if rusting_strata::cpu_moe::avx_vnni_supported() && std::env::var_os("STRATA_NO_AVXVNNI").is_none() {
+        say!("avx_vnni=[0,1] after the search (0=AVX2, 1=VNNI); not part of the joint knob search");
+    }
     if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
@@ -5499,6 +5608,9 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
         if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure)? {
             result.best.knobs.set("threads", t as f64);
+        }
+        if let Some(on) = avx_vnni_pass(&result.best.knobs, &workloads, &result.baseline, &mut measure)? {
+            result.best.knobs.set("avx_vnni", on as f64);
         }
     }
     let path = write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?;
@@ -9198,6 +9310,52 @@ mod calibrate_cli_tests {
         assert_eq!(thread_pass(&[6], &winner, &wl, &base, &mut measure).unwrap(), None);
         let mut flat = |_: &Knobs, w: &[Workload]| Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; w.len()]);
         assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut flat).unwrap(), None);
+    }
+
+    #[test]
+    fn avx_vnni_is_kept_unless_avx2_beats_it_by_min_gain() {
+        assert_eq!(pick_avx_vnni(1.00, 1.00), 1);
+        assert_eq!(pick_avx_vnni(1.00, 1.01), 1, "inside the noise");
+        assert_eq!(pick_avx_vnni(1.03, 1.00), 1);
+        assert_eq!(pick_avx_vnni(1.00, 1.0201), 0);
+        assert_eq!(pick_avx_vnni(0.0, 1.0), 1, "a missing VNNI score keeps the default");
+    }
+
+    #[test]
+    fn a_calibration_file_keeps_avx_vnni_only_when_this_run_searched_it() {
+        let mut v = json!({"chunk": 2048, "avx_vnni": 0});
+        let mut k = Knobs::default();
+        set_calibrated_avx_vnni(&mut v, &k);
+        assert!(v.get("avx_vnni").is_none(), "an earlier run's avx_vnni must not survive a run that did not search it");
+        k.set("avx_vnni", 1.0);
+        set_calibrated_avx_vnni(&mut v, &k);
+        assert_eq!(v["avx_vnni"], 1);
+    }
+
+    #[test]
+    fn avx_vnni_is_not_a_knob_of_the_joint_search() {
+        let s = CalibSettings::new(PathBuf::from("m.gguf"));
+        let space = build_space("qwen35moe", &s, true);
+        assert!(!space.iter().any(|k| k.name == "avx_vnni"));
+        assert_eq!(baseline_knobs(&space, "qwen35moe").i("avx_vnni"), None);
+    }
+
+    #[test]
+    fn the_avx_vnni_pass_holds_the_winners_knobs_and_measures_on_then_off() {
+        if !rusting_strata::cpu_moe::avx_vnni_supported() { return; }
+        let mut winner = Knobs::default();
+        for (k, v) in [("chunk", 2048.0), ("mtp", 0.0), ("short", 32.0), ("threads", 8.0)] { winner.set(k, v); }
+        let wl = vec![Workload::new(128, 16, "prose")];
+        let base = vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut measure = |k: &Knobs, w: &[Workload]| {
+            seen.borrow_mut().push((k.i("avx_vnni"), k.i("chunk"), k.i("threads")));
+            let d = if k.i("avx_vnni") == Some(0) { 24.0 } else { 20.0 };
+            Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: d, ..Default::default() }; w.len()])
+        };
+        assert_eq!(avx_vnni_pass(&winner, &wl, &base, &mut measure).unwrap(), Some(0));
+        assert_eq!(seen.borrow().iter().map(|s| s.0).collect::<Vec<_>>(), [Some(1), Some(0)]);
+        assert!(seen.borrow().iter().all(|s| (s.1, s.2) == (Some(2048), Some(8))));
     }
 
     #[test]
