@@ -122,12 +122,15 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
     if (pos + 1) % QSA_POOL == 0 { finish(block); }
 }
 
+mod cpu_kv;
+pub use cpu_kv::{CpuKvPrecision, KvBuf};
+
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: one rotated QSA key per full block
     /// followed by the running mean contribution of any incomplete block.
-    Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32> },
 }
 
 pub struct State {
@@ -135,6 +138,8 @@ pub struct State {
     pub pos: usize,
     /// M-RoPE positions for the next token: `[t, y, x, z]`. Text tokens use `pos` in all four slots.
     pub rope_pos: [i32; 4],
+    /// Precision used by `LayerState::Attn` K/V storage in this state.
+    pub kv_precision: CpuKvPrecision,
     /// qwen4exp PLE: the last PLE_HIST normalized rows (hc * n_embd each, oldest first), and the two previous
     /// tokens (newest first, -1 for none) for the n-gram hash.
     pub ple_hist: Vec<f32>,
@@ -142,7 +147,13 @@ pub struct State {
 }
 
 impl State {
+    /// F32 reference CPU state (preserved for bit-exact reference checks and existing unit tests).
     pub fn new(c: &ModelConfig) -> State {
+        Self::new_with_kv(c, CpuKvPrecision::F32)
+    }
+
+    /// CPU state with explicit K/V cache precision (`F16` or `F32`).
+    pub fn new_with_kv(c: &ModelConfig, kv_precision: CpuKvPrecision) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
         let layers = c.layers.iter()
             .map(|k| match k {
@@ -150,11 +161,36 @@ impl State {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
-                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                LayerKind::Attn => LayerState::Attn {
+                    k: KvBuf::new(kv_precision),
+                    v: KvBuf::new(kv_precision),
+                    ik: Vec::new(),
+                },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State { layers, pos: 0, rope_pos: [0; 4], kv_precision, ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+    }
+
+    /// Reset all layer caches and positions while preserving the configured KV precision.
+    pub fn reset(&mut self, c: &ModelConfig) {
+        *self = Self::new_with_kv(c, self.kv_precision);
+    }
+
+    /// Logical K/V payload bytes currently stored across all attention layers.
+    pub fn kv_logical_bytes(&self) -> usize {
+        self.layers.iter().map(|l| match l {
+            LayerState::Attn { k, v, .. } => k.logical_bytes() + v.logical_bytes(),
+            LayerState::Recurrent { .. } => 0,
+        }).sum()
+    }
+
+    /// Retained allocated K/V buffer bytes across all attention layers.
+    pub fn kv_allocated_bytes(&self) -> usize {
+        self.layers.iter().map(|l| match l {
+            LayerState::Attn { k, v, .. } => k.allocated_bytes() + v.allocated_bytes(),
+            LayerState::Recurrent { .. } => 0,
+        }).sum()
     }
 }
 
@@ -162,7 +198,12 @@ impl State {
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
 
 impl Default for Mtp {
-    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() }, pos: 0 } }
+    fn default() -> Mtp {
+        Mtp {
+            kv: LayerState::Attn { k: KvBuf::new(CpuKvPrecision::F32), v: KvBuf::new(CpuKvPrecision::F32), ik: Vec::new() },
+            pos: 0,
+        }
+    }
 }
 
 impl<'a> Model<'a> {
@@ -1540,7 +1581,7 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
@@ -1563,7 +1604,7 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1594,16 +1635,17 @@ impl<'a> Model<'a> {
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(kh, cs); }
             else if use_rope { self.rope(kh, pos, rope_pos); }
         }
-        kc.extend_from_slice(&k);
-        vc.extend_from_slice(v);
+        kc.push_f32(&k);
+        vc.push_f32(v);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
-        if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64 {
+        if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
+            && let (KvBuf::F32(keys), KvBuf::F32(values)) = (&*kc, &*vc) {
             out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
                 let start = group * 4 * hd;
-                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, kc, vc, cells.len(), scale,
+                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, keys, values, cells.len(), scale,
                     |i| (cells[i] * nkv + group / 2) * hd, ops::softmax);
             });
         } else {
@@ -1611,15 +1653,13 @@ impl<'a> Model<'a> {
             for i in 0..nh {
                 let g = i / (nh / nkv);
                 let qh = &q[i * hd..(i + 1) * hd];
-                for (&t, s) in cells.iter().zip(sc.iter_mut()) {
-                    let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                for (&t, score) in cells.iter().zip(sc.iter_mut()) {
+                    *score = kc.dot_slice((t * nkv + g) * hd, qh) * scale;
                 }
                 ops::softmax_sink(&mut sc, sinks.get(i).copied());
                 let oh = &mut out[i * hd..(i + 1) * hd];
                 for (&t, p) in cells.iter().zip(&sc) {
-                    let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                    for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                    vc.axpy_slice((t * nkv + g) * hd, *p, oh);
                 }
             }
         }
