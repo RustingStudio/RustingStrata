@@ -29,6 +29,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
+    ("attn_prefill_tile_dot", include_bytes!("spv/attn_prefill_tile_dot.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("attn_prefill_gather", include_bytes!("spv/attn_prefill_gather.spv")),
@@ -276,6 +277,14 @@ struct Inner {
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
     /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
     dp_tile: bool,
+    /// STRATA_VK_ATTN_DOTK=1 and this device can run it: prefill attention's QK^T goes through the hardware 4x8
+    /// int8 dot products over the K cache's own codes, reused losslessly, so only Q adds noise. One kernel,
+    /// `attn_prefill_tile_dot`: the K mode's algebra (q8/q4/q2/q5) is an early-return path off the KV_MODE
+    /// spec constant, pruned per pipeline. Needs the tiled path, head_dim 128 or 256 (checked per call) and a
+    /// non-turbo V cache. Numeric by design; default off.
+    attn_dotk: bool,
+    /// The int8-dot decision is journaled once per process, so a bench run shows whether the path engaged.
+    dotk_logged: std::sync::atomic::AtomicBool,
     /// Measured prefill-attention pair rate (pairs/s) per attention shape, sizing the adaptive slice
     /// budget; empty = nothing probed yet.
     attn_rates: Mutex<Vec<(AttnShape, usize)>>,
@@ -586,6 +595,26 @@ impl Vk {
                 .iter().any(|k| name_up.contains(k)));
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
+        // Int8-dot QK prefill attention (STRATA_VK_ATTN_DOTK): one family gate, one kernel
+        // (`attn_prefill_tile_dot`) whose K-mode algebra (q8/q4/q2/q5) is an early-return path off the KV_MODE
+        // spec constant. Q is quantized per query row to int8 and the K cache's own codes feed the hardware 4x8
+        // dots losslessly, so only Q adds noise. Opt-in, default off; needs the tiled path, an accelerated signed
+        // 4x8 dot, a K mode the kernel reads (1/2/3/7) and a non-turbo V cache (`ready` is the engine's
+        // non-turbo predicate). head_dim (128 or 256) is checked per call in attn_prefill_m; f16 and turbo K
+        // keep the f16 tile.
+        let v_ok = ready(kv_v_mode);
+        let dotk_env = std::env::var("STRATA_VK_ATTN_DOTK").ok().as_deref() == Some("1");
+        let i8_dot = idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0;
+        let dotk_k = matches!(kv_k_mode, 1 | 2 | 3 | 7);
+        let attn_dotk = dotk_env && dp_tile && i8_dot && v_ok && dotk_k;
+        if dotk_env {
+            let msg = if attn_dotk {
+                format!("vulkan: prefill attention int8-dot QK on (tiled path, K mode {kv_k_mode}, hardware 4x8 dot); head_dim 128/256 use it")
+            } else {
+                format!("vulkan: STRATA_VK_ATTN_DOTK=1 but int8-dot QK stays off here (dp_tile={dp_tile}, kv_k_mode={kv_k_mode} needs 1/2/3/7 for q8/q4/q2/q5, 4x8 dot accelerated={i8_dot}, non-turbo V={v_ok})")
+            };
+            crate::term::say(&msg);
+        }
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
@@ -693,7 +722,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, attn_rates: Default::default(), coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -2240,7 +2269,14 @@ impl Backend for Vk {
                     let hper = g.min(32);
                     let bq = 32 / hper;
                     let hgroups = g.div_ceil(hper);
-                    return self.run("attn_prefill_tile", &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                    // The int8-dot family runs this dispatch over the hardware 4x8 dots when the gate is on and
+                    // head_dim is 128 or 256; else the f16 tile.
+                    let dotk = self.0.attn_dotk && (hd == 128 || hd == 256);
+                    if self.0.attn_dotk && !self.0.dotk_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("vk attn int8-dot: {} (hd={hd}, K mode {})", if dotk { "int8-dot tile kernel active" } else { "f16 tile, head_dim not 128/256" }, self.0.kv_k_mode);
+                    }
+                    let tile = if dotk { "attn_prefill_tile_dot" } else { "attn_prefill_tile" };
+                    return self.run(tile, &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }

@@ -1,0 +1,227 @@
+#version 460
+// Prefill attention for devices without cooperative matrices, int8-dot QK variant of attn_prefill_tile.comp: the
+// QK^T scores run on the hardware 4x8 int8 dot products (dotPacked4x8EXT) over the K cache's own codes, reused
+// losslessly -- Q is quantized per query row to int8 (one f32 scale, the row max / 127), so only Q adds noise.
+// One kernel for the q8/q4/q2/q5 K modes: the mode's algebra -- q8's straight words, q4's even/odd nibble
+// dual-dot with the exact +8 bias, q2's affine min term, q5's 5-bit extraction with the exact -16 bias -- is an
+// early-return path of qpack/kload/qkscore below, selected by the KV_MODE spec constant (id 15) the engine
+// injects into every kernel; the driver prunes the other paths at pipeline creation. The workgroup structure, V
+// tile, softmax, sink, Q gate and output are attn_prefill_tile.comp's. Requires head_dim 128 or 256 and a
+// non-turbo V cache; the host (STRATA_VK_ATTN_DOTK) falls back to attn_prefill_tile otherwise. Numeric by
+// design: the score carries Q quantization noise the f16 path does not, which is why this is opt-in and parity
+// is measured, not assumed.
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 1024) in;
+#include "common.glsl"
+layout(constant_id = 1) const uint HD = 128;  // 128 or 256 (host spec constant); the gate admits no other value
+const uint PER = HD / 32;                     // 32-dim quant blocks per key row: 4 (HD 128) or 8 (HD 256)
+const uint GRP = KV_MODE == 2u ? HD / 8u : HD / 4u;  // dot words per key row: q4 packs 8 dims per word, the others 4
+const uint BK = 8192 / HD;                    // keys per tile: 64 (HD 128) or 32 (HD 256)
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
+// The K tile is the union of the family's formats: sk8 holds the q8/q2/q5 dot words (2048 at every HD) and
+// q4's 1024 packed words (its first half), sc8 the per-32-dim f32 scales, sm8 q2's per-block mins, sv the f16
+// V tile -- 26.6 KB at every mode, under the 32 KB tiled-attention class the dp_tile gate selects on.
+shared uint sk8[2048];
+shared float sc8[256];
+shared float sm8[256];
+shared float16_t sv[8192];
+uint tq_idx(uint j, uint lane, uint mode) {
+    if (mode >= 4u && mode < 7) return PER == 2u ? 2u * lane + (j & 1u) : (j >> 2u) * 128u + 4u * lane + (j & 3u);
+    return lane + 32u * j;
+}
+void rotate_v(inout float v[8], uint lane) {
+    for (uint g = 0u; g < PER / 4u; g++) {
+        vec4 a = vec4(v[4u * g], v[4u * g + 1u], v[4u * g + 2u], v[4u * g + 3u]);
+        a = tq_wht4(a, lane, true);
+        v[4u * g] = a.x; v[4u * g + 1u] = a.y; v[4u * g + 2u] = a.z; v[4u * g + 3u] = a.w;
+    }
+    if (PER == 2u) { vec2 w = vec2(v[0], v[1]); w = tq_wht2(w, lane, true); v[0] = w.x; v[1] = w.y; }
+}
+// One q2 code byte (dims 4g..4g+3, field j = bit 2j..2j+1) as four int8 codes, one per byte.
+uint expand2(uint b) { return (b & 3u) | ((b >> 2) & 3u) << 8 | ((b >> 4) & 3u) << 16 | ((b >> 6) & 3u) << 24; }
+// The dot word for dims 4g..4g+3 of the q5 row based at byte rb0: the extraction mirrors ldkv's mode 7
+// (byte j of the block's nibble region holds dims j and j+16; bit bp of qh is the 5th bit of dim bp).
+uint q5_word(U16 c, uint rb0, uint g) {
+    uint d0 = 4u * g, rb = rb0 + (d0 >> 5) * 22u, bp0 = d0 & 31u;
+    uint qh = uint(c.v[(rb + 2u) / 2u]) | (uint(c.v[(rb + 4u) / 2u]) << 16);
+    int code[4];
+    for (uint i = 0; i < 4u; i++) {
+        uint bp = bp0 + i;
+        uint bb = uint(U8(uint64_t(c)).v[rb + 6u + (bp & 15u)]);
+        code[i] = int((bp < 16u ? (bb & 15u) : (bb >> 4)) | ((qh >> bp) & 1u) << 4);
+    }
+    return pack4(code[0], code[1], code[2], code[3]);
+}
+// Q: per-row int8, one scale for the whole row (the max / 127, so the dequant scale dd folds out of the score
+// and the quantize reciprocal id in). Standard placement (q8/q2/q5): lane owns dims 4l..4l+3 (qa) and, at
+// HD 256, 128+4l..128+4l+3 (qb). q4: the lane's nibble word holds dims 8m..8m+7, so qa/qb are its even and
+// odd nibble sides (HD 128: a lane pair shares the word, lane l taking side l&1 of word l>>1; qb stays 0).
+// Returns the two dot words, the per-group Q-code sums cA/cB the format's exact correction is built from
+// (q4: 8*(cA+cB), q5: 16*cA / 16*cB, q2: cA/cB feed the affine min term, q8: unused) and dd.
+void qpack(uint qbase, uint lane, bool live, out uint qw0, out uint qw1, out int cA, out int cB, out float dd) {
+    float qa[4], qb[4];
+    if (KV_MODE == 2u) {
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            uint di = HD == 256u ? qbase + 8u * lane + 2u * i : qbase + 8u * (lane >> 1u) + 2u * i + (lane & 1u);
+            qa[i] = live ? p.q.v[di] * p.scale : 0.0;
+        }
+        [[unroll]] for (uint i = 0; i < 4; i++) qb[i] = (HD == 256u && live) ? p.q.v[qbase + 8u * lane + 2u * i + 1u] * p.scale : 0.0;
+    } else {
+        [[unroll]] for (uint i = 0; i < 4; i++) qa[i] = live ? p.q.v[qbase + 4 * lane + i] * p.scale : 0.0;
+        [[unroll]] for (uint i = 0; i < 4; i++) qb[i] = (HD == 256u && live) ? p.q.v[qbase + 128 + 4 * lane + i] * p.scale : 0.0;
+    }
+    float mx = 0.0;
+    [[unroll]] for (uint i = 0; i < 4; i++) { mx = max(mx, abs(qa[i])); mx = max(mx, abs(qb[i])); }
+    mx = warp_max(mx);
+    float id = mx > 0.0 ? fdiv(127.0, mx) : 0.0;
+    dd = mx > 0.0 ? fdiv(mx, 127.0) : 0.0;
+    int ca[4], cb[4];
+    [[unroll]] for (uint i = 0; i < 4; i++) { ca[i] = int(roundEven(qa[i] * id)); cb[i] = int(roundEven(qb[i] * id)); }
+    qw0 = pack4(ca[0], ca[1], ca[2], ca[3]);
+    qw1 = 0;
+    if (HD == 256u) qw1 = pack4(cb[0], cb[1], cb[2], cb[3]);
+    cA = ca[0] + ca[1] + ca[2] + ca[3];
+    cB = cb[0] + cb[1] + cb[2] + cb[3];
+}
+// K tile load for one lane of one key row: the mode's dot word(s) into sk8 (q4's 1024 packed words fit its
+// first half), the per-32-dim f32 scale(s) into sc8, and for q2 the per-block min into sm8. Rows past the
+// last key are zeroed (ok = false); every task masks k > last_q at the score, so they are never scored.
+void kload(uint wr, uint k, uint kvh, uint lane, bool ok) {
+    if (KV_MODE == 2u) {
+        // q4: lane reads row R's word `lane` (HD 256) or, at HD 128, words 0..15 from lanes 0..15. Byte base
+        // cb = R * (HD/2 + HD/16): the q4 row is HD/2 code bytes then HD/32 f16 scales; cb is a multiple of 4
+        // at both HDs.
+        uint cb = (k * p.nkv + kvh) * (HD / 2 + HD / 16);
+        if (lane < GRP) sk8[wr * GRP + lane] = ok ? U32(uint64_t(p.kc)).v[cb / 4 + lane] : 0u;
+        if (lane < PER) sc8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[(cb + HD / 2) / 2 + lane])) : 0.0;
+        return;
+    }
+    if (KV_MODE == 3u) {
+        // q2: a lane expands the one code byte of its group (dims 4l..4l+3; at HD 256 also 128+4l..128+4l+3)
+        // plus this row's PER block d/min pairs. Row bytes: HD/4 codes, then HD/32 f16 scales, then HD/32
+        // f16 mins (ldkv's mode-3 layout).
+        uint rb2 = (k * p.nkv + kvh) * (3 * HD / 8);
+        sk8[wr * GRP + lane] = ok ? expand2(uint(U8(uint64_t(p.kc)).v[rb2 + lane])) : 0u;
+        if (HD == 256u) sk8[wr * GRP + 32 + lane] = ok ? expand2(uint(U8(uint64_t(p.kc)).v[rb2 + 32 + lane])) : 0u;
+        if (lane < PER) {
+            sc8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[(rb2 + HD / 4) / 2 + lane])) : 0.0;
+            sm8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[(rb2 + HD / 4 + HD / 16) / 2 + lane])) : 0.0;
+        }
+        return;
+    }
+    if (KV_MODE == 7u) {
+        // q5: lane expands the dot words of dims 4l..4l+3 and, at HD 256, 128+4l..128+4l+3, plus this row's
+        // PER block scales (block b's f16 scale sits at byte rb0 + 22b, so u16 index rb0/2 + 11b).
+        uint rb0 = (k * p.nkv + kvh) * ((HD / 32) * 22);  // q5 row: (HD/32) blocks of 22 B
+        sk8[wr * GRP + lane] = ok ? q5_word(p.kc, rb0, lane) : 0u;
+        if (HD == 256u) sk8[wr * GRP + 32 + lane] = ok ? q5_word(p.kc, rb0, 32 + lane) : 0u;
+        if (lane < PER) sc8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[rb0 / 2 + 11 * lane])) : 0.0;
+        return;
+    }
+    // q8: lane reads the four int8 codes of dims 4l..4l+3 as one coalesced uint32 straight from the cache
+    // (byte offset row * (HD + HD/16) + 4l), plus this row's PER block scales.
+    uint cb = (k * p.nkv + kvh) * (HD + HD / 16);  // q8 row: HD int8 codes then HD/32 f16 scales
+    sk8[wr * GRP + lane] = ok ? U32(uint64_t(p.kc)).v[(cb + 4 * lane) / 4] : 0u;
+    if (HD == 256u) sk8[wr * GRP + 32 + lane] = ok ? U32(uint64_t(p.kc)).v[(cb + 128 + 4 * lane) / 4] : 0u;
+    if (lane < PER) sc8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[(cb + HD) / 2 + lane])) : 0.0;
+}
+// One key's score for this lane: the mode's exact dot algebra over the tile's words, one early-return path per
+// K mode. cA/cB are qpack's per-group Q-code sums; the correction terms are the formats' exact biases (q4: +8
+// per code, q5: +16, q2: the affine min via sm8, q8: none). int8 dots cannot overflow. The warp reduction and
+// the dd fold follow the call.
+float qkscore(uint qw0, uint qw1, int cA, int cB, uint r, uint lane) {
+    if (KV_MODE == 1u) {
+        // q8: one 4x8 dot per lane over its group's four dims, scaled by that group's 32-dim block scale.
+        float s = float(dotPacked4x8EXT(int(qw0), int(sk8[r * GRP + lane]))) * sc8[r * PER + lane / 8];
+        if (HD == 256u) s += float(dotPacked4x8EXT(int(qw1), int(sk8[r * GRP + 32 + lane]))) * sc8[r * PER + 4 + lane / 8];
+        return s;
+    }
+    if (KV_MODE == 2u) {
+        // q4: one or two 4x8 dots over the raw nibbles, minus the +8 bias (8 * the lane's Q-code sum), times
+        // the block scale. |dot| <= 4*127*15 per side and 8*(cA+cB) <= 8128.
+        uint w = HD == 256u ? sk8[r * GRP + lane] : sk8[r * GRP + (lane >> 1)];
+        if (HD == 256u) {
+            return (float(dotPacked4x8EXT(int(qw0), int(w & 0x0F0F0F0Fu)) + dotPacked4x8EXT(int(qw1), int((w >> 4) & 0x0F0F0F0Fu)) - 8 * (cA + cB))) * sc8[r * PER + lane / 4];
+        }
+        return float(dotPacked4x8EXT(int(qw0), int((w >> ((lane & 1u) * 4u)) & 0x0F0F0F0Fu)) - 8 * cA) * sc8[r * PER + lane / 8];
+    }
+    if (KV_MODE == 3u) {
+        // q2: per group d * (Q . C) + mn * (the group's Q-code sum), exact integer dot on the raw 2-bit
+        // codes. |dot| <= 4*127*3 per group.
+        float s = float(dotPacked4x8EXT(int(qw0), int(sk8[r * GRP + lane]))) * sc8[r * PER + lane / 8]
+                + float(cA) * sm8[r * PER + lane / 8];
+        if (HD == 256u) s += float(dotPacked4x8EXT(int(qw1), int(sk8[r * GRP + 32 + lane]))) * sc8[r * PER + 4 + lane / 8]
+                         + float(cB) * sm8[r * PER + 4 + lane / 8];
+        return s;
+    }
+    // q5: one 4x8 dot per group over the extracted codes, bias-corrected in int (-16 * the group's Q-code
+    // sum), then the block scale. |dot| <= 4*127*31 per group and 16*c <= 8128.
+    float s = float(dotPacked4x8EXT(int(qw0), int(sk8[r * GRP + lane])) - 16 * cA) * sc8[r * PER + lane / 8];
+    if (HD == 256u) s += float(dotPacked4x8EXT(int(qw1), int(sk8[r * GRP + 32 + lane])) - 16 * cB) * sc8[r * PER + 4 + lane / 8];
+    return s;
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x, task = WARP, lane = LANE;
+    uint g = p.nh / p.nkv;                     // query heads per KV head
+    uint kvh = gl_WorkGroupID.y / p.hgroups, head_group = gl_WorkGroupID.y % p.hgroups;
+    uint q0 = gl_WorkGroupID.x * p.bq;
+    if (q0 >= p.t) return;                     // uniform in the workgroup: no barrier below has run
+    uint head_local = task / p.bq, q_local = task % p.bq;
+    uint h = kvh * g + head_group * p.hper + head_local, q = q0 + q_local;
+    bool live = q < p.t && head_local < p.hper && head_group * p.hper + head_local < g;
+    uint qr = min(q, p.t - 1), hr = min(h, p.nh - 1);  // inactive tasks still form a safe address below
+    uint pos0 = uint(p.step.v[0]), last_max = pos0 + p.q_off + min(q0 + p.bq, p.t) - 1, last_q = pos0 + p.q_off + q;
+    uint kvd = p.nkv * HD, kvo = kvh * HD;
+    // Q: per-row int8 (qpack) -- the mode's placement, the row's single scale, and the per-group Q-code sums
+    // the format's exact correction is built from.
+    uint qbase = (qr * p.nh + hr) * HD;
+    uint qw0, qw1;
+    int cA, cB;
+    float dd;
+    qpack(qbase, lane, live, qw0, qw1, cA, cB, dd);
+    float acc[8], m = 0.0, l = 0.0;
+    [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = 0.0;
+    bool first = true;
+    for (uint k0 = 0; k0 <= last_max; k0 += BK) {
+        barrier();
+        // K tile: each warp loads whole key rows; kload expands the mode's codes into the dot words above.
+        // Rows past the last key are zeroed; every task masks k > last_q below, so they are never scored.
+        for (uint wr = task; wr < BK; wr += NWARPS) {
+            uint k = k0 + wr;
+            bool ok = k <= last_max;
+            kload(wr, k, kvh, lane, ok);
+        }
+        // V tile: f16, all threads, as in attn_prefill_tile.comp.
+        for (uint i = tid; i < 8192; i += 1024) {
+            uint r = i / HD, c = i % HD, k = k0 + r;
+            bool ok = k <= last_max;
+            uint off = ok ? k * kvd + kvo + c : 0;
+            sv[i] = ok ? float16_t(ldkv_v(p.vc, off, HD)) : float16_t(0.0);
+        }
+        barrier();
+        if (live) for (uint r = 0; r < BK; r++) {
+            uint k = k0 + r;
+            if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + q, k))) continue;
+            float s = qkscore(qw0, qw1, cA, cB, r, lane);
+            s = (W64 ? warp_sum(s) : subgroupAdd(s)) * dd;
+            float mn = first ? s : max(m, s), c = first ? 0.0 : expf_(m - mn), e = expf_(s - mn);
+            l = first ? e : fma(l, c, e);
+            first = false;
+            [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = fma(e, float(sv[r * HD + tq_idx(j, lane, VKV_MODE)]), acc[j] * c);
+            m = mn;
+        }
+    }
+    if (!live) return;
+    float sk = uint64_t(p.sink) != 0 ? p.sink.v[h] : uintBitsToFloat(0xff800000u);
+    float M = max(m, sk), sc = m == uintBitsToFloat(0xff800000u) ? 0.0 : expf_(m - M);
+    float den = l * sc + (uint64_t(p.sink) == 0 ? 0.0 : expf_(sk - M));
+    float inv = den > 0.0 ? fdiv(sc, den) : 0.0;
+    float ov[8];
+    [[unroll]] for (uint j = 0; j < PER; j++) ov[j] = acc[j] * inv;
+    if (TQ_V) rotate_v(ov, lane);
+    [[unroll]] for (uint j = 0; j < PER; j++) {
+        uint col = tq_idx(j, lane, VKV_MODE);
+        float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[q * p.nh * 2 * HD + h * 2 * HD + HD + col]) : 1.0;
+        p.o.v[q * p.nh * HD + h * HD + col] = ov[j] * gate;
+    }
+}
