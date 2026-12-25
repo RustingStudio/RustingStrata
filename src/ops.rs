@@ -213,9 +213,19 @@ pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 
 
 // Each key serves all query heads. Pack one query once and vectorize across
 // heads, preserving the original accumulation order within each dot product.
-pub(crate) fn pack_heads<const H: usize>(q: &[f32], width: usize) -> Vec<[f32; H]> {
+pub(crate) fn pack_heads_into<const H: usize>(q: &[f32], width: usize, dst: &mut Vec<[f32; H]>) {
     debug_assert_eq!(q.len(), width * H);
-    (0..width).map(|i| std::array::from_fn(|h| q[h * width + i])).collect()
+    dst.clear();
+    dst.reserve(width);
+    for i in 0..width {
+        dst.push(std::array::from_fn(|h| q[h * width + i]));
+    }
+}
+
+pub(crate) fn pack_heads<const H: usize>(q: &[f32], width: usize) -> Vec<[f32; H]> {
+    let mut dst = Vec::with_capacity(width);
+    pack_heads_into::<H>(q, width, &mut dst);
+    dst
 }
 
 #[inline]

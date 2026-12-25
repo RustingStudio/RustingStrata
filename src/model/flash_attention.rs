@@ -6,7 +6,7 @@
 //! - [`super::KvBuf`] (PR #554) for native `F32` and `F16` KV-cache storage,
 //! - [`crate::ops::reductions::ReductionPolicy`] / [`ReductionPrecision`] (PR #629) for
 //!   selectable `F32` / `F64` normalization-sum accumulation, and
-//! - [`crate::ops::packed_dots`] from upstream `ops.rs` for grouped query-head dot products.
+//! - [`crate::ops::pack_heads_into`] and [`crate::ops::packed_dots`] from upstream `ops.rs`.
 //!
 //! Visible KV positions are supplied by the caller as logical-to-physical cell indices
 //! (`cells: &[usize]`), keeping this module compatible with contiguous caches, sparse/SWA
@@ -17,7 +17,7 @@
 //!
 //! - **No implicit F32 → F16 downcast:** `KvBuf::F32` keys and values are read directly
 //!   as `f32` slices; `KvBuf::F16` keys and values are widened to `f32` per tile/row into
-//!   reusable thread-local scratch buffers. Mixed `(F32, F16)` KV pairs are supported natively.
+//!   call/worker-scoped scratch buffers. Mixed `(F32, F16)` KV pairs are supported natively.
 //! - **Reduction policy:** Attention scores (`q · k * scale`) and tile exponentials
 //!   (`exp(score - new_max)`) are computed in `f32`, matching `ops::reductions::softmax_fp64_inner`.
 //!   - Under [`ReductionPrecision::Fp64Accum`], the per-head running partition sum, inter-tile
@@ -29,12 +29,16 @@
 //!   maintained in `f32` (matching `KvBuf::axpy_slice` and `ops::grouped_attention`). When a
 //!   tile raises a head's running maximum (`new_max > old_max`), the existing `f32` output
 //!   accumulator is rescaled once per tile by `alpha = (old_max - new_max).exp()` in `f32`.
-//!   On `x86_64` CPUs with runtime AVX2+FMA support, weighted-value accumulation uses
-//!   `_mm256_fmadd_ps`; other CPUs use portable `*o += w * v`.
+//!   On `x86_64` CPUs with runtime AVX2+FMA support (unless `STRATA_SCALAR` is set),
+//!   weighted-value accumulation uses `_mm256_fmadd_ps`; otherwise it uses portable `*o += w * v`.
+//! - **Non-finite & fallback contract:** All validation checks execute before writing to `out`;
+//!   returning `false` leaves `out` untouched for the fallback path. Inside the attention loop,
+//!   all-`-inf` tiles contribute zero weight without producing `NaN`, while `NaN` or `+inf`
+//!   scores propagate `NaN` consistently with standard two-pass softmax.
 //! - **Equivalence:** Blocked online softmax is mathematically equivalent to ordinary two-pass
-//!   attention but is not bit-identical due to tile-wise rescaling and accumulation order.
+//!   attention (mirroring the `(m, l, acc)` merge invariant used by `host_attn` and GPU
+//!   attention kernels) but is not bit-identical due to tile-wise rescaling and FMA order.
 
-use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use half::f16;
@@ -60,8 +64,9 @@ pub(super) fn cpu_flash_attn_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("STRATA_CPU_FLASH_ATTN").as_deref() == Ok("1"))
 }
 
-/// Reusable per-thread scratch buffers for packed query heads and widened `F16` K/V tiles.
-/// Allocated once per worker thread and reused across layers and decode steps.
+/// Call/worker-scoped scratch buffers reused across sub-groups and tiles within one
+/// `try_attention` call and dropped immediately on return (no persistent TLS retention
+/// and no reentrant `RefCell` borrow hazard).
 #[derive(Default)]
 struct FlashScratch {
     packed4: Vec<[f32; 4]>,
@@ -72,16 +77,12 @@ struct FlashScratch {
     row_v: Vec<f32>,
 }
 
-thread_local! {
-    static SCRATCH: RefCell<FlashScratch> = RefCell::new(FlashScratch::default());
-}
-
 /// Attempt single-query blocked CPU Flash Attention over `cells`.
 ///
 /// Returns `true` when the opt-in path handled the call and populated `out`, or `false`
-/// when disabled or when the configuration/layout is unsupported (attention sinks, invalid
-/// geometry, non-finite scale, or out-of-bounds physical cell offsets), signaling the
-/// caller to fall back cleanly to the standard attention path.
+/// (without modifying `out`) when disabled or when the configuration/layout is unsupported
+/// (attention sinks, invalid geometry, non-finite scale, or out-of-bounds physical cell
+/// offsets), signaling the caller to fall back cleanly to the standard attention path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_attention(
     q: &[f32],
@@ -96,6 +97,7 @@ pub(super) fn try_attention(
     has_sinks: bool,
     reduction: ReductionPolicy,
 ) -> bool {
+    // Perform every eligibility and bounds check before mutating `out`.
     if !cpu_flash_attn_enabled() || has_sinks {
         return false;
     }
@@ -141,21 +143,44 @@ pub(super) fn try_attention(
         if total_sub_groups > 1 && cells.len() >= PARALLEL_MIN_CELLS {
             out.par_chunks_mut(chunk_elems)
                 .enumerate()
-                .for_each(|(sg, out_chunk)| {
+                .for_each_init(FlashScratch::default, |scratch, (sg, out_chunk)| {
                     let kv_head = sg / sub_groups_per_kv;
                     let q_chunk = &q[sg * chunk_elems..(sg + 1) * chunk_elems];
-                    run_group_4(
-                        q_chunk, out_chunk, kc, vc, kv_head, n_head_kv, head_dim, scale, cells,
+                    flash_group::<4>(
+                        q_chunk,
+                        out_chunk,
+                        kc,
+                        vc,
+                        kv_head,
+                        n_head_kv,
+                        head_dim,
+                        scale,
+                        cells,
                         precision,
+                        &mut scratch.packed4,
+                        &mut scratch.tile_k,
+                        &mut scratch.row_v,
                     );
                 });
         } else {
+            let mut scratch = FlashScratch::default();
             for (sg, out_chunk) in out.chunks_exact_mut(chunk_elems).enumerate() {
                 let kv_head = sg / sub_groups_per_kv;
                 let q_chunk = &q[sg * chunk_elems..(sg + 1) * chunk_elems];
-                run_group_4(
-                    q_chunk, out_chunk, kc, vc, kv_head, n_head_kv, head_dim, scale, cells,
+                flash_group::<4>(
+                    q_chunk,
+                    out_chunk,
+                    kc,
+                    vc,
+                    kv_head,
+                    n_head_kv,
+                    head_dim,
+                    scale,
+                    cells,
                     precision,
+                    &mut scratch.packed4,
+                    &mut scratch.tile_k,
+                    &mut scratch.row_v,
                 );
             }
         }
@@ -167,19 +192,20 @@ pub(super) fn try_attention(
         if n_head_kv > 1 && cells.len() >= PARALLEL_MIN_CELLS {
             out.par_chunks_mut(kv_group_elems)
                 .enumerate()
-                .for_each(|(kv_head, out_kv)| {
+                .for_each_init(FlashScratch::default, |scratch, (kv_head, out_kv)| {
                     let q_kv = &q[kv_head * kv_group_elems..(kv_head + 1) * kv_group_elems];
                     run_kv_head_general(
                         q_kv, out_kv, kc, vc, kv_head, n_head_kv, head_dim, gqa, scale, cells,
-                        precision,
+                        precision, scratch,
                     );
                 });
         } else {
+            let mut scratch = FlashScratch::default();
             for (kv_head, out_kv) in out.chunks_exact_mut(kv_group_elems).enumerate() {
                 let q_kv = &q[kv_head * kv_group_elems..(kv_head + 1) * kv_group_elems];
                 run_kv_head_general(
                     q_kv, out_kv, kc, vc, kv_head, n_head_kv, head_dim, gqa, scale, cells,
-                    precision,
+                    precision, &mut scratch,
                 );
             }
         }
@@ -201,12 +227,13 @@ fn run_kv_head_general(
     scale: f32,
     cells: &[usize],
     precision: ReductionPrecision,
+    scratch: &mut FlashScratch,
 ) {
     let mut head = 0;
     while head + 4 <= gqa {
         let lo = head * head_dim;
         let hi = (head + 4) * head_dim;
-        run_group_4(
+        flash_group::<4>(
             &q_kv[lo..hi],
             &mut out_kv[lo..hi],
             kc,
@@ -217,6 +244,9 @@ fn run_kv_head_general(
             scale,
             cells,
             precision,
+            &mut scratch.packed4,
+            &mut scratch.tile_k,
+            &mut scratch.row_v,
         );
         head += 4;
     }
@@ -225,7 +255,7 @@ fn run_kv_head_general(
         let lo = head * head_dim;
         let hi = gqa * head_dim;
         match rem {
-            3 => run_group_3(
+            3 => flash_group::<3>(
                 &q_kv[lo..hi],
                 &mut out_kv[lo..hi],
                 kc,
@@ -236,8 +266,11 @@ fn run_kv_head_general(
                 scale,
                 cells,
                 precision,
+                &mut scratch.packed3,
+                &mut scratch.tile_k,
+                &mut scratch.row_v,
             ),
-            2 => run_group_2(
+            2 => flash_group::<2>(
                 &q_kv[lo..hi],
                 &mut out_kv[lo..hi],
                 kc,
@@ -248,8 +281,11 @@ fn run_kv_head_general(
                 scale,
                 cells,
                 precision,
+                &mut scratch.packed2,
+                &mut scratch.tile_k,
+                &mut scratch.row_v,
             ),
-            1 => run_group_1(
+            1 => flash_group::<1>(
                 &q_kv[lo..hi],
                 &mut out_kv[lo..hi],
                 kc,
@@ -260,113 +296,12 @@ fn run_kv_head_general(
                 scale,
                 cells,
                 precision,
+                &mut scratch.packed1,
+                &mut scratch.tile_k,
+                &mut scratch.row_v,
             ),
             _ => unreachable!(),
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_group_4(
-    q: &[f32],
-    out: &mut [f32],
-    kc: &KvBuf,
-    vc: &KvBuf,
-    kv_head: usize,
-    n_head_kv: usize,
-    head_dim: usize,
-    scale: f32,
-    cells: &[usize],
-    precision: ReductionPrecision,
-) {
-    SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let FlashScratch { packed4, tile_k, row_v, .. } = &mut *scratch;
-        flash_group::<4>(
-            q, out, kc, vc, kv_head, n_head_kv, head_dim, scale, cells, precision, packed4,
-            tile_k, row_v,
-        );
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_group_3(
-    q: &[f32],
-    out: &mut [f32],
-    kc: &KvBuf,
-    vc: &KvBuf,
-    kv_head: usize,
-    n_head_kv: usize,
-    head_dim: usize,
-    scale: f32,
-    cells: &[usize],
-    precision: ReductionPrecision,
-) {
-    SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let FlashScratch { packed3, tile_k, row_v, .. } = &mut *scratch;
-        flash_group::<3>(
-            q, out, kc, vc, kv_head, n_head_kv, head_dim, scale, cells, precision, packed3,
-            tile_k, row_v,
-        );
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_group_2(
-    q: &[f32],
-    out: &mut [f32],
-    kc: &KvBuf,
-    vc: &KvBuf,
-    kv_head: usize,
-    n_head_kv: usize,
-    head_dim: usize,
-    scale: f32,
-    cells: &[usize],
-    precision: ReductionPrecision,
-) {
-    SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let FlashScratch { packed2, tile_k, row_v, .. } = &mut *scratch;
-        flash_group::<2>(
-            q, out, kc, vc, kv_head, n_head_kv, head_dim, scale, cells, precision, packed2,
-            tile_k, row_v,
-        );
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_group_1(
-    q: &[f32],
-    out: &mut [f32],
-    kc: &KvBuf,
-    vc: &KvBuf,
-    kv_head: usize,
-    n_head_kv: usize,
-    head_dim: usize,
-    scale: f32,
-    cells: &[usize],
-    precision: ReductionPrecision,
-) {
-    SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let FlashScratch { packed1, tile_k, row_v, .. } = &mut *scratch;
-        flash_group::<1>(
-            q, out, kc, vc, kv_head, n_head_kv, head_dim, scale, cells, precision, packed1,
-            tile_k, row_v,
-        );
-    });
-}
-
-/// Pack `H` query heads of width `hd` into a reusable buffer with the same `[f32; H]`
-/// layout as `ops::pack_heads::<H>`, avoiding per-call heap allocation.
-#[inline]
-fn pack_heads_into<const H: usize>(q: &[f32], hd: usize, dst: &mut Vec<[f32; H]>) {
-    debug_assert_eq!(q.len(), H * hd);
-    dst.clear();
-    dst.reserve(hd);
-    for d in 0..hd {
-        dst.push(std::array::from_fn(|h| q[h * hd + d]));
     }
 }
 
@@ -391,7 +326,7 @@ fn flash_group<const H: usize>(
     debug_assert_eq!(out.len(), H * hd);
 
     out.fill(0.0);
-    pack_heads_into::<H>(q, hd, packed_q);
+    ops::pack_heads_into::<H>(q, hd, packed_q);
     let packed: &[[f32; H]] = packed_q.as_slice();
 
     let mut running_max = [f32::NEG_INFINITY; H];
@@ -534,11 +469,19 @@ fn flash_group<const H: usize>(
     }
 }
 
+/// Respect the repository-wide `STRATA_SCALAR` override so SIMD helpers can be forced off.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn simd_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("STRATA_SCALAR").is_none())
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn has_avx() -> bool {
     static HAS: OnceLock<bool> = OnceLock::new();
-    *HAS.get_or_init(|| std::is_x86_feature_detected!("avx"))
+    *HAS.get_or_init(|| simd_allowed() && std::is_x86_feature_detected!("avx"))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -546,7 +489,9 @@ fn has_avx() -> bool {
 fn has_avx2_fma() -> bool {
     static HAS: OnceLock<bool> = OnceLock::new();
     *HAS.get_or_init(|| {
-        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        simd_allowed()
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
     })
 }
 
@@ -555,12 +500,14 @@ fn has_avx2_fma() -> bool {
 fn has_avx_f16c() -> bool {
     static HAS: OnceLock<bool> = OnceLock::new();
     *HAS.get_or_init(|| {
-        std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("f16c")
+        simd_allowed()
+            && std::is_x86_feature_detected!("avx")
+            && std::is_x86_feature_detected!("f16c")
     })
 }
 
 /// Widen a slice of `f16` values into `dst`, using runtime-detected AVX+F16C on `x86_64`
-/// with a portable scalar fallback.
+/// (unless `STRATA_SCALAR` is set) with a portable scalar fallback.
 #[inline]
 fn f16_slice_to_f32(src: &[f16], dst: &mut [f32]) {
     debug_assert_eq!(src.len(), dst.len());
@@ -598,7 +545,7 @@ unsafe fn f16_slice_to_f32_f16c(src: &[f16], dst: &mut [f32]) {
 }
 
 /// Multiply every element in `dst` by `factor`, using runtime-detected AVX on `x86_64`
-/// with a portable scalar fallback.
+/// (unless `STRATA_SCALAR` is set) with a portable scalar fallback.
 #[inline]
 fn scale_f32_slice(dst: &mut [f32], factor: f32) {
     #[cfg(target_arch = "x86_64")]
@@ -634,7 +581,8 @@ unsafe fn scale_f32_slice_avx(dst: &mut [f32], factor: f32) {
     }
 }
 
-/// Accumulate `out[h * hd + d] += weights[h] * v[d]` for `h in 0..H`, reusing `v` across all `H` heads.
+/// Accumulate `out[h * hd + d] += weights[h] * v[d]` for `h in 0..H`, reusing `v` across all
+/// `H` heads. Uses runtime-detected AVX2+FMA on `x86_64` (unless `STRATA_SCALAR` is set).
 #[inline]
 fn axpy_heads<const H: usize>(out: &mut [f32], hd: usize, v: &[f32], weights: [f32; H]) {
     debug_assert_eq!(out.len(), H * hd);
