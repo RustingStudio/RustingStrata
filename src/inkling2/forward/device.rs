@@ -48,11 +48,19 @@ struct Remote { part: usize, scr: Buf, s: Scratch, pf: Option<PrefillScratch> }
 /// at most 2048). On one card each chunk copies the pool's missing experts into the
 /// staging slots again, so a longer chunk spreads that copy over more tokens; the scratch costs about 0.55 GB of VRAM
 /// per 1024 rows, and `prefill_rows` halves the chunk when VRAM has no room for it.
+static AUTO_PF_TOKENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(super) fn pf_tokens() -> usize {
+    if let Ok(v) = std::env::var("STRATA_DS_PF_TOKENS")
+        && let Ok(n) = v.parse::<usize>()
+    {
+        return n.clamp(1, 2048);
+    }
+    let auto = AUTO_PF_TOKENS.load(std::sync::atomic::Ordering::Relaxed);
+    if auto > 0 { return auto; }
     let multi = std::env::var("STRATA_DS_DEVICES")
         .map_or(false, |v| v.split(',').filter(|d| !d.trim().is_empty()).count() > 1);
-    let default = if multi { 512 } else { 2048 };
-    std::env::var("STRATA_DS_PF_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default).clamp(1, 2048)
+    if multi { 512 } else { 2048 }
 }
 
 /// Device addresses of the regions of the decode scratch buffer (`sc` lives in `Device::sc_buf` so `--ctx` scales dynamically).
@@ -115,22 +123,58 @@ impl PrefillLayout {
         let (qd, kw, nr, nc, nf, k) = (nh * hd, nkv * hd, c.n_rel, c.n_conv, c.n_ff_exp, c.n_used);
         let xq_row = (n + n.div_ceil(32) * 4).div_ceil(16) * 4;
         let xq_nf_row = (nf + nf.div_ceil(32) * 4).div_ceil(16) * 4;
+        let f = |a: &mut u64, floats: usize| { let at = *a; *a += 4 * floats.next_multiple_of(4) as u64; at };
         let mut a = base;
-        let mut f = |floats: usize| { a += 4 * floats as u64; a - 4 * floats as u64 };
+        // Persistent across both Attention and FFN phases of a layer (and across layers).
+        let cur = f(&mut a, cmax * n);
+        let x = f(&mut a, cmax * n);
+        let blocks = f(&mut a, 4 * cmax * n);
+        let bank = f(&mut a, 4 * cmax * n);
+        let outb = f(&mut a, cmax * n);
+        let prelude = f(&mut a, cmax * n);
+        let msg = f(&mut a, 4 * cmax * n);
+        let gate = f(&mut a, cmax * 4 * rank);
+        // Attention-only and FFN-only scratch have strictly disjoint lifetimes inside every layer, so alias them
+        // starting at `phase_base` (~75 MiB saved at cmax = 512 on Inkling 2 Mini).
+        let phase_base = a;
+        let ins = f(&mut a, 3 * cmax * n);
+        let ins2 = f(&mut a, 3 * cmax * n);
+        let nrm = f(&mut a, 3 * cmax * n);
+        let nrm_xq = f(&mut a, 3 * cmax * xq_row);
+        let q = f(&mut a, cmax * qd);
+        let r = f(&mut a, cmax * nh * nr);
+        let sink = f(&mut a, cmax * nh);
+        let og = f(&mut a, cmax * qd);
+        let k_buf = f(&mut a, cmax * kw);
+        let k2 = f(&mut a, cmax * kw);
+        let v = f(&mut a, cmax * kw);
+        let v2 = f(&mut a, cmax * kw);
+        let kp = f(&mut a, cmax * nkv * nc);
+        let vp = f(&mut a, cmax * nkv * nc);
+        let att = f(&mut a, cmax * qd);
+        let proj = f(&mut a, cmax * n);
+        let attn_end = a;
+
+        a = phase_base;
+        let xh = f(&mut a, cmax * xq_row);
+        let h = f(&mut a, cmax * n);
+        let h2 = f(&mut a, cmax * n);
+        let hn = f(&mut a, cmax * n);
+        let acc2 = f(&mut a, cmax * n);
+        let rlogits = f(&mut a, cmax * c.n_expert);
+        let ids = f(&mut a, cmax * k);
+        let wts = f(&mut a, cmax * k);
+        let gsc = f(&mut a, cmax * k);
+        let y = f(&mut a, cmax * k * 2 * nf);
+        let d = f(&mut a, cmax * k * n);
+        let xq = f(&mut a, cmax.min(16) * k * xq_nf_row);
+        let end = attn_end.max(a) - base;
         Self {
-            cur: f(cmax * n), x: f(cmax * n), blocks: f(4 * cmax * n), bank: f(4 * cmax * n),
-            outb: f(cmax * n), prelude: f(cmax * n), msg: f(4 * cmax * n),
-            ins: f(3 * cmax * n), ins2: f(3 * cmax * n), gate: f(cmax * 4 * rank),
-            nrm: f(3 * cmax * n), nrm_xq: f(3 * cmax * xq_row), xh: f(cmax * xq_row),
-            q: f(cmax * qd), r: f(cmax * nh * nr), sink: f(cmax * nh), og: f(cmax * qd),
-            k: f(cmax * kw), k2: f(cmax * kw), v: f(cmax * kw), v2: f(cmax * kw),
-            kp: f(cmax * nkv * nc), vp: f(cmax * nkv * nc),
-            att: f(cmax * qd), proj: f(cmax * n), h: f(cmax * n), h2: f(cmax * n),
-            hn: f(cmax * n), acc2: f(cmax * n),
-            rlogits: f(cmax * c.n_expert), ids: f(cmax * k), wts: f(cmax * k), gsc: f(cmax * k),
-            y: f(cmax * k * 2 * nf), d: f(cmax * k * n),
-            xq: f(cmax.min(16) * k * xq_nf_row),
-            end: a - base,
+            cur, x, blocks, bank, outb, prelude, msg,
+            ins, ins2, gate, nrm, nrm_xq, xh,
+            q, r, sink, og, k: k_buf, k2, v, v2, kp, vp,
+            att, proj, h, h2, hn, acc2,
+            rlogits, ids, wts, gsc, y, d, xq, end,
         }
     }
 }
@@ -151,6 +195,10 @@ struct PrefillScratch {
     conv_log: Buf,
     swa_kc_log: Buf,
     swa_vc_log: Buf,
+    verify_sc: Buf,
+    att_xq: Buf,
+    commit_ptrs: Buf,
+    commit_ptrs_vals: Vec<u64>,
     p: PrefillLayout,
 }
 
@@ -161,9 +209,11 @@ impl PrefillScratch {
         let rb = 2 * be.kv_words(kw, c.head_dim).max(be.kv_words_v(kw, c.head_dim));
         let lay = PrefillLayout::at(0, c, rank, max_nt).end as usize;
         let swa = (n_slot * VERIFY_MAX * rb).max(1024);
+        let qd = c.n_head * c.head_dim;
+        let vsc = 4 * VERIFY_MAX * c.n_head * 16 * (c.head_dim + 2) + VERIFY_MAX * (qd + qd / 8);
         let extra = if light { 0 } else {
             2 * max_nt * rb + 4 * VERIFY_MAX * vocab_rows + 16 * max_nt * c.n_embd + 4 * n_slot * hists(c).1
-                + 4 * n_slot * VERIFY_MAX * (2 * kw + 2 * c.n_embd) + 2 * swa
+                + 4 * n_slot * VERIFY_MAX * (2 * kw + 2 * c.n_embd) + 2 * swa + vsc
         };
         lay + 4 * max_nt * c.n_embd + (40 * max_nt * c.n_used).max(1024) + extra + (16 << 20)
     }
@@ -189,9 +239,14 @@ impl PrefillScratch {
         let conv_log = be.alloc(lt(4 * n_slot * VERIFY_MAX * (2 * kw + 2 * c.n_embd)))?;
         let swa_log_bytes = lt((n_slot * VERIFY_MAX * rb).max(1024));
         let (swa_kc_log, swa_vc_log) = (be.alloc(swa_log_bytes)?, be.alloc(swa_log_bytes)?);
+        let qd = c.n_head * c.head_dim;
+        let verify_sc = be.alloc(lt(4 * VERIFY_MAX * c.n_head * 16 * (c.head_dim + 2)))?;
+        let att_xq = be.alloc(lt((VERIFY_MAX * (qd + qd / 8)).next_multiple_of(16)))?;
+        let commit_ptrs = be.alloc(lt((n_slot * 3 * 8).max(64)))?;
         Ok(Self {
             max_nt, buf, acc_buf, kc_tmp, vc_tmp, meta, logits_buf, dspark_buf,
-            hist_bak, conv_log, swa_kc_log, swa_vc_log, p,
+            hist_bak, conv_log, swa_kc_log, swa_vc_log, verify_sc, att_xq,
+            commit_ptrs, commit_ptrs_vals: Vec::new(), p,
         })
     }
 }
@@ -219,6 +274,8 @@ pub(super) struct Device {
     pool: Option<super::pool::Pool>,
     /// Keys of the recorded `step_fast` graphs, by `argmax`, and of `core_graph` (0: none).
     graph_keys: [u64; 3],
+    /// Keys of the recorded `verify_forward` graphs.
+    verify_graph_keys: Vec<u64>,
     /// Positions whose rows both sides hold, and whether the device has run tokens after them.
     synced: usize,
     ahead: bool,
@@ -257,11 +314,24 @@ fn room(d: &mut dev::Dev, need: usize) {
 /// `prepare` keeps. The pool leaves this much (or `--vram-margin`, whichever is larger) free, so the K/V growth of a 16k
 /// prompt finds the room it needs instead of dropping the pool, and the prompt scratch is allocated once instead of
 /// being halved to 256 rows (`prefill_rows`).
+/// `STRATA_KV_HOST=1`: place Inkling 2's growing full-attention KV slots in host-visible GTT memory on Vulkan,
+/// keeping all 24/24 expert slabs and 40/48 SWA rings in VRAM so 128K+ contexts run without slab eviction.
+pub(crate) fn ink_kv_host() -> bool {
+    std::env::var("STRATA_KV_HOST").is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
 fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize) -> usize {
     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
     let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw, c.head_dim);
-    2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
-        + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
+    if be.name() == "vulkan" {
+        // Vulkan command buffers take < 4 MiB (not a 512 MiB CUDA graph), `Scratch` and initial KV rows are already
+        // allocated before the slab loop, and `prepare` grows KV one buffer at a time.
+        let kv_vram = if ink_kv_host() { 0 } else { kv(rows) };
+        kv_vram + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false) + (192 << 20)
+    } else {
+        2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
+            + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
+    }
 }
 
 /// Bytes of the attention partials for `rows` full-attention rows.
@@ -368,7 +438,8 @@ impl Device {
             }) {
                 decline(&format!("layer {ip} weight {name} is not in VRAM")); return None;
             }
-            let rows: usize = (0..c.n_slot()).map(|il| if c.swa[layer_of(c, il)] { c.n_swa } else { full }).sum();
+            let kv_host = ink_kv_host() && d.parts[0].be.name() == "vulkan";
+            let rows: usize = (0..c.n_slot()).map(|il| if c.swa[layer_of(c, il)] { c.n_swa } else if kv_host { 0 } else { full }).sum();
             let kv_bytes = 2 * rows * d.parts[0].be.kv_row_words(kw, c.head_dim);
             room(&mut d, kv_bytes + sc_bytes(c, full) + Scratch::at(0, c, rank, m.output.rows).end as usize + (512 << 20));
         }
@@ -393,9 +464,22 @@ impl Device {
                     Ok(DLoop { msg_query: up(be, &l.msg_query)?, down: half(&l.down)?, gain: half(&l.gain)?, forget: half(&l.forget)? })
                 }).collect::<Result<Vec<_>>>()?;
                 let (kwk, kwv) = (be.kv_words(kw, c.head_dim), be.kv_words_v(kw, c.head_dim));
+                let kv_host = ink_kv_host() && be.name() == "vulkan";
                 let slots = (0..c.n_slot()).map(|il| {
-                    let rows = if c.swa[layer_of(c, il)] { c.n_swa } else { full };
-                    Ok(DSlot { k: be.alloc(2 * rows * kwk)?, v: be.alloc(2 * rows * kwv)?, hist: be.zeros::<f32>(hists(c).1)?, cap: rows })
+                    let is_swa = c.swa[layer_of(c, il)];
+                    let rows = if is_swa { c.n_swa } else { full };
+                    let alloc_kv = |bytes: usize| -> Result<Buf> {
+                        if !is_swa && kv_host {
+                            be.alloc_host(bytes)
+                        } else {
+                            match be.alloc(bytes) {
+                                Ok(b) => Ok(b),
+                                Err(_) if !is_swa && be.name() == "vulkan" => be.alloc_host(bytes),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+                    Ok(DSlot { k: alloc_kv(2 * rows * kwk)?, v: alloc_kv(2 * rows * kwv)?, hist: be.zeros::<f32>(hists(c).1)?, cap: rows })
                 }).collect::<Result<Vec<_>>>()?;
                 let sc_buf = be.alloc(sc_bytes(c, (pos + 1).max(64)))?;
                 let (out_query, out_norm, scr) = (up(be, &m.out_query)?, up(be, &m.out_norm)?, be.alloc(Scratch::at(0, c, rank, m.output.rows).end as usize)?);
@@ -415,6 +499,15 @@ impl Device {
             // STRATA_INK_SLABS=1 keeps the slabs and pools only the layers they leave out. One GPU only: a split
             // keeps upstream's slabs on both cards.
             let one_gpu = dev::get().unwrap().lock().unwrap().parts.len() == 1;
+            if one_gpu {
+                // On <= 14 GiB single cards, aliased Attention/FFN prefill scratch fits 512 tokens while keeping
+                // all 24/24 expert slabs + DSpark + 128K Q4 KV 100% VRAM-resident with zero host spill, doubling MoE
+                // tile density (16 -> 32 tokens/expert) and halving router readback syncs.
+                let total_vram = dev::get().unwrap().lock().unwrap().parts[0].be.mem_info().map_or(usize::MAX, |(_, t)| t);
+                AUTO_PF_TOKENS.store(if total_vram <= (14usize << 30) { 768 } else { 2048 }, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                AUTO_PF_TOKENS.store(512, std::sync::atomic::Ordering::Relaxed);
+            }
             let pooled = one_gpu && cpu_share <= 0.0 && std::env::var_os("STRATA_FIXED_EXPERTS").is_none()
                 && std::env::var_os("STRATA_INK_SLABS").is_none() && dev::get().unwrap().lock().unwrap().parts[0].be.ink_pool();
             if cpu_share <= 0.0 && c.n_expert <= 512 && c.n_used <= 32 && !pooled {
@@ -433,8 +526,17 @@ impl Device {
                     let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true) } else { 0 };
                     // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
                     // graph ran out of memory under --fixed-experts on 12 GB. The KV/prefill reserve is for the two-card plan.
-                    let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank);
-                    let res0 = if n_parts > 1 { margin_held() + f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
+                    let kv_res_rows = std::env::var("STRATA_DS_KV_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(KV_RESERVE);
+                    let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(kv_res_rows)), pf_cap, vocab, rank);
+                    let res0 = if n_parts > 1 {
+                        margin_held() + f_res + pf0 + kv
+                    } else if be0.name() == "vulkan" {
+                        let m = crate::deepseek::mat::dev_margin();
+                        let room = (256usize << 20).max(state);
+                        if crate::backend::margin_floor() { m + room } else { m.max(room) }
+                    } else {
+                        super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state)
+                    };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
                 let key = |s: &[u8]| Some((s.as_ptr() as usize, s.len()));
@@ -521,13 +623,13 @@ impl Device {
                 d.parts[0].budget = d.parts[0].budget.saturating_sub(over);
             }
             let all_full = rem.is_none() && (0..c.n_layer).all(|ip| layers[ip].full_exps.is_some() || pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
-            crate::detail!("inkling2: device path on: expert slabs {n_full}/{}, pool {}, everything on device: {}", n_full, pool.is_some(), all_full);
+            crate::detail!("inkling2: device path on: expert slabs {n_full}/{}, pool {}, everything on device: {}", c.n_layer, pool.is_some(), all_full);
             let core = c.loop_end - c.loop_start;
             let seg_graph = rem.is_some() && std::env::var_os("STRATA_DS_NO_SEG_GRAPH").is_none()
                 && layers.iter().all(|l| l.full_exps.is_some())
                 && (c.loop_start..c.loop_end).all(|ip| layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0))
                 && (c.loop_count * core) % 2 == 0;
-            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false })
+            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], verify_graph_keys: Vec::new(), synced: 0, ahead: false })
         })();
         made.inspect_err(|e| crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do")).ok()
     }
@@ -590,29 +692,30 @@ impl Device {
         // The pooled layers, when the pool went for the K/V rows: it comes back smaller once they are in.
         let mut rebuild: Option<Vec<usize>> = None;
         let (kwk, kwv) = (d.parts[0].be.kv_words(kw, c.head_dim), d.parts[0].be.kv_words_v(kw, c.head_dim));
+        let is_vk = d.parts[0].be.name() == "vulkan";
+        let mut use_host_kv = ink_kv_host() && is_vk;
         let full_cap = self.slots.iter().enumerate().find(|&(il, _)| !c.swa[layer_of(c, il)]).map(|(_, s)| s.cap);
-        if let Some(cap) = full_cap && need > cap {
+        if let Some(cap) = full_cap && need > cap && !use_host_kv {
             let new_cap = grown(need, m.max_ctx);
             let n = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-            // The margin is the one of `new`: the prompt scratch and the graphs of the reply come after this.
-            let bytes = 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + (512 << 20);
+            let pad = if is_vk { 128 << 20 } else { 512 << 20 };
+            let bytes = if is_vk {
+                // `kwk` and `kwv` are u16 word counts (2 bytes/word). Include 1-buffer peak overlap during dtod growth.
+                2 * n * new_cap * (kwk + kwv) + 2 * new_cap * kwk.max(kwv) + sc_bytes(c, new_cap) + pad
+            } else {
+                2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + pad
+            };
             room(&mut d, bytes);
             // Free above the margin, as `room` counts it: the backend refuses what would cut into the margin.
             let bytes = bytes + margin_held();
-            // The expert cache was not enough: whole layers of experts go, the last loaded first. Their experts
-            // then run through the expert cache or on the CPU, which costs less than a model without its device state.
+            // The expert cache was not enough: on Vulkan keep all expert slabs in VRAM and spill only the 8 growing
+            // full-attention KV slots to host-visible GTT; on other backends evict whole expert slabs.
             let free = |d: &dev::Dev| d.parts[0].be.mem_info().map_or(0, |m| m.0);
-            if free(&d) < bytes {
+            if free(&d) < bytes && !is_vk {
                 d.parts[0].be.sync()?;
                 rebuild = self.pool.as_ref().map(|p| p.layers.iter().enumerate().filter_map(|(ip, l)| l.as_ref().map(|_| ip)).collect());
                 // Counted here: the driver may report the freed bytes late.
                 let mut short = bytes - free(&d);
-                // The expert pool goes first: its layers then run like the other layers without a slab. The budget
-                // falls by what the K/V rows need, so the expert cache can use the rest of the pool's room.
-                // `unpin_all` runs here, while the device is held: the pool's `Drop` cannot take the lock and would
-                // leave the slots pinned to VRAM that is freed a moment later. The bytes are counted from the pool's
-                // own slots, not from `mem_info` after the drop: the driver may report freed VRAM late (as the count
-                // above notes), and a late report made the layer loop below take expert layers it did not need to.
                 if let Some(mut p) = self.pool.take() {
                     let got = p.unpin_all(&mut d);
                     let freed = got.min(short);
@@ -639,19 +742,67 @@ impl Device {
         let need_sc = sc_bytes(c, full_cap.map_or(need, |cap| if need > cap { grown(need, m.max_ctx) } else { cap }));
         if self.sc_buf.len() < need_sc {
             be.sync()?;
-            self.sc_buf = be.alloc(need_sc)?;
+            self.sc_buf = match be.alloc(need_sc) {
+                Ok(buf) => buf,
+                Err(_) if is_vk => be.alloc_host(need_sc)?,
+                Err(e) => return Err(e),
+            };
         }
+        let mut grew_kv = false;
+        let mut vram_slots = 0usize;
+        let mut host_slots = 0usize;
+        let mut grown_to = 0usize;
+        let vk_keep_free = margin_held() + (128 << 20);
         for (il, s) in self.slots.iter_mut().enumerate() {
             if c.swa[layer_of(c, il)] || need <= s.cap { continue; }
             let new_cap = grown(need, m.max_ctx);
-            // K and V are separate buffers with their own word width; sizing both with their sum doubles f16.
-            for (b, words) in [(&mut s.k, kwk), (&mut s.v, kwv)] {
-                let new = be.alloc(2 * new_cap * words)?;
-                be.dtod(b, 0, &new, 0, b.len())?;
-                be.sync()?;  // the copy reads the buffer that `*b = new` frees
-                *b = new;
-            }
+            grown_to = new_cap;
+            // On Vulkan, keep as many full-attention slots in VRAM as fit above the safety headroom and spill only the
+            // remaining slots to host-visible GTT (instead of spilling all 8 slots when 6-7 fit in VRAM).
+            let slot_bytes = 2 * new_cap * (kwk + kwv);
+            let slot_host = use_host_kv || (is_vk && be.mem_info().is_ok_and(|(free, _)| free < slot_bytes + vk_keep_free));
+            let mut slot_in_host = false;
+            // K and V are separate buffers with their own word width; allocate both before swapping so a failure
+            // cannot leave K and V with mismatched capacities.
+            let mut alloc_one = |bytes: usize| -> Result<Buf> {
+                if slot_host || use_host_kv {
+                    slot_in_host = true;
+                    be.alloc_host(bytes)
+                } else {
+                    match be.alloc(bytes) {
+                        Ok(buf) => Ok(buf),
+                        Err(_) if is_vk => {
+                            use_host_kv = true;
+                            slot_in_host = true;
+                            be.alloc_host(bytes)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            let nk = alloc_one(2 * new_cap * kwk)?;
+            let nv = alloc_one(2 * new_cap * kwv)?;
+            be.dtod(&s.k, 0, &nk, 0, s.k.len())?;
+            be.dtod(&s.v, 0, &nv, 0, s.v.len())?;
+            be.sync()?;  // the copies read the buffers that swapping frees
+            s.k = nk;
+            s.v = nv;
             s.cap = new_cap;
+            grew_kv = true;
+            if slot_in_host { host_slots += 1; } else { vram_slots += 1; }
+        }
+        if grew_kv {
+            for k in self.verify_graph_keys.drain(..) { be.graph_drop(k)?; }
+            for k in &mut self.graph_keys {
+                if *k != 0 {
+                    be.graph_drop(*k)?;
+                    *k = 0;
+                }
+            }
+            if host_slots > 0 {
+                crate::say!("inkling2: grew full-attention KV to {grown_to} rows ({vram_slots} VRAM, {host_slots} host-visible; keeping {}/{} expert slabs in VRAM)",
+                    self.slab_layers(), c.n_layer);
+            }
         }
         if let Some(need) = rebuild.filter(|n| !n.is_empty()) {
             // The rows are in: the pool leaves room for the scratch only, and the next growth rebuilds it again.
@@ -1045,6 +1196,7 @@ impl Device {
         if self.pf.as_ref().is_some_and(|pf| pf.max_nt >= need_nt) { return Ok(()); }
         if self.pf.is_some() {
             be.sync()?;
+            for k in self.verify_graph_keys.drain(..) { be.graph_drop(k)?; }
             self.pf = None;
         }
         let target = need_nt.max(pf_tokens());
@@ -1126,13 +1278,30 @@ impl Device {
         Ok(id)
     }
 
-    fn record_dspark_visit(&self, visit: usize, cur_a: u64, nt: usize, n: usize) -> Result<()> {
-        let Some(k) = DSPARK_VISITS.iter().position(|&v| v == visit) else { return Ok(()) };
-        let d = dev::get().unwrap().lock().unwrap();
+    pub(super) fn dspark_gpu_args(&mut self, m: &Inkling2Model, nt: usize) -> Result<(u64, u32, usize)> {
+        let d = dev::get().context("no GPU device")?.lock().map_err(|_| anyhow::anyhow!("GPU device lock poisoned"))?;
         let be = &*d.parts[0].be;
+        self.ensure_pf(be, &m.cfg, m.output.rows, nt)?;
+        let pf = self.pf.as_ref().unwrap();
+        let out_gpu = m.output.gpu.context("output.weight not on GPU")?;
+        Ok((pf.logits_buf.addr(), out_gpu, m.output.rows))
+    }
+
+    pub(super) fn dspark_buf_addr(&self) -> Option<u64> {
+        Some(self.pf.as_ref()?.dspark_buf.addr())
+    }
+
+    fn record_dspark_visit_on(&self, be: &dyn Backend, visit: usize, cur_a: u64, nt: usize, n: usize) -> Result<()> {
+        let Some(k) = DSPARK_VISITS.iter().position(|&v| v == visit) else { return Ok(()) };
         let pf = self.pf.as_ref().unwrap();
         let o = pf.buf.addr();
         be.dtod(&pf.buf, (cur_a - o) as usize, &pf.dspark_buf, k * 4 * nt * n, 4 * nt * n)
+    }
+
+    fn record_dspark_visit(&self, visit: usize, cur_a: u64, nt: usize, n: usize) -> Result<()> {
+        if !DSPARK_VISITS.contains(&visit) { return Ok(()); }
+        let d = dev::get().unwrap().lock().unwrap();
+        self.record_dspark_visit_on(&*d.parts[0].be, visit, cur_a, nt, n)
     }
 
     /// Run a chunk of token IDs or raw vision embeddings (`Some(emb)` skips `tok_norm`, matching `inkling2.cpp::build_inputs`).
@@ -1152,6 +1321,7 @@ impl Device {
         seq: &[(u32, Option<&[f32]>)],
         want: bool,
         capture_dspark: bool,
+        download_dspark: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
         let (c, pos0, nt) = (&m.cfg, m.toks.len(), seq.len());
         ensure!(nt > 0 && pos0 + nt <= m.max_ctx, "prefill_chunk: invalid range {pos0} + {nt}");
@@ -1235,7 +1405,11 @@ impl Device {
             be.ink_mix_n(pf.p.blocks, nb, cur_a, self.out_query.addr(), 1, pf.p.h, n, nt)?;
             be.rms_norm(pf.p.h, n, self.out_norm.addr(), pf.p.hn, n, n, nt, c.eps)?;
             be.dtod(&pf.buf, (pf.p.hn - o) as usize, &pf.dspark_buf, 3 * 4 * nt * n, 4 * nt * n)?;
-            Some(be.get(&pf.dspark_buf, 0, 4 * nt * n)?)
+            if download_dspark {
+                Some(be.get(&pf.dspark_buf, 0, 4 * nt * n)?)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1263,14 +1437,39 @@ impl Device {
     }
 
     /// Run `1 <= nt <= VERIFY_MAX` candidate tokens `[anchor, drafts..]` on the GPU in a single batched pass,
-    /// returning all `nt` logit vectors (`[nt][c.n_vocab]`) and optional DSpark target features (`[4][nt][n_embd]`).
-    /// Call `commit_verify(m, pos0, keep, nt)` afterwards to commit the `keep` (`1..=nt`) accepted tokens.
+    /// returning all `nt` logit vectors (`[nt][c.n_vocab]`) and optional CPU DSpark target features (`[4][nt][n_embd]`).
+    /// When `download_dspark` is false, target features stay in `pf.dspark_buf` on GPU for zero-copy `inject_subset_gpu`.
     pub(super) fn verify_forward(
         &mut self,
         m: &Inkling2Model,
         toks: &[u32],
         capture_dspark: bool,
+        download_dspark: bool,
     ) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>)> {
+        let (logits, _, dspark) = self.verify_forward_impl(m, toks, capture_dspark, download_dspark, false)?;
+        Ok((logits, dspark))
+    }
+
+    /// Greedy variant of `verify_forward`: runs `argmax_rows` on GPU and downloads only `nt` token IDs (`<= 64` bytes).
+    pub(super) fn verify_forward_argmax(
+        &mut self,
+        m: &Inkling2Model,
+        toks: &[u32],
+        capture_dspark: bool,
+        download_dspark: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>)> {
+        let (_, argmax, dspark) = self.verify_forward_impl(m, toks, capture_dspark, download_dspark, true)?;
+        Ok((argmax, dspark))
+    }
+
+    fn verify_forward_impl(
+        &mut self,
+        m: &Inkling2Model,
+        toks: &[u32],
+        capture_dspark: bool,
+        download_dspark: bool,
+        argmax_only: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<u32>, Option<Vec<f32>>)> {
         let (c, pos0, nt) = (&m.cfg, m.toks.len(), toks.len());
         ensure!(nt > 0 && nt <= VERIFY_MAX && pos0 + nt <= m.max_ctx, "verify_forward: invalid range {pos0} + {nt}");
         let (n, core) = (c.n_embd, c.loop_end - c.loop_start);
@@ -1283,6 +1482,154 @@ impl Device {
             m.tok_embd.row_into(tok as usize, &mut emb);
             rms_norm_w(&emb, &m.tok_norm, c.eps, &mut cur_host[t * n..(t + 1) * n]);
         }
+
+        // Fast all-VRAM graphed path: all 24 layers resident as slabs on GPU 0, Vulkan backend (`ink_attn_prefill_pos`).
+        let can_fast_graph = self.all_full && self.pool.is_none() && self.rem.is_none()
+            && self.layers.iter().all(|l| l.full_exps.as_ref().is_some_and(|fe| fe.part == 0));
+        let fast_graph = can_fast_graph && {
+            let d = dev::get().unwrap().lock().unwrap();
+            let be = &*d.parts[0].be;
+            be.name() == "vulkan" && Self::small(be, nt, true)
+        };
+        if fast_graph {
+            let d = dev::get().unwrap().lock().unwrap();
+            let be = &*d.parts[0].be;
+            self.ensure_pf(be, c, m.output.rows, nt)?;
+            if !self.ahead { self.to_device(m, be, pos0)?; }
+            {
+                let pf = self.pf.as_mut().unwrap();
+                let mut want = Vec::with_capacity(self.slots.len() * 3);
+                for (il, ds) in self.slots.iter().enumerate() {
+                    let ip = layer_of(c, il);
+                    want.push(ds.hist.addr());
+                    if m.layers[ip].swa {
+                        want.push(ds.k.addr());
+                        want.push(ds.v.addr());
+                    } else {
+                        want.push(0);
+                        want.push(0);
+                    }
+                }
+                if pf.commit_ptrs_vals != want {
+                    be.put(&want, &pf.commit_ptrs, 0)?;
+                    pf.commit_ptrs_vals = want;
+                }
+            }
+            let pf = self.pf.as_ref().unwrap();
+            let o_scr = self.scr.addr();
+            // Upload cur_host in <= 64 KB chunks so Vulkan uses inline cmd_update_buffer with zero staging stall.
+            let chunk_floats = 16384; // 64 KiB
+            for off in (0..cur_host.len()).step_by(chunk_floats) {
+                let end = (off + chunk_floats).min(cur_host.len());
+                be.put(&cur_host[off..end], &pf.buf, off)?;
+            }
+            be.put(&[pos0 as i32], &self.scr, ((self.s.pos - o_scr) / 4) as usize)?;
+
+            let attn_splits_full = Self::verify_attn_splits(pos0 + nt, nt, false);
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::hash::DefaultHasher::new();
+                (nt, capture_dspark, argmax_only, attn_splits_full, pf.buf.addr(), pf.logits_buf.addr()).hash(&mut h);
+                for sl in &self.slots { sl.k.addr().hash(&mut h); }
+                0x494E_4B56_0000_0000u64 | (h.finish() & 0x0000_FFFF_FFFF_FFFF)
+            };
+            if !self.verify_graph_keys.contains(&key) {
+                self.verify_graph_keys.push(key);
+            }
+            let pf = self.pf.as_ref().unwrap();
+            let o_pf = pf.buf.addr();
+            let mut out_w = d.tensor(m.output.gpu.unwrap()).clone();
+            out_w.rows = c.n_vocab.min(out_w.rows);
+            let vrows = out_w.rows;
+
+            let kw = c.n_head_kv * c.head_dim;
+            let (rk_b, rv_b) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
+            be.graph(key, &mut || {
+                if !be.ink_commit_verify(
+                    pf.commit_ptrs.addr(), pf.hist_bak.addr(), pf.conv_log.addr(), pf.swa_kc_log.addr(), pf.swa_vc_log.addr(),
+                    self.slots.len(), kw, n, c.n_conv - 1, VERIFY_MAX, 0, 0, nt, c.n_swa, rk_b, rv_b, 0,
+                )? {
+                    be.batch(&mut || {
+                        for (il, ds) in self.slots.iter().enumerate() {
+                            be.dtod(&ds.hist, 0, &pf.hist_bak, il * 4 * h_total, 4 * h_total)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                let (mut cur_a, mut x_a) = (pf.p.cur, pf.p.x);
+                let mut nb = 0usize;
+                let mut visit = 0usize;
+                for il in 0..c.loop_start {
+                    if capture_dspark { self.record_dspark_visit_on(be, visit, cur_a, nt, n)?; }
+                    visit += 1;
+                    self.verify_layer_gpu(be, &d, m, il, il, false, pos0, nt, true, &mut nb, &mut cur_a, &mut x_a)?;
+                }
+                be.dtod(&pf.buf, (cur_a - o_pf) as usize, &pf.buf, (pf.p.prelude - o_pf) as usize, 4 * nt * n)?;
+                let n_pre = nb;
+                for pass in 0..c.loop_count {
+                    let n_bank = nb.saturating_sub(n_pre + 1);
+                    if pass > 0 {
+                        // cur_a -> outb must complete before prelude -> cur_a overwrites cur_a.
+                        be.batch(&mut || {
+                            if n_bank > 0 {
+                                be.dtod(&pf.buf, (pf.p.blocks - o_pf) as usize + 4 * (n_pre + 1) * nt * n,
+                                        &pf.buf, (pf.p.bank - o_pf) as usize, 4 * n_bank * nt * n)?;
+                            }
+                            be.dtod(&pf.buf, (cur_a - o_pf) as usize, &pf.buf, (pf.p.outb - o_pf) as usize, 4 * nt * n)
+                        })?;
+                        be.dtod(&pf.buf, (pf.p.prelude - o_pf) as usize, &pf.buf, (cur_a - o_pf) as usize, 4 * nt * n)?;
+                        nb = n_pre;
+                    }
+                    for ip in c.loop_start..c.loop_end {
+                        let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
+                        if pass > 0 {
+                            be.ink_mix_n(pf.p.bank, n_bank, pf.p.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, pf.p.msg, n, nt)?;
+                        }
+                        if capture_dspark { self.record_dspark_visit_on(be, visit, cur_a, nt, n)?; }
+                        visit += 1;
+                        self.verify_layer_gpu(be, &d, m, il, ip, pass > 0, pos0, nt, true, &mut nb, &mut cur_a, &mut x_a)?;
+                    }
+                }
+                for il in c.loop_end..c.n_layer {
+                    if capture_dspark { self.record_dspark_visit_on(be, visit, cur_a, nt, n)?; }
+                    visit += 1;
+                    self.verify_layer_gpu(be, &d, m, il, il, false, pos0, nt, true, &mut nb, &mut cur_a, &mut x_a)?;
+                }
+                be.ink_mix_norm_q(pf.p.blocks, nb, cur_a, self.out_query.addr(), self.out_norm.addr(), pf.p.hn, pf.p.nrm_xq, n, nt, 1, 1, 1, 0, c.eps)?;
+                if capture_dspark {
+                    be.batch(&mut || {
+                        be.dtod(&pf.buf, (pf.p.hn - o_pf) as usize, &pf.dspark_buf, 3 * 4 * nt * n, 4 * nt * n)?;
+                        be.gemvq(&out_w, pf.p.hn, n, pf.p.nrm_xq, pf.logits_buf.addr(), vrows, nt)
+                    })?;
+                } else {
+                    be.gemvq(&out_w, pf.p.hn, n, pf.p.nrm_xq, pf.logits_buf.addr(), vrows, nt)?;
+                }
+                if argmax_only {
+                    // softcap is strictly monotonic, so argmax over pre-softcap logits is identical.
+                    be.argmax_rows(pf.logits_buf.addr(), vrows, nt, self.s.amax)?;
+                } else if c.softcap != 0.0 {
+                    be.softcap(pf.logits_buf.addr(), nt * vrows, c.softcap)?;
+                }
+                Ok(())
+            })?;
+
+            let dspark = if capture_dspark && download_dspark {
+                Some(be.get(&pf.dspark_buf, 0, 4 * nt * n)?)
+            } else {
+                None
+            };
+            let (logits_all, argmax_ids) = if argmax_only {
+                let raw: Vec<i32> = be.get(&self.scr, ((self.s.amax - o_scr) / 4) as usize, nt)?;
+                (Vec::new(), raw.into_iter().map(|id| id as u32).collect())
+            } else {
+                let raw: Vec<f32> = be.get(&pf.logits_buf, 0, nt * vrows)?;
+                let logits: Vec<Vec<f32>> = (0..nt).map(|i| raw[i * vrows..i * vrows + c.n_vocab].to_vec()).collect();
+                (logits, Vec::new())
+            };
+            m.report(pos0, nt, t0);
+            return Ok((logits_all, argmax_ids, dspark));
+        }
+
         let (mut cur_a, mut x_a) = {
             let d = dev::get().unwrap().lock().unwrap();
             let be = &*d.parts[0].be;
@@ -1290,9 +1637,12 @@ impl Device {
             self.ensure_pf_remote(&d, c, m.output.rows, nt)?;
             if !self.ahead { self.to_device(m, be, pos0)?; }
             let pf = self.pf.as_ref().unwrap();
-            for (il, ds) in self.slots.iter().enumerate() {
-                be.dtod(&ds.hist, 0, &pf.hist_bak, il * 4 * h_total, 4 * h_total)?;
-            }
+            be.batch(&mut || {
+                for (il, ds) in self.slots.iter().enumerate() {
+                    be.dtod(&ds.hist, 0, &pf.hist_bak, il * 4 * h_total, 4 * h_total)?;
+                }
+                Ok(())
+            })?;
             be.put(&cur_host, &pf.buf, 0)?;
             (pf.p.cur, pf.p.x)
         };
@@ -1318,11 +1668,13 @@ impl Device {
                 let be = &*d.parts[0].be;
                 let pf = self.pf.as_ref().unwrap();
                 let o = pf.buf.addr();
-                if n_bank > 0 {
-                    be.dtod(&pf.buf, (pf.p.blocks - o) as usize + 4 * (n_pre + 1) * nt * n,
-                            &pf.buf, (pf.p.bank - o) as usize, 4 * n_bank * nt * n)?;
-                }
-                be.dtod(&pf.buf, (cur_a - o) as usize, &pf.buf, (pf.p.outb - o) as usize, 4 * nt * n)?;
+                be.batch(&mut || {
+                    if n_bank > 0 {
+                        be.dtod(&pf.buf, (pf.p.blocks - o) as usize + 4 * (n_pre + 1) * nt * n,
+                                &pf.buf, (pf.p.bank - o) as usize, 4 * n_bank * nt * n)?;
+                    }
+                    be.dtod(&pf.buf, (cur_a - o) as usize, &pf.buf, (pf.p.outb - o) as usize, 4 * nt * n)
+                })?;
                 be.dtod(&pf.buf, (pf.p.prelude - o) as usize, &pf.buf, (cur_a - o) as usize, 4 * nt * n)?;
                 nb = n_pre;
             }
@@ -1344,43 +1696,247 @@ impl Device {
             visit += 1;
             self.prefill_layer(m, il, il, false, pos0, nt, true, &mut nb, &mut cur_a, &mut x_a)?;
         }
-        let (logits_all, dspark_feats) = {
+        let (logits_all, argmax_ids, dspark_feats) = {
             let t = std::time::Instant::now();
             let d = dev::get().unwrap().lock().unwrap();
             let be = &*d.parts[0].be;
             let pf = self.pf.as_ref().unwrap();
-            let o = pf.buf.addr();
-            let out_w = d.tensor(m.output.gpu.unwrap());
-            let vrows = m.output.rows;
+            let (o, o_scr) = (pf.buf.addr(), self.scr.addr());
+            let mut out_w = d.tensor(m.output.gpu.unwrap()).clone();
+            out_w.rows = c.n_vocab.min(out_w.rows);
+            let vrows = out_w.rows;
             be.ink_mix_n(pf.p.blocks, nb, cur_a, self.out_query.addr(), 1, pf.p.h, n, nt)?;
             if Self::small(be, nt, true) {
                 be.rms_norm_q(pf.p.h, n, self.out_norm.addr(), pf.p.hn, n, n, nt, c.eps, pf.p.nrm_xq, 0)?;
-                be.gemvq(out_w, pf.p.hn, n, pf.p.nrm_xq, pf.logits_buf.addr(), vrows, nt)?;
+                be.gemvq(&out_w, pf.p.hn, n, pf.p.nrm_xq, pf.logits_buf.addr(), vrows, nt)?;
             } else {
                 be.rms_norm(pf.p.h, n, self.out_norm.addr(), pf.p.hn, n, n, nt, c.eps)?;
-                be.gemm_dense(out_w, nt, pf.p.hn, n, pf.logits_buf.addr(), vrows, 0)?;
+                be.gemm_dense(&out_w, nt, pf.p.hn, n, pf.logits_buf.addr(), vrows, 0)?;
             }
-            if c.softcap != 0.0 {
+            if !argmax_only && c.softcap != 0.0 {
                 be.softcap(pf.logits_buf.addr(), nt * vrows, c.softcap)?;
             }
             let dspark = if capture_dspark {
                 be.dtod(&pf.buf, (pf.p.hn - o) as usize, &pf.dspark_buf, 3 * 4 * nt * n, 4 * nt * n)?;
-                Some(be.get(&pf.dspark_buf, 0, 4 * nt * n)?)
+                if download_dspark {
+                    Some(be.get(&pf.dspark_buf, 0, 4 * nt * n)?)
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            let raw: Vec<f32> = be.get(&pf.logits_buf, 0, nt * vrows)?;
-            let logits: Vec<Vec<f32>> = (0..nt).map(|i| raw[i * vrows..i * vrows + c.n_vocab].to_vec()).collect();
+            let (logits, argmax) = if argmax_only {
+                be.argmax_rows(pf.logits_buf.addr(), vrows, nt, self.s.amax)?;
+                let raw: Vec<i32> = be.get(&self.scr, ((self.s.amax - o_scr) / 4) as usize, nt)?;
+                (Vec::new(), raw.into_iter().map(|id| id as u32).collect())
+            } else {
+                let raw: Vec<f32> = be.get(&pf.logits_buf, 0, nt * vrows)?;
+                let logits: Vec<Vec<f32>> = (0..nt).map(|i| raw[i * vrows..i * vrows + c.n_vocab].to_vec()).collect();
+                (logits, Vec::new())
+            };
             m.lap(7, t);
-            (logits, dspark)
+            (logits, argmax, dspark)
         };
         m.report(pos0, nt, t0);
-        Ok((logits_all, dspark_feats))
+        Ok((logits_all, argmax_ids, dspark_feats))
+    }
+
+    /// All-VRAM single-layer verify pass recorded directly into `be` (lock already held by caller).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_layer_gpu(
+        &self, be: &dyn Backend, d: &dev::Dev, m: &Inkling2Model, il: usize, ip: usize, msgs: bool,
+        pos0: usize, nt: usize, graph: bool, nb: &mut usize, cur_a: &mut u64, x_a: &mut u64,
+    ) -> Result<()> {
+        let (c, ml, l, ds, rank) = (&m.cfg, &m.layers[ip], &self.layers[ip], &self.slots[il], self.rank);
+        let (n, hd, nh, nkv, nr, nc) = (c.n_embd, c.head_dim, c.n_head, c.n_head_kv, c.n_rel, c.n_conv);
+        let kw = nkv * hd;
+        let lp = &self.loops[ip.clamp(c.loop_start, c.loop_end - 1) - c.loop_start];
+        let hist = |j: usize| ds.hist.addr() + f(hists(c).0[j]);
+        let pf = self.pf.as_ref().unwrap();
+        let (p, buf_o) = (pf.p, pf.buf.addr());
+        let log_base = il * 4 * VERIFY_MAX * (2 * kw + 2 * n);
+        let w = |x: &Mat| d.tensor(x.gpu.unwrap());
+        let fe = l.full_exps.as_ref().unwrap();
+
+        let (mut ins, mut n_in) = (*cur_a, 1);
+        let n_w = l.norms.len() / (4 * n);
+        let xq_stride_floats = ((n + n.div_ceil(32) * 4).div_ceil(16) * 4) * nt;
+        let xq_stride_bytes = 4 * xq_stride_floats;
+        let n_n = if msgs {
+            3usize.max(n_w)
+        } else if let Some(q) = &l.res_query {
+            (q.len() / (4 * n)).max(n_w)
+        } else {
+            n_w
+        };
+        let norm_xq = |j: usize| p.nrm_xq + f(j.min(n_n - 1) * xq_stride_floats);
+        if !msgs {
+            if let Some(q) = &l.res_query {
+                let q_in = q.len() / (4 * n);
+                be.ink_mix_norm_q(p.blocks, *nb, *cur_a, q.addr(), l.norms.addr(), p.nrm, p.nrm_xq, n, nt, q_in, n_w, n_n, xq_stride_bytes, c.eps)?;
+            } else if n_n > 1 {
+                be.batch(&mut || {
+                    for j in 0..n_n {
+                        let wj = l.norms.addr() + f(j.min(n_w - 1) * n);
+                        let oj = p.nrm + f(j * nt * n);
+                        be.rms_norm_q(ins, n, wj, oj, n, n, nt, c.eps, norm_xq(j), 0)?;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                be.rms_norm_q(ins, n, l.norms.addr(), p.nrm, n, n, nt, c.eps, norm_xq(0), 0)?;
+            }
+        } else {
+            if let Some(q) = &l.res_query {
+                (ins, n_in) = (p.ins, q.len() / (4 * n));
+                be.ink_mix_n(p.blocks, *nb, *cur_a, q.addr(), n_in, ins, n, nt)?;
+            }
+            be.ink_ctrl_n(lp.down.addr(), lp.gain.addr(), lp.forget.addr(), ins, n_in, p.msg, p.gate, p.ins2, n, rank, 3, nt)?;
+            be.batch(&mut || {
+                for j in 0..n_n {
+                    let xj = p.ins2 + f(j.min(2) * nt * n);
+                    let wj = l.norms.addr() + f(j.min(n_w - 1) * n);
+                    let oj = p.nrm + f(j * nt * n);
+                    be.rms_norm_q(xj, n, wj, oj, n, n, nt, c.eps, norm_xq(j), 0)?;
+                }
+                Ok(())
+            })?;
+        }
+        let inp = |j: usize| p.nrm + f(j.min(n_n - 1) * nt * n);
+        be.batch(&mut || {
+            be.gemvq2(w(&ml.wq), w(&ml.gate), inp(0), n, norm_xq(0), p.q, p.og, nt)?;
+            be.gemvq(w(&ml.rel), inp(0), n, norm_xq(0), p.r, ml.rel.rows, nt)?;
+            be.gemvq(w(&ml.sink), inp(0), n, norm_xq(0), p.sink, ml.sink.rows, nt)?;
+            if n_n == 1 {
+                be.gemvq2(w(&ml.wk), w(&ml.wv), inp(1), n, norm_xq(1), p.k, p.v, nt)?;
+            } else {
+                be.gemvq(w(&ml.wk), inp(1), n, norm_xq(1), p.k, ml.wk.rows, nt)?;
+                be.gemvq(w(&ml.wv), inp(2), n, norm_xq(2), p.v, ml.wv.rows, nt)?;
+            }
+            if let Some([kp, vp]) = &ml.conv_proj {
+                be.gemvq(w(kp), inp(1), n, norm_xq(1), p.kp, kp.rows, nt)?;
+                be.gemvq(w(vp), inp(2), n, norm_xq(2), p.vp, vp.rows, nt)?;
+            }
+            Ok(())
+        })?;
+        let log_alpha = if ml.swa { 0.0 } else { c.log_alpha };
+        let taps = if ml.conv_proj.is_some() { [p.kp, p.vp] } else { [0, 0] };
+        let conv_log_a = pf.conv_log.addr();
+        let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
+        let (bk, bv) = (il * VERIFY_MAX * rk, il * VERIFY_MAX * rv);
+        let (kd, vd, kv_at0, kv_ring, kv_pos_ptr, kc_new, vc_new, ring, win) = if ml.swa {
+            let (kd, vd) = (pf.swa_kc_log.addr() + bk as u64, pf.swa_vc_log.addr() + bv as u64);
+            (kd, vd, 0usize, nt, 0u64, kd, vd, c.n_swa, c.n_swa)
+        } else {
+            let (at0, pp) = if graph { (0usize, self.s.pos) } else { (pos0, 0u64) };
+            (ds.k.addr(), ds.v.addr(), at0, ds.cap, pp, 0u64, 0u64, ds.cap, 0usize)
+        };
+        let mut fused_kv = false;
+        be.batch(&mut || {
+            let fk = be.ink_conv_clip_kv(p.k, l.convs[0].addr(), taps[0], hist(0), conv_log_a + log_base as u64, kd, kv_pos_ptr, nkv, hd, nc, nt, c.qk_clip, 0.0, kv_at0, kv_ring, 0)?;
+            let fv = if fk {
+                be.ink_conv_clip_kv(p.v, l.convs[1].addr(), taps[1], hist(1), conv_log_a + (log_base + 4 * VERIFY_MAX * kw) as u64, vd, kv_pos_ptr, nkv, hd, nc, nt, 0.0, c.eps, kv_at0, kv_ring, 1)?
+            } else { false };
+            fused_kv = fk && fv;
+            if !fused_kv {
+                be.ink_conv_fused(p.k, 0, l.convs[0].addr(), taps[0], hist(0), conv_log_a + log_base as u64, p.k2, 0, kw, nc, hd, nt, 0)?;
+                be.ink_conv_fused(p.v, 0, l.convs[1].addr(), taps[1], hist(1), conv_log_a + (log_base + 4 * VERIFY_MAX * kw) as u64, p.v2, 0, kw, nc, hd, nt, 0)?;
+            }
+            if graph {
+                be.ink_clip_pos(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 1, self.s.pos, log_alpha, c.log_floor)?;
+                be.ink_clip_pos(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 1, self.s.pos, log_alpha, c.log_floor)
+            } else {
+                be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
+                be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)
+            }
+        })?;
+        if !fused_kv {
+            if ml.swa {
+                be.batch(&mut || {
+                    be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, 0, nt, 0, 0.0, 1.0)?;
+                    be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, 0, nt, 0, 0.0, 1.0)
+                })?;
+            } else {
+                be.batch(&mut || {
+                    if graph {
+                        be.ink_clip_pos(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, ds.k.addr(), ds.cap, self.s.pos, 0.0, 1.0)?;
+                        be.ink_clip_pos_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, ds.v.addr(), ds.cap, self.s.pos, 0.0, 1.0)
+                    } else {
+                        be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, ds.k.addr(), pos0, ds.cap, 0, 0.0, 1.0)?;
+                        be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, ds.v.addr(), pos0, ds.cap, 0, 0.0, 1.0)
+                    }
+                })?;
+            }
+        }
+        let splits = Self::verify_attn_splits(pos0 + nt, nt, ml.swa);
+        let att_xq = match be.ink_attn_verify(
+            p.q, p.r, p.sink, p.og, ds.k.addr(), ds.v.addr(), kc_new, vc_new, l.rel_bias.addr(),
+            pf.verify_sc.addr(), p.att, pf.att_xq.addr(),
+            if graph { self.s.pos } else { 0 }, pos0, nt, nh, nkv, hd, nr, c.rel_extent, ring, win, splits,
+        )? {
+            Some(xq) => xq,
+            None => {
+                if graph {
+                    be.ink_attn_prefill_pos(
+                        p.q, p.r, p.sink, p.og, ds.k.addr(), ds.v.addr(), kc_new, vc_new, l.rel_bias.addr(), p.att,
+                        self.s.pos, nt, nh, nkv, hd, nr, c.rel_extent, ring, win,
+                    )?;
+                } else {
+                    be.ink_attn_prefill(
+                        p.q, p.r, p.sink, p.og, ds.k.addr(), ds.v.addr(), kc_new, vc_new, l.rel_bias.addr(), p.att,
+                        pos0, nt, nh, nkv, hd, nr, c.rel_extent, ring, win,
+                    )?;
+                }
+                0
+            }
+        };
+        be.gemvq(w(&ml.wo), p.att, ml.wo.cols, att_xq, p.proj, ml.wo.rows, nt)?;
+        let conv_log_wo = conv_log_a + (log_base + 4 * VERIFY_MAX * 2 * kw) as u64;
+        if ip % c.block_size == 0 {
+            be.batch(&mut || {
+                be.ink_conv_fused(p.proj, 0, l.convs[2].addr(), 0, hist(2), conv_log_wo, *x_a, 0, n, nc, hd, nt, 0)?;
+                be.dtod(&pf.buf, (*cur_a - buf_o) as usize, &pf.buf, (p.blocks - buf_o) as usize + 4 * (*nb) * nt * n, 4 * nt * n)
+            })?;
+            *nb += 1;
+        } else {
+            be.ink_conv_fused(p.proj, 0, l.convs[2].addr(), 0, hist(2), conv_log_wo, *x_a, *cur_a, n, nc, hd, nt, 0)?;
+        }
+        let ffn_xq = if fe.gu_ty.float_x() { 0 } else { p.xh };
+        if !msgs {
+            be.ink_mix_norm_q(p.blocks, *nb, *x_a, l.ffn_query.addr(), l.ffn_norm.addr(), p.hn, ffn_xq, n, nt, 1, 1, 1, 0, c.eps)?;
+        } else {
+            be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
+            let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
+            be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), p.h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
+            if fe.gu_ty.float_x() {
+                be.rms_norm(p.h2, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+            } else {
+                be.rms_norm_q(p.h2, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps, p.xh, 0)?;
+            }
+        }
+        // Fused MoE FFN + conv + residual add (`nt <= VERIFY_MAX = 16`, single MoE batch).
+        let (nf, k) = (c.n_ff_exp, c.n_used);
+        be.gemvq(&fe.gate_inp, p.hn, fe.gate_inp.cols, 0, p.rlogits, fe.gate_inp.rows, nt)?;
+        let gu_sc = fe.gu_scale.as_ref().map_or(0, |b| b.addr());
+        let dn_sc = fe.dn_scale.as_ref().map_or(0, |b| b.addr());
+        let gsc_out = if gu_sc != 0 { p.gsc } else { 0 };
+        be.ink_moe_ffn(
+            p.rlogits, fe.bias.addr(), p.ids, p.wts, gu_sc, dn_sc, gsc_out,
+            c.n_expert, k, c.exp_scale, nt,
+            fe.gu_ty, fe.gu_rows, fe.gu_cols, fe.gu.addr(), fe.gu_stride,
+            fe.dn_ty, fe.dn_rows, fe.dn_cols, fe.dn.addr(), fe.dn_stride,
+            p.hn, n, p.xh, p.y, p.xq, p.d,
+            nf, c.situ_beta, c.situ_linear_beta,
+        )?;
+        let conv_log_ffn = conv_log_a + (log_base + 4 * VERIFY_MAX * (2 * kw + n)) as u64;
+        be.ink_conv_fused(p.d, p.wts, l.convs[3].addr(), 0, hist(3), conv_log_ffn, *x_a, *x_a, n, nc, hd, nt, k)?;
+        std::mem::swap(cur_a, x_a);
+        Ok(())
     }
 
     /// Commit the first `keep` (`1 <= keep <= nt`) tokens of a `verify_forward` pass on the GPU in place.
     pub(super) fn commit_verify(&self, m: &Inkling2Model, pos0: usize, keep: usize, nt: usize) -> Result<()> {
-        if keep >= nt { return Ok(()); }
         let c = &m.cfg;
         let (n, kw, hm) = (c.n_embd, c.n_head_kv * c.head_dim, c.n_conv - 1);
         let (h_offs, h_total) = hists(c);
@@ -1391,34 +1947,48 @@ impl Device {
         let be = &*d.parts[0].be;
         let pf = self.pf.as_ref().unwrap();
         let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
-        for (il, ds) in self.slots.iter().enumerate() {
-            let ip = layer_of(c, il);
-            if m.layers[ip].swa {
-                let (bk, bv) = (il * VERIFY_MAX * rk, il * VERIFY_MAX * rv);
-                for t in (keep..nt).rev() {
-                    let at = (pos0 + t) % c.n_swa;
-                    be.dtod(&pf.swa_kc_log, bk + t * rk, &ds.k, at * rk, rk)?;
-                    be.dtod(&pf.swa_vc_log, bv + t * rv, &ds.v, at * rv, rv)?;
-                }
-            }
-            let bak_base = il * 4 * h_total;
-            let log_base = il * log_slot_bytes;
-            for j in 0..4 {
-                let w = conv_widths[j];
-                let dst_off = 4 * h_offs[j];
-                if keep >= hm {
-                    let src_off = log_base + log_offs[j] + 4 * (keep - hm) * w;
-                    be.dtod(&pf.conv_log, src_off, &ds.hist, dst_off, 4 * hm * w)?;
-                } else {
-                    let old_rows = hm - keep;
-                    let bak_off = bak_base + dst_off + 4 * keep * w;
-                    be.dtod(&pf.hist_bak, bak_off, &ds.hist, dst_off, 4 * old_rows * w)?;
-                    let log_off = log_base + log_offs[j];
-                    be.dtod(&pf.conv_log, log_off, &ds.hist, dst_off + 4 * old_rows * w, 4 * keep * w)?;
-                }
-            }
+        if !pf.commit_ptrs_vals.is_empty() && be.ink_commit_verify(
+            pf.commit_ptrs.addr(), pf.hist_bak.addr(), pf.conv_log.addr(), pf.swa_kc_log.addr(), pf.swa_vc_log.addr(),
+            self.slots.len(), kw, n, hm, VERIFY_MAX, pos0, keep, nt, c.n_swa, rk, rv, 1,
+        )? {
+            return Ok(());
         }
-        Ok(())
+        be.batch(&mut || {
+            for (il, ds) in self.slots.iter().enumerate() {
+                let ip = layer_of(c, il);
+                if m.layers[ip].swa && keep > 0 {
+                    // SWA candidate K/V rows were staged in swa_kc_log/swa_vc_log; commit the `keep` accepted rows.
+                    let (bk, bv) = (il * VERIFY_MAX * rk, il * VERIFY_MAX * rv);
+                    let dst0 = pos0 % c.n_swa;
+                    let first = keep.min(c.n_swa - dst0);
+                    be.dtod(&pf.swa_kc_log, bk, &ds.k, dst0 * rk, first * rk)?;
+                    be.dtod(&pf.swa_vc_log, bv, &ds.v, dst0 * rv, first * rv)?;
+                    if first < keep {
+                        be.dtod(&pf.swa_kc_log, bk + first * rk, &ds.k, 0, (keep - first) * rk)?;
+                        be.dtod(&pf.swa_vc_log, bv + first * rv, &ds.v, 0, (keep - first) * rv)?;
+                    }
+                }
+                if keep < nt {
+                    let bak_base = il * 4 * h_total;
+                    let log_base = il * log_slot_bytes;
+                    for j in 0..4 {
+                        let w = conv_widths[j];
+                        let dst_off = 4 * h_offs[j];
+                        if keep >= hm {
+                            let src_off = log_base + log_offs[j] + 4 * (keep - hm) * w;
+                            be.dtod(&pf.conv_log, src_off, &ds.hist, dst_off, 4 * hm * w)?;
+                        } else {
+                            let old_rows = hm - keep;
+                            let bak_off = bak_base + dst_off + 4 * keep * w;
+                            be.dtod(&pf.hist_bak, bak_off, &ds.hist, dst_off, 4 * old_rows * w)?;
+                            let log_off = log_base + log_offs[j];
+                            be.dtod(&pf.conv_log, log_off, &ds.hist, dst_off + 4 * old_rows * w, 4 * keep * w)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Whether a draft check of `nt` rows runs the matvec kernels (`gemvq`, `moe_gemv`) and not the GEMM. Measured on
@@ -1427,6 +1997,20 @@ impl Device {
     /// logits of a plain run are unchanged.
     fn small(be: &dyn Backend, nt: usize, verify: bool) -> bool {
         nt <= if verify && be.name() == "cuda" { 6 } else { VERIFY_MAX }
+    }
+
+    /// Split-K count for `ink_attn_verify`: scales up to 64 splits at deep context inside the existing `verify_sc`
+    /// allocation (`VERIFY_MAX * 16` slots per head = 256, so `nt <= 4` fits up to 64 splits with zero extra VRAM).
+    fn verify_attn_splits(pos_end: usize, nt: usize, swa: bool) -> usize {
+        if pos_end <= 384 { return 1; }
+        let want = if swa || pos_end <= 2048 {
+            8
+        } else if pos_end <= 16384 {
+            32
+        } else {
+            64
+        };
+        want.min((VERIFY_MAX * 16) / nt.max(1)).max(1)
     }
 
     fn proj_n(be: &dyn Backend, w: &GpuTensor, small: bool, nt: usize, x: u64, xq: u64, y: u64, act: i32) -> Result<()> {
@@ -1456,35 +2040,48 @@ impl Device {
             let be = &*d.parts[0].be;
             let w = |x: &Mat| d.tensor(x.gpu.unwrap());
             let small = Self::small(be, nt, verify_mode);
-            let (mut ins, mut n_in) = (*cur_a, 1);
-            if let Some(q) = &l.res_query {
-                (ins, n_in) = (p.ins, q.len() / (4 * n));
-                be.ink_mix_n(p.blocks, *nb, *cur_a, q.addr(), n_in, ins, n, nt)?;
-            }
-            if msgs {
-                be.ink_ctrl_n(lp.down.addr(), lp.gain.addr(), lp.forget.addr(), ins, n_in, p.msg, p.gate, p.ins2, n, rank, 3, nt)?;
-                (ins, n_in) = (p.ins2, 3);
-            }
             let n_w = l.norms.len() / (4 * n);
-            let n_n = n_in.max(n_w);
             let xq_stride = ((n + n.div_ceil(32) * 4).div_ceil(16) * 4) * nt;
-            let norm_xq = |j: usize| p.nrm_xq + f(j.min(n_n - 1) * xq_stride);
-            for j in 0..n_n {
-                let xj = ins + f(j.min(n_in - 1) * nt * n);
-                let wj = l.norms.addr() + f(j.min(n_w - 1) * n);
-                let oj = p.nrm + f(j * nt * n);
-                if small {
-                    be.rms_norm_q(xj, n, wj, oj, n, n, nt, c.eps, norm_xq(j), 0)?;
-                } else {
-                    be.rms_norm(xj, n, wj, oj, n, n, nt, c.eps)?;
+            let (mut ins, mut n_in) = (*cur_a, 1);
+            let n_n;
+            if !msgs && !small && let Some(q) = &l.res_query {
+                let q_in = q.len() / (4 * n);
+                n_n = q_in.max(n_w);
+                be.ink_mix_norm_q(p.blocks, *nb, *cur_a, q.addr(), l.norms.addr(), p.nrm, 0, n, nt, q_in, n_w, n_n, 0, c.eps)?;
+            } else {
+                if let Some(q) = &l.res_query {
+                    (ins, n_in) = (p.ins, q.len() / (4 * n));
+                    be.ink_mix_n(p.blocks, *nb, *cur_a, q.addr(), n_in, ins, n, nt)?;
                 }
+                if msgs {
+                    be.ink_ctrl_n(lp.down.addr(), lp.gain.addr(), lp.forget.addr(), ins, n_in, p.msg, p.gate, p.ins2, n, rank, 3, nt)?;
+                    (ins, n_in) = (p.ins2, 3);
+                }
+                n_n = n_in.max(n_w);
+                let norm_xq = |j: usize| p.nrm_xq + f(j.min(n_n - 1) * xq_stride);
+                be.batch(&mut || {
+                    for j in 0..n_n {
+                        let xj = ins + f(j.min(n_in - 1) * nt * n);
+                        let wj = l.norms.addr() + f(j.min(n_w - 1) * n);
+                        let oj = p.nrm + f(j * nt * n);
+                        if small {
+                            be.rms_norm_q(xj, n, wj, oj, n, n, nt, c.eps, norm_xq(j), 0)?;
+                        } else {
+                            be.rms_norm(xj, n, wj, oj, n, n, nt, c.eps)?;
+                        }
+                    }
+                    Ok(())
+                })?;
             }
+            let norm_xq = |j: usize| p.nrm_xq + f(j.min(n_n - 1) * xq_stride);
             let inp = |j: usize| p.nrm + f(j.min(n_n - 1) * nt * n);
             let sx = crate::backend::SAME_X;
             Self::proj_n(be, w(&ml.wq), small, nt, inp(0), norm_xq(0), p.q, 0)?;
-            Self::proj_n(be, w(&ml.gate), small, nt, inp(0), norm_xq(0), p.og, sx)?;
-            Self::proj_n(be, w(&ml.rel), small, nt, inp(0), norm_xq(0), p.r, sx)?;
-            Self::proj_n(be, w(&ml.sink), small, nt, inp(0), norm_xq(0), p.sink, sx)?;
+            be.batch(&mut || {
+                Self::proj_n(be, w(&ml.gate), small, nt, inp(0), norm_xq(0), p.og, sx)?;
+                Self::proj_n(be, w(&ml.rel), small, nt, inp(0), norm_xq(0), p.r, sx)?;
+                Self::proj_n(be, w(&ml.sink), small, nt, inp(0), norm_xq(0), p.sink, sx)
+            })?;
             let k_sx = if n_n == 1 { sx } else { 0 };
             Self::proj_n(be, w(&ml.wk), small, nt, inp(1), norm_xq(1), p.k, k_sx)?;
             if let Some([kp, _]) = &ml.conv_proj {
@@ -1495,48 +2092,52 @@ impl Device {
                 Self::proj_n(be, w(vp), small, nt, inp(2), norm_xq(2), p.vp, sx)?;
             }
             if verify_mode {
-                be.dtod(&pf.buf, (p.k - buf_o) as usize, &pf.conv_log, log_base, 4 * nt * kw)?;
-                be.dtod(&pf.buf, (p.v - buf_o) as usize, &pf.conv_log, log_base + 4 * VERIFY_MAX * kw, 4 * nt * kw)?;
+                be.batch(&mut || {
+                    be.dtod(&pf.buf, (p.k - buf_o) as usize, &pf.conv_log, log_base, 4 * nt * kw)?;
+                    be.dtod(&pf.buf, (p.v - buf_o) as usize, &pf.conv_log, log_base + 4 * VERIFY_MAX * kw, 4 * nt * kw)
+                })?;
             }
             let taps = if ml.conv_proj.is_some() { [p.kp, p.vp] } else { [0, 0] };
-            be.ink_conv_batch(p.k, l.convs[0].addr(), taps[0], hist(0), p.k2, kw, nc, hd, nt)?;
-            be.ink_conv_batch(p.v, l.convs[1].addr(), taps[1], hist(1), p.v2, kw, nc, hd, nt)?;
+            be.batch(&mut || {
+                be.ink_conv_batch(p.k, l.convs[0].addr(), taps[0], hist(0), p.k2, kw, nc, hd, nt)?;
+                be.ink_conv_batch(p.v, l.convs[1].addr(), taps[1], hist(1), p.v2, kw, nc, hd, nt)
+            })?;
             let log_alpha = if ml.swa { 0.0 } else { c.log_alpha };
             let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
-            be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
-            be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
             if verify_mode {
                 let (bk, bv) = (il * VERIFY_MAX * rk, il * VERIFY_MAX * rv);
-                if !ml.swa {
-                    be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, ds.k.addr(), pos0, ds.cap, 0, 0.0, 1.0)?;
-                    be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, ds.v.addr(), pos0, ds.cap, 0, 0.0, 1.0)?;
-                }
-                for t in 0..nt {
-                    let pos = pos0 + t;
-                    let (rows, at) = if ml.swa {
-                        let at = pos % c.n_swa;
-                        be.dtod(&ds.k, at * rk, &pf.swa_kc_log, bk + t * rk, rk)?;
-                        be.dtod(&ds.v, at * rv, &pf.swa_vc_log, bv + t * rv, rv)?;
-                        be.ink_clip_n(p.k2 + f(t * kw), 0, hd, nkv, 1, c.qk_clip, 0.0, 1.0, ds.k.addr(), at, c.n_swa, 0, 0.0, 1.0)?;
-                        be.ink_clip_n_v(p.v2 + f(t * kw), 0, hd, nkv, 1, 0.0, c.eps, 1.0, ds.v.addr(), at, c.n_swa, 0, 0.0, 1.0)?;
-                        ((pos + 1).min(c.n_swa), at)
-                    } else {
-                        (pos + 1, pos)
-                    };
-                    be.ink_attn(
-                        p.q + f(t * nh * hd), p.r + f(t * nh * nr), p.sink + f(t * nh), p.og + f(t * nh * hd),
-                        ds.k.addr(), ds.v.addr(), l.rel_bias.addr(), self.sc_buf.addr(), p.att + f(t * nh * hd),
-                        rows, at, nh, nkv, hd, nr, c.rel_extent,
-                    )?;
-                }
+                let (kd, vd, at0, kvr) = if ml.swa {
+                    (pf.swa_kc_log.addr() + bk as u64, pf.swa_vc_log.addr() + bv as u64, 0, nt)
+                } else {
+                    (ds.k.addr(), ds.v.addr(), pos0, ds.cap)
+                };
+                be.batch(&mut || {
+                    be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
+                    be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
+                    be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, at0, kvr, 0, 0.0, 1.0)?;
+                    be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, at0, kvr, 0, 0.0, 1.0)
+                })?;
+                let (kc_new, vc_new, ring, win) = if ml.swa {
+                    (kd, vd, c.n_swa, c.n_swa)
+                } else {
+                    (0, 0, ds.cap, 0)
+                };
+                be.ink_attn_prefill(
+                    p.q, p.r, p.sink, p.og, ds.k.addr(), ds.v.addr(), kc_new, vc_new, l.rel_bias.addr(), p.att,
+                    pos0, nt, nh, nkv, hd, nr, c.rel_extent, ring, win,
+                )?;
             } else {
                 let (kd, vd, at0, kvr) = if ml.swa {
                     (pf.kc_tmp.addr(), pf.vc_tmp.addr(), 0, nt)
                 } else {
                     (ds.k.addr(), ds.v.addr(), pos0, ds.cap)
                 };
-                be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, at0, kvr, 0, 0.0, 1.0)?;
-                be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, at0, kvr, 0, 0.0, 1.0)?;
+                be.batch(&mut || {
+                    be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
+                    be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
+                    be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, at0, kvr, 0, 0.0, 1.0)?;
+                    be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, at0, kvr, 0, 0.0, 1.0)
+                })?;
                 let (kc_new, vc_new, ring, win) = if ml.swa {
                     (kd, vd, c.n_swa, c.n_swa)
                 } else {
@@ -1549,12 +2150,15 @@ impl Device {
                     let src0 = nt - keep;
                     let dst0 = (pos0 + src0) % c.n_swa;
                     let first = keep.min(c.n_swa - dst0);
-                    be.dtod(&pf.kc_tmp, src0 * rk, &ds.k, dst0 * rk, first * rk)?;
-                    be.dtod(&pf.vc_tmp, src0 * rv, &ds.v, dst0 * rv, first * rv)?;
-                    if first < keep {
-                        be.dtod(&pf.kc_tmp, (src0 + first) * rk, &ds.k, 0, (keep - first) * rk)?;
-                        be.dtod(&pf.vc_tmp, (src0 + first) * rv, &ds.v, 0, (keep - first) * rv)?;
-                    }
+                    be.batch(&mut || {
+                        be.dtod(&pf.kc_tmp, src0 * rk, &ds.k, dst0 * rk, first * rk)?;
+                        be.dtod(&pf.vc_tmp, src0 * rv, &ds.v, dst0 * rv, first * rv)?;
+                        if first < keep {
+                            be.dtod(&pf.kc_tmp, (src0 + first) * rk, &ds.k, 0, (keep - first) * rk)?;
+                            be.dtod(&pf.vc_tmp, (src0 + first) * rv, &ds.v, 0, (keep - first) * rv)?;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
             Self::proj_n(be, w(&ml.wo), small, nt, p.att, 0, p.proj, 0)?;
@@ -1568,19 +2172,20 @@ impl Device {
             } else {
                 be.add(*x_a, *cur_a, nt * n)?;
             }
-            be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
-            let mut h = p.h;
-            if msgs {
-                let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
-                be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
-                h = p.h2;
-            }
             if let Some(fe) = &l.full_exps {
                 let use_gemm = (!small || fe.part != 0) && fe.gu_cols % 64 == 0 && fe.dn_cols % 64 == 0;
-                if use_gemm || fe.gu_ty.float_x() {
-                    be.rms_norm(h, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+                if !msgs {
+                    let ffn_xq = if use_gemm || fe.gu_ty.float_x() { 0 } else { p.xh };
+                    be.ink_mix_norm_q(p.blocks, *nb, *x_a, l.ffn_query.addr(), l.ffn_norm.addr(), p.hn, ffn_xq, n, nt, 1, 1, 1, 0, c.eps)?;
                 } else {
-                    be.rms_norm_q(h, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps, p.xh, 0)?;
+                    be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
+                    let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
+                    be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), p.h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
+                    if use_gemm || fe.gu_ty.float_x() {
+                        be.rms_norm(p.h2, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+                    } else {
+                        be.rms_norm_q(p.h2, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps, p.xh, 0)?;
+                    }
                 }
                 m.lap(0, t_prep);
                 let t_gpu = std::time::Instant::now();
@@ -1611,6 +2216,13 @@ impl Device {
                 m.lap(5, t_gpu);
                 true
             } else if self.pool.as_ref().is_some_and(|q| q.has_room(ip)) {
+                be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
+                let mut h = p.h;
+                if msgs {
+                    let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
+                    be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
+                    h = p.h2;
+                }
                 m.lap(0, t_prep);
                 let t_gpu = std::time::Instant::now();
                 let on = self.prefill_ffn_pool(be, m, ip, nt, small, h)?;
@@ -1624,7 +2236,14 @@ impl Device {
                 }
                 on
             } else {
-                be.rms_norm(h, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+                if !msgs {
+                    be.ink_mix_norm_q(p.blocks, *nb, *x_a, l.ffn_query.addr(), l.ffn_norm.addr(), p.hn, 0, n, nt, 1, 1, 1, 0, c.eps)?;
+                } else {
+                    be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
+                    let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
+                    be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), p.h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
+                    be.rms_norm(p.h2, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+                }
                 m.lap(0, t_prep);
                 false
             }

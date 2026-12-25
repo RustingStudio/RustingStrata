@@ -1,0 +1,79 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+
+// Single-dispatch Inkling 2 verify state backup (mode 0) and commit/rollback + SWA KV commit (mode 1).
+// Mode 0: Grid [n_slot, 4, 1] — copies ds.hist -> hist_bak for all slots & 4 convs.
+// Mode 1: Grid [n_slot, 6, 1] — j=0..3 rolls back ds.hist when keep < nt; j=4..5 commits accepted SWA K/V rows.
+layout(push_constant) uniform P {
+    U64 ptrs;
+    U32 hist_bak;
+    U32 conv_log;
+    U32 swa_kc_log;
+    U32 swa_vc_log;
+    uint kw;
+    uint n;
+    uint hm;
+    uint verify_max;
+    uint pos0;
+    uint keep;
+    uint nt;
+    uint n_swa;
+    uint rk_u32;
+    uint rv_u32;
+    uint mode;
+} p;
+
+void main() {
+    uint il = gl_WorkGroupID.x;
+    uint j = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (p.mode == 0u) {
+        uint w = j < 2u ? p.kw : p.n;
+        uint h_total = p.hm * (2u * p.kw + 2u * p.n);
+        uint h_off = j == 0u ? 0u : (j == 1u ? p.hm * p.kw : (j == 2u ? 2u * p.hm * p.kw : p.hm * (2u * p.kw + p.n)));
+        U32 hist = U32(p.ptrs.v[il * 3u]);
+        uint bak_off = il * h_total + h_off;
+        uint cnt = p.hm * w;
+        for (uint i = tid; i < cnt; i += 256u) p.hist_bak.v[bak_off + i] = hist.v[h_off + i];
+        return;
+    }
+
+    if (j < 4u) {
+        if (p.keep >= p.nt) return;
+        uint w = j < 2u ? p.kw : p.n;
+        uint h_total = p.hm * (2u * p.kw + 2u * p.n);
+        uint h_off = j == 0u ? 0u : (j == 1u ? p.hm * p.kw : (j == 2u ? 2u * p.hm * p.kw : p.hm * (2u * p.kw + p.n)));
+        U32 hist = U32(p.ptrs.v[il * 3u]);
+        uint log_slot = p.verify_max * (2u * p.kw + 2u * p.n);
+        uint log_off = j == 0u ? 0u : (j == 1u ? p.verify_max * p.kw : (j == 2u ? 2u * p.verify_max * p.kw : p.verify_max * (2u * p.kw + p.n)));
+        uint log_base = il * log_slot + log_off;
+        if (p.keep >= p.hm) {
+            uint src = log_base + (p.keep - p.hm) * w;
+            uint cnt = p.hm * w;
+            for (uint i = tid; i < cnt; i += 256u) hist.v[h_off + i] = p.conv_log.v[src + i];
+        } else {
+            uint old_cnt = (p.hm - p.keep) * w;
+            uint bak_src = il * h_total + h_off + p.keep * w;
+            for (uint i = tid; i < old_cnt; i += 256u) hist.v[h_off + i] = p.hist_bak.v[bak_src + i];
+            uint new_cnt = p.keep * w;
+            for (uint i = tid; i < new_cnt; i += 256u) hist.v[h_off + old_cnt + i] = p.conv_log.v[log_base + i];
+        }
+        return;
+    }
+
+    uint64_t dst_addr = p.ptrs.v[il * 3u + (j - 3u)];
+    if (dst_addr == 0ul || p.keep == 0u) return;
+    U32 dst = U32(dst_addr);
+    U32 src_log = (j == 4u) ? p.swa_kc_log : p.swa_vc_log;
+    uint r_u32 = (j == 4u) ? p.rk_u32 : p.rv_u32;
+    uint src_base = il * p.verify_max * r_u32;
+    for (uint t = 0u; t < p.keep; t++) {
+        uint dst_row = (p.pos0 + t) % p.n_swa;
+        uint db = dst_row * r_u32;
+        uint sb = src_base + t * r_u32;
+        for (uint i = tid; i < r_u32; i += 256u) dst.v[db + i] = src_log.v[sb + i];
+    }
+}

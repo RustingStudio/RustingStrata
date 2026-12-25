@@ -1,0 +1,98 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+
+// Second dispatch of ink_attn_verify: merges split partials with virtual sink (logit 0, val 0), applies sigmoid(gate),
+// and optionally fuses quant_xq into `xq` so the following wo GEMV skips a separate quant_xq dispatch.
+// Grid: [nh, nt, 1].
+// Parallel split metadata reduction: computes each split's exp2 weight ONCE per split (1 barrier for splits <= 32,
+// 2 barriers for 32 < splits <= 128) instead of repeating software expf_ across all 128 threads x p.splits.
+layout(push_constant) uniform P { F32 sc; F32 gate; F32 o; U8 xq; uint splits; uint hd; uint nh; uint nt; } p;
+
+const float LOG2E = 1.4426950408889634;
+
+shared float s_m[128];
+shared float s_l[128];
+shared float s_e[128];
+shared float s_w[4];
+shared float s_z;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint w = p.hd + 2u;
+    uint b = (t * p.nh + h) * p.splits * w;
+    bool has_gate = uint64_t(p.gate) != 0ul;
+    float z = 0.0, acc = 0.0;
+
+    if (p.splits <= 32u) {
+        if (tid < 32u) {
+            float lj = (tid < p.splits) ? p.sc.v[b + tid * w + 1u] : 0.0;
+            float mj = (lj > 0.0) ? p.sc.v[b + tid * w] : (has_gate ? 0.0 : -3.0e38);
+            float mx = W64 ? warp_max(mj) : subgroupMax(mj);
+            if (has_gate) mx = max(mx, 0.0);
+            float e = (lj > 0.0) ? exp2((mj - mx) * LOG2E) : 0.0;
+            s_e[tid] = e;
+            float zs = W64 ? warp_sum(lj * e) : subgroupAdd(lj * e);
+            if (tid == 0u) s_z = zs + (has_gate ? exp2(-mx * LOG2E) : 0.0);
+        }
+        barrier();
+        z = s_z;
+        if (tid < p.hd) {
+            for (uint j = 0u; j < p.splits; j++) {
+                float e = s_e[j];
+                if (e > 0.0) acc = fma(p.sc.v[b + j * w + 2u + tid], e, acc);
+            }
+        }
+    } else if (p.splits <= 128u) {
+        float lj = (tid < p.splits) ? p.sc.v[b + tid * w + 1u] : 0.0;
+        float mj = (lj > 0.0) ? p.sc.v[b + tid * w] : (has_gate ? 0.0 : -3.0e38);
+        s_m[tid] = mj;
+        s_l[tid] = lj;
+        float wm = W64 ? warp_max(mj) : subgroupMax(mj);
+        if (LANE == 0u) s_w[WARP] = wm;
+        barrier();
+        float mx = has_gate ? 0.0 : -3.0e38;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) mx = max(mx, s_w[k]);
+        float e = (lj > 0.0) ? exp2((mj - mx) * LOG2E) : 0.0;
+        s_e[tid] = e;
+        float wz = W64 ? warp_sum(lj * e) : subgroupAdd(lj * e);
+        if (LANE == 0u) s_w[WARP] = wz;
+        barrier();
+        z = (has_gate ? exp2(-mx * LOG2E) : 0.0) + s_w[0] + s_w[1] + s_w[2] + s_w[3];
+        if (tid < p.hd) {
+            for (uint j = 0u; j < p.splits; j++) {
+                float ej = s_e[j];
+                if (ej > 0.0) acc = fma(p.sc.v[b + j * w + 2u + tid], ej, acc);
+            }
+        }
+    } else {
+        float mx = has_gate ? 0.0 : -3.0e38;
+        for (uint j = 0u; j < p.splits; j++) {
+            if (p.sc.v[b + j * w + 1u] > 0.0) mx = max(mx, p.sc.v[b + j * w]);
+        }
+        z = has_gate ? exp2(-mx * LOG2E) : 0.0;
+        for (uint j = 0u; j < p.splits; j++) {
+            float lj = p.sc.v[b + j * w + 1u];
+            if (lj > 0.0) {
+                float e = exp2((p.sc.v[b + j * w] - mx) * LOG2E);
+                z += lj * e;
+                if (tid < p.hd) acc = fma(p.sc.v[b + j * w + 2u + tid], e, acc);
+            }
+        }
+    }
+
+    if (tid < p.hd) {
+        uint tot_w = p.nh * p.hd;
+        uint idx = t * tot_w + h * p.hd + tid;
+        float v = fdiv(acc, z);
+        if (has_gate) v *= fdiv(1.0, 1.0 + exp2(-p.gate.v[idx] * LOG2E));
+        p.o.v[idx] = v;
+        if (uint64_t(p.xq) != 0ul) {
+            float amx = warp_max(abs(v)), id = amx > 0.0 ? rcp_d(127.0, amx) : 0.0;
+            p.xq.v[idx] = uint8_t(int(roundEven(v * id)) & 255);
+            if ((tid & 31u) == 0u) F32(uint64_t(p.xq) + uint64_t(p.nt * tot_w)).v[idx / 32u] = rcp_d(amx, 127.0);
+        }
+    }
+}

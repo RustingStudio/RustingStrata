@@ -1,21 +1,116 @@
 #version 460
-layout(local_size_x = 256) in;
+layout(local_size_x = 128) in;
 #include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer F32x2 { vec2 v[]; };
 layout(push_constant) uniform P { U16 gain; U16 forget; F32 gate; F32 cur; F32 msg; F32 o; uint nins; uint n; uint rank; uint nt; } p;
 
-// Inkling 2's loop controllers, the update across nt tokens: workgroup (x, j, tok). CUDA: ink_ctrl_out.
+// Inkling 2's loop controllers, 4-warp parallel split-R update across nt tokens: workgroup (c_blk, j, tok_blk).
+// 4 warps x 32 lanes: each lane owns 2 channels (64 channels/WG, matching host grid [ceil(n/64), count, tb]),
+// and the 4 warps split r in 0..rank (4x more waves/CU + 4x shorter latency chain per warp). Total LDS = 10.2 KB <= 16 KB.
+shared float s_gate[4 * 128];
+shared vec2 s_g[4 * 32 * 4];
+shared vec2 s_f[4 * 32 * 4];
+
 void main() {
-    uint c = gl_GlobalInvocationID.x, j = gl_WorkGroupID.y, tok = gl_WorkGroupID.z, count = gl_NumWorkGroups.y;
-    if (c >= p.n) return;
-    uint wo = j * p.rank * p.n + c;
-    float g = 0.0, f = 0.0;
-    for (uint r = 0; r < p.rank; r++) {
-        float t = p.gate.v[(tok * count + j) * p.rank + r];
-        g += t * unpackHalf2x16(uint(p.gain.v[wo + r * p.n])).x;
-        f += t * unpackHalf2x16(uint(p.forget.v[wo + r * p.n])).x;
+    uint j = gl_WorkGroupID.y, tb = gl_WorkGroupID.z * 4u, count = gl_NumWorkGroups.y;
+    uint cnt = min(4u, p.nt - tb);
+    uint lid = gl_LocalInvocationID.x;
+    uint w = lid >> 5u, lane = lid & 31u;
+    bool use_lds = p.rank <= 128u;
+    if (use_lds) {
+        for (uint t = 0u; t < cnt; t++) {
+            uint gbase = ((tb + t) * count + j) * p.rank;
+            for (uint r = lid; r < p.rank; r += 128u) {
+                s_gate[t * 128u + r] = p.gate.v[gbase + r];
+            }
+        }
+        barrier();
     }
-    uint co = (min(j, p.nins - 1) * p.nt + tok) * p.n + c;
-    uint mo = (j * p.nt + tok) * p.n + c;
-    float x = p.cur.v[co];
-    p.o.v[mo] = x - tanh(clamp(f, -10.0, 10.0)) * x + tanh(clamp(g, -10.0, 10.0)) * p.msg.v[mo];
+    uint jin = min(j, p.nins - 1u);
+    if ((p.n & 1u) == 0u) {
+        uint c2 = gl_WorkGroupID.x * 32u + lane;
+        uint n2 = p.n >> 1u;
+        vec2 g[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+        vec2 f[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+        if (c2 < n2) {
+            U32 g2 = U32(uint64_t(p.gain));
+            U32 f2 = U32(uint64_t(p.forget));
+            uint wo2 = j * p.rank * n2 + c2;
+            if (use_lds) {
+                for (uint r = w; r < p.rank; r += 4u) {
+                    uint widx = wo2 + r * n2;
+                    vec2 wg = unpackHalf2x16(g2.v[widx]);
+                    vec2 wf = unpackHalf2x16(f2.v[widx]);
+                    [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                        if (t < cnt) {
+                            float gv = s_gate[t * 128u + r];
+                            g[t] = fma(vec2(gv), wg, g[t]);
+                            f[t] = fma(vec2(gv), wf, f[t]);
+                        }
+                    }
+                }
+            } else {
+                for (uint r = w; r < p.rank; r += 4u) {
+                    uint widx = wo2 + r * n2;
+                    vec2 wg = unpackHalf2x16(g2.v[widx]);
+                    vec2 wf = unpackHalf2x16(f2.v[widx]);
+                    [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                        if (t < cnt) {
+                            float gv = p.gate.v[((tb + t) * count + j) * p.rank + r];
+                            g[t] = fma(vec2(gv), wg, g[t]);
+                            f[t] = fma(vec2(gv), wf, f[t]);
+                        }
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0u; t < 4u; t++) {
+            uint idx = (t * 4u + w) * 32u + lane;
+            s_g[idx] = g[t];
+            s_f[idx] = f[t];
+        }
+        barrier();
+        if (w < cnt && c2 < n2) {
+            uint t = w;
+            uint b = t * 4u * 32u + lane;
+            vec2 gt = s_g[b] + s_g[b + 32u] + s_g[b + 64u] + s_g[b + 96u];
+            vec2 ft = s_f[b] + s_f[b + 32u] + s_f[b + 64u] + s_f[b + 96u];
+            F32x2 cur2 = F32x2(uint64_t(p.cur));
+            F32x2 msg2 = F32x2(uint64_t(p.msg));
+            F32x2 out2 = F32x2(uint64_t(p.o));
+            uint co = (jin * p.nt + tb + t) * n2 + c2;
+            uint mo = (j * p.nt + tb + t) * n2 + c2;
+            vec2 x = cur2.v[co];
+            out2.v[mo] = x - tanh(clamp(ft, vec2(-10.0), vec2(10.0))) * x + tanh(clamp(gt, vec2(-10.0), vec2(10.0))) * msg2.v[mo];
+        }
+    } else if (w == 0u) {
+        uint c_base = (gl_WorkGroupID.x * 32u + lane) * 2u;
+        for (uint dc = 0u; dc < 2u; dc++) {
+            uint c = c_base + dc;
+            if (c >= p.n) return;
+            uint wo = j * p.rank * p.n + c;
+            float g[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            float f[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            for (uint r = 0u; r < p.rank; r++) {
+                uint widx = wo + r * p.n;
+                float wg = unpackHalf2x16(uint(p.gain.v[widx])).x;
+                float wf = unpackHalf2x16(uint(p.forget.v[widx])).x;
+                [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                    if (t < cnt) {
+                        float gv = use_lds ? s_gate[t * 128u + r] : p.gate.v[((tb + t) * count + j) * p.rank + r];
+                        g[t] = fma(gv, wg, g[t]);
+                        f[t] = fma(gv, wf, f[t]);
+                    }
+                }
+            }
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                if (t < cnt) {
+                    uint co = (jin * p.nt + tb + t) * p.n + c;
+                    uint mo = (j * p.nt + tb + t) * p.n + c;
+                    float x = p.cur.v[co];
+                    p.o.v[mo] = x - tanh(clamp(f[t], -10.0, 10.0)) * x + tanh(clamp(g[t], -10.0, 10.0)) * p.msg.v[mo];
+                }
+            }
+        }
+    }
 }
