@@ -1,7 +1,7 @@
 //! Hybrid CPU/GPU forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
 //! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
-use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
+use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_queued, vec_f32};
 use super::ops::*;
 use super::host_prefill as host;
 use super::{AttnKind, DsConfig};
@@ -766,7 +766,8 @@ impl<'a> DsModel<'a> {
             if let Some(sum) = super::mat::swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1, lim) {
                 return (vec![], Some((sum, sh.is_some())), t.elapsed().as_secs_f32());
             }
-            let out: Vec<(usize, Vec<f32>)> = on_gpu.iter().map(|(e, [g, u, d])| (*e, swiglu_rows(g, u, d, &rows_of(*e), lim))).collect();
+            // An adaptive share follows the times of both sides: there the GPU's stay what they were.
+            let out = swiglu_experts(&on_gpu, &rows_of, (share, fixed) == (0.0, true), lim);
             (out, None, t.elapsed().as_secs_f32())
         };
         let cpu = || {
@@ -1067,6 +1068,41 @@ fn routing_and_activation_over_the_cores_are_those_of_one_thread() {
 }
 
 
+/// `swiglu_rows` of the experts (id, matrices), each on `rows_of(id)`. With `queue` they wait for the GPUs together where a split can do that.
+fn swiglu_experts<'x>(experts: &[(usize, [Mat; 3])], rows_of: &dyn Fn(usize) -> Vec<&'x [f32]>, queue: bool, lim: f32) -> Vec<(usize, Vec<f32>)> {
+    if !queue || experts.len() < 2 || !super::mat::dev::get().is_some_and(|d| d.lock().unwrap().queues(&experts[0].1[0])) {
+        return experts.iter().map(|(e, [g, u, d])| (*e, swiglu_rows(g, u, d, &rows_of(*e), lim))).collect();
+    }
+    let with_rows: Vec<_> = experts.iter().map(|(e, m)| (*m, rows_of(*e))).collect();
+    experts.iter().map(|e| e.0).zip(swiglu_each(&with_rows, lim)).collect()
+}
+
+/// `swiglu_rows` of each expert on its rows, in this order and with the same values. Experts in a row that only have to be launched
+/// (`dev::Dev::ready_run`) wait for the GPUs together: all gates and ups, the activation on every core, all downs.
+/// The others stay between them: memory they free is back only after a wait, and the next one asks for memory.
+fn swiglu_each(experts: &[([Mat; 3], Vec<&[f32]>)], lim: f32) -> Vec<Vec<f32>> {
+    use rayon::prelude::*;
+    let mut out = Vec::with_capacity(experts.len());
+    while out.len() < experts.len() {
+        let left = &experts[out.len()..];
+        let n = super::mat::dev::get().map_or(0, |d| d.lock().unwrap().ready_run(left));
+        if n < 2 {
+            let ([g, u, d], xs) = &left[0];
+            out.push(swiglu_rows(g, u, d, xs, lim));
+            continue;
+        }
+        let run = &left[..n];
+        let sets: Vec<&[&[f32]]> = run.iter().map(|e| e.1.as_slice()).collect();
+        let y = matvec_rows_queued(&sets, &run.iter().enumerate().flat_map(|(i, e)| [(e.0[0], i), (e.0[1], i)]).collect::<Vec<_>>());
+        // Nothing reads the gates and ups after this.
+        let a: Vec<Vec<f32>> = y.into_par_iter().chunks(2).map(|y| y[0].iter().zip(&y[1]).map(|(g, u)| act(*g, *u, lim)).collect()).collect();
+        let rows: Vec<Vec<&[f32]>> = a.iter().zip(run).map(|(a, e)| a.chunks_exact(e.0[0].rows).collect()).collect();
+        let sets: Vec<&[&[f32]]> = rows.iter().map(|r| r.as_slice()).collect();
+        out.extend(matvec_rows_queued(&sets, &run.iter().enumerate().map(|(i, e)| (e.0[2], i)).collect::<Vec<_>>()));
+    }
+    out
+}
+
 /// Add the microseconds since `t` to timer `i` of STRATA_DS_PROF.
 fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
 
@@ -1101,3 +1137,6 @@ fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
         assert_eq!(out, expected);
     }
 }
+
+#[cfg(test)]
+mod queued;
