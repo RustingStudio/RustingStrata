@@ -1,6 +1,6 @@
 //! Mellum 2 / 2.1 GGUF metadata, tensor layout, and YaRN configuration validation.
 
-use super::ModelConfig;
+use crate::config::ModelConfig;
 use crate::gguf::Gguf;
 use anyhow::{Context, ensure};
 
@@ -124,13 +124,13 @@ fn mellum_layout(g: &Gguf) -> anyhow::Result<()> {
 }
 
 /// Validate Mellum GGUF metadata and tensor layout, returning the parsed RoPE/YaRN parameters.
-pub(super) fn validate_and_parse(g: &Gguf) -> anyhow::Result<MellumRope> {
+pub(crate) fn validate_and_parse(g: &Gguf) -> anyhow::Result<MellumRope> {
     mellum_layout(g)?;
     MellumRope::parse(g)
 }
 
 /// Post-parse sanity check on the assembled `ModelConfig` for Mellum.
-pub(super) fn validate_config(c: &ModelConfig, has_delta: bool) -> anyhow::Result<()> {
+pub(crate) fn validate_config(c: &ModelConfig, has_delta: bool) -> anyhow::Result<()> {
     ensure!(
         !has_delta && !c.attn_sinks && c.rope_layer.iter().all(|&v| v) && c.mrope_sections.is_none(),
         "unsupported Mellum attention configuration"

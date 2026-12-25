@@ -1,5 +1,6 @@
-//! Run with cargo test --lib gguf::mellum. Set MELLUM_TINY_OUT to retain the generated GGUF.
-use super::*;
+//! Run with cargo test --lib mellum::gguf. Set MELLUM_TINY_OUT to retain the generated GGUF.
+use crate::gguf::{Gguf, TensorInfo, Value, push_gguf_kv, push_gguf_str, write_gguf_file};
+use std::path::Path;
 use crate::config::{LayerKind, ModelConfig};
 use crate::model::{LayerState, Model, State};
 use std::borrow::Cow;

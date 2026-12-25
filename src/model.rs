@@ -8,7 +8,7 @@ use crate::cpu_moe::{self, Q8K};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod delta_avx2;
-mod mellum;
+use crate::mellum::cpu as mellum;
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
 use anyhow::Context;
@@ -55,7 +55,7 @@ pub struct Model<'a> {
 struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
 
 #[inline]
-fn rope_cs_slice<'a>(
+pub(crate) fn rope_cs_slice<'a>(
     profile: Option<&ops::RopeFreq>,
     pos: usize,
     stack: &'a mut [(f32, f32); 128],
@@ -1680,7 +1680,7 @@ impl<'a> Model<'a> {
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
-        if flash_attention::try_attention_if(
+        if flash_attention::try_attention(
             mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled(),
             &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks, red,
         ) {

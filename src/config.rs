@@ -3,8 +3,8 @@
 use crate::gguf::Gguf;
 use anyhow::{Context, bail, ensure};
 
-pub(crate) mod mellum;
-pub use mellum::MellumRope;
+use crate::mellum::config as mellum;
+pub use crate::mellum::config::MellumRope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind { Delta, Attn }

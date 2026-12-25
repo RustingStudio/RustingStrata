@@ -13,21 +13,21 @@ use crate::weights::Tensor;
 
 /// Mellum uses `Q8O` for 32-element quantized projections (e.g. 896-column `ffn_down_exps`).
 #[inline]
-pub(super) fn uses_q8o(cfg: &ModelConfig, t: &Tensor) -> bool {
+pub(crate) fn uses_q8o(cfg: &ModelConfig, t: &Tensor) -> bool {
     (cfg.mellum_rope.is_some() || q8o::q8o_opt_in()) && q8o::ggml_uses_q8o(t)
 }
 
 /// Mellum uses blocked CPU Flash Attention on compatible CPU paths.
 /// Non-Mellum models remain behind the explicit `STRATA_CPU_FLASH_ATTN=1` opt-in.
 #[inline]
-pub(super) fn uses_flash_attn(cfg: &ModelConfig) -> bool {
+pub(crate) fn uses_flash_attn(cfg: &ModelConfig) -> bool {
     cfg.mellum_rope.is_some()
 }
 
 /// Mellum opts into `KQuantAccumPolicy::SimdFma` (`Q4_K`/`Q6_K` x `Q8_K` matching `llama.cpp` `7b923e6`).
 /// Non-Mellum models keep `kquant_fma::default_policy()`.
 #[inline]
-pub(super) fn kquant_policy(cfg: &ModelConfig) -> KQuantAccumPolicy {
+pub(crate) fn kquant_policy(cfg: &ModelConfig) -> KQuantAccumPolicy {
     if cfg.mellum_rope.is_some() {
         KQuantAccumPolicy::SimdFma
     } else {
@@ -38,7 +38,7 @@ pub(super) fn kquant_policy(cfg: &ModelConfig) -> KQuantAccumPolicy {
 /// Mellum opts into `ReductionPolicy::FP64_ACCUM` for RMSNorm, attention softmax, and router softmax.
 /// Non-Mellum models keep `ReductionPolicy::FP32`.
 #[inline]
-pub(super) fn reduction_policy(cfg: &ModelConfig) -> ReductionPolicy {
+pub(crate) fn reduction_policy(cfg: &ModelConfig) -> ReductionPolicy {
     if cfg.mellum_rope.is_some() {
         ReductionPolicy::FP64_ACCUM
     } else {
@@ -47,13 +47,13 @@ pub(super) fn reduction_policy(cfg: &ModelConfig) -> ReductionPolicy {
 }
 
 /// Precomputed F64 RoPE frequency profiles for Mellum's local SWA and global full-attention layers.
-pub(super) struct MellumRope {
+pub(crate) struct MellumRope {
     swa: RopeFreq,
     yarn: RopeFreq,
 }
 
 impl MellumRope {
-    pub(super) fn from_config(cfg: &ModelConfig) -> Option<Self> {
+    pub(crate) fn from_config(cfg: &ModelConfig) -> Option<Self> {
         let r = cfg.mellum_rope.as_ref()?;
         Some(Self {
             swa: RopeFreq::neox(cfg.n_rot, r.local_base),
@@ -66,7 +66,7 @@ impl MellumRope {
 
     /// Select the local NeoX profile on sliding-window layers or global YaRN on full-attention layers.
     #[inline]
-    pub(super) fn select(&self, is_swa: bool) -> &RopeFreq {
+    pub(crate) fn select(&self, is_swa: bool) -> &RopeFreq {
         if is_swa { &self.swa } else { &self.yarn }
     }
 }
@@ -121,7 +121,7 @@ mod tests {
         assert!(MellumRope::from_config(&cfg).is_none());
 
         // Mellum config builds distinct local NeoX (gain=1) and global YaRN (gain=attention_factor) profiles.
-        cfg.arch = crate::config::mellum::ARCH.into();
+        cfg.arch = crate::mellum::config::ARCH.into();
         cfg.n_rot = 128;
         cfg.rope_base = 500000.0;
         cfg.swa = vec![true, true, true, false];
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(reduction_policy(&cfg), ReductionPolicy::FP32);
         assert_eq!(kquant_policy(&cfg), kquant_fma::default_policy());
 
-        cfg.arch = crate::config::mellum::ARCH.into();
+        cfg.arch = crate::mellum::config::ARCH.into();
         cfg.mellum_rope = Some(crate::config::MellumRope {
             local_base: 500000.0,
             factor: 16.0,
