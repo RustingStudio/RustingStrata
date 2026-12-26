@@ -5727,8 +5727,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 ahead = Some(nx);
                 toks
             }
-            // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
-            Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            // Pure greedy without MTP or active penalties: GPU argmax avoids copying full logits.
+            Runner::Gpu(g) if free && smp.is_raw_greedy() => { ahead = Some(g.step_greedy(next)?); vec![next] }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }
@@ -5736,7 +5736,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         };
         fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
-            Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
+            Runner::Slot(c) if free && smp.is_raw_greedy() => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
         for t in toks.into_iter().skip(first as usize) {

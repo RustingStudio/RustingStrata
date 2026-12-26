@@ -375,6 +375,17 @@ impl Sampler {
             hist: Vec::new(), in_tool: false, limit: None, think_temp: None, answer_temp: None }
     }
 
+    /// True when any sampling penalty is active, so raw unpenalized GPU argmax is NOT equivalent to `pick`.
+    pub fn has_penalties(&self) -> bool {
+        self.dry_mult > 0.0
+            || (self.last_n != 0 && (self.repeat != 1.0 || self.presence != 0.0 || self.frequency != 0.0))
+    }
+
+    /// True when `pick` is mathematically identical to raw unpenalized GPU argmax with no history tracking needed.
+    pub fn is_raw_greedy(&self) -> bool {
+        self.temp <= 0.0 && !self.has_penalties() && self.limit.is_none()
+    }
+
     /// The temperature for the current phase: the phase's own value, else `base` (the request's or the server's).
     pub fn phase_temp(&self, in_think: bool, base: f32) -> f32 {
         if in_think { self.think_temp.unwrap_or(base) } else { self.answer_temp.unwrap_or(base) }
@@ -488,8 +499,15 @@ impl Sampler {
     }
 
     /// In-place speculative sampling `accept` (zero logit-vector clone; identical math to `accept`).
+    /// Also supports greedy (`temp <= 0.0`) with active penalties.
     pub fn accept_mut(&mut self, logits: &mut [f32], d: usize) -> anyhow::Result<Option<usize>> {
         self.apply_penalties_mut(logits);
+        if self.temp <= 0.0 {
+            let i = argmax(logits);
+            anyhow::ensure!(logits[i].is_finite(), NON_FINITE);
+            self.note(i);
+            return Ok((i != d).then_some(i));
+        }
         let c = self.cands(logits);
         anyhow::ensure!(!c.is_empty(), NON_FINITE);
         let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
@@ -550,7 +568,7 @@ impl Sampler {
             }
         }
         best.into_iter()
-            .map(|(t, len)| (t, self.dry_mult * self.dry_base.powi((len - min_len) as i32))).collect()
+            .map(|(t, len)| (t, (self.dry_mult * self.dry_base.powi((len - min_len) as i32)).min(1000.0))).collect()
     }
 
     /// Records a token the reply now has (done by `pick` and `accept` for the tokens they return).
@@ -593,10 +611,18 @@ impl Sampler {
     }
 
     /// Speculative sampling with a fixed draft `d`: keeps `d` (None) with its probability under this sampler, else
-    /// returns a token drawn from the others, renormalized. The result has the distribution of `pick`. `temp` > 0.
+    /// returns a token drawn from the others, renormalized. The result has the distribution of `pick`.
+    /// Also supports greedy (`temp <= 0.0`) with active penalties.
     pub fn accept(&mut self, logits: &[f32], d: usize) -> anyhow::Result<Option<usize>> {
         let pen = self.adjusted(logits);
-        let c = self.cands(pen.as_deref().unwrap_or(logits));
+        let logits = pen.as_deref().unwrap_or(logits);
+        if self.temp <= 0.0 {
+            let i = argmax(logits);
+            anyhow::ensure!(logits[i].is_finite(), NON_FINITE);
+            self.note(i);
+            return Ok((i != d).then_some(i));
+        }
+        let c = self.cands(logits);
         anyhow::ensure!(!c.is_empty(), NON_FINITE);
         let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
         if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q { self.note(d); return Ok(None); }
@@ -964,5 +990,34 @@ mod tests {
         assert_eq!(cs.len(), dim / 2);
         let (s, c) = cs[0];
         assert!(((s * s + c * c).sqrt() - gain).abs() < 1e-5);
+    }
+
+    #[test]
+    fn greedy_spec_accept_honors_dry_presence_and_repeat_penalties() {
+        let clean = Sampler::greedy();
+        assert!(clean.is_raw_greedy());
+        assert!(!clean.has_penalties());
+
+        // Presence penalty at temp=0 must not be raw-greedy and must reject a penalized draft.
+        let mut s_pres = Sampler { temp: 0.0, presence: 2.0, hist: vec![1], ..Sampler::greedy() };
+        assert!(!s_pres.is_raw_greedy());
+        let mut logits = vec![0.0, 5.0, 4.0, 1.0];
+        assert_eq!(s_pres.accept_mut(&mut logits, 1).unwrap(), Some(2));
+        assert_eq!(s_pres.hist, vec![1, 2]);
+        assert_eq!(s_pres.accept(&[0.0, 5.0, 1.0, 4.0], 1).unwrap(), Some(3));
+
+        // DRY at temp=0 must reject a cyclic continuation draft and stay finite on long matches.
+        let mut s_dry = Sampler {
+            temp: 0.0, dry_mult: 3.0, dry_base: 2.0, dry_allowed: 2,
+            hist: vec![1, 2, 3, 1, 2], ..Sampler::greedy()
+        };
+        assert!(!s_dry.is_raw_greedy());
+        let mut logits = vec![0.0, 1.0, 1.0, 5.0, 4.0];
+        assert_eq!(s_dry.accept_mut(&mut logits, 3).unwrap(), Some(4));
+        assert_eq!(s_dry.hist.last(), Some(&4));
+
+        // Repeat penalty at temp=0 must not be raw-greedy.
+        let s_rep = Sampler { temp: 0.0, repeat: 1.2, ..Sampler::greedy() };
+        assert!(!s_rep.is_raw_greedy());
     }
 }
