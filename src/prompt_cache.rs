@@ -515,21 +515,24 @@ impl Store {
                 slot.push(ckpt[ck_off..ck_off + len].to_vec());
                 ck_off += len;
             }
-            let part_w = pl.kv.iter().sum::<usize>();
             let mut kv = Vec::with_capacity(pl.kv.len());
-            for (j, &len) in pl.kv.iter().enumerate() {
+            let mut part_row_off = 0;
+            for &len in &pl.kv {
                 let w = len / n;
                 let mut acc = Vec::with_capacity(BLOCK_ROWS * w * nb + tail_rows * w);
                 for blob in &blocks {
-                    let o = blk_off + j * w;
+                    // `register` packs each KV vector's entire 16-row block contiguously.
+                    let o = blk_off + BLOCK_ROWS * part_row_off;
                     acc.extend_from_slice(&blob[o..o + BLOCK_ROWS * w]);
                 }
-                let o = tail_off + j * w;
+                // The tail uses the same vector-major packing, with `tail_rows` rows per vector.
+                let o = tail_off + tail_rows * part_row_off;
                 acc.extend_from_slice(&tail[o..o + tail_rows * w]);
                 kv.push(acc);
+                part_row_off += w;
             }
-            blk_off += BLOCK_ROWS * part_w;
-            tail_off += tail_rows * part_w;
+            blk_off += BLOCK_ROWS * part_row_off;
+            tail_off += tail_rows * part_row_off;
             parts.push(PartSnap { ple_prev: ple, slot, kv });
         }
         Ok(parts)
@@ -1048,6 +1051,27 @@ mod tests {
         assert_eq!(ea.blocks[0], eb.blocks[0], "the shared prefix block is stored once");
         assert_same_parts(&st.restore(ea).unwrap(), &a.parts);
         assert_same_parts(&st.restore(eb).unwrap(), &b.parts);
+    }
+
+    #[test]
+    fn restore_preserves_multiple_kv_vectors_across_parts() {
+        let n = 19;
+        let mut st = Store::new();
+        let s = Snapshot {
+            ids: ids(n), owner: 3, sys: false, cvec: false,
+            parts: vec![
+                PartSnap {
+                    ple_prev: [1, 2], slot: vec![vec![0x11; 5]],
+                    kv: vec![vec![0x21; n as usize * 2], vec![0x22; n as usize * 3]],
+                },
+                PartSnap {
+                    ple_prev: [3, 4], slot: vec![vec![0x12; 7]],
+                    kv: vec![vec![0x31; n as usize], vec![0x32; n as usize * 4]],
+                },
+            ],
+        };
+        st.insert(s.clone()).unwrap();
+        assert_same_parts(&st.restore(st.get(0).unwrap()).unwrap(), &s.parts);
     }
 
     /// Owners and layouts key objects apart: identical bytes under a different owner or width never share.
