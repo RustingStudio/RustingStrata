@@ -2103,6 +2103,7 @@ impl<'a> GpuModel<'a> {
                 .map(|mb| mb << 20);
             let (budget, clamped) = ledger.plan_expert_budget(
                 free_now,
+                pending_saved.saturating_add(lazy).saturating_add(after),
                 expert_plan.metadata_bytes,
                 expert_plan.segment_slack_bytes,
                 expert_plan.strategy,

@@ -462,7 +462,12 @@ impl DeviceLedger {
     ///   driver overhead, or UMA host RAM consumption).
     /// - `available_bytes` is lowered by `external_pressure_bytes`, never counting our own allocations twice.
     pub fn reconcile(&mut self, free_now: usize) {
-        let allocated = self.allocated_bytes();
+        self.reconcile_pending(free_now, 0);
+    }
+
+    fn reconcile_pending(&mut self, free_now: usize, pending: usize) {
+        // A reservation still shows up in driver free memory until we allocate it.
+        let allocated = self.allocated_bytes().saturating_sub(pending);
         let expected_free = self.free_at_open.saturating_sub(allocated);
         self.external_pressure_bytes = expected_free.saturating_sub(free_now);
         self.budget.available_bytes = self.free_at_open.saturating_sub(self.external_pressure_bytes);
@@ -474,12 +479,13 @@ impl DeviceLedger {
     pub fn plan_expert_budget(
         &mut self,
         free_now: usize,
+        pending: usize,
         metadata_bytes: usize,
         segment_slack_bytes: usize,
         strategy: StorageStrategy,
         requested_override: Option<usize>,
     ) -> (usize, bool) {
-        self.reconcile(free_now);
+        self.reconcile_pending(free_now, pending);
         let parts = DeviceBudgetParts {
             available_bytes: self.budget.available_bytes,
             resident_dense_bytes: self.budget.resident_dense_bytes,
@@ -550,6 +556,20 @@ impl DeviceLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_runtime_buffers_do_not_hide_external_pressure() {
+        let mut ledger = DeviceLedger::new(1024 << 20, 1024 << 20, 128 << 20, false, StorageStrategy::Contiguous);
+        ledger.set_category(BudgetCategory::ResidentDense, 512 << 20);
+        ledger.set_category(BudgetCategory::AfterPools, 64 << 20);
+        // Another process took 128 MiB. The runtime still needs 64 MiB after the pool.
+        let (pool, clamped) = ledger.plan_expert_budget(
+            384 << 20, 64 << 20, 0, 0, StorageStrategy::Contiguous, Some(256 << 20),
+        );
+        assert!(clamped);
+        assert_eq!(pool, 192 << 20);
+        assert_eq!(ledger.external_pressure_bytes, 128 << 20);
+    }
 
     #[test]
     fn device_reserve_scales_with_vram_and_respects_explicit_margin() {
@@ -823,6 +843,7 @@ mod tests {
         // recorded as evicted when ExpertCache commits a smaller resident pool.
         let (planned, clamped) = ledger.plan_expert_budget(
             coarse_free_now,
+            0,
             0,
             0,
             StorageStrategy::Contiguous,
