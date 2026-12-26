@@ -4484,8 +4484,140 @@ extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc
         }
     }
     float* o = out + ((size_t)t * nh + (size_t)g * per + h) * hd;
-    for (int r = 0; r < nd; r++) o[c + 32 * r] = acc[r] / l;
+    for (int r = 0; r < nd; r++) o[c + 32 * r] = l > 0.0f ? acc[r] / l : 0.0f;  // no key: zeros
 }
+
+#if STRATA_HIP
+// attn_sel for a 64 KB shared memory: only the tile of 32 K rows is staged (hd + 1 floats a row, per * 32 + 32 floats of
+// softmax weights); a query head reads its q (one wave per head, so the address is uniform) and the tile's V rows from
+// memory. 4 * (32 * (hd + 1) + per * 32 + 32) bytes: 37 KB at 32 heads of 256. A query without keys writes zeros.
+extern "C" __global__ void attn_sel_hip(const float* q, const u16* kc, const u16* vc, const unsigned* idx, const int* cnt,
+                                        float* out, int nh, int nkv, int hd, int ns, float scale) {
+    extern __shared__ float sm[];
+    int t = blockIdx.x, g = blockIdx.y, per = nh / nkv;
+    int tid = threadIdx.x, h = tid >> 5, c = tid & 31, nthr = per * 32, n = cnt[t], nd = hd / 32;
+    float* kt = sm;
+    float* ps = kt + 32 * (hd + 1);
+    const float* qh = q + ((size_t)t * nh + (size_t)g * per + h) * hd;
+    const unsigned* sel = idx + (size_t)t * ns;
+    float acc[8];
+    for (int i = 0; i < 8; i++) acc[i] = 0.0f;
+    float m = __int_as_float(0xff800000), l = 0.0f;
+    for (int j0 = 0; j0 < n; j0 += 32) {
+        __syncthreads();
+        for (int i = tid; i < 32 * hd; i += nthr) {
+            int j = j0 + i / hd;
+            kt[i + i / hd] = j < n ? h2f(kc[((size_t)sel[j] * nkv + g) * hd + i % hd]) : 0.0f;
+        }
+        __syncthreads();
+        float s = __int_as_float(0xff800000);
+        if (j0 + c < n) {
+            const float* kr = kt + c * (hd + 1);
+            float d = 0.0f;
+            for (int i = 0; i < hd; i++) d = fmaf(qh[i], kr[i], d);
+            s = d * scale;
+        }
+        float mx = s;
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+        float mn = fmaxf(m, mx);
+        float a = expf(m - mn);
+        float p = expf(s - mn);
+        float sum = p;
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+        l = l * a + sum;
+        m = mn;
+        ps[tid] = p;
+        __syncwarp();
+        const float* ph = ps + h * 32;
+        for (int r = 0; r < nd; r++) {
+            float v = 0.0f;
+            for (int k = 0; k < 32; k++) {
+                int j = j0 + k;
+                if (j < n) v = fmaf(ph[k], h2f(vc[((size_t)sel[j] * nkv + g) * hd + c + 32 * r]), v);
+            }
+            acc[r] = acc[r] * a + v;
+        }
+        __syncwarp();
+    }
+    float* o = out + ((size_t)t * nh + (size_t)g * per + h) * hd;
+    for (int r = 0; r < nd; r++) o[c + 32 * r] = l > 0.0f ? acc[r] / l : 0.0f;
+}
+
+// Indexer key selection (`nemo_select` on HIP, after idx_score): block = row r of 1024 threads, the query at
+// position base + r, which sees keys 0 ..= base + r. With at most `top` of them all are kept; else the `top` highest
+// scores in f32::total_cmp order, ties to the lower position. The kept positions go ascending to idx[r * top ..]; the
+// scores become their order-preserving keys in place (`idx_key`). A radix select over four 8-bit digits of the key finds
+// the cutoff key T and how many of the keys equal to T are kept (the first ones by position); a pass in position order
+// then compacts.
+__device__ __forceinline__ unsigned idx_key(float x) {
+    unsigned u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+// Exclusive prefix of `flag` over the block in thread order; `total` gets the block's sum. wsum: 32 ints of shared memory.
+__device__ __forceinline__ int idx_scan(int flag, int* wsum, int& total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    unsigned m = __ballot_sync(0xffffffffu, flag);
+    int ex = __popc(m & ((1u << lane) - 1u));
+    if (lane == 0) wsum[w] = __popc(m);
+    __syncthreads();
+    int before = 0, all = 0;
+    for (int i = 0; i < nw; i++) { int v = wsum[i]; if (i < w) before += v; all += v; }
+    __syncthreads();
+    total = all;
+    return before + ex;
+}
+extern "C" __global__ void idx_select(unsigned* score, unsigned* idx, unsigned base, unsigned sst, unsigned top) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sh_digit;
+    __shared__ int sh_k;
+    __shared__ int wsum[32];
+    const unsigned r = blockIdx.x, tid = threadIdx.x, nthr = blockDim.x;
+    const unsigned n = base + r + 1;
+    unsigned* s = score + (size_t)r * sst;
+    unsigned* out = idx + (size_t)r * top;
+    if (n <= top) {
+        for (unsigned j = tid; j < n; j += nthr) out[j] = j;
+        return;
+    }
+    for (unsigned j = tid; j < n; j += nthr) s[j] = idx_key(__uint_as_float(s[j]));
+    unsigned prefix = 0;
+    int k = (int)top;
+    for (int pass = 0; pass < 4; pass++) {
+        const int shift = 24 - 8 * pass;
+        const unsigned mask = pass == 0 ? 0u : (0xffffffffu << (32 - 8 * pass));
+        for (unsigned i = tid; i < 256; i += nthr) hist[i] = 0;
+        __syncthreads();
+        for (unsigned j = tid; j < n; j += nthr) {
+            unsigned key = s[j];
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0, d = 255;
+            while (d > 0 && acc + (int)hist[d] < k) { acc += (int)hist[d]; d--; }
+            sh_digit = (unsigned)d;
+            sh_k = k - acc;
+        }
+        __syncthreads();
+        prefix |= sh_digit << shift;
+        k = sh_k;
+    }
+    // prefix is the cutoff key; k of the keys equal to it are kept.
+    int run_eq = 0, run_out = 0;
+    for (unsigned j0 = 0; j0 < n; j0 += nthr) {
+        const unsigned j = j0 + tid;
+        const unsigned key = j < n ? s[j] : 0u;
+        const int gt = j < n && key > prefix, eq = j < n && key == prefix;
+        int t_eq, t_keep;
+        const int eq_ex = idx_scan(eq, wsum, t_eq);
+        const int keep = gt || (eq && run_eq + eq_ex < k);
+        const int ke = idx_scan(keep, wsum, t_keep);
+        if (keep) out[run_out + ke] = j;
+        run_eq += t_eq;
+        run_out += t_keep;
+    }
+}
+#endif
 
 // Vision encoder layer norm with bias: block = row of n (256 threads), out = (x - mean) / sqrt(var + eps) * w + b.
 extern "C" __global__ void vit_norm(const float* x, float* out, const float* w, const float* b, int n, float eps) {
@@ -9784,9 +9916,10 @@ extern "C" __global__ void relu_sqr(float* x, int n, float lim) {
     x[i] = v * v;
 }
 
-// NemoChonk block input, one token: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
+// NemoChonk block input, one token (or token blockIdx.y of a chunk): o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
 // x[s * n ..]. One workgroup, 256 threads.
 extern "C" __global__ void nemo_read(const float* x, const float* w, const float* norm, float* o, int n, float eps) {
+    x += (size_t)blockIdx.y * 3 * n; o += (size_t)blockIdx.y * n;  // token blockIdx.y of a chunk (grid y is 1 for one token)
     float w0 = w[0], w1 = w[1], w2 = w[2];
     float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += 256) { float v = w0 * x[i] + w1 * x[n + i] + w2 * x[2 * n + i]; s += v * v; }
@@ -9798,6 +9931,7 @@ extern "C" __global__ void nemo_read(const float* x, const float* w, const float
 extern "C" __global__ void nemo_write(float* x, const float* mix, const float* wr, const float* u, int n) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n) return;
+    x += (size_t)blockIdx.y * 3 * n; u += (size_t)blockIdx.y * n;  // token blockIdx.y of a chunk
     float old0 = x[e], old1 = x[n + e], old2 = x[2 * n + e], uu = u[e];
     for (int o = 0; o < 3; o++) {
         float m = mix[o * 3] * old0 + mix[o * 3 + 1] * old1 + mix[o * 3 + 2] * old2;
