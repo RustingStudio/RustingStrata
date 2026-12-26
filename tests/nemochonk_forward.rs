@@ -45,11 +45,14 @@ enum Exps {
 }
 
 /// The GGUF, all tensors F32.
-fn build(path: &std::path::Path) { build_impl(path, 7, Exps::F32, NE, NUSED, LAT, NFE) }
+fn build(path: &std::path::Path) { build_impl(path, 7, Exps::F32, NE, NUSED, LAT, NFE, false) }
+
+/// `build` with an MTP head behind the last block.
+fn build_mtp(path: &std::path::Path) { build_impl(path, 7, Exps::F32, NE, NUSED, LAT, NFE, true) }
 
 
 /// IQ2_XXS routed experts with the real NemoChonk shapes: latent 768, expert width 1024, 12 experts, 10 picks.
-fn build_iq2xxs_wide(path: &std::path::Path, exps: Exps) { build_impl(path, 7, exps, 12, 10, 768, 1024) }
+fn build_iq2xxs_wide(path: &std::path::Path, exps: Exps) { build_impl(path, 7, exps, 12, 10, 768, 1024, false) }
 
 /// IQ2_XXS bytes of `vals`: per 256-value block the f16 scale from the values' RMS, then 64 random bytes (grid
 /// indexes, sign bits and per-sub-block scales; every grid point is finite).
@@ -65,7 +68,8 @@ fn iq2xxs(vals: &[f32]) -> Vec<u8> {
     }).collect()
 }
 
-fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize) {
+#[allow(clippy::too_many_arguments)]
+fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mtp: bool) {
     let (mut kv, mut n_kv) = (Vec::new(), 0u64);
     let mut key = |buf: &mut Vec<u8>, k: &str, ty: u32| { write_str(buf, &format!("nemochonk.{k}")); buf.extend_from_slice(&ty.to_le_bytes()); n_kv += 1; };
     write_str(&mut kv, "general.architecture");
@@ -111,11 +115,17 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
     t("output_norm.weight".into(), &[N], 0.1, 1.0);
     t("output.weight".into(), &[N, VOCAB], w(N), 0.0);
     t("hc_head_read.weight".into(), &[3], 1.0, 0.0);
-    for il in 0..4 {
+    // Block 4 is the MTP head: an attention layer and a MoE FFN without stream weights.
+    for il in 0..if mtp { 5 } else { 4 } {
         let b = |n: &str| format!("blk.{il}.{n}");
+        let (head, il) = (il == 4, if il == 4 { 3 } else { il });
+        if head {
+            t(b("nextn.eh_proj.weight"), &[2 * N, N], w(2 * N), 0.0);
+            for n in ["enorm", "hnorm", "shared_head_norm"] { t(b(&format!("nextn.{n}.weight")), &[N], 0.1, 1.0); }
+        }
         t(b("attn_norm.weight"), &[N], 0.1, 1.0);
         t(b("ffn_norm.weight"), &[N], 0.1, 1.0);
-        for site in ["attn", "ffn"] {
+        for site in if head { &[][..] } else { &["attn", "ffn"][..] } {
             t(b(&format!("hc_{site}_read.weight")), &[3], 1.0, 0.0);
             t(b(&format!("hc_{site}_write.weight")), &[3], 1.0, 0.0);
             t(b(&format!("hc_{site}_mix.weight")), &[3, 3], 0.5, 0.3);
@@ -152,7 +162,7 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
             t(b("ffn_up.weight"), &[N, NF], w(N), 0.0);
             t(b("ffn_down.weight"), &[NF, N], w(NF), 0.0);
         } else {
-            t(b("hc_moe_read.weight"), &[3], 1.0, 0.0);
+            if !head { t(b("hc_moe_read.weight"), &[3], 1.0, 0.0); }
             t(b("ffn_pre_exp_norm.weight"), &[N], 0.1, 1.0);
             t(b("ffn_gate_inp.weight"), &[N, ne], 3.0 * w(N), 0.0);
             t(b("exp_probs_b.bias"), &[ne], 0.05, 0.0);
@@ -428,6 +438,175 @@ fn restore_drops_the_rows_the_card_holds_past_the_checkpoint() {
     // SAFETY: ENV_LOCK held.
     unsafe { std::env::remove_var("STRATA_NEMO_NOADMIT"); std::env::remove_var("STRATA_NEMO_FAST"); }
     drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The logits and the drafts of one session with an MTP head: a prompt in two pieces with a checkpoint after each, pairs
+/// of a token and a draft that are taken, taken back, and left pending at the reply's end; both checkpoints restored; pairs
+/// before and across the top-k; a chunk of 48 tokens, the shortest on the card. The tokens are given, so that a difference
+/// in rounding cannot change what is fed.
+fn mtp_session(m: &mut NemoModel) -> (Vec<Vec<f32>>, Vec<u32>) {
+    let (mut out, mut drafts) = (vec![], vec![]);
+    // The head of a chunk of 2080 runs in pieces of 1024, 1024 and 31 rows.
+    unsafe { std::env::set_var("STRATA_NEMO_CHUNK", "2080") };
+    let pair = |m: &mut NemoModel, first: u32, d: u32, out: &mut Vec<Vec<f32>>, drafts: &mut Vec<u32>| {
+        drafts.push(m.draft(first).unwrap());
+        let (a, b) = m.verify(first, d).unwrap();
+        out.extend([a, b]);
+    };
+    let all = toks(6300, 1);
+    m.reset();
+    m.expect_prompt(all.len());
+    m.prefill(&all[..4200]).unwrap();
+    let middle = m.checkpoint();
+    out.push(m.prefill(&all[4200..]).unwrap());
+    let end = m.checkpoint();
+    pair(m, 5, 9, &mut out, &mut drafts);
+    out.push(m.rollback(Some(11)).unwrap());
+    pair(m, 12, 13, &mut out, &mut drafts);
+    m.accept();
+    pair(m, 14, 15, &mut out, &mut drafts);
+    m.rollback(None).unwrap();
+    out.push(m.step(3).unwrap());
+    m.restore(&end);
+    out.push(m.prefill(&toks(48, 9)).unwrap());
+    pair(m, 5, 9, &mut out, &mut drafts);
+    m.accept();
+    m.restore(&end);
+    pair(m, 16, 17, &mut out, &mut drafts);
+    m.rollback(None).unwrap();
+    m.restore(&middle);
+    out.push(m.prefill(&toks(2500, 4)).unwrap());
+    pair(m, 18, 19, &mut out, &mut drafts);
+    out.push(m.rollback(Some(20)).unwrap());
+    m.reset();
+    out.push(m.prefill(&toks(2046, 3)).unwrap());
+    pair(m, 1, 2, &mut out, &mut drafts);
+    m.accept();
+    pair(m, 3, 4, &mut out, &mut drafts);
+    out.push(m.rollback(Some(6)).unwrap());
+    m.reset();
+    out.push(m.prefill(&toks(48, 2)).unwrap());
+    out.push(m.prefill(&toks(2100, 6)).unwrap());
+    pair(m, 7, 8, &mut out, &mut drafts);
+    m.rollback(None).unwrap();
+    unsafe { std::env::remove_var("STRATA_NEMO_CHUNK") };
+    (out, drafts)
+}
+
+/// The MTP head behind the prompt path on the card, which borrows the expert cache, with most experts off the card: the
+/// head's rows, its cache on the card, checkpoints and drafts against a session on the host. In a process of its own: the
+/// expert budget is fixed when the GPU path opens.
+#[test]
+fn mtp_head_follows_the_prompt_path_on_the_card() {
+    const NAME: &str = "mtp_head_follows_the_prompt_path_on_the_card";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    if std::env::var_os("NEMO_TEST_MTP").is_none() {
+        // The expert cache of the tests before holds the card's free memory.
+        rusting_strata::deepseek::mat::dev_free();
+        for fixed in [false, true] {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", NAME, "--nocapture"]).env("NEMO_TEST_MTP", "1");
+            if fixed { c.env("STRATA_FIXED_EXPERTS", "1"); }
+            let out = c.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{err}");
+            assert!(out.status.success() && err.contains("drafts of the head"), "the run with fixed experts {fixed} failed");
+        }
+        return;
+    }
+    // SAFETY: this child runs only this test; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        // Every guess of the head is a draft.
+        std::env::set_var("STRATA_NEMO_MTP_MIN_P", "0");
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_mtp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_mtp.gguf");
+    build_mtp(&path);
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let (mut plain, mut exps) = (0usize, 0usize);
+    for t in g.tensors.values() { if t.name.contains("_exps") { exps += g.bytes(t).len() } else { plain += g.bytes(t).len() } }
+    unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 4) as f64 / 1e9)) };
+    let mut m = NemoModel::new(&g).unwrap();
+    m.attach_mtp(&g).unwrap();
+    let (gpu, drafts) = mtp_session(&mut m);
+    let (chunks, lent) = (rusting_strata::nemochonk::forward::dev_chunks(), rusting_strata::nemochonk::forward::dev_chunk_lent());
+    assert!(chunks >= 9 && lent > 0, "{chunks} chunks on the card, {lent} layers from the borrowed expert cache");
+    let fell = [rusting_strata::nemochonk::forward::cpu_fallbacks(), rusting_strata::nemochonk::forward::dev_chunk_fallbacks()].concat();
+    assert!(fell.is_empty(), "the GPU session ran {fell:?} through the host");
+    // The host's: no recurrent layer and no stream on the card, so the pair's state is the host's too.
+    unsafe {
+        std::env::remove_var("STRATA_NEMO_FAST");
+        for v in ["STRATA_NEMO_NOGDP", "STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"] { std::env::set_var(v, "1"); }
+    }
+    let mut h = NemoModel::new(&g).unwrap();
+    h.attach_mtp(&g).unwrap();
+    let (host, want) = mtp_session(&mut h);
+    let far: Vec<f32> = gpu.iter().zip(&host).map(|(a, b)| apart(a, b)).collect();
+    eprintln!("drafts of the head: {drafts:?}, on the host {want:?}; the logits differ by {far:.5?} of the range");
+    assert!(far.iter().all(|&d| d <= 0.01) && drafts == want, "the card and the host differ");
+    drop((m, h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A card with room for a token and not for its draft beside it: `verify` fails and leaves the model and its head as before
+/// the draft, the token goes in alone, and the next one, without room, leaves both too.
+#[test]
+fn no_room_for_a_draft_leaves_the_model_and_its_head() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_mtp_full_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_mtp_full.gguf");
+    build_mtp(&path);
+    const VARS: [(&str, &str); 4] = [("STRATA_NEMO_NOADMIT", "1"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_CHUNK", "2100"), ("STRATA_NEMO_MTP_MIN_P", "0")];
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        for (k, v) in VARS { std::env::set_var(k, v); }
+    }
+    let g = Gguf::open(&path).unwrap();
+    let full = |on: bool| rusting_strata::deepseek::mat::dev_set_margin(&[(on as usize) << 40]);
+    // The memory under the rows carries 16384 tokens; the pair brings the scratch of two tokens.
+    let fed = || {
+        let mut m = NemoModel::new(&g).unwrap();
+        m.attach_mtp(&g).unwrap();
+        m.prefill(&toks(16380, 1)).unwrap();
+        m.draft(5).unwrap();
+        m.verify(5, 16).unwrap();
+        m.accept();
+        m.step(27).unwrap();
+        m
+    };
+    let mut r = fed();
+    let drafts = [r.draft(38), { r.step(38).unwrap(); r.draft(49) }];
+    let want = r.step(49).unwrap();
+    let after = r.draft(60);
+    drop(r);
+    let mut m = fed();
+    full(true);
+    assert_eq!(m.draft(38), drafts[0]);
+    assert!(m.verify(38, 49).unwrap_err().to_string().contains("no room"));
+    assert_eq!(m.toks.len(), 16383);
+    assert_eq!(m.draft(38), drafts[0], "the head after a pair without room");
+    m.step(38).unwrap();
+    assert_eq!(m.draft(49), drafts[1]);
+    assert!(m.step(49).is_err());
+    assert_eq!(m.toks.len(), 16384);
+    full(false);
+    assert_eq!(m.draft(49), drafts[1], "the head after a token without room");
+    let d = apart(&m.step(49).unwrap(), &want);
+    assert!(d <= 0.01, "the token fed again: {d} of the range apart");
+    assert_eq!(m.draft(60), after);
+    drop(m);
+    // SAFETY: ENV_LOCK held.
+    unsafe { for (k, _) in VARS { std::env::remove_var(k); } }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -284,16 +284,36 @@ Both `check` and model loading reject files with `prism.hadamard.version`. Use a
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
-makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan, HIP
-and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA also supports MXFP4 experts.
-Use `STRATA_DS_GPU=0` to run on the CPU.
+makes from Mistral's weights (MXFP4 experts, the rest BF16, the MTP head inside) runs on Vulkan, HIP and the CPU.
+ggml-org's MXFP4 file has the head in a separate `mtp-*.gguf`. HIP also runs AtomicChat's MXFP4_MOE build (MXFP4
+experts, the rest Q8_0). CUDA also supports MXFP4 experts. Use `STRATA_DS_GPU=0` to run on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
-- Text only: there is no vision and no MTP head; a request with images is refused.
+- Text only: there is no vision; a request with images is refused.
+- `--mtp 1` drafts with the MTP head in the main file (block `blk.40`). A file without one takes
+  `mtp-<model file name>` from its folder, or the only MTP head there; `--mtp-model PATH` names another head file and
+  wins over both. Without either flag nothing is drafted. The head drafts one token a step (an attention layer and a
+  MoE FFN of its own, llama.cpp PR 35052). The model checks the draft together
+  with the token before it, so an accepted draft costs no step of its own; the sampled token is compared with the draft,
+  so any sampler and grammar work. On Vulkan and HIP the check runs on the GPU streams (`dev.rs`), and a rejected draft
+  goes back to a copy of the recurrent state on the card and feeds one token. `timings` carry `draft_n` and
+  `draft_n_accepted`.
+  - A guess the head gives less than `STRATA_NEMO_MTP_MIN_P` (default 0.7) is not checked: a failed check costs most of
+    a step. `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
+  - `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one at a time as well and prints the logits' relative
+    error and argmax of both.
+- After a prompt the expert cache takes the experts the prompt used most, before the first reply token (0.1 to 0.9 s
+  on an RX 9070 XT). `STRATA_NEMO_RESEED=N` caps the experts copied, 0 turns it off, as do
+  `STRATA_NEMO_NOADMIT=1` and `--fixed-experts`.
+- `--vram-margin` caps the weight budget, which is `STRATA_DS_GPU_FRACTION` (default 0.8) of the free VRAM; in fast mode
+  on Vulkan a prompt's buffers leave the margin free too.
+  A fraction of 0.95 on a 16 GB card slowed long prompts by a third to a half and decode gained 2-3 % at most.
+  `--kv-host` has no effect: the K/V is on the card up to 2048 tokens and on the host past that, in fast mode on Vulkan
+  on the card there too.
 - Tool calls: the template renders `tools`, earlier calls and `tool` messages as llama.cpp does; a reply's
   `[TOOL_CALLS]name[ARGS]{...}` goes out as OpenAI `tool_calls` (finish reason `tool_calls`), and a call that does not
   parse stays in `content` as the model wrote it. `tool_choice` `none` bans the call token; `required` makes the reply
