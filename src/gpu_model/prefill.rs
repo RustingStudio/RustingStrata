@@ -645,9 +645,25 @@ impl GpuModel<'_> {
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
+        let mut best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.layout_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
+        let mut best_parts = None;
+        if let Some((i, _)) = best {
+            let restored = self.parked.get(i).ok_or_else(|| anyhow::anyhow!("no parked state {i}"))
+                .and_then(|e| self.parked.restore(e));
+            match restored {
+                Ok(parts) => best_parts = Some(parts),
+                Err(err) => {
+                    crate::detail!("prompt store: dropping unreadable entry ({err:#}); prefilling normally");
+                    // A cleanup failure can leave unreachable files behind, but must not fail this cache miss.
+                    if let Err(cleanup) = self.parked.remove(i) {
+                        crate::detail!("prompt store: cleanup after corrupt entry failed: {cleanup:#}");
+                    }
+                    best = None;
+                }
+            }
+        }
         let floor = best.map_or(if extends { hit } else { stashed }, |(_, n)| n);
         let branch = self.branches.iter().rposition(|b| b.ids.len() > floor && b.owner == own && b.cvec == cv
             && self.saved_owner == own && self.saved_cvec == cv && self.saved_ids.starts_with(&b.ids)
@@ -655,20 +671,29 @@ impl GpuModel<'_> {
         let reused = if let Some(i) = branch {
             self.rewind_branch(i)?
         } else if let Some((i, n)) = best {
-            let copy = self.parked[i].sys.then(|| self.parked[i].clone());
-            self.unpark(i)?;
-            if let Some(c) = copy { self.insert_parked(c); }
+            let _ = self.parked.hit(i, n as u64);
+            // A system-prompt state stays when a longer conversation takes it back; materialise it before unpark.
+            let copy = if let Some(e) = self.parked.get(i).filter(|e| e.sys) {
+                Some(crate::prompt_cache::Snapshot {
+                    ids: e.ids.clone(), owner: e.owner, sys: true, cvec: e.cvec, parts: best_parts.as_ref().unwrap().clone(),
+                })
+            } else { None };
+            self.unpark_with_parts(i, best_parts.take().unwrap())?;
+            if let Some(c) = copy { self.insert_snapshot(c)?; }
             n
         } else if extends {
+            self.parked.note_hit(hit as u64);
             self.restore_state()?;
             hit
         } else if stashed > 0 {
+            self.parked.note_hit(stashed as u64);
             // A kept reply this prompt does not continue (its reasoning dropped, a regenerate): the prompt goes on
             // from the history before it, so the reply state is not worth a host copy of its KV.
             if !self.reply_on_stash() { self.park()?; }
             self.unstash()?;
             stashed
         } else {
+            self.parked.note_miss();
             // Park the history before a kept reply rather than the reply: a later prompt that returns to that
             // conversation renders the reply as its history does, not as it was decoded.
             if self.reply_on_stash() { self.unstash()?; }
@@ -2559,6 +2584,7 @@ mod tests {
         let host_off = stub_cvec_host(2, 64, 1.0, false);
         let host_other = stub_cvec_host(2, 64, 2.0, true);
 
+
         {
             let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
             gm.short = 1;
@@ -2688,5 +2714,77 @@ mod tests {
         gm.set_cvec_enabled(false).unwrap();
         let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
         assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
+    }
+
+
+
+    /// K/V format collision: two models with the same row widths but different K/V mode identifiers must have
+    /// different fingerprints. A width match alone is not format compatibility.
+    #[test]
+    fn prompt_cache_kv_format_collision_is_rejected() {
+        let path = write_tiny_mtp_gguf("pc_kv_collide", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+        let fp_default = gm.prompt_cache_fingerprint();
+        // Simulate a different K/V mode (e.g. q4 vs turbo4) by changing kv_kind directly.
+        gm.kv_kind = ("q4".to_string(), "turbo4".to_string());
+        let fp_changed = gm.prompt_cache_fingerprint();
+        assert_ne!(fp_default, fp_changed, "K/V mode change must alter the fingerprint");
+    }
+
+    /// sys flag preservation: a parked state with sys=true must survive save/load round-trip.
+    #[test]
+    fn prompt_cache_sys_flag_survives_save_load() {
+        let path = write_tiny_mtp_gguf("pc_sys_flag", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_sys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sys.stratapc");
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            gm.prefill(&[1, 2, 3]).unwrap();
+            gm.save_state().unwrap();
+            // save_state clears saved_ids; set it so snapshot_saved can capture the state.
+            gm.saved_ids = vec![1, 2, 3];
+            let mut pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+            pk.sys = true;
+            gm.insert_snapshot(pk).unwrap();
+            assert!(gm.parked.iter().any(|p| p.sys), "sys flag must be set before save");
+            gm.save_prompt_cache().unwrap();
+        }
+        {
+            let mut gm2 = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm2.short = 1;
+            gm2.cache_ram = 8 << 20;
+            gm2.load_prompt_cache(&file).unwrap();
+            assert!(gm2.parked.iter().any(|p| p.sys), "sys flag must survive save/load round-trip");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1 format rejection: a v1 cache file must be rejected with a clear error and left untouched.
+    #[test]
+    fn prompt_cache_v1_file_is_rejected_not_moved() {
+        let path = write_tiny_mtp_gguf("pc_v1_reject", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_v1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("v1.stratapc");
+        // Write a minimal v1 file: STRATAPC magic + version 1.
+        let v1_bytes: Vec<u8> = b"STRATAPC".to_vec().into_iter().chain(1u32.to_le_bytes()).collect();
+        std::fs::write(&file, &v1_bytes).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+        gm.cache_ram = 8 << 20;
+        let err = gm.load_prompt_cache(&file).unwrap_err().to_string();
+        assert!(err.contains("version 1") || err.contains("not compatible"), "v1 rejection message: {err}");
+        assert_eq!(std::fs::read(&file).unwrap(), v1_bytes, "v1 file must remain untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

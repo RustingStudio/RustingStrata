@@ -438,7 +438,7 @@ flags work with the Qwen-family models only.
 | `--cors-origin LIST` | none | Origins whose pages may call the server from a browser, or `*`. |
 | `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
 | `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
-| `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
+| `--slot-save-path DIR`, `--prompt-cache PATH`, `--prompt-store-dir DIR` | none | See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
@@ -656,11 +656,16 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
-- `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
+- `--prompt-cache PATH` is the legacy single-file snapshot cache. It keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
   by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
-  With `--cache-ram 0` it parks up to 2048 MB per model.
+  With `--cache-ram 0` it parks up to 2048 MB per model. Version 2 files are checked against a stable model/runtime identity. Files with an older identity, a different layout, or version 1 are rejected with a clear error and left untouched; there is no automatic conversion.
+- `--prompt-store-dir DIR` opts into the immutable object-backed Prompt Store. It deduplicates identical KV blocks and recurrent checkpoints among retained entries, and lazily reads persisted objects after restart.
+- `--cache-ram` bounds resident prompt state in host memory. When RAM is full, persisted sessions are demoted to disk and stay searchable for later resume; RAM-only entries are removed as needed. The Prompt Store has no application-level SSD quota: it uses available filesystem space, while deduplication avoids duplicate payload writes and GC removes objects after their last retained entry is released. Keep free space available on the filesystem that holds the store. Lazy object reads use a separate in-process cache capped at 64 MiB.
+- `STRATA_PROMPT_STORE_SYSTEM_RESERVE_MB` optionally protects that much resident System/Shared prompt state from ordinary chat eviction. The overall `--cache-ram` limit still applies when the cache needs to shrink.
+- A store directory has a single writer; a second process prints a warning and uses RAM caching only. A clean exit releases the writer lock. If the process exits abnormally, remove `writer.lock` after confirming no RustingStrata process is using that directory.
+- Prompt Cache and Prompt Store are different persistence formats: `--prompt-cache` is a replaceable legacy snapshot file; Prompt Store is an opt-in directory of immutable content-addressed objects and entry records. They never read, migrate, or overwrite each other's data. Pass only one.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Slot save and restore
