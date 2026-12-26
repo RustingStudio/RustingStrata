@@ -33,8 +33,8 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 | `STRATA_DS_GPU_EXPERTS` | unset | The weight budget in GB, split between the GPUs in proportion to their free VRAM. |
 | `STRATA_DS_ROOM_GB` | automatic whole-layer split | GB of plain weights a GPU takes before the layers move on to the next GPU. |
 | `STRATA_DS_CHUNK` | `512` | Prefill tokens per chunk. Larger means fewer weight passes and more scratch memory. |
-| `STRATA_DS_PREFILL_CHAIN` | off | Set to `1` to keep attention projections, rotations and intermediate rows on CUDA for full 512-token chunks. The first run compiles an extra kernel. |
-| `STRATA_DS_PREFILL_HOST` | off | Set to `1` to reuse host buffers and parallelize layout copies. Applies to multi-token chunks that do not use the CUDA chain. |
+| `STRATA_DS_PREFILL_CHAIN` | off | Set to `1` to keep attention projections, rotations and intermediate rows on CUDA for full 512-token chunks. Shorter chunks then take `STRATA_DS_PREFILL_HOST`'s path. The first run compiles an extra kernel. |
+| `STRATA_DS_PREFILL_HOST` | on with the chain for chunks of up to 512 tokens, else off | `1` reuses host buffers and parallelizes layout copies, `0` does not. Applies to multi-token chunks that do not use the CUDA chain. During a prompt it holds about 140 MiB of pinned host memory for chunks of 512 tokens. |
 | `STRATA_DS_PREFILL_GROUP` | `1` | Try `2` or `4` to reuse a layer's weights across adjacent chunks. On GPU set `STRATA_DS_CPU_SHARE=0`. Split runs need a stable expert cache and can spend extra time restoring placement before decode. |
 | `STRATA_DS_CPU_SHARE` | adapts per layer | Share of the VRAM misses that the CPU computes, 0 to 1. Set it only to test a fixed split. |
 

@@ -437,7 +437,7 @@ impl<'a> DsModel<'a> {
             }
         }
         let cfg = &self.cfg;
-        let fast = optimize && host::enabled("STRATA_DS_PREFILL_HOST");
+        let fast = optimize && reuse_buffers(std::env::var("STRATA_DS_PREFILL_HOST").ok().as_deref(), self.prefill_chain_enabled && nt <= 512);
         let l = &self.layers[il];
         let nr = l.rope.n_dims;
         let cs = if fast { host::coefficients(&l.rope, p0, nt) } else { vec![] };
@@ -1072,6 +1072,18 @@ fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micr
 
 /// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head.
 static PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Whether a multi-token chunk's attention reuses pinned host buffers (`host_prefill`), by `STRATA_DS_PREFILL_HOST`. Unset it goes
+/// with the prefill chain for chunks of up to 512 tokens (`short`): the chain takes full ones only, and a prompt's last tokens and
+/// the short turns of a chat would otherwise take the slowest path. Larger chunks would pin much more memory.
+fn reuse_buffers(set: Option<&str>, short: bool) -> bool { set.map_or(short, |v| v == "1") }
+
+#[test]
+fn the_chain_brings_the_reused_buffers_unless_told_otherwise() {
+    for (set, short, want) in [(None, false, false), (None, true, true), (Some("0"), true, false), (Some("1"), false, true), (Some(""), true, false)] {
+        assert_eq!(reuse_buffers(set, short), want, "{set:?}, short chunk with the chain {short}");
+    }
+}
 
 #[test]
 fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
