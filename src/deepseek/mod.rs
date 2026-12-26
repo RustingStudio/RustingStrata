@@ -3,6 +3,7 @@
 
 pub mod chat;
 pub mod forward;
+pub mod host_pins;
 mod host_prefill;
 pub mod mat;
 pub mod ops;

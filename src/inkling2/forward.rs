@@ -7,6 +7,7 @@
 use super::Inkling2Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
+use crate::deepseek::host_pins::HostPins;
 use crate::gguf::Gguf;
 use crate::gpu_model::DraftGate;
 use crate::quant::GgmlType;
@@ -114,6 +115,9 @@ pub struct Inkling2Model<'a> {
     /// The state of `step` in VRAM, made by the first `step`. `no_device`: it cannot be made, `run` does every token.
     device: Option<Box<device::Device>>,
     no_device: bool,
+    /// The pooled experts' pages registered with the GPU (`pin_experts`). Declared after `device`, so the pool and its
+    /// CPU worker go first.
+    pins: std::cell::OnceCell<HostPins<'a>>,
     /// Optional context-lookup speculative drafter (`--spec-type`).
     pub ngram: Option<crate::ngram::NgramDrafter>,
     /// Optional Inkling 2 DSpark speculative draft model (`--draft-model`).
@@ -569,6 +573,7 @@ impl<'a> Inkling2Model<'a> {
             prof: Default::default(),
             device: None,
             no_device: false,
+            pins: Default::default(),
             ngram: None,
             dspark: None,
             spec_draft_max: 3,
@@ -581,6 +586,18 @@ impl<'a> Inkling2Model<'a> {
             m.no_device = m.device.is_none();
         }
         Ok(m)
+    }
+
+    /// Page-locks the experts of `layers` in the mapped file, so a prompt chunk's staging copies are DMAs from there
+    /// instead of a host copy through the pinned ring. Not in `Pool`: a rebuild makes a new pool of the same layers
+    /// while the device is locked, and `HostPins` takes that lock.
+    fn pin_experts(&self, layers: &[usize]) {
+        let t0 = std::time::Instant::now();
+        let experts: Vec<&'a [u8]> = layers.iter().flat_map(|&ip| [self.layers[ip].gate_up.data, self.layers[ip].down.data]).collect();
+        let (pins, r) = HostPins::register(&experts);
+        if let Err(e) = r { eprintln!("inkling2: pinning the experts failed ({e:#}); staging copies go through the ring"); }
+        eprintln!("inkling2: pinned {:.2} GB of experts in {:.1} s", pins.bytes() as f64 / 1e9, t0.elapsed().as_secs_f64());
+        let _ = self.pins.set(pins);
     }
 
     pub fn reset(&mut self) {

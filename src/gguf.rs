@@ -610,7 +610,7 @@ fn is_expert(name: &str) -> bool {
 
 /// The page range `start..end` that covers `at..at + n`, rounded outward to 4096-byte pages (`mlock` rounds to pages
 /// itself, so this only makes the accounting in `mlock_experts` exact).
-fn page_range(at: usize, n: usize) -> (usize, usize) {
+pub(crate) fn page_range(at: usize, n: usize) -> (usize, usize) {
     (at & !4095, (at + n + 4095) & !4095)
 }
 
