@@ -22,7 +22,7 @@ Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.
 and [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0).
 The GGUF types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.8.9.
+Version 1.9.0.
 
 ## Numbers
 
