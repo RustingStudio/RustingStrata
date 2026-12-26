@@ -229,6 +229,8 @@ pub(crate) mod dev {
         used0: usize,
         /// Absolute ceiling for the first GPU's weight budget (`STRATA_DS_GPU_EXPERTS`): what the expert arena is sized to.
         cache_limit: usize,
+        /// Host pages registered with the first GPU (`HostPins`).
+        pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
     }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
@@ -248,6 +250,10 @@ pub(crate) mod dev {
     pub fn opened() -> Option<&'static Mutex<Dev>> {
         (*OPEN.lock().unwrap_or_else(|e| e.into_inner()) == Some(true)).then(|| &*DEV)
     }
+
+    /// The device as it is: unlike `get` this never opens it, and it has no `parts` while closed. For a `Drop`, so a
+    /// lock poisoned by a panic is taken too.
+    pub(in crate::deepseek) fn lock_as_is() -> std::sync::MutexGuard<'static, Dev> { DEV.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// DeepSeek knows the size of its layer matrices before the first upload.
     pub(in crate::deepseek) fn init(layer_bytes: Option<&[usize]>) -> Option<&'static Mutex<Dev>> {
@@ -4391,11 +4397,6 @@ pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::A
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
 /// Expert-budget bytes not yet used (0 without a GPU).
 pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
-/// Page-lock `data` (a range of the mapped model file) for the first GPU's DMA (`Backend::pin_host`), so staged
-/// copies from it skip the pinned ring. False without a GPU or when the backend cannot.
-pub fn pin_host(data: &[u8]) -> bool {
-    dev::get().is_some_and(|d| d.lock().unwrap().parts.first().is_some_and(|p| p.be.pin_host(data).unwrap_or(false)))
-}
 pub(super) fn plan_deepseek(groups: &[(usize, usize, Option<usize>)]) {
     if let Some(d) = dev::get() { d.lock().unwrap().plan_deepseek(groups); }
 }

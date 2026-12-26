@@ -890,7 +890,7 @@ pub(crate) mod tests {
 
     /// A backend that only records what `map_experts` asks of it: `pin` says how each `pin_host` call answers, and
     /// `under` maps a host pointer to the device address `host_ptr` hands out (a `None` hides the range).
-    struct StubPin {
+    pub(crate) struct StubPin {
         copy: Option<Box<dyn Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync>>,
         /// `dtod` calls it with the source address, the destination address and the bytes.
         moved: Option<Box<dyn Fn(u64, u64, usize) + Send + Sync>>,
@@ -902,7 +902,7 @@ pub(crate) mod tests {
         card: Option<std::sync::Arc<StubCard>>,
         pin: Box<dyn Fn(usize) -> anyhow::Result<bool> + Send + Sync>,
         under: Vec<(usize, usize, u64)>,
-        pinned: std::sync::Mutex<Vec<(usize, usize)>>,
+        pub(crate) pinned: std::sync::Mutex<Vec<(usize, usize)>>,
         unpinned: std::sync::Mutex<usize>,
     }
     /// A card of `size` bytes that binds memory in portions (`portions_stub`).
@@ -970,10 +970,10 @@ pub(crate) mod tests {
         Box::new(stub)
     }
     impl StubPin {
-        fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
+        pub(crate) fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
             StubPin { copy: None, moved: None, used: None, vulkan: false, card: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
         }
-        fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
+        pub(crate) fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
     }
     pub(crate) fn copy_stub(copy: impl Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync + 'static) -> Box<dyn Backend> {
         let mut stub = StubPin::new(|_| Ok(false), vec![]);
@@ -1022,14 +1022,14 @@ pub(crate) mod tests {
         fn kv_words(&self, n: usize, hd: usize) -> usize { if self.vulkan { n } else { n * hd } }
         fn kv_rows(&self) -> bool { true }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
-        fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
-            let ok = (self.pin)(data.as_ptr() as usize)?;
-            if ok { self.pinned.lock().unwrap().push((data.as_ptr() as usize, data.len())); }
+        unsafe fn pin_host_at(&self, addr: usize, len: usize) -> anyhow::Result<bool> {
+            let ok = (self.pin)(addr)?;
+            if ok { self.pinned.lock().unwrap().push((addr, len)); }
             Ok(ok)
         }
-        fn unpin_host(&self, data: &[u8]) {
+        fn unpin_host_at(&self, addr: usize, len: usize) {
             let mut u = self.unpinned.lock().unwrap();
-            *u += self.pinned.lock().unwrap().iter().filter(|&&(s, n)| s == data.as_ptr() as usize && n == data.len()).count();
+            *u += self.pinned.lock().unwrap().iter().filter(|&&r| r == (addr, len)).count();
         }
         fn host_ptr(&self, data: &[u8]) -> Option<u64> {
             let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());

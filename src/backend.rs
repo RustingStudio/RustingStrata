@@ -325,13 +325,26 @@ pub trait Backend: Send {
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
-    fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
-    /// The same for pages the host writes into too (a prefill buffer evicted to RAM). False unless the backend can
+    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
+        // SAFETY: the range is the borrowed slice.
+        unsafe { self.pin_host_at(data.as_ptr() as usize, data.len()) }
+    }
+    /// `pin_host` for the `len` bytes at host address `addr`, for a range rounded out to whole pages: its edges can lie
+    /// outside the tensors it covers, so no slice may be made of it.
+    ///
+    /// # Safety
+    /// Every page the range touches is mapped, and stays mapped until `unpin_host_at` or the end of this backend. The
+    /// backend may replace the whole pages inside the range by private copies of the same bytes (CUDA), so those must
+    /// belong to a mapping that nothing writes to.
+    unsafe fn pin_host_at(&self, _addr: usize, _len: usize) -> anyhow::Result<bool> { Ok(false) }
+    /// The same as `pin_host` for pages the host writes into too (a prefill buffer evicted to RAM). False unless the backend can
     /// register those for writes: `pin_host` may have registered them read-only, and a copy into them would fail.
     fn pin_host_rw(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
     /// Release what `pin_host` registered over `data`, so the pages are evictable again. Backends that register
     /// nothing need nothing; a partial overlap with a registration fails silently.
-    fn unpin_host(&self, _data: &[u8]) {}
+    fn unpin_host(&self, data: &[u8]) { self.unpin_host_at(data.as_ptr() as usize, data.len()) }
+    /// `unpin_host` for the `len` bytes at host address `addr`. Only looks the range up among the registered ones.
+    fn unpin_host_at(&self, _addr: usize, _len: usize) {}
     /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
     /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
     fn pin_cold_only(&self) -> bool { false }
