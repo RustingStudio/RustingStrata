@@ -14,9 +14,12 @@ pub(super) const CTX: usize = 2048;
 /// A stream block's weights: read (3), write (3), mix (3 x 3, row-major), as one buffer.
 pub(super) struct DevHc(pub(super) Buf);
 
-pub(super) struct DevKv { pub kc: Buf, pub vc: Buf, pub ic: Buf, pub nw: Buf, pub nb: Buf }
+/// `nw`, `nb`: the indexer keys' norm; `qw`, `qb`: the indexer queries' norm (prompt chunks).
+pub(super) struct DevKv { pub kc: Buf, pub vc: Buf, pub ic: Buf, pub nw: Buf, pub nb: Buf, pub qw: Buf, pub qb: Buf }
 
-pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)> }
+/// `route`: the router's stream read weights and norm; `rnorm`: the norm of the routed sums (MoE layers).
+/// `bias`: the router's selection bias (MoE layers).
+pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)>, pub rnorm: Option<Buf>, pub bias: Option<Buf> }
 
 pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Option<DevFfn>, pub kv: Option<DevKv> }
 
@@ -49,7 +52,7 @@ pub(super) fn upload(d: &Dev, v: &[f32]) -> Option<Buf> {
 }
 
 pub(super) fn zeros(d: &Dev, n: usize) -> Option<Buf> {
-    if 4 * n > 1 << 20 { be(d).zeros::<f32>(n).ok() } else { d.small_f32(&vec![0f32; n]) }
+    if 4 * n > 1 << 20 { crate::deepseek::mat::dev::big_alloc(be(d), 4 * n).ok() } else { d.small_f32(&vec![0f32; n]) }
 }
 
 pub(super) fn hc_buf(d: &Dev, read: &[f32], write: &[f32], mix: &[f32]) -> Option<DevHc> {
@@ -143,11 +146,14 @@ impl NemoDev {
     pub fn streams(&self, d: &Dev) -> Option<Vec<f32>> { be(d).get::<f32>(&self.xs, 0, 3 * self.n).ok() }
 
     /// The head: the streams weighted and normed, then the output projection; the logits come back.
-    pub fn head(&self, d: &Dev, out_w: &Mat, eps: f32) -> Option<Vec<f32>> {
+    pub fn head(&self, d: &Dev, out_w: &Mat, eps: f32) -> Option<Vec<f32>> { self.head_at(d, out_w, Self::a(&self.xs), eps) }
+
+    /// The head on the streams of one token at device address `xs`.
+    pub fn head_at(&self, d: &Dev, out_w: &Mat, xs: u64, eps: f32) -> Option<Vec<f32>> {
         if !resident(d, &[out_w]) { return None; }
         let p = &d.parts[0];
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
-        p.be.nemo_read(Self::a(&self.xs), Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), self.n, eps).ok()?;
+        p.be.nemo_read(xs, Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), self.n, eps).ok()?;
         p.be.gemv(&ts[0], Self::a(&self.cur), Self::a(&self.logits)).ok()?;
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
         let y = p.be.get::<f32>(&self.logits, 0, out_w.rows).ok()?;
@@ -169,5 +175,77 @@ impl NemoDev {
         let b = be(d);
         if !k.is_empty() { b.put(k, &kv.kc, 0).ok()?; b.put(v, &kv.vc, 0).ok()?; b.put(idx, &kv.ic, 0).ok()?; }
         Some(())
+    }
+}
+
+/// The rows of a prompt chunk on the card (`forward_chunk_dev`), for up to `cap` tokens: the streams [token][3][n], the
+/// block input `cur`, the router input `routed`, the block output `upd` and the shared expert's rows `shared`
+/// ([token][n] each); the router logits [token][ne]; the latent `lat` and the routed sums `sums` ([token][nl]);
+/// the attention's rows `att` (q, k, v, indexer key, query and weights, then its output), a view of the recurrent
+/// layers' scratch (`Dev::prepare_nemo_chunk`).
+/// `ids`: the router's choice, `k` expert ids then `k` weights a token (`cap * k` words each); `host`: the same in
+/// host-mapped memory (buffer, pointer), where the host reads the choice without waiting for later work. None where
+/// the backend has no such memory.
+pub(super) struct ChunkDev { pub cap: usize, pub xs: Buf, pub cur: Buf, pub routed: Buf, pub upd: Buf, pub shared: Buf, pub logits: Buf, pub lat: Buf, pub sums: Buf, pub att: Buf,
+                             pub ids: Buf, pub host: Option<(Buf, usize)> }
+
+impl ChunkDev {
+    /// The VRAM `new` takes for `cap` tokens.
+    pub fn bytes(n: usize, ne: usize, nl: usize, k: usize, cap: usize) -> usize { 4 * cap * (7 * n + ne + 2 * nl + 2 * k) }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, k: usize, cap: usize, att: Buf) -> Option<Self> {
+        let host = be(d).alloc_host_mapped(8 * k * cap).ok().flatten().map(|(b, p)| (b, p as usize));
+        Some(ChunkDev { cap, xs: zeros(d, 3 * n * cap)?, cur: zeros(d, n * cap)?, routed: zeros(d, n * cap)?, upd: zeros(d, n * cap)?,
+                        shared: zeros(d, n * cap)?, logits: zeros(d, ne * cap)?, lat: zeros(d, nl * cap)?, sums: zeros(d, nl * cap)?,
+                        att, ids: zeros(d, 2 * k * cap)?, host })
+    }
+
+    /// The streams of token `t`.
+    pub fn row(&self, n: usize, t: usize) -> u64 { self.xs.addr() + 4 * (3 * n * t) as u64 }
+
+    /// `nt` rows of `buf` as host rows of `n`.
+    pub fn down(d: &Dev, buf: &Buf, n: usize, nt: usize) -> Option<Vec<Vec<f32>>> {
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        let v = be(d).get::<f32>(buf, 0, n * nt).ok()?;
+        Some(v.chunks_exact(n).map(|c| c.to_vec()).collect())
+    }
+
+    /// Host rows into `buf`.
+    pub fn up(d: &Dev, buf: &Buf, rows: &[Vec<f32>]) -> Option<()> {
+        let flat: Vec<f32> = rows.concat();
+        be(d).put(&flat, buf, 0).ok()
+    }
+}
+
+impl NemoDev {
+    /// The mixer's block input of layer `il` for the chunk's `nt` tokens into `c.cur`.
+    pub fn chunk_mixer_in(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize, eps: f32) -> Option<()> {
+        let l = &self.layers[il];
+        be(d).nemo_read_rows(c.xs.addr(), l.attn_hc.read(), Self::a(&l.attn_norm), c.cur.addr(), self.n, eps, nt).ok()
+    }
+
+    /// The router input of layer `il` (the streams before its mixer) into `c.routed`; nothing on a layer without experts.
+    pub fn chunk_route_in(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize, eps: f32) -> Option<()> {
+        let Some(DevFfn { route: Some((w, norm)), .. }) = &self.layers[il].ffn else { return Some(()) };
+        be(d).nemo_read_rows(c.xs.addr(), Self::a(w), Self::a(norm), c.routed.addr(), self.n, eps, nt).ok()
+    }
+
+    /// The mixer's output `c.upd` into the streams.
+    pub fn chunk_mixer_out(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize) -> Option<()> {
+        let l = &self.layers[il];
+        be(d).nemo_write_rows(c.xs.addr(), l.attn_hc.mix(), l.attn_hc.write(), c.upd.addr(), self.n, nt).ok()
+    }
+
+    /// The FFN's block input of layer `il` into `c.cur`.
+    pub fn chunk_ffn_in(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize, eps: f32) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        be(d).nemo_read_rows(c.xs.addr(), f.hc.read(), Self::a(&f.norm), c.cur.addr(), self.n, eps, nt).ok()
+    }
+
+    /// The FFN's output `c.upd` into the streams.
+    pub fn chunk_ffn_out(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        be(d).nemo_write_rows(c.xs.addr(), f.hc.mix(), f.hc.write(), c.upd.addr(), self.n, nt).ok()
     }
 }

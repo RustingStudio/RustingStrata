@@ -471,8 +471,20 @@ impl<'a> Weights<'a> {
     }
 }
 
+/// Host memory a GPU driver mapped (`Backend::alloc_host_mapped`): (address, bytes).
+static DRIVER_MEMORY: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Weights live in driver memory at `p` (`len` 0: no longer). `cold` and the other page advice leave it alone: it has
+/// no file behind it to read dropped pages from.
+pub fn driver_memory(p: usize, len: usize) {
+    let mut m = DRIVER_MEMORY.write().unwrap();
+    m.retain(|r| r.0 != p);
+    if len > 0 { m.push((p, len)); }
+}
+
 #[cfg(target_os = "linux")]
 fn madvise(p: usize, n: usize, advice: i32) {
+    if DRIVER_MEMORY.read().unwrap().iter().any(|&(a, len)| p < a + len && a < p + n) { return; }
     unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
     unsafe { madvise(p as *mut _, n, advice) };
 }

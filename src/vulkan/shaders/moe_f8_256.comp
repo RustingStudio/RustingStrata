@@ -1,0 +1,4 @@
+#version 460
+// moe_f8 over tiles of up to 256 rows (the weights decoded once for twice the rows).
+#define TB 256
+#include "moe_f8.glsl"

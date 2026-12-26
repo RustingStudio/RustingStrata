@@ -54,6 +54,22 @@ fn auto_max_chunk() -> usize {
     std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
 }
 
+/// `--chunk` for NemoChonk's own forward; `None` is no `--chunk`, whatever a calibration file says.
+fn nemo_chunk(c: Option<ChunkArg>) -> rusting_strata::nemochonk::forward::Chunk {
+    use rusting_strata::nemochonk::forward::Chunk;
+    match c {
+        None => Chunk::Unset,
+        Some(ChunkArg::Fixed(n)) => Chunk::Fixed(n),
+        Some(ChunkArg::Dynamic) => Chunk::Dynamic(auto_max_chunk()),
+    }
+}
+
+/// Whether a calibration file's chunk applies to NemoChonk: `--chunk` wins over the file, and in fast mode on Vulkan the
+/// chunk follows the card's room, which a size measured on the default path must not replace.
+fn nemo_takes_calibration(chunk: Option<ChunkArg>, backend: &str, fast: bool) -> bool {
+    chunk.is_none() && !(fast && backend == "vulkan")
+}
+
 #[derive(Args, Clone)]
 struct Engine {
     #[arg(skip)]
@@ -74,6 +90,7 @@ struct Engine {
     #[arg(long)]
     fast_cpu: bool,
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
+    /// NemoChonk on Vulkan: the experts alone, as many as fit, in RAM the GPU copies from directly.
     #[arg(long)]
     arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
@@ -761,9 +778,17 @@ impl Engine {
         self.open_model_with_defer(path, false)
     }
 
+    /// Whether `--arena` moves the experts of the model at `path` from the file to host memory the GPU copies from
+    /// (`nemochonk::forward::expert_homes`): NemoChonk on a card whose backend has such memory.
+    fn arena_moves(&self, path: &Path) -> bool {
+        if !self.arena || std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") || Gguf::arch(path).as_deref() != Some(rusting_strata::nemochonk::ARCH) { return false; }
+        let kind = self.backend.clone().or_else(|| std::env::var("STRATA_DS_BACKEND").ok());
+        self.device.first().and_then(|&d| backend::open(kind.as_deref(), d).ok()).is_some_and(|b| matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_))))
+    }
+
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
-            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            arena: self.arena, arena_moves: self.arena_moves(path), pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload, ple_rows: self.ple_rows(),
         })?;
@@ -909,24 +934,32 @@ impl Engine {
     /// The VRAM a model's own forward needs beyond its weight budget and `--vram-margin`: the K/V cache, the state and
     /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
     /// the prefill chunk into a size; 0 for the architectures without a measurement. Only when `--vram-margin` was
-    /// given: without it the budget is the fraction's, as before the floor. Called where the architecture is known,
-    /// before its forward opens the GPUs.
+    /// given: without it the budget is the fraction's, as before the floor, but for NemoChonk's prompt path on Vulkan,
+    /// whose chunk scratch grows with `--chunk` past what the fraction leaves free. Called where the architecture is
+    /// known, before its forward opens the GPUs; so it also hands NemoChonk its `--chunk`.
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
-        if !self.margin_given() {
-            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
-            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
-                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
-            }
-            return;
-        }
         // What the engines read: `--ctx` through `crate::ctx_limit`, else the trained context (Hy4 and Raon default to
         // 32768 when the file does not say).
         let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize)
             .unwrap_or(if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::raon::ARCH { 32768 } else { self.ctx });
         let ctx = rusting_strata::ctx_limit(trained);
+        // NemoChonk's rows on the card grow with the tokens a session holds, not with the trained context (1M tokens,
+        // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
+        let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
+        if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk)); }
+        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, g.moe.arena);
+        if !self.margin_given() {
+            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
+            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
+                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
+            }
+            rusting_strata::deepseek::mat::dev_set_reserve_vulkan(reserve_vk);
+            return;
+        }
         rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
+        rusting_strata::deepseek::mat::dev_set_reserve_vulkan(reserve_vk);
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
@@ -953,7 +986,8 @@ impl Engine {
         // GLM reads its own variable, Gemma 4 its own, the others read STRATA_DS_CHUNK. Explicit values win.
         if let Some(n) = v["chunk"].as_u64() {
             let mut saved = CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner());
-            for (k, value) in chunk_env_updates(n as usize, |k| std::env::var_os(k).is_some()) {
+            let nemo = nemo_takes_calibration(self.chunk, b.name(), rusting_strata::nemochonk::forward::fast());
+            for (k, value) in chunk_env_updates(n as usize, |k| std::env::var_os(k).is_some() || k == "STRATA_NEMO_CHUNK" && !nemo) {
                 saved.push((k, std::env::var_os(k)));
                 unsafe { std::env::set_var(k, value); }
             }
@@ -3113,9 +3147,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut m = Fwd::new(&g)?;
                 let mut writer = score::ScoreWriter::create(full_logits.as_deref())?;
                 let (mut argmax, mut top5) = (Vec::new(), Vec::new());
-                let mut logits = m.prefill(&prompt);
+                let mut logits = m.prefill(&prompt).ran()?;
                 for i in 0..cont.len() {
-                    if i > 0 { logits = m.step(cont[i - 1]); }
+                    if i > 0 { logits = m.step(cont[i - 1]).ran()?; }
                     writer.record_position(&logits, &mut argmax, &mut top5)?;
                 }
                 writer.finish()?;
@@ -3400,7 +3434,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut logits = match (&mut ink, &mut muse, &mut nemo, &mut cascade, &mut r) {
                     (Some(im), ..) => { im.reset(); im.prefill(&c[..=first]) }
                     (_, Some(mu), ..) => { mu.reset(); mu.prefill(&c[..=first]) }
-                    (_, _, Some(nm), ..) => { nm.reset(); nm.prefill(&c[..=first]) }
+                    (_, _, Some(nm), ..) => { nm.reset(); nm.prefill(&c[..=first])? }
                     (_, _, _, Some(cm), _) => { cm.reset(); cm.prefill(&c[..=first]) }
                     (.., Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
                     _ => unreachable!(),
@@ -3410,7 +3444,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         logits = match (&mut ink, &mut muse, &mut nemo, &mut cascade, &mut r) {
                             (Some(im), ..) => im.step(c[i]),
                             (_, Some(mu), ..) => mu.step(c[i]),
-                            (_, _, Some(nm), ..) => nm.step(c[i]),
+                            (_, _, Some(nm), ..) => nm.step(c[i])?,
                             (_, _, _, Some(cm), _) => cm.step(c[i]),
                             (.., Some(run)) => run.step(c[i])?,
                             _ => unreachable!(),
@@ -4494,16 +4528,16 @@ fn write_bench_json(path: Option<PathBuf>, meta: &BenchMeta, results: &[BenchRes
     Ok(())
 }
 
-fn decode_greedy_big(m: &mut dyn FnMut(u32) -> Vec<f32>, logits: Vec<f32>, eos: &[u32], tg: usize) -> usize {
+fn decode_greedy_big(m: &mut dyn FnMut(u32) -> anyhow::Result<Vec<f32>>, logits: Vec<f32>, eos: &[u32], tg: usize) -> anyhow::Result<usize> {
     let mut logits = logits;
     let mut n = 0;
     for i in 0..tg {
         let next = ops::argmax(&logits) as u32;
         if eos.contains(&next) { break; }
         n += 1;
-        if i + 1 < tg { logits = m(next); }
+        if i + 1 < tg { logits = m(next)?; }
     }
-    n
+    Ok(n)
 }
 
 /// `strata bench` for DeepSeek-V4.1 (token-at-a-time reference forward, GPU matvecs when enabled).
@@ -4526,7 +4560,7 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = decode_greedy_big(&mut |t| Ok(m.step(t)), logits, &eos, tg)?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -4550,11 +4584,17 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     write_bench_json(json_out, &meta, &results, expert.as_ref())
 }
 
+/// What a forward outside the main engine returned: most cannot fail, NemoChonk's can run out of room on the card.
+trait Ran { type T; fn ran(self) -> anyhow::Result<Self::T>; }
+impl Ran for Vec<f32> { type T = Self; fn ran(self) -> anyhow::Result<Self> { Ok(self) } }
+impl Ran for usize { type T = Self; fn ran(self) -> anyhow::Result<Self> { Ok(self) } }
+impl<T> Ran for anyhow::Result<T> { type T = T; fn ran(self) -> Self { self } }
+
 /// `strata bench` for a token-by-token forward (GPU matvecs when enabled); `$decode` runs the greedy tokens and
 /// returns their count (`step` after step by default).
 macro_rules! bench_tokenwise {
     ($name:ident, $model:ty) => {
-        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t), logits, eos, tg), 0);
+        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t).ran(), logits, eos, tg), 0);
     };
     ($name:ident, $model:ty, $decode:expr, $mtp:expr) => {
 fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
@@ -4565,17 +4605,17 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
     // which is load time, not prefill speed.
-    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?).ran()?; }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
         for _ in 0..reps {
             m.reset();
             let t = Instant::now();
-            let logits = m.prefill(&ids);
+            let logits = m.prefill(&ids).ran()?;
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = ($decode)(&mut m, logits, &eos, tg);
+            let k = ($decode)(&mut m, logits, &eos, tg).ran()?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -4634,7 +4674,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = decode_greedy_big(&mut |t| Ok(m.step(t)), logits, &eos, tg)?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -4761,7 +4801,7 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = decode_greedy_big(&mut |t| Ok(m.step(t)), logits, &eos, tg)?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -7592,7 +7632,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                     Err(err) => {
                         say!("request: {err:#}");
-                        send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}))
+                        let b = serve::error_reply(&w, head_sent || req.head_out.get(), &err);
+                        Ok(w.write_all(b.as_bytes())?)
                     }
                 };
             }
@@ -9446,6 +9487,33 @@ mod calibrate_cli_tests {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         let space = build_space("inkling2_loop", &s, false);
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
+    }
+
+    #[test]
+    fn nemochonk_takes_the_chunk_option_of_every_command() {
+        use rusting_strata::nemochonk::forward::Chunk;
+        for cmd in [&["generate", "--prompt", "x"][..], &["serve"], &["bench"], &["score", "--input", "x"], &["chat"], &["perplexity", "--file", "x"]] {
+            let chunk = |flags: &[&str]| {
+                let argv = ["rustingstrata"].iter().chain(cmd).chain(&["--model", "m.gguf"]).chain(flags);
+                let engine = match Cli::try_parse_from(argv).unwrap().cmd {
+                    Some(Cmd::Generate { engine, .. } | Cmd::Serve { engine, .. } | Cmd::Bench { engine, .. } | Cmd::Score { engine, .. }
+                        | Cmd::Chat { engine, .. } | Cmd::Perplexity { engine, .. }) => engine,
+                    _ => panic!("wrong command"),
+                };
+                nemo_chunk(engine.chunk)
+            };
+            assert_eq!(chunk(&[]), Chunk::Unset, "{cmd:?}");
+            assert_eq!(chunk(&["--chunk", "2048"]), Chunk::Fixed(2048), "{cmd:?}");
+            assert_eq!(chunk(&["--chunk", "dynamic"]), Chunk::Dynamic(auto_max_chunk()), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn a_calibrated_chunk_does_not_replace_nemochonks_option_or_fast_mode() {
+        for (chunk, backend, fast, takes) in [(None, "vulkan", false, true), (None, "cuda", true, true), (None, "hip", true, true),
+            (None, "vulkan", true, false), (Some(ChunkArg::Fixed(2048)), "vulkan", false, false), (Some(ChunkArg::Dynamic), "cuda", false, false)] {
+            assert_eq!(nemo_takes_calibration(chunk, backend, fast), takes, "{chunk:?} {backend} fast {fast}");
+        }
     }
 
     /// The prefill chunk each own forward really uses without a calibration file, and its own variable when one is

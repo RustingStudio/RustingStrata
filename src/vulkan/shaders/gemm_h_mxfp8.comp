@@ -1,0 +1,4 @@
+#version 460
+// gemm_h of an MXFP8 matrix.
+#define MXFP8 1
+#include "gemm_h.glsl"

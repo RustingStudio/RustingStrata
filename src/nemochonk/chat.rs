@@ -1,6 +1,6 @@
 //! `rustingstrata generate|chat|serve` for NemoChonk Nano: the engine's sampler, the thinking budget and the
 //! template's reasoning effort; the projections and resident experts on the GPU when it is open, the K/V and the
-//! recurrent state kept across requests while the new prompt extends them.
+//! recurrent state kept across requests while the new prompt extends them or a checkpoint of them (`serve`).
 //! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; images are refused.
 use super::forward::NemoModel;
 use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
@@ -241,8 +241,9 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
-/// model ended the reply itself (EOS).
-fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
+/// model ended the reply itself (EOS). Where the card has no room for the next token the reply ends as at the context's
+/// end; the error says what is missing.
+fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
@@ -254,20 +255,30 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
             Some(t) => { smp.note(t as usize); t }
             None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
         };
-        if eos.contains(&next) { return (out, true); }
+        if eos.contains(&next) { return (out, true, None); }
         out.push(next);
         crate::term::decoded(1);
         let was = parts.part;
-        if !parts.push(tok, next, &mut piece) { return (out, false); }
+        if !parts.push(tok, next, &mut piece) { return (out, false, None); }
         steer.took(next, was, parts.part, smp);
-        if i + 1 < n { logits = m.step(next); }
+        if i + 1 < n { match m.step(next) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
     }
-    (out, false)
+    (out, false, None)
 }
 
 fn show(s: &str) -> bool {
     print!("{s}");
     std::io::stdout().flush().is_ok()
+}
+
+/// Reads the prompt's next tokens `ids`; without room on the card for its rows the error of a prompt longer than the
+/// context, which `total` tokens are. The limit it names is the longest context the card has room for now, or the
+/// tokens read so far where that is not known.
+fn read(m: &mut NemoModel, ids: &[u32], total: usize) -> Result<Vec<f32>> {
+    m.prefill(ids).map_err(|e| {
+        let fits = e.downcast_ref::<crate::deepseek::mat::dev::NoRoom>().map_or(0, |r| r.fits).max(m.toks.len());
+        anyhow::anyhow!("{}", crate::serve::too_long_for(total, fits, format!("{e:#}")))
+    })
 }
 
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
@@ -279,12 +290,12 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
-    let logits = m.prefill(&ids);
+    let logits = read(&mut m, &ids, ids.len())?;
     // A raw prompt: the text of every part is printed, the marker tokens ([THINK] first, [/THINK], [TOOL_CALLS]) are not.
-    let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+    let (out, _, full) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
     println!();
-    Ok(())
+    full.map_or(Ok(()), Err)
 }
 
 /// `rustingstrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
@@ -316,11 +327,14 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
             println!("context is full ({max_ctx} tokens); restart the chat");
             break;
         }
-        let logits = m.prefill(&ids);
+        let logits = match m.prefill(&ids) {
+            Ok(l) => l,
+            Err(e) => { println!("context is full ({} tokens: {e:#}); restart the chat", m.toks.len()); break; }
+        };
         let left = max_ctx - m.toks.len();
         // A fresh sampler a turn (the penalties count this reply only), the random state going on from the last one.
         let (mut turn, mut last) = (Sampler { rng, ..smp.clone() }, Part::Text);
-        decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
+        let (.., full) = decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
             if p != last {
                 let on = crate::term::out();
                 print!("{}", match (last, p) {
@@ -335,6 +349,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
         rng = turn.rng;
         if last == Part::Think { print!("{}", if crate::term::out() { "]\x1b[0m" } else { "]" }); }
         println!();
+        if let Some(e) = full { println!("context is full ({} tokens: {e:#}); restart the chat", m.toks.len()); break; }
     }
     Ok(())
 }
@@ -363,20 +378,90 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
     Ok(smp)
 }
 
+/// The most checkpoints `serve` keeps (about 32 MB of host memory each) and the spacing below which older ones are
+/// thinned out: llama.cpp's `--ctx-checkpoints` and `--checkpoint-min-step` with a smaller cap.
+const CKPT_CAP: usize = 8;
+const CKPT_MIN_STEP: usize = 8192;
+
+/// The checkpoints of the conversation in `serve`, after llama.cpp's server context checkpoints
+/// (tools/server/server-context.cpp, `create_checkpoint` and `server_prompt::get_reuse`): each is the model's state
+/// after a prefix of the tokens it holds, oldest first, with the logits there when it ends a prompt (as Inkling 2's
+/// checkpoint of the last prompt keeps them), and the request that made it.
+#[derive(Default)]
+struct Ckpts(Vec<(super::forward::Checkpoint, Option<Vec<f32>>, u64)>);
+
+impl Ckpts {
+    /// The newest checkpoint `ids` starts with that leaves a token to read or kept its logits. The ones `ids` does not
+    /// start with go: they are no longer a prefix of what the model will hold.
+    fn best(&mut self, ids: &[u32]) -> Option<&(super::forward::Checkpoint, Option<Vec<f32>>, u64)> {
+        self.0.retain(|c| ids.starts_with(&c.0.toks));
+        self.0.iter().rev().find(|c| c.0.toks.len() < ids.len() || c.1.is_some())
+    }
+
+    /// Add `c`, made by request `req`. As llama.cpp: of the older checkpoints that are not this request's, more than
+    /// `CKPT_MIN_STEP` before `c` and not the oldest, only the newest of each `CKPT_MIN_STEP` span stays; then the
+    /// oldest go beyond `CKPT_CAP`, and one at the same token count is replaced.
+    fn add(&mut self, c: super::forward::Checkpoint, logits: Option<Vec<f32>>, req: u64) {
+        let n = c.toks.len();
+        let keep = thin(&self.0.iter().map(|c| (c.0.toks.len(), c.2)).collect::<Vec<_>>(), n, req);
+        let mut k = keep.into_iter();
+        self.0.retain(|_| k.next().unwrap());
+        while self.0.len() >= CKPT_CAP { self.0.remove(0); }
+        self.0.retain(|x| x.0.toks.len() != n);
+        self.0.push((c, logits, req));
+    }
+}
+
+/// Which of the checkpoints `have` (token count, request; oldest first) stay when request `req` adds one at `n` (`Ckpts::add`).
+fn thin(have: &[(usize, u64)], n: usize, req: u64) -> Vec<bool> {
+    let mut keep = vec![true; have.len()];
+    let mut next = n;
+    for (i, &(at, r)) in have.iter().enumerate().rev() {
+        keep[i] = r == req || i == 0 || at + CKPT_MIN_STEP >= n || at + CKPT_MIN_STEP <= next;
+        if keep[i] { next = at; }
+    }
+    keep
+}
+
+/// Where `serve` takes checkpoints in a prompt `ids` it reads from `keep` on, as llama.cpp places them: at the start
+/// of the last user or tool message, 4 tokens before the end (that much of a prompt's tail can change in the next
+/// request: the logits then come from 4 tokens), and at its end. Unlike there, a piece of a few tokens runs on the host
+/// path here, at several decode tokens' time, so a split needs `CKPT_MIN_PIECE` tokens on both sides, and the one
+/// before the end, which leaves 4 tokens for the host path, only pays
+/// when it saves reading `CKPT_MIN_STEP` tokens again (the template does not change a turn's tail: the next turn
+/// extends `[/INST]` or `[/TOOL_RESULTS]`, which the checkpoint at the end covers).
+fn ckpt_points(tok: &Tokenizer, ids: &[u32], keep: usize) -> Vec<usize> {
+    let starts = ["[INST]", "[TOOL_RESULTS]"].map(|t| tok.token_id(t));
+    let mut at = keep;
+    let mut p = vec![];
+    if let Some(u) = ids.iter().rposition(|t| starts.contains(&Some(*t))) && u >= at + CKPT_MIN_PIECE && u + CKPT_MIN_PIECE <= ids.len() { p.push(u); at = u; }
+    if let Some(e) = ids.len().checked_sub(4) && e >= at + CKPT_MIN_STEP { p.push(e); }
+    if ids.len() > keep { p.push(ids.len()); }
+    p
+}
+
+/// The shortest piece of a prompt that `serve` splits off for a checkpoint (`ckpt_points`).
+const CKPT_MIN_PIECE: usize = 64;
+
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
-/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
-/// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
-/// the model starts over.
+/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state
+/// cannot be cut back, so the prompt is read on from the model's state when it starts with every token fed so far,
+/// else in fast mode from the newest checkpoint it starts with (`Ckpts`; a client need not send `reasoning_content`
+/// back), else from the start.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
+    crate::serve::warm_up(tok, |ids| { if let Err(e) = m.prefill(ids) { crate::say!("warm-up: {e:#}"); } m.reset(); })?;
     m.hold_experts();
     let max_ctx = m.cfg.n_ctx;
-    // numbers the call ids of a request, so they differ across the turns of a conversation
+    // The number of the request, which its checkpoints keep (`Ckpts::add`).
+    let mut req = 0u64;
+    // Checkpoints split a prompt into pieces, which round differently: fast mode only.
+    let (mut ckpts, keeps) = (Ckpts::default(), super::forward::fast());
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+        req += 1;
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
         let mut steer = Steer::for_request(tok, q, budget)?;
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
@@ -384,9 +469,31 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+        q.head_out.set(q.stream);
+        let (keep, logits) = crate::serve::alive(c, q.stream, || -> Result<_> {
+            let (keep, mut logits) = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+                (m.toks.len(), None)
+            } else if let Some((ck, ck_logits, _)) = ckpts.best(&ids) {
+                m.restore(ck);
+                (ck.toks.len(), ck_logits.clone().filter(|_| ck.toks.len() == ids.len()))
+            } else {
+                m.reset();
+                ckpts = Ckpts::default();
+                (0, None)
+            };
+            // The prompt goes in pieces that end where a checkpoint is taken.
+            let mut at = keep;
+            m.expect_prompt(ids.len());
+            for p in if keeps { ckpt_points(tok, &ids, keep) } else { vec![ids.len()] } {
+                let l = read(&mut m, &ids[at..p], ids.len())?;
+                at = p;
+                let end = p == ids.len();
+                if keeps { ckpts.add(m.checkpoint(), end.then(|| l.clone()), req); }
+                if end { logits = Some(l); }
+            }
+            Ok((keep, logits.expect("nemochonk: the prompt's logits")))
+        })?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -394,7 +501,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut alive = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
-        let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
+        let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
             Part::Think => {
                 reasoning += s;
                 !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
@@ -409,6 +516,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
             }
         });
+        if let Some(e) = full { crate::say!("request: the reply ends at {} tokens of context: {e:#}", m.toks.len()); }
         let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();
@@ -450,6 +558,17 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_thin_out_as_llama_cpp() {
+        // This request's stay, the oldest stays, the ones within a step of the new one stay; before that only the
+        // newest of each step does.
+        let s = CKPT_MIN_STEP;
+        assert_eq!(thin(&[(100, 1), (200, 1), (300, 1), (s + 400, 1), (3 * s, 2)], 3 * s + 10, 2), [true, false, true, true, true]);
+        assert_eq!(thin(&[(100, 1), (s + 50, 1), (s + 60, 1)], 3 * s, 3), [true, false, true]);
+        assert_eq!(thin(&[(5, 1), (6, 1)], 7, 2), [true, true]);
+        assert!(thin(&[], 7, 2).is_empty());
+    }
 
     // The strings below come from rendering the GGUF's `tokenizer.chat_template` with jinja2
     // (`bos_token` `<s>`, `eos_token` `</s>`).

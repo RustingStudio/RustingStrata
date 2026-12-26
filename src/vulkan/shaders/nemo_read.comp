@@ -1,14 +1,14 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
-// NemoChonk block input, one token: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
-// x[s * n ..]. One workgroup.
+// NemoChonk block input: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams x[s * n ..].
+// One workgroup a token; token r (workgroup y) reads x[r * 3n ..] and writes o[r * n ..].
 layout(push_constant) uniform P { F32 x; F32 w; F32 norm; F32 o; uint n; float eps; } p;
 void main() {
-    uint n = p.n, t = gl_LocalInvocationID.x;
+    uint n = p.n, t = gl_LocalInvocationID.x, xb = gl_WorkGroupID.y * 3 * n, ob = gl_WorkGroupID.y * n;
     float w0 = p.w.v[0], w1 = p.w.v[1], w2 = p.w.v[2];
     float s = 0.0;
-    for (uint i = t; i < n; i += 256) { float v = w0 * p.x.v[i] + w1 * p.x.v[n + i] + w2 * p.x.v[2 * n + i]; s += v * v; }
+    for (uint i = t; i < n; i += 256) { float v = w0 * p.x.v[xb + i] + w1 * p.x.v[xb + n + i] + w2 * p.x.v[xb + 2 * n + i]; s += v * v; }
     float inv = fdiv(1.0, sqrt_(block_sum(s) / float(n) + p.eps));
-    for (uint i = t; i < n; i += 256) { float v = w0 * p.x.v[i] + w1 * p.x.v[n + i] + w2 * p.x.v[2 * n + i]; p.o.v[i] = v * inv * p.norm.v[i]; }
+    for (uint i = t; i < n; i += 256) { float v = w0 * p.x.v[xb + i] + w1 * p.x.v[xb + n + i] + w2 * p.x.v[xb + 2 * n + i]; p.o.v[ob + i] = v * inv * p.norm.v[i]; }
 }

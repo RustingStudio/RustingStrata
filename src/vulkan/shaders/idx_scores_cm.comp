@@ -1,0 +1,152 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Sparse-attention scores of a prefill chunk as one f16 cooperative-matrix product: Q (rows * 4 head vectors of 128) times
+// the keys^T (rows of 128), summed in f32, then the relu and the sum over the 4 heads. Not the bits of the f32 kernels.
+// Row r (at most 64) is the query at position p0 + r and scores keys 0 .. (p0 + r + 1) / CELLS - 1 into s[r * sst + key];
+// rows with `top` keys or fewer score nothing.
+// - QSA (as qsa_score): a key pools 4 cells; Q and the keys are rounded to f16 on load; the sum is divided by sqrt(128).
+// - NEMO (as nemo_scores): a key is one cell, already an f16 value. Each head vector of Q is scaled by a power of two
+//   that brings its largest |value| into [2^14, 2^15) (undone on the products) and goes in as hi = f16(q) plus
+//   lo = f16(q - hi). The heads are weighted by w * scale, and the sum is stored as nemo_select's sortable key.
+// Workgroup x walks the key tiles x, x + gx, ... of BN keys. Subgroup w owns head vectors 32w .. 32w + 31 (query rows
+// 8w .. 8w + 7) for all keys of the tile: two 16-row A tiles kept in registers, 2 x 4 accumulators.
+layout(constant_id = 1) const bool NEMO = false;
+layout(push_constant) uniform P { F32 q; F32 w; F32 k; U32 s; I32 step; int r0; uint rows; uint sst; uint top; float scale; } p;
+// PQ: tile rows in uvec4 (8 halves), padded by one against bank conflicts.
+const uint BN = 64, PQ = 128 / 8 + 1, CELLS = NEMO ? 1 : 4;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+shared uvec4 ts[BN * PQ];   // the key tile; at the start 64 head vectors of Q at a time
+shared float ss[8 * 256];   // a 16 x 16 scratch per subgroup; at the start the index matrices
+shared float qsc[256];      // NEMO: per head vector of Q the factor that undoes its scaling
+uint p0;
+
+// f2h, not packHalf2x16: GLSL leaves that one's rounding open, and RADV truncates.
+uint half2(vec2 v) { return f2h(v.x) | f2h(v.y) << 16; }
+uvec4 halves(vec4 a, vec4 b) { return uvec4(half2(a.xy), half2(a.zw), half2(b.xy), half2(b.zw)); }
+
+// Rows r0 .. r0 + 63 of x (128 floats each, zero from row lim on) into ts as halves. sc: scale each row first; lo: store
+// what the rounding to f16 left instead of the rounded values.
+void load(F32 x, uint r0, uint lim, bool sc, bool lo) {
+    for (uint i = gl_LocalInvocationID.x; i < BN * 16; i += 256) {
+        uint r = i / 16, c = i % 16, o = (r0 + r) * 128 + 8 * c;
+        vec4 a = vec4(0.0), b = vec4(0.0);
+        if (r0 + r < lim) {
+            a = vec4(x.v[o], x.v[o + 1], x.v[o + 2], x.v[o + 3]);
+            b = vec4(x.v[o + 4], x.v[o + 5], x.v[o + 6], x.v[o + 7]);
+        }
+        if (sc) {  // the 16 lanes of a row sit in one subgroup
+            vec4 m4 = max(abs(a), abs(b));
+            float m = max(max(m4.x, m4.y), max(m4.z, m4.w));
+            [[unroll]] for (uint d = 1; d < 16; d <<= 1) m = max(m, subgroupShuffleXor(m, d));
+            int e = 0;
+            if (m > 0.0) { frexp(m, e); e = clamp(15 - e, -100, 100); }
+            a = ldexp(a, ivec4(e)); b = ldexp(b, ivec4(e));
+            if (c == 0) qsc[r0 + r] = ldexp(1.0, -e);
+        }
+        uvec4 h = halves(a, b);
+        if (lo) h = halves(a - vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y)), b - vec4(unpackHalf2x16(h.z), unpackHalf2x16(h.w)));
+        ts[r * PQ + c] = h;
+    }
+}
+
+// The score of query row j and key b from the products of its 4 heads.
+void put(uint j, uint b, float a[4]) {
+    uint n = (p0 + j + 1) / CELLS;
+    if (j >= p.rows || n <= p.top || b >= n) return;
+    float s = 0.0;
+    uint u;
+    if (NEMO) {
+        [[unroll]] for (uint h = 0; h < 4; h++) s += max(0.0, a[h] * qsc[4 * j + h]) * p.w.v[4 * j + h] * p.scale;
+        u = floatBitsToUint(s);
+        u ^= u >> 31 != 0 ? 0xffffffffu : 0x80000000u;
+    } else {
+        [[unroll]] for (uint h = 0; h < 4; h++) s += max(a[h], 0.0);
+        u = floatBitsToUint(fdiv(s, sqrt_(128.0)));
+    }
+    p.s.v[j * p.sst + b] = u;
+}
+
+void main() {
+    p0 = uint(p.r0);
+    if (!NEMO) p0 += uint(p.step.v[0]);
+    uint nk = (p0 + p.rows) / CELLS, w = WARP, lane = LANE;
+    if (nk <= p.top) return;
+    // The (row, col) of this lane's accumulator elements. grp: elements 4i .. 4i + 3 hold rows 4k .. 4k + 3 of one column
+    // (RDNA's layout), so a query's 4 heads sum in the lane; otherwise through the scratch.
+    uint t = gl_LocalInvocationID.x;
+    ss[t] = float(t / 16); ss[256 + t] = float(t % 16);
+    barrier();
+    uint r_pack = 0, c_pack = 0;
+    bool grp;
+    {
+        ACC ri, ci;
+        coopMatLoad(ri, ss, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(ci, ss, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        grp = ri.length() % 4 == 0 && ri.length() <= 8;
+        [[unroll]] for (uint i = 0; i < ri.length(); i++) {
+            uint rv = uint(ri[i]), cv = uint(ci[i]);
+            grp = grp && rv % 4 == i % 4 && uint(ri[i & ~3u]) + i % 4 == rv && uint(ci[i & ~3u]) == cv;
+            r_pack |= (rv & 15) << (4 * i);
+            c_pack |= (cv & 15) << (4 * i);
+        }
+        grp = subgroupMin(uint(grp)) != 0;
+    }
+    // Q: 4 passes of 64 head vectors; subgroups 2k and 2k + 1 take their A tiles from pass k.
+    MA qa[2][8], ql[2][8];
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        [[unroll]] for (uint l = 0; l < (NEMO ? 2 : 1); l++) {
+            barrier();
+            load(p.q, 64 * k, 4 * p.rows, NEMO, l == 1);
+            barrier();
+            if (w / 2 != k) continue;
+            [[unroll]] for (uint m = 0; m < 2; m++)
+                [[unroll]] for (uint i = 0; i < 8; i++) {
+                    uint o = ((w % 2) * 32 + m * 16) * PQ + i * 2;
+                    if (l == 0) coopMatLoad(qa[m][i], ts, o, PQ, gl_CooperativeMatrixLayoutRowMajor);
+                    else coopMatLoad(ql[m][i], ts, o, PQ, gl_CooperativeMatrixLayoutRowMajor);
+                }
+        }
+    }
+    for (uint b0 = gl_WorkGroupID.x * BN; b0 < nk; b0 += gl_NumWorkGroups.x * BN) {
+        barrier();
+        load(p.k, b0, nk, false, false);
+        barrier();
+        if (8 * w >= p.rows) continue;
+        ACC acc[2][4];
+        [[unroll]] for (uint m = 0; m < 2; m++) [[unroll]] for (uint n = 0; n < 4; n++) acc[m][n] = ACC(0.0);
+        [[unroll]] for (uint i = 0; i < 8; i++)
+            [[unroll]] for (uint n = 0; n < 4; n++) {
+                MB kb;
+                coopMatLoad(kb, ts, n * 16 * PQ + i * 2, PQ, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint m = 0; m < 2; m++) {
+                    if (NEMO) acc[m][n] = coopMatMulAdd(ql[m][i], kb, acc[m][n]);
+                    acc[m][n] = coopMatMulAdd(qa[m][i], kb, acc[m][n]);
+                }
+            }
+        [[unroll]] for (uint m = 0; m < 2; m++)
+            [[unroll]] for (uint n = 0; n < 4; n++) {
+                uint j0 = 8 * w + 4 * m, k0 = b0 + 16 * n;  // query and key of the tile's first element
+                float a[4];
+                if (grp) {
+                    [[unroll]] for (uint i = 0; i < acc[m][n].length(); i += 4) {
+                        [[unroll]] for (uint h = 0; h < 4; h++) a[h] = acc[m][n][i + h];
+                        put(j0 + (r_pack >> (4 * i) & 15) / 4, k0 + (c_pack >> (4 * i) & 15), a);
+                    }
+                } else {
+                    coopMatStore(acc[m][n], ss, w * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                    [[unroll]] for (uint e = lane; e < 64; e += 32) {
+                        [[unroll]] for (uint h = 0; h < 4; h++) a[h] = ss[w * 256 + (e / 16 * 4 + h) * 16 + e % 16];
+                        put(j0 + e / 16, k0 + e % 16, a);
+                    }
+                    subgroupBarrier();
+                }
+            }
+    }
+}

@@ -245,7 +245,12 @@ const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
 /// others with the same patterns) look for these words: "prompt is too long" (Anthropic) and "exceeds the available
 /// context size" (llama.cpp server) (issue #130).
 pub fn too_long(prompt: usize, limit: usize) -> String {
-    format!("prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; raise --ctx)")
+    too_long_for(prompt, limit, "raise --ctx")
+}
+
+/// `too_long` with what is in the way: a card without room for the rows of a longer context.
+pub fn too_long_for(prompt: usize, limit: usize, why: impl std::fmt::Display) -> String {
+    format!("prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; {why})")
 }
 
 /// One untimed 512-token prefill at load (`STRATA_WARMUP=0` skips it); `prefill` feeds the tokens and resets the
@@ -584,6 +589,14 @@ pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64,
     v
 }
 
+/// What goes out for a chat request that failed: a `400` response, or, when the head of its stream is out already, one
+/// line, the stream's last (no `[DONE]`, as after an error of the main engine).
+pub fn error_reply(c: &std::net::TcpStream, head_out: bool, err: &anyhow::Error) -> String {
+    let b = serde_json::json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}).to_string();
+    if head_out { return format!("data: {b}\n\n"); }
+    format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{b}", b.len(), cors(c))
+}
+
 /// Writes one response with a body.
 pub fn send(c: &mut std::net::TcpStream, status: &str, ty: &str, b: &str) {
     use std::io::Write;
@@ -905,6 +918,8 @@ pub struct ChatRequest {
     pub cvec: Option<bool>,
     /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
     pub head_sent: bool,
+    /// The handler wrote the stream's head itself: an error it returns then goes out as a line of the stream.
+    pub head_out: std::cell::Cell<bool>,
 }
 
 pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
@@ -1009,7 +1024,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false, head_out: Default::default() })
 }
 
 impl ChatRequest {
@@ -2105,6 +2120,31 @@ mod progress_tests {
         let (r, chunks) = progress_of(|| anyhow::bail!("cache lookup failed"));
         assert!(r.is_err());
         assert!(chunks.is_empty(), "{chunks:?}");
+    }
+}
+
+#[cfg(test)]
+mod error_reply_tests {
+    #[test]
+    fn a_failed_request_is_a_400_or_a_line_of_its_stream() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let msg = super::too_long_for(9000, 4096, "no room for 96 MiB, 12 MiB are free");
+        assert_eq!(msg, "prompt is too long: 9000 tokens, the limit is 4096 (the request exceeds the available context size; no room for 96 MiB, 12 MiB are free)");
+        let err = anyhow::anyhow!("{msg}");
+        let message = |b: &str| serde_json::from_str::<serde_json::Value>(b).unwrap()["error"]["message"].as_str().unwrap().to_string();
+
+        let whole = super::error_reply(&c, false, &err);
+        let (head, body) = whole.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+        assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())), "{head}");
+        assert_eq!(message(body), msg);
+
+        let line = super::error_reply(&c, true, &err);
+        assert!(!line.contains("HTTP/1.1"), "a second head inside the stream: {line}");
+        // It ends the stream as an error of the main engine does: `[DONE]` only follows a whole reply.
+        assert_eq!(line.matches("data: ").count(), 1, "{line}");
+        assert_eq!(message(line.strip_prefix("data: ").unwrap().strip_suffix("\n\n").unwrap()), msg);
     }
 }
 

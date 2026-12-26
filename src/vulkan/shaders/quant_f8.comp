@@ -1,0 +1,40 @@
+#version 460
+// Rows of floats, or of halves (mode 1), to E4M3 for `moe_f8`: output row r from input row idx[r] (idx 0: r) at
+// x + xs idx[r] values, `cols` of them, scaled by the power of two that brings its largest |value| into [128, 256),
+// rounded to E4M3 (to nearest even); s[r] gets the factor that undoes the scaling, and what that rounding left,
+// rounded to E4M3 as well, goes `cols` bytes further on in the same row (`moe_f8` multiplies both in). One workgroup a
+// row; `cols` and xs multiples of 4, `qs` the output row stride in words. mode: 1 halves in.
+#extension GL_EXT_float_e4m3 : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 x; U32 q; F32 s; I32 idx; uint cols; uint xs; uint qs; uint mode; } p;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer UV2 { uvec2 v[]; };
+vec4 at4(uint o) {
+    if ((p.mode & 1) == 0) return vec4(p.x.v[o], p.x.v[o + 1], p.x.v[o + 2], p.x.v[o + 3]);
+    uvec2 h = UV2(uint64_t(p.x) + 2 * o).v[0];
+    return vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+}
+shared float red[32];
+
+void main() {
+    uint r = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint xo = (uint64_t(p.idx) != 0 ? uint(p.idx.v[r]) : r) * p.xs;
+    float m = 0.0;
+    for (uint c = tid; c < p.cols / 4; c += 256) { vec4 a = abs(at4(xo + 4 * c)); m = max(m, max(max(a.x, a.y), max(a.z, a.w))); }
+    m = subgroupMax(m);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = m;
+    barrier();
+    m = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) m = max(m, red[i]);
+    int ex = 0;
+    if (m > 0.0) frexp(m, ex);
+    int k = m > 0.0 ? clamp(8 - ex, -120, 120) : 0;
+    float f = ldexp(1.0, k);
+    if (tid == 0) p.s.v[r] = ldexp(1.0, -k);
+    for (uint c = tid; c < p.cols / 4; c += 256) {
+        vec4 v = at4(xo + 4 * c) * f;
+        fe4m3vec4 h = fe4m3vec4(v);
+        p.q.v[r * p.qs + c] = pack32(floate4m3BitsToUintEXT(h));
+        p.q.v[r * p.qs + p.cols / 4 + c] = pack32(floate4m3BitsToUintEXT(fe4m3vec4(v - vec4(h))));
+    }
+}

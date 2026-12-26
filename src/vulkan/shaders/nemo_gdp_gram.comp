@@ -1,0 +1,31 @@
+#version 460
+layout(local_size_x = 32) in;
+#include "common.glsl"
+// NemoChonk recurrent layer, a chunk of nt tokens, before nemo_gdp_scan: per token and head what the scan's steps need
+// beyond the state, as Basalt's gdp_gram does. rec [nt][h][16]: the decay, the 3 betas, the keys' inner products
+// k0.k1, k0.k2, k1.k2 and their products with the query k0.q, k1.q, k2.q. `mixed` is nemo_conv_chunk's output [nt][ch]
+// with q and k normalized; al [nt][h] and be [nt][3 * h] are the raw alpha and beta projections. A workgroup is one
+// (head, token), each lane 4 of the 128 elements.
+layout(push_constant) uniform P { F32 mixed; F32 al; F32 be; F32 dtb; F32 a; F32 rec; uint h; uint ch; float dmin; uint has_min; } p;
+const uint DK = 128;
+float wsum(float v) { [[unroll]] for (uint o = 1u; o < 32u; o <<= 1u) v += subgroupShuffleXor(v, o); return v; }
+void main() {
+    uint lane = LANE, hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, h = p.h;
+    uint tb = t * p.ch;
+    float g01 = 0.0, g02 = 0.0, g12 = 0.0, q0 = 0.0, q1 = 0.0, q2 = 0.0;
+    [[unroll]] for (uint m = 0; m < DK / 32u; m++) {
+        uint i = hd * DK + lane + 32u * m;
+        float q = p.mixed.v[tb + i], k0 = p.mixed.v[tb + h * DK + i], k1 = p.mixed.v[tb + 2u * h * DK + i], k2 = p.mixed.v[tb + 3u * h * DK + i];
+        g01 += k0 * k1; g02 += k0 * k2; g12 += k1 * k2; q0 += k0 * q; q1 += k1 * q; q2 += k2 * q;
+    }
+    g01 = wsum(g01); g02 = wsum(g02); g12 = wsum(g12); q0 = wsum(q0); q1 = wsum(q1); q2 = wsum(q2);
+    float g = softplus(p.al.v[t * h + hd] + p.dtb.v[hd]) * p.a.v[hd];
+    if (p.has_min != 0) g = clamp(g, p.dmin, 0.0);
+    uint r = (t * h + hd) * 16u;
+    if (lane == 0u) {
+        p.rec.v[r] = expf_(g);
+        [[unroll]] for (uint j = 0; j < 3u; j++) p.rec.v[r + 1u + j] = sigmoid(p.be.v[(t * 3u + j) * h + hd]);
+        p.rec.v[r + 4u] = g01; p.rec.v[r + 5u] = g02; p.rec.v[r + 6u] = g12;
+        p.rec.v[r + 7u] = q0; p.rec.v[r + 8u] = q1; p.rec.v[r + 9u] = q2;
+    }
+}

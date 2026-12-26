@@ -1791,6 +1791,47 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
     data
 }
 
+/// A dense prompt GEMM of a BF16 or MXFP8 matrix over at least 256 positions (on Vulkan with cooperative matrices
+/// `gemm_h`, tiles of 256 positions x 128 rows) gives the same bits as the same positions in calls of at most 128
+/// (gemm_f and gemm_fs): partial tiles of positions and rows, 255 to 257 positions, K steps of 64 that are not a
+/// multiple of 128, strides past the row, MXFP8 blocks at every offset in a word with E8M0 scale 0, E4M3 -0 and the
+/// NaN codes; NemoChonk's ssm_alpha, ssm_beta and ffn_latent_up shapes; shapes gemm_h leaves to gemm_f.
+#[test]
+fn prompt_gemm_large_tiles_match_short_calls_bit_for_bit() {
+    // (type, rows, cols, positions, x stride pad, y stride pad)
+    let cases = [
+        (GgmlType::BF16, 136, 320, 255, 0, 0), (GgmlType::BF16, 136, 320, 256, 0, 0), (GgmlType::BF16, 136, 320, 257, 4, 4),
+        (GgmlType::BF16, 136, 320, 513, 0, 0), (GgmlType::MXFP8, 136, 384, 256, 0, 0), (GgmlType::MXFP8, 136, 384, 300, 4, 4),
+        (GgmlType::MXFP8, 72, 3072, 300, 0, 0), (GgmlType::BF16, 24, 3072, 300, 0, 0), (GgmlType::BF16, 3072, 768, 520, 0, 0),
+        (GgmlType::BF16, 132, 320, 300, 0, 0), (GgmlType::MXFP8, 136, 320, 300, 0, 0),
+    ];
+    for (bk, gpu) in common::backends() {
+        if bk != "vulkan" { continue; }
+        let gpu = &*gpu;
+        for (i, &(ty, rows, cols, m, xp, yp)) in cases.iter().enumerate() {
+            let mut data = random_tensor(ty, rows, cols, 7 + i as u32);
+            if ty == GgmlType::MXFP8 {
+                for (j, b) in data.iter_mut().enumerate() {
+                    match (j / 33 % 7, j % 33) { (3, 0) => *b = 0, (_, 5) => *b = 0x7F, (_, 9) => *b = 0xFF, (_, 13) => *b = 0x80, _ => {} }
+                }
+            }
+            let t = Tensor { ty, cols, rows, data: &data, scale: 0.5 };
+            let (xs_, ys) = (cols + xp, rows + yp);
+            let w = gpu.upload(&t).unwrap();
+            let x = up(gpu, &xs(m * xs_));
+            let (y, yr) = (gpu.zeros::<f32>(m * ys).unwrap(), gpu.zeros::<f32>(m * ys).unwrap());
+            gpu.gemm_dense(&w, m, x.addr(), xs_, y.addr(), ys, 0).unwrap();
+            for c in (0..m).step_by(128) {
+                gpu.gemm_dense(&w, 128.min(m - c), x.addr() + (4 * c * xs_) as u64, xs_, yr.addr() + (4 * c * ys) as u64, ys, 0).unwrap();
+            }
+            let (got, want) = (down::<f32>(gpu, &y), down::<f32>(gpu, &yr));
+            let bad: Vec<usize> = (0..got.len()).filter(|&k| got[k].to_bits() != want[k].to_bits()).collect();
+            assert!(bad.is_empty(), "{bk} {} {rows} x {cols}, {m} positions: {} of {} outputs differ, first at {} ({} vs {})",
+                ty.name(), bad.len(), got.len(), bad[0], got[bad[0]], want[bad[0]]);
+        }
+    }
+}
+
 /// `random_tensor` gives every type a finite reference: no GPU needed, so the generator is checked on its own.
 #[test]
 fn random_tensor_scales_are_finite() {
@@ -2572,6 +2613,75 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
                 assert_eq!(&x[..n], &y[..n], "{bk}: {rows} rows from {p0}: row {r} selects other cells");
             }
         }
+    }
+}
+
+/// `idx_scores_cm` (Vulkan with f16 cooperative matrices, a prefill chunk's sparse-attention scores). QSA's against
+/// `qsa_score` (8 rows a call; rounding both inputs to f16 moves a score of these by about 3e-4): rows below and past `top` blocks, a partial last block, more than one dispatch of 64
+/// rows. NemoChonk's against f64 sums: keys on the f16 grid, queries from 1e-6 to 3e5 (past f16's range), weights of both
+/// signs; the error is relative to the magnitude of the products. No score past a row's last visible key is written.
+#[test]
+fn idx_scores_cm_match_f32() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let mut seed = 77u64;
+    let mut rand = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 2.0 * scale }).collect() };
+    let unwritten = |x: f32| x.to_bits() == f32::NAN.to_bits();
+
+    let (nbs, top) = (12000usize, 512usize);
+    let sst = 1 + 4 * top + 4;
+    let pool = up(g, &rand(nbs * 128, 1.7));
+    for (rows, p0) in [(20usize, 4 * top - 8), (64, 4 * nbs - 66), (70, 3 * nbs + 5)] {
+        let (q, step) = (up(g, &rand(rows * 512, 1.7)), up(g, &[p0 as i32 - 3, 0]));
+        let (cm, f32s, sel) = (up(g, &vec![f32::NAN; rows * nbs]), up(g, &vec![f32::NAN; rows * nbs]), g.zeros::<i32>(rows * sst).unwrap());
+        if !vk.idx_scores_cm(q.addr(), None, pool.addr(), cm.addr(), step.addr(), 3, rows, nbs, top).unwrap() {
+            return eprintln!("SKIP: the device has no f16 cooperative matrices");
+        }
+        for r in (0..rows).step_by(8) {
+            g.qsa_select(q.addr() + (4 * 512 * r) as u64, pool.addr(), f32s.addr() + (4 * nbs * r) as u64, sel.addr(), 0, step.addr(),
+                3 + r, 8.min(rows - r), nbs, top, sst, 0, 0, false).unwrap();
+        }
+        let (a, b) = (down::<f32>(g, &cm), down::<f32>(g, &f32s));
+        let (mut worst, mut n) = (0f32, 0usize);
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(unwritten(*x), unwritten(*y), "{rows} rows from {p0}: row {} block {}: {x} against {y}", i / nbs, i % nbs);
+            if !unwritten(*y) { worst = worst.max((x - y).abs() / y.abs().max(1.0)); n += 1; }
+        }
+        eprintln!("QSA, {rows} rows from {p0}: {n} scores, largest error {worst:.1e}");
+        assert!(n > 0 && worst < 5e-3, "{rows} rows from {p0}: error {worst}");
+    }
+
+    let (nk, nt, scale) = (3001usize, 70usize, 0.25f32);
+    let k: Vec<f32> = rand(nk * 128, 1.0).iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
+    let kb = up(g, &k);
+    for size in [1e-6f32, 1.0, 300.0, 3e5] {
+        let q = rand(nt * 512, size);
+        let w: Vec<f32> = rand(nt * 4, 0.1).iter().enumerate().map(|(i, x)| (1.0 + x) * [1.0, -1.0][i % 2]).collect();
+        let (qb, wb, out) = (up(g, &q), up(g, &w), up(g, &vec![0u32; nt * nk]));
+        assert!(vk.idx_scores_cm(qb.addr(), Some((wb.addr(), scale)), kb.addr(), out.addr(), 0, nk - nt, nt, nk, 0).unwrap());
+        let got = down::<u32>(g, &out);
+        let mut worst = 0f64;
+        for t in 0..nt {
+            for j in 0..nk {
+                let v = got[t * nk + j];
+                // Key 0 is a NaN's: no score has it.
+                if j > nk - nt + t { assert_eq!(v, 0, "row {t}: key {j} was written"); continue; }
+                let (mut sum, mut mag) = (0f64, 0f64);
+                for h in 0..4 {
+                    let (d, m) = q[(t * 4 + h) * 128..][..128].iter().zip(&k[j * 128..][..128])
+                        .map(|(a, b)| *a as f64 * *b as f64).fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
+                    let wh = w[t * 4 + h] as f64 * scale as f64;
+                    sum += d.max(0.0) * wh;
+                    mag += m * wh.abs();
+                }
+                let s = f32::from_bits(if v >> 31 != 0 { v ^ 0x80000000 } else { !v });
+                worst = worst.max((s as f64 - sum).abs() / mag);
+            }
+        }
+        eprintln!("NemoChonk, queries of {size:e}: largest error {worst:.1e} of the products");
+        assert!(worst < 1e-6, "queries of {size:e}: error {worst:e}");
     }
 }
 
