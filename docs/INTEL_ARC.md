@@ -7,9 +7,11 @@ arithmetic (see the PR text).
 | | Before | With this change |
 |---|---|---|
 | Prefill (1024 tokens) | 31 tok/s | ~460 tok/s |
-| Decode | 9 tok/s | ~39 tok/s |
+| Decode | 9 tok/s | ~39 tok/s with `STRATA_VK_FAST_SUM=1` |
 
 ## What differs on Intel
+
+Native subgroup sums change floating-point reduction order. Enable them with `STRATA_VK_FAST_SUM=1` on Intel. The default and `--llama-numerics` keep the original order.
 
 - No `shaderFloat64`: the kernels that use `double` have `_nofp64` variants (float-float RoPE angles, plain division for
   the quantizer reciprocals). `tools/gen_spirv.sh` builds both; the runtime picks them when the device has no FP64.

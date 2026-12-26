@@ -29,6 +29,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
+    ("attn_prefill_tile_dot", include_bytes!("spv/attn_prefill_tile_dot.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("attn_prefill_gather", include_bytes!("spv/attn_prefill_gather.spv")),
@@ -281,6 +282,17 @@ struct Inner {
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
     /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
     dp_tile: bool,
+    /// STRATA_VK_ATTN_DOTK=1 and this device can run it: prefill attention's QK^T goes through the hardware 4x8
+    /// int8 dot products over the K cache's own codes, reused losslessly, so only Q adds noise. One kernel,
+    /// `attn_prefill_tile_dot`: the K mode's algebra (q8/q4/q2/q5) is an early-return path off the KV_MODE
+    /// spec constant, pruned per pipeline. Needs the tiled path, head_dim 128 or 256 (checked per call) and a
+    /// non-turbo V cache. Numeric by design; default off.
+    attn_dotk: bool,
+    /// The int8-dot decision is journaled once per process, so a bench run shows whether the path engaged.
+    dotk_logged: std::sync::atomic::AtomicBool,
+    /// Measured prefill-attention pair rate (pairs/s) per attention shape, sizing the adaptive slice
+    /// budget; empty = nothing probed yet.
+    attn_rates: Mutex<Vec<(AttnShape, usize)>>,
     /// Int8 cooperative matrix K-dimension (`32` for NVIDIA `16x16x32`, `16` for AMD RDNA3/3.5 `16x16x16`, `0` = off).
     coop_i8: u32,
     /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
@@ -595,6 +607,26 @@ impl Vk {
                 .iter().any(|k| name_up.contains(k)));
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
+        // Int8-dot QK prefill attention (STRATA_VK_ATTN_DOTK): one family gate, one kernel
+        // (`attn_prefill_tile_dot`) whose K-mode algebra (q8/q4/q2/q5) is an early-return path off the KV_MODE
+        // spec constant. Q is quantized per query row to int8 and the K cache's own codes feed the hardware 4x8
+        // dots losslessly, so only Q adds noise. Opt-in, default off; needs the tiled path, an accelerated signed
+        // 4x8 dot, a K mode the kernel reads (1/2/3/7) and a non-turbo V cache (`ready` is the engine's
+        // non-turbo predicate). head_dim (128 or 256) is checked per call in attn_prefill_m; f16 and turbo K
+        // keep the f16 tile.
+        let v_ok = ready(kv_v_mode);
+        let dotk_env = std::env::var("STRATA_VK_ATTN_DOTK").ok().as_deref() == Some("1");
+        let i8_dot = idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0;
+        let dotk_k = matches!(kv_k_mode, 1 | 2 | 3 | 7);
+        let attn_dotk = dotk_env && dp_tile && i8_dot && v_ok && dotk_k;
+        if dotk_env {
+            let msg = if attn_dotk {
+                format!("vulkan: prefill attention int8-dot QK on (tiled path, K mode {kv_k_mode}, hardware 4x8 dot); head_dim 128/256 use it")
+            } else {
+                format!("vulkan: STRATA_VK_ATTN_DOTK=1 but int8-dot QK stays off here (dp_tile={dp_tile}, kv_k_mode={kv_k_mode} needs 1/2/3/7 for q8/q4/q2/q5, 4x8 dot accelerated={i8_dot}, non-turbo V={v_ok})")
+            };
+            crate::term::say(&msg);
+        }
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
@@ -693,7 +725,7 @@ impl Vk {
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
         let fuse_down = !intel;
-        let fast_sum = intel;
+        let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
         let gemv_wgs = if intel { 128 } else { 0 };
         let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
@@ -704,7 +736,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1363,6 +1395,53 @@ impl Vk {
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
     }
+}
+
+/// Adaptive prefill-attention slice sizing: on only for STRATA_VK_ATTN_ADAPTIVE=1, else the fixed budgets.
+fn adaptive_on(raw: Option<String>) -> bool { raw.as_deref() == Some("1") }
+
+/// The attention shape that changes the per-pair work of a prefill-attention dispatch: the kernel is
+/// chosen by head dim, the work scales with the head count, the GQA ratio changes the tile path's KV
+/// sharing, and a QSA mask can skip key blocks. The kernel path itself (coop / tile / dp) is fixed per device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AttnShape { hd: usize, nh: usize, nkv: usize, qsa: bool }
+
+impl AttnShape {
+    fn matches(&self, hd: usize, nh: usize, nkv: usize, qsa: bool) -> bool {
+        *self == Self { hd, nh, nkv, qsa }
+    }
+}
+
+/// The measured pair rate for one shape; 0 = not probed yet.
+fn shape_rate(rates: &[(AttnShape, usize)], hd: usize, nh: usize, nkv: usize, qsa: bool) -> usize {
+    rates.iter().find(|(s, _)| s.matches(hd, nh, nkv, qsa)).map(|(_, r)| *r).unwrap_or(0)
+}
+
+/// Record a measured rate, replacing any earlier one for the same shape.
+fn record_rate(rates: &mut Vec<(AttnShape, usize)>, shape: AttnShape, rate: usize) {
+    match rates.iter_mut().find(|(s, _)| *s == shape) { Some(e) => e.1 = rate, None => rates.push((shape, rate)) }
+}
+
+/// STRATA_VK_ATTN_TARGET_MS in milliseconds: the adaptive slice target is that much of the measured
+/// rate per dispatch. Unparseable or zero stays at 1 s, ~2x inside the driver's 2 s job timeout;
+/// the margin absorbs throttling and a rate probed earlier in the session.
+fn attn_target_ms(raw: Option<String>) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok()).filter(|&ms| ms > 0).unwrap_or(1000)
+}
+
+/// Slice budget (query-key pairs per dispatch): the manual STRATA_VK_ATTN_BUDGET override always wins
+/// (0 = slicing off), else target_ms milliseconds of the shape's measured rate, once probed, else the
+/// fixed default.
+fn attn_budget(over: Option<usize>, rate: usize, adaptive: bool, default: usize, target_ms: usize) -> usize {
+    if let Some(b) = over { return b; }
+    if adaptive && rate > 0 { return rate.saturating_mul(target_ms) / 1000; }
+    default
+}
+
+/// Probe size in queries: `default / 8` pairs at the current depth, never fewer than one query and
+/// never more than the chunk.
+fn probe_queries(default: usize, pos: usize, t: usize) -> usize {
+    ((default / 8) / pos.saturating_add(t).max(1)).clamp(1, t)
 }
 
 /// Vulkan's QSA gather threshold: `STRATA_VK_QSA_GATHER=N` must be set to a positive position (opt-in; unset, zero
@@ -2200,7 +2279,7 @@ impl Backend for Vk {
         let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", 256 => "attn_prefill_256",
             _ => anyhow::bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)") };
         if t == 0 { return Ok(()); }
-        // A chunk's prefill attention is t * (pos + t) query-key pairs, which can grow past amdgpu's 10 s job timeout
+        // A chunk's prefill attention is t * (pos + t) query-key pairs, which can grow past the driver's job timeout
         // at a long context. Cut it into query slices, each its own submit, so no one job runs that long. The budget
         // is query-key pairs per slice; STRATA_VK_ATTN_BUDGET overrides it (0 turns slicing off). 2^30 does not split
         // the reported chunk 4096 at position 131072, so the default is 2^28: about 0.45 s on the 3060, and about
@@ -2209,12 +2288,18 @@ impl Backend for Vk {
         // (attn_prefill_tile, Flash-Next, q8 KV), so 2^28 did not split chunk 4096 below position 61440 while one
         // job there already ran 2.5 s on the 3060 and past 10 s on RDNA2 (#42). Their default is 2^25, 0.44 s on
         // the 3060.
-        // ponytail: fixed budgets from one card; time the first slice and adapt if a slower device still resets.
+        // STRATA_VK_ATTN_ADAPTIVE=1 sizes the slices from the device's own measured rate: a probe
+        // dispatch (1/8 of the fixed default) times the card once per attention shape, and every slice
+        // is then STRATA_VK_ATTN_TARGET_MS (1 s by default) of that card's work — inside the
+        // driver's job timeout at any depth. A shape with no rate yet runs the probe before its first slice.
         let pos = self.step_pos(step)?;
         let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
-        let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
-        let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
-        let sliced = per_slice < t;
+        let over = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok());
+        let adaptive = adaptive_on(std::env::var("STRATA_VK_ATTN_ADAPTIVE").ok());
+        let target_ms = attn_target_ms(std::env::var("STRATA_VK_ATTN_TARGET_MS").ok());
+        let qsa = qm != 0;
+        let rate = if adaptive { shape_rate(&self.0.attn_rates.lock().unwrap(), hd, nh, nkv, qsa) } else { 0 };
+        let mut budget = attn_budget(over, rate, adaptive, default, target_ms);
         let coop_fits = self.0.coop
             && spv_smem::shared_bytes_split(name, &[], self.0.kv_k_mode, self.0.kv_v_mode)? <= self.0.smem_limit;
         let run = |q_off: usize, n: usize| -> anyhow::Result<()> {
@@ -2232,7 +2317,14 @@ impl Backend for Vk {
                     let hper = g.min(32);
                     let bq = 32 / hper;
                     let hgroups = g.div_ceil(hper);
-                    return self.run("attn_prefill_tile", &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                    // The int8-dot family runs this dispatch over the hardware 4x8 dots when the gate is on and
+                    // head_dim is 128 or 256; else the f16 tile.
+                    let dotk = self.0.attn_dotk && (hd == 128 || hd == 256);
+                    if self.0.attn_dotk && !self.0.dotk_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("vk attn int8-dot: {} (hd={hd}, K mode {})", if dotk { "int8-dot tile kernel active" } else { "f16 tile, head_dim not 128/256" }, self.0.kv_k_mode);
+                    }
+                    let tile = if dotk { "attn_prefill_tile_dot" } else { "attn_prefill_tile" };
+                    return self.run(tile, &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }
@@ -2240,8 +2332,35 @@ impl Backend for Vk {
             }
             self.run(name, &[], [n.div_ceil(64), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)])
         };
+        // The probe recomputes queries [0, n) into the same output; the slices below overwrite them with
+        // the same arithmetic, so the result stays bit-exact. The fence wait covers any backlog, so the
+        // measured rate can only be slow — smaller slices than optimal, never larger. It is sized for the
+        // kernel that will run — the coop default only when the coop kernel fits, else the tile/dp pace —
+        // and skipped under 2^20 pairs, where the clock measures launch overhead rather than the card:
+        // that call keeps the fixed default (work that small is never sliced by it), and the shape's
+        // next, bigger call probes.
+        if over.is_none() && adaptive && rate == 0 {
+            let probe_default = if coop_fits && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+            let n = probe_queries(probe_default, pos, t);
+            let pairs = (n as f64) * ((pos + n) as f64);
+            if pairs >= (1 << 20) as f64 {
+                let t0 = std::time::Instant::now();
+                run(0, n)?;
+                let mut st = self.0.st();
+                self.0.submit(&mut st, None, true)?;
+                drop(st);
+                let secs = t0.elapsed().as_secs_f64().max(1e-6);
+                let r = ((pairs / secs) as usize).max(1);
+                record_rate(&mut self.0.attn_rates.lock().unwrap(), AttnShape { hd, nh, nkv, qsa }, r);
+                eprintln!("vk attn adaptive: probe n={n} pos={pos} pairs={pairs:.3e} in {secs:.4}s -> {r} pairs/s (hd={hd} nh={nh} nkv={nkv} qsa={qsa})");
+                budget = attn_budget(over, r, adaptive, default, target_ms);
+            }
+        }
+        let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
+        let sliced = per_slice < t;
         for q_off in (0..t).step_by(per_slice) {
-            run(q_off, per_slice.min(t - q_off))?;
+            let n = per_slice.min(t - q_off);
+            run(q_off, n)?;
             if sliced {
                 let mut st = self.0.st();
                 self.0.submit(&mut st, None, false)?;
@@ -2865,6 +2984,57 @@ mod tests {
             let actual = &got[r * k..(r + 1) * k];
             assert_eq!(actual, expect, "row {r} mismatch");
         }
+    }
+
+    #[test]
+    fn attn_budget_prefers_the_manual_override_then_the_measured_rate() {
+        assert_eq!(attn_budget(Some(0), 1 << 30, true, 1 << 25, 750), 0);                // 0 = slicing off, wins
+        assert_eq!(attn_budget(Some(123), 1 << 30, true, 1 << 25, 750), 123);            // manual value wins
+        assert_eq!(attn_budget(None, 4_000_000, true, 1 << 25, 750), 3_000_000);         // 750 ms of the measured work
+        assert_eq!(attn_budget(None, 4_000_000, true, 1 << 25, 1500), 6_000_000);        // the target scales the budget
+        assert_eq!(attn_budget(None, 0, true, 1 << 25, 750), 1 << 25);                   // not probed yet
+        assert_eq!(attn_budget(None, 4_000_000, false, 1 << 25, 750), 1 << 25);          // adaptive off
+    }
+
+    #[test]
+    fn attn_target_ms_falls_back_to_the_default() {
+        assert_eq!(attn_target_ms(None), 1000);                      // the default
+        assert_eq!(attn_target_ms(Some("1500".into())), 1500);       // explicit target
+        assert_eq!(attn_target_ms(Some("0".into())), 1000);          // zero is not a target
+        assert_eq!(attn_target_ms(Some("x".into())), 1000);          // unparseable falls back
+    }
+
+    #[test]
+    fn adaptive_is_opt_in_and_only_the_exact_one_enables() {
+        assert!(!adaptive_on(None));                    // default off: the fixed budgets
+        assert!(adaptive_on(Some("1".into())));         // explicit opt-in
+        assert!(!adaptive_on(Some("0".into())));
+        assert!(!adaptive_on(Some("true".into())));     // anything else stays off
+    }
+
+    #[test]
+    fn measured_rates_are_keyed_per_attention_shape() {
+        let s = AttnShape { hd: 128, nh: 32, nkv: 8, qsa: false };
+        let mut rates = vec![];
+        assert_eq!(shape_rate(&rates, 128, 32, 8, false), 0);           // nothing probed yet
+        record_rate(&mut rates, s, 161_805_383);                        // the MI50 rate
+        assert_eq!(shape_rate(&rates, 128, 32, 8, false), 161_805_383);
+        assert_eq!(shape_rate(&rates, 256, 32, 8, false), 0);           // other head dim: probes itself
+        assert_eq!(shape_rate(&rates, 128, 64, 8, false), 0);           // other head count
+        assert_eq!(shape_rate(&rates, 128, 32, 4, false), 0);           // other GQA ratio
+        assert_eq!(shape_rate(&rates, 128, 32, 8, true), 0);            // QSA on: probes itself
+        record_rate(&mut rates, s, 160_000_000);                        // a re-probe replaces, never duplicates
+        assert_eq!(shape_rate(&rates, 128, 32, 8, false), 160_000_000);
+        assert_eq!(rates.len(), 1);
+    }
+
+    #[test]
+    fn probe_sizing_stays_small_at_any_depth() {
+        assert_eq!(probe_queries(1 << 25, 0, 2048), 2048);        // pos 0: the chunk itself (2^22 pairs)
+        assert_eq!(probe_queries(1 << 28, 0, 2048), 2048);        // the coop default clamps to the chunk too
+        assert_eq!(probe_queries(1 << 25, 262144, 2048), 15);     // 256K: 2^22 pairs over 264192 keys
+        assert_eq!(probe_queries(1 << 25, 1 << 30, 2048), 1);     // one query at any depth
+        assert_eq!(probe_queries(1 << 25, 0, 7), 7);              // a small chunk is the chunk
     }
 }
 

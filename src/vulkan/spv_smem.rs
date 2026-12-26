@@ -390,4 +390,17 @@ mod tests {
             assert!(bytes <= 49152, "attn_prefill_gather with G {g} needs {bytes} bytes (> 49152)");
         }
     }
+
+    /// The int8-dot tile kernel declares the union of the family's LDS -- sk8 (the q8/q2/q5 dot words; q4's 1024
+    /// packed words fit its first half), sc8, sm8 (q2's mins) and the f16 V tile -- 26.6 KB at every K mode,
+    /// under the 32 KB tiled-attention class the dp_tile gate selects on.
+    #[test]
+    fn attn_prefill_tile_dot_fits_32kb() {
+        for k in [1u32, 2, 3, 7] {
+            for v in [0u32, 1, 2, 3, 7, 4, 5, 6] {
+                let bytes = shared_bytes_split("attn_prefill_tile_dot", &[], k, v).unwrap();
+                assert!(bytes <= 32768, "attn_prefill_tile_dot with kv_k={k} kv_v={v} needs {bytes} bytes (> 32768)");
+            }
+        }
+    }
 }
