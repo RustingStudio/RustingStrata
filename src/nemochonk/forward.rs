@@ -186,6 +186,26 @@ pub(crate) fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == O
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 
+/// The prompt-chunk stages that fell back to the CPU, each said once (`cpu_fallback`).
+static FALLBACK: [std::sync::atomic::AtomicBool; 1] = [const { std::sync::atomic::AtomicBool::new(false) }; 1];
+const STAGES: [&str; 1] = ["routed experts"];
+const EXPERTS: usize = 0;
+
+/// A prompt chunk that should have run stage `i` of `STAGES` on the GPU runs it on the CPU: say so, once a stage. Only
+/// on Vulkan, the backend with the prompt-chunk kernels; on CUDA and HIP the CPU is the expected path for these stages.
+fn cpu_fallback(i: usize) {
+    let vulkan = crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan");
+    let first = !FALLBACK[i].swap(true, std::sync::atomic::Ordering::Relaxed);
+    if vulkan && first {
+        crate::say!("warning: nemochonk: the GPU could not take a prompt chunk's {}; it runs on the CPU", STAGES[i]);
+    }
+}
+
+/// The prompt-chunk stages that fell back to the CPU on Vulkan so far in this process (`cpu_fallback`).
+pub fn cpu_fallbacks() -> Vec<&'static str> {
+    STAGES.iter().zip(&FALLBACK).filter(|(_, f)| f.load(std::sync::atomic::Ordering::Relaxed)).map(|(s, _)| *s).collect()
+}
+
 fn hc(g: &Gguf, il: usize, what: &str) -> Result<Hc> {
     let v = |n: &str| vec_f32(g, &format!("blk.{il}.hc_{what}_{n}.weight"));
     Ok(Hc { read: v("read")?, write: v("write")?, mix: v("mix")? })
@@ -1099,7 +1119,8 @@ impl<'a> NemoModel<'a> {
     }
 
     /// The routed experts of a prompt chunk on the GPU: every expert in VRAM or streamed up (`staged`), in groups that
-    /// bound the temporary VRAM, each group one `relu2_chunk` call; a group the GPU cannot take runs on the CPU.
+    /// bound the temporary VRAM, each group one `relu2_chunk` call; a group the GPU cannot take runs on the CPU. Fast
+    /// mode runs all of them in one `relu2_stream` call.
     /// Returns the weighted sums of the experts' down rows per token, and the shared expert's down rows (`shared`
     /// when the device path already produced them, else computed from `sh_act`).
     #[allow(clippy::too_many_arguments)]
@@ -1151,6 +1172,9 @@ impl<'a> NemoModel<'a> {
         let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::deepseek::mat::dev::STAGED);
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
+        // Fast mode takes every expert in one call: `relu2_stream` moves the staged ones through its slots. The default
+        // runs groups that bound the temporary VRAM. A token's experts are summed by those groups in both.
+        let one_call = speed && nt > 1;
         let budget = 192usize << 20;
         // Match the AVX2 Q8_K dots. Keep the CPU activation and combine, including
         // the original order of small staged experts at the end of the sum.
@@ -1163,20 +1187,32 @@ impl<'a> NemoModel<'a> {
         let sums_gpu = || {
             let mut sums = vec![vec![0f32; nl]; nt];
             let exs = &gpu_exs;
-            let mut i = 0;
-            while i < exs.len() {
+            // The end of the group that starts at expert i.
+            let group_end = |i: usize| {
                 let (mut j, mut bytes) = (i, 0usize);
                 while j < exs.len() && (j == i || bytes + exs[j].2.data.len() + exs[j].3.data.len() <= budget) {
                     if exs[j].2.gpu == Some(crate::deepseek::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
                     j += 1;
                 }
+                j
+            };
+            let mut i = 0;
+            while i < exs.len() {
+                let j = if one_call { exs.len() } else { group_end(i) };
                 let g = &exs[i..j];
                 let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
                 let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
                 let t_r2 = std::time::Instant::now();
                 let got = if self.device_moe {
                     let pairs: Vec<Vec<_>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
-                    crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
+                    if one_call {
+                        let mut sums = Vec::with_capacity(exs.len());
+                        for s in 0.. {
+                            if sums.len() == exs.len() { break; }
+                            sums.resize(group_end(sums.len()), s);
+                        }
+                        crate::deepseek::mat::relu2_stream(&ups, &downs, &pairs, &sums, lat, k, RELU_CLAMP)
+                    } else { crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP) }
                 } else { None };
                 let iq_rows = || {
                     let dev = crate::deepseek::mat::dev::get()?;
@@ -1217,6 +1253,7 @@ impl<'a> NemoModel<'a> {
                         for (s, y) in sums.iter_mut().zip(y.chunks_exact(nl)) { for (a, b) in s.iter_mut().zip(y) { *a += b; } }
                     }
                     None => {
+                        if self.device_moe { cpu_fallback(EXPERTS); }
                         let outs: Vec<Vec<f32>> = g.par_iter().map(|x| {
                             let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
                             let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));

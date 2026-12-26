@@ -296,7 +296,9 @@ The default keeps the original routing and activation behavior and skips unsuppo
 CUDA attention stays on the host by default.
 
 Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. Both favor prompt experts used
-more than four times when filling the GPU cache. During decode, resident experts use grouped
+more than four times when filling the GPU cache. A prompt chunk's experts run in one call instead of
+192 MB groups: the ones not in VRAM stream through three 64 MB slots, with the
+same results. During decode, resident experts use grouped
 matrix-vector products when their addresses fit the kernel. CUDA also enables expert fusion and
 keeps the recurrent state on the GPU when its weights fit. `STRATA_NEMO_NOGDP=1` keeps that state on
 the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
