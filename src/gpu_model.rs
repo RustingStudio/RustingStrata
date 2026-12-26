@@ -942,6 +942,7 @@ pub struct GpuModel<'a> {
     /// Whether any `parked` state was saved to disk since the last successful write; `save_prompt_cache` skips a
     /// no-op rewrite when this is false.
     pub prompt_cache_dirty: bool,
+    adapter_identity: std::sync::OnceLock<Vec<u8>>,
     ctx: usize,
     pub pos: usize,
     pub cache: Option<ExpertCache>,
@@ -2111,7 +2112,7 @@ impl<'a> GpuModel<'a> {
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(),
-                      kv_kind: kv_kind(), prompt_cache_dirty: false })
+                      kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -3732,24 +3733,30 @@ impl<'a> GpuModel<'a> {
         b.extend_from_slice(&(self.ctx as u32).to_le_bytes());
         #[cfg(feature = "cvec")]
         if let Some(cv) = &self.cvec { b.extend_from_slice(&cv.digest.to_le_bytes()); }
-        // Adapter identity: scale, alpha, entry names, rank and dims (structural; content hash deferred).
-        b.extend_from_slice(&(self.m.loras.len() as u32).to_le_bytes());
-        for lora in &self.m.loras {
-            b.extend_from_slice(&lora.scale.to_le_bytes());
-            b.extend_from_slice(&lora.alpha.to_le_bytes());
-            b.extend_from_slice(&(lora.entries.len() as u32).to_le_bytes());
-            let mut names: Vec<&String> = lora.entries.keys().collect();
-            names.sort();
-            for name in names {
-                b.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                b.extend_from_slice(name.as_bytes());
-                let e = &lora.entries[name];
-                b.extend_from_slice(&(e.rank as u32).to_le_bytes());
-                b.extend_from_slice(&(e.in_dim as u32).to_le_bytes());
-                b.extend_from_slice(&(e.out_dim as u32).to_le_bytes());
-                b.extend_from_slice(&(e.n_expert as u32).to_le_bytes());
+        // A replacement adapter can have exactly the same shapes. Read its weights only on first cache use.
+        b.extend_from_slice(self.adapter_identity.get_or_init(|| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(self.m.loras.len() as u32).to_le_bytes());
+            for lora in &self.m.loras {
+                b.extend_from_slice(&lora.scale.to_le_bytes());
+                b.extend_from_slice(&lora.alpha.to_le_bytes());
+                b.extend_from_slice(&(lora.entries.len() as u32).to_le_bytes());
+                let mut names: Vec<&String> = lora.entries.keys().collect();
+                names.sort();
+                for name in names {
+                    b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    b.extend_from_slice(name.as_bytes());
+                    let e = &lora.entries[name];
+                    b.extend_from_slice(&(e.rank as u32).to_le_bytes());
+                    b.extend_from_slice(&(e.in_dim as u32).to_le_bytes());
+                    b.extend_from_slice(&(e.out_dim as u32).to_le_bytes());
+                    b.extend_from_slice(&(e.n_expert as u32).to_le_bytes());
+                    let bytes = e.a.iter().chain(&e.b).flatten().flat_map(|x| x.to_le_bytes());
+                    b.extend_from_slice(&crate::gguf::fnv1a64_iter(bytes).to_le_bytes());
+                }
             }
-        }
+            b
+        }));
 
         let mut p = Some(self);
         while let Some(q) = p {
