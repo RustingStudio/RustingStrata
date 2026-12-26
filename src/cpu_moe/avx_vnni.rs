@@ -218,7 +218,7 @@ pub fn select_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
 ///     `None` otherwise.
 pub fn select_span_dot(ty: GgmlType, dot: fn(&[u8], &[Q8K]) -> f32) -> Option<SpanDot> {
     if !is_vnni_dot(dot) {
-        return None;
+        return super::kquant_fma::vnni::select_span_dot(ty, dot);
     }
     let v = vnni_variant();
     match (ty, v) {
@@ -1475,7 +1475,7 @@ unsafe fn dot_q6k_n_dpwssd<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32;
 ///     The CPU must support AVX2 and AVX-VNNI.
 #[inline]
 #[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dpwssd_fused(mut acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
+pub(super) unsafe fn dpwssd_fused(mut acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
     unsafe {
         asm!(
             "{{vex}} vpdpwssd {acc}, {a}, {b}",

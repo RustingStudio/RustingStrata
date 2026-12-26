@@ -202,9 +202,13 @@ impl<'a> Model<'a> {
         let _ = (x, il, hc);
     }
 
+    pub(crate) fn kquant_policy(&self) -> cpu_moe::KQuantAccumPolicy {
+        cpu_moe::kquant_fma::default_policy()
+    }
+
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         let block = cpu_moe::affine_block_elems(t.ty).unwrap_or(256);
-        if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
+        if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot_with_policy(t.ty, self.kquant_policy()) } else { None }
     }
 
     fn mv(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {

@@ -32,6 +32,7 @@ pub fn avx_vnni_supported() -> bool {
     }
 }
 
+pub mod kquant_fma;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod mxfp4;
 mod kprefill;
@@ -39,6 +40,8 @@ mod kprefill;
 mod avx_vnni;
 pub(crate) mod partial_q8k;
 pub(crate) mod q8o;
+
+pub use kquant_fma::KQuantAccumPolicy;
 
 use crate::model::Model;
 use crate::ops;
@@ -1686,15 +1689,15 @@ mod avx2 {
     } }
     /// `(w · q8)` per 16 values times `lo` (first 16) and `hi` (last 16), for 32 weights in 0..=127.
     #[inline(always)]
-    unsafe fn udot32(w: __m256i, q8: __m256i, lo: i32, hi: i32) -> __m256i { unsafe { udot_scale(_mm256_maddubs_epi16(w, q8), lo, hi) } }
+    pub(super) unsafe fn udot32(w: __m256i, q8: __m256i, lo: i32, hi: i32) -> __m256i { unsafe { udot_scale(_mm256_maddubs_epi16(w, q8), lo, hi) } }
     /// `(w · q8)` times a uniform scale `s` across all 32 values.
     #[inline(always)]
-    unsafe fn udot32_1(w: __m256i, q8: __m256i, s: i32) -> __m256i { unsafe {
+    pub(super) unsafe fn udot32_1(w: __m256i, q8: __m256i, s: i32) -> __m256i { unsafe {
         _mm256_madd_epi16(_mm256_maddubs_epi16(w, q8), _mm256_set1_epi16(s as i16))
     } }
     /// Unpack the 8 (scale, min) pairs of a Q4_K / Q5_K block in 3 u32 loads (exact bits of `scale_min_k4`).
     #[inline(always)]
-    fn unpack_k4_sm(sc_bytes: &[u8]) -> (u64, u64) {
+    pub(super) fn unpack_k4_sm(sc_bytes: &[u8]) -> (u64, u64) {
         let u0 = u32::from_le_bytes(sc_bytes[0..4].try_into().unwrap());
         let u1 = u32::from_le_bytes(sc_bytes[4..8].try_into().unwrap());
         let u2 = u32::from_le_bytes(sc_bytes[8..12].try_into().unwrap());
@@ -1722,9 +1725,9 @@ mod avx2 {
         _mm256_set1_ps(d16(b) * d)
     } }
     #[inline(always)]
-    unsafe fn q8(y: &Q8K, i: usize) -> __m256i { unsafe { _mm256_loadu_si256(y.qs.as_ptr().add(i) as *const __m256i) } }
+    pub(super) unsafe fn q8(y: &Q8K, i: usize) -> __m256i { unsafe { _mm256_loadu_si256(y.qs.as_ptr().add(i) as *const __m256i) } }
     #[inline(always)]
-    unsafe fn ld(b: &[u8], i: usize) -> __m256i { unsafe { _mm256_loadu_si256(b[i..i + 32].as_ptr() as *const __m256i) } }
+    pub(super) unsafe fn ld(b: &[u8], i: usize) -> __m256i { unsafe { _mm256_loadu_si256(b[i..i + 32].as_ptr() as *const __m256i) } }
     /// Crumb `k` (bits 2k, 2k+1) of every byte.
     #[inline(always)]
     unsafe fn crumb(v: __m256i, k: usize) -> __m256i { unsafe {
@@ -1732,7 +1735,7 @@ mod avx2 {
     } }
     /// Compile-time immediate version of `crumb` (eliminates variable XMM shift).
     #[inline(always)]
-    unsafe fn crumb_c<const K: i32>(v: __m256i) -> __m256i { unsafe {
+    pub(super) unsafe fn crumb_c<const K: i32>(v: __m256i) -> __m256i { unsafe {
         let shifted = match K {
             0 => v,
             1 => _mm256_srli_epi16(v, 2),
@@ -4421,6 +4424,11 @@ fn prefer_shared_int() -> bool {
 ///     `Some(kernel)` when `ty` has an integer Q8_K dot; `None` otherwise.
 ///     The caller then falls back to f32 dequantization.
 pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
+    int_dot_with_policy(ty, kquant_fma::default_policy())
+}
+
+/// Like [`int_dot`], but selects the K-quant (`Q4_K`, `Q6_K`) accumulation policy explicitly.
+pub fn int_dot_with_policy(ty: GgmlType, policy: KQuantAccumPolicy) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
         if std::env::var_os("STRATA_SCALAR").is_none() {
@@ -4494,6 +4502,15 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
+        #[cfg(target_arch = "x86_64")]
+        if policy == KQuantAccumPolicy::SimdFma && kquant_fma::is_supported() && std::env::var_os("STRATA_AVX512").is_none() {
+            let vnni = kquant_fma::vnni::enabled();
+            match ty {
+                GgmlType::Q4K => return Some(if vnni { kquant_fma::vnni::dot_q4k } else { kquant_fma::dot_q4k }),
+                GgmlType::Q6K => return Some(if vnni { kquant_fma::vnni::dot_q6k } else { kquant_fma::dot_q6k }),
+                _ => {}
+            }
+        }
         // AVX-VNNI K-quants, only without AVX-512VL. `select_dot` returns a
         // variant-specialized entry so the per-row call does not re-read the
         // process OnceLock. AVX-512VL machines keep the existing AVX2 / VL path.
@@ -4504,6 +4521,7 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         }
         return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
     }
+    let _ = policy;
     // A build without AVX2 gets here with STRATA_SCALAR: the SSSE3 kernels have the bits of the scalar ones below.
     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
     match ty {
@@ -4537,6 +4555,11 @@ fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
 /// Returns:
 ///     `Some(kernel)` when a 4-activation kernel exists; `None` otherwise.
 pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
+    int_dot4_with_policy(ty, kquant_fma::default_policy())
+}
+
+/// Like [`int_dot4`], but selects the K-quant (`Q4_K`, `Q6_K`) accumulation policy explicitly.
+pub fn int_dot4_with_policy(ty: GgmlType, policy: KQuantAccumPolicy) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
         if std::env::var_os("STRATA_SCALAR").is_none() {
@@ -4582,6 +4605,15 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
                 GgmlType::IQ3XXS => return Some(avx2::z::dot4_iq3xxs), GgmlType::IQ3S => return Some(avx2::z::dot4_iq3s), _ => {}
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        if policy == KQuantAccumPolicy::SimdFma && kquant_fma::is_supported() && std::env::var_os("STRATA_AVX512").is_none() {
+            let vnni = kquant_fma::vnni::enabled();
+            match ty {
+                GgmlType::Q4K => return Some(if vl { kquant_fma::vl::dot4_q4k } else if vnni { kquant_fma::vnni::dotn_q4k::<4> } else { kquant_fma::dot4_q4k }),
+                GgmlType::Q6K => return Some(if vl { kquant_fma::vl::dot4_q6k } else if vnni { kquant_fma::vnni::dot4_q6k } else { kquant_fma::dot4_q6k }),
+                _ => {}
+            }
+        }
         // AVX-VNNI without AVX-512VL (Core 12th–14th gen, Core Ultra, Arrow Lake):
         // VEX `vpdpbusd` + `vpdpwssd`. AVX-512VL machines keep the EVEX path.
         if !vl && avx_vnni::has_avx_vnni() {
@@ -4592,6 +4624,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
         macro_rules! k { ($f:ident) => { Some(if vl { avx2::vl::$f } else { avx2::$f }) } }
         return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), GgmlType::Q2_0 => k!(dot4_q2_0), GgmlType::IQ4XS => k!(dot4_iq4xs), GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot4_ptq1r), _ => default_affine4::<true>(ty) };
     }
+    let _ = policy;
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
         return default_affine4::<true>(ty);
@@ -4710,6 +4743,18 @@ pub const Q8_X8_BLOCK: usize = 288;
 ///     kernel, `ty` is another type, `STRATA_SCALAR` is set, `STRATA_AVX512` is
 ///     set, or `STRATA_Q4K_X8=0`; the caller then takes its usual path.
 pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
+    rows_x8_with_policy(ty, w, rb, xq, sc, o, kquant_fma::default_policy())
+}
+
+/// Like [`rows_x8`], respecting `policy`. Returns `false` for `Q4_K` / `Q6_K`
+/// under [`KQuantAccumPolicy::SimdFma`] because the packed 8-row tiles use
+/// scalar-order per-superblock accumulation; callers then use `int_dot4` / `int_dot`.
+pub fn rows_x8_with_policy(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], policy: KQuantAccumPolicy) -> bool {
+    if policy == KQuantAccumPolicy::SimdFma && kquant_fma::supports_type(ty)
+        && int_dot_with_policy(ty, policy).is_some_and(|dot| kquant_fma::policy_for_dot(ty, dot) == policy)
+    {
+        return false;
+    }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
         return if avx2::has_avx512_vl() {
@@ -4806,7 +4851,7 @@ pub(crate) fn matmul_q8k(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> 
     if let Some(out) = kprefill::try_matmul_q8k(t, xq, dot) {
         return out;
     }
-    matmul_q8k_with_dot4(t, xq, dot, int_dot4(t.ty))
+    matmul_q8k_with_dot4(t, xq, dot, int_dot4_with_policy(t.ty, kquant_fma::policy_for_dot(t.ty, dot)))
 }
 
 fn matmul_q8k_with_dot4(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> f32, dot4: Option<AffineDot<4>>) -> Vec<Vec<f32>> {
@@ -4877,9 +4922,9 @@ fn matmul_q8k_with_dot4(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> f
 
 /// Rows `out.len()` of a batch of matrices: out[i] = mats[i / rows] row (i % rows) · x of that matrix, where
 /// matrix j uses xs[j * xs.len() / mats.len()] (one x for all, or one each), so a shared x is quantized once.
-fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
+fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32], policy: KQuantAccumPolicy) {
     let rows = out.len() / mats.len();
-    let (dot, fdot) = (int_dot(mats[0].ty), float_dot(mats[0].ty));
+    let (dot, fdot) = (int_dot_with_policy(mats[0].ty, policy), float_dot(mats[0].ty));
     let xq: Vec<Vec<Q8K>> = if dot.is_some() { xs.iter().map(|x| quantize_q8k(x)).collect() } else { vec![] };
     // Q2_0 experts benefit from fewer Rayon tasks on AVX2. Keep enough chunks to occupy the pool,
     // including when only one expert misses; other formats keep their existing granularity.
@@ -4919,15 +4964,15 @@ fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
 /// `batch_rows` for matrices that each read several inputs: matrix i takes inputs `xs[j]` for j in `mats[i].1`.
 /// Outputs are in row order, with the inputs in group order within each row. Reusing the weight row
 /// preserves the arithmetic of `batch_rows`.
-fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32]) {
+fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32], policy: KQuantAccumPolicy) {
     let ty = mats[0].0.ty;
-    let dot = int_dot(ty);
+    let dot = int_dot_with_policy(ty, policy);
     let xq: Vec<Vec<Q8K>> = if dot.is_some() {
         xs.par_iter().map(|x| quantize_q8k(x)).collect()
     } else {
         Vec::new()
     };
-    let dot4 = int_dot4(ty);
+    let dot4 = int_dot4_with_policy(ty, policy);
     let dot8 = int_dot8(ty);
     let fdot = float_dot(ty);
     let mut parts = Vec::with_capacity(mats.len());
@@ -4999,7 +5044,7 @@ pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32
     let hr = rot.map(|r| r.rotated(h));
     let h = hr.as_deref().unwrap_or(h);
     if gate.ty == up.ty {
-        batch_rows(&gu, &[h], &mut a);
+        batch_rows(&gu, &[h], &mut a, m.kquant_policy());
     } else {
         for (i, t) in gu.iter().enumerate() { matvec(t, h, &mut a[i * ff..(i + 1) * ff]); }
     }
@@ -5007,7 +5052,7 @@ pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32
     let racts: Option<Vec<Vec<f32>>> = rot.map(|r| acts.iter().map(|a| r.rotated(a)).collect());
     let ds: Vec<Tensor> = sel.iter().map(|&(e, _)| down.expert(e, n)).collect();
     let mut o = vec![0f32; k * c.n_embd];
-    batch_rows(&ds, &racts.as_ref().unwrap_or(&acts).iter().map(|v| v.as_slice()).collect::<Vec<_>>(), &mut o);
+    batch_rows(&ds, &racts.as_ref().unwrap_or(&acts).iter().map(|v| v.as_slice()).collect::<Vec<_>>(), &mut o, m.kquant_policy());
     for (j, &(e, _)) in sel.iter().enumerate() {
         m.lora_delta(&format!("blk.{il}.ffn_down_exps.weight"), &acts[j], &mut o[j * c.n_embd..(j + 1) * c.n_embd], Some(e));
     }
@@ -5140,8 +5185,8 @@ impl DecodeExpertScratch {
         let down_q8o = q8o_on && q8o::ggml_uses_q8o(&down);
         let gate_partial = partial_q8k::partial_q8k_eligible(gate.ty, ne) && q8o_on;
         let down_partial = partial_q8k::partial_q8k_eligible(down.ty, ff) && q8o_on;
-        let dg = if gate_partial { partial_q8k::partial_block_dot(gate.ty).unwrap() } else { int_dot(gate.ty).unwrap() };
-        let dd = if down_partial { partial_q8k::partial_block_dot(down.ty).unwrap() } else { int_dot(down.ty).unwrap() };
+        let dg = if gate_partial { partial_q8k::partial_block_dot(gate.ty).unwrap() } else { int_dot_with_policy(gate.ty, m.kquant_policy()).unwrap() };
+        let dd = if down_partial { partial_q8k::partial_block_dot(down.ty).unwrap() } else { int_dot_with_policy(down.ty, m.kquant_policy()).unwrap() };
         if gate_q8o {
             q8o::quantize_q8o_into(h, &mut self.input_q8o);
         } else {
@@ -5182,7 +5227,16 @@ impl DecodeExpertScratch {
             Some(&self.input_iq4xs)
         } else { None };
         #[cfg(target_feature = "avx2")]
-        let use_q4k_down = !down_q8o && !down_partial && down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
+        let q4k_down2: Option<fn(&[u8], &[u8], &[Q8K]) -> [f32; 2]> = if !down_q8o && !down_partial && down.ty == GgmlType::Q4K {
+            if uses_avx2_dot(dd, avx2::dot_q4k) {
+                Some(avx2::dot2_rows_q4k)
+            } else {
+                #[cfg(target_arch = "x86_64")]
+                { uses_avx2_dot(dd, kquant_fma::dot_q4k).then_some(kquant_fma::dot2_rows_q4k as fn(&[u8], &[u8], &[Q8K]) -> [f32; 2]) }
+                #[cfg(not(target_arch = "x86_64"))]
+                { None }
+            }
+        } else { None };
         // Span kernels are offered only when `int_dot` already returned a VNNI
         // entry point, so a forced AVX2 decode keeps the per-row loop.
         #[cfg(target_feature = "avx2")]
@@ -5285,12 +5339,12 @@ impl DecodeExpertScratch {
                         let lim = r_end - r_start;
                         let dst = unsafe { std::slice::from_raw_parts_mut(op.0.add(j * ne + r_start), lim) };
                         span(&de.data[r_start * rbd..r_end * rbd], rbd, x, de.scale, dst);
-                    } else if use_q4k_down {
+                    } else if let Some(d2r) = q4k_down2 {
                         let mut r = r_start;
                         while r + 2 <= r_end {
                             let off0 = r * rbd;
                             let off1 = off0 + rbd;
-                            let [v0, v1] = avx2::dot2_rows_q4k(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x);
+                            let [v0, v1] = d2r(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x);
                             unsafe {
                                 *op.0.add(j * ne + r) = v0 * de.scale;
                                 *op.0.add(j * ne + r + 1) = v1 * de.scale;
@@ -5549,7 +5603,7 @@ impl MultiExpertScratch {
         let (dg, dg4, dg8) = if gate_partial {
             (partial_q8k::partial_block_dot(gate.ty).unwrap(), partial_q8k::partial_block_dot4(gate.ty), None)
         } else {
-            (int_dot(gate.ty).unwrap(), int_dot4(gate.ty), int_dot8(gate.ty))
+            (int_dot_with_policy(gate.ty, m.kquant_policy()).unwrap(), int_dot4_with_policy(gate.ty, m.kquant_policy()), int_dot8(gate.ty))
         };
         let dgo = if gate_partial || gate_q8o { None } else { int_dot16_off(gate.ty).zip(int_dot8_off(gate.ty)) };
         if dgo.is_some() {
@@ -5569,7 +5623,7 @@ impl MultiExpertScratch {
         let (dd, dd4, dd8, dd16) = if down_partial {
             (partial_q8k::partial_block_dot(down.ty).unwrap(), partial_q8k::partial_block_dot4(down.ty), None, None)
         } else {
-            (int_dot(down.ty).unwrap(), int_dot4(down.ty), int_dot8(down.ty), int_dot16(down.ty))
+            (int_dot_with_policy(down.ty, m.kquant_policy()).unwrap(), int_dot4_with_policy(down.ty, m.kquant_policy()), int_dot8(down.ty), int_dot16(down.ty))
         };
 
         #[cfg(target_feature = "avx2")]
@@ -5584,9 +5638,39 @@ impl MultiExpertScratch {
             }
         }
         #[cfg(target_feature = "avx2")]
-        let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
-        // `gl == 1` groups reuse the decode span kernels. Wider groups stay on
-        // `int_dot4` / `int_dot8` so one weight decode serves several tokens.
+        let q4k_down = if down.ty == GgmlType::Q4K {
+            if uses_avx2_dot(dd, avx2::dot_q4k) {
+                Some((
+                    avx2::dot2_rows_q4k as fn(&[u8], &[u8], &[Q8K]) -> [f32; 2],
+                    avx2::dot2_q4k as fn(&[u8], [&[Q8K]; 2]) -> [f32; 2],
+                    avx2::dot3_q4k as fn(&[u8], [&[Q8K]; 3]) -> [f32; 3],
+                    avx2::dot4_q4k as fn(&[u8], [&[Q8K]; 4]) -> [f32; 4],
+                ))
+            } else {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if uses_avx2_dot(dd, kquant_fma::vnni::dot_q4k) {
+                        Some((
+                            kquant_fma::dot2_rows_q4k as fn(&[u8], &[u8], &[Q8K]) -> [f32; 2],
+                            kquant_fma::vnni::dotn_q4k::<2> as fn(&[u8], [&[Q8K]; 2]) -> [f32; 2],
+                            kquant_fma::vnni::dotn_q4k::<3> as fn(&[u8], [&[Q8K]; 3]) -> [f32; 3],
+                            kquant_fma::vnni::dotn_q4k::<4> as fn(&[u8], [&[Q8K]; 4]) -> [f32; 4],
+                        ))
+                    } else {
+                        uses_avx2_dot(dd, kquant_fma::dot_q4k).then_some((
+                            kquant_fma::dot2_rows_q4k as fn(&[u8], &[u8], &[Q8K]) -> [f32; 2],
+                            kquant_fma::dot2_q4k as fn(&[u8], [&[Q8K]; 2]) -> [f32; 2],
+                            kquant_fma::dot3_q4k as fn(&[u8], [&[Q8K]; 3]) -> [f32; 3],
+                            kquant_fma::dot4_q4k as fn(&[u8], [&[Q8K]; 4]) -> [f32; 4],
+                        ))
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                { None }
+            }
+        } else { None };
+        // Single-token groups reuse the decode spans. Batched groups decode
+        // each weight block once for several tokens when a matching kernel exists.
         #[cfg(target_feature = "avx2")]
         let vnni_gu_span = avx_vnni::select_span_dot(gate.ty, dg);
         #[cfg(target_feature = "avx2")]
@@ -5780,14 +5864,14 @@ impl MultiExpertScratch {
                     let act = unsafe { std::slice::from_raw_parts(aq.0.add(at * act_blocks), gl * act_blocks) };
 
                 #[cfg(target_feature = "avx2")]
-                if use_q4k_down && gl <= 4 {
+                if gl <= 4 && (gl != 1 || vnni_dn_span.is_none()) && let Some((d2r, d2, d3, d4)) = q4k_down {
                     if gl == 1 {
                         let x0 = &act[..act_blocks];
                         let mut r = r_start;
                         while r + 2 <= r_end {
                             let off0 = r * rbd;
                             let off1 = off0 + rbd;
-                            let [v0, v1] = avx2::dot2_rows_q4k(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x0);
+                            let [v0, v1] = d2r(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x0);
                             unsafe {
                                 *dp.0.add(ne * at + r) = v0 * de.scale;
                                 *dp.0.add(ne * at + r + 1) = v1 * de.scale;
@@ -5800,7 +5884,7 @@ impl MultiExpertScratch {
                     } else if gl == 2 {
                         let x2 = [&act[..act_blocks], &act[act_blocks..2 * act_blocks]];
                         for r in r_start..r_end {
-                            let v = avx2::dot2_q4k(&de.data[r * rbd..(r + 1) * rbd], x2);
+                            let v = d2(&de.data[r * rbd..(r + 1) * rbd], x2);
                             unsafe {
                                 let o = dp.0.add(ne * at + r * 2);
                                 *o = v[0] * de.scale;
@@ -5810,7 +5894,7 @@ impl MultiExpertScratch {
                     } else if gl == 3 {
                         let x3 = [&act[..act_blocks], &act[act_blocks..2 * act_blocks], &act[2 * act_blocks..3 * act_blocks]];
                         for r in r_start..r_end {
-                            let v = avx2::dot3_q4k(&de.data[r * rbd..(r + 1) * rbd], x3);
+                            let v = d3(&de.data[r * rbd..(r + 1) * rbd], x3);
                             unsafe {
                                 let o = dp.0.add(ne * at + r * 3);
                                 *o = v[0] * de.scale;
@@ -5826,7 +5910,7 @@ impl MultiExpertScratch {
                             &act[3 * act_blocks..4 * act_blocks],
                         ];
                         for r in r_start..r_end {
-                            let v = avx2::dot4_q4k(&de.data[r * rbd..(r + 1) * rbd], x4);
+                            let v = d4(&de.data[r * rbd..(r + 1) * rbd], x4);
                             unsafe {
                                 let o = dp.0.add(ne * at + r * 4);
                                 for j in 0..4 { *o.add(j) = v[j] * de.scale; }
@@ -5948,7 +6032,7 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
             at += g.len();
         }
         let mut tmp = vec![0f32; 2 * k * ff];
-        group_rows(&gu, hs, &mut tmp);
+        group_rows(&gu, hs, &mut tmp, m.kquant_policy());
         // tmp: per group, gate then up, ff rows each of the group's inputs.
         let acts: Vec<Vec<f32>> = loc.par_iter().map(|&(at, gl, j)| {
             let (g, u) = (&tmp[2 * ff * at..], &tmp[2 * ff * at + ff * gl..]);
@@ -5958,7 +6042,7 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
         let ds: Vec<(Tensor, &[usize])> = groups.iter().map(|g| (down.expert(pairs[g[0]].1, n), *g)).collect();
         let ne = c.n_embd;
         let mut tmp = vec![0f32; k * ne];
-        group_rows(&ds, racts.as_ref().unwrap_or(&acts), &mut tmp);
+        group_rows(&ds, racts.as_ref().unwrap_or(&acts), &mut tmp, m.kquant_policy());
         let mut o = vec![0f32; k * ne];
         o.par_chunks_mut(ne).zip(&loc).for_each(|(o, &(at, gl, j))| {
             for (r, v) in o.iter_mut().enumerate() { *v = tmp[ne * at + r * gl + j]; }
@@ -5971,7 +6055,7 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
     let xs: Vec<&[f32]> = pairs.iter().map(|&(t, ..)| hs[t].as_slice()).collect();
     let mut a = vec![0f32; 2 * k * ff];
     if gate.ty == up.ty {
-        batch_rows(&gu, &xs, &mut a);
+        batch_rows(&gu, &xs, &mut a, m.kquant_policy());
     } else {
         for (i, t) in gu.iter().enumerate() { matvec(t, xs[i / 2], &mut a[i * ff..(i + 1) * ff]); }
     }
@@ -5979,7 +6063,7 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
     let racts: Option<Vec<Vec<f32>>> = rot.map(|r| acts.iter().map(|a| r.rotated(a)).collect());
     let ds: Vec<Tensor> = pairs.iter().map(|&(_, e, _)| down.expert(e, n)).collect();
     let mut o = vec![0f32; k * c.n_embd];
-    batch_rows(&ds, &racts.as_ref().unwrap_or(&acts).iter().map(|v| v.as_slice()).collect::<Vec<_>>(), &mut o);
+    batch_rows(&ds, &racts.as_ref().unwrap_or(&acts).iter().map(|v| v.as_slice()).collect::<Vec<_>>(), &mut o, m.kquant_policy());
     for (j, (oj, &(_, e, _))) in o.chunks_exact_mut(c.n_embd).zip(pairs).enumerate() {
         m.lora_delta(&format!("blk.{il}.ffn_down_exps.weight"), &acts[j], oj, Some(e));
     }
@@ -6229,7 +6313,7 @@ mod tests {
             }).collect();
             let mats: Vec<(Tensor, &[usize])> = data.iter().zip(groups).map(|(d, g)| (Tensor { ty, cols, rows, data: d, scale: 0.5 }, g)).collect();
             let mut got = vec![0f32; rows * groups.iter().map(|g| g.len()).sum::<usize>()];
-            group_rows(&mats, &xs, &mut got);
+            group_rows(&mats, &xs, &mut got, kquant_fma::default_policy());
             let (dot, mut at) = (int_dot(ty), 0);
             let mut row = vec![0.0; cols];
             for (t, g) in &mats {
@@ -6272,7 +6356,7 @@ mod tests {
             let mats: Vec<Tensor> = data.iter().map(|d| Tensor { ty, cols, rows, data: d, scale: 1.0 }).collect();
             let xs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
             let mut got = vec![0.0; rows * count];
-            pool.install(|| batch_rows(&mats, &xs, &mut got));
+            pool.install(|| batch_rows(&mats, &xs, &mut got, kquant_fma::default_policy()));
             for (i, t) in mats.iter().enumerate() {
                 let xq = quantize_q8k(xs[i]);
                 let dot = int_dot(ty);
@@ -7019,14 +7103,14 @@ mod tests {
     #[cfg(target_feature = "avx2")]
     #[test]
     fn avx_vnni_dispatch_and_kquant_agreement() {
-        let q4 = int_dot(GgmlType::Q4K).unwrap();
-        let q5 = int_dot(GgmlType::Q5K).unwrap();
-        let q6 = int_dot(GgmlType::Q6K).unwrap();
+        let q4 = int_dot_with_policy(GgmlType::Q4K, KQuantAccumPolicy::ScalarOrder).unwrap();
+        let q5 = int_dot_with_policy(GgmlType::Q5K, KQuantAccumPolicy::ScalarOrder).unwrap();
+        let q6 = int_dot_with_policy(GgmlType::Q6K, KQuantAccumPolicy::ScalarOrder).unwrap();
         if avx_vnni::has_avx_vnni() && !avx2::has_avx512_vl() {
             assert!(std::ptr::fn_addr_eq(q4, avx_vnni::select_dot(GgmlType::Q4K).unwrap()));
             assert!(std::ptr::fn_addr_eq(q5, avx_vnni::select_dot(GgmlType::Q5K).unwrap()));
             assert!(std::ptr::fn_addr_eq(q6, avx_vnni::select_dot(GgmlType::Q6K).unwrap()));
-            assert!(int_dot4(GgmlType::Q4K).is_some_and(|f| std::ptr::fn_addr_eq(f, avx_vnni::select_dot4(GgmlType::Q4K).unwrap())));
+            assert!(int_dot4_with_policy(GgmlType::Q4K, KQuantAccumPolicy::ScalarOrder).is_some_and(|f| std::ptr::fn_addr_eq(f, avx_vnni::select_dot4(GgmlType::Q4K).unwrap())));
             assert!(avx_vnni::select_span_dot(GgmlType::Q4K, q4).is_some());
             assert!(avx_vnni::select_span_dot(GgmlType::Q5K, q5).is_some());
             assert!(avx_vnni::select_span_dot(GgmlType::Q6K, q6).is_some());
