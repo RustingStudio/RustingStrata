@@ -1123,7 +1123,7 @@ fn elementwise_ops_match_cpu() {
         report("add", &got, &want);
         // kv_store rounds to f16 to nearest even, through subnormals, ties, overflow and infinities.
         let k = [0.0, -0.0, 1e-8, -3e-8, 5.96e-8, 6.1e-5, 6.0e-5, 1.0 + 1.0 / 2048.0, 1.0 + 3.0 / 2048.0, 65504.0, 65519.0,
-                 65520.0, 1e9, f32::INFINITY, f32::NEG_INFINITY, -2.5e-3, 3.14159, -1234.5678, 0.1, 7e-6, 1e-40, -1.0, 2.0, 0.5,
+                 65520.0, 1e9, f32::INFINITY, f32::NEG_INFINITY, -2.5e-3, std::f32::consts::PI, -1234.5678, 0.1, 7e-6, 1e-40, -1.0, 2.0, 0.5,
                  1.0 / 3.0, 100.0, 1000.0, 4096.5, 8191.0, 1e-4, -6.5e-5, 12.375];
         let (dk, dv) = (gpu.zeros::<u16>(64).unwrap(), gpu.zeros::<u16>(64).unwrap());
         gpu.kv_store(up(gpu, &k).addr(), up(gpu, &k).addr(), dk.addr(), dv.addr(), 32, 1, up(gpu, &[1i32]).addr(), 32).unwrap();

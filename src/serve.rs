@@ -1167,6 +1167,10 @@ pub struct Stats {
     pub drafts: Option<(u64, u64)>,
     /// Label for `drafts` (used for the unload summary of `Runner::Own` models).
     pub draft_kind: Option<&'static str>,
+    /// The prompt store's summary (counts, bytes, tier and lifetime counters; no ids or prompt text), published by
+    /// the model thread at the request hooks and answered by `GET /v1/cache`. `None` before a model loads, for
+    /// `Runner::Own` models, and after unload.
+    pub cache: Option<crate::prompt_cache::CacheSummary>,
     /// Replies being generated, and their tokens so far.
     pub busy: usize,
     pub live_tokens: usize,
@@ -1405,6 +1409,7 @@ impl Default for Stats {
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
+            cache: None,
         }
     }
 }

@@ -26,6 +26,7 @@ pub mod cuda;
 pub mod vulkan;
 pub mod hip;
 pub mod gpu_model;
+pub mod prompt_cache;
 pub mod cpu_moe;
 pub mod expert_cache;
 pub mod cpu_worker;
