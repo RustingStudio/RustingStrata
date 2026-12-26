@@ -3782,7 +3782,7 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// The states in a file of `write_states`; refused when this model's layout (or `--kv`) differs.
+    /// The states in a file of `write_states`; refused when this model's layout (or `--kv`, or a draft head) differs.
     fn read_states(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
         self.read_states_from(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
     }
@@ -3803,7 +3803,7 @@ impl<'a> GpuModel<'a> {
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
-        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model, --kv, or --control-vector changed)");
+        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model, --kv, --control-vector or drafts on/off changed)");
         r.read_exact(&mut u4)?;
         let n_entries = u32::from_le_bytes(u4) as usize;
         let n_parts_expected = self.parts().count();

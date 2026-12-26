@@ -835,7 +835,8 @@ fn reply_kept_for_next_turn() {
 }
 
 /// `--prompt-cache FILE` (issue #98): the conversations one model cached come back in a new model that reads the
-/// file, the parked one and the last one, with the logits of a run without the file.
+/// file, the parked one and the last one, with the logits of a run without the file. With a draft head loaded, its own
+/// cache comes back too: the drafted reply is the plain greedy one, with the drafts a fresh prefill gets.
 #[test]
 fn prompt_cache_file_survives_a_reload() {
     let _gpu = common::gpu_lock();
@@ -850,34 +851,58 @@ fn prompt_cache_file_survives_a_reload() {
     let tail = enc("<|im_start|>assistant\n");
     let (qa, qb, qa2) = ([&a[..], &tail].concat(), [&b[..], &tail].concat(), [&a[..], &a2, &tail].concat());
     let file = |bk: &str| std::env::temp_dir().join(format!("strata-prompt-cache-{}-{bk}.bin", std::process::id()));
-    let load = |gpu, bk: &str| {
-        let mut gm = GpuModel::load(&m, gpu, 512, 128, 512 << 20, 0).unwrap();
+    let load = |gpu, bk: &str, k: usize| {
+        let mut gm = GpuModel::load(&m, gpu, 512, 128, 512 << 20, k).unwrap();
         (gm.adapt_every, gm.cache_ram) = (0, 1 << 30);
         gm.load_prompt_cache(&file(bk)).unwrap();
         gm
     };
-    // The first model: conversation A, then a side request B that parks A. Both are in the file then.
-    for (bk, gpu) in common::backends() {
-        let _ = std::fs::remove_file(file(bk));
-        let mut gm = load(gpu, bk);
-        gm.prefill_cached(&qa, 0, a.len()).unwrap();
-        gm.prefill_cached(&qb, 0, b.len()).unwrap();
-        assert!(file(bk).exists(), "{bk}: no prompt cache file");
-    }
-    // A new model takes both back from the file.
-    for (bk, gpu) in common::backends() {
-        let mut gm = load(gpu, bk);
-        let (got_a, ra) = gm.prefill_cached(&qa2, 0, a.len() + a2.len()).unwrap();
-        let (got_b, rb) = gm.prefill_cached(&qb, 0, b.len()).unwrap();
-        let _ = std::fs::remove_file(file(bk));
-        assert_eq!((ra, rb), (a.len(), b.len()), "{bk}: tokens reused from the file");
-        (gm.prompt_cache_path, gm.cache_ram) = (None, 0);
-        let mut fresh = |parts: &[&[u32]]| {
-            gm.reset().unwrap();
-            parts.iter().map(|p| gm.prefill(p).unwrap()).last().unwrap()
-        };
-        assert_eq!(got_a, fresh(&[&a, &a2, &tail]), "{bk}: conversation A from the file");
-        assert_eq!(got_b, fresh(&[&b, &tail]), "{bk}: conversation B from the file");
+    // 32 greedy tokens after `logits`, drafted or plain, and the drafts made and accepted.
+    let reply = |gm: &mut GpuModel, logits: &[f32], drafted: bool| {
+        let (mut t, mut row, mut out) = (ops::argmax(logits) as u32, 0, vec![]);
+        gm.drafts = (0, 0);
+        while out.len() < 32 {
+            if drafted {
+                let (toks, next, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
+                (t, row) = (next, r);
+                out.extend(toks);
+            } else {
+                out.push(t);
+                t = ops::argmax(&gm.step(t).unwrap()) as u32;
+            }
+        }
+        out.truncate(32);
+        (out, gm.drafts)
+    };
+    for k in 0..=m.cfg.n_nextn.min(1) {
+        // The first model: conversation A, then a side request B that parks A. Both are in the file then.
+        for (bk, gpu) in common::backends() {
+            let _ = std::fs::remove_file(file(bk));
+            let mut gm = load(gpu, bk, k);
+            gm.prefill_cached(&qa, 0, a.len()).unwrap();
+            gm.prefill_cached(&qb, 0, b.len()).unwrap();
+            assert!(file(bk).exists(), "{bk}: no prompt cache file");
+        }
+        // A new model takes both back from the file.
+        for (bk, gpu) in common::backends() {
+            let mut gm = load(gpu, bk, k);
+            let (got_a, ra) = gm.prefill_cached(&qa2, 0, a.len() + a2.len()).unwrap();
+            let reply_a = reply(&mut gm, &got_a, k > 0);
+            let (got_b, rb) = gm.prefill_cached(&qb, 0, b.len()).unwrap();
+            let _ = std::fs::remove_file(file(bk));
+            assert_eq!((ra, rb), (a.len(), b.len()), "{bk} k {k}: tokens reused from the file");
+            (gm.prompt_cache_path, gm.cache_ram) = (None, 0);
+            let fresh = |gm: &mut GpuModel, parts: &[&[u32]]| {
+                gm.reset().unwrap();
+                parts.iter().map(|p| gm.prefill(p).unwrap()).last().unwrap()
+            };
+            assert_eq!(got_a, fresh(&mut gm, &[&a, &a2, &tail]), "{bk} k {k}: conversation A from the file");
+            eprintln!("{bk} k {k}: drafts accepted after the file {}/{}", reply_a.1.1, reply_a.1.0);
+            assert_eq!(reply_a, reply(&mut gm, &got_a, k > 0), "{bk} k {k}: the reply to A from the file");
+            fresh(&mut gm, &[&a, &a2, &tail]);
+            assert_eq!(reply_a.0, reply(&mut gm, &got_a, false).0, "{bk} k {k}: the plain greedy reply");
+            assert_eq!(got_b, fresh(&mut gm, &[&b, &tail]), "{bk} k {k}: conversation B from the file");
+        }
     }
 }
 

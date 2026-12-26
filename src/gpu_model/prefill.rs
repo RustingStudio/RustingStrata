@@ -2501,6 +2501,12 @@ mod tests {
             gm_b.sync_saved_to_prompt_cache().unwrap();
             assert_eq!(std::fs::read(&shared).unwrap(), saved_a, "rejected cache file must remain intact");
         }
+        // 4. Nor by Model A without drafts: its states hold no rows of the draft head. The error says what changed.
+        {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 0).unwrap();
+            let e = gm_a.load_prompt_cache(&shared).unwrap_err().to_string();
+            assert!(e.contains("drafts on/off"), "{e}");
+        }
         // Model A can still reload its intact cache after Model B refused it.
         {
             let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
