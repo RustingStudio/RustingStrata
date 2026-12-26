@@ -155,7 +155,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
 /// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>);
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -1593,7 +1593,13 @@ impl Vk {
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(q8.0.addr())); }
         let need = n_x * (cols + cols / 8 + cols / 4);
-        if q8.0.len() < need { q8.0 = self.alloc(need)?; }  // dropping the old buffer waits for work that uses it
+        if q8.0.len() < need {
+            if self.0.margin.load(std::sync::atomic::Ordering::Relaxed) > 0 && q8.0.len() >= 1 << 20 {
+                q8.0 = Buf::new(0, 0, ());
+                q8.1 = None;
+            }
+            q8.0 = self.alloc(need)?;
+        }  // dropping the old buffer waits for work that uses it
         let xq = q8.0.addr();
         self.run("quant_q8", &[self.0.llama], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
         q8.1 = key;
@@ -1658,13 +1664,22 @@ impl Vk {
             let s2 = nd > 32;
             let g = [rows.div_ceil(64), nd.div_ceil(if s2 { 64 } else { 32 }), 1];
             let ks = (SPLIT_WG / (g[0] * g[1])).clamp(1, 8).min(nk as usize / 4).max(1);
-            let (sk, scr) = if ks > 1 { (ks, self.5.get_or_init(|| self.alloc(SPLIT_SCR).expect("split-K scratch")).addr()) } else { (1, y) };
-            let (ys, a) = if ks > 1 { (rows, 0) } else { (y_stride, act) };
+            let (sk, scr) = if ks > 1 {
+                let mut split = self.5.lock().unwrap();
+                if split.is_none() {
+                    if let Ok(b) = self.alloc(SPLIT_SCR) { *split = Some(b); }
+                }
+                match split.as_ref() {
+                    Some(b) => (ks, b.addr()),
+                    None => (1, y),
+                }
+            } else { (1, y) };
+            let (ys, a) = if sk > 1 { (rows, 0) } else { (y_stride, act) };
             let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &scr, &(nd as u32), &(ys as u32), tail[0], tail[1], &a, tail[3]];
             self.run(match (s2, self.0.coop_i8 == 32) { (false, true) => "gemmi_s", (false, false) => "gemmi_s_16", (true, true) => "gemmi_s2", (true, false) => "gemmi_s2_16" }, &spec, [g[0], g[1], sk], &args)?;
-            if ks > 1 {
+            if sk > 1 {
                 self.run("gemm_red", &[], [(rows * nd).div_ceil(256), 1, 1],
-                    &[&scr, &y, &(rows as u32), &(nd as u32), &(y_stride as u32), &(ks as u32), &act])?;
+                    &[&scr, &y, &(rows as u32), &(nd as u32), &(y_stride as u32), &(sk as u32), &act])?;
             }
             return Ok(());
         }
@@ -1819,6 +1834,16 @@ impl Backend for Vk {
     }
 
     fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
+
+    fn reserve_q8(&self, bytes: usize) -> anyhow::Result<bool> {
+        if bytes <= (1 << 20) || (self.0.coop_i8 == 0 && !self.0.dp4) { return Ok(false); }
+        let mut q8 = self.3.lock().unwrap();
+        if q8.0.len() < bytes {
+            q8.0 = self.alloc(bytes)?;
+            q8.1 = None;
+        }
+        Ok(true)
+    }
 
     /// `STRATA_KV_HOST` on Vulkan: the K/V cache in host-visible memory (GTT on a discrete AMD card), which the
     /// GPU kernels read over PCIe, so the VRAM it would take is free for experts. There is no CPU decode attention
