@@ -1,5 +1,7 @@
 //! Kernel tests, run on every backend that opens (`common::backends`).
 mod common;
+#[path = "common/llama_attn.rs"]
+mod reference;
 use common::{down, up};
 use rusting_strata::backend::{Backend, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, SAME_X};
 use rusting_strata::{gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
@@ -4184,14 +4186,20 @@ fn gemma_swa_decode_compact_matches_full_cache() {
             let k16: Vec<f32> = if gpu.kv_words(nk * nkv * hd, hd) == nk * nkv * hd { kf.iter().map(|&v| f16r(v)).collect() } else { kf.clone() };
             let v16: Vec<f32> = if gpu.kv_words_v(nk * nkv * hd, hd) == nk * nkv * hd { vf.iter().map(|&v| f16r(v)).collect() } else { vf.clone() };
             let first = (pos + 1).saturating_sub(win);
-            let want: Vec<f32> = (0..nh).flat_map(|h| {
-                let g = h / (nh / nkv);
-                let s: Vec<f32> = (first..=pos).map(|p| (0..hd).map(|d| q[h * hd + d] * k16[(p * nkv + g) * hd + d]).sum::<f32>() * scale).collect();
-                let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let e: Vec<f32> = s.iter().map(|v| (v - mx).exp()).collect();
-                let l: f32 = e.iter().sum();
-                (0..hd).map(|d| (first..=pos).enumerate().map(|(j, p)| e[j] * v16[(p * nkv + g) * hd + d]).sum::<f32>() / l).collect::<Vec<f32>>()
-            }).collect();
+            let want: Vec<f32> = if rusting_strata::cuda::llama_numerics() {
+                // Decode rounds the query and partial sums to f16 in this mode.
+                let window = |x: &[f32]| x[first * nkv * hd..].iter().map(|&v| half::f16::from_f32(v).to_bits()).collect::<Vec<_>>();
+                reference::llama_attn(&q, &window(&kf), &window(&vf), None, nk - first, nh, nkv, hd, scale)
+            } else {
+                (0..nh).flat_map(|h| {
+                    let g = h / (nh / nkv);
+                    let s: Vec<f32> = (first..=pos).map(|p| (0..hd).map(|d| q[h * hd + d] * k16[(p * nkv + g) * hd + d]).sum::<f32>() * scale).collect();
+                    let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let e: Vec<f32> = s.iter().map(|v| (v - mx).exp()).collect();
+                    let l: f32 = e.iter().sum();
+                    (0..hd).map(|d| (first..=pos).enumerate().map(|(j, p)| e[j] * v16[(p * nkv + g) * hd + d]).sum::<f32>() / l).collect::<Vec<f32>>()
+                }).collect()
+            };
             // Full cache, absolute step.
             let (dk, dv) = (gpu.zeros::<u16>(gpu.kv_words(nk * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(nk * nkv * hd, hd)).unwrap());
             let store_step = up(gpu, &[0i32]);
