@@ -1271,7 +1271,7 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
 }
@@ -2258,6 +2258,26 @@ impl Backend for Gpu {
 
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
         launch!(self, "moe_combine_seq", Self::grid(n * t), x, ye, wts, inv, k as i32, sh, sg, n as i32, t as i32);
+        Ok(())
+    }
+
+    /// Attention over per-query key lists (`attn_sel_hip` of kernels.cu: `attn_sel` for a 64 KB shared memory): NemoChonk's one K/V head over f16 rows.
+    fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
+        let per = nh / nkv.max(1);
+        anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
+        if nt == 0 { return Ok(()); }
+        launch!(self, "attn_sel_hip", cfg((nt as u32, nkv as u32), (per * 32) as u32, ((32 * (hd + 1) + per * 32 + 32) * 4) as u32),
+            q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale);
+        Ok(())
+    }
+
+    /// NemoChonk's key selection: `idx_score` (without `scale`, a positive factor that keeps the order), then
+    /// `idx_select` of kernels.cu, one block of 1024 threads a query, which turns the scores in `scratch` into sortable
+    /// keys as CUDA's `nemo_scores` writes them.
+    fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!((1..=65535).contains(&nt) && nt <= nk && nk <= i32::MAX as usize && nt * nk < 1 << 32 && scale > 0.0, "nemo_select: {nt} queries over {nk} keys, scale {scale}");
+        self.idx_score(q, w, k, scratch, nt, nk, 4, 128)?;
+        launch!(self, "idx_select", cfg((nt as u32, 1), 1024, 0), scratch, ids, (nk - nt) as u32, nk as u32, 2048u32);
         Ok(())
     }
 
