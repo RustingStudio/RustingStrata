@@ -1,0 +1,10 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 w; I32 ids; F32 table; uint k; } p;
+
+// w[j] *= table[ids[j]] for j < k.
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    if (j < p.k) p.w.v[j] *= p.table.v[p.ids.v[j]];
+}
