@@ -580,6 +580,15 @@ pub trait Backend: Send {
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(g) * u.
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
+    /// w[j] *= table[ids[j]] for j < k (Gemma 4: the per-expert down scale folded into the routing weights).
+    fn gather_mul(&self, _w: u64, _ids: u64, _table: u64, _k: usize) -> anyhow::Result<()> { anyhow::bail!("{}: gather_mul not implemented", self.name()) }
+    /// y[i] = sum over j < k of w[j] * ye[j * n + i], for i < n (overwrites y).
+    fn wsum(&self, _y: u64, _ye: u64, _w: u64, _k: usize, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: wsum not implemented", self.name()) }
+    /// x[i] = (x[i] + y[i]) * s for i < n.
+    fn add_scale(&self, _x: u64, _y: u64, _n: usize, _s: f32) -> anyhow::Result<()> { anyhow::bail!("{}: add_scale not implemented", self.name()) }
+    /// For `rows` rows of `n`: g[r * gs + i] = gelu_tanh(g[r * gs + i]) * u[r * us + i] (Gemma 4's gated FFN; a fused
+    /// gate/up row of 2n floats is `g` = y, `u` = y + n, both strides 2n).
+    fn geglu(&self, _g: u64, _gs: usize, _u: u64, _us: usize, _n: usize, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: geglu not implemented", self.name()) }
     /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
     /// NemoChonk recurrent layer, one token, after the conv: `mixed` (q, then r updates of k, then r of v), the raw
     /// `al` (h), `be` (r * h) and `gt` (h * dv) projections; updates the state `s` (h * dv rows of dk) and writes the

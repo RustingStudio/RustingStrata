@@ -94,6 +94,53 @@ impl Mailbox {
     }
 }
 
+/// What a worker computes, on its thread: the weighted sum of a layer's missed experts. `new` runs Qwen's experts
+/// (`cpu_moe`), `with` those of a model `cpu_moe` does not know (Gemma 4).
+pub trait HostExperts {
+    /// (address, bytes) of the matrices of `experts` of layer `il`, in the order they are read: read ahead when the
+    /// model does not fit in RAM.
+    fn ranges(&self, il: usize, experts: &[usize]) -> Vec<(usize, usize)>;
+    /// Sum over `sel` (expert, routed weight) of weight times the expert's output on `h`.
+    fn one(&mut self, il: usize, h: &[f32], sel: &[(usize, f32)]) -> &[f32];
+    /// `one` for each token of a request at once (flat, a row of `n` each), reading each expert's weights once for
+    /// all of them; None: the worker runs `one` per token.
+    fn many(&mut self, _il: usize, _hs: &[Vec<f32>], _sels: &[Vec<(usize, f32)>]) -> Option<&[f32]> { None }
+}
+
+/// Qwen's experts through `cpu_moe`. `'static`: the worker is joined before the model drops (see `CpuWorker::new`).
+struct ModelExperts {
+    m: &'static Model<'static>,
+    fused: Vec<bool>,
+    one: crate::cpu_moe::DecodeExpertScratch,
+    multi: crate::cpu_moe::MultiExpertScratch,
+    owned: Vec<f32>,
+}
+
+impl HostExperts for ModelExperts {
+    fn ranges(&self, il: usize, experts: &[usize]) -> Vec<(usize, usize)> {
+        let m = self.m;
+        // Gate and up first: they are read first.
+        ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+            .filter_map(|s| m.w.layer(il, s).ok())
+            .flat_map(|t| experts.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn one(&mut self, il: usize, h: &[f32], sel: &[(usize, f32)]) -> &[f32] {
+        if self.fused[il] { return self.one.run(self.m, il, h, sel); }
+        self.owned = crate::cpu_moe::experts(self.m, il, h, sel);
+        &self.owned
+    }
+
+    fn many(&mut self, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, f32)>]) -> Option<&[f32]> {
+        let ModelExperts { m, fused, multi, owned, .. } = self;
+        if fused[il] && let Some(ys) = multi.run(m, il, hs, sels) { return Some(ys); }
+        owned.clear();
+        for y in crate::cpu_moe::experts_multi(m, il, hs, sels) { owned.extend(y); }
+        Some(owned)
+    }
+}
+
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
@@ -118,8 +165,28 @@ pub struct CpuWorker {
 impl CpuWorker {
     /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
     pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
-        let c = &m.cfg;
-        let layout = Mailbox::new(c.n_expert_used, c.n_embd);
+        let mp = m as *const Model as usize;
+        let top = moe_layers.iter().copied().max().unwrap_or(0);
+        Self::spawn(gpu, m.cfg.n_expert_used, m.cfg.n_embd, moe_layers, m.w.g.moe.pin, Box::new(move || -> Box<dyn HostExperts> {
+            let m = unsafe { &*(mp as *const Model<'static>) };
+            let fused_enabled = !m.w.g.moe.no_fused;
+            let fused = (0..=top).map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
+            Box::new(ModelExperts { m, fused, one: crate::cpu_moe::DecodeExpertScratch::new(), multi: crate::cpu_moe::MultiExpertScratch::new(), owned: Vec::new() })
+        }))
+    }
+
+    /// `new` for experts computed by what `make` returns (on the worker's thread), `k` a token on rows of `n`.
+    pub fn with<E: HostExperts + 'static>(gpu: &dyn Backend, k: usize, n: usize, moe_layers: Vec<usize>, make: impl FnOnce() -> E + Send + 'static)
+        -> anyhow::Result<CpuWorker> {
+        Self::spawn(gpu, k, n, moe_layers, false, Box::new(move || Box::new(make()) as Box<dyn HostExperts>))
+    }
+
+    // `dyn`, not generic: generic over the experts, this loop decoded Qwen4-35B-A3B on Vulkan (--mtp 0) at 54 instead
+    // of 88 tok/s, and through `dyn` it matches the old Qwen-only loop. The cause is not known; A/B that case again
+    // after changing the loop.
+    fn spawn(gpu: &dyn Backend, k: usize, n: usize, moe_layers: Vec<usize>, pin: bool, make: Box<dyn FnOnce() -> Box<dyn HostExperts> + Send>)
+        -> anyhow::Result<CpuWorker> {
+        let layout = Mailbox::new(k, n);
         let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
@@ -135,8 +202,7 @@ impl CpuWorker {
         let route_signal = Arc::new(Mutex::new(None));
         let wait_error = Arc::new(Mutex::new(None));
         let (rseq_w, signal_w, error_w) = (route_seq.clone(), route_signal.clone(), wait_error.clone());
-        let mp = m as *const Model as usize;
-        let lay = Mailbox::new(c.n_expert_used, c.n_embd);
+        let lay = Mailbox::new(k, n);
         let layers = moe_layers.clone();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
@@ -145,28 +211,23 @@ impl CpuWorker {
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
         // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
         let mut threads = rayon::current_num_threads();
-        let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
+        let cores = if pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
         if let Some(c) = &cores { threads = c.len(); pin_host(); }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
             .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
             .build()?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
-            let m = unsafe { &*(mp as *const Model) };
+            let mut ex = make();
             // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
             // the reads in flight together instead of one page fault at a time per compute thread.
             // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
             let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
-            let fused_enabled = !m.w.g.moe.no_fused;
-            let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
-                .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
-            let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
-            let mut multi_scratch = crate::cpu_moe::MultiExpertScratch::new();
             let mut route_words = Vec::new();
             let mut selected = Vec::new();
-            let mut hidden_words = vec![0; m.cfg.n_embd];
-            let mut hidden = vec![0.0; m.cfg.n_embd];
+            let mut hidden_words = vec![0; n.next_multiple_of(4)];
+            let mut hidden = vec![0.0; n];
             let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(TMAX);
             let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(TMAX);
             let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);
@@ -208,7 +269,7 @@ impl CpuWorker {
                     let t0 = Instant::now();
                     let rd = |o: usize| unsafe { at(o).read_volatile() };
                     let nt = (rd(NTOK) as usize).clamp(1, TMAX);
-                    let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
+                    let kt = k * nt;
                     // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
                     // uncached read (~130 us for one activation).
                     route_words.resize((3 * kt).next_multiple_of(4), 0);
@@ -220,11 +281,7 @@ impl CpuWorker {
                         let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
                         missed.sort_unstable();
                         missed.dedup();
-                        // Gate and up first: they are read first.
-                        let rs: Vec<_> = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
-                            .filter_map(|s| m.w.layer(il, s).ok())
-                            .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
-                            .collect();
+                        let rs = ex.ranges(il, &missed);
                         // A verify of more than two tokens reads many experts: queueing all their reads before the
                         // compute threads fault on them reads a cold drive about twice as fast as racing them (the
                         // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).
@@ -249,13 +306,13 @@ impl CpuWorker {
                             active += 1;
                         }
                         if active > 0 {
-                            if fused[il] && let Some(ys_flat) = multi_scratch.run(m, il, &multi_hs[..active], &multi_sels) {
+                            if let Some(ys_flat) = ex.many(il, &multi_hs[..active], &multi_sels) {
                                 for (i, &t) in multi_rows.iter().enumerate() {
                                     unsafe { std::ptr::copy_nonoverlapping(ys_flat.as_ptr().add(i * n), at(lay.y + t * n) as *mut f32, n) };
                                 }
                             } else {
-                                let ys = crate::cpu_moe::experts_multi(m, il, &multi_hs[..active], &multi_sels);
-                                for (y, &t) in ys.iter().zip(&multi_rows) {
+                                for (i, &t) in multi_rows.iter().enumerate() {
+                                    let y = ex.one(il, &multi_hs[i], &multi_sels[i]);
                                     unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
                                 }
                             }
@@ -270,13 +327,7 @@ impl CpuWorker {
                         } else {
                             unsafe { read_wc(at(lay.h), &mut hidden_words) };
                             for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
-                            let owned;
-                            let y = if fused[il] {
-                                decode_scratch.run(m, il, &hidden, &selected)
-                            } else {
-                                owned = crate::cpu_moe::experts(m, il, &hidden, &selected);
-                                &owned
-                            };
+                            let y = ex.one(il, &hidden, &selected);
                             unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
                         }
                     }
