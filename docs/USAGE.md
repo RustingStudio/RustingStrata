@@ -184,7 +184,7 @@ Flags apply to `chat`, `generate`, `bench` and `serve` unless noted. A load prin
 came from:
 
 ```
-settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (default), threads 6 (default), cache-ram 4096 MB, ctx-checkpoints 0 (step 8192)
+settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (default), threads 6 (default), cache-ram 4096 MB
 ```
 
 ### Model and device
@@ -470,7 +470,7 @@ with the Qwen-family models only.
 | `--cors-origin LIST` | none | Origins whose pages may call the server from a browser, or `*`. |
 | `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
 | `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
-| `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
+| `--slot-save-path DIR`, `--prompt-cache PATH`, `--prompt-store-dir DIR` | none | See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
@@ -694,40 +694,23 @@ in [MODELS.md](MODELS.md).
 When a request repeats the previous request's messages and adds new ones, only the new part is prefilled. The reply
 reports it as `usage.prompt_tokens_details.cached_tokens`.
 
+- For edits to long text prompts, the single-slot GPU engine keeps up to eight checkpoints within `--cache-ram`.
+  It saves at chunk boundaries roughly every 4096 tokens and reuses the longest matching checkpoint still available.
+  These checkpoints depend on live KV rows. They skip sliding windows, RPC and pipelined prefill.
 - Qwen3.6's template drops the think block of earlier replies, which forces a full prefill on each new user message.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
-- `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
+- `--prompt-cache PATH` is the legacy single-file snapshot cache. It keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
-  by the same model layout, `--ctx`, `--kv`, device split and drafts on or off; an incompatible or unreadable
-  existing file is left untouched.
-  Snapshot version 3 checks the GGUF headers and sizes, adapter weights and KV layout. Use a new path
-  for older snapshots, or if you replace weights without changing the model headers or sizes.
-  With `--cache-ram 0` it parks up to 2048 MB per model.
+  by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  With `--cache-ram 0` it parks up to 2048 MB per model. Version 2 files are checked against a stable model/runtime identity. Files with an older identity, a different layout, or version 1 are rejected with a clear error and left untouched; there is no automatic conversion.
+- `--prompt-store-dir DIR` opts into the immutable object-backed Prompt Store. It deduplicates identical KV blocks and recurrent checkpoints among retained entries, and lazily reads persisted objects after restart.
+- `--cache-ram` bounds resident prompt state in host memory. When RAM is full, persisted sessions are demoted to disk and stay searchable for later resume; RAM-only entries are removed as needed. The Prompt Store has no application-level SSD quota: it uses available filesystem space, while deduplication avoids duplicate payload writes and GC removes objects after their last retained entry is released. Keep free space available on the filesystem that holds the store. Lazy object reads use a separate in-process cache capped at 64 MiB.
+- A store directory has a single writer; a second process prints a warning and uses RAM caching only. A clean exit releases the writer lock. If the process exits abnormally, remove `writer.lock` after confirming no RustingStrata process is using that directory.
+- Prompt Cache and Prompt Store are different persistence formats: `--prompt-cache` is a replaceable legacy snapshot file; Prompt Store is an opt-in directory of immutable content-addressed objects and entry records. They never read, migrate, or overwrite each other's data. Pass only one.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
-
-### Context checkpoints
-
-A hybrid model (Qwen3.5, Qwen3.6, Qwen4, Qwen3-Next: DeltaNet and attention layers) keeps the text before a
-position in its recurrent state, which cannot be rewound, only restored from where it was saved. A request that
-rewrites or compacts its history so that only its first part remains therefore started over from the system prompt.
-The engine saves the state at chunk boundaries, every `--checkpoint-min-step` tokens (4096) while a prompt is
-prefilled, at most `--ctx-checkpoints` per slot (8), and such a request starts from the last checkpoint inside the
-part it keeps. The answer is the same as without checkpoints. `--ctx-checkpoints 0` turns it off.
-
-- A checkpoint is a copy of the recurrent state in host memory, without K/V rows (they stay in the slot's cache).
-  It lives in `--cache-ram` with the parked conversations, which take precedence: when a parked conversation needs
-  room, the oldest checkpoint goes first. A slot keeps at most `--ctx-checkpoints`; `--cache-ram 0` keeps none.
-  `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
-- The checkpoints of a slot go with the K/V rows they name: when the slot is reset, when a parked conversation is
-  taken back, and when a K/V window starts. Those past the position a request starts from go with it.
-- Under `--parallel`, a request goes to the slot whose state it continues the furthest, a checkpoint included, so a
-  rewritten or compacted request lands on its conversation's slot. Checkpoints are taken at chunk boundaries: a
-  `--checkpoint-min-step` below `--chunk` gives one every chunk.
-- Not with `--rpc`, a K/V window, image prompts, or a model split over two devices under `--parallel 1` (that
-  pipelined prefill takes none). Not saved to disk (`--prompt-cache`, slot files) yet.
 
 ### Slot save and restore
 

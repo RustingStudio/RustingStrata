@@ -1,0 +1,621 @@
+//! Persistent immutable object store for the prompt cache.
+//!
+//! Objects (KV blocks, tails, checkpoints, entry records) are content-addressed
+//! files in a directory. Object files are immutable and never rewritten: a cache
+//! hit reads from RAM without touching disk. An append-only journal records
+//! insertions and evictions for crash recovery. Reference counts are kept in
+//! memory and rebuilt from the journal/objects on startup; objects whose count
+//! drops to zero are garbage collected.
+//!
+//! Directory layout:
+//!
+//! ```text
+//! <dir>/
+//!   meta            store metadata (version, policy, reserve, counters)
+//!   journal         append-only operation journal
+//!   lock            exclusive lock for single-writer access
+//!   blocks/<hash>   immutable KV block (16 rows per block)
+//!   tails/<hash>    immutable tail rows
+//!   ckpts/<hash>    immutable checkpoint (slot buffers + ring position)
+//!   entries/<hash>  immutable entry record (references objects by hash)
+//! ```
+//!
+//! Object file names are the hash the RAM store assigns (FNV-1a over salt+tag+
+//! prev+data for blocks, salt+tag+data for tails/checkpoints), so the RAM store's
+//! id doubles as the disk file name. Subdirectories separate object types. The
+//! store never exposes prompt text or token IDs.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write, BufWriter, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use anyhow::{bail, Context};
+use crate::gguf::fnv1a64;
+
+/// Format version of the on-disk store.
+const STORE_VERSION: u64 = 1;
+const OBJECT_MAGIC: &[u8; 8] = b"STRAPOBJ";
+
+/// Journal record types.
+const JOURNAL_PUT: u8 = 1;
+const JOURNAL_DECREF: u8 = 2;
+
+/// Object type tags (select the subdirectory; content is raw bytes, no prefix).
+pub const OBJ_BLOCK: u8 = 0;
+pub const OBJ_TAIL: u8 = 1;
+pub const OBJ_CKPT: u8 = 2;
+pub const OBJ_ENTRY: u8 = 3;
+
+/// Exclusive writer lock. `create_new` is atomic on local filesystems, so a second process cannot append to the
+/// journal or race an immutable-object rename. A stale lock after a crash fails closed with a useful message.
+struct WriterLock { path: PathBuf, file: File }
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.file.sync_all();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Metadata persisted in `meta`: store identity and counters.
+#[derive(Clone, Debug)]
+struct Meta {
+    version: u64,
+    policy: &'static str,
+    reserve_mb: usize,
+    /// Total logical bytes written to disk (write-byte counter).
+    bytes_written: u64,
+    /// Total bytes of live objects on disk.
+    disk_bytes: u64,
+}
+
+/// In-memory reference-counted object handle.
+#[derive(Clone)]
+struct ObjectHandle {
+    data: Arc<[u8]>,
+}
+
+/// The persistent store. All object files are immutable; only the journal and
+/// the metadata file are appended/rewritten.
+pub struct DiskStore {
+    dir: PathBuf,
+    /// Serializes object creation with its metadata accounting.
+    write_gate: Mutex<()>,
+    /// Objects currently resident in RAM (keyed by content hash), for fast
+    /// lookup without a disk read on a cache hit.
+    objects: Mutex<HashMap<u64, ObjectHandle>>,
+    cached_bytes: Mutex<usize>,
+    cache_limit: usize,
+    /// Reference counts: how many RAM entries reference each object hash.
+    refs: Mutex<HashMap<u64, usize>>,
+    /// Append-only journal, opened once and kept open for the store's life.
+    journal: Mutex<File>,
+    /// Metadata (rewritten atomically on change).
+    meta: Mutex<Meta>,
+    /// Exclusive lock file handle (held for the store's life).
+    _lock: WriterLock,
+    /// Running write-byte counter.
+    bytes_written: Mutex<u64>,
+}
+
+impl DiskStore {
+    /// Open (or create) a store at `dir`. Holds the lock file for the store's
+    /// life. A second writer is refused. A stale lock left by a crash must be removed by the user after confirming
+    /// that no process still owns the store.
+    pub fn open(dir: &Path) -> anyhow::Result<DiskStore> {
+        fs::create_dir_all(dir)?;
+        for sub in ["blocks", "tails", "ckpts", "entries"] {
+            fs::create_dir_all(dir.join(sub))?;
+        }
+
+        let lock_path = dir.join("writer.lock");
+        let mut lock_file = OpenOptions::new().write(true).create_new(true).open(&lock_path)
+            .with_context(|| format!("Prompt Store is already open or has a stale writer lock at {}", lock_path.display()))?;
+        writeln!(lock_file, "pid={}", std::process::id())?;
+        lock_file.sync_all()?;
+        let lock = WriterLock { path: lock_path, file: lock_file };
+
+        let journal = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(dir.join("journal"))
+            .with_context(|| format!("cannot open journal in {}", dir.display()))?;
+
+        let (mut meta, mut needs_upgrade) = Self::read_meta(dir)?;
+        let actual_disk_bytes = Self::measure_disk_bytes(dir)?;
+        if meta.disk_bytes != actual_disk_bytes {
+            meta.disk_bytes = actual_disk_bytes;
+            needs_upgrade = true;
+        }
+        let bytes_written = Mutex::new(meta.bytes_written);
+
+        Ok(DiskStore {
+            dir: dir.to_path_buf(),
+            write_gate: Mutex::new(()),
+            objects: Mutex::new(HashMap::new()),
+            cached_bytes: Mutex::new(0),
+            cache_limit: 64 << 20,
+            refs: Mutex::new(HashMap::new()),
+            journal: Mutex::new(journal),
+            meta: Mutex::new(meta),
+            _lock: lock,
+            bytes_written,
+        })
+        .and_then(|store| {
+            if needs_upgrade { store.write_meta()?; }
+            Ok(store)
+        })
+    }
+
+    /// Read metadata from disk, or return defaults.
+    fn read_meta(dir: &Path) -> anyhow::Result<(Meta, bool)> {
+        let path = dir.join("meta");
+        match File::open(&path) {
+            Ok(mut f) => {
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf)?;
+                if buf.len() < 33 { bail!("Prompt Store metadata is truncated; preserving cache files") }
+                let version = u64::from_le_bytes(buf[0..8].try_into()?);
+                if version != STORE_VERSION {
+                    bail!("store version {} is not compatible (expected {})", version, STORE_VERSION);
+                }
+                let policy = if buf[8] == b'r' { "ranked" } else { "lru" };
+                let reserve_mb = u64::from_le_bytes(buf[9..17].try_into()?) as usize;
+                let bytes_written = u64::from_le_bytes(buf[17..25].try_into()?);
+                let disk_bytes = u64::from_le_bytes(buf[25..33].try_into()?);
+                Ok((Meta { version, policy, reserve_mb, bytes_written, disk_bytes }, false))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok((Meta { version: STORE_VERSION, policy: "ranked", reserve_mb: 0,
+                    bytes_written: 0, disk_bytes: 0 }, false))
+            }
+            Err(e) => bail!("cannot read meta: {e}"),
+        }
+    }
+
+    /// Reconcile logical payload accounting after an unclean exit or a partial metadata update.
+    fn measure_disk_bytes(dir: &Path) -> anyhow::Result<u64> {
+        let mut total = 0u64;
+        for sub in ["blocks", "tails", "ckpts", "entries"] {
+            for item in fs::read_dir(dir.join(sub))? {
+                let item = item?;
+                if item.file_type()?.is_file() {
+                    total = total.saturating_add(item.metadata()?.len().saturating_sub(24));
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Write metadata atomically (tmp + fsync + rename).
+    fn write_meta(&self) -> anyhow::Result<()> {
+        let m = self.meta.lock().unwrap().clone();
+        let dir = &self.dir;
+        let mut buf = Vec::with_capacity(33);
+        buf.extend_from_slice(&m.version.to_le_bytes());
+        buf.extend_from_slice(&[if m.policy == "ranked" { b'r' } else { b'l' }]);
+        buf.extend_from_slice(&(m.reserve_mb as u64).to_le_bytes());
+        buf.extend_from_slice(&m.bytes_written.to_le_bytes());
+        buf.extend_from_slice(&m.disk_bytes.to_le_bytes());
+
+        let tmp = dir.join("meta.tmp");
+        {
+            let mut f = BufWriter::new(File::create(&tmp)?);
+            f.write_all(&buf)?;
+            f.flush()?;
+            f.into_inner()?.sync_all()?;
+        }
+        fs::rename(&tmp, dir.join("meta"))?;
+        Ok(())
+    }
+
+    /// Object file path for a hash and type.
+    fn obj_path(dir: &Path, kind: u8, hash: u64) -> PathBuf {
+        let sub = match kind { OBJ_BLOCK => "blocks", OBJ_TAIL => "tails", OBJ_CKPT => "ckpts", OBJ_ENTRY => "entries", _ => "objects" };
+        dir.join(sub).join(format!("{:016x}", hash))
+    }
+
+    /// Write an immutable object file (tmp + fsync + rename). Returns whether
+    /// the file was newly created. `hash` is the RAM store's content address.
+    pub fn put_obj(&self, kind: u8, hash: u64, data: &[u8]) -> anyhow::Result<bool> {
+        let _write = self.write_gate.lock().unwrap();
+        let path = Self::obj_path(&self.dir, kind, hash);
+
+        // Already present: immutable, so nothing to write.
+        if path.exists() {
+            let existing = self.get_obj(kind, hash)?.context("existing object is corrupt")?;
+            anyhow::ensure!(existing.as_ref() == data, "content-address collision for object {hash:016x}");
+            return Ok(false);
+        }
+
+        let tmp = self.dir.join(format!(".tmp-{:016x}-{}", hash, std::process::id()));
+        {
+            let mut f = BufWriter::new(File::create(&tmp)?);
+            f.write_all(OBJECT_MAGIC)?;
+            f.write_all(&(data.len() as u64).to_le_bytes())?;
+            f.write_all(&fnv1a64(data).to_le_bytes())?;
+            f.write_all(data)?;
+            f.flush()?;
+            f.into_inner()?.sync_all()?;
+        }
+        fs::rename(&tmp, &path).with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()))?;
+
+        // Parent directory fsync for durability.
+        if let Some(parent) = path.parent() {
+            if let Ok(df) = File::open(parent) { let _ = df.sync_all(); }
+        }
+
+        let mut bw = self.bytes_written.lock().unwrap();
+        *bw = bw.saturating_add(data.len() as u64);
+        let mut m = self.meta.lock().unwrap();
+        m.bytes_written = *bw;
+        m.disk_bytes = m.disk_bytes.saturating_add(data.len() as u64);
+        drop(m);
+        self.write_meta()?;
+        Ok(true)
+    }
+
+    /// Enumerate valid immutable entry records for startup recovery. Corrupt records are skipped;
+    /// referenced object validation happens lazily when a matching entry is restored.
+    pub fn read_entries(&self) -> anyhow::Result<Vec<(u64, Arc<[u8]>)>> {
+        let dir = self.dir.join("entries");
+        let mut out = Vec::new();
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if !item.file_type()?.is_file() { continue; }
+            let name = item.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Ok(hash) = u64::from_str_radix(name, 16) else { continue };
+            if let Some(data) = self.get_obj(OBJ_ENTRY, hash)? { out.push((hash, data)); }
+        }
+        Ok(out)
+    }
+
+    /// Remove an entry descriptor after its references have been journaled as released.
+    pub fn remove_entry(&self, hash: u64) -> anyhow::Result<()> {
+        let path = Self::obj_path(&self.dir, OBJ_ENTRY, hash);
+        match fs::metadata(&path) {
+            Ok(m) => {
+                let payload_bytes = m.len().saturating_sub(24);
+                fs::remove_file(&path)?;
+                if let Some(parent) = path.parent() { if let Ok(d) = File::open(parent) { d.sync_all()?; } }
+                let mut meta = self.meta.lock().unwrap();
+                meta.disk_bytes = meta.disk_bytes.saturating_sub(payload_bytes);
+                drop(meta);
+                self.write_meta()?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Seed recovered references without adding another journal record.
+    pub fn seed_refs(&self, obj_hashes: &[u64]) {
+        let mut refs = self.refs.lock().unwrap();
+        for &hash in obj_hashes { *refs.entry(hash).or_insert(0) += 1; }
+    }
+
+    /// Read an object file by hash. Returns None when missing or unreadable
+    /// (treated as a miss, never an error).
+    pub fn get_obj(&self, kind: u8, hash: u64) -> anyhow::Result<Option<Arc<[u8]>>> {
+        let path = Self::obj_path(&self.dir, kind, hash);
+        match File::open(&path) {
+            Ok(f) => {
+                let file_len = match f.metadata() { Ok(m) => m.len(), Err(_) => return Ok(None) };
+                if file_len < 24 { return Ok(None); }
+                let mut r = BufReader::new(f);
+                let mut magic = [0u8; 8];
+                let mut len = [0u8; 8];
+                let mut checksum = [0u8; 8];
+                if r.read_exact(&mut magic).is_err() || &magic != OBJECT_MAGIC
+                    || r.read_exact(&mut len).is_err() || r.read_exact(&mut checksum).is_err() {
+                    return Ok(None);
+                }
+                let len = u64::from_le_bytes(len);
+                let checksum = u64::from_le_bytes(checksum);
+                if len > usize::MAX as u64 || len != file_len - 24 { return Ok(None); }
+                let mut buf = vec![0u8; len as usize];
+                if r.read_exact(&mut buf).is_err() || fnv1a64(&buf) != checksum { return Ok(None); }
+                let mut extra = [0u8; 1];
+                if r.read(&mut extra)? != 0 { return Ok(None); }
+                Ok(Some(buf.into()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Ok(None), // corrupt or unreadable → miss, not failure
+        }
+    }
+
+    /// Get an object from RAM, falling back to disk (lazy read on hit).
+    pub fn get(&self, kind: u8, hash: u64) -> anyhow::Result<Option<Arc<[u8]>>> {
+        // RAM first.
+        {
+            let objs = self.objects.lock().unwrap();
+            if let Some(h) = objs.get(&hash) { return Ok(Some(h.data.clone())); }
+        }
+        // Lazy disk read.
+        let data = self.get_obj(kind, hash)?;
+        if let Some(d) = &data {
+            self.register_obj(hash, d.clone());
+        }
+        Ok(data)
+    }
+
+    /// Insert an object into RAM (no disk write). `hash` is the caller's content address.
+    fn register_obj(&self, hash: u64, data: Arc<[u8]>) {
+        let mut objs = self.objects.lock().unwrap();
+        if objs.contains_key(&hash) { return; }
+        let mut bytes = self.cached_bytes.lock().unwrap();
+        if bytes.saturating_add(data.len()) <= self.cache_limit {
+            *bytes += data.len();
+            objs.insert(hash, ObjectHandle { data });
+        }
+    }
+
+    /// Increment the reference count for an object hash.
+    pub fn inc_ref(&self, hash: u64) {
+        let mut refs = self.refs.lock().unwrap();
+        *refs.entry(hash).or_insert(0) += 1;
+    }
+
+    /// Decrement the reference count for an object hash. Returns true when it
+    /// reaches zero (caller may GC).
+    pub fn dec_ref(&self, hash: u64) -> bool {
+        let mut refs = self.refs.lock().unwrap();
+        match refs.get_mut(&hash) {
+            Some(c) if *c > 0 => {
+                *c -= 1;
+                *c == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Append a journal record.
+    fn journal_append(&self, kind: u8, payload: &[u8]) -> anyhow::Result<()> {
+        let mut j = self.journal.lock().unwrap();
+        let mut buf = Vec::with_capacity(1 + payload.len() + 4);
+        buf.push(kind);
+        buf.extend_from_slice(payload);
+        let cksum = fnv1a64(&buf) as u32;
+        buf.extend_from_slice(&cksum.to_le_bytes());
+        j.write_all(&buf)?;
+        j.flush()?;
+        Ok(())
+    }
+
+    /// Record that `entry_hash` references `obj_hash` (called when an entry is
+    /// registered in RAM). The object data itself must already be on disk or in
+    /// RAM.
+    pub fn note_refs(&self, entry_hash: u64, obj_hashes: &[u64]) -> anyhow::Result<()> {
+        let mut payload = Vec::with_capacity(16);
+        payload.extend_from_slice(&entry_hash.to_le_bytes());
+        payload.extend_from_slice(&(obj_hashes.len() as u32).to_le_bytes());
+        for &oh in obj_hashes { payload.extend_from_slice(&oh.to_le_bytes()); }
+        self.journal_append(JOURNAL_PUT, &payload)?;
+        for &oh in obj_hashes { self.inc_ref(oh); }
+        Ok(())
+    }
+
+    /// Record that an entry no longer references `obj_hash`.
+    pub fn note_unrefs(&self, obj_hashes: &[u64]) -> anyhow::Result<()> {
+        let mut payload = Vec::with_capacity(4 + obj_hashes.len() * 8);
+        payload.extend_from_slice(&(obj_hashes.len() as u32).to_le_bytes());
+        for &oh in obj_hashes { payload.extend_from_slice(&oh.to_le_bytes()); }
+        self.journal_append(JOURNAL_DECREF, &payload)?;
+        for &oh in obj_hashes { let _ = self.dec_ref(oh); }
+        Ok(())
+    }
+
+    /// Total bytes of live objects on disk.
+    pub fn disk_bytes(&self) -> u64 {
+        self.meta.lock().unwrap().disk_bytes
+    }
+
+
+    /// Total logical bytes written to disk.
+    pub fn bytes_written(&self) -> u64 {
+        *self.bytes_written.lock().unwrap()
+    }
+
+    /// Garbage collect payload objects with no references. Scanning directories also removes
+    /// files orphaned by a crash before the previous process could journal a decrement.
+    pub fn gc(&self) -> anyhow::Result<usize> {
+        let refs = self.refs.lock().unwrap();
+        let mut removed = 0;
+        let mut bytes_removed = 0u64;
+        for (kind, sub) in [(OBJ_BLOCK, "blocks"), (OBJ_TAIL, "tails"), (OBJ_CKPT, "ckpts")] {
+            for item in fs::read_dir(self.dir.join(sub))? {
+                let item = item?;
+                if !item.file_type()?.is_file() { continue; }
+                let Some(name) = item.file_name().to_str().map(str::to_owned) else { continue };
+                let Ok(hash) = u64::from_str_radix(&name, 16) else { continue };
+                if refs.get(&hash).copied().unwrap_or(0) != 0 { continue; }
+                let len = item.metadata()?.len();
+                fs::remove_file(item.path())?;
+                bytes_removed = bytes_removed.saturating_add(len.saturating_sub(24));
+                let _ = kind;
+                removed += 1;
+            }
+        }
+        drop(refs);
+        self.refs.lock().unwrap().retain(|_, &mut v| v > 0);
+        if bytes_removed > 0 {
+            let mut meta = self.meta.lock().unwrap();
+            meta.disk_bytes = meta.disk_bytes.saturating_sub(bytes_removed);
+            drop(meta);
+            self.write_meta()?;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir() -> PathBuf {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        std::any::type_name::<DiskStore>().hash(&mut h);
+        std::thread::current().id().hash(&mut h);
+        std::time::SystemTime::now().hash(&mut h);
+        let d = std::env::temp_dir().join(format!("strata-pc-disk-test-{:x}", h.finish()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn put_get_block_round_trip() {
+        let dir = test_dir();
+        let store = DiskStore::open(&dir).unwrap();
+        let data: Vec<u8> = (0..100).map(|i| (i % 251) as u8).collect();
+        let hash = fnv1a64(&data);
+        let new = store.put_obj(OBJ_BLOCK, hash, &data).unwrap();
+        assert!(new, "first put creates the file");
+        let new2 = store.put_obj(OBJ_BLOCK, hash, &data).unwrap();
+        assert!(!new2, "second put does not rewrite");
+        let got = store.get(OBJ_BLOCK, hash).unwrap().unwrap();
+        assert_eq!(&got[..], &data[..], "round-trip is byte-identical");
+    }
+
+    #[test]
+    fn different_types_dont_collide() {
+        let dir = test_dir();
+        let store = DiskStore::open(&dir).unwrap();
+        let data: Vec<u8> = vec![42u8; 16];
+        // Same content, different object types → different file names via caller-provided hashes.
+        let mut block_bytes = vec![OBJ_BLOCK, 0];
+        block_bytes.extend_from_slice(&data);
+        let h_block = fnv1a64(&block_bytes);
+        let mut tail_bytes = vec![OBJ_TAIL, 0];
+        tail_bytes.extend_from_slice(&data);
+        let h_tail = fnv1a64(&tail_bytes);
+        assert_ne!(h_block, h_tail);
+        store.put_obj(OBJ_BLOCK, h_block, &data).unwrap();
+        store.put_obj(OBJ_TAIL, h_tail, &data).unwrap();
+        assert!(store.get(OBJ_BLOCK, h_block).unwrap().is_some());
+        assert!(store.get(OBJ_TAIL, h_tail).unwrap().is_some());
+    }
+
+    #[test]
+    fn refcount_and_gc() {
+        let dir = test_dir();
+        let store = DiskStore::open(&dir).unwrap();
+        let data: Vec<u8> = vec![7u8; 64];
+        let hash = fnv1a64(&data);
+        store.put_obj(OBJ_BLOCK, hash, &data).unwrap();
+        store.inc_ref(hash);
+        store.inc_ref(hash);
+        assert!(!store.dec_ref(hash), "still one ref");
+        assert!(store.dec_ref(hash), "last ref reaches zero");
+        let removed = store.gc().unwrap();
+        assert_eq!(removed, 1, "GC removes the unreferenced object");
+    }
+
+    #[test]
+    fn corrupt_object_is_a_miss() {
+        let dir = test_dir();
+        let store = DiskStore::open(&dir).unwrap();
+        let data: Vec<u8> = vec![1u8; 32];
+        let hash = fnv1a64(&data);
+        store.put_obj(OBJ_BLOCK, hash, &data).unwrap();
+        // Corrupt the file.
+        let path = DiskStore::obj_path(&dir, OBJ_BLOCK, hash);
+        fs::write(&path, b"corrupt").unwrap();
+        let got = store.get(OBJ_BLOCK, hash).unwrap();
+        assert!(got.is_none(), "corrupt object is a miss, not an error");
+    }
+
+    #[test]
+    fn missing_object_is_a_miss() {
+        let dir = test_dir();
+        let store = DiskStore::open(&dir).unwrap();
+        let got = store.get(OBJ_BLOCK, 0xdeadbeefcafebabe).unwrap();
+        assert!(got.is_none(), "missing object is a miss");
+    }
+
+    #[test]
+    fn lazy_read_populates_ram() {
+        let dir = test_dir();
+        let store = DiskStore::open(&dir).unwrap();
+        let data: Vec<u8> = vec![9u8; 128];
+        let hash = fnv1a64(&data);
+        store.put_obj(OBJ_CKPT, hash, &data).unwrap();
+        // First get reads from disk and populates RAM.
+        let got1 = store.get(OBJ_CKPT, hash).unwrap().unwrap();
+        assert_eq!(&got1[..], &data[..]);
+        // Second get comes from RAM.
+        let got2 = store.get(OBJ_CKPT, hash).unwrap().unwrap();
+        assert_eq!(&got2[..], &data[..]);
+    }
+
+    #[test]
+    fn byte_written_counter_matches_actual_writes() {
+        let dir = test_dir();
+        let store = DiskStore::open(&dir).unwrap();
+        let before = store.bytes_written();
+        let data: Vec<u8> = vec![3u8; 256];
+        let hash = fnv1a64(&data);
+        let _ = store.put_obj(OBJ_BLOCK, hash, &data).unwrap();
+        let after = store.bytes_written();
+        assert_eq!(after - before, 256, "write counter matches data length");
+        // Re-putting same content does not increment.
+        let _ = store.put_obj(OBJ_BLOCK, hash, &data).unwrap();
+        assert_eq!(store.bytes_written(), after, "dedup does not recount");
+    }
+
+    #[test]
+    fn concurrent_writes_remain_complete_and_accounted() {
+        let dir = test_dir();
+        let store = std::sync::Arc::new(DiskStore::open(&dir).unwrap());
+        let mut workers = Vec::new();
+        for hash in [101, 202] {
+            let store = store.clone();
+            workers.push(std::thread::spawn(move || {
+                let data = vec![hash as u8; 1 << 20];
+                store.put_obj(OBJ_BLOCK, hash, &data).map(|_| data)
+            }));
+        }
+        let written: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap().unwrap()).collect();
+        assert_eq!(store.disk_bytes(), 2 << 20);
+        assert_eq!(store.get_obj(OBJ_BLOCK, 101).unwrap().unwrap().as_ref(), written[0].as_slice());
+        assert_eq!(store.get_obj(OBJ_BLOCK, 202).unwrap().unwrap().as_ref(), written[1].as_slice());
+    }
+
+    #[test]
+    fn reconciles_live_payload_bytes_after_stale_metadata() {
+        let dir = test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let mut old = Vec::new();
+        old.extend_from_slice(&1u64.to_le_bytes());
+        old.push(b'r');
+        old.extend_from_slice(&16u64.to_le_bytes());
+        old.extend_from_slice(&1234u64.to_le_bytes());
+        old.extend_from_slice(&0u64.to_le_bytes());
+        fs::write(dir.join("meta"), old).unwrap();
+        fs::create_dir_all(dir.join("blocks")).unwrap();
+        fs::write(dir.join("blocks/0000000000000001"), vec![0; 24 + 5678]).unwrap();
+        let store = DiskStore::open(&dir).unwrap();
+        let reconciled = fs::read(dir.join("meta")).unwrap();
+        assert_eq!(u64::from_le_bytes(reconciled[..8].try_into().unwrap()), STORE_VERSION);
+        assert_eq!(u64::from_le_bytes(reconciled[17..25].try_into().unwrap()), 1234);
+        assert_eq!(u64::from_le_bytes(reconciled[25..33].try_into().unwrap()), 5678);
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_one_process_can_open_a_store_for_writing() {
+        let dir = test_dir();
+        let first = DiskStore::open(&dir).unwrap();
+        let second = DiskStore::open(&dir);
+        assert!(second.err().is_some_and(|e| e.to_string().contains("already open or has a stale writer lock")));
+        drop(first);
+        assert!(DiskStore::open(&dir).is_ok(), "dropping the writer releases its lock");
+    }
+}

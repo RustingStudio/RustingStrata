@@ -740,15 +740,38 @@ impl GpuModel<'_> {
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
+        let mut best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.layout_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > local);
+        let mut best_parts = None;
+        if let Some((i, _)) = best {
+            let restored = self.parked.get(i).ok_or_else(|| anyhow::anyhow!("no parked state {i}"))
+                .and_then(|e| self.parked.restore(e));
+            match restored {
+                Ok(parts) => best_parts = Some(parts),
+                Err(err) => {
+                    crate::detail!("prompt store: dropping unreadable entry ({err:#}); prefilling normally");
+                    // A cleanup failure can leave unreachable files behind, but must not fail this cache miss.
+                    if let Err(cleanup) = self.parked.remove(i) {
+                        crate::detail!("prompt store: cleanup after corrupt entry failed: {cleanup:#}");
+                    }
+                    best = None;
+                }
+            }
+        }
         let reused = if let Some((i, n)) = best {
-            let copy = self.parked[i].sys.then(|| self.parked[i].clone());
-            self.unpark(i)?;
-            if let Some(c) = copy { self.insert_parked(c); }
+            let _ = self.parked.hit(i, n as u64);
+            // A system-prompt state stays when a longer conversation takes it back; materialise it before unpark.
+            let copy = if let Some(e) = self.parked.get(i).filter(|e| e.sys) {
+                Some(crate::prompt_cache::Snapshot {
+                    ids: e.ids.clone(), owner: e.owner, sys: true, cvec: e.cvec, parts: best_parts.as_ref().unwrap().clone(),
+                })
+            } else { None };
+            self.unpark_with_parts(i, best_parts.take().unwrap())?;
+            if let Some(c) = copy { self.insert_snapshot(c)?; }
             n
         } else if extends && hit >= stashed && hit >= ckn {
+            self.parked.note_hit(hit as u64);
             self.restore_state()?;
             hit
         } else if ckn > stashed {
@@ -764,12 +787,14 @@ impl GpuModel<'_> {
                 None => { self.reset()?; 0 }
             }
         } else if stashed > 0 {
+            self.parked.note_hit(stashed as u64);
             // A shared prefix can also start a different conversation under
             // the same owner. Keep the outgoing state before overwriting its KV.
             self.park()?;
             self.unstash()?;
             stashed
         } else {
+            self.parked.note_miss();
             self.park_conversation()?;
             self.reset()?;
             0
@@ -2112,7 +2137,6 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
-    use crate::gpu_model::Parked;
 
     #[test]
     fn gather_counts_chunks_once_even_with_many_layers() {
@@ -3292,8 +3316,9 @@ mod tests {
             gm.save_state().unwrap();
             // save_state clears saved_ids; set it so snapshot_saved can capture the state.
             gm.saved_ids = vec![1, 2, 3];
-            let pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
-            gm.insert_parked(Parked { sys: true, ..pk });
+            let mut pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+            pk.sys = true;
+            gm.insert_snapshot(pk).unwrap();
             assert!(gm.parked.iter().any(|p| p.sys), "sys flag must be set before save");
             gm.save_prompt_cache().unwrap();
         }
