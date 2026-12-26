@@ -261,6 +261,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
 Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. The `--kv-host all` and
 `--kv-host N` flags override this variable for the current model. CUDA and HIP pin the memory and map it into the device address space.
+On CUDA, `--llama-numerics` runs decode attention on the GPU over the mapped cache to preserve the reduction order.
 Vulkan allocates the cache in host-visible memory instead (GTT
 on a discrete AMD card), which the GPU reads over PCIe; there is no CPU decode attention on Vulkan, so every layer
 decodes on the GPU over the host-backed cache — sparse layers reading only the rows they attend to, dense layers

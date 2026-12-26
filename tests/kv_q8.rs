@@ -305,3 +305,32 @@ fn host_kv_prefill_with_split_types_matches_vram() {
     }
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn cuda_host_kv_decode_matches_vram() {
+    use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::Model};
+    let lock = common::gpu_lock();
+    let path = std::env::temp_dir().join(format!("strata_host_decode_{}.gguf", std::process::id()));
+    testutil::make_qwen3(&path, 0);
+    let g = Gguf::open(&path).unwrap();
+    let m = Model::load(&g).unwrap();
+    let ids: Vec<u32> = (0..256).map(|i| i % 7 + 1).collect();
+    let run = |host: &str| {
+        common::backends().into_iter().find(|(bk, _)| *bk == "cuda").map(|(_, dev)| {
+            let _h = common::EnvVar::set(&lock, "STRATA_KV_HOST", host);
+            let mut gm = GpuModel::load(&m, dev, 512, 128, 0, 0).unwrap();
+            gm.prefill(&ids).unwrap();
+            gm.step(1).unwrap()
+        })
+    };
+    if let Some(want) = run("") {
+        let got = run("all").unwrap();
+        assert_eq!(want.len(), got.len());
+        for (a, b) in want.iter().zip(got) {
+            assert!((a - b).abs() < 1e-3, "VRAM {a}, host KV {b}");
+        }
+    }
+    drop(m);
+    drop(g);
+    std::fs::remove_file(path).unwrap();
+}
