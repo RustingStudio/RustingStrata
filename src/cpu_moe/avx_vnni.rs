@@ -637,7 +637,7 @@ const Q4K_SCALE_MASKS: [[u8; 32]; 4] = [
 /// Safety:
 ///     `rp` must address `nb` complete Q4_K blocks, `xq.len() >= nb`, and the
 ///     CPU must support AVX2, FMA, and AVX-VNNI.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,fma,avxvnni")]
 unsafe fn dot_q4k_1_pack_raw(rp: *const u8, nb: usize, xq: &[Q8K], m4: __m256i) -> f32 {
     unsafe {
@@ -903,7 +903,7 @@ unsafe fn dot_q4k_n_dpwssd<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32;
 /// Safety:
 ///     `rp` must address `nb` complete Q5_K blocks, `xq.len() >= nb`, and the
 ///     CPU must support AVX2, FMA, and AVX-VNNI.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,fma,avxvnni")]
 unsafe fn dot_q5k_1_pack_raw(rp: *const u8, nb: usize, xq: &[Q8K], m4: __m256i, m16: __m256i) -> f32 {
     unsafe {
@@ -1199,7 +1199,7 @@ const Q6K_SCALE_MASK_P1: [u8; 32] = [
 /// Safety:
 ///     `rp` must address `nb` complete Q6_K blocks, `xq.len() >= nb`, and the
 ///     CPU must support AVX2, FMA, and AVX-VNNI.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,fma,avxvnni")]
 unsafe fn dot_q6k_1_pack_raw(rp: *const u8, nb: usize, xq: &[Q8K], m4: __m256i, m30: __m256i) -> f32 {
     unsafe {
@@ -1473,7 +1473,7 @@ unsafe fn dot_q6k_n_dpwssd<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32;
 ///
 /// Safety:
 ///     The CPU must support AVX2 and AVX-VNNI.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,avxvnni")]
 unsafe fn dpwssd_fused(mut acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
     unsafe {
@@ -1506,7 +1506,7 @@ unsafe fn dpwssd_fused(mut acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
 /// Safety:
 ///     The CPU must support AVX2 and AVX-VNNI. Each `vpdpbusd` lane must fit
 ///     in i16 so `vpackssdw` does not saturate.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,avxvnni")]
 unsafe fn pack_maddwd(w0: __m256i, q0: __m256i, w1: __m256i, q1: __m256i, sc: __m256i) -> __m256i {
     let zero = _mm256_setzero_si256();
@@ -1532,7 +1532,7 @@ unsafe fn pack_maddwd(w0: __m256i, q0: __m256i, w1: __m256i, q1: __m256i, sc: __
 /// Safety:
 ///     The CPU must support AVX2 and AVX-VNNI. Each `vpdpbusd` lane must fit
 ///     in i16 so `vpackssdw` does not saturate.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2,avxvnni")]
 unsafe fn pack_dpwssd(sumi: __m256i, w0: __m256i, q0: __m256i, w1: __m256i, q1: __m256i, sc: __m256i) -> __m256i {
     let zero = _mm256_setzero_si256();
@@ -1553,7 +1553,7 @@ unsafe fn pack_dpwssd(sumi: __m256i, w0: __m256i, q0: __m256i, w1: __m256i, q1: 
 ///
 /// Safety:
 ///     The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn q4k_scale_vec(sc: u64) -> __m256i {
     _mm256_broadcastq_epi64(_mm_cvtsi64_si128(sc as i64))
@@ -1569,7 +1569,7 @@ unsafe fn q4k_scale_vec(sc: u64) -> __m256i {
 ///
 /// Safety:
 ///     `J` must be in `0..4`. The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn q4k_scale_shuf<const J: usize>(sc256: __m256i) -> __m256i {
     unsafe { _mm256_shuffle_epi8(sc256, _mm256_loadu_si256(Q4K_SCALE_MASKS[J].as_ptr() as *const __m256i)) }
@@ -1585,7 +1585,7 @@ unsafe fn q4k_scale_shuf<const J: usize>(sc256: __m256i) -> __m256i {
 ///
 /// Safety:
 ///     The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn q6k_scale_shuf_p0(sn: __m256i) -> __m256i {
     unsafe { _mm256_shuffle_epi8(sn, _mm256_loadu_si256(Q6K_SCALE_MASK_P0.as_ptr() as *const __m256i)) }
@@ -1601,7 +1601,7 @@ unsafe fn q6k_scale_shuf_p0(sn: __m256i) -> __m256i {
 ///
 /// Safety:
 ///     The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn q6k_scale_shuf_p1(sn: __m256i) -> __m256i {
     unsafe { _mm256_shuffle_epi8(sn, _mm256_loadu_si256(Q6K_SCALE_MASK_P1.as_ptr() as *const __m256i)) }
@@ -1622,7 +1622,7 @@ unsafe fn q6k_scale_shuf_p1(sn: __m256i) -> __m256i {
 /// Safety:
 ///     `j` must be in `0..4`. The CPU must support AVX2.
 #[cfg(test)]
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn q4k_scale_pair_u64(sc: u64, j: usize) -> __m256i {
     let pair = ((sc >> (16 * j)) & 0xFFFF) as i32;
@@ -1642,7 +1642,7 @@ unsafe fn q4k_scale_pair_u64(sc: u64, j: usize) -> __m256i {
 ///
 /// Safety:
 ///     `K` must be in `0..4`. The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn q6k_hi_bits<const K: i32>(qh: __m256i, m30: __m256i) -> __m256i {
     let shifted = match K {
@@ -1704,7 +1704,7 @@ unsafe fn d16_ptr(p: *const u8) -> f32 {
 ///
 /// Safety:
 ///     `p` must address four readable bytes. The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn d16_pair_ptr(p: *const u8) -> (f32, f32) {
     #[cfg(target_feature = "f16c")]
@@ -1732,7 +1732,7 @@ unsafe fn d16_pair_ptr(p: *const u8) -> (f32, f32) {
 ///
 /// Safety:
 ///     The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn k4_min_dot_bs(mn: u64, bs: __m256i) -> i32 {
     let m8 = _mm_cvtsi64_si128(mn as i64);
@@ -1752,7 +1752,7 @@ unsafe fn k4_min_dot_bs(mn: u64, bs: __m256i) -> i32 {
 ///
 /// Safety:
 ///     The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn k4_min_dot(mn: u64, y: &Q8K) -> i32 {
     unsafe {
@@ -1772,7 +1772,7 @@ unsafe fn k4_min_dot(mn: u64, y: &Q8K) -> i32 {
 ///
 /// Safety:
 ///     `i + 32 <= 256`. The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn q8(y: &Q8K, i: usize) -> __m256i {
     unsafe { _mm256_loadu_si256(y.qs.as_ptr().add(i) as *const __m256i) }
@@ -1788,7 +1788,7 @@ unsafe fn q8(y: &Q8K, i: usize) -> __m256i {
 ///
 /// Safety:
 ///     `p` must address 32 readable bytes. The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn loadu(p: *const u8) -> __m256i {
     unsafe { _mm256_loadu_si256(p as *const __m256i) }
@@ -1804,7 +1804,7 @@ unsafe fn loadu(p: *const u8) -> __m256i {
 ///
 /// Safety:
 ///     The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn hsum_i32(v: __m256i) -> i32 {
     let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
@@ -1822,7 +1822,7 @@ unsafe fn hsum_i32(v: __m256i) -> i32 {
 ///
 /// Safety:
 ///     The CPU must support AVX2.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn hsum_ps(v: __m256) -> f32 {
     let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
