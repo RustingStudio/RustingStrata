@@ -904,6 +904,24 @@ pub(crate) mod tests {
         under: Vec<(usize, usize, u64)>,
         pinned: std::sync::Mutex<Vec<(usize, usize)>>,
         unpinned: std::sync::Mutex<usize>,
+        /// `mem_stub`: the resident HC kernels claimed; frees flushed (`sync_freed`).
+        hc: bool,
+        freed: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        /// `mem_stub`: device memory by buffer address (each allocation its own), a pinned slab refused while
+        /// `slab_fail` is set, and slab drops counted in `slabs_dropped`.
+        mem: Option<Mem>,
+        next: std::sync::atomic::AtomicU64,
+        /// Bytes `mem_stub` can still allocate; a dropped buffer gives its own back once `sync_freed` waited for it, and
+        /// until then to the next allocation only (`late`), as a stream-ordered free does.
+        left: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        late: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Bytes of the buffer `mla_reserve` makes, none at 0, and what the kernels keep: that one and the quantized input.
+        split: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        kept: [std::sync::Mutex<Option<Buf>>; 2],
+        slab_fail: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        /// `sync_freed` fails while it is set.
+        sync_fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        slabs_dropped: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     }
     /// A card of `size` bytes that binds memory in portions (`portions_stub`).
     struct StubCard {
@@ -969,9 +987,22 @@ pub(crate) mod tests {
         stub.card = Some(std::sync::Arc::new(StubCard { size, used: 0.into(), next: (1 << 40).into(), gone: Box::new(gone) }));
         Box::new(stub)
     }
+    /// Device buffers of `mem_stub`, by address.
+    pub(crate) type Mem = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>>;
+    /// The pinned slab refusal switch and the slab drop counter of `mem_stub`.
+    /// Also the bytes left to allocate, without a limit until a test sets one, the bytes freed but not waited for, and
+    /// `StubPin::split`.
+    pub(crate) struct MemCtl { pub left: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub late: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub split: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub sync_fail: std::sync::Arc<std::sync::atomic::AtomicBool>, pub slab_fail: std::sync::Arc<std::sync::atomic::AtomicBool>, pub slabs_dropped: std::sync::Arc<std::sync::atomic::AtomicUsize> }
     impl StubPin {
         fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
-            StubPin { copy: None, moved: None, used: None, vulkan: false, card: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
+            StubPin { copy: None, moved: None, used: None, vulkan: false, card: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default(), hc: false, freed: None, mem: None,
+                next: std::sync::atomic::AtomicU64::new(0x10_0000), left: None, late: Default::default(), split: Default::default(), kept: Default::default(), slab_fail: None, sync_fail: Default::default(), slabs_dropped: None }
+        }
+        /// Grow a buffer the kernels keep, the old one beside the new as in `cuda::Gpu`.
+        fn keep(&self, i: usize, bytes: usize) -> anyhow::Result<()> {
+            let mut kept = self.kept[i].lock().unwrap();
+            if self.mem.is_some() && kept.as_ref().map_or(0, |b| b.len()) < bytes { *kept = Some(self.alloc(bytes)?); }
+            Ok(())
         }
         fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
     }
@@ -988,6 +1019,26 @@ pub(crate) mod tests {
         (stub.used, stub.vulkan) = (Some(used), true);
         Box::new(stub)
     }
+    /// A stub that keeps what is copied to and from its buffers (resident HC tests), claims the resident kernels and
+    /// counts `sync_freed` in `freed`. It runs no kernel: a test changes a buffer through the returned memory.
+    pub(crate) fn mem_stub(freed: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> (Box<dyn Backend>, Mem, MemCtl) {
+        let mut stub = StubPin::new(|_| Ok(false), vec![]);
+        let mem = Mem::default();
+        let ctl = MemCtl { left: std::sync::Arc::new(usize::MAX.into()), late: stub.late.clone(), split: stub.split.clone(), sync_fail: stub.sync_fail.clone(), slab_fail: Default::default(), slabs_dropped: Default::default() };
+        (stub.hc, stub.freed, stub.mem) = (true, Some(freed), Some(mem.clone()));
+        (stub.left, stub.slab_fail, stub.slabs_dropped) = (Some(ctl.left.clone()), Some(ctl.slab_fail.clone()), Some(ctl.slabs_dropped.clone()));
+        (Box::new(stub), mem, ctl)
+    }
+    struct Room(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize);
+    impl Drop for Room {
+        fn drop(&mut self) { self.0.fetch_add(self.1, std::sync::atomic::Ordering::SeqCst); }
+    }
+    struct Host(Vec<f32>, Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>);
+    impl crate::backend::SharedHost for Host { fn f32s(&mut self) -> &mut [f32] { &mut self.0 } }
+    impl Drop for Host {
+        fn drop(&mut self) { if let Some(d) = &self.1 { d.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } }
+    }
+
     impl Backend for StubPin {
         fn name(&self) -> &'static str { if self.vulkan { "vulkan" } else { "stub-pin" } }
         fn device(&self) -> String { "stub pin".into() }
@@ -997,16 +1048,64 @@ pub(crate) mod tests {
                 c.add(bytes);
                 return Ok(Buf::new(c.place(bytes), bytes, StubMem(c.clone(), bytes)));
             }
+            if let Some(mem) = &self.mem {
+                use std::sync::atomic::Ordering::SeqCst;
+                let at = self.next.fetch_add(bytes.max(1).next_multiple_of(256) as u64, std::sync::atomic::Ordering::SeqCst);
+                mem.lock().unwrap().insert(at, vec![0; bytes.max(1)]);
+                let left = self.left.as_ref().unwrap();
+                let (reused, fresh) = (self.late.load(SeqCst).min(bytes), left.load(SeqCst));
+                anyhow::ensure!(fresh >= bytes - reused, "out of memory");
+                self.late.fetch_sub(reused, SeqCst);
+                left.fetch_sub(bytes - reused, SeqCst);
+                return Ok(Buf::new(at, bytes.max(1), Room(self.late.clone(), bytes)));
+            }
             Ok(Buf::new(0x1000, bytes.max(1), ()))
         }
-        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-            self.copy.as_ref().map_or(Ok(()), |copy| copy(src, dst.addr() + off as u64))
-        }
-        fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
-        fn dtod(&self, a: &Buf, b: usize, c: &Buf, d: usize, e: usize) -> anyhow::Result<()> {
-            if let Some(m) = &self.moved { m(a.addr() + b as u64, c.addr() + d as u64, e); }
+        fn sync_freed(&self) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.sync_fail.load(std::sync::atomic::Ordering::SeqCst), "injected wait failure");
+            if let Some(l) = &self.left { l.fetch_add(self.late.swap(0, std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst); }
+            if let Some(f) = &self.freed { f.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
             Ok(())
         }
+        fn ds_hc(&self) -> bool { self.hc }
+        fn alloc_shared_host(&self, n: usize) -> anyhow::Result<Option<Box<dyn crate::backend::SharedHost>>> {
+            if self.slab_fail.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) { return Ok(None); }
+            Ok(self.hc.then(|| Box::new(Host(vec![0.0; n], self.slabs_dropped.clone())) as Box<dyn crate::backend::SharedHost>))
+        }
+        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            if let Some(mem) = &self.mem {
+                let mut m = mem.lock().unwrap();
+                let b = m.get_mut(&dst.addr()).ok_or_else(|| anyhow::anyhow!("no buffer at {:#x}", dst.addr()))?;
+                b.get_mut(off..off + src.len()).ok_or_else(|| anyhow::anyhow!("copy past the buffer"))?.copy_from_slice(src);
+                return Ok(());
+            }
+            self.copy.as_ref().map_or(Ok(()), |copy| copy(src, dst.addr() + off as u64))
+        }
+        fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+            if let Some(mem) = &self.mem {
+                let m = mem.lock().unwrap();
+                let b = m.get(&src.addr()).ok_or_else(|| anyhow::anyhow!("no buffer at {:#x}", src.addr()))?;
+                dst.copy_from_slice(b.get(off..off + dst.len()).ok_or_else(|| anyhow::anyhow!("read past the buffer"))?);
+            }
+            Ok(())
+        }
+        fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+            if let Some(m) = &self.moved { m(src.addr() + src_off as u64, dst.addr() + dst_off as u64, bytes); }
+            if self.mem.is_none() { return Ok(()); }
+            let mut v = vec![0; bytes];
+            self.dtoh(src, src_off, &mut v)?;
+            self.htod(&v, dst, dst_off)
+        }
+        /// As CUDA: only a type and width whose GEMM quantizes its input keeps any.
+        fn reserve_gemm_x(&self, w: &crate::backend::GpuTensor, n: usize) -> anyhow::Result<()> {
+            if self.int8_gemm(w.ty) && w.cols.is_multiple_of(128) { self.keep(0, n * w.cols * 11 / 8) } else { Ok(()) }
+        }
+        fn mla_reserve(&self, _nt: usize, _nh: usize, _hd: usize, _vd: usize, _nmax: usize) -> anyhow::Result<()> { self.keep(1, self.split.load(std::sync::atomic::Ordering::SeqCst)) }
+        // The prefill chain's launches: only what they keep.
+        fn ds_prefill_chain(&self) -> bool { self.hc }
+        fn ds_rope(&self, _x: u64, _xs: usize, _y: u64, _ys: usize, _rows: usize, _nh: usize, _hd: usize, _ow: usize, _n_rot: usize, _cs: u64, _inverse: bool, _scale: f32, _sink: usize) -> anyhow::Result<()> { Ok(()) }
+        fn ds_transpose(&self, _x: u64, _y: u64, _outer: usize, _inner: usize, _width: usize) -> anyhow::Result<()> { Ok(()) }
+        fn mla_attn(&self, _q: u64, _kc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _hd: usize, _vd: usize, _ns: usize, _nmax: usize, _qp: u64, _qps: usize, _qsc: f32) -> anyhow::Result<()> { self.keep(1, self.split.load(std::sync::atomic::Ordering::SeqCst)) }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
         fn bind_granule(&self) -> usize { 256 << 10 }
         fn portions(&self, bytes: usize, portion: usize, host: bool) -> anyhow::Result<Option<std::sync::Arc<dyn crate::backend::Portions>>> {
@@ -1014,6 +1113,7 @@ pub(crate) mod tests {
         }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.card.as_ref().map_or((1 << 30, 2 << 30), |c| (c.size - c.used(), c.size))) }
         fn mem_used(&self) -> Option<usize> { self.card.as_ref().map(|c| c.used()).or(self.used) }
+        fn beside_overlaps(&self) -> bool { self.mem.is_some() }
         fn sync(&self) -> anyhow::Result<()> { Ok(()) }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
             let v = vec![0u32; words.max(1)].into_boxed_slice();
@@ -1021,7 +1121,7 @@ pub(crate) mod tests {
         }
         fn kv_words(&self, n: usize, hd: usize) -> usize { if self.vulkan { n } else { n * hd } }
         fn kv_rows(&self) -> bool { true }
-        fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+        fn int8_gemm(&self, ty: GgmlType) -> bool { self.mem.is_some() && matches!(ty, GgmlType::Q8_0 | GgmlType::Q5K) }
         fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
             let ok = (self.pin)(data.as_ptr() as usize)?;
             if ok { self.pinned.lock().unwrap().push((data.as_ptr() as usize, data.len())); }
@@ -1038,7 +1138,7 @@ pub(crate) mod tests {
         // The kernels this stub never runs.
         fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
-        fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemm_dense(&self, w: &crate::backend::GpuTensor, n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { self.reserve_gemm_x(w, n) }
         fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
         fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
@@ -1062,6 +1162,7 @@ pub(crate) mod tests {
         fn conv_seq(&self, _q: u64, _s: u64, _w: u64, _y: u64, _c: usize, _k: usize, _t: usize, _snap: u64, _ns: usize) -> anyhow::Result<()> { Ok(()) }
         fn dflash2_conv(&self, _x: u64, _dw: u64, _b: u64, _o: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _p: usize) -> anyhow::Result<()> { Ok(()) }
         fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _st: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { Ok(()) }
         fn moe_combine_seq(&self, _x: u64, _ye: u64, _wt: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
         fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
         fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _st: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }

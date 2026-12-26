@@ -43,11 +43,16 @@ fn kv_f32_arr(buf: &mut Vec<u8>, k: &str, vs: &[f32]) {
 }
 
 const N_EMBD: usize = 256;
+/// `cuda_full_chunks`'s wide model: 512 lets its chunk fit the resident scratch (`wide_model_fits_the_resident_scratch`).
+const N_EMBD_WIDE: usize = 512;
 const N_FF: usize = 256;
 const N_VOCAB: usize = 64;
 pub const N_EXPERT: usize = 8;
+/// `cuda_grouped_chunks`'s model: with 8 experts every chunk uses all of them, so no slot ever goes 96 lookups unused
+/// and nothing is evicted.
+const N_EXPERT_GROUP: usize = 64;
 
-fn metadata(wide: bool) -> (Vec<u8>, u64) {
+fn metadata(wide: bool, experts: usize) -> (Vec<u8>, u64) {
     let mut kv = Vec::new();
     let mut n = 0u64;
     macro_rules! add { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv, &format!("deepseek41.{}", $k), $v); n += 1; }; }
@@ -58,7 +63,7 @@ fn metadata(wide: bool) -> (Vec<u8>, u64) {
     add!(kv_u32_arr, "attention.compress_ratios", &[0, 2]);
     add!(kv_u32_arr, "attention.kv_source_layers", &[1]);
     add!(kv_u32_arr, "attention.indexer.source_layers", &[1]);
-    add!(kv_u32, "embedding_length", N_EMBD as u32);
+    add!(kv_u32, "embedding_length", (if wide { N_EMBD_WIDE } else { N_EMBD }) as u32);
     add!(kv_u32, "attention.head_count", if wide { 64 } else { 4 });
     add!(kv_u32, "attention.key_length", if wide { 512 } else { 32 });
     add!(kv_u32, "rope.dimension_count", if wide { 64 } else { 16 });
@@ -70,7 +75,7 @@ fn metadata(wide: bool) -> (Vec<u8>, u64) {
     add!(kv_u32, "hyper_connection.count", 4);
     add!(kv_f32, "hyper_connection.epsilon", 1e-6);
     add!(kv_u32, "hyper_connection.sinkhorn_iterations", 20);
-    add!(kv_u32, "expert_count", N_EXPERT as u32);
+    add!(kv_u32, "expert_count", experts as u32);
     add!(kv_u32, "expert_used_count", 2);
     add!(kv_u32, "expert_feed_forward_length", N_FF as u32);
     add!(kv_u32, "expert_shared_count", 1);
@@ -102,8 +107,8 @@ fn metadata(wide: bool) -> (Vec<u8>, u64) {
 }
 
 /// Write the GGUF: every tensor F32 except the routed experts, which are Q8_0 when `q8`.
-fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool, wide: bool) {
-    let (kv, n_kv) = metadata(wide);
+fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool, wide: bool, experts: usize) {
+    let (kv, n_kv) = metadata(wide, experts);
     let mut hdr = Vec::new();
     hdr.extend_from_slice(b"GGUF");
     hdr.extend_from_slice(&3u32.to_le_bytes());
@@ -148,15 +153,16 @@ fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool, wide:
 
 /// The model's file: the metadata alone fixes the tensor table (`DsConfig::expected_tensors`), so a first file with
 /// only `token_embd` (and the Engram table) gives the config that lists the rest.
-pub fn build(path: &std::path::Path, q8: bool) { build_model(path, q8, false); }
+pub fn build(path: &std::path::Path, q8: bool) { build_model(path, q8, false, N_EXPERT); }
 
-fn build_model(path: &std::path::Path, q8: bool, wide: bool) {
+fn build_model(path: &std::path::Path, q8: bool, wide: bool, experts: usize) {
     // The Engram table too: a file with Engram metadata and no table does not open.
-    write(path, &[("token_embd.weight".into(), vec![N_EMBD as u64, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false, wide);
+    let n = if wide { N_EMBD_WIDE } else { N_EMBD } as u64;
+    write(path, &[("token_embd.weight".into(), vec![n, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false, wide, experts);
     let cfg = DsConfig::from_gguf(&Gguf::open(path).unwrap()).unwrap();
     let mut tensors = cfg.expected_tensors();
-    for i in 0..cfg.n_layer { tensors.push((format!("blk.{i}.exp_probs_b_vl.bias"), vec![N_EXPERT as u64])); }
-    write(path, &tensors, q8, wide);
+    for i in 0..cfg.n_layer { tensors.push((format!("blk.{i}.exp_probs_b_vl.bias"), vec![experts as u64])); }
+    write(path, &tensors, q8, wide, experts);
     let g = Gguf::open(path).unwrap();
     DsConfig::from_gguf(&g).unwrap().validate(&g).unwrap();
 }
@@ -237,6 +243,35 @@ fn grouped_prefill_matches_single_chunks_bitwise_on_cpu() {
         }
     }
     mat::dev_free();
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A control vector changes the residuals after each layer's FFN half, for prompt chunks, groups and decode alike.
+#[cfg(feature = "cvec")]
+#[test]
+fn a_control_vector_steers_every_path_on_cpu() {
+    use common::EnvVar;
+    use rusting_strata::cvec::{CvecHost, CvecMode};
+    let lock = common::gpu_lock();
+    let _cpu = EnvVar::set(&lock, "STRATA_DS_GPU", "0");
+    mat::dev_free();
+    let path = std::env::temp_dir().join(format!("strata_ds_cvec_{}.gguf", std::process::id()));
+    build(&path, false);
+    let g = Gguf::open(&path).unwrap();
+    let run = |chunk: &str, group: &str, on: bool| {
+        let _chunk = EnvVar::set(&lock, "STRATA_DS_CHUNK", chunk);
+        let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", group);
+        let mut m = DsModel::new(&g).unwrap();
+        let n = m.cfg.n_layer;
+        m.set_cvec(CvecHost { dir: (0..n * N_EMBD).map(|i| 0.02 * (i % 7) as f32 - 0.05).collect(), s: vec![1.0; n], steered: vec![true; n], mode: CvecMode::Add,
+            first: 0, last: n - 1, n_embd: N_EMBD, default_on: on, digest: 0, summary: String::new() });
+        let mut logits = m.prefill(&PROMPT[..15]);
+        logits.extend(m.step(PROMPT[15]));
+        logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let steered = run("3", "1", true);
+    assert_ne!(steered, run("3", "1", false));
+    assert_eq!(steered, run("3", "4", true));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -387,6 +422,7 @@ fn grouped_prefill_chain_cpu_fallback_is_bitwise_at_both_key_strides() {
     let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
     let run = |flag: &str| {
         let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", flag);
+        let _resident = EnvVar::set(&lock, "STRATA_DS_PREFILL_RESIDENT", flag);
         let mut m = DsModel::new(&g).unwrap();
         assert!(mat::dev_info().is_none());
         m.cfg.window = 128;
@@ -446,8 +482,33 @@ fn grouped_prefill_step_shapes() {
 
 /// Two handles on one CUDA card. Require real 512-row launches so a fallback cannot pass by comparing
 /// the baseline with itself. Run with cargo test --release --test deepseek_synthetic cuda_full_chunks -- --ignored
+/// `cuda_full_chunks` counts resident records, so its model must pass `Body::fits` on every layer
+/// (src/deepseek/resident.rs): a chunk of 512 rows of the layer's first projections, after 24 x 512 coefficient floats,
+/// within min(SCRATCH = 5,000,000, 4 x 512 x n_embd) floats; and the router rows plus a norm row of n_embd. The widths
+/// below are pinned against `Body::fits` itself by `resident::tests::synthetic_wide_model_fits`.
 #[test]
-#[ignore = "requires CUDA and compiles two variants of the kernels"]
+fn wide_model_fits_the_resident_scratch() {
+    let path = std::env::temp_dir().join(format!("strata_wide_{}.gguf", std::process::id()));
+    build_model(&path, false, true, N_EXPERT);
+    let g = Gguf::open(&path).unwrap();
+    let cfg = DsConfig::from_gguf(&g).unwrap();
+    let rows = |il: usize, t: &str| g.tensors.get(&format!("blk.{il}.{t}.weight")).map(|t| t.dims[1] as usize);
+    let first: Vec<Vec<usize>> = (0..cfg.n_layer).map(|il| ["attn_q_a", "attn_kv", "attn_compressor_kv", "attn_compressor_gate"]
+        .iter().filter_map(|t| rows(il, t)).collect()).collect();
+    let router: Vec<usize> = (0..cfg.n_layer).map(|il| rows(il, "ffn_gate_inp").unwrap()).collect();
+    assert_eq!((cfg.n_embd, &first, &router), (512, &vec![vec![128, 512], vec![128, 512, 512, 512]], &vec![8, 8]));
+    let (nt, coeff, capacity) = (512, 24 * 512, 5_000_000usize.min(4 * 512 * cfg.n_embd));
+    for il in 0..cfg.n_layer {
+        let (need, need_router) = (coeff + nt * first[il].iter().sum::<usize>(), coeff + nt * router[il] + nt * cfg.n_embd);
+        eprintln!("layer {il}: projections {need} and router {need_router} of {capacity} floats");
+        assert!(need <= capacity && need_router <= capacity, "layer {il}: {need} or {need_router} > {capacity}");
+    }
+    drop(g);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires CUDA and compiles three variants of the kernels"]
 fn cuda_full_chunks() {
     let lock = common::gpu_lock();
     if std::env::var_os("DS_CUDA_CHUNK_CHILD").is_none() {
@@ -460,23 +521,26 @@ fn cuda_full_chunks() {
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{log}");
         // Two layers and two full chunks a run; the short turn has 199 tokens before its last.
-        for (prefix, end, count) in [("DS_HOST_PREFILL ", " 512 1", 4), ("DS_PREFILL_CHAIN ", " 512 1", 8), ("DS_HOST_PREFILL ", " 199 1", 4)] {
+        for (prefix, end, count) in [("DS_HOST_PREFILL ", " 512 1", 4), ("DS_PREFILL_CHAIN ", " 512 1", 16), ("DS_HOST_PREFILL ", " 199 1", 6)] {
             let hits = log.lines().filter(|l| l.starts_with(prefix) && l.ends_with(end)).count();
             assert_eq!(hits, count, "{prefix}{end}\n{log}");
         }
-        assert_eq!(log.matches("DS_MLA kernel=mla_attn_tc nt=512 nh=64 ").count(), 16, "{log}");
+        assert_eq!(log.matches("DS_MLA kernel=mla_attn_tc nt=512 nh=64 ").count(), 24, "{log}");
+        // One line for each of the two GPU parts, for each chunk that kept its residuals on the GPUs.
+        assert_eq!(log.matches("DS_PREFILL_RESIDENT ").count(), 8, "{log}");
         return;
     }
     use common::EnvVar;
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ds_cuda_{}.gguf", std::process::id()));
-    build_model(&path, false, true);
+    build_model(&path, false, true, N_EXPERT);
     let g = Gguf::open(&path).unwrap();
     let l0: usize = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.0.") && !n.contains("_exps") && t.dims.len() == 2)
         .map(|(_, t)| g.bytes(t).len()).sum();
     let _room = EnvVar::set(&lock, "STRATA_DS_ROOM_GB", &format!("{}", (l0 + 4096) as f64 / 1e9));
     let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", "1");
     let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
-    let run = |host: Option<&str>, chain| {
+    let run = |host: Option<&str>, chain, resident| {
+        let _resident = EnvVar::set(&lock, "STRATA_DS_PREFILL_RESIDENT", resident);
         let _host = host.map(|host| EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host));
         let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", chain);
         let mut m = DsModel::new(&g).unwrap();
@@ -490,10 +554,194 @@ fn cuda_full_chunks() {
         assert!(logits.iter().all(|v| v.is_finite()));
         logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
     };
-    let baseline = run(Some("0"), "0");
-    assert_eq!(run(Some("1"), "0"), baseline);
-    assert_eq!(run(Some("0"), "1"), baseline);
-    assert_eq!(run(None, "1"), baseline);
+    let baseline = run(Some("0"), "0", "0");
+    assert_eq!(run(Some("1"), "0", "0"), baseline);
+    assert_eq!(run(Some("0"), "1", "0"), baseline);
+    assert_eq!(run(None, "1", "0"), baseline);
+    assert_eq!(run(Some("0"), "1", "1"), baseline);
+    // A short chunk beside resident full ones takes the reused host buffers by itself, as with the chain alone.
+    assert_eq!(run(None, "1", "1"), baseline);
     drop(g);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// The expert matrices cached on the part with more plain weights in `cuda_grouped_chunks`.
+const GROUP_SLOTS: usize = 48;
+
+/// The expert budget of `cuda_grouped_chunks`. Both parts of GPU 0 get half of `STRATA_DS_GPU_EXPERTS` (their free
+/// memory is measured before either allocates); part 0 holds layer 0's matrices (`STRATA_DS_ROOM_GB`), part 1 every other
+/// uploaded matrix. Half the budget is the larger plain share plus `GROUP_SLOTS` and a half expert matrices: the half
+/// keeps the slot counts clear of the rounding of a budget given in GB.
+struct GroupBudget { total: usize, p0: usize, p1: usize, ex: usize }
+impl GroupBudget {
+    fn new(g: &Gguf) -> GroupBudget {
+        let uploaded = |n: &str| !n.contains("_exps") && !n.ends_with("token_embd.weight") && !n.contains(".indexer.");
+        let p0: usize = g.tensors.iter().filter(|(n, t)| t.dims.len() == 2 && n.starts_with("blk.0.") && uploaded(n)).map(|(_, t)| g.bytes(t).len()).sum();
+        let all: usize = g.tensors.iter().filter(|(n, t)| t.dims.len() == 2 && uploaded(n)).map(|(_, t)| g.bytes(t).len()).sum();
+        let ex = g.tensors.iter().filter(|(n, _)| n.contains("_exps")).map(|(_, t)| g.bytes(t).len() / N_EXPERT_GROUP).min().unwrap();
+        let p1 = all - p0;
+        GroupBudget { total: 2 * (p0.max(p1) + GROUP_SLOTS * ex + ex / 2), p0, p1, ex }
+    }
+    /// The expert slots of each part.
+    fn slots(&self) -> [usize; 2] { [self.p0, self.p1].map(|plain| (self.total / 2 - plain) / self.ex) }
+}
+
+/// The slot counts of `cuda_grouped_chunks`, on the CPU: those of the stub test that shows its cases evict and restore
+/// (`grouped_gpu_cases_evict_and_need_the_visit_record`), and clear of rounding.
+#[test]
+fn grouped_budget_fixes_the_slot_counts() {
+    let path = std::env::temp_dir().join(format!("strata_group_budget_{}.gguf", std::process::id()));
+    build_model(&path, false, true, N_EXPERT_GROUP);
+    let g = Gguf::open(&path).unwrap();
+    let b = GroupBudget::new(&g);
+    assert_eq!(b.slots(), [52, 48]);
+    for plain in [b.p0, b.p1] {
+        let left = (b.total / 2 - plain) % b.ex;
+        assert!((4096..b.ex - 4096).contains(&left), "{left} of {} bytes over a whole slot", b.ex);
+    }
+    drop(g);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Prompt tokens whose range moves with each 512: the chunks visit different experts.
+fn varied(len: usize) -> Vec<u32> {
+    let mut seed = 11u32;
+    (0..len).map(|i| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((seed >> 16) % 24 + 9 * (i / 512) as u32) % N_VOCAB as u32
+    }).collect()
+}
+
+/// What a child of `cuda_grouped_chunks` printed after its priming prompt: the replay's batches, pending slots, restored
+/// slots and bytes, and what the two runs must share.
+struct GroupRun { log: String, replay: Vec<usize>, evidence: Vec<String> }
+
+/// The conditions without which comparing two runs would say nothing: full coverage by the path under test, no fallback,
+/// one complete replay that restored slots, and every record of the comparison there once.
+fn group_run(log: String, group: usize, len: usize, resident: bool) -> GroupRun {
+    let what = format!("prerequisite, group {group}, {len} tokens, resident {resident}");
+    let log = log.split_once("MEASURED\n").unwrap_or_else(|| panic!("{what}: the priming prompt did not finish\n{log}")).1.to_string();
+    let count = |prefix: &str| log.lines().filter(|l| l.starts_with(prefix)).count();
+    let head = len - 1;
+    let full = |at: usize| (head - at).min(512 * group) / 512;
+    // One record for each GPU part of every forward that kept full chunks resident, at its position.
+    let mut records = 0;
+    for at in (0..head).step_by(512 * group).filter(|&at| resident && full(at) > 0) {
+        for card in 0..2 {
+            let want = format!("DS_PREFILL_RESIDENT {at} layers 2 chunks {} card {card}: ", full(at));
+            assert_eq!(count(&want), 1, "{what}: {want}\n{log}");
+            records += 1;
+        }
+    }
+    assert_eq!(count("DS_PREFILL_RESIDENT "), records, "{what}: records\n{log}");
+    let chained = log.lines().filter(|l| l.starts_with("DS_PREFILL_CHAIN ") && l.ends_with(" 512 1")).count();
+    assert_eq!((chained, count("DS_PREFILL_CHAIN ")), (head / 512 * 2, head / 512 * 2), "{what}: chain\n{log}");
+    assert!(!log.contains("warning: ") && !log.contains("has no effect"), "{what}: a fallback\n{log}");
+    // One replay of every chunk and layer, which moved slots and left none waiting.
+    assert!(!log.contains("DS_LRU pool changed"), "{what}: pool changed\n{log}");
+    assert_eq!(count("DS_LRU replayed "), 1, "{what}: replay\n{log}");
+    let replay: Vec<usize> = log.lines().find(|l| l.starts_with("DS_LRU replayed ")).unwrap().split(' ').filter_map(|w| w.parse().ok()).take(4).collect();
+    assert_eq!(replay[..2], [head.div_ceil(512) * 2, 0], "{what}: batches and pending\n{log}");
+    assert!(replay[2] > 0, "{what}: nothing restored\n{log}");
+    let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let logits: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("LOGITS ")).collect();
+    assert!(logits.len() == 1 && hex(logits[0]), "{what}: logits {logits:?}\n{log}");
+    // Each forward prints one line a part: the groups of chunks, the last prompt token and the two decode steps.
+    let steps: Vec<(usize, usize)> = log.lines().filter(|l| l.starts_with("cuda device ")).map(|l| {
+        let (_, v) = l.split_once(" expert matrix hits ").unwrap_or_else(|| panic!("{what}: device record {l}"));
+        let (hits, uploads) = v.split_once(" uploads ").unwrap_or_else(|| panic!("{what}: device record {l}"));
+        (hits.parse().unwrap_or_else(|_| panic!("{what}: device record {l}")), uploads.parse().unwrap_or_else(|_| panic!("{what}: device record {l}")))
+    }).collect();
+    assert_eq!(steps.len(), 2 * (head.div_ceil(512 * group) + 3), "{what}: device records\n{log}");
+    let mut evidence = vec![format!("logits {}", logits[0])];
+    evidence.extend(steps.iter().enumerate().map(|(i, (hits, uploads))| format!("forward {} part {} hits {hits} uploads {uploads}", i / 2, i % 2)));
+    GroupRun { log, replay, evidence }
+}
+
+#[test]
+fn group_run_refuses_a_comparison_that_would_say_nothing() {
+    let good = "DS_PREFILL_RESIDENT 9 of the priming\nMEASURED\nDS_PREFILL_CHAIN 0 0 512 1\nDS_PREFILL_CHAIN 0 1 512 1\nDS_PREFILL_CHAIN 512 0 512 1\nDS_PREFILL_CHAIN 512 1 512 1\n\
+        DS_PREFILL_RESIDENT 0 layers 2 chunks 2 card 0: slots 99 99\nDS_PREFILL_RESIDENT 0 layers 2 chunks 2 card 1: slots 99 99\n\
+        cuda device 0: weights 38 MiB, attention layers 1, expert matrix hits 6 uploads 5\ncuda device 0: weights 37 MiB, attention layers 1, expert matrix hits 4 uploads 3\n\
+        DS_LRU replayed 4 batches pending 0 restored 93 bytes 7 ms 1.0\n".to_string()
+        + &"cuda device 0: weights 38 MiB, attention layers 1, expert matrix hits 2 uploads 1\n".repeat(6) + "LOGITS 0123456789abcdef\n";
+    let run = |log: String, resident| std::panic::catch_unwind(|| group_run(log, 2, 1025, resident));
+    let ok = run(good.clone(), true).ok().unwrap();
+    assert_eq!((ok.replay, ok.evidence.len()), (vec![4, 0, 93, 7], 1 + 8));
+    assert_eq!(ok.evidence[1..3], ["forward 0 part 0 hits 6 uploads 5", "forward 0 part 1 hits 4 uploads 3"]);
+    let host = good.lines().filter(|l| !l.starts_with("DS_PREFILL_RESIDENT 0")).map(|l| format!("{l}\n")).collect::<String>();
+    assert!(run(host, false).is_ok());
+    for (was, is) in [("MEASURED\n", ""), ("DS_LRU replayed 4 batches pending 0 restored 93 bytes 7 ms 1.0\n", ""),
+            ("LOGITS 0123456789abcdef\n", ""), ("LOGITS 0123456789abcdef", "LOGITS 0123456789abcdeg"), ("LOGITS ", "LOGITS 0123456789abcdef\nLOGITS "),
+            ("cuda device 0: weights 37 MiB, attention layers 1, expert matrix hits 4 uploads 3\n", ""), ("hits 4 uploads 3", "hits 4 uploads"),
+            ("DS_LRU replayed", "DS_LRU pool changed\nDS_LRU replayed"), ("replayed 4", "replayed 2"), ("pending 0", "pending 3"), ("restored 93", "restored 0"),
+            ("card 1", "card 0"), ("DS_PREFILL_RESIDENT 0 layers 2 chunks 2 card 1: slots 99 99\n", ""), ("chunks 2", "chunks 1"), ("DS_PREFILL_CHAIN 512 1 512 1", "DS_PREFILL_CHAIN 512 1 512 0"),
+            ("LOGITS", "warning: DeepSeek prefill left the GPUs\nLOGITS"), ("LOGITS", "note: STRATA_DS_PREFILL_RESIDENT=1 has no effect here\nLOGITS")] {
+        let bad = good.replace(was, is);
+        assert!(bad != good && run(bad, true).is_err(), "accepted: {was:?} as {is:?}");
+    }
+    assert!(run(good, false).is_err(), "resident records in the host run");
+}
+
+/// The process of one run (`group_log`): a priming prompt, then the measured one with two decode steps.
+fn group_child(case: &str) {
+    let (len, path) = case.split_once(',').unwrap();
+    let g = Gguf::open(std::path::Path::new(path)).unwrap();
+    let b = GroupBudget::new(&g);
+    set("STRATA_DS_ROOM_GB", Some(&format!("{}", (b.p0 + 4096) as f64 / 1e9)));
+    set("STRATA_DS_GPU_EXPERTS", Some(&format!("{}", b.total as f64 / 1e9)));
+    let mut m = DsModel::new(&g).unwrap();
+    assert_eq!(m.attn_cards(), [0, 1]);
+    m.prefill(&varied(300));
+    m.reset();
+    assert_eq!(mat::dev_info().unwrap().1, b.slots().iter().sum::<usize>(), "the priming prompt must fill both parts");
+    eprintln!("MEASURED");
+    let mut logits = m.prefill(&varied(len.parse().unwrap()));
+    logits.extend(m.step(17));
+    logits.extend(m.step(5));
+    drop(m);
+    mat::dev_free();
+    assert!(logits.iter().all(|v| v.is_finite()));
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>().hash(&mut h);
+    eprintln!("LOGITS {:016x}", h.finish());
+}
+
+/// What one run in a process of its own printed: `test` calls `group_child` when DS_GROUP_CHILD is set.
+fn group_log(test: &str, path: &std::path::Path, group: usize, len: usize, resident: bool) -> String {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--ignored", "--nocapture"])
+        .env("DS_GROUP_CHILD", format!("{len},{}", path.display())).env("STRATA_DS_GPU", "1").env("STRATA_DS_BACKEND", "cuda")
+        .env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_CHUNK", "512").env("STRATA_DS_PROF", "1")
+        .env("STRATA_DS_CPU_SHARE", "0").env("STRATA_DS_PREFILL_GROUP", group.to_string())
+        .env("STRATA_DS_PREFILL_CHAIN", "1").env("STRATA_DS_PREFILL_RESIDENT", if resident { "1" } else { "0" })
+        .env_remove("STRATA_DS_CPU_ATTN").env_remove("STRATA_MLA_SIMT").env_remove("STRATA_DS_DUMP").env_remove("STRATA_DS_TRACE")
+        .output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "prerequisite, group {group}, {len} tokens, resident {resident}: the run failed\n{log}");
+    log
+}
+
+/// Grouped prefill with the residuals resident (`STRATA_DS_PREFILL_GROUP` 2, 4 and 8) on GPU 0 opened as two parts,
+/// against the same schedule on the host path. A priming prompt fills both parts' expert slots first: a pool with room
+/// makes the prompt fall back to one chunk at a time. Each case runs in its own process.
+#[test]
+#[ignore = "requires CUDA and compiles two variants of the kernels"]
+fn cuda_grouped_chunks() {
+    let _lock = common::gpu_lock();
+    if let Ok(case) = std::env::var("DS_GROUP_CHILD") { return group_child(&case); }
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ds_group_{}.gguf", std::process::id()));
+    build_model(&path, false, true, N_EXPERT_GROUP);
+    let child = |group: usize, len: usize, resident: bool| group_run(group_log("cuda_grouped_chunks", &path, group, len, resident), group, len, resident);
+    // (group, prompt tokens). Full chunks only, so every visit record comes from the resident path; then with a short last
+    // chunk: in a group of its own, beside one full chunk, beside three, and after a group of eight.
+    for (group, len) in [(2, 1025), (4, 2049), (8, 4097), (2, 1300), (2, 1700), (4, 1700), (8, 4300)] {
+        let (host, resident) = (child(group, len, false), child(group, len, true));
+        eprintln!("group {group}, {len} tokens: prerequisites hold on both sides, replay {:?} and {:?}", host.replay, resident.replay);
+        assert_eq!(resident.evidence, host.evidence, "group {group}, {len} tokens\n{}", resident.log);
+        assert_eq!(resident.replay, host.replay, "group {group}, {len} tokens\nthe replays differ");
+        eprintln!("group {group}, {len} tokens: resident matches the host path");
+    }
     std::fs::remove_file(path).unwrap();
 }

@@ -656,6 +656,17 @@ fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> Stri
 /// This is the CUDA launch gate only: `Gpu::mmq` stays the pure type policy shared with Vulkan and the tests.
 fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 
+/// Make the quantized rows' buffer `need` bytes long, the old one beside the new, which holds no rows yet. With --vram-margin,
+/// the smaller buffer goes back to the stream's pool before the floor check and the new allocation (which may reuse it in
+/// stream order): holding both while growing (a short prompt, then a full chunk) needs old + new above the margin, more than
+/// the lazy scratch reserve leaves. No sync, so this also holds inside a graph capture.
+fn grow_q8<B>(q8: &mut (B, Option<[u64; 4]>), need: usize, margin: bool, len: impl Fn(&B) -> usize, alloc: impl Fn(usize) -> anyhow::Result<B>) -> anyhow::Result<()> {
+    if len(&q8.0) >= need { return Ok(()); }
+    if margin && len(&q8.0) >= 1 << 20 { *q8 = (alloc(1)?, None); }
+    *q8 = (alloc(need)?, None);
+    Ok(())
+}
+
 /// The dynamic shared memory a launch of kernel `name` can request, with its family for the startup log: the fixed
 /// maximum of the attention prefill (`attn_prefill_smem`, the only place that knows the tile layout) and of the
 /// decode GQA kernels (8 query slices per head group plus the cp.async K/V chunks at head_dim 128/256, `attn`),
@@ -1029,6 +1040,8 @@ impl Gpu {
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
         let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
+        let hc = chain && std::env::var("STRATA_DS_PREFILL_RESIDENT").as_deref() == Ok("1");
+        let src = if hc { format!("{src}\n{}", include_str!("ds_hc.cu")) } else { src };
         let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
@@ -1081,6 +1094,9 @@ impl Gpu {
         for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
         if chain {
             fns.insert("ds_transpose".to_string(), module.load_function("ds_transpose").context("kernel ds_transpose")?);
+        }
+        if hc {
+            for k in DS_HC { fns.insert(k.to_string(), module.load_function(k).with_context(|| format!("kernel {k}"))?); }
         }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
@@ -1351,25 +1367,22 @@ impl Gpu {
         Ok(())
     }
 
+    /// Bytes of `n_x` quantized input rows of the int8 GEMM (rows x (cols + scales)); `None` when `ty` or `cols` selects the f16 path.
+    fn q8_need(&self, ty: GgmlType, cols: usize, n_x: usize) -> Option<usize> {
+        ((self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128)).then(|| n_x * (cols + cols / 8 + cols / 4))
+    }
+
+    fn q8_room(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), need: usize) -> anyhow::Result<()> {
+        grow_q8(q8, need, self.margin.load(Relaxed) > 0, |b| b.len(), |n| { self.check_floor(n)?; Ok(self.stream.alloc_zeros::<u8>(n)?) })
+    }
+
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !(self.int8_mma || self.dp4a_gemm) || !self.mmq_on(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        let Some(need) = self.q8_need(ty, cols, n_x) else { return Ok(None) };
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
-        let need = n_x * (cols + cols / 8 + cols / 4);
-        if q8.0.len() < need {
-            // With --vram-margin, the smaller buffer goes back to the stream's pool before the floor check and the
-            // new allocation (which may reuse it in stream order): holding both while growing (a short prompt, then
-            // a full chunk) needs old + new above the margin, more than the lazy scratch reserve leaves. No sync, so
-            // this also holds inside a graph capture.
-            if self.margin.load(Relaxed) > 0 && q8.0.len() >= 1 << 20 {
-                q8.0 = self.stream.alloc_zeros::<u8>(1)?;
-                q8.1 = None;
-            }
-            self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
-            q8.0 = self.stream.alloc_zeros::<u8>(need)?;
-        }
+        self.q8_room(q8, need)?;
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
@@ -1560,6 +1573,25 @@ pub(crate) fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (
 }
 
 impl Gpu {
+    /// `mla_attn` of a prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
+    fn mla_tc(nt: usize, nh: usize, hd: usize, vd: usize, qp: u64) -> bool {
+        (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none()
+    }
+
+    /// The splits of an `mla_attn` with `hb` heads a block, and the buffer of their partial rows. The caller
+    /// holds its lock until the launches are queued.
+    fn mla_split(&self, nt: usize, nh: usize, hb: usize, vd: usize, nmax: usize) -> anyhow::Result<(usize, u64, std::sync::MutexGuard<'_, Option<Buf>>)> {
+        // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
+        let blocks = nt * nh / hb;
+        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
+        // Every split writes its whole partial row, so the reused buffer needs no clearing.
+        let mut part = self.mla_part.lock().unwrap();
+        let need = nt * nh * nsp * (vd + 2) * 4;
+        if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
+        let pa = if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 };
+        Ok((nsp, pa, part))
+    }
+
     /// `ink_attn_pick` for this device (`STRATA_DS_ATTN_OLD=1` keeps the scalar kernel for a measurement window; the
     /// flags are cached in `flags` at `Gpu` creation).
     pub(crate) fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
@@ -1757,6 +1789,13 @@ impl DeviceTimer for CudaTimer {
         unsafe { f(&mut ms, self.start.cu_event(), self.end.cu_event()) }.result()?;
         Ok(std::time::Duration::from_secs_f64(f64::from(ms).max(0.0) / 1000.0))
     }
+}
+
+/// The kernels of `ds_hc.cu`, compiled with `STRATA_DS_PREFILL_CHAIN=1` and `STRATA_DS_PREFILL_RESIDENT=1`.
+const DS_HC: [&str; 3] = ["ds_hc_collapse", "ds_hc_rms", "ds_hc_post"];
+fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(rows > 0 && n > 0 && rows <= (i32::MAX as usize / 4) / n, "ds_hc: {rows} rows of {n}");
+    Ok(())
 }
 
 impl Backend for Gpu {
@@ -2206,6 +2245,10 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn reserve_gemm_x(&self, w: &GpuTensor, n: usize) -> anyhow::Result<()> {
+        self.q8_need(w.ty, w.cols, n).map_or(Ok(()), |need| self.q8_room(&mut self.q8.lock().unwrap(), need))
+    }
+
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (c, rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
@@ -2504,6 +2547,26 @@ impl Backend for Gpu {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
     }
+    fn ds_hc(&self) -> bool { DS_HC.iter().all(|k| self.fns.contains_key(*k)) }
+    fn ds_hc_collapse(&self, xs: u64, c: u64, y: u64, rows: usize, n: usize) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        launch!(self, "ds_hc_collapse", Self::grid(rows * n), xs, c, y, rows as i32, n as i32);
+        Ok(())
+    }
+    fn ds_hc_rms(&self, x: u64, w: u64, y: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        // A warp a row, four warps a block.
+        launch!(self, "ds_hc_rms", cfg((rows.div_ceil(4) as u32, 1), 128, 0), x, w, y, rows as i32, n as i32, eps);
+        Ok(())
+    }
+    fn ds_hc_post(&self, xs: u64, f: u64, c: u64, rows: usize, n: usize) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        launch!(self, "ds_hc_post", Self::grid(rows * n), xs, f, c, rows as i32, n as i32);
+        Ok(())
+    }
+    fn mla_reserve(&self, nt: usize, nh: usize, hd: usize, vd: usize, nmax: usize) -> anyhow::Result<()> {
+        self.mla_split(nt, nh, if Self::mla_tc(nt, nh, hd, vd, 0) { 32 } else { 4 }, vd, nmax).map(|_| ())
+    }
     fn ds_prefill_chain(&self) -> bool { self.fns.contains_key("ds_transpose") }
     fn ds_transpose(&self, x: u64, y: u64, outer: usize, inner: usize, width: usize) -> anyhow::Result<()> {
         let n = outer.checked_mul(inner).and_then(|x| x.checked_mul(width)).unwrap_or(0);
@@ -2789,20 +2852,12 @@ impl Backend for Gpu {
     }
 
     fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
-        // A prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
-        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none();
+        let tc = Self::mla_tc(nt, nh, hd, vd, qp);
         anyhow::ensure!(tc || (qp == 0 && qsc == 1.0), "mla_attn: split or scaled queries need the tensor-core kernel");
         let hb = if tc { 32 } else { 4 };
         let smem = if tc { 4 * 32 * (hd + 8) + 4 * (32 * 33 + 32 * 20 + 64) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem as usize, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
-        // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
-        let blocks = nt * nh / hb;
-        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
-        // Every split writes its whole partial row, so the reused buffer needs no clearing.
-        let mut part = self.mla_part.lock().unwrap();
-        let need = nt * nh * nsp * (vd + 2) * 4;
-        if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
-        let pa = if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 };
+        let (nsp, pa, _part) = self.mla_split(nt, nh, hb, vd, nmax)?;
         let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
         if tc {
             launch!(self, "mla_attn_tc", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
@@ -3409,6 +3464,18 @@ mod tests {
         super::nvrtc::cubin(SRC, "sm_70").expect("NVRTC 12.x must compile for sm_70 without a GPU");
     }
 
+    /// The hyper-connection kernels of the resident DeepSeek prefill, on their own and without a device.
+    #[test]
+    fn nvrtc_compiles_ds_hc() {
+        if !super::nvrtc::present() { return; }
+        // NVRTC 13 dropped sm_70.
+        let volta = super::nvrtc::version().is_some_and(|v| v.0 == 12);
+        for arch in ["sm_70", "sm_75", "sm_86"].into_iter().skip(usize::from(!volta)) {
+            let code = super::nvrtc::cubin(include_str!("ds_hc.cu"), arch).unwrap_or_else(|e| panic!("{arch} must compile: {e:#}"));
+            for k in super::DS_HC { assert!(code.windows(k.len()).any(|w| w == k.as_bytes()), "{arch}: {k}"); }
+        }
+    }
+
     /// M1-T2..M1-T6, CPU-only (no device, no model, no `STRATA_MODEL`): the full generated source must produce a
     /// cubin for sm_70 **and** for sm_80. The last sm_70 blocker, `mma.m16n8k16`, is a CUDA-core fallback since
     /// M1-T4 (`src/cuda/kernels.cu:mma16816`), so no blocker list remains: any sm_70 diagnostic is a regression.
@@ -3695,6 +3762,28 @@ mod tests {
         assert!(!super::kv_legacy_symmetric(2, 0));
         assert!(!super::kv_legacy_symmetric(4, 4));
         assert!(!super::kv_legacy_symmetric(10, 10));
+    }
+
+    /// The quantized rows' buffer: large enough already, it keeps its rows. Grown, it holds none, whoever asked. The old buffer
+    /// lives until the new one is there, with a margin only a byte of it. Refused, the old one and its rows stay.
+    #[test]
+    fn a_grown_input_buffer_holds_no_rows() {
+        use std::cell::RefCell;
+        let (key, asked) = (Some([1, 2, 3, 4]), RefCell::new(vec![]));
+        let alloc = |n: usize| { asked.borrow_mut().push(n); anyhow::ensure!(n < 9 << 20, "refused"); Ok(vec![0u8; n]) };
+        let mut q8 = (vec![0u8; 2 << 20], key);
+        super::grow_q8(&mut q8, 2 << 20, true, Vec::len, alloc).unwrap();
+        assert!(q8.1 == key && asked.borrow().is_empty());
+        super::grow_q8(&mut q8, 3 << 20, false, Vec::len, alloc).unwrap();
+        assert_eq!((q8.0.len(), q8.1, asked.take()), (3 << 20, None, vec![3 << 20]));
+        q8.1 = key;
+        assert!(super::grow_q8(&mut q8, 9 << 20, false, Vec::len, alloc).is_err());
+        assert_eq!((q8.0.len(), q8.1, asked.take()), (3 << 20, key, vec![9 << 20]));
+        super::grow_q8(&mut q8, 4 << 20, true, Vec::len, alloc).unwrap();
+        assert_eq!((q8.0.len(), q8.1, asked.take()), (4 << 20, None, vec![1, 4 << 20]));
+        q8.1 = key;
+        assert!(super::grow_q8(&mut q8, 9 << 20, true, Vec::len, alloc).is_err());
+        assert_eq!((q8.0.len(), q8.1), (1, None));
     }
 
     /// M1-T5, CPU-only: the int8 prefill GEMM needs int8 tensor cores, which Volta (7.x) lacks; every sm_80+ part

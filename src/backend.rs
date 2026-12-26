@@ -474,6 +474,8 @@ pub trait Backend: Send {
     /// y[m] (op) W x[m] for positions m < n, x and y rows `x_stride` / `y_stride` floats apart.
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()>;
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Only the memory `gemm_dense` keeps for `n` quantized rows of `w`'s input, where it quantizes them.
+    fn reserve_gemm_x(&self, _w: &GpuTensor, _n: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each
@@ -701,9 +703,19 @@ pub trait Backend: Send {
     /// Batched ds_rope reads one coefficient row per token. ds_transpose swaps
     /// the first two axes of an [outer, inner, width] array of 32-bit words.
     fn ds_prefill_chain(&self) -> bool { false }
+    /// Make the buffer that `mla_attn` keeps for such a call, if it needs one.
+    fn mla_reserve(&self, _nt: usize, _nh: usize, _hd: usize, _vd: usize, _nmax: usize) -> anyhow::Result<()> { Ok(()) }
     fn ds_transpose(&self, _x: u64, _y: u64, _outer: usize, _inner: usize, _width: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: ds_transpose not implemented", self.name())
     }
+    /// Whether the kernels of DeepSeek-V4.1's hyper-connections (`ops::hc_collapse`, `rms_norm`, `rms_norm_w` and
+    /// `hc_post`, to the bit) are loaded: `rows` tokens of four streams of `n` at `xs`, 24 coefficients a token at `c`.
+    fn ds_hc(&self) -> bool { false }
+    fn ds_hc_collapse(&self, _xs: u64, _c: u64, _y: u64, _rows: usize, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_hc_collapse not implemented", self.name()) }
+    /// `w` (0: none) scales the columns after the norm.
+    fn ds_hc_rms(&self, _x: u64, _w: u64, _y: u64, _rows: usize, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: ds_hc_rms not implemented", self.name()) }
+    /// In place: `xs` takes the streams mixed with the sublayer's output `f`.
+    fn ds_hc_post(&self, _xs: u64, _f: u64, _c: u64, _rows: usize, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_hc_post not implemented", self.name()) }
     /// Beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) as in `situ`, directly quantized as `quant_xq` into `xq`.
     fn situ_q(&self, _y: u64, _n: usize, _rows: usize, _scale: u64, _beta: f32, _lb: f32, _xq: u64) -> anyhow::Result<()> { anyhow::bail!("{}: situ_q not implemented", self.name()) }
     /// `x[i] = cap * tanh(x[i] / cap)` for `i < n`.
