@@ -4703,17 +4703,17 @@ mod neon_dp {
         bs
     }
 
-    /// Two Q6_K rows at once sharing `xq` loads in NEON registers (huge win on 248k-row lm_head!).
-
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::cpu_moe::{dot_iq4xs as ref_iq4xs, dot_q4k as ref_q4k, dot_q6k as ref_q6k, dot_q8_0 as ref_q8_0, quantize_q8k};
+        use crate::cpu_moe::{dot_iq4xs as ref_iq4xs, dot_q3k as ref_q3k, dot_q4k as ref_q4k, dot_q6k as ref_q6k, dot_q8_0 as ref_q8_0, quantize_q8k};
 
         #[test]
         fn neon_dp_matches_scalar() {
             let x: Vec<f32> = (0..512).map(|i| (i as f32 * 0.37).sin() * 2.5).collect();
             let xq = quantize_q8k(&x);
+            let mut q3_row: Vec<u8> = (0..220).map(|i| ((i * 47 + 23) & 0xFF) as u8).collect();
+            for blk in q3_row.chunks_exact_mut(110) { blk[108] = 0x00; blk[109] = 0x38; }
             let mut q4_row: Vec<u8> = (0..288).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
             for blk in q4_row.chunks_exact_mut(144) {
                 blk[0] = 0x00; blk[1] = 0x38;
@@ -4726,12 +4726,14 @@ mod neon_dp {
             let mut iq4_row: Vec<u8> = (0..272).map(|i| ((i * 61 + 13) & 0xFF) as u8).collect();
             for blk in iq4_row.chunks_exact_mut(136) { blk[0] = 0x00; blk[1] = 0x38; }
 
+            assert!((dot_q3k(&q3_row, &xq) - ref_q3k(&q3_row, &xq)).abs() < 1e-3);
             assert!((dot_q4k(&q4_row, &xq) - ref_q4k(&q4_row, &xq)).abs() < 1e-3);
             assert!((dot_q6k(&q6_row, &xq) - ref_q6k(&q6_row, &xq)).abs() < 1e-3);
             assert!((dot_q8_0(&q8_row, &xq) - ref_q8_0(&q8_row, &xq)).abs() < 1e-3);
             assert!((dot_iq4xs(&iq4_row, &xq) - ref_iq4xs(&iq4_row, &xq)).abs() < 1e-3);
             let x128 = quantize_q8k(&x[..128]);
             assert!((dot_q8_0(&q8_row[..136], &x128) - ref_q8_0(&q8_row[..136], &x128)).abs() < 1e-3);
+            assert!((dot4_q3k(&q3_row, [&xq, &xq, &xq, &xq])[0] - ref_q3k(&q3_row, &xq)).abs() < 1e-3);
             assert!((dot4_q4k(&q4_row, [&xq, &xq, &xq, &xq])[0] - ref_q4k(&q4_row, &xq)).abs() < 1e-3);
             assert!((dot4_q6k(&q6_row, [&xq, &xq, &xq, &xq])[0] - ref_q6k(&q6_row, &xq)).abs() < 1e-3);
             assert!((dot4_q8_0(&q8_row, [&xq, &xq, &xq, &xq])[0] - ref_q8_0(&q8_row, &xq)).abs() < 1e-3);
@@ -4742,7 +4744,7 @@ mod neon_dp {
 
 pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    if std::env::var_os("STRATA_SCALAR").is_none() {
+    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var("STRATA_CPU_SHARED_INT").as_deref() != Ok("1") {
         match ty {
             GgmlType::Q4K => return Some(neon_dp::dot_q4k),
             GgmlType::Q6K => return Some(neon_dp::dot_q6k),
@@ -4851,7 +4853,7 @@ fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
 /// four sums do not wait for each other. None where no such kernel exists; the caller then uses `int_dot`.
 pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    if std::env::var_os("STRATA_SCALAR").is_none() {
+    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var("STRATA_CPU_SHARED_INT").as_deref() != Ok("1") {
         match ty {
             GgmlType::Q4K => return Some(neon_dp::dot4_q4k),
             GgmlType::Q6K => return Some(neon_dp::dot4_q6k),
@@ -5074,7 +5076,7 @@ pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &
             for k in k..ys.len() { ys[k] = dot(row(k), xq) * t.scale; }
         });
     }
-    let chunk = (y.len() / 16).clamp(32, 512);
+    let chunk = (y.len() / (rayon::current_num_threads() * 4).max(16)).clamp(32, 512);
     y.par_chunks_mut(chunk).enumerate().for_each(|(c, ys)| {
         let base_r = c * chunk;
         for (k, v) in ys.iter_mut().enumerate() {
