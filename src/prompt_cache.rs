@@ -264,6 +264,8 @@ impl Store {
             }
         }
         recovered.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.stats.last_access));
+        // A newly persisted entry must sort ahead of the recovered entries on the next open.
+        if let Some((_, newest)) = recovered.first() { s.clock = newest.stats.last_access.saturating_add(1); }
         s.entries = recovered.into_iter().map(|(_, e)| e).collect();
         s.disk = Some(disk);
         if let Some(disk) = &s.disk { disk.gc()?; }
@@ -975,6 +977,24 @@ mod tests {
     }
 
     fn ids(n: u32) -> Vec<u32> { (1..=n).collect() }
+    #[test]
+    fn new_entries_stay_newest_across_two_restarts() {
+        let dir = std::env::temp_dir().join(format!("strata-clock-{}-{:?}", std::process::id(), std::thread::current().id()));
+        {
+            let mut store = Store::with_disk(&dir).unwrap();
+            for owner in 1..=3 { store.push(snap(owner, &ids(17), &[1; 17])).unwrap(); }
+        }
+        {
+            let mut store = Store::with_disk(&dir).unwrap();
+            store.push(snap(4, &ids(17), &[1; 17])).unwrap();
+        }
+        let store = Store::with_disk(&dir).unwrap();
+        let owners: Vec<_> = store.iter().map(|e| e.owner).collect();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(owners, [4, 3, 2, 1]);
+    }
+
 
     /// Like `snap`, but with a distinct slot byte so checkpoints don't dedupe across entries.
     fn snap_slot(owner: u64, ids: &[u32], kv: &[u8], slot_byte: u8) -> Snapshot {
