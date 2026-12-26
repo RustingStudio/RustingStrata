@@ -854,6 +854,8 @@ function drop(sel, row = o => esc(o.textContent)) {
   btn.onclick = () => { if (!list.children.length) return; open(list.hidden); if (!list.hidden) (list.querySelector('.on') || list.firstChild).focus(); };
   box.onkeydown = e => {
     if (list.hidden) return;
+    // Let the browser tab from the button, past the whole list in either direction.
+    if (e.key === 'Tab') { open(false); btn.focus(); return; }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); open(false); btn.focus(); }
     const step = e.key === 'ArrowDown' ? 'nextSibling' : e.key === 'ArrowUp' ? 'previousSibling' : '';
     if (step && list.contains(document.activeElement)) { e.preventDefault(); document.activeElement[step]?.focus(); }
@@ -3040,6 +3042,16 @@ function selftest() {
         && !canCompact([...p, { compact: true }, ...p], 2);
     }],
     ['every menu has a name', () => [...document.querySelectorAll('.dropbtn')].every(b => !['', 'null'].includes(b.getAttribute('aria-label')))],
+    ['Tab leaves a menu without changing the choice', () => {
+      const box = el('div'), sel = el('select');
+      sel.append(new Option('one'), new Option('two')); box.append(sel); drop(sel);
+      const btn = box.querySelector('.dropbtn'), list = box.querySelector('.droplist');
+      return [false, true].every(shiftKey => {
+        btn.click();
+        const tab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+        return !list.hidden && list.lastChild.dispatchEvent(tab) && list.hidden && btn.getAttribute('aria-expanded') === 'false' && sel.value === 'one';
+      });
+    }],
     ['load options', () => {
       const ids = ['emmproj', 'eple', 'ecache', 'emargin', 'eplerows'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
       try {
