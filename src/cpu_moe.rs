@@ -6685,9 +6685,13 @@ mod tests {
             let dec_nw: f64 = want_dec.iter().map(|&w| f64::from(w) * f64::from(w)).sum::<f64>().sqrt();
             assert!(dec_dot / (dec_ng * dec_nw) > 0.99, "{tag} decode cosine similarity");
 
-            // Prefill path: default matches experts_multi(), opt-in exercises Q8O.
+            // Keep the reference independent of STRATA_Q8O and the fused path under test.
             scratch.run_fused_pairs_with_q8o(&m, 0, &hs, &pairs, false);
-            let want = experts_multi(&m, 0, &hs, &sels);
+            let mut want = vec![vec![0.0f32; ne]; hs.len()];
+            let rows = expert_rows_two_pass(&m, 0, &hs, &pairs);
+            for (row, &(t, _, w)) in rows.chunks_exact(ne).zip(&pairs) {
+                for (y, x) in want[t].iter_mut().zip(row) { *y += w * x; }
+            }
             let mut default_ys = vec![vec![0.0f32; ne]; hs.len()];
             for (p, &(t, _, w)) in pairs.iter().enumerate() {
                 let (at, gl, j) = scratch.loc[p];
