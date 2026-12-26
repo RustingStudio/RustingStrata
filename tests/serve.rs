@@ -2236,7 +2236,9 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     let cfg = dir.join("cfg");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&cfg).unwrap();
-    for f in ["a.gguf", "b.gguf", "c.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
+    for f in ["a.gguf", "b.gguf", "c.gguf", "chat+v2 small.gguf", "chat+v2%20small.gguf", "模型.gguf"] {
+        std::fs::write(dir.join(f), b"GGUFjunk").unwrap();
+    }
 
     let cache = dir.join("rusting_strata");
     std::fs::create_dir_all(&cache).unwrap();
@@ -2278,6 +2280,17 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
         let (_, list) = req("GET", "/v1/models", "");
         let ids: Vec<_> = list["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
         assert!(ids.starts_with(&["vision", "text", "big"]), "{ids:?}");
+        // Decode each listed ID exactly once. A plus in the path is literal.
+        for (id, path) in [
+            ("chat+v2 small", "chat+v2%20small"),
+            ("chat+v2%20small", "chat+v2%2520small"),
+            ("模型", "%E6%A8%A1%E5%9E%8B"),
+        ] {
+            assert!(ids.contains(&id), "{ids:?}");
+            let (st, model) = req("GET", &format!("/v1/models/{path}?x=1"), "");
+            assert!(st.contains("200") && model["id"] == id, "{st} {model}");
+        }
+        assert!(req("GET", "/v1/models/no%20such%20model", "").0.contains("404"));
 
         // Same GGUF as vision, but this section accepts two margins and gets as far as opening the file.
         let (st, v) = req("POST", "/api/load", r#"{"model":"text","options":{"vram_margin":"512,256"}}"#);

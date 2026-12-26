@@ -916,6 +916,7 @@ dependencies = [
  "memmap2",
  "minijinja",
  "minijinja-contrib",
+ "percent-encoding",
  "rayon",
  "serde",
  "serde_json",

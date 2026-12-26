@@ -536,7 +536,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | Route | What it does |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions, streamed or not. |
-| `GET /v1/models/{id}` | One model visible to this key, or 404. |
+| `GET /v1/models/{id}` | One model visible to this key, or 404. Percent-encode the ID in the path (`%20` for a space, `%25` for a literal percent sign). |
 | `GET /v1/models` | The loaded model first, then every other model the chat page offers. |
 | `POST /v1/messages` | Anthropic Messages API: text, `tool_use` and `tool_result` blocks, the key in `x-api-key`. |
 | `POST /v1/messages/count_tokens` | Token count of a Messages request. |
