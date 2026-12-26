@@ -473,6 +473,9 @@ pub trait Backend: Send {
     fn int8_gemm(&self, ty: GgmlType) -> bool;
     /// y[m] (op) W x[m] for positions m < n, x and y rows `x_stride` / `y_stride` floats apart.
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()>;
+    /// Whether `gemvn` (1 to 4 rows) or `gemm_dense` with `act` 0 takes `n` rows of `cols` floats on a matrix of type `ty` as the
+    /// backend's own buffers are now, without growing one. The launch can still fail. False where that is not known.
+    fn rows_ready(&self, _ty: GgmlType, _cols: usize, _n: usize) -> bool { false }
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;

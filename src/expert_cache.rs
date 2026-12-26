@@ -891,6 +891,7 @@ pub(crate) mod tests {
     /// A backend that only records what `map_experts` asks of it: `pin` says how each `pin_host` call answers, and
     /// `under` maps a host pointer to the device address `host_ptr` hands out (a `None` hides the range).
     struct StubPin {
+        rows: Option<std::sync::Arc<RowsGpu>>,
         copy: Option<Box<dyn Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync>>,
         /// `dtod` calls it with the source address, the destination address and the bytes.
         moved: Option<Box<dyn Fn(u64, u64, usize) + Send + Sync>>,
@@ -971,7 +972,7 @@ pub(crate) mod tests {
     }
     impl StubPin {
         fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
-            StubPin { copy: None, moved: None, used: None, vulkan: false, card: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
+            StubPin { rows: None, copy: None, moved: None, used: None, vulkan: false, card: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
         }
         fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
     }
@@ -988,10 +989,125 @@ pub(crate) mod tests {
         (stub.used, stub.vulkan) = (Some(used), true);
         Box::new(stub)
     }
+    /// A launch a `rows_stub` made: the kernel, the matrix's shape and bits, the input's bits.
+    pub(crate) type Launch = (&'static str, usize, usize, Vec<u32>, Vec<u32>);
+    pub(crate) enum Queued { Copy(Vec<u8>, u64), Rows(&'static str, crate::backend::GpuTensor, usize, [u64; 4]) }
+    /// A GPU whose memory is the host's and whose three row kernels compute, each with a rounding of its own. As on CUDA nothing runs before
+    /// somebody waits, freed bytes are back only after that, and a GEMM keeps its quantized input, which grows while the old one is still there.
+    /// A launch or copy outside what was allocated panics.
+    #[derive(Default)]
+    pub(crate) struct RowsGpu {
+        pub queue: std::sync::Mutex<Vec<Queued>>,
+        pub launched: std::sync::Mutex<Vec<Launch>>,
+        /// Every allocation in order, the kept input's too: its bytes, and whether there was room.
+        pub asked: std::sync::Mutex<Vec<(usize, bool)>>,
+        /// What may be read or written: address and bytes.
+        pub held: std::sync::Mutex<Vec<(u64, usize)>>,
+        /// 'u'pload, 'l'aunch, 'x' refused launch and 'r'ead with this GPU's `kind`, in one list for the GPUs that share it.
+        pub log: std::sync::Arc<std::sync::Mutex<Vec<(usize, char)>>>,
+        /// Bytes left, freed but not back, the fewest there were, bytes of the kept input, readbacks.
+        pub left: std::sync::atomic::AtomicUsize, pub late: std::sync::atomic::AtomicUsize, pub least: std::sync::atomic::AtomicUsize, pub kept: std::sync::atomic::AtomicUsize, pub reads: std::sync::atomic::AtomicUsize,
+        /// Its generation: each rounds differently.
+        pub kind: usize,
+        /// The columns whose GEMM reads floats and keeps nothing; under a VRAM margin the kept input goes before a larger one comes (always:
+        /// harsher than CUDA, which does that from 1 MiB on); whether it cannot say what allocates.
+        pub floats: usize, pub margin: bool, pub mute: bool,
+        /// Copies that fail: 'u' an upload before it is queued, 'U' after that, 'r' a readback; with how many of its kind go well before it.
+        pub faults: std::sync::Mutex<Vec<(char, usize)>>,
+        /// Launches to refuse once, so that a second try would be seen: the kernel and the matrix's address.
+        pub refuse: std::sync::Mutex<Vec<(&'static str, u64)>>,
+        /// The refusals there were: the matrix, and the launches before and after it that one readback waited for.
+        pub refused: std::sync::Mutex<Vec<(u64, usize, usize)>>, pub open: std::sync::atomic::AtomicUsize,
+    }
+    struct Taken(#[allow(dead_code)] Vec<u64>, usize, std::sync::Arc<RowsGpu>);
+    impl Drop for Taken {
+        fn drop(&mut self) { self.2.run(); self.2.held.lock().unwrap().retain(|h| h.0 != self.0.as_ptr() as u64); self.2.late.fetch_add(self.1, std::sync::atomic::Ordering::SeqCst); }
+    }
+    impl RowsGpu {
+        fn take(&self, bytes: usize) -> anyhow::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = self.left.load(SeqCst);
+            self.asked.lock().unwrap().push((bytes, bytes <= left));
+            anyhow::ensure!(bytes <= left, "out of memory");
+            self.left.store(left - bytes, SeqCst);
+            self.least.fetch_min(left - bytes, SeqCst);
+            Ok(())
+        }
+        fn note(&self, what: char) { self.log.lock().unwrap().push((self.kind, what)); }
+        fn fails(&self, what: char) -> bool {
+            let mut f = self.faults.lock().unwrap();
+            let hit = f.contains(&(what, 0));
+            *f = f.iter().filter(|x| **x != (what, 0)).map(|&(w, n)| (w, n - usize::from(w == what))).collect();
+            hit
+        }
+        fn inside(&self, at: u64, floats: usize) { assert!(self.held.lock().unwrap().iter().any(|&(a, n)| a <= at && at + 4 * floats as u64 <= a + n as u64), "{floats} floats outside the buffers"); }
+        fn run(&self) {
+            let at = |p: u64, n: usize| unsafe { std::slice::from_raw_parts(p as *const f32, n) };
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            for q in std::mem::take(&mut *self.queue.lock().unwrap()) {
+                match q {
+                    Queued::Copy(src, to) => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), to as *mut u8, src.len()) },
+                    Queued::Rows(name, w, n, [x, xs, y, ys]) => {
+                        let (m, mut seen) = (at(w.ptr, w.rows * w.cols), vec![]);
+                        for t in 0..n as u64 {
+                            let x = at(x + 4 * t * xs, w.cols);
+                            seen.extend(bits(x));
+                            let y = unsafe { std::slice::from_raw_parts_mut((y + 4 * t * ys) as *mut f32, w.rows) };
+                            for (y, m) in y.iter_mut().zip(m.chunks_exact(w.cols)) {
+                                let mut v: Vec<f32> = m.iter().zip(x).map(|(a, b)| a * b).collect();
+                                match name { "gemm" => {} "gemvn" => v.reverse(), _ => v.rotate_left(3) }
+                                v.rotate_left(self.kind);
+                                *y = w.scale * v.iter().sum::<f32>();
+                            }
+                        }
+                        self.launched.lock().unwrap().push((name, w.rows, w.cols, bits(m), seen));
+                    }
+                }
+            }
+        }
+        fn launch(&self, name: &'static str, w: &crate::backend::GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize, act: i32) -> anyhow::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            assert!(act == 0 && n > 0, "activation or mode {act}, {n} rows");
+            for (at, floats) in [(w.ptr, w.rows * w.cols), (x, (n - 1) * xs + w.cols), (y, (n - 1) * ys + w.rows)] { self.inside(at, floats); }
+            if name == "gemm" && !self.ready(w.cols, n) {
+                if self.margin { self.late.fetch_add(self.kept.swap(0, SeqCst), SeqCst); }
+                self.take(n * w.cols * 11 / 8)?;
+                self.late.fetch_add(self.kept.swap(n * w.cols * 11 / 8, SeqCst), SeqCst);
+            }
+            self.run_copies();
+            if self.refuse.lock().unwrap().extract_if(.., |r| *r == (name, w.ptr)).count() > 0 {
+                let before = self.queue.lock().unwrap().iter().filter(|q| matches!(q, Queued::Rows(..))).count();
+                self.refused.lock().unwrap().push((w.ptr, before, 0));
+                self.open.fetch_add(1, SeqCst);
+                self.note('x');
+                anyhow::bail!("injected");
+            }
+            for r in self.refused.lock().unwrap().iter_mut().rev().take(self.open.load(SeqCst)) { r.2 += 1; }
+            self.note('l');
+            self.queue.lock().unwrap().push(Queued::Rows(name, w.clone(), n, [x, xs as u64, y, ys as u64]));
+            Ok(())
+        }
+        /// Copies at the front of the queue have nothing to wait for.
+        fn run_copies(&self) { if self.queue.lock().unwrap().iter().all(|q| matches!(q, Queued::Copy(..))) { self.run(); } }
+        fn ready(&self, cols: usize, n: usize) -> bool { cols == self.floats || self.kept.load(std::sync::atomic::Ordering::SeqCst) >= n * cols * 11 / 8 }
+    }
+    pub(crate) fn rows_stub(gpu: std::sync::Arc<RowsGpu>) -> Box<dyn Backend> {
+        let mut stub = StubPin::new(|_| Ok(false), vec![]);
+        stub.rows = Some(gpu);
+        Box::new(stub)
+    }
     impl Backend for StubPin {
+        fn rows_ready(&self, _ty: GgmlType, cols: usize, n: usize) -> bool { self.rows.as_ref().is_some_and(|g| !g.mute && (n <= 4 || g.ready(cols, n))) }
         fn name(&self) -> &'static str { if self.vulkan { "vulkan" } else { "stub-pin" } }
         fn device(&self) -> String { "stub pin".into() }
         fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+            if let Some(g) = &self.rows {
+                g.take(bytes)?;
+                let mut v = vec![0u64; bytes.div_ceil(8)];
+                let at = v.as_mut_ptr() as u64;
+                g.held.lock().unwrap().push((at, bytes));
+                return Ok(Buf::new(at, bytes, Taken(v, bytes, g.clone())));
+            }
             if let Some(c) = &self.card {
                 anyhow::ensure!(c.used() + bytes <= c.size, "the card is full");
                 c.add(bytes);
@@ -1000,9 +1116,30 @@ pub(crate) mod tests {
             Ok(Buf::new(0x1000, bytes.max(1), ()))
         }
         fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            if let Some(g) = &self.rows {
+                g.inside(dst.addr() + off as u64, src.len().div_ceil(4));
+                anyhow::ensure!(!g.fails('u'), "an upload that was not queued");
+                g.note('u');
+                g.open.store(0, std::sync::atomic::Ordering::SeqCst);
+                g.queue.lock().unwrap().push(Queued::Copy(src.to_vec(), dst.addr() + off as u64));
+                anyhow::ensure!(!g.fails('U'), "an upload that failed once it was queued");
+                return Ok(());
+            }
             self.copy.as_ref().map_or(Ok(()), |copy| copy(src, dst.addr() + off as u64))
         }
-        fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
+        fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+            if let Some(g) = &self.rows {
+                g.inside(src.addr() + off as u64, dst.len().div_ceil(4));
+                g.run();
+                g.open.store(0, std::sync::atomic::Ordering::SeqCst);
+                g.note('r');
+                g.left.fetch_add(g.late.swap(0, std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+                anyhow::ensure!(!g.fails('r'), "a readback that failed");
+                dst.copy_from_slice(unsafe { std::slice::from_raw_parts((src.addr() + off as u64) as *const u8, dst.len()) });
+                g.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
         fn dtod(&self, a: &Buf, b: usize, c: &Buf, d: usize, e: usize) -> anyhow::Result<()> {
             if let Some(m) = &self.moved { m(a.addr() + b as u64, c.addr() + d as u64, e); }
             Ok(())
@@ -1014,7 +1151,7 @@ pub(crate) mod tests {
         }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.card.as_ref().map_or((1 << 30, 2 << 30), |c| (c.size - c.used(), c.size))) }
         fn mem_used(&self) -> Option<usize> { self.card.as_ref().map(|c| c.used()).or(self.used) }
-        fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+        fn sync(&self) -> anyhow::Result<()> { if let Some(g) = &self.rows { g.run(); } Ok(()) }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
             let v = vec![0u32; words.max(1)].into_boxed_slice();
             Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
@@ -1038,9 +1175,15 @@ pub(crate) mod tests {
         // The kernels this stub never runs.
         fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
-        fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
-        fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
-        fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn gemm_dense(&self, w: &crate::backend::GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize, act: i32) -> anyhow::Result<()> {
+            self.rows.as_ref().map_or(Ok(()), |g| g.launch("gemm", w, n, x, xs, y, ys, act))
+        }
+        fn gemv(&self, w: &crate::backend::GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
+            self.rows.as_ref().map_or(Ok(()), |g| g.launch("gemv", w, 1, x, w.cols, y, w.rows, 0))
+        }
+        fn gemvn(&self, w: &crate::backend::GpuTensor, x: u64, xs: usize, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
+            self.rows.as_ref().map_or(Ok(()), |g| g.launch("gemvn", w, nt, x, xs, y, ys, 0))
+        }
         fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
         fn dequant(&self, _w: &crate::backend::GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
