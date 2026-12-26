@@ -23,6 +23,38 @@ fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
     LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) + (chunk_rows * c.n_embd * 11).div_ceil(8)
 }
 
+/// Bytes of the growable int8 activation scratch (`q8_x`) for a prefill chunk of `chunk_rows` tokens: the larger
+/// of the widest dense GEMM input and the MoE down projection (`chunk_rows * n_expert_used * n_ff_exp`).
+/// Adapted from PR #492 (Nyshone, 9922e29d).
+fn q8_prefill_bytes(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
+    let q8 = |cols: usize| if cols.is_multiple_of(128) { cols + cols / 8 + cols / 4 } else { 0 };
+    let dense = [c.n_embd, c.hc_n * c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner]
+        .into_iter().map(q8).max().unwrap_or(0);
+    let moe_down = if c.is_moe() { c.n_expert_used * q8(c.n_ff_exp) } else { 0 };
+    chunk_rows * dense.max(moe_down)
+}
+
+/// Shared backend-aware lazy activation/Q8 scratch reservation used by `GpuModel` load placement.
+fn lazy_scratch_for_backend(gpu_name: &str, c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
+    match gpu_name {
+        "cuda" | "hip" => lazy_scratch(c, chunk_rows),
+        "vulkan" => lazy_scratch(c, chunk_rows).saturating_sub(LAZY_FIXED / 2),
+        _ => 0,
+    }
+}
+
+/// Total VRAM bytes of one copy of recurrent/DeltaNet state (`conv` + `s`) for layers in `range`.
+fn recurrent_state_bytes(c: &crate::config::ModelConfig, range: std::ops::Range<usize>) -> anyhow::Result<usize> {
+    let delta_layers = c.layers[range].iter().filter(|&&k| k == LayerKind::Delta).count();
+    let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+    let conv_elems = c.ssm_conv.saturating_sub(1) * channels;
+    let state_elems = c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state;
+    let per_delta = (conv_elems + state_elems) * std::mem::size_of::<f32>();
+    delta_layers
+        .checked_mul(per_delta)
+        .context("recurrent state VRAM budget overflow")
+}
+
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
@@ -44,7 +76,7 @@ fn kv_replacement_bytes(bytes: usize, cap: usize, new: usize) -> usize {
 
 /// Aim to leave the full placement margin and 64 MiB slack after allocating the replacements.
 fn kv_growth_shrink(need: usize, free: usize, vram_margin: usize) -> usize {
-    need.saturating_add(vram_margin).saturating_sub(free).saturating_add(64 << 20)
+    crate::gpu_arena::DeviceBudget::reclaim_for_growth(need, free, vram_margin, 64 << 20)
 }
 use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
@@ -87,7 +119,7 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
-mod arena;
+use crate::gpu_arena::weights as arena;
 mod host_share;
 mod prefill;
 pub mod pf_prof;
@@ -1060,6 +1092,26 @@ pub struct GpuModel<'a> {
     /// Pinned host buffers the part before this one hands its prefill rows over in (`prefill_pipelined`), reused.
     /// Declared after `gpu`, so they are freed after it.
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
+    /// Authoritative live per-device VRAM and host-memory budget ledger.
+    ledger: crate::gpu_arena::DeviceLedger,
+}
+
+impl Drop for GpuModel<'_> {
+    fn drop(&mut self) {
+        if self.cache.as_ref().is_some_and(|c| c.has_pinned_evicted()) {
+            // Drain all GPU queues before unpinning or dropping evicted-expert host buffers (#597-compatible).
+            if self.gpu.sync_freed().is_err() {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr().lock(),
+                    b"gpu model drop: final GPU drain failed; terminating before pinned host DMA buffers can be released\n",
+                );
+                std::process::abort();
+            }
+            if let Some(cache) = self.cache.as_mut() {
+                cache.unpin_evicted_after_drain(&*self.gpu);
+            }
+        }
+    }
 }
 
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
@@ -1780,7 +1832,8 @@ impl<'a> GpuModel<'a> {
             let (qsa, qsa_bufs) = if qsa_on {
                 (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
             } else { (0, 0) };
-            qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
+            let saved_bytes: usize = if ns == 1 { saved_lens(&layers).map(|(c, s)| c + s).sum() } else { 0 };
+            qsa + saved_bytes + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
         } else { 0 };
         let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
@@ -1839,14 +1892,14 @@ impl<'a> GpuModel<'a> {
             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
         }
         if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0) {
-            match gpu.zeros::<u8>(arena_bytes) {
+            match { let _strict = crate::backend::strict_margin(); gpu.zeros::<u8>(arena_bytes) } {
                 Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
                     Ok(mut c) => {
                         c.uncap();
                         if evict > 0 && evict < want {
                             crate::say!("--chunk dynamic: {} MB of RAM for the experts the prefill buffer pushes out ({} needed; past it a long prompt reads them from the model)", evict >> 20, want >> 20);
                         }
-                        let kept = want > 0 && evict > 0 && c.keep_evicted(&*gpu, evict);
+                        let kept = want > 0 && evict > 0 && c.reserve_evicted(evict);
                         if want > 0 && !kept {
                             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
                         } else {
@@ -1888,6 +1941,15 @@ impl<'a> GpuModel<'a> {
             }
         } else { None };
         let pf_rows = if auto.is_some() && pf_arena.is_some() { pf_max } else { pf.as_ref().map_or(0, |p| p.chunk) };
+        // Pre-allocate the prefill int8 activation scratch before sizing the expert pools so the first full-chunk
+        // prompt does not allocate lazily after other processes lower free VRAM below `--vram-margin` (#492).
+        let q8_reserved = if floor_on {
+            match pf.as_ref() {
+                Some(p) if pf_arena.is_none() => gpu.reserve_q8(q8_prefill_bytes(c, p.chunk)).unwrap_or(false),
+                Some(_) => gpu.reserve_q8(q8_prefill_bytes(c, pf_rows)).unwrap_or(false),
+                None => false,
+            }
+        } else { false };
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
@@ -1901,7 +1963,11 @@ impl<'a> GpuModel<'a> {
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
-        if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
+        if ns > 1 {
+            for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; }
+        } else if floor_on {
+            seqs[0].saved = alloc_saved(&*gpu, &layers, false).unwrap_or_default();
+        }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
         // A model with DeltaNet layers or experts takes the layers of the prefill (`prefill_chunk` in rows mode), also
@@ -1962,41 +2028,97 @@ impl<'a> GpuModel<'a> {
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
+        // Initialize the authoritative live per-device budget ledger for this GPU part.
+        let (free1, total1) = gpu.mem_info()?;
+        let slack = crate::gpu_arena::wddm_slack_bytes();
+        let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
+        let init_strategy = if arena_cache.is_some() {
+            crate::gpu_arena::StorageStrategy::Contiguous
+        } else if c.is_moe() && crate::expert_cache::map_wanted(m) {
+            crate::gpu_arena::StorageStrategy::Mapped
+        } else {
+            crate::gpu_arena::StorageStrategy::select(&*gpu, false, false)
+        };
+        let mut ledger = crate::gpu_arena::DeviceLedger::new(
+            total1,
+            free0,
+            vram_margin.saturating_add(slack),
+            gpu.name() == "vulkan" && gpu.mem_used().is_none(),
+            init_strategy,
+        );
+        let kv_live_bytes: usize = layers.iter().chain(mtp_head.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
+            Mixer::Attn { kc, vc, .. } => Some(kc.iter().chain(vc.iter()).map(|b| b.len()).sum::<usize>()),
+            _ => None,
+        }).sum::<usize>() + kv_stage.as_ref().map_or(0, |(k, v)| k.len() + v.len());
+        let saved_live_bytes: usize = saved.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>()
+            + seqs.iter().flat_map(|q| q.saved.iter()).map(|(a, b)| a.len() + b.len()).sum::<usize>();
+        let pending_saved = if saved.is_empty() {
+            recurrent_state_bytes(c, range.clone())?
+        } else {
+            0
+        };
+        let pf_live_bytes = pf.as_ref().map_or(0, |p| p.bytes());
+        let lazy = if floor_on || wddm_reserve {
+            if q8_reserved {
+                LAZY_FIXED
+            } else {
+                lazy_scratch_for_backend(gpu.name(), c, pf_rows)
+            }
+        } else {
+            0
+        };
+        let after = after_pools(&*gpu, m);
+        let used_before_experts = free0.saturating_sub(free1);
+        let dense_live_bytes = used_before_experts
+            .saturating_sub(kv_live_bytes)
+            .saturating_sub(saved_live_bytes)
+            .saturating_sub(pf_live_bytes);
+        ledger.set_category(crate::gpu_arena::BudgetCategory::ResidentDense, dense_live_bytes);
+        ledger.set_category(crate::gpu_arena::BudgetCategory::KvCache, kv_live_bytes);
+        ledger.set_category(crate::gpu_arena::BudgetCategory::SavedState, saved_live_bytes.saturating_add(pending_saved));
+        ledger.set_category(crate::gpu_arena::BudgetCategory::PrefillScratch, pf_live_bytes.saturating_add(lazy));
+        ledger.set_category(crate::gpu_arena::BudgetCategory::AfterPools, after);
+
         let cache = if let Some(c) = arena_cache {
             Some(c)
         } else if c.is_moe() {
-            // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
-            // split test relies on); otherwise use free VRAM minus margin.
-            let budget = match std::env::var("STRATA_EXPERT_MB")
+            let free_now = free1.min(gpu.mem_info()?.0);
+            let expert_plan = ExpertCache::planned_budget_reservation(m, 0)?;
+            let override_bytes = std::env::var("STRATA_EXPERT_MB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-            {
-                Some(mb) => {
-                    crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
-                    mb << 20
+                .map(|mb| mb << 20);
+            let (budget, clamped) = ledger.plan_expert_budget(
+                free_now,
+                expert_plan.metadata_bytes,
+                expert_plan.segment_slack_bytes,
+                expert_plan.strategy,
+                override_bytes,
+            );
+            if let Some(req) = override_bytes {
+                if clamped {
+                    crate::say!(
+                        "note: STRATA_EXPERT_MB={} clamped to {} MB by device budget (free {} MB, margin+slack {} MB, saved {} MB, scratch {} MB, runtime {} MB, meta {} MB)",
+                        req >> 20,
+                        budget >> 20,
+                        free_now >> 20,
+                        ledger.budget.reserve_bytes >> 20,
+                        ledger.budget.saved_state_bytes >> 20,
+                        ledger.budget.prefill_scratch_bytes >> 20,
+                        ledger.budget.after_pools_bytes >> 20,
+                        ledger.budget.expert_metadata_bytes >> 20,
+                    );
+                } else {
+                    crate::say!("note: STRATA_EXPERT_MB={} override active (reported free device heap: {} MB)", req >> 20, free_now >> 20);
                 }
-                // The buffers that follow the slots have no budget: without their room the slots end at the margin
-                // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
-                // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
-                // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
-                // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
-                // On Windows WDDM, `--vram-margin` triggers strict `VK_EXT_memory_budget` floor checks against
-                // reclaimable `dwm.exe` memory, while omitting it leaves `floor_on = false` so `ExpertCache` can pack
-                // VRAM to 0 MiB free and OOM on the first runtime scratch allocation (or spill weights to PCIe RAM).
-                // Reserve `lazy_scratch + slack` on Windows (default 64 MiB; override via `STRATA_WDDM_SLACK_MB`),
-                // leaving Linux/macOS behavior unchanged when `STRATA_WDDM_SLACK_MB` is unset.
-                None => {
-                    let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
-                    let slack = std::env::var("STRATA_WDDM_SLACK_MB")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
-                    let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
-                    free1.min(gpu.mem_info()?.0).saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
-                }
-            };
+            }
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
+        if let Some(ca) = &cache {
+            let res = ca.budget_reservation(0)?;
+            ledger.commit_expert_cache(res.target_bytes, res.metadata_bytes, res.segment_slack_bytes, res.strategy);
+        }
+        crate::detail!("{}", ledger.detail_summary());
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
         // held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load (HIP).
@@ -2099,10 +2221,12 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
+        let mut cache = cache;
+        if let Some(c) = &mut cache { let _ = c.pin_evicted(&*gpu); }
         Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], branches: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), ledger })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -2683,6 +2807,10 @@ impl<'a> GpuModel<'a> {
             Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| kv_replacement_bytes(b.len(), cap, new)).sum::<usize>()),
             _ => None,
         }).sum();
+        if let Ok((free, _)) = g.mem_info() {
+            self.ledger.reconcile(free);
+        }
+        let _ = self.ledger.check_replacement_peak(need, true);
         let mut fresh = match grow(self) {
             Ok(f) => f,
             Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
@@ -2692,11 +2820,31 @@ impl<'a> GpuModel<'a> {
                     kv_growth_shrink(need, free, margin)
                 });
                 let cache = self.cache.as_mut().unwrap();
-                let budget = cache.slot_bytes_total().saturating_sub(short);
-                if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
-                grow(self)?
+                let reclaimed = cache.reclaim(self.m, g, crate::gpu_arena::ReclamationTarget::Bytes(short));
+                let moved = match reclaimed {
+                    Ok((_, m)) => m,
+                    Err(err) => {
+                        self.ledger.clear_pending_peak();
+                        return Err(err);
+                    }
+                };
+                if moved {
+                    g.graph_clear()?;
+                    let res = cache.budget_reservation(0)?;
+                    self.ledger.commit_expert_cache(res.target_bytes, res.metadata_bytes, res.segment_slack_bytes, res.strategy);
+                }
+                match grow(self) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        self.ledger.clear_pending_peak();
+                        return Err(err);
+                    }
+                }
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.ledger.clear_pending_peak();
+                return Err(e);
+            }
         };
         g.sync()?;
         let mut fresh = fresh.drain(..);
@@ -2710,6 +2858,13 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.kv_cap[s] = new;
+        self.ledger.clear_pending_peak();
+        let kv_total: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
+            Mixer::Attn { kc, vc, .. } => Some(kc.iter().chain(vc.iter()).map(|b| b.len()).sum::<usize>()),
+            _ => None,
+        }).sum::<usize>() + self.kv_stage.as_ref().map_or(0, |(k, v)| k.len() + v.len());
+        self.ledger.set_category(crate::gpu_arena::BudgetCategory::KvCache, kv_total);
+        crate::detail!("{}", self.ledger.detail_summary());
         g.sync()?;
         g.graph_clear()
     }
@@ -2804,6 +2959,11 @@ impl<'a> GpuModel<'a> {
     /// This part and the parts after it.
     /// Layers per part: the split of the layers over the devices.
     pub fn part_layers(&self) -> Vec<usize> { self.parts().map(|p| p.layers.len()).collect() }
+    /// Read-only `DeviceLedger` snapshots for each GPU part (used by `--verbose` / `detail!` diagnostics).
+    pub fn ledger_snapshots(&self) -> Vec<crate::gpu_arena::DeviceLedger> {
+        self.parts().map(|p| p.ledger.clone()).collect()
+    }
+
     pub fn parts(&self) -> impl Iterator<Item = &GpuModel<'a>> { std::iter::successors(Some(self), |p| p.next.as_deref()) }
 
     /// Only during load. A failed resize invalidates the cache, so the caller must drop the model.
@@ -2813,10 +2973,14 @@ impl<'a> GpuModel<'a> {
         while let Some(g) = part {
             if g.pf_arena.is_none() && let Some(cache) = g.cache.as_mut() {
                 let before = cache.slot_bytes_total();
-                let target = before.saturating_sub((before / 8).max(128 << 20));
-                if before > 0 && cache.resize(g.m, &*g.gpu, target)? {
+                let reclaim_bytes = (before / 8).max(128 << 20);
+                if before > 0 && cache.reclaim(g.m, &*g.gpu, crate::gpu_arena::ReclamationTarget::Bytes(reclaim_bytes))?.1 {
                     g.gpu.graph_clear()?;
                     g.gpu.sync_freed()?;
+                    let res = cache.budget_reservation(0)?;
+                    g.ledger.commit_expert_cache(res.target_bytes, res.metadata_bytes, res.segment_slack_bytes, res.strategy);
+                    if let Ok((free_now, _)) = g.gpu.mem_info() { g.ledger.reconcile(free_now); }
+                    crate::detail!("{}", g.ledger.detail_summary());
                     changed |= cache.slot_bytes_total() < before;
                 }
             }
@@ -2841,10 +3005,28 @@ impl<'a> GpuModel<'a> {
                 if g.pf_arena.is_none() {
                     g.gpu.sync_freed()?;
                     let before = cache.slot_bytes_total();
-                    let want = (before + g.gpu.mem_info()?.0).saturating_sub(keep);
-                    if cache.resize(g.m, &*g.gpu, want)? {
+                    let free_now = g.gpu.mem_info()?.0;
+                    g.ledger.reconcile(free_now);
+                    let res = cache.budget_reservation(0)?;
+                    let want = crate::gpu_arena::DeviceBudget::target_expert_bytes(
+                        before,
+                        res.metadata_bytes,
+                        res.segment_slack_bytes,
+                        free_now,
+                        keep,
+                    );
+                    let changed = if want < before {
+                        cache.reclaim(g.m, &*g.gpu, crate::gpu_arena::ReclamationTarget::Bytes(before - want))?.1
+                    } else {
+                        cache.resize(g.m, &*g.gpu, want)?
+                    };
+                    if changed {
                         g.gpu.graph_clear()?;
                         g.gpu.sync_freed()?;
+                        let res = cache.budget_reservation(0)?;
+                        g.ledger.commit_expert_cache(res.target_bytes, res.metadata_bytes, res.segment_slack_bytes, res.strategy);
+                        if let Ok((free_after, _)) = g.gpu.mem_info() { g.ledger.reconcile(free_after); }
+                        crate::detail!("{}", g.ledger.detail_summary());
                         crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free",
                             before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1, g.gpu.mem_info()?.0 >> 20);
                     }
@@ -2919,7 +3101,7 @@ impl<'a> GpuModel<'a> {
             if let (Some(arena), Some(cache)) = (q.pf_arena.as_ref(), q.cache.as_mut()) {
                 let end = arena.addr() + arena.len() as u64;
                 let limit = end.saturating_sub(prefill::Scratch::slab_bytes(q.m, chunk) as u64) & !15;
-                let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, limit) {
+                let (pools_end, moved) = match cache.reclaim(q.m, &*q.gpu, crate::gpu_arena::ReclamationTarget::BelowAddress(limit)) {
                     Ok(v) => v,
                     Err(e) => { let _ = q.gpu.graph_clear(); return Err(e) }
                 };
@@ -2952,7 +3134,7 @@ impl<'a> GpuModel<'a> {
                         None => return Err(e).with_context(|| format!("prefill buffer of {chunk} tokens")),
                         Some(old) => {
                             let want = prefill::Scratch::slab_bytes(q.m, old);
-                            let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, end.saturating_sub(want as u64) & !15) {
+                            let (pools_end, moved) = match cache.reclaim(q.m, &*q.gpu, crate::gpu_arena::ReclamationTarget::BelowAddress(end.saturating_sub(want as u64) & !15)) {
                                 Ok(v) => v,
                                 Err(e2) => { let _ = q.gpu.graph_clear(); return Err(e2) }
                             };
@@ -2973,6 +3155,10 @@ impl<'a> GpuModel<'a> {
                     }
                 };
                 applied &= built;
+                q.ledger.set_category(crate::gpu_arena::BudgetCategory::PrefillScratch, scratch.bytes());
+                let res = cache.budget_reservation(0)?;
+                q.ledger.commit_expert_cache(res.target_bytes, res.metadata_bytes, res.segment_slack_bytes, res.strategy);
+                crate::detail!("{}", q.ledger.detail_summary());
                 q.pf = Some(scratch);
                 q.gpu.graph_clear()?;
                 if built {

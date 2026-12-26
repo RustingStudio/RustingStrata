@@ -30,6 +30,12 @@ pub struct Buf {
 
 impl Buf {
     pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
+    /// Share the original allocation directly, even for a view of another view.
+    pub(crate) fn view(&self, offset: usize, len: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(offset <= self.len && len <= self.len - offset, "device buffer view out of bounds");
+        let addr = self.addr.checked_add(offset as u64).ok_or_else(|| anyhow::anyhow!("device address overflow"))?;
+        Ok(Self { addr, len, _owner: self._owner.clone() })
+    }
     pub(crate) fn owner<T: Any>(&self) -> Option<&T> { self._owner.downcast_ref() }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
@@ -204,12 +210,33 @@ pub fn set_margin_floor(on: bool) { MARGIN_FLOOR.store(on, std::sync::atomic::Or
 /// See `set_margin_floor`.
 pub fn margin_floor() -> bool { MARGIN_FLOOR.load(std::sync::atomic::Ordering::Relaxed) }
 
-/// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free; a buffer
-/// the engine makes later (scratch, K/V growth) may take up to half of it, with one warning, so a few MiB short of
-/// the margin does not fail a request. Past half the margin the allocation is refused as out of memory.
+thread_local! {
+    static STRICT_MARGIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII guard for placement allocations (`ExpertCache::alloc_pools`): while active on this thread, `check_margin`
+/// enforces the full `--vram-margin` rather than letting placement eat into the half-margin cushion reserved for
+/// later buffers. Adapted from PR #492 (Nyshone, 9922e29d).
+pub struct StrictMargin(std::marker::PhantomData<*const ()>);
+
+impl Drop for StrictMargin {
+    fn drop(&mut self) { STRICT_MARGIN.with(|d| d.set(d.get() - 1)); }
+}
+
+/// Enforce the full `--vram-margin` on the current thread for the lifetime of the returned guard.
+pub fn strict_margin() -> StrictMargin {
+    STRICT_MARGIN.with(|d| d.set(d.get() + 1));
+    StrictMargin(std::marker::PhantomData)
+}
+
+/// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free (enforced via
+/// `strict_margin`); a buffer the engine makes later (scratch, K/V growth) may take up to half of it, with one
+/// warning, so a few MiB short of the margin does not fail a request. Past half the margin the allocation is refused
+/// as out of memory.
 pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<()> {
     if bytes + margin <= free { return Ok(()) }
-    anyhow::ensure!(bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
+    let strict = STRICT_MARGIN.with(|d| d.get() > 0);
+    anyhow::ensure!(!strict && bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
         the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| crate::say!("VRAM: a {} MiB buffer uses part of the {} MiB --vram-margin ({} MiB free)", bytes >> 20, margin >> 20, free >> 20));
@@ -277,6 +304,10 @@ pub trait Backend: Send {
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
     fn set_vram_margin(&self, _bytes: usize) {}
+    /// Pre-allocate the growable int8 activation scratch for `bytes` at load time so the first full-chunk prompt
+    /// does not hit `--vram-margin` after other processes lower free VRAM while idle. Returns `true` if reserved.
+    /// Adapted from PR #492 (Nyshone, 9922e29d).
+    fn reserve_q8(&self, _bytes: usize) -> anyhow::Result<bool> { Ok(false) }
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
@@ -1206,6 +1237,41 @@ mod tests {
         assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
         assert!(check_margin(400 * M, 751 * M, 768 * M).is_err());
         assert!(check_margin(0, 383 * M, 768 * M).is_err());
+    }
+
+    #[test]
+    fn strict_margin_refuses_dipping_into_margin_during_placement() {
+        const M: usize = 1 << 20;
+        let _g = super::strict_margin();
+        assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_err());
+        assert!(check_margin(176 * M, 1197 * M, 1024 * M).is_err());
+    }
+
+    #[test]
+    fn strict_margin_nested_guards_keep_strict_mode_until_outer_drops() {
+        const M: usize = 1 << 20;
+        let outer = super::strict_margin();
+        {
+            let _inner = super::strict_margin();
+            assert!(check_margin(22 * M, 751 * M, 768 * M).is_err());
+        }
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_err());
+        drop(outer);
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_ok());
+    }
+
+    #[test]
+    fn buf_view_checks_bounds_and_shares_ownership() {
+        let base = super::Buf::new(0x1000, 1024, 42u32);
+        let v1 = base.view(256, 512).unwrap();
+        assert_eq!((v1.addr(), v1.len()), (0x1100, 512));
+        let v2 = v1.view(128, 256).unwrap();
+        assert_eq!((v2.addr(), v2.len()), (0x1180, 256));
+        assert!(std::sync::Arc::ptr_eq(&base._owner, &v2._owner));
+        assert!(base.view(1025, 0).is_err());
+        assert!(base.view(512, 513).is_err());
+        assert!(super::Buf::new(u64::MAX - 4, 16, ()).view(8, 1).is_err());
     }
 
     #[test]

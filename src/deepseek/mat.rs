@@ -1167,19 +1167,19 @@ pub(crate) mod dev {
     pub(crate) struct SlotArena {
         range: std::sync::Arc<dyn crate::backend::Portions>,
         /// Free ranges of what is bound (address, bytes), ascending, merged.
-        free: Vec<(u64, usize)>,
+        free: crate::gpu_arena::FreeRanges,
         /// The card's free bytes and heap usage at open and what stays free (`Dev::room_left`).
         free0: usize, used0: usize, keep: usize,
     }
-    const SLOT_ALIGN: usize = 256;
+    const SLOT_ALIGN: usize = crate::gpu_arena::SLOT_ALIGN;
     /// The bytes of a portion of the arena: binding or unbinding one took under 0.25 ms on an RX 9070 XT.
-    const PORTION: usize = 64 << 20;
+    const PORTION: usize = crate::gpu_arena::DEFAULT_PORTION;
     /// What stays free of the card's room when the arena grows after a prompt: a decode step's buffers.
     const DECODE_ROOM: usize = 256 << 20;
     impl SlotArena {
         /// An arena over `range`: what is bound of it is free.
         fn new(range: std::sync::Arc<dyn crate::backend::Portions>, free0: usize, used0: usize, keep: usize) -> SlotArena {
-            let free = Some((range.addr(), range.bound())).filter(|r| r.1 > 0).into_iter().collect();
+            let free = crate::gpu_arena::FreeRanges::with_initial(range.addr(), range.bound(), SLOT_ALIGN);
             SlotArena { range, free, free0, used0, keep }
         }
         /// The bytes this process may still take on the card, by its own count (`Dev::room_left`).
@@ -1191,70 +1191,41 @@ pub(crate) mod dev {
         /// the second lacks it, it is waited for (`FREE_SETTLE` in all).
         fn grow(&mut self, be: &dyn Backend, leave: usize) {
             let r = self.range.clone();
-            let (from, t) = (r.bound(), std::time::Instant::now());
-            let done = r.bind_while(&mut |n| loop {
-                if self.room(be) < n + leave { return false; }
-                if be.free_now().is_none_or(|f| f >= n + leave + self.keep) { return true; }
-                if t.elapsed() > crate::backend::FREE_SETTLE { return false; }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            });
+            let (free0, used0, keep) = (self.free0, self.used0, self.keep);
+            let (from, done) = crate::gpu_arena::grow_portions(
+                &*r,
+                be,
+                |b| b.mem_used().map_or(usize::MAX, |u| Dev::room_from_usage(free0, used0, u, keep)),
+                leave,
+                keep,
+            );
             if let Err(e) = done { crate::detail!("expert cache: the arena stays at {} MiB: {e:#}", r.bound() >> 20); }
             if r.bound() > from { self.give(r.addr() + from as u64, r.bound() - from); }
         }
         /// Where the bound part ends once its last portions, `want` bytes or more, are gone; not below `floor`.
         fn end_without(&self, want: usize, floor: usize) -> usize {
-            let r = &self.range;
-            let (bound, mut to) = (r.bound(), r.bound());
-            while bound - to < want && to > 0 {
-                let start = (to - 1) / r.portion() * r.portion();
-                if start < floor { break; }
-                to = start;
-            }
-            to
+            crate::gpu_arena::end_without_portions(self.range.bound(), self.range.portion(), want, floor)
         }
         /// The slots' bytes that must leave the arena before `want` bytes of portions can go from its end.
         fn over_by(&self, want: usize) -> usize {
-            (self.range.bound() - self.free_bytes()).saturating_sub(self.end_without(want, 0))
+            crate::gpu_arena::over_by_bytes(self.range.bound(), self.free_bytes(), self.range.portion(), want)
         }
         /// Give portions at the range's end that hold no slot back to the driver, until `want` bytes are gone or none
         /// is left. Returns the bytes given back.
         fn give_back(&mut self, want: usize) -> usize {
             let r = self.range.clone();
             let (base, bound) = (r.addr(), r.bound());
-            let Some(&(a, n)) = self.free.last() else { return 0 };
-            let tail = (a - base) as usize;
-            if tail + n != bound { return 0; }
+            let Some(tail) = self.free.tail_offset(base, bound) else { return 0 };
             if let Err(e) = r.unbind_from(self.end_without(want, tail)) { crate::detail!("expert cache: a portion of the arena stays bound: {e:#}"); }
-            let left = r.bound() - tail;
-            if left == 0 { self.free.pop(); } else { self.free.last_mut().unwrap().1 = left; }
+            self.free.trim_tail(tail, r.bound());
             bound - r.bound()
         }
         fn holds(&self, a: u64) -> bool { self.range.addr() <= a && a < self.range.addr() + self.range.len() as u64 }
-        fn fits(&self, n: usize) -> bool { self.free.iter().any(|r| r.1 >= n.max(1).next_multiple_of(SLOT_ALIGN)) }
-        fn free_bytes(&self) -> usize { self.free.iter().map(|r| r.1).sum() }
+        fn fits(&self, n: usize) -> bool { self.free.fits(n) }
+        fn free_bytes(&self) -> usize { self.free.free_bytes() }
         /// `n` bytes from the lowest free range, below address `below` if given.
-        fn take(&mut self, n: usize, below: Option<u64>) -> Option<u64> {
-            let n = n.max(1).next_multiple_of(SLOT_ALIGN);
-            let i = self.free.iter().position(|r| r.1 >= n && below.is_none_or(|b| r.0 < b))?;
-            let r = &mut self.free[i];
-            let a = r.0;
-            *r = (r.0 + n as u64, r.1 - n);
-            if r.1 == 0 { self.free.remove(i); }
-            Some(a)
-        }
-        fn give(&mut self, a: u64, n: usize) {
-            let n = n.max(1).next_multiple_of(SLOT_ALIGN);
-            let i = self.free.partition_point(|r| r.0 < a);
-            self.free.insert(i, (a, n));
-            if i + 1 < self.free.len() && a + n as u64 == self.free[i + 1].0 {
-                self.free[i].1 += self.free[i + 1].1;
-                self.free.remove(i + 1);
-            }
-            if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 as u64 == a {
-                self.free[i - 1].1 += self.free[i].1;
-                self.free.remove(i);
-            }
-        }
+        fn take(&mut self, n: usize, below: Option<u64>) -> Option<u64> { self.free.take(n, below) }
+        fn give(&mut self, a: u64, n: usize) { self.free.give(a, n); }
     }
     #[test]
     fn slots_take_the_lowest_free_address_and_free_ranges_merge() {
@@ -1279,10 +1250,15 @@ pub(crate) mod dev {
         assert_eq!(moved.addr(), at(1));
         assert!(tier_slot(&tier, unit, Some(at(3))).is_none(), "no hole below slot 3");
         slots[4] = None;
-        assert_eq!(tier.lock().unwrap().free, vec![(at(3), 3 * unit)], "the holes merge into the arena's end");
+        assert_eq!(tier.lock().unwrap().free.ranges(), &[(at(3), 3 * unit)], "the holes merge into the arena's end");
         // The portion behind slot 2 goes, the free slot in the one before it stays.
         assert_eq!(tier.lock().unwrap().give_back(usize::MAX), 2 * unit);
-        assert_eq!(tier.lock().unwrap().free, vec![(at(3), unit)]);
+        assert_eq!(tier.lock().unwrap().free.ranges(), &[(at(3), unit)]);
+    }
+    #[test]
+    fn v190_reserve_and_tier_headroom_preserved() {
+        assert_eq!(Dev::default().room_kept(), (650usize << 20).max(margin_of(0)));
+        assert_eq!(Dev::room_from_usage(1024 << 20, 100 << 20, 300 << 20, 650 << 20), 174 << 20);
     }
     /// A slot of the arena, given back when its last `Buf` drops.
     struct TierSlot { tier: std::sync::Arc<Mutex<SlotArena>>, addr: u64, len: usize }
@@ -1968,7 +1944,7 @@ pub(crate) mod dev {
         /// `room_left` from the free bytes and heap usage at open and the heap usage now: `free` already lacks the usage
         /// at open, so only what was added since counts against it.
         fn room_from_usage(free: usize, opened_used: usize, used: usize, reserve: usize) -> usize {
-            free.saturating_sub(used.saturating_sub(opened_used).saturating_add(reserve))
+            crate::gpu_arena::room_from_usage(free, opened_used, used, reserve)
         }
         /// What stays free of the first GPU (`room_left`).
         pub fn room_kept(&self) -> usize { (650usize << 20).max(margin_of(0)) }

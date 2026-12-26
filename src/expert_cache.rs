@@ -87,7 +87,7 @@ fn sync_table_at(layers: &[Option<LayerExperts>], gpu: &dyn Backend, il: usize) 
 fn rate(bytes: u64, secs: f64) -> f64 { bytes as f64 / secs.max(1e-6) / 1e9 }
 
 /// Slots for `frac` of a pool's `k` experts, at least `min` and at most `k`.
-fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as usize).max(min).min(k) }
+fn pool_slots(frac: f64, k: usize, min: usize) -> usize { crate::gpu_arena::pool_slots(frac, k, min) }
 
 /// Pools for `frac` of each spec's experts, at least `min` slots each. The budget comes from the driver's free-memory
 /// estimate, which can be more than it will allocate (AMD's Windows driver), and the backend refuses a pool that would
@@ -99,6 +99,7 @@ fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as 
 /// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
 /// something to say.
 fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
+    let _strict = crate::backend::strict_margin();
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
     loop {
         let r = specs.iter().map(|&(slot_bytes, k)| {
@@ -123,48 +124,21 @@ fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: 
     }
 }
 
-struct Evicted { buf: Vec<u8>, cap: usize, used: usize, blocks: Vec<(usize, usize)>, at: std::collections::HashMap<(usize, usize), (usize, usize)> }
+struct Evicted {
+    buf: Vec<u8>,
+    slab: crate::gpu_arena::FreeOffsets,
+    at: std::collections::HashMap<(usize, usize), (usize, usize)>,
+    pinned: bool,
+}
 
 impl Evicted {
-    fn room(&mut self, len: usize) -> Option<usize> {
-        if let Some(off) = self.take(len) { return Some(off) }
-        self.coalesce();
-        self.take(len)
+    fn new(buf: Vec<u8>, cap: usize, pinned: bool) -> Self {
+        Evicted { buf, slab: crate::gpu_arena::FreeOffsets::new(cap), at: std::collections::HashMap::new(), pinned }
     }
-
-    fn take(&mut self, len: usize) -> Option<usize> {
-        if let Some(i) = self.blocks.iter().position(|&(_, b)| b >= len) {
-            let (off, block) = self.blocks.swap_remove(i);
-            if block > len { self.blocks.push((off + len, block - len)); }
-            return Some(off);
-        }
-        if self.used + len > self.buf.len() { return None }
-        let off = self.used;
-        self.used += len;
-        Some(off)
-    }
-
-    fn live(&self) -> usize { self.used.saturating_sub(self.blocks.iter().map(|b| b.1).sum::<usize>()) }
-
-    fn give(&mut self, off: usize, len: usize) {
-        self.blocks.push((off, len));
-        if self.blocks.len() < 32 { return }
-        self.coalesce();
-    }
-
-    fn coalesce(&mut self) {
-        self.blocks.sort_unstable();
-        let mut w = 0;
-        for r in 1..self.blocks.len() {
-            if self.blocks[w].0 + self.blocks[w].1 == self.blocks[r].0 {
-                self.blocks[w].1 += self.blocks[r].1;
-            } else {
-                w += 1;
-                self.blocks[w] = self.blocks[r];
-            }
-        }
-        self.blocks.truncate(w + 1);
-    }
+    fn room(&mut self, len: usize) -> Option<usize> { self.slab.room(len) }
+    fn live(&self) -> usize { self.slab.live() }
+    fn give(&mut self, off: usize, len: usize) { self.slab.give(off, len); }
+    fn cap(&self) -> usize { self.slab.cap() }
 }
 
 pub struct ExpertCache {
@@ -440,25 +414,115 @@ impl ExpertCache {
     pub fn slots(&self) -> usize { self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).sum() }
     pub fn full(&self) -> (usize, usize) { self.full }
 
-    pub fn keep_evicted(&mut self, gpu: &dyn Backend, bytes: usize) -> bool {
+    /// Storage strategy reported to the shared `gpu_arena` contract.
+    pub fn storage_strategy(&self) -> crate::gpu_arena::StorageStrategy {
+        crate::gpu_arena::StorageStrategy::select_for_capability(self.arena, false, self.mapped)
+    }
+
+    /// Estimate a `gpu_arena::ExpertBudgetReservation` before pool allocation (used by load-time
+    /// `DeviceLedger` sizing to account for lookup table metadata and mapped/contiguous strategy).
+    pub fn planned_budget_reservation(
+        m: &Model,
+        target_bytes: usize,
+    ) -> anyhow::Result<crate::gpu_arena::ExpertBudgetReservation> {
+        if map_wanted(m) {
+            return Ok(crate::gpu_arena::ExpertBudgetReservation::mapped());
+        }
+        let moe_layers = (0..m.cfg.n_layer).filter(|&il| m.cfg.is_moe_layer(il)).count();
+        let total_experts = moe_layers.saturating_mul(m.cfg.n_expert);
+        let layer_table_bytes = total_experts.saturating_mul(std::mem::size_of::<i32>());
+        crate::gpu_arena::ExpertBudgetReservation::contiguous(0, target_bytes, 0)
+            .with_metadata_bytes(layer_table_bytes)
+    }
+
+    /// Build a shared `gpu_arena::ExpertBudgetReservation` describing this cache's live VRAM
+    /// including lookup tables (`table_dev`).
+    pub fn budget_reservation(&self, min_protected_bytes: usize) -> anyhow::Result<crate::gpu_arena::ExpertBudgetReservation> {
+        if self.mapped {
+            return Ok(crate::gpu_arena::ExpertBudgetReservation::mapped());
+        }
+        let target = self.slot_bytes_total();
+        let slot_granularity = self.pools.first().map_or(0, |p| p.slot_bytes);
+        let layer_table_bytes: usize = self.layers.iter().flatten().map(|l| l.table_dev.len()).sum();
+        crate::gpu_arena::ExpertBudgetReservation::contiguous(
+            min_protected_bytes,
+            target,
+            slot_granularity,
+        )
+        .with_metadata_bytes(layer_table_bytes)
+    }
+
+    /// Unified reclamation entrypoint bridging `gpu_arena::ReclamationTarget` to upstream `fit_below`
+    /// or `resize` without duplicating eviction/relocation logic.
+    pub(crate) fn reclaim(&mut self, m: &Model, gpu: &dyn Backend, target: crate::gpu_arena::ReclamationTarget) -> anyhow::Result<(u64, bool)> {
+        match target {
+            crate::gpu_arena::ReclamationTarget::BelowAddress(limit) => self.fit_below(m, gpu, limit),
+            crate::gpu_arena::ReclamationTarget::Bytes(bytes) => {
+                let want = self.slot_bytes_total().saturating_sub(bytes);
+                let changed = self.resize(m, gpu, want)?;
+                Ok((self.slot_bytes_total() as u64, changed))
+            }
+        }
+    }
+
+    /// Reserve the host RAM buffer for evicted experts without registering it with the GPU yet.
+    /// Loaders that have later fallible steps call this first and `pin_evicted` only after all
+    /// fallible load steps succeed, so error exits cannot drop a pinned buffer before unpinning.
+    pub(crate) fn reserve_evicted(&mut self, bytes: usize) -> bool {
         debug_assert!(self.arena && !self.mapped, "a host cache belongs to the pools of one arena");
         if self.evict.is_some() {
             crate::say!("prefill host cache: already reserved; the second request for {bytes} MB is ignored");
             return false;
         }
         if bytes == 0 { return false }
-        let t = std::time::Instant::now();
         let mut buf = Vec::new();
         if buf.try_reserve_exact(bytes).is_err() { return false }
         buf.resize(bytes, 0);
-        let pinned = match gpu.pin_host_rw(&buf) {
+        self.evict = Some(Evicted::new(buf, bytes, false));
+        true
+    }
+
+    /// Page-lock the reserved evicted-expert host buffer via `pin_host_rw` (`#597`-compatible).
+    pub(crate) fn pin_evicted(&mut self, gpu: &dyn Backend) -> bool {
+        let Some(ev) = self.evict.as_mut() else { return false };
+        if ev.pinned || ev.buf.is_empty() { return ev.pinned; }
+        let t = std::time::Instant::now();
+        let pinned = match gpu.pin_host_rw(&ev.buf) {
             Ok(p) => p,
             Err(e) => { crate::say!("prefill host cache: {e:#}; the copies stay through pageable memory"); false }
         };
-        crate::say!("prefill host cache: {} MB of RAM reserved{p} ({:.1} s)", bytes >> 20, t.elapsed().as_secs_f64(),
+        ev.pinned = pinned;
+        crate::say!("prefill host cache: {} MB of RAM reserved{p} ({:.1} s)", ev.buf.len() >> 20, t.elapsed().as_secs_f64(),
             p = if pinned { ", page-locked" } else { "" });
-        self.evict = Some(Evicted { buf, cap: bytes, used: 0, blocks: Vec::new(), at: std::collections::HashMap::new() });
+        pinned
+    }
+
+    pub fn keep_evicted(&mut self, gpu: &dyn Backend, bytes: usize) -> bool {
+        if !self.reserve_evicted(bytes) { return false; }
+        let _ = self.pin_evicted(gpu);
         true
+    }
+
+    pub(crate) fn has_pinned_evicted(&self) -> bool {
+        self.evict.as_ref().is_some_and(|ev| ev.pinned)
+    }
+
+    /// Unpin the evicted-expert host buffer ONLY AFTER all GPU queues have already been drained
+    /// (called by `GpuModel::drop` right after `sync_freed()` succeeds).
+    pub(crate) fn unpin_evicted_after_drain(&mut self, gpu: &dyn Backend) {
+        if let Some(ev) = self.evict.as_mut().filter(|ev| ev.pinned) {
+            gpu.unpin_host(&ev.buf);
+            ev.pinned = false;
+        }
+    }
+
+    /// Drain all GPU queues (`sync_freed`) before unregistering the pinned evicted-expert host buffer.
+    /// Leaves `pinned = true` if the drain fails so callers never unpin memory with in-flight DMA.
+    pub fn drain_and_unpin_evicted(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if !self.has_pinned_evicted() { return Ok(()); }
+        gpu.sync_freed()?;
+        self.unpin_evicted_after_drain(gpu);
+        Ok(())
     }
 
     /// The end of the highest pool that holds a slot (the pools lie in index order in the arena; one that is not back
@@ -556,7 +620,7 @@ impl ExpertCache {
         for il in 0..dirty.len() {
             if dirty[il] { self.sync_table(gpu, il)?; }
         }
-        let left = self.evict.as_ref().map_or((0, 0), |e| (e.live() >> 20, e.cap >> 20));
+        let left = self.evict.as_ref().map_or((0, 0), |e| (e.live() >> 20, e.cap() >> 20));
         if out + back > 0 {
             let fresh = if fresh > 0 { format!(", {fresh} of them read from the model") } else { String::new() };
             crate::say!("expert slots for the prefill buffer: {out} out ({out_why}) at {:.1} GB/s, {back} back ({back_why}{fresh}) at {:.1} GB/s; {} of {} MB of host copies in use; pools end {} MB {} the slab",
@@ -869,18 +933,13 @@ fn profile_update(existing: &[f32], n_expert: usize, long: &[f32], moe: &[bool])
 
 /// The 2% a refused slot set gives up per retry. Small enough to leave a few percent of the room unused at worst, and
 /// the refusal comes before any allocation, so the retries cost no VRAM work.
-const RETRY_STEP: f64 = 0.98;
 
 /// Share of the pools one slot set of `total` bytes asks for, from a failed attempt at `failed`, the backend's free
 /// VRAM now (`free`) and `margin`, the `--vram-margin` the budget leaves free. The step is `RETRY_STEP` unless the
 /// free figure is more than that below the failed size, which is where it adds something. Pure, so the retry rule is
 /// tested without a device.
 fn retry_frac(failed: f64, free: Option<usize>, margin: usize, total: usize) -> f64 {
-    let step = failed * RETRY_STEP;
-    let sized = free.map_or(step, |f| f.saturating_sub(margin) as f64 / total.max(1) as f64);
-    // The freed pools leave more room than the failed attempt had, so a size above the step is the free figure lagging
-    // our own frees (HIP adds recent frees back to sysfs) or another process taking the room: the step still shrinks.
-    if sized < step { sized } else { step }
+    crate::gpu_arena::retry_frac(failed, free, margin, total)
 }
 
 /// Keeps the `k` first elements of `v` in the order a stable sort by `cmp` gives, without sorting all of `v`.
@@ -899,7 +958,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_host_cache_hands_out_its_blocks_and_takes_them_back() {
-        let mut ev = Evicted { buf: vec![0; 1024], cap: 1024, used: 0, blocks: Vec::new(), at: Default::default() };
+        let mut ev = Evicted::new(vec![0; 1024], 1024, false);
         let (a, b) = (ev.room(400).unwrap(), ev.room(400).unwrap());
         assert_eq!((a, b), (0, 400), "two live blocks, back to back");
         assert_eq!(ev.room(400), None, "the buffer is full");
@@ -908,7 +967,7 @@ pub(crate) mod tests {
         assert_eq!(ev.room(200), Some(0), "a smaller block takes the free room");
         assert_eq!(ev.room(200), Some(200), "and gives back what it does not need");
         assert_eq!(ev.live(), 800, "both halves are handed out, nothing is free");
-        let mut ev = Evicted { buf: vec![0; 4096], cap: 4096, used: 0, blocks: Vec::new(), at: Default::default() };
+        let mut ev = Evicted::new(vec![0; 4096], 4096, false);
         ev.give(0, 200);
         ev.give(200, 200);
         assert_eq!(ev.room(400), Some(0), "the free list is merged before it refuses");
@@ -1034,7 +1093,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
-        fn bind_granule(&self) -> usize { 256 << 10 }
+        fn bind_granule(&self) -> usize { if self.card.is_some() { 256 << 10 } else { 0 } }
         fn portions(&self, bytes: usize, portion: usize, host: bool) -> anyhow::Result<Option<std::sync::Arc<dyn crate::backend::Portions>>> {
             Ok(self.card.as_ref().map(|c| std::sync::Arc::new(StubRange { card: c.clone(), addr: c.place(bytes), len: bytes, portion, host, pieces: Default::default() }) as _))
         }

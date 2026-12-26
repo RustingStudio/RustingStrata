@@ -22,6 +22,7 @@ pub mod grammar;
 pub mod tokenizer;
 pub mod model;
 pub mod backend;
+pub mod gpu_arena;
 pub mod cuda;
 mod crew;
 pub mod vulkan;
