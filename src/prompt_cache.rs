@@ -409,9 +409,14 @@ impl Store {
         if self.policy == Policy::Lru {
             let mut dropped = 0;
             while self.bytes > budget {
-            let Some(i) = (0..self.entries.len()).rev().find(|&i| !self.pinned.contains(&i)
+                let protect_reserved = self.system_reserve_bytes > 0
+                    && self.protected_bytes() <= self.system_reserve_bytes;
+                let eligible = |i: usize| !self.pinned.contains(&i)
+                    && (!protect_reserved || self.entries[i].tier == Tier::Chat);
+                let Some(i) = (0..self.entries.len()).rev().find(|&i| eligible(i)
                     && self.reclaimable_bytes_entry(&self.entries[i]) > 0)
-                .or_else(|| (0..self.entries.len()).rev().find(|&i| !self.pinned.contains(&i) && self.entries[i].resident)) else { break };
+                    .or_else(|| (0..self.entries.len()).rev().find(|&i| eligible(i) && self.entries[i].resident))
+                    .or_else(|| (0..self.entries.len()).rev().find(|&i| !self.pinned.contains(&i) && self.entries[i].resident)) else { break };
                 if self.entries[i].disk_id.is_some() && self.disk.is_some() {
                     let mut e = self.entries.remove(i);
                     self.demote_entry(&mut e);
@@ -430,16 +435,30 @@ impl Store {
         let mut dropped = 0;
         loop {
             if self.bytes <= budget { break; }
+            let protect_reserved = self.system_reserve_bytes > 0
+                && self.protected_bytes() <= self.system_reserve_bytes;
             let mut best: Option<(usize, f64)> = None;
             for i in 0..self.entries.len() {
                 if self.pinned.contains(&i) { continue; }
                 if !self.entries[i].resident { continue; }
+                if protect_reserved && self.entries[i].tier != Tier::Chat { continue; }
                 let score = self.entry_score(&self.entries[i]);
                 let replace = match best {
                     None => true,
                     Some((bi, bs)) => score < bs || (score == bs && i > bi),
                 };
                 if replace { best = Some((i, score)); }
+            }
+            if best.is_none() {
+                for i in 0..self.entries.len() {
+                    if self.pinned.contains(&i) || !self.entries[i].resident { continue; }
+                    let score = self.entry_score(&self.entries[i]);
+                    let replace = match best {
+                        None => true,
+                        Some((bi, bs)) => score < bs || (score == bs && i > bi),
+                    };
+                    if replace { best = Some((i, score)); }
+                }
             }
             let Some((i, _)) = best else { break }; // nothing can free bytes
             if self.entries[i].disk_id.is_some() && self.disk.is_some() {
@@ -742,6 +761,21 @@ impl Store {
             && b.refs == 1
         { r += b.data.len(); }
         r
+    }
+
+    /// Unique resident bytes held by System and Shared entries. The configured reserve protects this amount from
+    /// ordinary chat eviction; if the whole cache is over budget, the fallback still evicts reserved entries.
+    fn protected_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        let mut bytes = 0usize;
+        for e in self.entries.iter().filter(|e| e.resident && e.tier != Tier::Chat) {
+            for &id in &e.blocks {
+                if seen.insert((OBJ_BLOCK, id)) { bytes += self.blocks.get(&id).map_or(0, |b| b.data.len()); }
+            }
+            if seen.insert((OBJ_TAIL, e.tail)) { bytes += self.tails.get(&e.tail).map_or(0, |b| b.data.len()); }
+            if seen.insert((OBJ_CKPT, e.ckpt)) { bytes += self.ckpts.get(&e.ckpt).map_or(0, |b| b.data.len()); }
+        }
+        bytes
     }
 
     /// After an entry was removed at index `removed`, shift pinned indices above it down by one and drop it if it
@@ -1263,6 +1297,22 @@ mod tests {
         let dropped = st.evict_to(budget).unwrap();
         assert!(dropped > 0);
         assert!(st.bytes() <= budget, "budget must be respected");
+    }
+
+    #[test]
+    fn system_reserve_protects_system_entries_but_never_exceeds_ram_budget() {
+        let mut st = Store::new().with_policy(Policy::Lru).with_reserve_mb(1);
+        let mut system = snap(0, &ids(17), &[1u8; 17]);
+        system.sys = true;
+        let chat_ids: Vec<u32> = (100..117).collect();
+        st.insert(system).unwrap();
+        st.insert(snap(0, &chat_ids, &[2u8; 17])).unwrap();
+        assert_eq!(st.protected_bytes(), 37);
+        st.evict_to(37).unwrap();
+        assert_eq!(st.len(), 1);
+        assert!(st.get(0).unwrap().sys, "chat state should be evicted before reserved system state");
+        st.evict_to(0).unwrap();
+        assert!(st.is_empty(), "the RAM budget still takes precedence over the reserve");
     }
 
     /// Distinct content gets distinct entries; `hit` on a missing index is a no-op (returns None).
