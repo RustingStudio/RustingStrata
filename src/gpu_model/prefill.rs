@@ -1279,12 +1279,19 @@ impl GpuModel<'_> {
                     let read = if cpu_enabled && fixed_cpu_frac != Some(0.0) {
                         g.begin_prefill_read(&pf.slab, 4 * l.h, t * ne)?
                     } else { None };
-                    // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
-                    g.batch(&mut || {
-                        g.gemm_dense(router, t, h, ne, at(l.rl), c.n_expert, 0)?;
-                        if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
-                        Ok(())
-                    })?;
+                    // Mellum routes prefill router projections through the FP32 GEMV path used by decode
+                    // instead of FP16-intermediate GEMM; all other models keep the shared GEMM batch.
+                    if self.mellum_rope.is_some() {
+                        crate::mellum::gpu::router_projection(&**g, router, t, h, ne, at(l.rl), c.n_expert)?;
+                        if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, 0)?; } }
+                    } else {
+                        // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
+                        g.batch(&mut || {
+                            g.gemm_dense(router, t, h, ne, at(l.rl), c.n_expert, 0)?;
+                            if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
+                            Ok(())
+                        })?;
+                    }
                     if let Some(bias) = bias {
                         g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
                     } else {

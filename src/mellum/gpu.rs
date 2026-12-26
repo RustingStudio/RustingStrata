@@ -1,7 +1,7 @@
 //! Unified Mellum 2 / 2.1 GPU admission, validation, and prepared RoPE/YaRN table upload
 //! across CUDA, Vulkan, and HIP backends.
 
-use crate::backend::{Backend, Buf};
+use crate::backend::{Backend, Buf, GpuTensor};
 use crate::config::ModelConfig;
 use crate::mellum::config::ARCH;
 use crate::mellum::cpu::MellumRope;
@@ -10,6 +10,54 @@ use std::ops::Range;
 
 /// GPU backends implementing `Backend::rope_table` and admitted for Mellum GPU inference.
 pub const GPU_BACKENDS: &[&str] = &["cuda", "vulkan", "hip"];
+
+/// Maximum tokens per batched FP32 router GEMV launch.
+/// Matches CUDA/HIP `gemvn`'s native 4-token limit and Vulkan `gemv_f.comp`'s 4-token design limit
+/// (and stays well within `cpu_worker::TMAX`).
+pub const ROUTER_GEMV_BATCH: usize = 4;
+
+/// Mellum-only GPU prefill router projection policy.
+///
+/// Routes batched prefill router logits through the existing FP32 `gemv` / `gemvn` path used by
+/// decode instead of FP16-intermediate `gemm_dense`, reusing the shared `Backend` API for CUDA,
+/// Vulkan, and HIP with no new shaders or kernels.
+///
+/// Calls are kept sequential (outside `Backend::batch`) so each backend honors its normal
+/// dispatch synchronization before `router_topk`.
+#[allow(clippy::too_many_arguments)]
+pub fn router_projection(
+    gpu: &dyn Backend,
+    router: &GpuTensor,
+    nt: usize,
+    x: u64,
+    x_stride: usize,
+    y: u64,
+    y_stride: usize,
+) -> anyhow::Result<()> {
+    ensure!(nt > 0, "Mellum router projection requires at least one token");
+    ensure!(
+        router.ty.float_x(),
+        "Mellum GPU router projection requires a float router tensor (got {})",
+        router.ty.name()
+    );
+    ensure!(
+        x_stride >= router.cols && y_stride >= router.rows,
+        "invalid Mellum router projection strides: x_stride={x_stride} (cols={}), y_stride={y_stride} (rows={})",
+        router.cols,
+        router.rows
+    );
+    for t0 in (0..nt).step_by(ROUTER_GEMV_BATCH) {
+        let n = (nt - t0).min(ROUTER_GEMV_BATCH);
+        let xt = x + 4 * (t0 * x_stride) as u64;
+        let yt = y + 4 * (t0 * y_stride) as u64;
+        if n == 1 {
+            gpu.gemv(router, xt, yt)?;
+        } else {
+            gpu.gemvn(router, xt, x_stride, yt, y_stride, n)?;
+        }
+    }
+    Ok(())
+}
 
 /// Whether `backend` is admitted for Mellum GPU inference.
 pub fn supports_backend(backend: &str) -> bool {
