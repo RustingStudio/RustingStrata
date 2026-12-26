@@ -2445,7 +2445,7 @@ const cmd = (name, a = '') => CMDS.find(c => c.name === name).run(a);
 // Your own commands: {name, text} in this browser; `$ARGS` is what follows the name.
 let mine = [];
 try { mine = JSON.parse(store.get('cmds', '[]')); } catch {}
-const expand = (text, a) => text.replaceAll('$ARGS', a);
+const expand = (text, a) => text.replaceAll('$ARGS', () => a);
 const allCmds = (list = mine) => [...CMDS, ...list.map(c => ({ name: c.name, mine: true, args: c.text.includes('$ARGS') ? '<text>' : '', about: c.text.replace(/\s+/g, ' ').slice(0, 90), run: a => send(expand(c.text, a)) }))];
 // What the composer text asks for: {cmd, arg} for a command, {text} to send, {bad} for an unknown name.
 function parse(t, cmds = allCmds()) {
@@ -2995,6 +2995,7 @@ function selftest() {
         && p('/rv a b').cmd.mine && expand(cs.find(c => c.name === 'rv') && 'Review: $ARGS ($ARGS)', 'x') === 'Review: x (x)'
         && badName('help') !== '' && badName('Bad Name') !== '' && badName('rv') === '';
     }],
+    ['literal command arguments', () => expand('Review: $ARGS', "$$x$$ $& $` $'") === "Review: $$x$$ $& $` $'"],
     ['browser dialogs', () => [prompt, confirm].every(f => /\[native code\]/.test(f))],
     ['request from a summary', () => {
       // q1 a1 q2 a2 [summary keep 2] q3: the summary in the system message, then q2 a2 q3.
