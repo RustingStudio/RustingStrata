@@ -1620,7 +1620,8 @@ impl Gpu {
             while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
             unsafe {
                 let p = base.add(a);
-                std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
+                // One thread writes this memory at a fraction of the bus's speed.
+                crate::crew::copy(c, p);
                 result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
             }
             busy.push_back((a, b, st.record_event(None)?));
