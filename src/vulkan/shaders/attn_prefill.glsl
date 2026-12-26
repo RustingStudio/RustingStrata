@@ -23,22 +23,6 @@ shared float16_t ps[4 * 16 * PP];  // softmax weights of each subgroup
 shared float rs[4 * 16];           // per row: the rescale factor, at the end the sum l
 shared float rm[4 * 16];           // per row: the final max
 shared uint qsk[2][4];             // QSA: per subgroup, the key block's mask bits ORed over its rows (by block parity)
-// Q staging, reused for the inverse WHT output (warp, row, dim); one column without a turbo cache, so the 48 KB of
-// shared memory NVIDIA's Vulkan driver allows still hold the other tiles.
-const uint TQ_D = (TQ_K || TQ_V) ? HD : 1u;
-shared float16_t tq_q[4][16][TQ_D];
-float tq_kget(uint row, uint col) {
-    uvec4 u = kvs[row * PQ + col / 8u];
-    return unpackFloat2x16(u[(col % 8u) / 2u])[col % 2u];
-}
-void tq_kset(uint row, uint col, float x) {
-    uint a = row * PQ + col / 8u, w = (col % 8u) / 2u;
-    uvec4 u = kvs[a];
-    vec2 h = unpackFloat2x16(u[w]);
-    h[col % 2u] = x;
-    u[w] = packFloat2x16(f16vec2(h));
-    kvs[a] = u;
-}
 
 void main() {
     uint pos0 = uint(p.step.v[0]), q0 = (gl_NumWorkGroups.x - 1 - gl_WorkGroupID.x) * BQ, h = gl_WorkGroupID.y, kvh = h / (p.nh / p.nkv), kvd = p.nkv * HD;
@@ -60,33 +44,23 @@ void main() {
     }
     barrier();
     if (TQ_K) {
-        // Unpack Q into per-dim staging first: several lanes share a uvec4 word, so writing it in place races.
-        uint w0 = WARP;
-        for (uint i = tid; i < 4u * 16u * (HD / 8u); i += 128u) {
-            uint w = i / (16u * (HD / 8u)), r = (i / (HD / 8u)) % 16u, c = i % (HD / 8u);
-            uvec4 u = kvs[(w * 16u + r) * PQ + c];
-            [[unroll]] for (uint h = 0u; h < 8u; h++)
-                tq_q[w][r][c * 8u + h] = unpackFloat2x16(u[h / 2u])[h % 2u];
-        }
-        barrier();
-        uint lane = LANE;
-        for (uint r = 0u; r < 16u; r++)
+        // Rotate Q in place inside kvs (0 extra shared memory): each lane owns 4 dims (half a uvec4) and shuffles
+        // with lane ^ 1 so even lanes write full uvec4s race-free. Keeps attn_prefill_256 under 48 KiB LDS on gfx1150.
+        for (uint r = 0u; r < 16u; r++) {
+            uint row = w * 16u + r;
             for (uint gg = 0u; gg < HD / 128u; gg++) {
-                uint base = gg * 128u + 4u * lane;
-                vec4 v = vec4(float(tq_q[w0][r][base]), float(tq_q[w0][r][base + 1u]),
-                              float(tq_q[w0][r][base + 2u]), float(tq_q[w0][r][base + 3u]));
-                v = tq_wht4(v, lane, false);
-                tq_q[w0][r][base] = float16_t(v.x); tq_q[w0][r][base + 1u] = float16_t(v.y);
-                tq_q[w0][r][base + 2u] = float16_t(v.z); tq_q[w0][r][base + 3u] = float16_t(v.w);
+                uint col = gg * 16u + (lane >> 1u);
+                uvec4 u = kvs[row * PQ + col];
+                bool hi = (lane & 1u) != 0u;
+                vec2 p0 = unpackFloat2x16(hi ? u.z : u.x);
+                vec2 p1 = unpackFloat2x16(hi ? u.w : u.y);
+                vec4 v = tq_wht4(vec4(p0, p1), lane, false);
+                uint q0 = packFloat2x16(f16vec2(v.xy));
+                uint q1 = packFloat2x16(f16vec2(v.zw));
+                uint peer0 = subgroupShuffleXor(q0, 1u);
+                uint peer1 = subgroupShuffleXor(q1, 1u);
+                if (!hi) kvs[row * PQ + col] = uvec4(q0, q1, peer0, peer1);
             }
-        barrier();
-        for (uint i = tid; i < 4u * 16u * (HD / 8u); i += 128u) {
-            uint w = i / (16u * (HD / 8u)), r = (i / (HD / 8u)) % 16u, c = i % (HD / 8u);
-            uvec4 u;
-            [[unroll]] for (uint h = 0u; h < 8u; h += 2u) {
-                u[h / 2u] = packFloat2x16(f16vec2(tq_q[w][r][c * 8u + h], tq_q[w][r][c * 8u + h + 1u]));
-            }
-            kvs[(w * 16u + r) * PQ + c] = u;
         }
         barrier();
     }
@@ -258,28 +232,39 @@ void main() {
     subgroupBarrier();
     float sk = uint64_t(p.sink) != 0 ? p.sink.v[h] : ninf;
     if (TQ_V) {
-        for (uint i = 0u; i < acc[0].length(); i++) {
-            uint row = (r_pack >> (4u * i)) & 15u;
-            float mx = rm[rb + row];
+        // Reuse this subgroup's dead ss[sb .. sb + 512) f32 slice row-by-row for inverse WHT (0 extra shared memory).
+        for (uint r = 0u; r < 16u; r++) {
+            uint t = q0 + w * 16u + r;
+            if (t >= p.t) continue;
+            float mx = rm[rb + r];
             float M = max(mx, sk), sc = mx == ninf ? 0.0 : expf_(mx - M);
-            float den = rs[rb + row] * sc + (sk == ninf ? 0.0 : expf_(sk - M));
+            float den = rs[rb + r] * sc + (sk == ninf ? 0.0 : expf_(sk - M));
             float inv = den > 0.0 ? fdiv(sc, den) : 0.0;
-            [[unroll]] for (uint d = 0u; d < HD / 16u; d++) {
-                uint col = d * 16u + ((c_pack >> (4u * i)) & 15u);
-                tq_q[w][row][col] = float16_t(acc[d][i] * inv);
+            [[unroll]] for (uint i = 0u; i < acc[0].length(); i++) {
+                if (((r_pack >> (4u * i)) & 15u) == r) {
+                    uint c0 = (c_pack >> (4u * i)) & 15u;
+                    [[unroll]] for (uint d = 0u; d < HD / 16u; d++)
+                        ss[sb + d * 16u + c0] = acc[d][i] * inv;
+                }
             }
-        }
-        barrier();
-        for (uint r = 0u; r < 16u; r++)
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
             for (uint gg = 0u; gg < HD / 128u; gg++) {
-                uint lane = LANE, base = gg * 128u + 4u * lane;
-                vec4 v = vec4(float(tq_q[w][r][base]), float(tq_q[w][r][base + 1u]),
-                              float(tq_q[w][r][base + 2u]), float(tq_q[w][r][base + 3u]));
+                uint base = sb + gg * 128u + 4u * lane;
+                vec4 v = vec4(ss[base], ss[base + 1u], ss[base + 2u], ss[base + 3u]);
                 v = tq_wht4(v, lane, true);
-                tq_q[w][r][base] = float16_t(v.x); tq_q[w][r][base + 1u] = float16_t(v.y);
-                tq_q[w][r][base + 2u] = float16_t(v.z); tq_q[w][r][base + 3u] = float16_t(v.w);
+                ss[base] = v.x; ss[base + 1u] = v.y; ss[base + 2u] = v.z; ss[base + 3u] = v.w;
             }
-        barrier();
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint col = lane; col < HD; col += 32u) {
+                float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[t * p.nh * 2 * HD + h * 2 * HD + HD + col]) : 1.0;
+                p.o.v[t * p.nh * HD + h * HD + col] = ss[sb + col] * gate;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        return;
     }
     [[unroll]] for (uint d = 0; d < HD / 16; d++)
         [[unroll]] for (uint i = 0; i < acc[d].length(); i++) {
@@ -290,6 +275,6 @@ void main() {
             float den = rs[rb + row] * sc + (sk == ninf ? 0.0 : expf_(sk - M));
             float inv = den > 0.0 ? fdiv(sc, den) : 0.0;
             float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[t * p.nh * 2 * HD + h * 2 * HD + HD + col]) : 1.0;
-            p.o.v[t * p.nh * HD + h * HD + col] = (TQ_V ? float(tq_q[w][row][col]) : acc[d][i] * inv) * gate;
+            p.o.v[t * p.nh * HD + h * HD + col] = acc[d][i] * inv * gate;
         }
 }
