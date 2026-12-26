@@ -134,8 +134,8 @@ fn nemo_gdp_chunk_matches_host() {
     for (name, gpu) in common::backends() {
         eprintln!("testing {name} recurrent scan");
         check_gdp(&*gpu, false);
-        // The card's prompt path has its own scan (`nemo_gdp_ring`), on Vulkan.
-        if name == "vulkan" { check_gdp(&*gpu, true); }
+        // The card's prompt path has its own entry for the scan (`nemo_gdp_ring`), on Vulkan and HIP.
+        if name != "cuda" { check_gdp(&*gpu, true); }
     }
 }
 
