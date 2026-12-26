@@ -778,9 +778,14 @@ fn encode_muse_glimmer(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::
     anyhow::ensure!(head_embd == n_embd, "muse-glimmer: vision head width mismatch");
     let patch_area = c.patch_size * c.patch_size * 3;
 
-    // 1. patch convolution: both temporal slabs sum for a still image.
+    // 1. patch convolution: both temporal slabs sum for a still image; legacy folded
+    // `muse-glimmer` projectors carry a single slab.
     let w0 = rows_f32(&p.model.tensor_as("v.patch_embd.weight", Some(patch_area))?);
-    let w1 = rows_f32(&p.model.tensor_as("v.patch_embd.weight.1", Some(patch_area))?);
+    let w1 = if p.model.has("v.patch_embd.weight.1") {
+        Some(rows_f32(&p.model.tensor_as("v.patch_embd.weight.1", Some(patch_area))?))
+    } else {
+        None
+    };
     let mut x = vec![0f32; n_tok * n_embd];
     x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         let (px, py) = (q % grid_w, q / grid_w);
@@ -795,16 +800,29 @@ fn encode_muse_glimmer(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::
         }
         for o in 0..n_embd {
             let r0 = &w0[o * patch_area..(o + 1) * patch_area];
-            let r1 = &w1[o * patch_area..(o + 1) * patch_area];
-            xs[o] = crate::weights::dot(r0, &patch) + crate::weights::dot(r1, &patch);
+            xs[o] = crate::weights::dot(r0, &patch)
+                + w1.as_ref().map_or(0.0, |w1| crate::weights::dot(&w1[o * patch_area..(o + 1) * patch_area], &patch));
         }
     });
 
-    // 2. learned 2D position embeddings, resized to the patch grid.
+    // 2. learned 2D position embeddings, resized to the patch grid. The legacy
+    // `muse-glimmer` projector swaps width and height here, as llama.cpp does.
     let pos = p.model.to_f32("v.position_embd.weight")?;
     let n_per_side = ((pos.len() / n_embd) as f64).sqrt().round() as usize;
     anyhow::ensure!(n_per_side * n_per_side * n_embd == pos.len(), "muse-glimmer: position_embd is not square");
-    let pos = resize_bilinear_f32(&pos, n_embd, n_per_side, n_per_side, grid_w, grid_h);
+    let pos = if c.projector_type == "muse-glimmer" {
+        let mut t = vec![0f32; pos.len()];
+        for y in 0..n_per_side {
+            for x in 0..n_per_side {
+                let src = (y + n_per_side * x) * n_embd;
+                let dst = (x + n_per_side * y) * n_embd;
+                t[dst..dst + n_embd].copy_from_slice(&pos[src..src + n_embd]);
+            }
+        }
+        resize_bilinear_f32(&t, n_embd, n_per_side, n_per_side, grid_w, grid_h)
+    } else {
+        resize_bilinear_f32(&pos, n_embd, n_per_side, n_per_side, grid_w, grid_h)
+    };
     x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         for (o, v) in xs.iter_mut().enumerate() { *v += pos[o + n_embd * q]; }
     });
