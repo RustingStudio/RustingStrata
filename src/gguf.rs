@@ -728,19 +728,19 @@ fn convert_st_tensor<'a>(st: &StTensor<'a>, name: &str, dst_ty: u32) -> anyhow::
     })
 }
 
-fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+pub(crate) fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn push_gguf_kv(buf: &mut Vec<u8>, n: &mut u64, k: &str, ty: u32, payload: &[u8]) {
+pub(crate) fn push_gguf_kv(buf: &mut Vec<u8>, n: &mut u64, k: &str, ty: u32, payload: &[u8]) {
     push_gguf_str(buf, k);
     buf.extend_from_slice(&ty.to_le_bytes());
     buf.extend_from_slice(payload);
     *n += 1;
 }
 
-fn write_gguf_file(out_gguf: &Path, kvs: &[u8], nkv: u64, prepared: &[(String, Vec<u64>, u32, std::borrow::Cow<'_, [u8]>)]) -> anyhow::Result<()> {
+pub(crate) fn write_gguf_file(out_gguf: &Path, kvs: &[u8], nkv: u64, prepared: &[(String, Vec<u64>, u32, std::borrow::Cow<'_, [u8]>)]) -> anyhow::Result<()> {
     use std::io::{BufWriter, Write};
     let mut tensor_infos = Vec::new();
     let mut cur_off = 0usize;

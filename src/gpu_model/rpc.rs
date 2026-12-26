@@ -434,6 +434,7 @@ fn handle<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn Backen
 /// The models `--rpc` cannot split: a draft head that reads hidden states of several layers, a second draft model,
 /// and the PLE layers' shared history ring.
 pub fn refuse(m: &Model<'_>) -> anyhow::Result<()> {
+    ensure!(m.cfg.arch != crate::mellum::config::ARCH, "Mellum GPU does not support RPC");
     ensure!(m.cfg.eagle3.is_none(), "the EAGLE3 draft head does not work with --rpc");
     ensure!(m.cfg.dflash.is_none() && m.draft_model.is_none(), "draft models do not work with --rpc");
     ensure!((0..m.cfg.n_layer).all(|il| m.w.layer(il, "ple_key.weight").is_err()), "models with PLE layers do not work with --rpc");

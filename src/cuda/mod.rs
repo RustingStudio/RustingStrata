@@ -20,8 +20,8 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
-pub(crate) const KERNELS: [&str; 101] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 102] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "rope_table", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
@@ -2390,6 +2390,13 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn rope_table(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, fr: u64, gain: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(per > 0 && heads % per == 0 && n_rot > 0 && n_rot <= stride && n_rot % 2 == 0 && n_rot <= 2048,
+            "invalid CUDA RoPE geometry: {heads} heads, {per} per token, {n_rot} of {stride} dimensions");
+        launch!(self, "rope_table", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, step, fr, gain);
+        Ok(())
+    }
+
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
         launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, step, base, lo as i32, hi as i32, 0u32, 0u32, 0u32, 0u32, 0u32);
         Ok(())
@@ -3694,8 +3701,9 @@ mod tests {
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 615 + extra);
-        assert_eq!(sm70.len(), 540 + extra);
+        assert_eq!(sm80.len(), 617 + extra);
+        assert_eq!(sm70.len(), 542 + extra);
+        assert!(sm70.contains(&"rope_table".to_string()));
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
@@ -3710,10 +3718,72 @@ mod tests {
     }
 
     #[test]
+    fn mellum_partial_gemv_dispatch() -> anyhow::Result<()> {
+        use crate::quant::GgmlType;
+        let names = super::kernel_names_with(false, false);
+        for (ty, suffix) in [(GgmlType::Q4_0, "q4_0"), (GgmlType::Q5_0, "q5_0"), (GgmlType::Q8_0, "q8_0")] {
+            for prefix in ["gemv", "moe_gemv"] {
+                let (cols, kernel) = Gpu::gemv_cols(prefix, ty, 896)?;
+                assert_eq!(cols, 896);
+                assert_eq!(kernel, format!("{prefix}_{suffix}_p"));
+                assert!(names.contains(&kernel));
+            }
+            assert!(names.contains(&format!("gemvn_{suffix}_p")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a physical CUDA device and NVRTC"]
+    fn mellum_cuda_rope_tables() -> anyhow::Result<()> {
+        use crate::ops::RopeFreq;
+        let gpu = Gpu::new(0)?;
+        let g: &dyn Backend = &gpu;
+        let (hd, nt) = (128, 3);
+        let tables = [
+            RopeFreq::neox(hd, 500000.0),
+            RopeFreq::yarn(hd, 500000.0, 8192, 1.0, 32.0, 1.0, 1.0),
+            RopeFreq::yarn(hd, 500000.0, 8192, 16.0, 32.0, 1.0, 1.2772589),
+        ];
+        let mut device_tables = Vec::new();
+        for table in &tables {
+            let buf = g.zeros::<f64>(table.inv_freq.len())?;
+            g.put(&table.inv_freq, &buf, 0)?;
+            device_tables.push((buf, table.gain));
+        }
+        let step = g.zeros::<i32>(2)?;
+        for (stride, per) in [(128usize, 4usize), (160, 2)] {
+            let input: Vec<f32> = (0..nt * per * stride)
+                .map(|i| ((i * 29 + 7) % 101) as f32 / 50.0 - 1.0)
+                .collect();
+            let dx = g.zeros::<f32>(input.len())?;
+            for (table, (buf, gain)) in tables.iter().zip(&device_tables) {
+                for pos in [0usize, 1, 127, 1023, 1024, 8191, 8192, 32768] {
+                    g.put(&input, &dx, 0)?;
+                    g.put(&[pos as i32, 0], &step, 0)?;
+                    g.rope_table(dx.addr(), stride, nt * per, per, hd, step.addr(), buf.addr(), *gain)?;
+                    let got = g.get::<f32>(&dx, 0, input.len())?;
+                    let mut want = input.clone();
+                    for t in 0..nt {
+                        for h in 0..per {
+                            let off = (t * per + h) * stride;
+                            table.apply(&mut want[off..off + stride], pos + t);
+                        }
+                    }
+                    let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(err < 1e-5, "stride={stride} per={per} pos={pos} gain={gain} max_err={err}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 590 + extra);
+        assert_eq!(tu11x.len(), 592 + extra);
+        assert!(tu11x.contains(&"rope_table".to_string()));
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

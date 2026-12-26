@@ -92,6 +92,7 @@ fn pre_regexes(pre: &str) -> Option<&'static [&'static str]> {
         "qwen35" | "qwen4" => &[QWEN35_RE],
         "qwen2" => &[QWEN2_RE],
         "joyai-llm" | "hy_v4" => &JOYAI_RE,
+        "mellum2" => &[], // Digits followed by the GPT-2 ByteLevel splitter below.
         "flint" => &FLINT_RE,
         "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
         "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
@@ -165,7 +166,10 @@ impl Tokenizer {
                 .map_err(|e| anyhow!("{e}"))?;
             pre_tok.push(PreTokenizerWrapper::Split(split));
         }
-        pre_tok.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)));
+        if pre == "mellum2" {
+            pre_tok.push(tokenizers::pre_tokenizers::digits::Digits::new(true).into());
+        }
+        pre_tok.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, pre == "mellum2")));
         inner.with_pre_tokenizer(Some(Sequence::new(pre_tok)));
         inner.with_decoder(Some(ByteLevelDecoder::default()));
 

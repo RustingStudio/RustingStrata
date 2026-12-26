@@ -55,6 +55,7 @@ impl GpuTensor {
 /// Safety: no padding bytes, and every bit pattern is a valid value.
 pub unsafe trait Plain: Copy + Default + 'static {}
 unsafe impl Plain for f32 {}
+unsafe impl Plain for f64 {}
 unsafe impl Plain for i32 {}
 unsafe impl Plain for u32 {}
 unsafe impl Plain for u16 {}
@@ -489,6 +490,10 @@ pub trait Backend: Send {
     /// `heads` rows of `stride` floats, `per` per token; token t is at position step[0] + t.
     fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rope_pairs(x, stride, heads, per, n_rot, step, base, 0, n_rot / 2)
+    }
+    /// NeoX rotation using a backend-specific device frequency table (CUDA/HIP f64, Vulkan interleaved f32 high/low) and the final gain.
+    fn rope_table(&self, _x: u64, _stride: usize, _heads: usize, _per: usize, _n_rot: usize, _step: u64, _fr: u64, _gain: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: prepared RoPE tables are unsupported", self.name())
     }
     /// `rope_neox` of pairs `lo..hi` only.
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()>;

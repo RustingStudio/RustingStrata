@@ -289,16 +289,15 @@ struct Engine {
     /// NemoChonk Nano reads it too.
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
-    /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
-    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16). A "K-V" pair like f16-q8 sets the two
-    /// cache types independently.
-    #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
+    /// KV cache format: f32 (CPU default), f16 (GPU default), or GPU quantized modes q8, q5, q4, q2,
+    /// turbo4/3/2 (or a "K-V" pair like f16-q8).
+    #[arg(long, default_value = "auto", value_parser = parse_kv_arg)]
     kv: String,
-    /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    /// K cache type; overrides the K half of `--kv`. Supported: f16, f32 (CPU), q8, q5, q4, q2, turbo4, turbo3, turbo2.
+    #[arg(long, value_parser = ["f16", "f32", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
-    /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    /// V cache type; overrides the V half of `--kv`. Supported: f16, f32 (CPU), q8, q5, q4, q2, turbo4, turbo3, turbo2.
+    #[arg(long, value_parser = ["f16", "f32", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
     /// KV cache in host RAM: `all` for every attention layer, or N for the layers from block N on (counted from 0).
     /// The VRAM it frees holds expert slots (docs/USAGE.md, "KV cache in host RAM"). Overrides `STRATA_KV_HOST`.
@@ -345,9 +344,9 @@ struct Engine {
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
 fn parse_kv_arg(s: &str) -> Result<String, String> {
-    let valid = |x: &str| matches!(x, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
-    if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
-    else { Err(format!("unsupported --kv {s} (f16, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+    let valid = |x: &str| matches!(x, "f16" | "f32" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
+    if s == "auto" || valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
+    else { Err(format!("unsupported --kv {s} (f16, f32, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
 }
 
 fn parse_kv_host(s: &str) -> Result<String, String> {
@@ -380,9 +379,9 @@ mod kv_host_tests {
 }
 
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
-    let valid = |s: &str| matches!(s, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
+    let valid = |s: &str| matches!(s, "f16" | "f32" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
     fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
-    let base = match kv {
+    let base = match if kv == "auto" { "f16" } else { kv } {
         // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
         s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (canon(s), canon(s)) },
     };
@@ -406,6 +405,17 @@ fn set_kv_env(k: &str, v: &str) {
         else { std::env::remove_var("STRATA_KV"); }
         if k == "q8" || v == "q8" { std::env::set_var("STRATA_KV_Q8", "1"); }
         else { std::env::remove_var("STRATA_KV_Q8"); }
+    }
+}
+
+/// Resolve the CPU KV-cache precision (`f16` or `f32`); explicitly rejects GPU-only quantized or mixed modes so
+/// CPU execution never claims a precision it does not allocate.
+fn resolve_cpu_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<rusting_strata::model::CpuKvPrecision> {
+    let (kk, vv) = effective_kv(if kv == "auto" { "f32" } else { kv }, k, v)?;
+    match (kk.as_str(), vv.as_str()) {
+        ("f16", "f16") => Ok(rusting_strata::model::CpuKvPrecision::F16),
+        ("f32", "f32") => Ok(rusting_strata::model::CpuKvPrecision::F32),
+        _ => anyhow::bail!("CPU KV cache supports f16 and f32 only (requested K={kk}, V={vv}); use --kv f16 or --kv f32"),
     }
 }
 
@@ -608,7 +618,7 @@ impl Runner<'_> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
             Runner::Spark(_) => anyhow::bail!("Spark V1 is text only"),
-            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Cpu(m, st) => { st.reset(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
@@ -632,7 +642,7 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Spark(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self { Runner::Spark(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { st.reset(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -855,7 +865,7 @@ impl Engine {
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
         // mixed layout silently degrades to plain f16.
-        if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
+        if (self.kv != "auto" && self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
             set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
         }
         self.own_margin()
@@ -1013,7 +1023,24 @@ impl Engine {
         Ok(())
     }
 
+    fn discovery_backend(&self) -> Option<&str> {
+        (self.gpu && !self.cpu_fallback).then(|| self.backend.as_deref().unwrap_or("cuda"))
+    }
+
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        let use_gpu = check_runner_admission(&m.cfg, self.gpu, self.cpu_fallback, self.backend.as_deref())?;
+        if use_gpu && m.cfg.arch == rusting_strata::mellum::config::ARCH {
+            let (kk, kv_v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            rusting_strata::mellum::gpu::validate_engine_gpu(
+                self.device.len(),
+                self.parallel,
+                !self.rpc.is_empty(),
+                self.llama_numerics,
+                &kk,
+                &kv_v,
+                self.mtp() != 0 || self.aux_model_path().is_some() || self.ngram_config()?.is_enabled(),
+            )?;
+        }
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
@@ -1028,10 +1055,11 @@ impl Engine {
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
-        let bk = match self.gpu.then(open).transpose() {
+        let bk = match use_gpu.then(open).transpose() {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
             r => r?,
         };
+        let default_kv = if bk.is_some() { "f16" } else { "f32" };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
         let mut v = read_calibration(model, &path, bk.as_ref().map_or("cuda", |b| b[0].name()), true);
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
@@ -1093,7 +1121,7 @@ impl Engine {
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
             // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
-            let kv = match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
+            let kv = match effective_kv(if e.kv == "auto" { default_kv } else { &e.kv }, e.k.as_deref(), e.v.as_deref()) {
                 Ok((k, v)) if k == v => k,
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
@@ -1110,13 +1138,16 @@ impl Engine {
             if let Some(host) = m.cvec_host() {
                 say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
             }
+            let cpu_kv = resolve_cpu_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             self.notes = notes;
             for n in &self.notes { say!("{n}"); }
             self.mtp = Some(mtp);
             settings(self, 0, mtp);
-            return Ok(Runner::Cpu(m, State::new(&m.cfg)));
+            return Ok(Runner::Cpu(m, State::new_with_kv(&m.cfg, cpu_kv)));
         };
+        let (kk, kv_v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        anyhow::ensure!(kk != "f32" && kv_v != "f32", "GPU KV cache does not support f32 (requested K={kk}, V={kv_v}); use f16, q8, q5, q4, q2, or turbo4/3/2");
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         self.notes = notes;
         for n in &self.notes { say!("{n}"); }
@@ -3473,7 +3504,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     model: &model,
                     ctx: engine.ctx,
                     chunk: engine.chunk(),
-                    kv: &engine.kv,
+                    kv: if engine.kv == "auto" { if r.backend_name() == "cpu" { "f32" } else { "f16" } } else { &engine.kv },
                     mtp: engine.mtp(),
                     tg,
                     reps,
@@ -3958,7 +3989,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
             let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|m| m.section.is_none()).map(|m| m.path.clone()).collect::<Vec<_>>()));
-            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone()));
+            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone(), engine.discovery_backend().map(str::to_owned)));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
             // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
@@ -4165,7 +4196,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             // ponytail: the folders are read for every list; cache the names if a client polls hard.
                             if who.as_ref().is_some_and(|w| w.admin) {
                                 let mut seen: Vec<String> = m.into_iter().collect();
-                                for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3) {
+                                for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3, offer.4.as_deref()) {
                                     let id = if p.section.is_some() { id } else {
                                         let id = stem(&p.path);
                                         if id == file { continue; }
@@ -4479,7 +4510,7 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         model,
         ctx: engine.ctx,
         chunk: 1,
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: 0,
         tg,
         reps,
@@ -4528,7 +4559,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         model,
         ctx: engine.ctx,
         chunk: 1,
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: $mtp,
         tg,
         reps,
@@ -4588,7 +4619,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
         ctx: engine.ctx,
         // The chunk bench_sample applied through STRATA_G4_CHUNK, not the old token-at-a-time placeholder.
         chunk: gemma_bench_chunk(std::env::var("STRATA_G4_CHUNK").ok().as_deref()),
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: 0,
         tg,
         reps,
@@ -4670,7 +4701,7 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         model,
         ctx: engine.ctx,
         chunk: 1,
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: 0,
         tg,
         reps,
@@ -4714,7 +4745,7 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
         model,
         ctx: engine.ctx,
         chunk,
-        kv: &engine.kv,
+        kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
         mtp: 0,
         tg,
         reps,
@@ -5600,7 +5631,7 @@ fn serve_calib_settings(model: &Path, engine: &Engine, margins_mb: &[usize]) -> 
     let mut s = CalibSettings::new(model.to_path_buf());
     s.aux = engine.calib_aux();
     s.ctx = engine.ctx;
-    s.kv = engine.kv.clone();
+    s.kv = if engine.kv == "auto" { "f16".into() } else { engine.kv.clone() };
     s.extra = engine.calib_setup().args();
     s.backend = engine.backend.clone();
     s.device = engine.device.clone();
@@ -6098,7 +6129,7 @@ impl Serving {
     fn name(&self, target: &ModelTarget) -> String {
         target.route(&self.routed).map(|r| r.alias.clone()).or_else(|| self.alias.clone()).unwrap_or_else(|| stem(&target.path))
     }
-    fn models(&self) -> Vec<(String, ModelTarget, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed) }
+    fn models(&self) -> Vec<(String, ModelTarget, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed, self.base.discovery_backend()) }
     /// The model a chat request names when it is not `loaded` and the server offers it (by file name, as
     /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
     /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
@@ -6609,12 +6640,32 @@ fn model_name(file: &str) -> String {
     serve::shard(file).map_or(file.strip_suffix(".gguf").unwrap_or(file), |(stem, _)| stem).to_string()
 }
 
+/// Whether a runner should use the GPU for `cfg`, rejecting explicit GPU requests on CPU-only architectures before
+/// opening backends, preflighting pipelines, or contacting RPC workers.
+fn check_runner_admission(cfg: &rusting_strata::config::ModelConfig, gpu: bool, cpu_fallback: bool, backend: Option<&str>) -> anyhow::Result<bool> {
+    if !gpu { return Ok(false); }
+    let supported = backend.map_or_else(
+        || cfg.supports_gpu(),
+        |b| rusting_strata::config::supports_gpu_arch_on(&cfg.arch, b),
+    );
+    if !supported {
+        if cpu_fallback {
+            say!("{} does not support GPU execution on {}, running on the CPU", cfg.arch, backend.unwrap_or("default"));
+            return Ok(false);
+        }
+        if let Some(b) = backend {
+            cfg.ensure_gpu_supported_on(b)?;
+        }
+    }
+    Ok(true)
+}
+
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
 /// files `/api/load` was given by path, if they are elsewhere. The `--router` models come first, in file order, under
-/// their aliases.
-fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed]) -> Vec<(String, ModelTarget, u64)> {
-    let mut v = serve::list_models(dir);
-    for m in serve::cached_models() { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
+/// their aliases. When `backend` is `Some(...)`, architectures unsupported on that backend are excluded from discovery.
+fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed], backend: Option<&str>) -> Vec<(String, ModelTarget, u64)> {
+    let mut v = serve::list_models_on(dir, backend);
+    for m in serve::cached_models_on(backend) { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
     for p in model.into_iter().chain(extra) {
         if !v.iter().any(|x| same_file(&x.1, p)) { v.push((p.display().to_string(), p.clone(), std::fs::metadata(p).map_or(0, |m| m.len()))); }
     }
@@ -8051,18 +8102,181 @@ mod preset_tests {
         assert_eq!(super::default_target("b.gguf", &routed, &d, &d).unwrap().path, d.join("b.gguf"));
         let err = super::default_target("missing.gguf", &routed, &d, &d).unwrap_err();
         assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
-        let ids: Vec<_> = super::offered(&d, None, &[], &routed).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
+        let ids: Vec<_> = super::offered(&d, None, &[], &routed, None).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         // A relative or dot-segment router path to the same file must still deduplicate against `--models-dir`.
         let sub = d.join("cfg");
         std::fs::create_dir_all(&sub).unwrap();
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
         let routed_dot = [super::Routed { alias: "fast".into(), path: sub.join("../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
-        let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
+        let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot, None).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         assert!(super::same_file(&d.join("a.gguf"), &sub.join("../a.gguf")));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn cpu_kv_precision_entrypoint_contract() {
+        use rusting_strata::model::CpuKvPrecision;
+        let p = std::env::temp_dir().join(format!("strata-cpu-kv-cli-{}.gguf", std::process::id()));
+        write_tiny_qwen3_gguf(&p);
+        let g = rusting_strata::gguf::Gguf::open(&p).unwrap();
+        let m = rusting_strata::model::Model::load(&g).unwrap();
+
+        // Default `--kv` across CPU entry points resolves to real F32 storage.
+        for argv in [
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi"],
+            vec!["rustingstrata", "chat", "--model", "m.gguf"],
+            vec!["rustingstrata", "bench", "--model", "m.gguf"],
+            vec!["rustingstrata", "serve", "--model", "m.gguf"],
+        ] {
+            let cli = <super::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+            let mut engine = match cli.cmd.unwrap() {
+                super::Cmd::Generate { engine, .. } | super::Cmd::Chat { engine, .. }
+                | super::Cmd::Bench { engine, .. } | super::Cmd::Serve { engine, .. } => engine,
+                _ => unreachable!(),
+            };
+            assert!(!engine.gpu);
+            let mut runner = engine.runner(&m, &p).unwrap();
+            let super::Runner::Cpu(_, ref st) = runner else { panic!("expected CPU runner") };
+            assert_eq!(st.kv_precision, CpuKvPrecision::F32);
+            runner.reset().unwrap();
+            let super::Runner::Cpu(_, ref st) = runner else { panic!("expected CPU runner") };
+            assert_eq!(st.kv_precision, CpuKvPrecision::F32);
+        }
+
+        // Explicit `--kv f16` selects real F16 storage.
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--kv", "f16",
+        ]).unwrap().cmd else { panic!() };
+        let super::Runner::Cpu(_, st) = engine.runner(&m, &p).unwrap() else { panic!("expected CPU runner") };
+        assert_eq!(st.kv_precision, CpuKvPrecision::F16);
+
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--kv", "f32",
+        ]).unwrap().cmd else { panic!() };
+        let super::Runner::Cpu(_, st) = engine.runner(&m, &p).unwrap() else { panic!("expected CPU runner") };
+        assert_eq!(st.kv_precision, CpuKvPrecision::F32);
+
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "nonexistent-gpu",
+        ]).unwrap().cmd else { panic!() };
+        engine.cpu_fallback = true;
+        let super::Runner::Cpu(_, st) = engine.runner(&m, &p).unwrap() else { panic!("expected CPU fallback") };
+        assert_eq!(st.kv_precision, CpuKvPrecision::F32);
+
+        // Unsupported GPU-only quantized or mixed modes fail explicitly on CPU rather than silently using F32.
+        for bad in ["--kv=q8", "--kv=q4", "--kv=f16-q8", "--kv=f16-f32"] {
+            let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+                "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", bad,
+            ]).unwrap().cmd else { panic!() };
+            let err = engine.runner(&m, &p).err().expect("unsupported CPU KV mode must fail");
+            assert!(format!("{err:#}").contains("CPU KV cache supports f16 and f32 only"), "{bad}: {err:#}");
+        }
+
+        // Unsupported GPU-only modes are also rejected on CPU fallback.
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "nonexistent-gpu", "--kv", "q8",
+        ]).unwrap().cmd else { panic!() };
+        engine.cpu_fallback = true;
+        let err = engine.runner(&m, &p).err().expect("unsupported CPU KV mode on fallback must fail");
+        assert!(format!("{err:#}").contains("CPU KV cache supports f16 and f32 only"), "{err:#}");
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn write_tiny_qwen3_gguf(path: &std::path::Path) {
+        let s = |b: &mut Vec<u8>, v: &str| { b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes()); };
+        let (mut kv, mut n_kv) = (Vec::new(), 0u64);
+        let mut put = |k: &str, t: u32, p: &[u8]| { s(&mut kv, k); kv.extend(t.to_le_bytes()); kv.extend(p); n_kv += 1; };
+        let mut arch = Vec::new(); s(&mut arch, "qwen3");
+        put("general.architecture", 8, &arch);
+        for (k, v) in [("block_count", 1u32), ("embedding_length", 8), ("attention.head_count", 2), ("attention.head_count_kv", 1),
+            ("attention.key_length", 4), ("feed_forward_length", 8), ("context_length", 32)] {
+            put(&format!("qwen3.{k}"), 4, &v.to_le_bytes());
+        }
+        put("qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+        put("qwen3.rope.freq_base", 6, &10000.0f32.to_le_bytes());
+        let tensors: Vec<(&str, Vec<u64>)> = vec![
+            ("token_embd.weight", vec![8, 8]), ("output_norm.weight", vec![8]), ("output.weight", vec![8, 8]),
+            ("blk.0.attn_norm.weight", vec![8]), ("blk.0.ffn_norm.weight", vec![8]),
+            ("blk.0.attn_q_norm.weight", vec![4]), ("blk.0.attn_k_norm.weight", vec![4]),
+            ("blk.0.attn_q.weight", vec![8, 8]), ("blk.0.attn_k.weight", vec![8, 4]),
+            ("blk.0.attn_v.weight", vec![8, 4]), ("blk.0.attn_output.weight", vec![8, 8]),
+            ("blk.0.ffn_gate.weight", vec![8, 8]), ("blk.0.ffn_up.weight", vec![8, 8]), ("blk.0.ffn_down.weight", vec![8, 8]),
+        ];
+        let mut g = b"GGUF".to_vec();
+        g.extend(3u32.to_le_bytes());
+        g.extend((tensors.len() as u64).to_le_bytes());
+        g.extend(n_kv.to_le_bytes());
+        g.extend(kv);
+        let mut off = 0u64;
+        let mut blobs = Vec::new();
+        for (name, dims) in &tensors {
+            s(&mut g, name);
+            g.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { g.extend(d.to_le_bytes()); }
+            g.extend(0u32.to_le_bytes());
+            g.extend(off.to_le_bytes());
+            let n = dims.iter().product::<u64>() as usize;
+            let val = if name.ends_with("_norm.weight") { 1.0f32 } else { 0.05f32 };
+            let mut blob: Vec<u8> = (0..n).flat_map(|_| val.to_le_bytes()).collect();
+            while blob.len() % 32 != 0 { blob.push(0); }
+            off += blob.len() as u64;
+            blobs.push(blob);
+        }
+        while g.len() % 32 != 0 { g.push(0); }
+        for b in blobs { g.extend(b); }
+        std::fs::write(path, g).unwrap();
+    }
+    #[test]
+    fn mellum_runner_admission_enforces_backend_and_engine_contract() {
+        use rusting_strata::config::{MellumRope, ModelConfig};
+        let p = std::env::temp_dir().join(format!("strata-mellum-admit-{}.gguf", std::process::id()));
+        write_tiny_qwen3_gguf(&p);
+        let g = rusting_strata::gguf::Gguf::open(&p).unwrap();
+        let qwen_cfg = ModelConfig::from_gguf(&g).unwrap();
+        assert!(super::check_runner_admission(&qwen_cfg, true, false, None).unwrap());
+        assert!(!super::check_runner_admission(&qwen_cfg, false, false, None).unwrap());
+
+        let mut mellum_model = rusting_strata::model::Model::load(&g).unwrap();
+        mellum_model.cfg.arch = "mellum".into();
+        mellum_model.cfg.mellum_rope = Some(MellumRope {
+            local_base: 500000.0, factor: 16.0, original_context: 256, context: 4096,
+            beta_fast: 32.0, beta_slow: 1.0, attention_factor: 1.2772589,
+        });
+        assert!(!super::check_runner_admission(&mellum_model.cfg, false, false, None).unwrap());
+        for backend in [None, Some("cuda"), Some("vulkan"), Some("hip")] {
+            assert!(super::check_runner_admission(&mellum_model.cfg, true, false, backend).unwrap(), "{backend:?}");
+        }
+        assert!(!super::check_runner_admission(&mellum_model.cfg, true, true, Some("nonexistent-gpu")).unwrap());
+        let err = super::check_runner_admission(&mellum_model.cfg, true, false, Some("nonexistent-gpu")).unwrap_err();
+        assert!(format!("{err:#}").contains("CUDA, Vulkan, and HIP"), "{err:#}");
+
+        // Explicit GPU request with an invalid backend and RPC worker must fail at admission,
+        // before attempting to open GPU backends, run preflight, or connect to RPC workers.
+        let Some(super::Cmd::Generate { mut engine, .. }) = <super::Cli as clap::Parser>::try_parse_from([
+            "rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi",
+            "--gpu", "--backend", "nonexistent-gpu", "--rpc", "127.0.0.1:1",
+        ]).unwrap().cmd else { panic!() };
+        assert!(engine.gpu && !engine.cpu_fallback);
+        let err = engine.runner(&mellum_model, &p).err().expect("explicit Mellum GPU request must fail");
+        assert!(format!("{err:#}").contains("CUDA, Vulkan, and HIP"), "expected Mellum admission error before backend open, got: {err:#}");
+
+        // Unsupported engine options (multi-device, multi-slot, llama-numerics, non-F16 KV, spec) are rejected.
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(2, 1, false, false, "f16", "f16", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 2, false, false, "f16", "f16", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 1, true, false, "f16", "f16", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 1, false, true, "f16", "f16", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 1, false, false, "q8", "q8", false).is_err());
+        assert!(rusting_strata::mellum::gpu::validate_engine_gpu(1, 1, false, false, "f16", "f16", true).is_err());
+
+        // Explicit CPU request (without `--gpu`) is admitted and constructs a CPU runner.
+        engine.gpu = false;
+        assert!(matches!(engine.runner(&mellum_model, &p).unwrap(), super::Runner::Cpu(..)));
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn router_switches_presets_on_the_same_file() {
         let p = std::env::temp_dir().join(format!("strata-router-presets-{}.toml", std::process::id()));
