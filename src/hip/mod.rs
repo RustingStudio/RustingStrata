@@ -1269,6 +1269,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names(wmma: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
+    v.extend(["rms_norm_rope_pairs", "minicpm5_sigmoid_mul"].map(String::from));
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
@@ -1861,6 +1862,20 @@ impl Backend for Gpu {
     fn attn_rows(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize,
                  sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
         self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
+    }
+
+    fn has_rope_pairs(&self) -> bool { true }
+
+    fn rms_norm_rope_pairs(&self, x: u64, w: u64, n: usize, rows: usize, per: usize, eps: f32, pos: usize, base: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 512 && n % 2 == 0, "rms_norm_rope_pairs: head of {n}");
+        let fr = if base > 0.0 { self.rope_fr(base, n)? } else { 0 };
+        launch!(self, "rms_norm_rope_pairs", cfg((rows as u32, 1), 256, 0), x, w, n as i32, eps, per as i32, pos as i32, fr);
+        Ok(())
+    }
+
+    fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "minicpm5_sigmoid_mul", Self::grid(n), x, gate, n as i32);
+        Ok(())
     }
 
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
@@ -2491,6 +2506,30 @@ mod tests {
         g.sync().unwrap();
         let got: Vec<f32> = g.get(&bx, 0, n).unwrap();
         assert!(got.iter().zip(&want).all(|(a, b)| a == b), "first mismatch at {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
+    }
+
+    /// Muse Glimmer's Q/K norm and rotation against `ops`, at a position where an f32 angle would be off.
+    #[test]
+    fn rms_norm_rope_pairs_matches_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (n, per, nt, pos) = (128usize, 32usize, 5usize, 1_000_003usize);
+        let x: Vec<f32> = (0..n * per * nt).map(|i| ((i * 7919 % 2003) as f32 - 1001.0) / 300.0).collect();
+        let w: Vec<f32> = (0..n).map(|i| 0.5 + i as f32 / 100.0).collect();
+        for base in [500000.0f32, 0.0] {
+            let mut want = vec![0f32; x.len()];
+            for (r, (o, v)) in want.chunks_exact_mut(n).zip(x.chunks_exact(n)).enumerate() {
+                crate::ops::rms_norm(v, &w, 1e-5, o);
+                if base > 0.0 { crate::ops::rope_norm(o, n, pos + r / per, base); }
+            }
+            let (gx, gw) = (g.alloc(4 * x.len()).unwrap(), g.alloc(4 * n).unwrap());
+            g.put(&x, &gx, 0).unwrap();
+            g.put(&w, &gw, 0).unwrap();
+            g.rms_norm_rope_pairs(gx.addr(), gw.addr(), n, per * nt, per, 1e-5, pos, base).unwrap();
+            let got: Vec<f32> = g.get(&gx, 0, x.len()).unwrap();
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 1e-5, "base {base}: max |diff| {worst}");
+        }
     }
 
     /// `argmax_rows` on 64 rows, the most a batch step has. The partials are 8 bytes each, AMAX_PARTS per row; the

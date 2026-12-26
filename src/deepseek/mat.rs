@@ -110,6 +110,8 @@ pub(crate) mod dev {
     /// Bytes of one `arena` chunk. A HIP allocation rounds up to 2 MiB, so a 1.7 MiB expert matrix allocated on its
     /// own took 2 MiB (a 2.46 MiB one 4 MiB) of VRAM; carved from 64 MiB chunks it takes its size.
     const CHUNK: usize = 64 << 20;
+    /// Largest dense matrix that shares a chunk (`upload_dense`).
+    const DENSE_MAX: usize = CHUNK / 4;
     /// Offset alignment of an expert in its chunk.
     const CHUNK_ALIGN: usize = 256;
     /// Largest vector `Dev::small_f32` carves from a shared chunk, and the size of that chunk.
@@ -1758,10 +1760,12 @@ pub(crate) mod dev {
         }
         /// `upload_to` for a dense matrix, as a slice of GPU `d`'s dense chunk (a new one when it is full). None when
         /// the matrix takes the plain path: arenas off, a type `Backend::upload` converts (F16), a matrix larger than a
-        /// chunk, or no budget left for a chunk. A failed copy is also None, and the caller then retries on its own.
+        /// quarter of a chunk (it would leave the rest of the current chunk unused, where its own allocation wastes
+        /// less than 2 MiB), or no budget left for a chunk. A failed copy is also None, and the caller then retries on
+        /// its own.
         #[allow(clippy::too_many_arguments)]
         fn upload_dense(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
-            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty || data.len() > CHUNK { return None; }
+            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty || data.len() > DENSE_MAX { return None; }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
@@ -3538,6 +3542,37 @@ pub(crate) mod dev {
             }
             trip();
             p.be.get(&p.y, 0, yo).ok()
+        }
+        /// Grow the scratch of `sections` to `bytes` now. A model that fills VRAM with weights calls it before they
+        /// load, or the first prompt chunk finds no room left.
+        pub fn reserve_scratch(&self, bytes: usize) { if let Some(p) = self.parts.first() { sections(p, &[bytes]); } }
+        /// `sections` on the first GPU.
+        pub(crate) fn scratch(&self, bytes: &[usize]) -> Option<(Buf, Vec<usize>)> { sections(self.parts.first()?, bytes) }
+        /// down x (silu(gate x) * up x) for the `nt` rows of `x`, in one round trip. `verify`: as in `rows_sets`. None
+        /// unless all three matrices are resident on one GPU with room for the activations.
+        pub fn swiglu_dense(&self, gate: &Mat, up: &Mat, down: &Mat, x: &[f32], nt: usize, verify: bool) -> Option<Vec<f32>> {
+            let d = self.part_of(gate)?;
+            if [gate, up, down].iter().any(|m| self.part_of(m) != Some(d) || m.gpu == Some(STAGED)) { return None; }
+            let nf = gate.rows;
+            if up.rows != nf || down.cols != nf || up.cols != gate.cols || x.len() != nt * gate.cols { return None; }
+            let p = &self.parts[d];
+            let (b, o) = sections(p, &[4 * x.len(), 4 * nt * nf, 4 * nt * nf, 4 * nt * down.rows])?;
+            let a = |i: usize| b.addr() + o[i] as u64;
+            let mv = |m: &Mat, x: u64, y: u64| -> Option<()> {
+                let w = self.tensor(m.gpu?);
+                if !verify && nt > 4 { return p.be.gemm_dense(w, nt, x, m.cols, y, m.rows, 0).ok(); }
+                for t in (0..nt).step_by(4) {
+                    p.be.gemvn(w, x + (4 * t * m.cols) as u64, m.cols, y + (4 * t * m.rows) as u64, m.rows, (nt - t).min(4)).ok()?;
+                }
+                Some(())
+            };
+            p.be.put(x, &b, 0).ok()?;
+            mv(gate, a(0), a(1))?;
+            mv(up, a(0), a(2))?;
+            p.be.swiglu(a(1), a(2), nt * nf).ok()?;
+            mv(down, a(1), a(3))?;
+            trip();
+            p.be.get(&b, o[3] / 4, nt * down.rows).ok()
         }
         /// Causal attention of `nt` consecutive queries (`q`: `nh` heads of `hd` each) over the f16 rows `k`, `v`
         /// (`nkv` heads a position; the first query sits at row `base`), a query seeing its last `win` keys

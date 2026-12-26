@@ -1,6 +1,7 @@
 //! Muse Glimmer 1.5 text forward, mirroring llama.cpp `src/models/muse-glimmer.cpp`.
 //! Dense transformer: pre/post RMS norms around attention and FFN, gated attention, QK-norm, NORM RoPE on the
 //! sliding-window layers only, `[L,L,L,G]` attention pattern, final logit scaling and tanh softcap.
+use super::dev::{LayerRef, MuseDev};
 use crate::deepseek::mat::{Mat, matvec_rows};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
@@ -176,6 +177,8 @@ pub struct MuseModel<'a> {
     pub toks: Vec<u32>,
     capture_layers: Vec<usize>,
     pending_feats: Vec<Vec<f32>>,
+    /// Set when the whole model runs on the GPU; the K/V caches above then stay empty.
+    dev: Option<MuseDev>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,11 +187,13 @@ enum Want { None, Last, All }
 /// Share one upload and readback across projections with the same input.
 /// On a partially offloaded layer keep CPU matrices batched and split only
 /// the resident matrices into decode-sized launches during verification.
+/// Up to four rows take the decode kernels either way, so a decode step shares its round trip too.
 fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> [Vec<f32>; N] {
     use crate::deepseek::mat::dev;
-    if verify && ms.iter().all(|m| !m.host_only())
+    let decode = verify || nt <= 4;
+    if ms.iter().all(|m| !m.host_only())
         && let Some(device) = dev::get()
-        && let Some(mut buf) = device.lock().unwrap().rows_sets(&ms.map(|m| (m, 0)), x, nt, true)
+        && let Some(mut buf) = device.lock().unwrap().rows_sets(&ms.map(|m| (m, 0)), x, nt, decode)
     {
         let mut out = std::array::from_fn(|_| Vec::new());
         for i in (1..N).rev() {
@@ -207,9 +212,46 @@ fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> 
     })
 }
 
+/// down (silu(gate x) * up x): on the device in one round trip when it holds all three matrices.
+fn ffn(gate: Mat, up: Mat, down: Mat, x: &[f32], nt: usize, verify: bool) -> Vec<f32> {
+    if [gate, up, down].iter().all(|m| !m.host_only())
+        && let Some(device) = crate::deepseek::mat::dev::get()
+        && let Some(y) = device.lock().unwrap().swiglu_dense(&gate, &up, &down, x, nt, verify)
+    {
+        return y;
+    }
+    let [mut g, u] = project([gate, up], x, nt, verify);
+    g.par_iter_mut().zip(&u).for_each(|(g, u)| *g = silu(*g) * u);
+    let [y] = project([down], &g, nt, verify);
+    y
+}
+
+/// Query heads one attention task takes: a whole K/V group, which reads each key once for all its heads, or a part of
+/// it when the step has fewer groups than the pool has threads (one token of a two-K/V-head model has two).
+fn heads_per_task(rep: usize, groups: usize, threads: usize) -> usize {
+    let want = (rep * groups / threads).clamp(1, rep);
+    (1..=want).rev().find(|w| rep % w == 0).unwrap_or(1)
+}
+
+fn layer_refs<'m, 'a>(layers: &'m [Layer<'a>]) -> Vec<LayerRef<'m, 'a>> {
+    layers.iter().map(|l| LayerRef {
+        ms: [&l.wq, &l.wk, &l.wv, &l.wgate, &l.wo, &l.ffn_gate, &l.ffn_up, &l.ffn_down],
+        norms: [&l.attn_norm, &l.q_norm, &l.k_norm, &l.post_attn_norm, &l.ffn_norm, &l.post_ffw_norm],
+    }).collect()
+}
+
+/// Prompt tokens a forward pass takes.
+fn prompt_chunk() -> usize {
+    std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1)
+}
+
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
+        if let Some(d) = crate::deepseek::mat::dev::get() {
+            d.lock().unwrap().reserve_scratch(super::dev::scratch_bytes(&cfg, prompt_chunk()));
+        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}")).with_context(|| format!("blk.{il}.{n}"));
@@ -232,7 +274,7 @@ impl<'a> MuseModel<'a> {
             });
         }
         let n = cfg.n_layer;
-        Ok(Self {
+        let mut m = Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
@@ -243,8 +285,14 @@ impl<'a> MuseModel<'a> {
             toks: Vec::new(),
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
+            dev: None,
             cfg,
-        })
+        };
+        if let Some(d) = crate::deepseek::mat::dev::get() {
+            m.dev = MuseDev::new(&d.lock().unwrap(), &m.cfg, &layer_refs(&m.layers), &m.out_w, &m.out_norm, prompt_chunk());
+            if m.dev.is_none() { crate::say!("attention runs on the CPU: not every layer is in VRAM, or the backend has no kernels for it"); }
+        }
+        Ok(m)
     }
 
     pub fn set_capture_layers(&mut self, layers: Vec<usize>) {
@@ -268,6 +316,7 @@ impl<'a> MuseModel<'a> {
         self.cache_base.fill(0);
         self.toks.clear();
         self.pending_feats.clear();
+        if let (Some(m), Some(d)) = (&mut self.dev, crate::deepseek::mat::dev::get()) { m.reset(&d.lock().unwrap(), &self.cfg); }
     }
 
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
@@ -283,17 +332,19 @@ impl<'a> MuseModel<'a> {
         let swa = cfg.swa[il];
         let window = cfg.window;
         let mut o = vec![0f32; nt * qw];
-        o.par_chunks_mut(rep * hd).enumerate().for_each(|(g, og)| {
-            let (t, kvh) = (g / nkv, g % nkv);
+        let nq = heads_per_task(rep, nt * nkv, rayon::current_num_threads());
+        o.par_chunks_mut(nq * hd).enumerate().for_each(|(g, og)| {
+            let (t, h0) = (g / (nh / nq), g % (nh / nq) * nq);
+            let kvh = h0 / rep;
             let pos = p0 + t;
             let lo = if swa { (pos + 1).saturating_sub(window).max(base) } else { base };
             let np = pos + 1 - lo;
-            let mut sc = vec![0f32; rep * np];
+            let mut sc = vec![0f32; nq * np];
             for i in 0..np {
                 let off = (lo - base + i) * kvw + kvh * hd;
                 let kp = &ck[off..off + hd];
-                for r in 0..rep {
-                    let qh = &q[(t * nh + kvh * rep + r) * hd..(t * nh + kvh * rep + r + 1) * hd];
+                for r in 0..nq {
+                    let qh = &q[(t * nh + h0 + r) * hd..(t * nh + h0 + r + 1) * hd];
                     sc[r * np + i] = crate::weights::dot(qh, kp) * scale;
                 }
             }
@@ -325,9 +376,12 @@ impl<'a> MuseModel<'a> {
             h[i * n..(i + 1) * n].copy_from_slice(&tmp);
         }
         let [raw] = project([self.out_w], &h, rows.len(), rows.len() > 1);
-        let nv = self.out_w.rows;
-        let cap = cfg.softcap;
-        let scale = cfg.logit_scale;
+        self.cap_logits(&raw)
+    }
+
+    /// The head's rows scaled and soft-capped.
+    fn cap_logits(&self, raw: &[f32]) -> Vec<Vec<f32>> {
+        let (nv, cap, scale) = (self.out_w.rows, self.cfg.softcap, self.cfg.logit_scale);
         raw.par_chunks_exact(nv).map(|row| {
             let mut v: Vec<f32> = row.iter().map(|&x| x * scale).collect();
             if cap > 0.0 { for x in &mut v { *x = cap * (*x / cap).tanh(); } }
@@ -367,6 +421,16 @@ impl<'a> MuseModel<'a> {
                 }
                 x[t * n..(t + 1) * n].copy_from_slice(&normed);
             }
+        }
+
+        if let Some(m) = &mut self.dev {
+            let d = crate::deepseek::mat::dev::get().expect("the device forward was built on it").lock().unwrap();
+            let rows = match want { Want::None => 0..0, Want::Last => nt - 1..nt, Want::All => 0..nt };
+            let raw = m.forward(&d, cfg, &layer_refs(&self.layers), &self.out_w, &x, p0, nt, verify, rows, &self.capture_layers, |f| {
+                for (t, row) in f.chunks_exact(n).enumerate() { chunk_feats[t].extend_from_slice(row); }
+            }).unwrap_or_else(|e| panic!("Muse Glimmer on the GPU, {nt} tokens at {p0}: {e:#}"));
+            if capture { self.pending_feats.extend(chunk_feats); }
+            return self.cap_logits(&raw);
         }
 
         let nh = cfg.n_head;
@@ -415,9 +479,7 @@ impl<'a> MuseModel<'a> {
             // pre-FFN norm
             let mut fnrm = vec![0f32; nt * n];
             fnrm.par_chunks_mut(n).zip(an.par_chunks(n)).for_each(|(o, xi)| rms_norm_w(xi, &l.ffn_norm, eps, o));
-            let [mut fg, fu] = project([l.ffn_gate, l.ffn_up], &fnrm, nt, verify);
-            for (g, u) in fg.iter_mut().zip(&fu) { *g = silu(*g) * *u; }
-            let [fd] = project([l.ffn_down], &fg, nt, verify);
+            let fd = ffn(l.ffn_gate, l.ffn_up, l.ffn_down, &fnrm, nt, verify);
             // post-FFN norm, then residual
             let mut xn = vec![0f32; nt * n];
             for t in 0..nt {
@@ -441,6 +503,7 @@ impl<'a> MuseModel<'a> {
     }
 
     fn trim_cache(&mut self) {
+        if self.dev.is_some() { return; }
         // Sliding-window layers only ever read the last `window` rows: trim in slack chunks so a
         // long context does not keep their whole K/V history (the global layers still need it).
         let cfg = &self.cfg;
@@ -478,8 +541,7 @@ impl<'a> MuseModel<'a> {
     /// consume captured features without holding the whole prompt in memory.
     pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
         let Some((last, head)) = seq.split_last() else { return Vec::new() };
-        let chunk: usize = std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
-            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
+        let chunk = prompt_chunk();
         for c in head.chunks(chunk) {
             self.forward_seq(c, Want::None);
             crate::term::prefilled(c.len());
@@ -514,7 +576,8 @@ impl<'a> MuseModel<'a> {
             self.toks.truncate(keep_len);
             if !self.capture_layers.is_empty() { self.pending_feats.truncate(pf0 + next_idx + 1); }
             let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
-            for il in 0..self.cfg.n_layer {
+            // On the GPU the next forward writes over the rows past `toks`.
+            for il in (0..self.cfg.n_layer).filter(|_| self.dev.is_none()) {
                 let base = self.cache_base[il];
                 if keep_len <= base {
                     self.k_cache[il].clear();
@@ -574,11 +637,11 @@ mod tests {
         assert!(!crate::gguf::is_matrix(&[256, 512, 8]));
     }
 
-    #[test]
-    fn rejected_draft_keeps_the_window_at_the_trim_boundary() {
+    /// One sliding-window layer of zero matrices with empty caches.
+    fn test_model(n_head: usize, head_dim: usize, n_head_kv: usize, window: usize) -> MuseModel<'static> {
         let cfg = MuseConfig {
-            n_layer: 1, n_ctx: 512, n_ctx_train: 512, n_embd: 8, n_ff: 8, n_head: 1, n_head_kv: 1,
-            head_dim: 8, n_vocab: 8, eps: 1e-5, post_eps: 1e-8, rope_base: 10000.0, window: 8,
+            n_layer: 1, n_ctx: 512, n_ctx_train: 512, n_embd: 8, n_ff: 8, n_head, n_head_kv,
+            head_dim, n_vocab: 8, eps: 1e-5, post_eps: 1e-8, rope_base: 10000.0, window,
             swa: vec![true], rope: vec![true], softcap: 0.0, logit_scale: 1.0, n_expert: 0,
         };
         let mat = || Mat { data: &[0; 256], ty: crate::quant::GgmlType::F32, rows: 8, cols: 8,
@@ -589,13 +652,21 @@ mod tests {
             k_norm: norm(), post_attn_norm: norm(), ffn_norm: norm(), ffn_gate: mat(), ffn_up: mat(),
             ffn_down: mat(), post_ffw_norm: norm(),
         };
-        // The anchor fits in the slack. Appending a draft would trigger a trim.
-        let rows = cfg.window + 255;
-        let mut m = MuseModel {
+        MuseModel {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
-            k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
-            cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![],
-        };
+            k_cache: vec![vec![]], v_cache: vec![vec![]],
+            cache_base: vec![0], toks: vec![], capture_layers: vec![0], pending_feats: vec![], dev: None,
+        }
+    }
+
+    #[test]
+    fn rejected_draft_keeps_the_window_at_the_trim_boundary() {
+        let mut m = test_model(1, 8, 1, 8);
+        // The anchor fits in the slack. Appending a draft would trigger a trim.
+        let rows = m.cfg.window + 255;
+        m.k_cache = vec![vec![1.0; rows * 8]];
+        m.v_cache = vec![vec![2.0; rows * 8]];
+        m.toks = vec![0; rows];
         let (accepted, _) = m.verify_greedy(0, &[1; 15], &[]);
         assert!(accepted.is_empty());
         assert_eq!(m.pending_feats.len(), 1);
@@ -608,6 +679,35 @@ mod tests {
         assert_eq!(m.pending_feats.len(), 17);
         assert_eq!(m.cache_base[0], m.toks.len() - m.cfg.window);
         assert_eq!(m.k_cache[0].len(), m.cfg.window * 8);
+    }
+
+    #[test]
+    fn heads_per_task_fills_the_pool_and_divides_the_group() {
+        assert_eq!(heads_per_task(16, 2, 8), 4);
+        assert_eq!(heads_per_task(16, 2, 16), 2);
+        assert_eq!(heads_per_task(16, 2, 64), 1);
+        assert_eq!(heads_per_task(16, 512, 16), 16);
+        assert_eq!(heads_per_task(12, 2, 5), 4);
+        assert_eq!(heads_per_task(1, 1, 8), 1);
+    }
+
+    #[test]
+    fn attention_does_not_depend_on_the_thread_count() {
+        let mut m = test_model(8, 8, 2, 12);
+        let mut s = 1u32;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n).map(|_| { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 16) as f32 / 32768.0 - 1.0 }).collect()
+        };
+        m.k_cache = vec![rnd(20 * 16)];
+        m.v_cache = vec![rnd(20 * 16)];
+        for (p0, nt) in [(19, 1), (17, 3)] {
+            let q = rnd(nt * 64);
+            let run = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+                .install(|| m.attention(0, &q, p0, nt));
+            let one = run(1);
+            assert!(one.iter().any(|v| *v != 0.0));
+            for threads in [3, 8, 32] { assert_eq!(one, run(threads), "{threads} threads"); }
+        }
     }
 
     #[test]
