@@ -1,5 +1,7 @@
 //! Kernel tests, run on every backend that opens (`common::backends`).
 mod common;
+#[path = "common/llama_attn.rs"]
+mod reference;
 use common::{down, up};
 use rusting_strata::backend::{Backend, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, SAME_X};
 use rusting_strata::{gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
@@ -4087,6 +4089,138 @@ fn gemma_attention_shapes_match_cpu() {
             let worst_at = row_e.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|x| x.0).unwrap_or(0);
             eprintln!("{bk:8} attn pos {pos0} t {t:3} nh {nh} nkv {nkv} hd {hd} win {win}: rel {e:.2e} worst row {worst:.2e} @{worst_at}");
             assert!(e <= 1e-2, "{bk} attention pos {pos0} t {t} nh {nh} nkv {nkv} hd {hd} win {win}: rel {e}");
+        }
+    }
+}
+
+/// A sliding-window prefill may start its K/V pointers at `k_lo = (p0 + 1) - win` and pass the relative step
+/// `p0 - k_lo`; the window mask then runs in cache-row coordinates and the skipped rows can never win. Compare the
+/// shifted call and a compacted ring buffer against the full-cache absolute call and the CPU reference on one
+/// Gemma-like shape at chunk starts before the window, after it, at a non-multiple of the key tile, and over two
+/// key tiles.
+#[test]
+fn gemma_swa_prefill_shifted_matches_full_cache() {
+    for (bk, gpu_box) in common::backends() {
+        let gpu: &dyn Backend = &*gpu_box;
+        eprintln!("backend {bk}");
+        let (nh, nkv, hd, win) = (16usize, 8usize, 256usize, 1024usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        for &(p0, t) in &[(768usize, 96usize), (1200usize, 256usize), (2000usize, 64usize), (2300usize, 128usize)] {
+            let nk = p0 + t;
+            let kb = xs(nk * nkv * hd + 3);
+            let vb = xs(nk * nkv * hd + 7);
+            let kf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; kb[i] * if c % 97 == 0 { 12.0 } else { 0.25 } }).collect();
+            let vf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; vb[i] * if c % 71 == 0 { 8.0 } else { 0.2 } }).collect();
+            let qb = xs(t * nh * hd + 5);
+            let q: Vec<f32> = (0..t * nh * hd).map(|i| { let c = i % hd; qb[i] * if c % 53 == 0 { 10.0 } else { 0.3 } }).collect();
+            let (dk, dv) = (gpu.zeros::<u16>(gpu.kv_words(nk * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(nk * nkv * hd, hd)).unwrap());
+            let store_step = up(gpu, &[0i32]);
+            gpu.kv_store(up(gpu, &kf).addr(), up(gpu, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, nk, store_step.addr(), hd).unwrap();
+            let dq = up(gpu, &q);
+            let out_full = gpu.zeros::<f32>(t * nh * hd).unwrap();
+            let out_shift = gpu.zeros::<f32>(t * nh * hd).unwrap();
+            gpu.attn_prefill_m(dq.addr(), dk.addr(), dv.addr(), 0, out_full.addr(), up(gpu, &[p0 as i32]).addr(), t, nh, nkv, hd, scale, 0, 0, 0, win).unwrap();
+            let k_lo = (p0 + 1).saturating_sub(win);
+            let krow = gpu.kv_words(nkv * hd, hd) * 2;
+            let vrow = gpu.kv_words_v(nkv * hd, hd) * 2;
+            gpu.attn_prefill_m(dq.addr(), dk.addr() + (k_lo * krow) as u64, dv.addr() + (k_lo * vrow) as u64, 0,
+                               out_shift.addr(), up(gpu, &[(p0 - k_lo) as i32]).addr(), t, nh, nkv, hd, scale, 0, 0, 0, win).unwrap();
+            let (full, shift) = (down::<f32>(gpu, &out_full), down::<f32>(gpu, &out_shift));
+            // Cache-row attention: a buffer that keeps only rows from `k_lo` on, with the relative step.
+            let rows_kept = (p0 + t) - k_lo;
+            let (rkc, rvc) = (gpu.zeros::<u16>(gpu.kv_words(rows_kept * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(rows_kept * nkv * hd, hd)).unwrap());
+            gpu.kv_store(up(gpu, &kf[k_lo * nkv * hd..]).addr(), up(gpu, &vf[k_lo * nkv * hd..]).addr(), rkc.addr(), rvc.addr(), nkv * hd, rows_kept, store_step.addr(), hd).unwrap();
+            let out_rel = gpu.zeros::<f32>(t * nh * hd).unwrap();
+            let rel_step = up(gpu, &[(p0 - k_lo) as i32]);
+            gpu.attn_prefill_m(dq.addr(), rkc.addr(), rvc.addr(), 0, out_rel.addr(), rel_step.addr(), t, nh, nkv, hd, scale, 0, 0, 0, win).unwrap();
+            let rel = down::<f32>(gpu, &out_rel);
+            let e_rel = rel_l2(&rel, &full);
+            eprintln!("{bk:8} ring-buffer SWA p0 {p0} t {t}: vs full rel {e_rel:.2e}");
+            assert!(e_rel <= 1e-4, "{bk} ring-buffer SWA p0 {p0} t {t}: vs full rel {e_rel}");
+            let e_shift = rel_l2(&shift, &full);
+            // CPU reference over the last `win` absolute positions of each query.
+            let k16: Vec<f32> = if gpu.kv_words(nk * nkv * hd, hd) == nk * nkv * hd { kf.iter().map(|&v| f16r(v)).collect() } else { kf.clone() };
+            let v16: Vec<f32> = if gpu.kv_words_v(nk * nkv * hd, hd) == nk * nkv * hd { vf.iter().map(|&v| f16r(v)).collect() } else { vf.clone() };
+            let want: Vec<f32> = (0..t * nh).flat_map(|r| {
+                let (i, h) = (r / nh, r % nh);
+                let g = h / (nh / nkv);
+                let last = p0 + i;
+                let first = (last + 1).saturating_sub(win);
+                let s: Vec<f32> = (first..=last).map(|p| (0..hd).map(|d| q[r * hd + d] * k16[(p * nkv + g) * hd + d]).sum::<f32>() * scale).collect();
+                let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = s.iter().map(|v| (v - mx).exp()).collect();
+                let l: f32 = e.iter().sum();
+                (0..hd).map(|d| {
+                    let acc: f32 = (first..=last).enumerate().map(|(j, p)| e[j] * v16[(p * nkv + g) * hd + d]).sum();
+                    acc / l
+                }).collect::<Vec<f32>>()
+            }).collect();
+            let e_cpu = rel_l2(&shift, &want);
+            eprintln!("{bk:8} shifted SWA p0 {p0} t {t} k_lo {k_lo}: vs full rel {e_shift:.2e}, vs cpu rel {e_cpu:.2e}");
+            assert!(e_shift <= 1e-4, "{bk} shifted SWA p0 {p0} t {t}: vs full rel {e_shift}");
+            assert!(e_cpu <= 1e-2, "{bk} shifted SWA p0 {p0} t {t}: vs cpu rel {e_cpu}");
+        }
+    }
+}
+
+/// A compacted sliding-window decode: the cache keeps only rows from `drop` on at row 0.., and attention gets the
+/// relative step `pos - drop` with the window. The output must match the full cache with the absolute step and the
+/// CPU window softmax, on both decode kernel entry points (`gq_min` 0 and `ATT_GQA_MIN`).
+#[test]
+fn gemma_swa_decode_compact_matches_full_cache() {
+    for (bk, gpu_box) in common::backends() {
+        let gpu: &dyn Backend = &*gpu_box;
+        eprintln!("backend {bk}");
+        let (nh, nkv, hd, win) = (16usize, 8usize, 256usize, 1024usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        for &(pos, drop) in &[(1200usize, 128usize), (2300usize, 1152usize)] {
+            let nk = pos + 1;
+            let kb = xs(nk * nkv * hd + 3);
+            let vb = xs(nk * nkv * hd + 7);
+            let kf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; kb[i] * if c % 97 == 0 { 12.0 } else { 0.25 } }).collect();
+            let vf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; vb[i] * if c % 71 == 0 { 8.0 } else { 0.2 } }).collect();
+            let qb = xs(nh * hd + 5);
+            let q: Vec<f32> = (0..nh * hd).map(|i| { let c = i % hd; qb[i] * if c % 53 == 0 { 10.0 } else { 0.3 } }).collect();
+            let dq = up(gpu, &q);
+            let part = gpu.zeros::<f32>(nh * ATT_SPLITS * (hd + 2)).unwrap();
+            let k16: Vec<f32> = if gpu.kv_words(nk * nkv * hd, hd) == nk * nkv * hd { kf.iter().map(|&v| f16r(v)).collect() } else { kf.clone() };
+            let v16: Vec<f32> = if gpu.kv_words_v(nk * nkv * hd, hd) == nk * nkv * hd { vf.iter().map(|&v| f16r(v)).collect() } else { vf.clone() };
+            let first = (pos + 1).saturating_sub(win);
+            let want: Vec<f32> = if rusting_strata::cuda::llama_numerics() {
+                // Decode rounds the query and partial sums to f16 in this mode.
+                let window = |x: &[f32]| x[first * nkv * hd..].iter().map(|&v| half::f16::from_f32(v).to_bits()).collect::<Vec<_>>();
+                reference::llama_attn(&q, &window(&kf), &window(&vf), None, nk - first, nh, nkv, hd, scale)
+            } else {
+                (0..nh).flat_map(|h| {
+                    let g = h / (nh / nkv);
+                    let s: Vec<f32> = (first..=pos).map(|p| (0..hd).map(|d| q[h * hd + d] * k16[(p * nkv + g) * hd + d]).sum::<f32>() * scale).collect();
+                    let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let e: Vec<f32> = s.iter().map(|v| (v - mx).exp()).collect();
+                    let l: f32 = e.iter().sum();
+                    (0..hd).map(|d| (first..=pos).enumerate().map(|(j, p)| e[j] * v16[(p * nkv + g) * hd + d]).sum::<f32>() / l).collect::<Vec<f32>>()
+                }).collect()
+            };
+            // Full cache, absolute step.
+            let (dk, dv) = (gpu.zeros::<u16>(gpu.kv_words(nk * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(nk * nkv * hd, hd)).unwrap());
+            let store_step = up(gpu, &[0i32]);
+            gpu.kv_store(up(gpu, &kf).addr(), up(gpu, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, nk, store_step.addr(), hd).unwrap();
+            // Compacted cache: rows drop ..= pos stored at row 0 ..
+            let rows = nk - drop;
+            let (ckc, cvc) = (gpu.zeros::<u16>(gpu.kv_words(rows * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(rows * nkv * hd, hd)).unwrap());
+            gpu.kv_store(up(gpu, &kf[drop * nkv * hd..]).addr(), up(gpu, &vf[drop * nkv * hd..]).addr(), ckc.addr(), cvc.addr(), nkv * hd, rows, store_step.addr(), hd).unwrap();
+            for gq_min in [0i32, ATT_GQA_MIN] {
+                let full_step = up(gpu, &[pos as i32]);
+                let comp_step = up(gpu, &[(pos - drop) as i32]);
+                let (out_full, out_comp) = (gpu.zeros::<f32>(nh * hd).unwrap(), gpu.zeros::<f32>(nh * hd).unwrap());
+                gpu.attn_decode_gq(dq.addr(), dk.addr(), dv.addr(), 0, out_full.addr(), part.addr(), full_step.addr(), nh, nkv, hd, scale, gq_min, 1, 0, win).unwrap();
+                gpu.attn_decode_gq(dq.addr(), ckc.addr(), cvc.addr(), 0, out_comp.addr(), part.addr(), comp_step.addr(), nh, nkv, hd, scale, gq_min, 1, 0, win).unwrap();
+                let (full, comp) = (down::<f32>(gpu, &out_full), down::<f32>(gpu, &out_comp));
+                let (e_full, e_comp, e_diff) = (rel_l2(&full, &want), rel_l2(&comp, &want), rel_l2(&comp, &full));
+                eprintln!("{bk:8} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs cpu {e_comp:.2e}, vs full {e_diff:.2e} (full vs cpu {e_full:.2e})");
+                assert!(e_full <= 1e-5, "{bk} full cache decode pos {pos} gq_min {gq_min}: vs cpu rel {e_full}");
+                assert!(e_comp <= 1e-5, "{bk} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs cpu rel {e_comp}");
+                assert!(e_diff <= 1e-5, "{bk} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs full rel {e_diff}");
+            }
         }
     }
 }

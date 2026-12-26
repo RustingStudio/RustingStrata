@@ -2,8 +2,9 @@
 //! single readback of the logits. The host forward in `../forward.rs` stays the reference. The routed experts live in
 //! Qwen's slot pool (`expert_cache`), as many as fit beside the other weights; the ones that do not are computed by
 //! the CPU worker of `cpu_worker` from the mapped file while the card runs the resident ones, and `moe_combine` adds
-//! its answer. A prompt goes through `gpu_prefill.rs` in chunks. Limits: no PLE or shared-KV layers (the E models),
-//! and the K/V cache is f16 for the whole context (`STRATA_G4_LAYERS=N` runs only the first N layers).
+//! its answer. A prompt goes through `gpu_prefill.rs` in chunks. Limits: no PLE or shared-KV layers (the E models);
+//! the K/V cache is f16, full-attention layers hold `--ctx` rows and sliding-window layers a bounded ring
+//! (`STRATA_G4_LAYERS=N` runs only the first N layers).
 use super::{Gemma4Model, Layer};
 use crate::backend::{Backend, Buf, GpuTensor, att_gqa_min};
 use crate::cpu_worker::{CpuWorker, HostExperts};
@@ -79,6 +80,13 @@ struct GLayer {
     moe: Option<GMoe>,
     kc: Buf,
     vc: Buf,
+    /// A sliding-window layer: its cache is compacted and its stores and attention use row positions.
+    swa: bool,
+    /// Rows in `kc` and `vc`: `ctx`, or the compacted sliding-window size.
+    rows: usize,
+    /// Bytes per position row in `kc` and `vc`.
+    k_row: usize,
+    v_row: usize,
 }
 
 struct GMoe {
@@ -99,6 +107,14 @@ pub struct GpuG4 {
     ones: Buf,
     /// i32 [position, 0]
     step: Buf,
+    /// i32 [cache row of the position, sequence] for the sliding-window layers
+    step_row: Buf,
+    /// Leading absolute positions dropped from every sliding-window cache (a multiple of `SWA_DROP_STEP`).
+    drop: usize,
+    /// Rows each sliding-window layer's cache holds; 0 without compaction.
+    swa_cap: usize,
+    /// Sliding-window caches are compacted (`STRATA_G4_SWA_FULL` turns it off for A/B and reference runs).
+    swa_compact: bool,
     x: Buf, xn: Buf, tmp: Buf, tmp2: Buf,
     q: Buf, q2: Buf, k: Buf, k2: Buf, v: Buf, v2: Buf, ao: Buf, part: Buf,
     g: Buf, u: Buf, mlp: Buf, m1: Buf, m2: Buf,
@@ -122,6 +138,39 @@ pub struct GpuG4 {
     adapt_max: std::time::Duration,
     /// The prefill's scratch and expert staging; None with `STRATA_G4_CHUNK=1`.
     pf: Option<prefill::Pf>,
+}
+
+/// Rows a sliding-window cache is compacted in, so every row's position keeps its alignment.
+const SWA_DROP_STEP: usize = prefill::SWA_KEY_STEP;
+
+/// Rows a sliding-window layer's cache holds: the window, the largest prefill chunk and one drop step of slack,
+/// rounded to the drop step, and never more than the context.
+fn swa_cap_for(window: usize, chunk_max: usize, ctx: usize) -> usize {
+    (window + chunk_max + SWA_DROP_STEP).next_multiple_of(SWA_DROP_STEP).min(ctx)
+}
+
+/// The number of leading positions to discard for a forward of `t` tokens at `p0`: `drop` when they all fit in
+/// `cap` rows, else the front rounded up to `SWA_DROP_STEP`. Errors when the rows needed would pass the window of
+/// the forward's first query.
+fn swa_plan(drop: usize, p0: usize, t: usize, cap: usize, window: usize) -> Result<usize> {
+    ensure!(p0 >= drop, "SWA cache: position {p0} is before the {drop} dropped rows");
+    if p0 + t - drop <= cap { return Ok(drop); }
+    let to = (p0 + t - cap).div_ceil(SWA_DROP_STEP) * SWA_DROP_STEP;
+    let k_lo = (p0 + 1).saturating_sub(window);
+    ensure!(to <= k_lo, "SWA cache: no room for positions up to {} (cap {cap}, window {window}, drop {drop}, would drop {to})", p0 + t);
+    Ok(to)
+}
+
+/// Move the first `used` rows of `b` (of `row` bytes each) down by `d` rows in pieces of `d` rows from the front,
+/// so no copy reads a row an earlier piece overwrote.
+fn swa_shift(be: &dyn Backend, b: &Buf, row: usize, d: usize, used: usize) -> Result<()> {
+    let mut i = d;
+    while i < used {
+        let n = d.min(used - i);
+        be.dtod(b, i * row, b, (i - d) * row, n * row)?;
+        i += n;
+    }
+    Ok(())
 }
 
 fn up_t(be: &dyn Backend, m: &Mat) -> Result<GpuTensor> {
@@ -148,7 +197,8 @@ impl GpuG4 {
         let cfg = &m.cfg;
         // The decode kernels have only been run with up to 32 experts a token.
         ensure!(cfg.n_used <= 32, "STRATA_G4_RESIDENT: {} experts per token, at most 32 supported", cfg.n_used);
-        // The K/V cache of every layer is allocated whole: `--ctx`, and 4096 without it (not the trained 262144).
+        // The K/V cache is sized by `--ctx` (4096 without it, not the trained 262144): full-attention layers allocate
+        // that many rows whole, sliding-window layers the smaller ring below.
         let ctx = if crate::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { ctx } else { ctx.min(4096) };
         ensure!(cfg.n_embd_pl == 0 && cfg.kv_from == cfg.n_layer, "STRATA_G4_RESIDENT: the E models (PLE, shared K/V) are not supported");
         ensure!(m.rope_freqs.len() == cfg.hd_full / 2, "rope_freqs has {} entries for head size {}", m.rope_freqs.len(), cfg.hd_full);
@@ -161,6 +211,12 @@ impl GpuG4 {
         let margin = match crate::deepseek::mat::dev_margin() { 0 => 3072 << 20, b => b };
         be.set_vram_margin(margin);
         let n_run = m.n_run();
+        let has_swa = cfg.swa[..n_run].iter().any(|&s| s);
+        ensure!(!has_swa || cfg.window > 0, "STRATA_G4_RESIDENT: sliding-window layers need a positive attention.sliding_window");
+        // The largest prefill chunk `prefill_seq` can pass; the sliding-window ring must hold it beside the window.
+        let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        let swa_compact = has_swa && std::env::var_os("STRATA_G4_SWA_FULL").is_none();
+        let swa_cap = if swa_compact { swa_cap_for(cfg.window, chunk.max(1).min(ctx), ctx) } else { 0 };
         let (n, nf) = (cfg.n_embd, cfg.n_ff_exp);
         let be_ref: &dyn Backend = be.as_ref();
         let mut layers = vec![];
@@ -168,6 +224,8 @@ impl GpuG4 {
         for il in 0..n_run {
             let l: &Layer = &m.layers[il];
             let (nkv, hd) = (cfg.n_kv[il], cfg.hd(il));
+            let swa = cfg.swa[il];
+            let rows = if swa && swa_compact { swa_cap } else { ctx };
             let moe = match (&l.router, &l.gate_up, &l.down_exps) {
                 (Some(router), Some(gu), Some(dn)) if cfg.n_expert > 0 => {
                     let s = 1.0 / (n as f32).sqrt();
@@ -187,8 +245,11 @@ impl GpuG4 {
                 _ => { exps.push(None); None }
             };
             ensure!(moe.is_some() == (cfg.n_expert > 0), "layer {il}: expert tensors missing");
-            let kvw = be_ref.kv_words(ctx * nkv * hd, hd) * 2;
-            let kvv = be_ref.kv_words_v(ctx * nkv * hd, hd) * 2;
+            let kvw = be_ref.kv_words(rows * nkv * hd, hd) * 2;
+            let kvv = be_ref.kv_words_v(rows * nkv * hd, hd) * 2;
+            let k_row = be_ref.kv_words(nkv * hd, hd) * 2;
+            let v_row = be_ref.kv_words_v(nkv * hd, hd) * 2;
+            ensure!(kvw == rows * k_row && kvv == rows * v_row, "layer {il}: K/V row size is not uniform over {rows} rows");
             layers.push(GLayer {
                 attn_norm: up_v(be_ref, &l.attn_norm)?,
                 q_norm: up_v(be_ref, &l.q_norm)?,
@@ -206,6 +267,10 @@ impl GpuG4 {
                 moe,
                 kc: be_ref.alloc(kvw)?,
                 vc: be_ref.alloc(kvv)?,
+                swa,
+                rows,
+                k_row,
+                v_row,
             });
         }
         let nh = cfg.n_head;
@@ -222,6 +287,10 @@ impl GpuG4 {
             out: up_t(be_ref, &m.tok_embd)?,
             ones: up_v(be_ref, &vec![1.0; hd_max])?,
             step: be_ref.zeros::<i32>(2)?,
+            step_row: be_ref.zeros::<i32>(2)?,
+            drop: 0,
+            swa_cap,
+            swa_compact,
             x: z(n)?, xn: z(n)?, tmp: z(n)?, tmp2: z(n)?,
             q: z(nh * hd_max)?, q2: z(nh * hd_max)?, k: z(nkv_max * hd_max)?, k2: z(nkv_max * hd_max)?, v: z(nkv_max * hd_max)?, v2: z(nkv_max * hd_max)?,
             ao: z(nh * hd_max)?, part: z(nh * crate::backend::ATT_SPLITS * (hd_max + 2))?,
@@ -237,7 +306,6 @@ impl GpuG4 {
         };
         let mut g = g;
         // The prefill's scratch before the slots, which take what is left.
-        let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         if chunk > 1 {
             let max = |f: fn(&LayerExps) -> &Mat<'static>| g.src.layers.iter().flatten().map(|l| f(l).expert_host(0, cfg.n_expert).data.len()).max().unwrap_or(0);
             let (gub, db) = (max(|l| &l.gate_up), max(|l| &l.down));
@@ -278,9 +346,37 @@ impl GpuG4 {
         Ok(())
     }
 
+    /// Make room for the `t` positions `p0..` in the sliding-window caches: when they pass `swa_cap`, move the rows
+    /// still needed down by `d` (a multiple of `SWA_DROP_STEP`, so a quantized row keeps its alignment) and record
+    /// the drop. `p0 == 0` starts a new sequence and resets the drop.
+    fn compact_swa(&mut self, p0: usize, t: usize, window: usize) -> Result<()> {
+        Self::compact_swa_parts(&mut self.drop, &self.layers, self.be.as_ref(), self.swa_compact, self.swa_cap, p0, t, window)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compact_swa_parts(drop: &mut usize, layers: &[GLayer], be: &dyn Backend, swa_compact: bool, swa_cap: usize,
+                         p0: usize, t: usize, window: usize) -> Result<()> {
+        if p0 == 0 { *drop = 0; }
+        if !swa_compact { return Ok(()); }
+        let new_drop = swa_plan(*drop, p0, t, swa_cap, window)?;
+        let d = new_drop - *drop;
+        if d > 0 {
+            let used = p0 - *drop;
+            for l in layers.iter().filter(|l| l.swa && l.rows == swa_cap) {
+                for (b, row) in [(&l.kc, l.k_row), (&l.vc, l.v_row)] {
+                    swa_shift(be, b, row, d, used)?;
+                }
+            }
+            *drop = new_drop;
+        }
+        Ok(())
+    }
+
     /// One token at position `pos` (the host forward's `x` is its scaled embedding). The logits when `want`.
     pub fn step(&mut self, m: &Gemma4Model, x: &[f32], pos: usize, want: bool) -> Result<Vec<f32>> {
         ensure!(pos < self.ctx, "resident decode: position {pos} is past the {} reserved for the K/V cache", self.ctx);
+        // Once, before the retry loop: a retried token must not shift the cache twice.
+        self.compact_swa(pos, 1, m.cfg.window)?;
         let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
         let mut last = None;
         let logits = loop {
@@ -322,11 +418,13 @@ impl GpuG4 {
         let (n, nf, eps, nh, nk) = (cfg.n_embd, cfg.n_ff_exp, cfg.eps, cfg.n_head, cfg.n_used);
         let be = self.be.as_ref();
         be.put(&[pos as i32, seq as i32], &self.step, 0)?;
+        be.put(&[(pos - self.drop) as i32, seq as i32], &self.step_row, 0)?;
         be.put(x, &self.x, 0)?;
         let rot = m.rope_freqs.iter().take_while(|&&f| f == 1.0).count();
         let gq = { let t = att_gqa_min(); if pos + 1 < t as usize { i32::MAX } else { 0 } };
         let a = |b: &Buf| b.addr();
         let step = a(&self.step);
+        let step_row = a(&self.step_row);
         // test aid: STRATA_G4_DUMP writes the host forward's trace points from the card, one sync each
         let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
         let tr = |name: &str, il: usize, b: &Buf, n: usize| -> Result<()> {
@@ -351,9 +449,13 @@ impl GpuG4 {
             be.rms_norm(a(&self.v), hd, a(&self.ones), a(&self.v2), hd, hd, nkv, eps)?;
             be.rope_pairs(a(&self.q2), hd, nh, nh, n_rot, step, base, 0, hi)?;
             be.rope_pairs(a(&self.k2), hd, nkv, nkv, n_rot, step, base, 0, hi)?;
-            be.kv_store(a(&self.k2), a(&self.v2), a(&l.kc), a(&l.vc), nkv * hd, 1, step, hd)?;
+            // A compacted sliding layer stores and attends in cache rows (`step_row`); `STRATA_G4_SWA_FULL` and a
+            // layout without a ring keep the absolute step, where no row has been dropped.
+            let compacted = swa && self.swa_compact;
+            let (store_step, att_step) = if compacted { (step_row, step_row) } else { (step, step) };
+            be.kv_store(a(&self.k2), a(&self.v2), a(&l.kc), a(&l.vc), nkv * hd, 1, store_step, hd)?;
             let win = if swa { cfg.window } else { 0 };
-            be.attn_decode_gq(a(&self.q2), a(&l.kc), a(&l.vc), 0, a(&self.ao), a(&self.part), step, nh, nkv, hd, 1.0, gq, 1, 0, win)?;
+            be.attn_decode_gq(a(&self.q2), a(&l.kc), a(&l.vc), 0, a(&self.ao), a(&self.part), att_step, nh, nkv, hd, 1.0, gq, 1, 0, win)?;
             be.gemv(&l.wo, a(&self.ao), a(&self.tmp))?;
             be.rms_norm(a(&self.tmp), n, a(&l.post_attn_norm), a(&self.tmp2), n, n, 1, eps)?;
             be.add(a(&self.x), a(&self.tmp2), n)?;
@@ -421,5 +523,63 @@ impl Drop for GpuG4 {
                 self.tokens, cache.swaps, self.adapt_time.as_secs_f64() * 1e3, self.adapt_max.as_secs_f64() * 1e3);
         }
         if let Err(e) = cache.save_profile() { crate::say!("gemma4: expert profile not saved: {e:#}"); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sliding-window compaction planner keeps the window of every forward's first query and never drops a row
+    /// a later query needs, at the ring's size and over a long run of chunks and single tokens.
+    #[test]
+    fn swa_plan_keeps_the_window_of_the_first_query() {
+        for &(window, chunk, ctx) in &[(1024usize, 256usize, 4096usize), (1024, 512, 16384), (1024, 1, 2048), (512, 256, 512)] {
+            let cap = swa_cap_for(window, chunk.max(1).min(ctx), ctx);
+            assert!(cap >= window + chunk.max(1).min(ctx) || cap == ctx, "cap {cap} for window {window} chunk {chunk} ctx {ctx}");
+            assert_eq!(cap % SWA_DROP_STEP, 0, "cap {cap} is not a multiple of the drop step");
+            let mut drop = 0usize;
+            let mut p0 = 0usize;
+            let mut last_shift = None;
+            while p0 + chunk <= ctx {
+                if p0 == 0 { drop = 0; }
+                let t = chunk.min(ctx - p0);
+                let next = swa_plan(drop, p0, t, cap, window).unwrap();
+                if next != drop {
+                    assert_eq!(next % SWA_DROP_STEP, 0);
+                    assert!(next > drop);
+                    let k_lo = (p0 + 1).saturating_sub(window);
+                    assert!(next <= k_lo, "drop {next} passes k_lo {k_lo} at p0 {p0}");
+                    if let Some(prev) = last_shift { assert!(p0 - prev >= SWA_DROP_STEP, "shifts closer than the drop step at {p0}"); }
+                    last_shift = Some(p0);
+                }
+                drop = next;
+                // every position a query of this forward reads must still be in the buffer
+                assert!(p0 + t - drop <= cap, "positions {}..{} do not fit cap {cap} at drop {drop}", p0, p0 + t);
+                p0 += t;
+            }
+            // a single forward larger than the ring minus the window cannot be placed: refuse rather than drop a needed row
+            assert!(swa_plan(0, 0, cap + 1, cap, window).is_err());
+        }
+        assert_eq!(swa_cap_for(1024, 256, 4096), 1408);
+        assert_eq!(swa_cap_for(1024, 256, 1024), 1024);
+        assert!(swa_plan(0, 100, 1, 1408, 1024).is_ok());
+        assert!(swa_plan(0, 0, 1409, 1408, 1024).is_err());
+        assert_eq!(swa_plan(0, 1500, 1, 1408, 1024).unwrap(), 128);
+    }
+
+    /// K/V rows of a quantized cache are a whole number of storage words per position (compaction copies rows whole;
+    /// a mode whose row does not divide the buffer would break the row offsets).
+    #[test]
+    fn kv_row_bytes_divide_the_cache() {
+        for &mode in &[0u32, 1, 2, 3, 4, 5, 6, 7] {
+            if crate::cuda::kv_turbo(mode) { continue; } // turbo caches are not the Gemma resident layout
+            for &(nkv, hd) in &[(8usize, 256usize), (2, 512), (4, 128)] {
+                let rows = 1408usize;
+                let words = crate::cuda::kv_mode_words(mode, rows * nkv * hd, hd);
+                let per_row = crate::cuda::kv_mode_words(mode, nkv * hd, hd);
+                assert_eq!(words, rows * per_row, "mode {mode} nkv {nkv} hd {hd}: {words} != {rows} * {per_row}");
+            }
+        }
     }
 }
