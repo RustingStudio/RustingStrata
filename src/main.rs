@@ -4175,7 +4175,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 }
                             }
                             if let Some(id) = r.path.split('?').next().unwrap_or_default().strip_prefix("/v1/models/") {
-                                return match data.into_iter().find(|m| m["id"] == id) {
+                                let model = percent_encoding::percent_decode_str(id).decode_utf8().ok()
+                                    .and_then(|id| data.into_iter().find(|m| m["id"] == id.as_ref()));
+                                return match model {
                                     Some(model) => reply(model, "200 OK"),
                                     None => reply(json!({"error":{"type":"model_not_found","message":"unknown model"}}), "404 Not Found"),
                                 };
