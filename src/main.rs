@@ -827,8 +827,12 @@ impl Engine {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
-            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
+        // NemoChonk drafts only when `--mtp` asks for it, on the CPU too.
+        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+        let looks = if arch == rusting_strata::nemochonk::ARCH { self.mtp.is_some_and(|n| n > 0) && !has_nextn_block(&g) }
+            else { self.gpu && self.mtp != Some(0) && !model_has_mtp(&g, false) && !arch.is_empty() && !rusting_strata::config::OWN_ARCHS.contains(&arch) };
+        let given = if arch == rusting_strata::nemochonk::ARCH { self.nemo_head_path() } else { self.aux_model_path() };
+        if looks && given.is_none()
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -1411,6 +1415,13 @@ impl Engine {
     fn ple_rows(&self) -> Option<PleRows> {
         self.ple_rows.as_deref().map(|r| match r { "ram" => PleRows::Ram, "disk" => PleRows::Disk, _ => PleRows::Auto })
     }
+    /// The file NemoChonk takes its MTP head from: the `--mtp-model` file (`open_model` sets it to the head next to a
+    /// model without one), else the main file when `--mtp` asks for drafts and the file holds the head.
+    fn nemo_head<'a>(&self, g: &'a Gguf, aux: &'a Option<Gguf>) -> Option<&'a Gguf> {
+        aux.as_ref().or_else(|| (self.mtp.is_some_and(|n| n > 0) && has_nextn_block(g)).then_some(g))
+    }
+    /// The head file to open for NemoChonk: `--mtp-model` only, since `own_warn` says `--draft-model` is ignored.
+    fn nemo_head_path(&self) -> Option<&Path> { self.mtp_model.as_deref() }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -1457,6 +1468,15 @@ impl Engine {
             if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
                 say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
             }
+            return;
+        }
+        // NemoChonk drafts one token a step with the MTP head of `--mtp-model`, or of the main file with `--mtp`.
+        if arch == rusting_strata::nemochonk::ARCH {
+            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if self.mtp_model.is_none() && self.mtp.is_some_and(|n| n > 0) && !has_nextn_block(g) {
+                say!("warning: '{arch}' drafts only with an MTP head: there is none in the file or next to it, so --mtp is ignored");
+            }
+            if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with the MTP head: --draft-model and --spec-type are ignored"); }
             return;
         }
         // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
@@ -3300,7 +3320,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler());
+                let aux_g = open_mtp_gguf(engine.nemo_head_path())?;
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), engine.nemo_head(&g, &aux_g));
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -3869,7 +3890,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
+                let aux_g = open_mtp_gguf(engine.nemo_head_path())?;
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, engine.nemo_head(&g, &aux_g));
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -4684,7 +4706,48 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_cascade, rusting_strata::cascade::Cascade);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel);
+/// `strata bench` for NemoChonk: with `--mtp` or `--mtp-model` the decode drafts with the head, and the drafts accepted are printed
+/// after each prompt length.
+fn bench_nemochonk(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
+    use rusting_strata::nemochonk::{chat, forward::NemoModel};
+    rusting_strata::deepseek::chat::gpu_defaults();
+    let tok = Tokenizer::from_gguf(g)?;
+    let aux = open_mtp_gguf(engine.nemo_head_path())?;
+    let mut m = NemoModel::new(g)?;
+    let head = engine.nemo_head(g, &aux);
+    if let Some(h) = head { m.attach_mtp(h)?; }
+    let eos = tok.eos_ids();
+    let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first (page cache cold is load time, not prefill speed).
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?)?; }
+    for &n in pp {
+        let ids = prose(&tok, n)?;
+        let (mut p, mut d) = (Vec::new(), Vec::new());
+        let d0 = m.drafts();
+        for _ in 0..reps {
+            m.reset();
+            let t = Instant::now();
+            let logits = m.prefill(&ids)?;
+            p.push(n as f64 / t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            let k = chat::decode_greedy(&mut m, logits, &eos, tg)?;
+            d.push(k as f64 / t.elapsed().as_secs_f64());
+        }
+        let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
+        let d1 = m.drafts();
+        let acc = if d1.0 > d0.0 { format!(" | drafts accepted {}/{}", d1.1 - d0.1, d1.0 - d0.0) } else { String::new() };
+        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s{acc}", prefill.text(), decode_stat.text());
+        results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
+    }
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let meta = BenchMeta {
+        backend, backend_arg: engine.backend.as_deref(),
+        device: if backend == "cpu" { &[] } else { &engine.device },
+        model, ctx: engine.ctx, chunk: 1, kv: &engine.kv, mtp: usize::from(head.is_some()), tg, reps,
+    };
+    write_bench_json(json_out, &meta, &results, expert.as_ref())
+}
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
     let mut k = 0;
     m.drafts = (0, 0);
@@ -5176,6 +5239,9 @@ fn model_has_mtp(g: &Gguf, aux: bool) -> bool {
     let nextn = g.get(&format!("{arch}.nextn_predict_layers")).ok().and_then(|v| v.as_u64()).unwrap_or(0);
     nextn > 0 || g.meta.keys().any(|k| k.starts_with("dflash.") || k.starts_with("eagle3."))
 }
+
+/// Whether the file itself holds the tensors of an MTP block; `nextn_predict_layers` alone does not say so.
+fn has_nextn_block(g: &Gguf) -> bool { g.tensors.keys().any(|k| k.ends_with(".nextn.eh_proj.weight")) }
 
 /// An MTP head GGUF (`Gguf::is_mtp_head`) next to `model` that fits its architecture and width: `mtp-<model file
 /// name>` first, else the only head in the folder. Several heads and none named for the model: none is taken.
@@ -6913,6 +6979,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
+        aux_g = if arch == rusting_strata::nemochonk::ARCH { open_mtp_gguf(engine.nemo_head_path())? } else { None };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
@@ -6923,7 +6990,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, engine.nemo_head(&g, &aux_g))?,
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
@@ -8501,6 +8568,16 @@ mod flag_tests {
         let given = <T as clap::Parser>::parse_from(["t", "--vram-margin", "0"]).e;
         assert!(given.margin_given());
         assert_eq!(given.margin_spec(), ["0"]);
+    }
+
+    /// NemoChonk ignores `--draft-model`: the file must not be opened as its MTP head, nor hide `--mtp-model`.
+    #[test]
+    fn nemochonk_takes_its_head_from_mtp_model_only() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let head = |args: &[&str]| <T as clap::Parser>::parse_from([&["t"], args].concat()).e.nemo_head_path().map(|p| p.to_path_buf());
+        assert_eq!(head(&["--draft-model", "d.gguf"]), None);
+        assert_eq!(head(&["--draft-model", "d.gguf", "--mtp-model", "h.gguf"]), Some("h.gguf".into()));
     }
 
     #[test]
