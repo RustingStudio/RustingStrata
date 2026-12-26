@@ -102,6 +102,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("softcap", include_bytes!("spv/softcap.spv")),
     ("swiglu", include_bytes!("spv/swiglu.spv")),
     ("hy4_attn", include_bytes!("spv/hy4_attn.spv")),
+    ("geglu", include_bytes!("spv/geglu.spv")),
+    ("gather_mul", include_bytes!("spv/gather_mul.spv")),
+    ("wsum", include_bytes!("spv/wsum.spv")),
+    ("add_scale", include_bytes!("spv/add_scale.spv")),
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
@@ -2518,6 +2522,18 @@ impl Backend for Vk {
             self.run("swiglu_clamp", &[], [count.div_ceil(256), 1, 1], &[&(g + off), &(u + off), &(count as u32), &lim])?;
         }
         Ok(())
+    }
+    fn gather_mul(&self, w: u64, ids: u64, table: u64, k: usize) -> anyhow::Result<()> {
+        self.run("gather_mul", &[], [k.div_ceil(256), 1, 1], &[&w, &ids, &table, &(k as u32)])
+    }
+    fn wsum(&self, y: u64, ye: u64, w: u64, k: usize, n: usize) -> anyhow::Result<()> {
+        self.run("wsum", &[], [n.div_ceil(256), 1, 1], &[&y, &ye, &w, &(k as u32), &(n as u32)])
+    }
+    fn add_scale(&self, x: u64, y: u64, n: usize, s: f32) -> anyhow::Result<()> {
+        self.run("add_scale", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32), &s])
+    }
+    fn geglu(&self, g: u64, gs: usize, u: u64, us: usize, n: usize, rows: usize) -> anyhow::Result<()> {
+        self.run("geglu", &[], [n.div_ceil(256), rows, 1], &[&g, &u, &(gs as u32), &(us as u32), &(n as u32), &(rows as u32)])
     }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         self.run("situ", &[], [(n * rows).div_ceil(256), 1, 1], &[&y, &scale, &(n as u32), &(rows as u32), &beta, &lb])

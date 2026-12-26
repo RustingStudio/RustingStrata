@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 g; F32 u; uint gs; uint us; uint n; uint rows; } p;
+
+// Row r of n: g[r * gs + i] = gelu_tanh(g[r * gs + i]) * u[r * us + i] (Gemma 4).
+void main() {
+    uint i = gl_GlobalInvocationID.x, r = gl_GlobalInvocationID.y;
+    if (i < p.n && r < p.rows) {
+        float x = p.g.v[r * p.gs + i];
+        p.g.v[r * p.gs + i] = 0.5 * x * (1.0 + tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x))) * p.u.v[r * p.us + i];
+    }
+}
