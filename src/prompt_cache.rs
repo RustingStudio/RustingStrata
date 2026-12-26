@@ -599,7 +599,7 @@ impl Store {
             let (id, add) = intern(&mut self.blocks, BLOCK_SALT, &tag, prev, &blob);
             self.bytes += add;
             unique_kv_bytes += add as u64;
-            if add > 0 && persist {
+            if persist {
                 if let Some(disk) = &self.disk { if let Err(e) = disk.put_obj(OBJ_BLOCK, id, &blob) {
                     crate::detail!("prompt store: {e:#}"); persist = false;
                 }}
@@ -617,7 +617,7 @@ impl Store {
         let (tail, add) = intern(&mut self.tails, TAIL_SALT, &tag, None, &tblob);
         self.bytes += add;
         unique_kv_bytes += add as u64;
-        if add > 0 && persist {
+        if persist {
             if let Some(disk) = &self.disk { if let Err(e) = disk.put_obj(OBJ_TAIL, tail, &tblob) {
                 crate::detail!("prompt store: {e:#}"); persist = false;
             }}
@@ -630,7 +630,7 @@ impl Store {
         }
         let (ckpt, add) = intern(&mut self.ckpts, CKPT_SALT, &s.owner.to_le_bytes(), None, &cblob);
         self.bytes += add;
-        if add > 0 && persist {
+        if persist {
             if let Some(disk) = &self.disk { if let Err(e) = disk.put_obj(OBJ_CKPT, ckpt, &cblob) {
                 crate::detail!("prompt store: {e:#}"); persist = false;
             }}
@@ -663,8 +663,11 @@ impl Store {
     fn release_entry(&mut self, e: &Entry) -> anyhow::Result<()> {
         if let (Some(disk), Some(id)) = (&self.disk, e.disk_id) {
             let hashes: Vec<u64> = e.blocks.iter().copied().chain([e.tail, e.ckpt]).collect();
-            disk.note_unrefs(&hashes)?;
+            // The entry descriptor is authoritative on startup. Remove it before
+            // recording decrements so a crash cannot resurrect an entry whose
+            // references were already released.
             disk.remove_entry(id)?;
+            disk.note_unrefs(&hashes)?;
         }
         if e.resident {
             for &id in &e.blocks { release_blob(&mut self.blocks, id, &mut self.bytes); }
