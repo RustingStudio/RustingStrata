@@ -3075,20 +3075,27 @@ impl<'a> GpuModel<'a> {
         let Some(cache) = self.cache.as_mut().filter(|_| need > 0) else { return f(); };
         self.gpu.sync_freed()?;
         let free = self.gpu.mem_info()?.0;
-        if free >= need { return f(); }
         let prev_budget = cache.slot_bytes_total();
+        crate::detail!("vision VRAM before encode (bytes): need {need}, free {free}, expert pool {prev_budget}, margin {}", self.vram_margin);
+        if free >= need { return f(); }
         let want = (prev_budget + free).saturating_sub(need);
-        if !cache.resize(self.m, &*self.gpu, want)? { return f(); }
+        if !cache.resize(self.m, &*self.gpu, want)? {
+            crate::detail!("vision expert pool unchanged (bytes): target {want}, actual {}", cache.slot_bytes_total());
+            return f();
+        }
+        crate::detail!("vision expert pool after shrink (bytes): target {want}, actual {}", cache.slot_bytes_total());
         let ready = self.gpu.graph_clear().and_then(|_| self.gpu.sync_freed());
         after_cache_shrink(ready, f, || {
             let cur_budget = cache.slot_bytes_total();
             self.gpu.sync_freed()?;
-            let target = (cur_budget + self.gpu.mem_info()?.0)
+            let free = self.gpu.mem_info()?.0;
+            let target = (cur_budget + free)
                 .saturating_sub(self.vram_margin)
                 .min(prev_budget);
             let resized = match cache.resize(self.m, &*self.gpu, target) {
                 Ok(changed) => changed,
                 Err(e) => {
+                    crate::detail!("vision expert pool restore failed at {target} bytes: {e:#}");
                     // Target growth failed (e.g. VRAM taken elsewhere); recover the smaller valid pool size
                     // (or 1-slot floor) so the cache is never left with empty pools.
                     cache.resize(self.m, &*self.gpu, cur_budget)
@@ -3097,6 +3104,7 @@ impl<'a> GpuModel<'a> {
                     true
                 }
             };
+            crate::detail!("vision expert pool restore (bytes): free before {free}, target {target}, actual {}", cache.slot_bytes_total());
             if resized {
                 self.gpu.graph_clear()?;
                 self.gpu.sync_freed()?;
