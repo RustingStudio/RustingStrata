@@ -11,7 +11,10 @@ const PROJECTS: &str = "projects";
 
 /// The file of `id` in folder `dir` (`chats` or `projects`).
 fn file(root: &Path, dir: &str, id: &str) -> R<PathBuf> {
-    if !chat_ok(id) { return Err(("400 Bad Request", "id must be 6 to 40 letters a-z and digits".into())); }
+    if !chat_ok(id) {
+        let kind = if dir == CHATS { "chat" } else { "project" };
+        return Err(("400 Bad Request", format!("{kind} id must be 6 to 40 letters a-z and digits")));
+    }
     Ok(root.join(dir).join(format!("{id}.json")))
 }
 
@@ -59,6 +62,7 @@ pub fn write(root: &Path, dir: &str, v: &Value) -> R<()> {
 
 pub fn delete(root: &Path, dir: &str, id: &str) -> R<()> {
     match std::fs::remove_file(file(root, dir, id)?) {
+        Err(e) if dir == CHATS && e.kind() == std::io::ErrorKind::NotFound => Err(("404 Not Found", "chat not found".into())),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(e)),
         _ => Ok(()),
     }
@@ -142,7 +146,7 @@ mod tests {
         assert!(read(&root, CHATS, "../../etc/passwd").is_err());
         assert_eq!(read(&root, CHATS, "chat9999").unwrap_err().0, "404 Not Found");
         delete(&root, CHATS, "chat0001").unwrap();
-        delete(&root, CHATS, "chat0001").unwrap();
+        assert_eq!(delete(&root, CHATS, "chat0001").unwrap_err().0, "404 Not Found");
         assert_eq!(list(&root, None).len(), 1);
         assert_eq!(answer(&root, "GET", "/api/chat?id=chat0002", b"").1["title"], "New");
         assert_eq!(answer(&root, "POST", "/api/chat/delete", br#"{"id": "BAD"}"#).0, "400 Bad Request");
@@ -224,7 +228,7 @@ mod tests {
         assert_eq!(project_write(&root, &json!("not-an-object")).unwrap_err(), ("400 Bad Request", "must be an object".into()));
         assert_eq!(
             project_write(&root, &json!({"id": "BAD", "folder": "/no/such/folder/here"})).unwrap_err(),
-            ("400 Bad Request", "id must be 6 to 40 letters a-z and digits".into())
+            ("400 Bad Request", "project id must be 6 to 40 letters a-z and digits".into())
         );
         let _ = std::fs::remove_dir_all(&root);
     }

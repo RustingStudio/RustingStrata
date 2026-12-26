@@ -239,13 +239,27 @@ struct DeviceKeys {
 }
 
 impl DeviceKeys {
-    fn attention(&mut self, owner: &Mat, base: usize, all: &[f32], qn: &[f32], q: &[f32], sinks: &[f32], idx: &[u32], nt: usize) -> Option<Vec<f32>> {
+    // When qn is absent, keep both per-head projections and the attention
+    // output on this card. Only the rotated Q and projected V cross the bus.
+    fn attention(&mut self, l: &Layer, base: usize, all: &[f32], qn: Option<&[f32]>, q: &[f32], idx: &[u32], nt: usize) -> Option<Vec<f32>> {
         use crate::deepseek::mat::dev;
         let dev = dev::get()?.lock().unwrap();
-        let p = dev.parts.get(dev.part_of(owner).unwrap_or(0))?;
+        let card = dev.part_of(&l.q_b).unwrap_or(0);
+        let p = dev.parts.get(card)?;
         let be = &p.be;
         if !matches!(be.name(), "cuda" | "vulkan") { return None; }
-        let (b, off) = dev::sections(p, &[4 * qn.len(), 4 * q.len(), 4 * sinks.len(), 4 * idx.len(), 4 * qn.len()])?;
+        let (nh, sinks) = (l.nh, &l.sinks);
+        let size = nt * nh * 512;
+        let weights = |m: &Mat| {
+            let id = m.gpu?;
+            if id == dev::STAGED || dev.part_of(m)? != card { return None; }
+            Some((0..nh).map(|i| dev.tensor(id + i as u32)).collect::<Vec<_>>())
+        };
+        let heads = if qn.is_none() {
+            if l.k_b.cols != 192 || l.k_b.rows != nh * 512 || l.v_b.cols != 512 || l.v_b.rows != nh * 256 { return None; }
+            Some((weights(&l.k_b)?, weights(&l.v_b)?))
+        } else { None };
+        let (b, off) = dev::sections(p, &[4 * size, 4 * q.len(), 4 * sinks.len(), 4 * idx.len(), 4 * size])?;
         if self.buf.as_ref().is_none_or(|b| b.len() < 4 * all.len()) {
             self.buf = None;
             self.uploaded = 0;
@@ -255,23 +269,43 @@ impl DeviceKeys {
         if base != self.base { self.uploaded = 0; self.base = base; }
         be.put(&all[self.uploaded..], kv, self.uploaded).ok()?;
         self.uploaded = all.len();
-        be.put(qn, &b, 0).ok()?;
         be.put(q, &b, off[1] / 4).ok()?;
         be.put(sinks, &b, off[2] / 4).ok()?;
         be.put(idx, &b, off[3] / 4).ok()?;
         let at = |i: usize| b.addr() + off[i] as u64;
-        be.hy4_attn(at(0), at(1), kv.addr(), at(2), at(3), at(4), sinks.len(), nt).ok()?;
-        be.get(&b, off[4] / 4, qn.len()).ok()
+        let project = |ws: &[&crate::backend::GpuTensor], x: u64, stride: usize, y: u64| -> Option<()> {
+            // CUDA's expert GEMV already supports one independent input
+            // per head. The K input skips the trailing 64 rotary channels.
+            if nt == 1 && dev::Dev::gemv_many_on(p, ws, x, stride, 1, y).is_some() { return Some(()); }
+            for (h, w) in ws.iter().enumerate() {
+                let src = x + (4 * h * stride) as u64;
+                let dst = y + (4 * h * w.rows) as u64;
+                if nt == 1 { be.gemv(w, src, dst).ok()?; }
+                else { be.gemm_dense(w, nt, src, nh * stride, dst, nh * w.rows, 0).ok()?; }
+            }
+            Some(())
+        };
+        if let Some(qn) = qn { be.put(qn, &b, 0).ok()?; }
+        else { project(&heads.as_ref()?.0, at(1), 256, at(0))?; }
+        be.hy4_attn(at(0), at(1), kv.addr(), at(2), at(3), at(4), nh, nt).ok()?;
+        if let Some((_, v)) = heads {
+            // Q is dead after attention and has exactly the projected V shape.
+            project(&v, at(4), 512, at(1))?;
+            be.get(&b, off[1] / 4, q.len()).ok()
+        } else {
+            be.get(&b, off[4] / 4, size).ok()
+        }
     }
 }
 
-fn mix_attention(cache: &mut DeviceKeys, cfg: &Hy4Config, l: &Layer, all: &[f32], base: usize,
-                 sels: &[Option<Vec<usize>>], qn: &[f32], q: &[f32]) -> Vec<f32> {
+fn mix_attention<'a>(cache: &mut DeviceKeys, cfg: &Hy4Config, l: &Layer<'a>, all: &[f32], base: usize,
+                 sels: &[Option<Vec<usize>>], q: &[f32], grouped: impl Fn(&Mat<'a>, &[f32], usize) -> Vec<f32>) -> Vec<f32> {
     let (nt, nh, kr, kl, kw) = (sels.len(), l.nh, cfg.kv_rank, cfg.key_len, cfg.kv_rank + cfg.n_rot);
     let p0 = all.len() / kw - nt;
     let start = |pos: usize| if l.swa { (pos + 1).saturating_sub(cfg.n_swa) } else { 0 };
+    let qn = std::cell::LazyCell::new(|| grouped(&l.k_b, q, kl));
     if (kr, kl, kw) == (512, 256, 576) && (1..=65535).contains(&nt) && (1..=65535).contains(&nh)
-        && qn.len() == nt * nh * kr && q.len() == nt * nh * kl && qn.len() <= i32::MAX as usize
+        && l.k_b.rows == nh * kr && q.len() == nt * nh * kl && nt * nh * kr <= i32::MAX as usize
         && l.sinks.len() == nh && all.len() <= u32::MAX as usize
         && (nt > 1 || p0 >= 256) && std::env::var_os("STRATA_LLAMA_NUMERICS").is_none()
         && std::env::var("STRATA_HY4_ATTN").as_deref() != Ok("0") && crate::deepseek::mat::dev::get().is_some() {
@@ -289,17 +323,25 @@ fn mix_attention(cache: &mut DeviceKeys, cfg: &Hy4Config, l: &Layer, all: &[f32]
             if !(1..=2048).contains(&(idx.len() - idx[t] as usize)) { break; }
             idx[t + 1] = idx.len() as u32;
         }
-        if idx[nt] != 0 && let Some(y) = cache.attention(&l.q_b, base, all, qn, q, &l.sinks, &idx, nt) { return y; }
+        if idx[nt] != 0 {
+            // Match the reference choice of GEMV vs GEMM for short batches.
+            if (nt == 1 || (nt >= nh && nt > 4)) && std::env::var("STRATA_HY4_CHAIN").as_deref() != Ok("0")
+                && let Some(y) = cache.attention(l, base, all, None, q, &idx, nt) { return y; }
+            if let Some(y) = cache.attention(l, base, all, Some(&qn), q, &idx, nt) {
+                return grouped(&l.v_b, &y, kr);
+            }
+        }
     }
     let keys: Vec<_> = sels.iter().enumerate().map(|(t, s)| {
         key_rows(all, s.as_deref(), p0 + t, start(p0 + t), cfg.kpool, kw)
     }).collect();
+    let qn = &*qn;
     let mut att = vec![0f32; nt * nh * kr];
     let scale = 1.0 / (kl as f32).sqrt();
     att.par_chunks_mut(kr).enumerate().for_each(|(i, o)| {
         head_mix(&keys[i / nh], &qn[i * kr..(i + 1) * kr], &q[(i + 1) * kl - cfg.n_rot..(i + 1) * kl], l.sinks[i % nh], scale, o);
     });
-    att
+    grouped(&l.v_b, &att, kr)
 }
 
 /// The shared key/value row of a position from its `kv_a` projection: normed compressed KV, then the rotated key part.
@@ -593,9 +635,7 @@ impl<'a> Hy4Model<'a> {
             }
             None => vec![None; nt],
         };
-        let qn = grouped(&l.k_b, &q, kl);
-        let att = mix_attention(&mut self.device_keys[il], cfg, l, &self.keys[il], base, &sels, &qn, &q);
-        let mut a = grouped(&l.v_b, &att, kr);
+        let mut a = mix_attention(&mut self.device_keys[il], cfg, l, &self.keys[il], base, &sels, &q, grouped);
         for (a, g) in a.iter_mut().zip(&matvec_rows(&l.gate, &xs)) { *a *= sigmoid(*g); }
         let o = rows(&l.out, &a, a.len() / nt);
         normed(&o, &l.post_attn_norm).chunks_exact(l.out.rows).map(|r| r.to_vec()).collect()
@@ -676,16 +716,29 @@ impl<'a> Hy4Model<'a> {
         let (cfg, l) = (&self.cfg, &self.layers[il]);
         let (nh, kl, kr, nr, eps) = (l.nh, cfg.key_len, cfg.kv_rank, cfg.n_rot, cfg.eps);
         let kw = kr + nr;
-        // The three projections of the normed input share one GPU round trip.
-        let y = matvec_many(&[l.q_a, l.kv_a, l.gate], cur, 0);
+        // The sparse indexer uses the same inputs as Q and KV. Include its
+        // readouts in those two batches, skipping the query until needed.
+        let ix = l.idx.as_ref();
+        let ask = ix.filter(|i| self.idx_pools[il].len() / i.k_norm.len() > cfg.idx_top);
+        let mut inputs = vec![l.q_a, l.kv_a, l.gate];
+        if let Some(i) = ix { inputs.push(i.k); }
+        if let Some(i) = ask { inputs.push(i.proj); }
+        let y = matvec_many(&inputs, cur, 0);
         let (qa, rest) = y.split_at(l.q_a.rows);
-        let (kv, gate) = rest.split_at(kw);
+        let (kv, rest) = rest.split_at(kw);
+        let (gate, index) = rest.split_at(l.gate.rows);
         let mut qr = vec![0f32; qa.len()];
         rms_norm_w(qa, &l.q_a_norm, eps, &mut qr);
         self.tr("q_resid", il as i32, &qr);
         // Per head: `nope` no-position dims, then `nr` rotary dims.
-        let mut q = vec![0f32; nh * kl];
-        l.q_b.matvec(&qr, &mut q);
+        let mut q = if let Some(i) = ask {
+            matvec_many(&[l.q_b, i.q_b], &qr, 0)
+        } else {
+            let mut out = vec![0f32; nh * kl];
+            l.q_b.matvec(&qr, &mut out);
+            out
+        };
+        let iq = q.split_off(nh * kl);
         for qh in q.chunks_exact_mut(kl) { l.rope.apply(qh, pos, false); }
         // One shared key/value row per position: normed compressed KV, then the rotated key part.
         let krow = key_row(l, kv, pos, kr, eps);
@@ -694,25 +747,27 @@ impl<'a> Hy4Model<'a> {
         let base = if l.swa { window_base(&mut self.keys[il], pos, cfg.n_swa, kw) } else { 0 };
         self.keys[il].extend_from_slice(&krow);
         // Absorb k_b into the query, so scores are taken against the compressed row directly.
-        let kb: Vec<Mat> = (0..nh).map(|h| l.k_b.group(h, nh)).collect();
-        let qn = matvec_many(&kb, &q, kl);
+        let grouped = |m: &Mat, x: &[f32], w: usize| {
+            let heads: Vec<Mat> = (0..nh).map(|h| m.group(h, nh)).collect();
+            if std::env::var("STRATA_HY4_CHAIN").as_deref() != Ok("0")
+                && std::env::var_os("STRATA_LLAMA_NUMERICS").is_none()
+                && let Some(y) = crate::deepseek::mat::dev::get().and_then(|d| d.lock().unwrap().head_rows(&heads, x, w)) {
+                return y;
+            }
+            matvec_many(&heads, x, w)
+        };
         let sel = l.idx.as_ref().and_then(|ix| {
             let n = ix.k_norm.len();
-            let (mut k, mut ik) = (vec![0f32; n], vec![0f32; n]);
-            ix.k.matvec(cur, &mut k);
-            rms_norm_w(&k, &ix.k_norm, eps, &mut ik);
+            let (k, weights) = index.split_at(n);
+            let mut ik = vec![0f32; n];
+            rms_norm_w(k, &ix.k_norm, eps, &mut ik);
             let vg = matvec_many(&[ix.value, ix.gate], &ik, 0);
             kpool_select(ix, &l.rope, cfg, &mut self.idx_open[il], &mut self.idx_pools[il], &vg, pos, || {
-                let (mut q, mut w) = (vec![0f32; ix.q_b.rows], vec![0f32; ix.proj.rows]);
-                ix.q_b.matvec(&qr, &mut q);
-                ix.proj.matvec(cur, &mut w);
-                (q, w)
+                (iq, weights.to_vec())
             })
         });
         if let Some(groups) = &sel { self.tr("indexer_sel", il as i32, &groups.iter().map(|&g| g as f32).collect::<Vec<_>>()); }
-        let att = mix_attention(&mut self.device_keys[il], cfg, l, &self.keys[il], base, &[sel], &qn, &q);
-        let vb: Vec<Mat> = (0..nh).map(|h| l.v_b.group(h, nh)).collect();
-        let mut a = matvec_many(&vb, &att, kr);
+        let mut a = mix_attention(&mut self.device_keys[il], cfg, l, &self.keys[il], base, &[sel], &q, grouped);
         self.tr("attn_kqv", il as i32, &a);
         for (a, g) in a.iter_mut().zip(gate) { *a *= sigmoid(*g); }
         self.tr("attn_gated", il as i32, &a);
@@ -757,11 +812,7 @@ impl<'a> Hy4Model<'a> {
                 // A miss the GPU takes replaces the least recently used VRAM slot, so the expert is resident the next
                 // time it is picked (`STRATA_DS_NOEVICT`: a copy per use instead). The upload is part of the GPU side.
                 let placement = &self.placement;
-                let on = |m: &Mat<'a>, e: usize| {
-                    let x = placement.lookup(m, e, ne, true);
-                    if x.gpu.is_some() { x } else { x.staged() }
-                };
-                let gates: Vec<Mat> = sel.iter().map(|s| placement.lookup(gexps, s.0, ne, share == 0.0)).collect();
+                let gates = placement.gates(gexps, &sel, ne, share == 0.0);
                 let n_miss = gates.iter().filter(|m| m.gpu.is_none()).count();
                 let mut left = (share * n_miss as f32).round() as usize;
                 let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
@@ -777,7 +828,7 @@ impl<'a> Hy4Model<'a> {
                 let timed = |list: &[(Mat, Mat, Mat, f32)]| { let t = std::time::Instant::now(); (run_experts(list, rin, clamp, nl), t.elapsed().as_secs_f32()) };
                 let gpu_side = || {
                     let t = std::time::Instant::now();
-                    let list: Vec<_> = on_gpu.iter().map(|&(g, e, w)| (if g.gpu.is_some() { g } else { on(gexps, e) }, on(uexps, e), on(dexps, e), w)).collect();
+                    let list = placement.decode(&on_gpu, gexps, uexps, dexps, ne);
                     if grouped_experts() && clamp > 1e-6 && !list.is_empty() {
                         let gs: Vec<_> = list.iter().map(|e| e.0).collect();
                         let us: Vec<_> = list.iter().map(|e| e.1).collect();
@@ -792,8 +843,13 @@ impl<'a> Hy4Model<'a> {
                     }
                     (run_experts(&list, rin, clamp, nl), t.elapsed().as_secs_f32())
                 };
-                let ((a, tg), (b, tc)) = rayon::join(gpu_side, || timed(&on_cpu));
-                let mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
+                let (mix, tg, tc) = if on_cpu.is_empty() {
+                    let (a, tg) = gpu_side();
+                    (a, tg, 0.0)
+                } else {
+                    let ((a, tg), (b, tc)) = rayon::join(gpu_side, || timed(&on_cpu));
+                    (a.iter().zip(&b).map(|(a, b)| a + b).collect(), tg, tc)
+                };
                 if !fixed && n_miss > 0 { self.balance(tg, tc); }
                 self.tr("ffn_moe_out", il as i32, &mix);
                 let a: Vec<f32> = (0..gate_sh.rows).map(|i| silu(sh[i]) * sh[gate_sh.rows + i]).collect();
@@ -974,7 +1030,7 @@ impl<'a> Hy4Model<'a> {
         }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             eprintln!("PROF chunk of {} at {p0}: {:.0} ms (attn {:.0}, ffn {:.0}), cpu share {:.2}",
-                toks.len(), t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, self.cpu_share.get());
+                toks.len(), t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, self.share().0);
         }
     }
 
@@ -1001,6 +1057,9 @@ impl<'a> Hy4Model<'a> {
         let t0 = std::time::Instant::now();
         let n = self.cfg.n_embd;
         let pos = self.toks.len();
+        // Keep bench's cumulative totals intact, excluding prefill from this token.
+        let counts = || crate::deepseek::mat::EX_LOOKUPS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+        let before = std::env::var_os("STRATA_DS_PROF").map(|_| counts());
         self.toks.push(tok);
         let mut emb = vec![0f32; n];
         self.tok_embd.row_into(tok as usize, &mut emb);
@@ -1050,11 +1109,10 @@ impl<'a> Hy4Model<'a> {
             logits = vec![0f32; self.out_w.rows];
             self.out_w.matvec(&h, &mut logits);
         }
-        if std::env::var_os("STRATA_DS_PROF").is_some() {
-            use std::sync::atomic::Ordering::Relaxed;
-            let ex = &crate::deepseek::mat::EX_LOOKUPS;
+        if let Some([h, m]) = before {
+            let [hits, misses] = counts();
             eprintln!("PROF pos {pos}: {:.0} ms (attn {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2}",
-                t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get());
+                t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, hits.saturating_sub(h), misses.saturating_sub(m), self.share().0);
         }
         logits
     }

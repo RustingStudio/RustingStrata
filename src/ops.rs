@@ -796,6 +796,15 @@ mod tests {
     }
 
     #[test]
+    fn greedy_ignores_seed() {
+        for rng in [1, 41, 987654] {
+            let mut s = Sampler { rng, ..Sampler::greedy() };
+            assert_eq!(s.pick(&[0.1, 0.3, 0.2]).unwrap(), 1);
+            assert_eq!(s.rng, rng);
+        }
+    }
+
+    #[test]
     fn phase_temperature_follows_the_think_state() {
         let mut s = Sampler::greedy();
         s.temp = 0.2;

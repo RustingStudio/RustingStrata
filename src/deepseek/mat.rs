@@ -187,6 +187,9 @@ pub(crate) mod dev {
         pub(crate) parts: Vec<Part>,
         pub ex: std::collections::HashMap<usize, usize>,
         pub exs: Vec<(u32, usize, u64, f32)>,
+        // Built on the first Hy4 eviction. Slot numbers survive hits and
+        // replacements, but not a pool resize, unpin or snapshot restore.
+        placed_lru: Option<PlacedLru>,
         uploaded: std::collections::HashMap<(usize, usize), u32>,
         slabs: std::collections::HashMap<(usize, usize), std::sync::Weak<SlabBuf>>,
         freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -381,6 +384,19 @@ pub(crate) mod dev {
         assert_eq!(batch_card(true, [secondary, None].into_iter()), None);
     }
 
+    type PlacedShape = (usize, u32, usize, usize);
+    #[derive(Default)]
+    struct PlacedLru {
+        // Ties use scan order. Each unpinned slot has exactly one entry.
+        buckets: std::collections::HashMap<PlacedShape, std::collections::BTreeSet<(u64, usize)>>,
+    }
+    impl PlacedLru {
+        fn oldest(&self, shape: PlacedShape, cutoff: u64) -> Option<usize> {
+            let &(age, slot) = self.buckets.get(&shape)?.first()?;
+            (age <= cutoff).then_some(slot)
+        }
+    }
+
     // Build an LRU heap only on the first eviction of a shape in a large batch.
     // The device lock keeps slot indices stable. Hits and replacements change the
     // timestamp, so a stale entry cannot evict a matrix this batch will read.
@@ -461,6 +477,7 @@ pub(crate) mod dev {
             eprintln!("DS_LRU pool changed");
             return false;
         }
+        d.placed_lru = None;
         let physical = std::mem::replace(&mut d.exs, saved.slots);
         d.ex = d.exs.iter().enumerate().map(|(i, s)| (s.1, i)).collect();
         d.now = saved.now;
@@ -786,6 +803,69 @@ pub(crate) mod dev {
         d.exs.push((0, k, 1, 1.0));
         assert_eq!(d.expert_grouped((0x1000, 64), &data, GgmlType::F32, 0, 0, 1.0, false), Some(0));
         assert!(d.group.is_none());
+    }
+    #[test]
+    fn placed_lru_matches_scan() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let mut d = Dev { now: 1024, ..Default::default() };
+        let fail = Arc::new(AtomicBool::new(false));
+        let words: Vec<_> = (0u32..2048).map(u32::to_le_bytes).collect();
+        let matrix = |i: usize| Mat { data: &words[i], ty: GgmlType::F32, rows: 1, cols: 1,
+            scale: 1.0, gpu: None, cpu: false };
+        for device in 0..2 {
+            let reject = fail.clone();
+            let be = crate::expert_cache::tests::copy_stub(move |src, _| {
+                anyhow::ensure!(!reject.load(Ordering::Relaxed) && src.len() == 4, "failed copy");
+                Ok(())
+            });
+            let empty = || Buf::new(0, 0, ());
+            let mut ts = vec![];
+            for i in 0..256 {
+                let pos = d.exs.len();
+                let id = (device as u32) << SHIFT | i;
+                let key = words[pos].as_ptr() as usize;
+                ts.push(GpuTensor::new(GgmlType::F32, 1, 1, Buf::new(pos as u64 * 8, 4, ())));
+                d.ex.insert(key, pos);
+                d.exs.push((id, key, pos as u64 / 3, 1.0));
+            }
+            d.parts.push(Part { index: device, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 1024,
+                budget: 1024, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+                free_ts: Default::default(), arena: vec![], dense: None });
+        }
+        let shape = |card| (card, GgmlType::F32 as u32, 1, 1);
+        let mut rng = 9u32;
+        for i in 0..10000 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let card = (rng >> 31) as usize;
+            let cutoff = if i % 11 == 0 { 0 } else { d.now - 95 };
+            let scan = d.exs.iter().enumerate().filter(|(_, s)| gpu_of(s.0) == card
+                && s.2 <= cutoff && !d.pinned.contains(&s.1)).min_by_key(|(_, s)| s.2).map(|(p, _)| p);
+            assert_eq!(d.placed_oldest(shape(card), cutoff), scan);
+            assert_eq!(d.placed_oldest((card, 0, 2, 1), cutoff), None);
+            d.placed_expert(&matrix(512 + card * 512 + rng as usize % 512), card, true);
+            match i {
+                16 => d.pin(&words[2000], GgmlType::F32, 1, 1, 1., 99999),
+                64 => d.unpin(&words[2000]),
+                512 => { assert_eq!(d.release(0, 64), 64); }
+                1024 => {
+                    let saved = Snapshot { slots: d.exs.clone(), now: d.now, lookups: d.lookups };
+                    d.placed_expert(&matrix(1800), 0, true);
+                    assert!(replay_order(&mut d, saved, &[], 0, &[]));
+                    assert!(d.placed_lru.is_none());
+                }
+                _ => {}
+            }
+        }
+        let mut jobs = [(matrix(1801), 0), (matrix(1802), 1)];
+        fail.store(true, Ordering::Relaxed);
+        d.placed_many(&mut jobs);
+        for (m, _) in &jobs { assert_eq!(m.gpu, Some(STAGED)); assert!(!d.resident(m.data)); }
+        fail.store(false, Ordering::Relaxed);
+        d.placed_many(&mut jobs);
+        for (m, card) in &jobs { assert_eq!(gpu_of(m.gpu.unwrap()), *card); assert!(d.resident(m.data)); }
+        let mut fresh = [(matrix(1811), 1), (matrix(1812), 0)];
+        d.placed_many(&mut fresh);
+        for (m, card) in &fresh { assert_eq!(gpu_of(m.gpu.unwrap()), *card); assert!(d.resident(m.data)); }
     }
     #[test]
     fn split_replay_restores_payloads_and_decode_uploads() {
@@ -1987,6 +2067,7 @@ pub(crate) mod dev {
             let mut order: Vec<_> = blocks.into_iter().collect();
             order.sort_unstable_by_key(|&((a, _), (t, _))| (t, a));
             let mut freed = 0;
+            self.placed_lru = None;
             for ((addr, len), (_, keys)) in order {
                 if freed >= bytes { break; }
                 for k in keys {
@@ -2047,12 +2128,71 @@ pub(crate) mod dev {
             self.expert_before(data, ty, rows, cols, scale, evict, u64::MAX, None, false)
         }
         fn expert_before(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool, before: u64, victims: Option<&mut Victims>, replay: bool) -> Option<u32> {
-            self.expert_on(data, ty, rows, cols, scale, evict, before, victims, replay, None)
+            self.expert_on(data, ty, rows, cols, scale, evict, before, victims, replay, None, false)
+        }
+        fn placed_shape(&self, id: u32) -> PlacedShape {
+            let t = self.tensor(id);
+            (gpu_of(id), t.ty as u32, t.rows, t.cols)
+        }
+        fn placed_oldest(&mut self, shape: PlacedShape, cutoff: u64) -> Option<usize> {
+            if self.placed_lru.is_none() {
+                let mut index = PlacedLru::default();
+                for (p, &(id, key, time, _)) in self.exs.iter().enumerate() {
+                    if !self.pinned.contains(&key) {
+                        index.buckets.entry(self.placed_shape(id)).or_default().insert((time, p));
+                    }
+                }
+                self.placed_lru = Some(index);
+            }
+            self.placed_lru.as_ref()?.oldest(shape, cutoff)
+        }
+        fn placed_touch(&mut self, p: usize, new_slot: bool) {
+            if self.placed_lru.is_none() { return; }
+            let (id, key, time, _) = self.exs[p];
+            if self.pinned.contains(&key) { return; }
+            let shape = self.placed_shape(id);
+            let bucket = self.placed_lru.as_mut().unwrap().buckets.entry(shape).or_default();
+            if !new_slot { bucket.remove(&(time, p)); }
+            bucket.insert((self.now, p));
         }
         pub(crate) fn placed_expert(&mut self, m: &Mat, card: usize, evict: bool) -> Option<u32> {
-            self.expert_on(m.data, m.ty, m.rows, m.cols, m.scale, evict, u64::MAX, None, false, Some(card))
+            self.expert_on(m.data, m.ty, m.rows, m.cols, m.scale, evict, u64::MAX, None, false, Some(card), false)
         }
-        fn expert_on(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool, before: u64, victims: Option<&mut Victims>, replay: bool, card: Option<usize>) -> Option<u32> {
+        /// Reserve in router order under the cache lock, then let each card
+        /// fill its own slots concurrently. No handle escapes before the join.
+        pub(crate) fn placed_many(&mut self, jobs: &mut [(Mat, usize)]) {
+            // The LRU protects the previous 96 lookups. A reservation must
+            // never be reused while a transfer to it is outstanding.
+            for batch in jobs.chunks_mut(96) {
+                let mut copies = vec![vec![]; self.parts.len()];
+                for (j, (m, card)) in batch.iter_mut().enumerate() {
+                    let id = self.expert_on(m.data, m.ty, m.rows, m.cols, m.scale, true,
+                        u64::MAX, None, false, Some(*card), true).unwrap_or(STAGED);
+                    m.gpu = Some(id);
+                    if id != STAGED && self.pending.contains(&id) {
+                        copies[gpu_of(id)].push((j, id));
+                    }
+                }
+                if copies.iter().all(Vec::is_empty) { continue; }
+                let transfer = |(part, list): (&mut Part, &mut Vec<(usize, u32)>)| {
+                    for (j, id) in list {
+                        let m = &batch[*j].0;
+                        if !Self::copy_slot(part, *id, m.data, m.scale) { *id = STAGED; }
+                    }
+                };
+                if copies.iter().filter(|v| !v.is_empty()).count() > 1 {
+                    self.parts.par_iter_mut().zip(&mut copies).for_each(transfer);
+                } else {
+                    self.parts.iter_mut().zip(&mut copies).for_each(transfer);
+                }
+                for (j, id) in copies.into_iter().flatten() {
+                    // A failed copy stays pending. Stage this use and retry on the next hit.
+                    if id == STAGED { batch[j].0.gpu = Some(STAGED); }
+                    else { self.pending.remove(&id); }
+                }
+            }
+        }
+        fn expert_on(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool, before: u64, victims: Option<&mut Victims>, replay: bool, card: Option<usize>, defer: bool) -> Option<u32> {
             let group = self.group.take();
             self.reclaim();
             let k = data.as_ptr() as usize;
@@ -2064,6 +2204,7 @@ pub(crate) mod dev {
                 if !replay { self.seen.retain(|_, c| { *c *= 0.5; *c >= 0.25 }); }
             }
             if let Some(&p) = self.ex.get(&k) {
+                self.placed_touch(p, false);
                 self.exs[p].2 = now;
                 self.exs[p].3 += 1.0;
                 let id = self.exs[p].0;
@@ -2092,6 +2233,7 @@ pub(crate) mod dev {
                 self.parts[d].fills += 1;
                 self.ex.insert(k, self.exs.len());
                 self.exs.push((i, k, now, 1.0));
+                self.placed_touch(self.exs.len() - 1, true);
                 return Some(i);
             }
             if !evict || self.parts.iter().all(|p| p.budget == 0) || data.len() > STAGE || std::env::var_os("STRATA_DS_NOEVICT").is_some() { return None; }
@@ -2101,7 +2243,9 @@ pub(crate) mod dev {
                 let t = self.tensor(id);
                 card.is_none_or(|d| d == gpu_of(id)) && t.ty == ty && t.rows == rows && t.cols == cols && !self.pinned.contains(&key)
             };
-            let victim = if let Some(index) = victims.filter(|_| !lfu) {
+            let victim = if let Some(d) = card && !lfu && !replay && victims.is_none() {
+                self.placed_oldest((d, ty as u32, rows, cols), cutoff)
+            } else if let Some(index) = victims.filter(|_| !lfu) {
                 index.oldest((ty as u32, rows, cols), &self.exs, cutoff, matches)
             } else {
                 self.exs.iter().enumerate().filter(|(_, e)| e.2 <= cutoff && matches(e.0, e.1))
@@ -2111,19 +2255,27 @@ pub(crate) mod dev {
             let Some(p) = victim else { return Some(STAGED) };
             if lfu && self.exs[p].3 > 4.0 { return Some(STAGED); }
             let (i, old, _, _) = self.exs[p];
-            if !replay && !self.refill(i, data, scale) { return Some(STAGED); }
+            if defer {
+                // Mark the logical replacement unreadable until its card finishes copying.
+                self.pending.insert(i);
+            } else if !replay && !self.refill(i, data, scale) { return Some(STAGED); }
             self.ex.remove(&old);
             self.ex.insert(k, p);
+            self.placed_touch(p, false);
             self.exs[p] = (i, k, now, 1.0);
             Some(i)
         }
         fn refill(&mut self, i: u32, data: &[u8], scale: f32) -> bool {
-            let ptr = self.tensor(i).ptr;
-            if self.parts[gpu_of(i)].be.htod(data, &Buf::new(ptr, data.len(), ()), 0).is_err() { return false; }
-            crate::weights::cold(data);
-            self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize].scale = scale;
-            self.parts[gpu_of(i)].fills += 1;
+            if !Self::copy_slot(&mut self.parts[gpu_of(i)], i, data, scale) { return false; }
             self.pending.remove(&i);
+            true
+        }
+        fn copy_slot(part: &mut Part, id: u32, data: &[u8], scale: f32) -> bool {
+            let t = &mut part.ts[(id & (1 << SHIFT) - 1) as usize];
+            if part.be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() { return false; }
+            crate::weights::cold(data);
+            t.scale = scale;
+            part.fills += 1;
             true
         }
         /// Count one use of each candidate (an expert's matrices that are not all in VRAM, given as
@@ -2173,6 +2325,7 @@ pub(crate) mod dev {
                 self.seen.insert(old, c);
                 let k = data.as_ptr() as usize;
                 self.ex.insert(k, p);
+                self.placed_lru = None;
                 self.exs[p] = (id, k, now, self.seen.remove(&k).unwrap_or(count));
             }
             Some(i)
@@ -2191,12 +2344,14 @@ pub(crate) mod dev {
             let i = take_ts(ts, free_ts, t) as u32;
             self.ex.insert(k, self.exs.len());
             self.exs.push((i, k, self.now, 0.0));
+            self.placed_lru = None;
             self.pinned.insert(k);
         }
         /// Drop the `pin` of the matrix at `data`.
         pub fn unpin(&mut self, data: &[u8]) {
             let k = data.as_ptr() as usize;
             if !self.pinned.remove(&k) { return; }
+            self.placed_lru = None;
             let p = self.ex.remove(&k).unwrap();
             let (i, ..) = self.exs.swap_remove(p);
             if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
@@ -2460,7 +2615,26 @@ pub(crate) mod dev {
         fn gemv_many(&self, p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
             Self::gemv_many_on(p, ws, x, xs, xg, y)
         }
-        fn gemv_many_on(p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
+        /// One CUDA launch for all Hy4 heads even when a short context
+        /// still uses the host attention reduction.
+        pub(crate) fn head_rows(&self, ms: &[Mat], x: &[f32], stride: usize) -> Option<Vec<f32>> {
+            let first = ms.first()?;
+            let card = self.part_of(first)?;
+            let p = self.parts.get(card)?;
+            let n = ms.len() * first.rows;
+            if p.be.name() != "cuda" || x.len() != stride * ms.len() || stride < first.cols
+                || x.len() > p.x.len() / 4 || n + IDS > p.y.len() / 4 { return None; }
+            let ws: Vec<_> = ms.iter().map(|m| {
+                let id = m.gpu?;
+                if id == STAGED || gpu_of(id) != card { return None; }
+                Some(self.tensor(id))
+            }).collect::<Option<_>>()?;
+            p.be.put(x, &p.x, 0).ok()?;
+            Self::gemv_many_on(p, &ws, p.x.addr(), stride, 1, p.y.addr())?;
+            trip();
+            p.be.get(&p.y, 0, n).ok()
+        }
+        pub(crate) fn gemv_many_on(p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
             let w0 = ws.first()?;
             if p.be.name() != "cuda" || ws.len() > IDS || ws.iter().any(|w| w.ty != w0.ty || w.rows != w0.rows || w.cols != w0.cols || w.scale != 1.0) { return None; }
             let (base, g, ids) = expert_offsets(&ws.iter().map(|w| w.ptr).collect::<Vec<_>>())?;

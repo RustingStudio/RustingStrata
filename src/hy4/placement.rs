@@ -53,7 +53,7 @@ impl Placement {
             .map(|d| d.lock().unwrap().expert_capacity())
             .unwrap_or_default();
         let devices = space.len();
-        let cards = if devices > 1 {
+        let cards = if devices > 0 {
             distribute(&space, ne)
         } else {
             vec![]
@@ -68,6 +68,76 @@ impl Placement {
         let mut x = m.expert_host(e, ne);
         x.gpu = dev::get().and_then(|d| d.lock().unwrap().placed_expert(&x, self.cards[e], evict));
         x
+    }
+
+    // Consult gates before splitting misses between CPU and GPU. When
+    // every miss goes to the GPU, replacements can already run in parallel.
+    pub fn gates<'a>(
+        &self,
+        m: &Mat<'a>,
+        sel: &[(usize, f32)],
+        ne: usize,
+        evict: bool,
+    ) -> Vec<Mat<'a>> {
+        if evict
+            && self.devices > 1
+            && let Some(dev) = dev::get()
+        {
+            let mut jobs: Vec<_> = sel
+                .iter()
+                .map(|&(e, _)| (m.expert_host(e, ne), self.cards[e]))
+                .collect();
+            dev.lock().unwrap().placed_many(&mut jobs);
+            return jobs.into_iter().map(|j| j.0).collect();
+        }
+        sel.iter().map(|s| self.lookup(m, s.0, ne, evict)).collect()
+    }
+
+    pub fn decode<'a>(
+        &self,
+        selected: &[(Mat<'a>, usize, f32)],
+        gates: &Mat<'a>,
+        up: &Mat<'a>,
+        down: &Mat<'a>,
+        ne: usize,
+    ) -> Vec<(Mat<'a>, Mat<'a>, Mat<'a>, f32)> {
+        if self.devices > 1
+            && let Some(dev) = dev::get()
+        {
+            let mut jobs = Vec::with_capacity(3 * selected.len());
+            for &(g, e, _) in selected {
+                let card = self.cards[e];
+                if g.gpu.is_none() {
+                    jobs.push((g, card));
+                }
+                jobs.push((up.expert_host(e, ne), card));
+                jobs.push((down.expert_host(e, ne), card));
+            }
+            dev.lock().unwrap().placed_many(&mut jobs);
+            let mut mats = jobs.into_iter().map(|j| j.0);
+            return selected
+                .iter()
+                .map(|&(g, _, weight)| {
+                    let gate = if g.gpu.is_some() {
+                        g
+                    } else {
+                        mats.next().unwrap()
+                    };
+                    (gate, mats.next().unwrap(), mats.next().unwrap(), weight)
+                })
+                .collect();
+        }
+        let on = |m: &Mat<'a>, e| {
+            let x = self.lookup(m, e, ne, true);
+            if x.gpu.is_some() { x } else { x.staged() }
+        };
+        selected
+            .iter()
+            .map(|&(g, e, weight)| {
+                let gate = if g.gpu.is_some() { g } else { on(gates, e) };
+                (gate, on(up, e), on(down, e), weight)
+            })
+            .collect()
     }
 
     /// The caller holds no device locks. Acquire the device once, then give

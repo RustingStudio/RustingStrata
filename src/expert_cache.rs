@@ -80,8 +80,14 @@ fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: 
             Ok(p) => return Ok(p),
             Err(e) if frac > 0.01 => {
                 // Without `--vram-margin` the retry is the old flat tenth, so a run without the flag sizes as before.
+                let bytes = |f| specs.iter().map(|&(b, k)| b * pool_slots(f, k, min)).sum::<usize>();
+                let failed = bytes(frac);
                 frac = if crate::backend::margin_floor() { retry_frac(frac, gpu.mem_info().ok().map(|(free, _)| free), margin, total) } else { frac * 0.9 };
-                crate::say!("expert slots: {e:#}; trying {:.0} MB", frac * total as f64 / 1048576.0);
+                while bytes(frac) >= failed {
+                    if frac <= 0.01 { return Err(e); }
+                    frac *= 0.9;
+                }
+                crate::say!("expert slots: {e:#}; total pool retry {:.2} -> {:.2} MiB", failed as f64 / 1048576.0, bytes(frac) as f64 / 1048576.0);
             }
             Err(e) => return Err(e),
         }
@@ -302,7 +308,7 @@ impl ExpertCache {
             .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>())
             .unwrap_or_default();
         if let Some(p) = profile.as_ref().filter(|_| frac < 1.0) {
-            crate::say!("expert profile: {}{}", p.display(), if counts.is_empty() { " (none yet: written when the run ends)" } else { "" });
+            crate::say!("expert profile: {}{}", p.display(), if counts.is_empty() { " (none yet, saved after requests or at exit)" } else { "" });
         }
         let mut long = counts;
         long.resize(n_layers * n, 0.0);
@@ -812,7 +818,14 @@ impl ExpertCache {
             .map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
         let moe: Vec<bool> = self.layers.iter().map(|l| l.is_some()).collect();
         let all = profile_update(&existing, self.n_expert, &self.long, &moe);
-        std::fs::write(profile, all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())?;
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = profile.with_extension(format!("{}.{}.tmp", std::process::id(), id));
+        let data = all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
+        if let Err(e) = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, profile)) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 }
