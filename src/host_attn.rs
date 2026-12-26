@@ -9,6 +9,29 @@ pub struct HostAttn {
     pub nh: usize, pub nkv: usize, pub hd: usize, pub nt: usize, pub scale: f32, pub mode: u32,
 }
 
+/// Mapped pinned ranges whose device address differs from their host one: drivers without UVA. Empty under
+/// UVA, where `register_mapped` records nothing and `dev_to_host` is the identity.
+static MAPPED: std::sync::Mutex<Vec<(u64, u64, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Record that the device address `dev` maps the host address `host` for `len` bytes.
+pub fn register_mapped(dev: u64, host: u64, len: usize) {
+    if dev == host { return; }
+    let mut m = MAPPED.lock().unwrap();
+    match m.iter_mut().find(|e| e.0 == dev) {
+        Some(e) => *e = (dev, host, len),
+        None => m.push((dev, host, len)),
+    }
+}
+
+/// A device address of mapped pinned memory as its host address (the identity when nothing is registered).
+fn dev_to_host(a: usize) -> usize {
+    let m = MAPPED.lock().unwrap();
+    for &(d, h, n) in m.iter() {
+        if a >= d as usize && a < d as usize + n { return h as usize + (a - d as usize); }
+    }
+    a
+}
+
 const CHUNK: usize = 1024;
 
 fn row_bytes(mode: u32, hd: usize) -> usize {
@@ -320,6 +343,15 @@ fn chunk1(a: &HostAttn, q: &[f32], p0: usize, p1: usize) -> (Vec<f32>, Vec<f32>,
 static PROF: std::sync::Mutex<(u32, f64, usize, f64)> = std::sync::Mutex::new((0, 0.0, 0, 0.0));
 
 pub fn run(a: &HostAttn) {
+    // Without UVA the mapped pinned buffers carry a device address other than their host one: the
+    // caller and the GPU use the device address, this side reads and writes host memory, so
+    // translate the five pointers once (the identity under UVA, where nothing is registered).
+    let t = HostAttn {
+        q: dev_to_host(a.q), step: dev_to_host(a.step), part: dev_to_host(a.part),
+        kc: dev_to_host(a.kc), vc: dev_to_host(a.vc),
+        nh: a.nh, nkv: a.nkv, hd: a.hd, nt: a.nt, scale: a.scale, mode: a.mode,
+    };
+    let a = &t;
     let t0 = std::time::Instant::now();
     run_inner(a, pool(), q8_fast_enabled());
     if std::env::var_os("STRATA_HA_PROF").is_some() {

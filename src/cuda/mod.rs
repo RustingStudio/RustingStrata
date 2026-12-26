@@ -2137,7 +2137,13 @@ impl Backend for Gpu {
         let mut dev = 0;
         let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, h as *mut _, 0) };
         anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
-        anyhow::ensure!(dev == h as u64, "mapped host memory has a device address other than its host one (no UVA)");
+        // Drivers without UVA give the registered range a device address different from the host
+        // one. Every consumer takes the address from the `Buf` (the mapped `dev`), the host side
+        // keeps its own pointers, so keep going with `dev` instead of refusing the load.
+        if dev != h as u64 {
+            eprintln!("note: mapped host memory has a device address other than its host one (no UVA); continuing with the mapped device pointer");
+            crate::host_attn::register_mapped(dev, h as u64, len);
+        }
         let b = Buf::new(dev, bytes, reg);
         // The staging of `attn_host`, made here at load time: allocating inside a graph capture breaks it.
         let mut st = HA_STAGE.lock().unwrap();
@@ -2203,6 +2209,7 @@ impl Backend for Gpu {
         let mut dev = 0;
         let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, host as *mut _, 0) };
         anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
+        if dev != host as u64 { crate::host_attn::register_mapped(dev, host as u64, 4 * n); }
         Ok((Buf::new(dev, 4 * n, mem), host))
     }
 
