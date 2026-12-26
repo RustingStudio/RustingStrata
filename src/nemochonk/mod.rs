@@ -54,6 +54,8 @@ pub struct NemoConfig {
 
 impl NemoConfig {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Self> {
+        anyhow::ensure!(!g.meta.contains_key("prism.hadamard.version"),
+            "NemoChonk does not support rotated weights (prism.hadamard) yet. Use a non-Gyro GGUF.");
         let k = |s: &str| format!("{ARCH}.{s}");
         let u = |s: &str| -> anyhow::Result<usize> { Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize) };
         let f = |s: &str| -> anyhow::Result<f32> { g.get(&k(s))?.as_f32().with_context(|| k(s)) };
@@ -117,7 +119,7 @@ mod tests {
 
     /// A GGUF with the metadata `from_gguf` reads and a 4 x 8 `token_embd`, for `n_block` blocks: block 0 recurrent
     /// with a dense FFN, the others attention with experts. `n_mtp` adds `nextn_predict_layers`.
-    fn config_file(n_block: u32, n_mtp: Option<u32>) -> NemoConfig {
+    fn config_gguf(n_block: u32, n_mtp: Option<u32>) -> Gguf {
         let (mut kvs, mut n_kv) = (Vec::new(), 0u64);
         let mut kv = |k: &str, t: u32, p: &[u8]| {
             kvs.extend((k.len() as u64 + 10).to_le_bytes());
@@ -154,9 +156,22 @@ mod tests {
         f.extend([0u8; 4 * 32]);
         let path = std::env::temp_dir().join(format!("nemo-cfg-{}-{n_block}-{n_mtp:?}.gguf", std::process::id()));
         std::fs::write(&path, &f).unwrap();
-        let cfg = NemoConfig::from_gguf(&Gguf::open(&path).unwrap());
+        let g = Gguf::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        cfg.unwrap()
+        g
+    }
+
+    fn config_file(n_block: u32, n_mtp: Option<u32>) -> NemoConfig {
+        NemoConfig::from_gguf(&config_gguf(n_block, n_mtp)).unwrap()
+    }
+
+    #[test]
+    fn rejects_rotated_experts() {
+        let mut g = config_gguf(3, None);
+        NemoConfig::from_gguf(&g).unwrap();
+        g.meta.insert("prism.hadamard.version".into(), crate::gguf::Value::U32(1));
+        let err = NemoConfig::from_gguf(&g).err().unwrap();
+        assert!(err.to_string().contains("prism.hadamard"), "{err}");
     }
 
     #[test]

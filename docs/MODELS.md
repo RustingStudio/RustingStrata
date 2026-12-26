@@ -67,7 +67,7 @@ except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values bel
 f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there. HIP keeps those subnormals
 (`mxfp4_scale_exponents_match_cpu` checks the available GPU backends).
 
-The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
+The Qwen Gyro files from agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types.
 
 - `Gyro-S-TQ1_0` (TQK6, TQK7) is tested on CPU, CUDA and Vulkan. `Qwen3.8-Flash-Next-Gyro-S-TQ1_0` is a 58 GB file.
@@ -250,6 +250,9 @@ greedy and the server accepts text without tools. CPU and GPU quantized operatio
 continuations.
 
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
+
+NemoChonk Gyro files such as Gyro-M-Fast need an input rotation that this forward does not implement.
+Both `check` and model loading reject files with `prism.hadamard.version`. Use a non-Gyro GGUF.
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
