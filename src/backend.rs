@@ -25,17 +25,26 @@ pub const GEMM_BM: usize = 128;
 pub struct Buf {
     addr: u64,
     len: usize,
+    is_view: bool,
     _owner: std::sync::Arc<dyn Any + Send + Sync>,
 }
 
 impl Buf {
-    pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
+    pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf {
+        Buf { addr, len, is_view: false, _owner: std::sync::Arc::new(owner) }
+    }
     /// Share the original allocation directly, even for a view of another view.
     pub(crate) fn view(&self, offset: usize, len: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(offset <= self.len && len <= self.len - offset, "device buffer view out of bounds");
         let addr = self.addr.checked_add(offset as u64).ok_or_else(|| anyhow::anyhow!("device address overflow"))?;
-        Ok(Self { addr, len, _owner: self._owner.clone() })
+        Ok(Self { addr, len, is_view: true, _owner: self._owner.clone() })
     }
+    /// Unique identifier for the underlying allocation owner, shared across clones and views.
+    pub(crate) fn owner_key(&self) -> usize {
+        std::sync::Arc::as_ptr(&self._owner) as *const () as usize
+    }
+    /// Whether this buffer is a non-owning sub-range alias created by [`Buf::view`].
+    pub(crate) fn is_view(&self) -> bool { self.is_view }
     pub(crate) fn owner<T: Any>(&self) -> Option<&T> { self._owner.downcast_ref() }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }

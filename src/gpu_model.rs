@@ -1510,7 +1510,9 @@ impl<'a> GpuModel<'a> {
                 for il in 0..dc.n_layer {
                     let df_lt = |s: &str| {
                         let t = m.w.get(&format!("dflash.blk.{il}.{s}.weight"))?;
-                        if t.ty == GgmlType::F16 { gpu.upload(&t) } else { gpu.upload_raw(&t) }
+                        let gt = if t.ty == GgmlType::F16 { gpu.upload(&t)? } else { gpu.upload_raw(&t)? };
+                        arena.record_owned(gt.buf(), gpu.name());
+                        Ok::<_, anyhow::Error>(gt)
                     };
                     dl_layers.push(DFlashLayer {
                         attn_norm: df_lt("attn_norm")?,
@@ -2046,12 +2048,25 @@ impl<'a> GpuModel<'a> {
             gpu.name() == "vulkan" && gpu.mem_used().is_none(),
             init_strategy,
         );
-        let kv_live_bytes: usize = layers.iter().chain(mtp_head.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
-            Mixer::Attn { kc, vc, .. } => Some(kc.iter().chain(vc.iter()).map(|b| b.len()).sum::<usize>()),
-            _ => None,
-        }).sum::<usize>() + kv_stage.as_ref().map_or(0, |(k, v)| k.len() + v.len());
-        let saved_live_bytes: usize = saved.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>()
-            + seqs.iter().flat_map(|q| q.saved.iter()).map(|(a, b)| a.len() + b.len()).sum::<usize>();
+        let mut kv_tracker = arena::OwnedAllocTracker::default();
+        for l in layers.iter().chain(mtp_head.as_ref().map(|h| &h.layer)) {
+            if let Mixer::Attn { kc, vc, .. } = &l.mixer {
+                for b in kc.iter().chain(vc.iter()) {
+                    kv_tracker.record(b, b.len());
+                }
+            }
+        }
+        if let Some((k, v)) = &kv_stage {
+            kv_tracker.record(k, k.len());
+            kv_tracker.record(v, v.len());
+        }
+        let kv_live_bytes = kv_tracker.bytes();
+        let mut saved_tracker = arena::OwnedAllocTracker::default();
+        for (a, b) in saved.iter().chain(seqs.iter().flat_map(|q| q.saved.iter())) {
+            saved_tracker.record(a, a.len());
+            saved_tracker.record(b, b.len());
+        }
+        let saved_live_bytes = saved_tracker.bytes();
         let pending_saved = if saved.is_empty() {
             recurrent_state_bytes(c, range.clone())?
         } else {
@@ -2068,16 +2083,13 @@ impl<'a> GpuModel<'a> {
             0
         };
         let after = after_pools(&*gpu, m);
-        let used_before_experts = free0.saturating_sub(free1);
-        let dense_live_bytes = used_before_experts
-            .saturating_sub(kv_live_bytes)
-            .saturating_sub(saved_live_bytes)
-            .saturating_sub(pf_live_bytes);
+        let dense_live_bytes = arena.allocated_bytes();
         ledger.set_category(crate::gpu_arena::BudgetCategory::ResidentDense, dense_live_bytes);
         ledger.set_category(crate::gpu_arena::BudgetCategory::KvCache, kv_live_bytes);
         ledger.set_category(crate::gpu_arena::BudgetCategory::SavedState, saved_live_bytes.saturating_add(pending_saved));
         ledger.set_category(crate::gpu_arena::BudgetCategory::PrefillScratch, pf_live_bytes.saturating_add(lazy));
         ledger.set_category(crate::gpu_arena::BudgetCategory::AfterPools, after);
+        ledger.reconcile(free1);
 
         let cache = if let Some(c) = arena_cache {
             Some(c)

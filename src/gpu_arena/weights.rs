@@ -12,6 +12,7 @@
 use crate::backend::{upload_type, Backend, Buf, GpuTensor};
 use crate::weights::Tensor;
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 /// Default chunk size for dense weight arena sub-allocation (64 MiB).
 pub const WEIGHT_CHUNK: usize = 64 << 20;
@@ -44,6 +45,34 @@ pub fn offset_in_chunk(chunk: usize, used: usize, len: usize) -> Option<usize> {
     used.checked_add(len).filter(|&end| end <= chunk).map(|_| used)
 }
 
+/// Tracks unique owned GPU allocations by `Buf::owner_key()` so shared clones
+/// are counted once and non-owning `Buf::view` aliases are excluded.
+#[derive(Default)]
+pub struct OwnedAllocTracker {
+    seen: HashSet<usize>,
+    bytes: usize,
+}
+
+impl OwnedAllocTracker {
+    /// Record an owned allocation's charged byte size. Returns `true` if counted,
+    /// or `false` if `buf` is a non-owning view or shares an already-counted owner.
+    pub fn record(&mut self, buf: &Buf, charged_bytes: usize) -> bool {
+        if buf.is_view() {
+            return false;
+        }
+        if self.seen.insert(buf.owner_key()) {
+            self.bytes = self.bytes.saturating_add(charged_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// The dense weights of one device, carved from [`CHUNK`] chunks.
 /// `STRATA_WEIGHT_ARENA=0` restores one allocation per tensor.
 pub struct WeightArena {
@@ -51,6 +80,8 @@ pub struct WeightArena {
     /// Chunks with the bytes used of each; a tensor takes the first with room. A `Buf::view`
     /// shares the chunk owner, so the chunks may drop with this struct after the load.
     chunks: RefCell<Vec<(Buf, usize)>>,
+    /// Unique owned allocations (packed chunks and standalone uploads), excluding `Buf::view` aliases.
+    owned: RefCell<OwnedAllocTracker>,
 }
 
 impl WeightArena {
@@ -109,7 +140,21 @@ impl WeightArena {
 
     pub(crate) fn new(gpu: &dyn Backend) -> WeightArena {
         let on = Self::enabled_for(gpu.name());
-        WeightArena { on, chunks: RefCell::new(vec![]) }
+        WeightArena {
+            on,
+            chunks: RefCell::new(vec![]),
+            owned: RefCell::new(OwnedAllocTracker::default()),
+        }
+    }
+
+    /// Record a standalone owned dense buffer allocated outside [`WeightArena::upload`].
+    pub(crate) fn record_owned(&self, buf: &Buf, gpu_name: &str) {
+        self.owned.borrow_mut().record(buf, standalone_alloc_bytes(buf.len(), gpu_name));
+    }
+
+    /// Total unique owned dense bytes allocated through this arena (packed chunks + standalone uploads).
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.owned.borrow().bytes()
     }
 
     /// The number of chunks and the bytes of them used, for the load log; None when the arena is off or unused.
@@ -122,7 +167,11 @@ impl WeightArena {
     /// `Backend::upload`, except that a tensor that fits goes in a slice of the current chunk on HIP. A type the
     /// backend converts (F16 to F32) and a tensor of at least half a chunk fall back to `Backend::upload`.
     pub(crate) fn upload(&self, gpu: &dyn Backend, t: &Tensor) -> anyhow::Result<GpuTensor> {
-        if !self.on || !Self::can_pack(t.ty, t.data.len()) { return gpu.upload(t); }
+        if !self.on || !Self::can_pack(t.ty, t.data.len()) {
+            let gt = gpu.upload(t)?;
+            self.record_owned(gt.buf(), gpu.name());
+            return Ok(gt);
+        }
         let len = t.data.len().next_multiple_of(CHUNK_ALIGN);
         let mut chunks = self.chunks.borrow_mut();
         // First fit over every chunk: filling only the last one left 346 of 2240 MB in chunk tails on Qwen4, whose
@@ -130,7 +179,9 @@ impl WeightArena {
         let (i, off) = match chunks.iter().enumerate().find_map(|(i, (b, used))| offset_in_chunk(b.len(), *used, len).map(|o| (i, o))) {
             Some(f) => f,
             None => {
-                chunks.push((gpu.alloc(CHUNK)?, 0));
+                let chunk = gpu.alloc(CHUNK)?;
+                self.owned.borrow_mut().record(&chunk, chunk.len());
+                chunks.push((chunk, 0));
                 (chunks.len() - 1, 0)
             }
         };
@@ -150,4 +201,21 @@ fn a_tensor_fits_in_the_rest_of_a_chunk() {
     assert_eq!(offset_in_chunk(CHUNK, CHUNK - CHUNK_ALIGN, CHUNK_ALIGN), Some(CHUNK - CHUNK_ALIGN));
     assert_eq!(offset_in_chunk(CHUNK, CHUNK - CHUNK_ALIGN, CHUNK_ALIGN + 1), None);
     assert_eq!(offset_in_chunk(CHUNK, CHUNK, 1), None);
+}
+
+#[test]
+fn owned_alloc_tracker_deduplicates_clones_and_excludes_views() {
+    let mut tracker = OwnedAllocTracker::default();
+    let chunk = Buf::new(0x1000, CHUNK, ());
+    let chunk_clone = chunk.clone();
+    let v1 = chunk.view(0, 4096).unwrap();
+    let v2 = v1.view(256, 512).unwrap();
+    let standalone = Buf::new(0x5000_0000, 1024, ());
+
+    assert!(tracker.record(&chunk, chunk.len()));
+    assert!(!tracker.record(&chunk_clone, chunk_clone.len()));
+    assert!(!tracker.record(&v1, v1.len()));
+    assert!(!tracker.record(&v2, v2.len()));
+    assert!(tracker.record(&standalone, standalone_alloc_bytes(standalone.len(), "hip")));
+    assert_eq!(tracker.bytes(), CHUNK + HIP_ALLOC_GRANULARITY);
 }

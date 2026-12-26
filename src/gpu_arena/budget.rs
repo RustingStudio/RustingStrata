@@ -789,4 +789,62 @@ mod tests {
         assert!(summary.contains("evicted=352 MiB"));
         assert!(summary.contains("restored=352 MiB"));
     }
+
+    #[test]
+    fn device_ledger_preserves_owned_categories_under_coarse_driver_reports() {
+        // Simulate an Iris Xe-style UMA device where driver free-memory drops by less than
+        // (kv + scratch) even though resident dense weights actually occupy 300 MiB.
+        let total = 8usize << 30;
+        let free_at_open = 7usize << 30;
+        let mut ledger = DeviceLedger::new(
+            total,
+            free_at_open,
+            512 << 20,
+            true,
+            StorageStrategy::Contiguous,
+        );
+        ledger.set_category(BudgetCategory::ResidentDense, 300 << 20);
+        ledger.set_category(BudgetCategory::KvCache, 112 << 20);
+        ledger.set_category(BudgetCategory::PrefillScratch, 332 << 20);
+        assert_eq!(ledger.allocated_bytes(), 744 << 20);
+
+        // Coarse driver report claims only 200 MiB disappeared (less than kv + scratch).
+        // Owned categories must stay exact; free_now only informs headroom / pressure.
+        let coarse_free_now = free_at_open - (200 << 20);
+        ledger.reconcile(coarse_free_now);
+        assert_eq!(ledger.budget.resident_dense_bytes, 300 << 20);
+        assert_eq!(ledger.budget.kv_cache_bytes, 112 << 20);
+        assert_eq!(ledger.budget.prefill_scratch_bytes, 332 << 20);
+        assert_eq!(ledger.external_pressure_bytes, 0);
+        assert_eq!(ledger.allocated_bytes(), 744 << 20);
+        assert!(ledger.budget.check_invariants());
+
+        // Plan expert budget with the same coarse report: unused headroom must not be
+        // recorded as evicted when ExpertCache commits a smaller resident pool.
+        let (planned, clamped) = ledger.plan_expert_budget(
+            coarse_free_now,
+            0,
+            0,
+            StorageStrategy::Contiguous,
+            None,
+        );
+        assert!(!clamped);
+        assert!(planned > (305 << 20));
+        assert_eq!(ledger.budget.resident_dense_bytes, 300 << 20);
+        assert_eq!(ledger.budget.expert_cache_bytes, 0);
+        ledger.commit_expert_cache(305 << 20, 0, 0, StorageStrategy::Contiguous);
+        assert_eq!(ledger.expert_evicted_bytes, 0);
+        assert_eq!(ledger.expert_restored_bytes, 0);
+        assert_eq!(ledger.budget.expert_cache_bytes, 305 << 20);
+        assert!(ledger.budget.check_invariants());
+
+        // A later drop in driver free memory below expected is charged as external pressure
+        // without altering any owned category.
+        let pressured_free = free_at_open - ledger.allocated_bytes() - (256 << 20);
+        ledger.reconcile(pressured_free);
+        assert_eq!(ledger.external_pressure_bytes, 256 << 20);
+        assert_eq!(ledger.budget.resident_dense_bytes, 300 << 20);
+        assert_eq!(ledger.budget.expert_cache_bytes, 305 << 20);
+        assert!(ledger.budget.check_invariants());
+    }
 }
