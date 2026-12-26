@@ -2694,6 +2694,28 @@ mod tests {
 
 
 
+    #[test]
+    fn prompt_cache_distinguishes_same_shape_adapter_weights() {
+        let path = write_tiny_mtp_gguf("pc_lora", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let fingerprint = |a: f32, b: f32| {
+            let mut m = Model::load(&gg).unwrap();
+            let entry = crate::model::LoraEntry {
+                rank: 1, in_dim: 64, out_dim: 64, n_expert: 1,
+                a: vec![vec![a; 64]], b: vec![vec![b; 64]],
+            };
+            m.loras.push(crate::model::Lora {
+                scale: 1.0, alpha: 1.0, entries: [("blk.0.attn_q.weight".into(), entry)].into(),
+            });
+            let gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 0).unwrap();
+            gm.prompt_cache_fingerprint()
+        };
+        let fp = fingerprint(1.0, 1.0);
+        assert_eq!(fp, fingerprint(1.0, 1.0));
+        assert_ne!(fp, fingerprint(2.0, 1.0));
+        assert_ne!(fp, fingerprint(1.0, 2.0));
+    }
+
     /// K/V format collision: two models with the same row widths but different K/V mode identifiers must have
     /// different fingerprints. A width match alone is not format compatibility.
     #[test]
