@@ -9,6 +9,7 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 
 | GPU | Arch | Backend | Status | Tested by | Notes |
 | --- | --- | --- | --- | --- | --- |
+| NVIDIA RTX 5050 Laptop 8 GB | Blackwell, sm_120 | CUDA | Runs | [algabis](https://github.com/RustingStudio/RustingStrata/issues/638) | Windows 11, driver 610.71, NVRTC 13.5. Tested Qwen3.6-35B-A3B UD-Q4_K_M through 128K on 1.8.9. |
 | NVIDIA RTX 3060 12 GB | Ampere, sm_86 | CUDA | Reference, full test suite passes | maintainer | Int8 tensor-core GEMM. |
 | NVIDIA RTX 3060 12 GB | Ampere, sm_86 | Vulkan | Full test suite passes | maintainer | Prefill is slower than CUDA. |
 | NVIDIA Tesla V100-SXM2 32 GB | Volta, sm_70 | CUDA | Runs, parity measured | TheBrutalX | Needs the CUDA 12.x NVRTC (CUDA 13 dropped sm_70). See [V100-results.md](V100-results.md). |
