@@ -1,10 +1,42 @@
 //! Fast CPU routed-expert path: activations quantized to Q8_K blocks, integer dot products per weight type
 //! (ported from llama.cpp `ggml_vec_dot_*_q8_K_generic`, MIT License, ggml authors). Types without an integer
 //! kernel fall back to f32 dequantization.
+//!
+//! On Intel CPUs with AVX-VNNI and without AVX-512VL, Q4_K / Q5_K / Q6_K decode
+//! and prefill use the kernels in the private `avx_vnni` module. [`int_dot`],
+//! [`int_dot4`], and [`rows_x8`] pick those kernels at run time.
+//! `STRATA_NO_AVXVNNI=1` forces the stock AVX2 path for A/B tests on the same
+//! binary. `calibrate` measures that switch and writes `avx_vnni` to the
+//! calibration file when the CPU can run the kernels.
+
+/// Reports whether this build and CPU can run the AVX-VNNI K-quant kernels.
+///
+/// Args:
+///     None. Reads the compile-time AVX2 feature, CPUID, and `STRATA_SCALAR`.
+///
+/// Returns:
+///     `true` when the binary has AVX2, the CPU reports `avxvnni`, AVX-512VL
+///     is absent, and `STRATA_SCALAR` is unset. Process overrides such as
+///     `STRATA_NO_AVXVNNI` are not included: `calibrate` uses this to decide
+///     whether the on/off pass is meaningful.
+pub fn avx_vnni_supported() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        std::env::var_os("STRATA_SCALAR").is_none()
+            && avx_vnni::cpu_has_avxvnni()
+            && !avx2::has_avx512_vl()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        false
+    }
+}
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod mxfp4;
 mod kprefill;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod avx_vnni;
 
 use crate::model::Model;
 use crate::ops;
@@ -2358,13 +2390,24 @@ mod avx2 {
     #[inline(always)]
     unsafe fn pair16(lo: __m256i, hi: __m256i) -> __m256i { unsafe { _mm256_or_si256(_mm256_and_si256(lo, _mm256_set1_epi32(0xFFFF)), _mm256_slli_epi32(hi, 16)) } }
 
-    /// The 16-group k-quants (Q6_K, Q3_K, Q2_K) times `T` activations for the 8 rows of a tile of `BB` bytes a block
-    /// (`repack_q6k_x8`, `repack_q3k_x8`, `repack_q2k_x8`), as `q4k_x8`: lane r collects row r. A weight is
-    /// d * scale * (code - OFF), less dmin * min where the block holds mins (Q2_K). Per row the integer sums and float
-    /// steps are those of the scalar dot, so the bits are the same. `V`: VNNI `vpdpbusd` (only in a caller with
-    /// AVX-512VL/VNNI), else maddubs.
+    /// Scores 16-group K-quants (Q6_K, Q3_K, Q2_K) for the 8 rows of one tile.
+    ///
+    /// Lane `r` collects row `r`. A weight is `d * scale * (code - OFF)`, less
+    /// `dmin * min` where the block holds mins (Q2_K). Per row the integer sums
+    /// and float steps match the scalar dot, so the bits are the same.
+    ///
+    /// Args:
+    ///     tile: Repacked 8-row tile (`repack_q6k_x8`, `repack_q3k_x8`, or
+    ///         `repack_q2k_x8`), `BB` bytes per block.
+    ///     xq: `T` Q8_K activation streams.
+    ///
+    /// Returns:
+    ///     `T` arrays of 8 f32 row dots.
+    ///
+    /// `V` selects the integer product: `0` AVX2 maddubs, `1` AVX-512VL/VNNI
+    /// EVEX `vpdpbusd`, `2` base AVX-VNNI VEX `vpdpbusd`.
     #[inline(always)]
-    pub fn k16_x8<const T: usize, const V: bool, const OFF: i32, const BB: usize>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+    pub fn k16_x8<const T: usize, const V: u8, const OFF: i32, const BB: usize>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
         unsafe {
             let mut acc = [_mm256_setzero_ps(); T];
             for (i, t) in tile.chunks_exact(BB).enumerate() {
@@ -2378,9 +2421,13 @@ mod avx2 {
                     for u in 0..T {
                         let q = xq[u][i].qs.as_ptr().add(16 * g);
                         let qb = |k: usize| _mm256_set1_epi32((q.add(4 * k) as *const i32).read_unaligned());
-                        if V {
+                        if V == 1 {
                             let mut a = _mm256_dpbusd_epi32(_mm256_setzero_si256(), w[0], qb(0));
                             for k in 1..4 { a = _mm256_dpbusd_epi32(a, w[k], qb(k)); }
+                            isum[u] = _mm256_add_epi32(isum[u], _mm256_mullo_epi32(a, sc[g]));
+                        } else if V == 2 {
+                            let mut a = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w[0], qb(0));
+                            for k in 1..4 { a = _mm256_dpbusd_avx_epi32(a, w[k], qb(k)); }
                             isum[u] = _mm256_add_epi32(isum[u], _mm256_mullo_epi32(a, sc[g]));
                         } else {
                             let a = _mm256_add_epi16(_mm256_maddubs_epi16(w[0], qb(0)), _mm256_maddubs_epi16(w[1], qb(1)));
@@ -2418,12 +2465,21 @@ mod avx2 {
         }
     }
 
-    /// Q4_K times `T` activations for the 8 rows of a `repack_q4k_x8` tile: one 32-byte load serves 8 rows,
-    /// each activation run of 4 bytes is broadcast, and the i32 lane r collects row r (llama.cpp's
-    /// `ggml_gemm_q4_K_8x8_q8_K` idea). Per row the integer sums and float steps are those of the scalar `dot_q4k`,
-    /// so the bits are the same. `V` as in `k16_x8`.
+    /// Scores Q4_K for the 8 rows of one `repack_q4k_x8` tile.
+    ///
+    /// One 32-byte load serves 8 rows, each activation run of 4 bytes is
+    /// broadcast, and i32 lane `r` collects row `r` (llama.cpp's
+    /// `ggml_gemm_q4_K_8x8_q8_K` idea). Per row the integer sums and float
+    /// steps match scalar `dot_q4k`, so the bits are the same.
+    ///
+    /// Args:
+    ///     tile: Repacked 8-row Q4_K tile.
+    ///     xq: `T` Q8_K activation streams.
+    ///
+    /// Returns:
+    ///     `T` arrays of 8 f32 row dots. `V` is the same flag as in [`k16_x8`].
     #[inline(always)]
-    pub fn q4k_x8<const T: usize, const V: bool>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+    pub fn q4k_x8<const T: usize, const V: u8>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
         unsafe {
             let m4 = _mm256_set1_epi8(0xF);
             let mut acc = [_mm256_setzero_ps(); T];
@@ -2440,12 +2496,13 @@ mod avx2 {
                             let q = xq[u][i].qs.as_ptr();
                             let q0 = _mm256_set1_epi32((q.add(64 * j + 4 * k) as *const i32).read_unaligned());
                             let q1 = _mm256_set1_epi32((q.add(64 * j + 32 + 4 * k) as *const i32).read_unaligned());
-                            if V { a0[u] = _mm256_dpbusd_epi32(a0[u], w0, q0); a1[u] = _mm256_dpbusd_epi32(a1[u], w1, q1); }
+                            if V == 1 { a0[u] = _mm256_dpbusd_epi32(a0[u], w0, q0); a1[u] = _mm256_dpbusd_epi32(a1[u], w1, q1); }
+                            else if V == 2 { a0[u] = _mm256_dpbusd_avx_epi32(a0[u], w0, q0); a1[u] = _mm256_dpbusd_avx_epi32(a1[u], w1, q1); }
                             else { a0[u] = _mm256_add_epi16(a0[u], _mm256_maddubs_epi16(w0, q0)); a1[u] = _mm256_add_epi16(a1[u], _mm256_maddubs_epi16(w1, q1)); }
                         }
                     }
                     let (s0, s1) = (lanes(p.add(64 + 16 * j)), lanes(p.add(72 + 16 * j)));
-                    if V {
+                    if V != 0 {
                         for u in 0..T { isum[u] = _mm256_add_epi32(isum[u], _mm256_add_epi32(_mm256_mullo_epi32(a0[u], s0), _mm256_mullo_epi32(a1[u], s1))); }
                     } else {
                         // maddubs leaves i16 pairs: each i32 lane takes the scale in both halves.
@@ -2482,11 +2539,21 @@ mod avx2 {
         }
     }
 
-    /// Q8_0 times `T` activations for the 8 rows of a `repack_q8_0_x8` tile, as `q4k_x8`; the bits of the scalar
-    /// `dot_q8_0` per row. With VNNI the weights go in as w + 128 (unsigned) and 128 times the activation sum comes
-    /// off; maddubs takes |w| and moves w's sign onto the activation instead.
+    /// Scores Q8_0 for the 8 rows of one `repack_q8_0_x8` tile.
+    ///
+    /// Layout matches [`q4k_x8`]. Results match scalar `dot_q8_0` per row.
+    /// With VNNI the weights go in as `w + 128` (unsigned) and `128` times the
+    /// activation sum comes off; maddubs takes `|w|` and moves `w`'s sign onto
+    /// the activation instead.
+    ///
+    /// Args:
+    ///     tile: Repacked 8-row Q8_0 tile.
+    ///     xq: `T` Q8_K activation streams.
+    ///
+    /// Returns:
+    ///     `T` arrays of 8 f32 row dots. `V` is the same flag as in [`k16_x8`].
     #[inline(always)]
-    pub fn q8_0_x8<const T: usize, const V: bool>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+    pub fn q8_0_x8<const T: usize, const V: u8>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
         unsafe {
             let mut acc = [_mm256_setzero_ps(); T];
             for (i, t) in tile.chunks_exact(super::Q8_X8_BLOCK).enumerate() {
@@ -2495,9 +2562,12 @@ mod avx2 {
                 for k in 0..8 {
                     let w = _mm256_loadu_si256(p.add(32 + 32 * k) as *const __m256i);
                     let qb = |u: usize| _mm256_set1_epi32((xq[u][j].qs.as_ptr().add(o + 4 * k) as *const i32).read_unaligned());
-                    if V {
+                    if V == 1 {
                         let uw = _mm256_xor_si256(w, _mm256_set1_epi8(-128));
                         for u in 0..T { s[u] = _mm256_dpbusd_epi32(s[u], uw, qb(u)); }
+                    } else if V == 2 {
+                        let uw = _mm256_xor_si256(w, _mm256_set1_epi8(-128));
+                        for u in 0..T { s[u] = _mm256_dpbusd_avx_epi32(s[u], uw, qb(u)); }
                     } else {
                         let aw = _mm256_sign_epi8(w, w);
                         for u in 0..T { s[u] = _mm256_add_epi32(s[u], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(qb(u), w)), _mm256_set1_epi16(1))); }
@@ -2506,7 +2576,7 @@ mod avx2 {
                 let d = _mm256_loadu_ps(p as *const f32);
                 for u in 0..T {
                     let y = &xq[u][j];
-                    let s = if V { _mm256_sub_epi32(s[u], _mm256_set1_epi32(128 * (y.bs[o / 16] as i32 + y.bs[o / 16 + 1] as i32))) } else { s[u] };
+                    let s = if V != 0 { _mm256_sub_epi32(s[u], _mm256_set1_epi32(128 * (y.bs[o / 16] as i32 + y.bs[o / 16 + 1] as i32))) } else { s[u] };
                     acc[u] = _mm256_add_ps(acc[u], _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(y.d)), _mm256_cvtepi32_ps(s)));
                 }
             }
@@ -2514,9 +2584,22 @@ mod avx2 {
         }
     }
 
-    /// `super::rows_x8` for Q4_K, Q6_K, Q3_K, Q2_K and Q8_0 (false for another type); `V` as in `k16_x8`.
+    /// Scores 8-row prefill tiles for Q4_K, Q6_K, Q3_K, Q2_K, and Q8_0.
+    ///
+    /// Args:
+    ///     ty: Weight type. Other types return `false`.
+    ///     w: Packed rows, `rb` bytes each; row count must be a multiple of 8.
+    ///     rb: Bytes per weight row.
+    ///     xq: One Q8_K stream per activation/token.
+    ///     sc: Tensor scale applied to every output.
+    ///     o: Destination laid out as `o[r * n + t]` with `n = xq.len()`.
+    ///
+    /// Returns:
+    ///     `true` when `ty` has an 8-row kernel and the tile was scored;
+    ///     `false` otherwise. `V` is the same flag as in [`k16_x8`]:
+    ///     `0` AVX2 maddubs, `1` AVX-512VL/VNNI, `2` base AVX-VNNI.
     #[inline(always)]
-    pub fn rows_x8<const V: bool>(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
+    pub fn rows_x8<const V: u8>(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
         let mut tile = Vec::new();
         rows_x8_with_tile::<V, false>(ty, w, rb, xq, sc, o, &mut tile)
     }
@@ -2525,7 +2608,7 @@ mod avx2 {
     /// When `TAILS` is true (opt-in `STRATA_KPREFILL=1`), 2- and 3-token remainders run in one pass
     /// over `tile`; when false, preserves the original `T = 1` tail loop.
     #[inline(always)]
-    pub(super) fn rows_x8_with_tile<const V: bool, const TAILS: bool>(
+    pub(super) fn rows_x8_with_tile<const V: u8, const TAILS: bool>(
         ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
     ) -> bool {
         macro_rules! go { ($repack:path, $bb:expr, $tb:expr, $kern:ident $(, $g:expr)*) => {{
@@ -2914,9 +2997,38 @@ mod avx2 {
             unsafe fn k<const TAILS: bool>(
                 ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
             ) -> bool {
-                super::rows_x8_with_tile::<true, TAILS>(ty, w, rb, xq, sc, o, tile)
+                super::rows_x8_with_tile::<1, TAILS>(ty, w, rb, xq, sc, o, tile)
             }
             unsafe { k::<TAILS>(ty, w, rb, xq, sc, o, tile) }
+        }
+    }
+
+    /// 8-row prefill tiles compiled with base AVX-VNNI (VEX `vpdpbusd`).
+    ///
+    /// Selected by [`super::rows_x8`] when the CPU has AVX-VNNI and lacks
+    /// AVX-512VL. Uses `V = 2` so the tile kernels emit `_mm256_dpbusd_avx_epi32`.
+    pub mod vnni_x8 {
+        use super::*;
+
+        /// Scores 8-row prefill tiles with VEX `vpdpbusd`.
+        ///
+        /// Args:
+        ///     ty: Q4_K, Q6_K, Q3_K, Q2_K, or Q8_0.
+        ///     w: Packed rows, `rb` bytes each.
+        ///     rb: Bytes per weight row.
+        ///     xq: One Q8_K stream per activation.
+        ///     sc: Tensor scale.
+        ///     o: Destination `o[r * n + t]`.
+        ///
+        /// Returns:
+        ///     `true` when `ty` has an 8-row kernel; `false` otherwise.
+        ///
+        /// Safety:
+        ///     The caller must have checked `avxvnni` (`has_avx_vnni`).
+        pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
+            #[target_feature(enable = "avx2,fma,avxvnni")]
+            unsafe fn k(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool { super::rows_x8::<2>(ty, w, rb, xq, sc, o) }
+            unsafe { k(ty, w, rb, xq, sc, o) }
         }
     }
 
@@ -4290,6 +4402,21 @@ fn prefer_shared_int() -> bool {
         || (!cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()))
 }
 
+/// Selects the single-row integer kernel for `ty`.
+///
+/// Dispatch order: shared integer path, optional AVX-512 (`STRATA_AVX512`),
+/// TQ kernels, AVX-512 grid kernels, then AVX-VNNI K-quants, then AVX2.
+/// AVX-VNNI is offered only when `avx_vnni::has_avx_vnni` is true, AVX-512VL
+/// is absent, and `STRATA_NO_AVXVNNI` is not `1`. Q4_K and Q6_K VNNI keep the AVX2 bits.
+/// Default Q5_K Pack matches the integer block sum and may differ from AVX2
+/// only by f32 rounding order.
+///
+/// Args:
+///     ty: Weight type of the expert tensor.
+///
+/// Returns:
+///     `Some(kernel)` when `ty` has an integer Q8_K dot; `None` otherwise.
+///     The caller then falls back to f32 dequantization.
 pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
@@ -4364,6 +4491,14 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
+        // AVX-VNNI K-quants, only without AVX-512VL. `select_dot` returns a
+        // variant-specialized entry so the per-row call does not re-read the
+        // process OnceLock. AVX-512VL machines keep the existing AVX2 / VL path.
+        if !avx2::has_avx512_vl() && avx_vnni::has_avx_vnni() {
+            if let Some(dot) = avx_vnni::select_dot(ty) {
+                return Some(dot);
+            }
+        }
         return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
     }
     // A build without AVX2 gets here with STRATA_SCALAR: the SSSE3 kernels have the bits of the scalar ones below.
@@ -4386,8 +4521,18 @@ fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
     shared_int_by_default(ty).then(|| affine_kernel::<4, SIMD>(ty)).flatten()
 }
 
-/// Four dots of one row at once, with the bits of `int_dot`'s kernel: the row is read and decoded once, and the
-/// four sums do not wait for each other. None where no such kernel exists; the caller then uses `int_dot`.
+/// Selects the 4-activation integer kernel for `ty`.
+///
+/// The row is read and decoded once; the four sums do not wait for each other.
+/// On AVX-VNNI CPUs without AVX-512VL, Q4_K / Q5_K / Q6_K use
+/// `avx_vnni::select_dot4`. `None` means the caller should fall back to
+/// four [`int_dot`] calls.
+///
+/// Args:
+///     ty: Weight type of the expert tensor.
+///
+/// Returns:
+///     `Some(kernel)` when a 4-activation kernel exists; `None` otherwise.
 pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
@@ -4432,6 +4577,13 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
             match ty {
                 GgmlType::IQ2XXS => return Some(avx2::z::dot4_iq2xxs), GgmlType::IQ2XS => return Some(avx2::z::dot4_iq2xs), GgmlType::IQ2S => return Some(avx2::z::dot4_iq2s),
                 GgmlType::IQ3XXS => return Some(avx2::z::dot4_iq3xxs), GgmlType::IQ3S => return Some(avx2::z::dot4_iq3s), _ => {}
+            }
+        }
+        // AVX-VNNI without AVX-512VL (Core 12th–14th gen, Core Ultra, Arrow Lake):
+        // VEX `vpdpbusd` + `vpdpwssd`. AVX-512VL machines keep the EVEX path.
+        if !vl && avx_vnni::has_avx_vnni() {
+            if let Some(dot4) = avx_vnni::select_dot4(ty) {
+                return Some(dot4);
             }
         }
         macro_rules! k { ($f:ident) => { Some(if vl { avx2::vl::$f } else { avx2::$f }) } }
@@ -4530,16 +4682,40 @@ pub const Q2_X8_BLOCK: usize = 2368;
 /// Bytes of one Q8_0 block (32 columns) of 8 rows: d[8] as f32 (32), the values as 8 runs of 4 bytes of the 8 rows.
 pub const Q8_X8_BLOCK: usize = 288;
 
-/// Q4_K, Q6_K, Q3_K, Q2_K or Q8_0 (`ty`) rows of `w` (`rb` bytes each, a multiple of 8 rows) times every activation
-/// of `xq`, scaled by `sc`: `o[r * n + t]`, n = `xq.len()`. Each 8 rows are repacked into an L1/L2-sized tile and then
-/// read once for all the activations, so the repack costs no resident memory. The bits of the scalar dot per (row,
-/// activation), which are also those of `int_dot` and `int_dot4`. VNNI `vpdpbusd` where the CPU has AVX-512VL/VNNI,
-/// also in a binary built for x86-64-v3. False when the binary has no AVX2 kernel, `ty` is another type, or
-/// STRATA_Q4K_X8=0 (off for all types): then the caller takes its usual path.
+/// Scores 8-row prefill tiles of `w` against every activation in `xq`.
+///
+/// Each group of 8 rows is repacked into an L1/L2-sized tile and then read
+/// once for all activations. Results match the scalar dot per `(row, activation)`,
+/// which are also the bits of [`int_dot`] and [`int_dot4`] for these types.
+///
+/// Dispatch:
+///
+/// * AVX-512VL/VNNI: `avx2::vl::rows_x8` (EVEX `vpdpbusd`)
+/// * AVX-VNNI without AVX-512VL: `avx2::vnni_x8::rows_x8` (VEX `vpdpbusd`)
+/// * otherwise: AVX2 maddubs (`V = 0`)
+///
+/// Args:
+///     ty: Q4_K, Q6_K, Q3_K, Q2_K, or Q8_0.
+///     w: Packed rows, `rb` bytes each; row count must be a multiple of 8.
+///     rb: Bytes per weight row.
+///     xq: One Q8_K stream per activation/token.
+///     sc: Tensor scale.
+///     o: Destination `o[r * n + t]` with `n = xq.len()`.
+///
+/// Returns:
+///     `true` when the tiles were scored. `false` when the binary has no AVX2
+///     kernel, `ty` is another type, `STRATA_SCALAR` is set, `STRATA_AVX512` is
+///     set, or `STRATA_Q4K_X8=0`; the caller then takes its usual path.
 pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[impl AsRef<[Q8K]>], sc: f32, o: &mut [f32]) -> bool {
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
-        return if avx2::has_avx512_vl() { avx2::vl::rows_x8(ty, w, rb, xq, sc, o) } else { avx2::rows_x8::<false>(ty, w, rb, xq, sc, o) };
+        return if avx2::has_avx512_vl() {
+            avx2::vl::rows_x8(ty, w, rb, xq, sc, o)
+        } else if avx_vnni::has_avx_vnni() {
+            avx2::vnni_x8::rows_x8(ty, w, rb, xq, sc, o)
+        } else {
+            avx2::rows_x8::<0>(ty, w, rb, xq, sc, o)
+        };
     }
     let _ = (ty, w, rb, xq, sc, o);
     false
@@ -4562,8 +4738,19 @@ fn ptq1r_tiles(ty: GgmlType) -> bool {
     cfg!(target_feature = "avx2") && ty == GgmlType::PTQ1R && std::env::var_os("STRATA_SCALAR").is_none() && !prefer_shared_int()
 }
 
-/// True when `dot` returned by `int_dot` is the exact `avx2` kernel `target`, so fast-path dispatch respects
-/// `STRATA_SCALAR`, `STRATA_CPU_SHARED_INT`, and `STRATA_AVX512`.
+/// Reports whether `int_dot` selected the exact AVX2 kernel `target`.
+///
+/// Fast-path dispatch (IQ4_XS packed dots, AVX2 Q4_K 2-row down) must use this
+/// check so `STRATA_SCALAR`, `STRATA_CPU_SHARED_INT`, `STRATA_AVX512`, and
+/// AVX-VNNI all keep their own kernels. An AVX-VNNI `int_dot` pointer is not
+/// equal to `avx2::dot_q4k`, so decode then takes the VNNI span path.
+///
+/// Args:
+///     dot: Kernel pointer returned by [`int_dot`].
+///     target: AVX2 kernel to compare against.
+///
+/// Returns:
+///     `true` when the two function pointers are the same address.
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
 fn uses_avx2_dot(dot: fn(&[u8], &[Q8K]) -> f32, target: fn(&[u8], &[Q8K]) -> f32) -> bool {
@@ -4885,6 +5072,11 @@ pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> V
 }
 
 /// Buffers owned by one decode worker and reused across MoE layers.
+///
+/// [`DecodeExpertScratch::run`] is the single-token fused expert path. On
+/// AVX-VNNI it scores each 64-row gate/up chunk and 128-row down chunk with
+/// `avx_vnni::select_span_dot` so the whole chunk stays inside one
+/// `#[target_feature]` frame.
 pub struct DecodeExpertScratch {
     gate_up: Vec<f32>,
     output: Vec<f32>,
@@ -4908,6 +5100,20 @@ impl DecodeExpertScratch {
         }
     }
 
+    /// Runs the fused single-token expert path for layer `il`.
+    ///
+    /// Args:
+    ///     m: Loaded model.
+    ///     il: Layer index.
+    ///     h: Hidden state of the current token.
+    ///     sel: Routed `(expert, weight)` pairs.
+    ///
+    /// Returns:
+    ///     Combined expert output, bit-identical to [`experts_fused`].
+    ///
+    /// When `int_dot` selected an AVX-VNNI kernel, gate/up and down chunks use
+    /// the matching span kernel. `STRATA_NO_AVXVNNI=1` keeps the per-row AVX2
+    /// loop because `avx_vnni::select_span_dot` then returns `None`.
     pub fn run(&mut self, m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> &[f32] {
         use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
         let c = &m.cfg;
@@ -4921,7 +5127,7 @@ impl DecodeExpertScratch {
         self.input.clear();
         self.input.extend(h.chunks(256).map(quantize_q8k_block));
         let xq = &self.input;
-        let (gu_rows, down_rows) = (128usize, 128usize);
+        let (gu_rows, down_rows) = (64usize, 128usize);
         let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
         let blocks = ff.div_ceil(256);
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
@@ -4944,6 +5150,12 @@ impl DecodeExpertScratch {
         } else { None };
         #[cfg(target_feature = "avx2")]
         let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
+        // Span kernels are offered only when `int_dot` already returned a VNNI
+        // entry point, so a forced AVX2 decode keeps the per-row loop.
+        #[cfg(target_feature = "avx2")]
+        let vnni_gu_span = avx_vnni::select_span_dot(gate.ty, dg);
+        #[cfg(target_feature = "avx2")]
+        let vnni_dn_span = avx_vnni::select_span_dot(down.ty, dd);
         on_pool(|| {
             let (ap, op, aq) = (ap, op, aq);
             loop {
@@ -4974,6 +5186,14 @@ impl DecodeExpertScratch {
                             let off = (rr + k2) * rbg;
                             unsafe { *ap.0.add(2 * j * ff + r + k2) = avx2::dot_iq4xs_packed(&t.data[off..off + rbg], xqp) * t.scale; }
                         }
+                        r += lim;
+                    }
+                } else if let Some(span) = vnni_gu_span {
+                    let mut r = r_start;
+                    while r < r_end {
+                        let (t, rr, lim) = if r < ff { (&ge, r, r_end.min(ff) - r) } else { (&ue, r - ff, r_end - r) };
+                        let dst = unsafe { std::slice::from_raw_parts_mut(ap.0.add(2 * j * ff + r), lim) };
+                        span(&t.data[rr * rbg..(rr + lim) * rbg], rbg, xq, t.scale, dst);
                         r += lim;
                     }
                 } else {
@@ -5024,6 +5244,10 @@ impl DecodeExpertScratch {
                     if r < r_end {
                         unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; }
                     }
+                } else if let Some(span) = vnni_dn_span {
+                    let lim = r_end - r_start;
+                    let dst = unsafe { std::slice::from_raw_parts_mut(op.0.add(j * ne + r_start), lim) };
+                    span(&de.data[r_start * rbd..r_end * rbd], rbd, x, de.scale, dst);
                 } else {
                     for r in r_start..r_end { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
                 }
@@ -5145,6 +5369,10 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
 /// Reusable scratch buffers for multi-token verify (`nt > 1`) CPU expert execution in `CpuWorker`.
 /// Shares the exact fused compute core with `expert_rows_fused` while reusing heap buffers across
 /// layers and fusing the final weighted scatter into `ys` (bit-identical to `experts_multi`).
+///
+/// When a group has one token (`gl == 1`) and `int_dot` selected AVX-VNNI,
+/// [`MultiExpertScratch::run_fused_pairs`] scores the row chunk with the VNNI
+/// span kernel. Groups with `gl > 1` keep `int_dot4` / `int_dot8`.
 pub struct MultiExpertScratch {
     pairs: Vec<(usize, usize, f32)>,
     order: Vec<usize>,
@@ -5177,8 +5405,20 @@ impl MultiExpertScratch {
         }
     }
 
-    /// Execute the grouped fused gate/up -> SwiGLU+Q8K -> down pass for `pairs` into `self.gate_up`,
-    /// `self.down_out`, and `self.loc[..pairs.len()]`. Shared by `expert_rows_fused` and `Self::run`.
+    /// Executes the grouped fused gate/up → SwiGLU+Q8K → down pass.
+    ///
+    /// Args:
+    ///     m: Loaded model.
+    ///     il: Layer index.
+    ///     hs: Hidden states, one per token.
+    ///     pairs: `(token, expert, weight)` routed pairs.
+    ///
+    /// Returns:
+    ///     Writes `self.gate_up`, `self.down_out`, and `self.loc[..pairs.len()]`.
+    ///     Shared by [`expert_rows_fused`] and [`MultiExpertScratch::run`].
+    ///
+    /// AVX-VNNI spans apply only when the expert group has `gl == 1`. Multi-token
+    /// groups keep the 4-/8-activation kernels so each weight row is decoded once.
     fn run_fused_pairs(&mut self, m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) {
         use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
         let c = &m.cfg;
@@ -5259,8 +5499,14 @@ impl MultiExpertScratch {
         }
         #[cfg(target_feature = "avx2")]
         let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
+        // `gl == 1` groups reuse the decode span kernels. Wider groups stay on
+        // `int_dot4` / `int_dot8` so one weight decode serves several tokens.
+        #[cfg(target_feature = "avx2")]
+        let vnni_gu_span = avx_vnni::select_span_dot(gate.ty, dg);
+        #[cfg(target_feature = "avx2")]
+        let vnni_dn_span = avx_vnni::select_span_dot(down.ty, dd);
 
-        let ch_gu: usize = if hs.len() <= 4 { 128 } else { 32 };
+        let ch_gu: usize = if hs.len() <= 4 { 64 } else { 32 };
         let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
         let (ga, da) = ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn));
         let act_blocks = ff.div_ceil(256);
@@ -5352,6 +5598,16 @@ impl MultiExpertScratch {
                                 for j in 0..4 { *o.add(j) = v[j] * t.scale; }
                             }
                         }
+                    }
+                } else if gl == 1 && vnni_gu_span.is_some() {
+                    let span = vnni_gu_span.unwrap();
+                    let x0 = &xq[gtoks[0]][..];
+                    let mut r = r_start;
+                    while r < r_end {
+                        let (t, rr, lim) = if r < ff { (&ge, r, r_end.min(ff) - r) } else { (&ue, r - ff, r_end - r) };
+                        let dst = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r), lim) };
+                        span(&t.data[rr * rbg..(rr + lim) * rbg], rbg, x0, t.scale, dst);
+                        r += lim;
                     }
                 } else {
                     for r in r_start..r_end {
@@ -5447,6 +5703,12 @@ impl MultiExpertScratch {
                             }
                         }
                     }
+                } else if gl == 1 && vnni_dn_span.is_some() {
+                    let span = vnni_dn_span.unwrap();
+                    let x0 = &act[..act_blocks];
+                    let lim = r_end - r_start;
+                    let dst = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r_start), lim) };
+                    span(&de.data[r_start * rbd..r_end * rbd], rbd, x0, de.scale, dst);
                 } else {
                     for r in r_start..r_end {
                         let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
@@ -5462,8 +5724,17 @@ impl MultiExpertScratch {
         });
     }
 
-    /// Run fused multi-token verify for layer `il`, returning flat `[hs.len() * n_embd]` weighted sums.
-    /// Returns `None` when the fused path does not apply (caller falls back to `experts_multi`).
+    /// Runs fused multi-token verify for layer `il`.
+    ///
+    /// Args:
+    ///     m: Loaded model.
+    ///     il: Layer index.
+    ///     hs: Hidden states, one per token.
+    ///     sels: Routed experts per token.
+    ///
+    /// Returns:
+    ///     Flat `[hs.len() * n_embd]` weighted sums, or `None` when the fused
+    ///     path does not apply (the caller falls back to [`experts_multi`]).
     pub fn run(&mut self, m: &Model, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, f32)>]) -> Option<&[f32]> {
         let ne = m.cfg.n_embd;
         if hs.is_empty() || !fused_experts_supported(m, il) || !m.loras.is_empty()
@@ -5752,9 +6023,12 @@ mod tests {
         }
     }
 
-    /// The 8-row prefill tiles give the bits of the scalar dot per (row, activation), with maddubs and (where the CPU
-    /// has it) with VNNI, for 6 activations (one group of 4 and two single ones) and 16 rows, and so the bits of
-    /// `int_dot` and `int_dot4`: a chunked prefill gives the bits of token-by-token decode.
+    /// Checks that 8-row prefill tiles match the scalar, `int_dot`, and `int_dot4` bits.
+    ///
+    /// Runs AVX2 maddubs, AVX-512VL VNNI when present, and base AVX-VNNI
+    /// (`avx2::vnni_x8`) when `has_avx_vnni` is true. Covers 6 activations
+    /// (one group of 4 and two singles) and 16 rows, so a chunked prefill
+    /// matches token-by-token decode.
     #[test]
     fn x8_tiles_match_dots() {
         let (cols, rows, n) = (2304usize, 16usize, 6usize);
@@ -5777,12 +6051,17 @@ mod tests {
             #[cfg(target_feature = "avx2")]
             {
                 let mut o = vec![0f32; rows * n];
-                assert!(avx2::rows_x8::<false>(ty, &w, rb, &xq, 0.5, &mut o));
+                assert!(avx2::rows_x8::<0>(ty, &w, rb, &xq, 0.5, &mut o));
                 runs.push(("maddubs", o));
                 if avx2::has_avx512_vl() {
                     let mut o = vec![0f32; rows * n];
                     assert!(avx2::vl::rows_x8(ty, &w, rb, &xq, 0.5, &mut o));
                     runs.push(("vnni", o));
+                }
+                if avx_vnni::has_avx_vnni() {
+                    let mut o = vec![0f32; rows * n];
+                    assert!(avx2::vnni_x8::rows_x8(ty, &w, rb, &xq, 0.5, &mut o));
+                    runs.push(("avxvnni", o));
                 }
             }
             for (k, o) in &runs {
@@ -6584,6 +6863,88 @@ mod tests {
         assert!(!uses_avx2_dot(dot_q4k, avx2::dot_q4k));
         assert!(!uses_avx2_dot(affine_dot1::<true>(GgmlType::IQ4XS).unwrap(), avx2::dot_iq4xs));
         assert!(!uses_avx2_dot(affine_dot1::<true>(GgmlType::Q4K).unwrap(), avx2::dot_q4k));
+        if avx_vnni::has_avx_vnni() && !avx2::has_avx512_vl() {
+            assert!(!uses_avx2_dot(int_dot(GgmlType::Q4K).unwrap(), avx2::dot_q4k));
+            assert!(!uses_avx2_dot(int_dot(GgmlType::Q5K).unwrap(), avx2::dot_q5k));
+            assert!(!uses_avx2_dot(int_dot(GgmlType::Q6K).unwrap(), avx2::dot_q6k));
+        } else if avx2::has_avx512_vl() {
+            assert!(uses_avx2_dot(int_dot(GgmlType::Q4K).unwrap(), avx2::dot_q4k));
+            assert!(uses_avx2_dot(int_dot(GgmlType::Q5K).unwrap(), avx2::dot_q5k));
+            assert!(uses_avx2_dot(int_dot(GgmlType::Q6K).unwrap(), avx2::dot_q6k));
+        }
+    }
+
+    /// Checks AVX-VNNI dispatch, span gating, and K-quant agreement with AVX2.
+    ///
+    /// When `has_avx_vnni` is true and AVX-512VL is absent, `int_dot` /
+    /// `int_dot4` must return the VNNI kernels and `select_span_dot` must
+    /// accept those pointers. An AVX2 `int_dot` pointer must not open the span
+    /// path. Q4_K and Q6_K stay bit-exact with AVX2. Q5_K Pack may differ only
+    /// by f32 rounding; Q5_K Dpwssd stays bit-exact.
+    ///
+    /// When VNNI is off (`STRATA_NO_AVXVNNI=1`, a CPU without `avxvnni`, or a
+    /// CPU with AVX-512VL), `int_dot` stays on the AVX2 kernels and the span
+    /// selector returns `None`.
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn avx_vnni_dispatch_and_kquant_agreement() {
+        let q4 = int_dot(GgmlType::Q4K).unwrap();
+        let q5 = int_dot(GgmlType::Q5K).unwrap();
+        let q6 = int_dot(GgmlType::Q6K).unwrap();
+        if avx_vnni::has_avx_vnni() && !avx2::has_avx512_vl() {
+            assert!(std::ptr::fn_addr_eq(q4, avx_vnni::select_dot(GgmlType::Q4K).unwrap()));
+            assert!(std::ptr::fn_addr_eq(q5, avx_vnni::select_dot(GgmlType::Q5K).unwrap()));
+            assert!(std::ptr::fn_addr_eq(q6, avx_vnni::select_dot(GgmlType::Q6K).unwrap()));
+            assert!(int_dot4(GgmlType::Q4K).is_some_and(|f| std::ptr::fn_addr_eq(f, avx_vnni::select_dot4(GgmlType::Q4K).unwrap())));
+            assert!(avx_vnni::select_span_dot(GgmlType::Q4K, q4).is_some());
+            assert!(avx_vnni::select_span_dot(GgmlType::Q5K, q5).is_some());
+            assert!(avx_vnni::select_span_dot(GgmlType::Q6K, q6).is_some());
+            assert!(avx_vnni::select_span_dot(GgmlType::Q4K, avx2::dot_q4k).is_none());
+            assert!(avx_vnni::select_dot(GgmlType::Q8_0).is_none());
+            assert!(uses_avx2_dot(int_dot(GgmlType::Q8_0).unwrap(), avx2::dot_q8_0));
+        } else {
+            assert!(uses_avx2_dot(q4, avx2::dot_q4k));
+            assert!(uses_avx2_dot(q5, avx2::dot_q5k));
+            assert!(uses_avx2_dot(q6, avx2::dot_q6k));
+            assert!(avx_vnni::select_span_dot(GgmlType::Q4K, q4).is_none());
+        }
+
+        let cols = 1024usize;
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
+        let xq = quantize_q8k(&x);
+        let close = |a: f32, b: f32| {
+            let abs = (a - b).abs();
+            abs <= 1e-5 || abs <= 1e-4 * b.abs().max(a.abs())
+        };
+        for (ty, avx2_dot) in [
+            (GgmlType::Q4K, avx2::dot_q4k as fn(&[u8], &[Q8K]) -> f32),
+            (GgmlType::Q5K, avx2::dot_q5k),
+            (GgmlType::Q6K, avx2::dot_q6k),
+        ] {
+            let rb = ty.row_bytes(cols as u64);
+            let mut row: Vec<u8> = (0..rb).map(|i| (i * 37 % 251) as u8).collect();
+            for (i, b) in row.chunks_exact_mut(ty.block_bytes()).enumerate() {
+                match ty {
+                    GgmlType::Q4K | GgmlType::Q5K => {
+                        b[0..2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
+                        b[2..4].copy_from_slice(&f16::from_f32(0.004 + (i as f32) * 0.0001).to_le_bytes());
+                    }
+                    GgmlType::Q6K => b[208..210].copy_from_slice(&f16::from_f32(0.01).to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            let got = int_dot(ty).unwrap()(&row, &xq);
+            let want = avx2_dot(&row, &xq);
+            let pack_q5 = ty == GgmlType::Q5K
+                && avx_vnni::has_avx_vnni()
+                && !avx2::has_avx512_vl()
+                && std::env::var("STRATA_AVXVNNI_VARIANT").as_deref() != Ok("dpwssd");
+            if pack_q5 {
+                assert!(close(got, want), "Q5_K int_dot {got} vs AVX2 {want}");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "{ty:?} int_dot vs AVX2");
+            }
+        }
     }
 
     /// Build a synthetic 1-layer quantized `qwen3moe` GGUF (`n_embd=256, n_ff_exp=256, n_expert=4`)

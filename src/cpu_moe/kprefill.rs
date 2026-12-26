@@ -120,7 +120,7 @@ impl KPrefill {
         if avx2::has_avx512_vl() {
             avx2::vl::rows_x8_with_tile::<true>(ty, w, rb, xq, sc, o, tile)
         } else {
-            avx2::rows_x8_with_tile::<false, true>(ty, w, rb, xq, sc, o, tile)
+            avx2::rows_x8_with_tile::<0, true>(ty, w, rb, xq, sc, o, tile)
         }
     }
 
@@ -332,11 +332,11 @@ mod tests {
         let rb = GgmlType::Q4K.row_bytes(cols as u64);
         let mut tile = Vec::new();
         let mut out = vec![0.0f32; 8 * n];
-        assert!(avx2::rows_x8_with_tile::<false, true>(GgmlType::Q4K, &data[..8 * rb], rb, &inputs, 1.0, &mut out, &mut tile));
+        assert!(avx2::rows_x8_with_tile::<0, true>(GgmlType::Q4K, &data[..8 * rb], rb, &inputs, 1.0, &mut out, &mut tile));
         let ptr_first = tile.as_ptr();
         let cap_first = tile.capacity();
         assert!(cap_first > 0);
-        assert!(avx2::rows_x8_with_tile::<false, true>(GgmlType::Q4K, &data[8 * rb..], rb, &inputs, 1.0, &mut out, &mut tile));
+        assert!(avx2::rows_x8_with_tile::<0, true>(GgmlType::Q4K, &data[8 * rb..], rb, &inputs, 1.0, &mut out, &mut tile));
         assert_eq!(tile.as_ptr(), ptr_first);
         assert_eq!(tile.capacity(), cap_first);
     }

@@ -56,6 +56,8 @@ A prompt shorter than `short` prefills one token at a time. Context length and K
 
 The CPU thread count is not part of the search. After it, with the winner's chunk, MTP count and short threshold held, each candidate (half the physical cores up to all of them; 6 cores: `3,4,5,6`; none below 3 cores) is measured once on the same workloads, all cores included. The file gets `threads` only when a candidate beats all cores by 2 % (`MIN_GAIN`), so a thread count never rides on a chunk or MTP win. Main engine only; skipped when the runs pass `--threads`. It adds one sample per candidate to the run.
 
+AVX-VNNI is not part of the joint search either. After the thread pass, on a CPU that has AVX-VNNI and no AVX-512VL, calibrate measures the winner twice: VNNI on (`avx_vnni=1`) and the stock AVX2 path (`avx_vnni=0`, `STRATA_NO_AVXVNNI=1`). The file gets `avx_vnni`. VNNI stays on unless AVX2 beats it by 2 %. Later runs read that field and set `STRATA_NO_AVXVNNI=1` when the file says `0`. An explicit `STRATA_NO_AVXVNNI` wins over the file. The pass is skipped when that variable is already set, and on CPUs that cannot run the kernels.
+
 Each candidate is scored against the baseline, a run without a calibration file:
 
 ```
@@ -100,12 +102,12 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 |---|---|
 | `schema` | 2 |
 | `arch` | Architecture of the model. |
-| `chunk`, `mtp`, `short`, `threads` | The values later runs read (`threads` only when the thread pass found a gain). A DeepSeek file has none. |
+| `chunk`, `mtp`, `short`, `threads`, `avx_vnni` | The values later runs read (`threads` only when the thread pass found a gain; `avx_vnni` only when the VNNI pass ran). A DeepSeek file has none. |
 | `ctx` | Context of the measurement. Later runs do not apply it. |
 | `gpu`, `bytes` | GPU and model file size of the measurement. |
 | `aux` | Draft file of the measurement. |
 | `measured` | `prefill_tok_s` and `decode_tok_s` of the winner. |
-| `best` | The winner's `chunk`, `mtp` and `short`, and `threads` when the thread pass found a gain. |
+| `best` | The winner's `chunk`, `mtp` and `short`, and `threads` / `avx_vnni` when those passes ran. |
 | `search` | `samples_used`, `score`, `stop_reason`, `elapsed_ms`, `seed`. |
 | `workloads` | `pp`, `tg` and `task` of each workload. |
 | `spec` | Per task: `spec_type`, `draft_max`, `ngram_n`, `acceptance_pct`. |
@@ -116,7 +118,7 @@ The file has no `kv`, `threads` or `split` key.
 
 - Run calibrate again after you change the GPU, the driver, the quant, the KV format or the draft file.
 - A file measured on another GPU, or on a same-name model file of another size, is ignored with a warning.
-- A flag wins over the file: `--chunk`, `--mtp`, `--short`, `--threads`.
+- A flag wins over the file: `--chunk`, `--mtp`, `--short`, `--threads`. `STRATA_NO_AVXVNNI` wins over `avx_vnni`.
 - To go back to the defaults, delete the file.
 
 ## Environment variables
