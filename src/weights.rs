@@ -645,14 +645,99 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
     }
 }
 
+/// Bounded flat-slab 2-way set-associative cache for `DirectRows` (hot PLE rows on `--ple-rows disk`).
+/// Zero per-lookup heap allocation and strictly capped RAM (`STRATA_PLE_CACHE_MB`, default 32 MiB; `0` disables).
+struct DirectRowCache {
+    sets: usize,
+    row: usize,
+    /// Two ways per set: `tags[2*set + way]` holds the cached row index (`usize::MAX` = empty).
+    tags: Vec<usize>,
+    /// Flat row data slab: `data[(2*set + way) * row .. +row]`.
+    data: Vec<u8>,
+    /// 1-bit replacement selector per set (flipped on miss, pointed away from hit).
+    victim: Vec<u8>,
+}
+
+impl DirectRowCache {
+    fn new(row: usize, budget_bytes: usize) -> Option<Self> {
+        if row == 0 || budget_bytes == 0 { return None; }
+        let slot_bytes = row + std::mem::size_of::<usize>() + 1;
+        let max_sets = budget_bytes / (2 * slot_bytes);
+        if max_sets == 0 { return None; }
+        let sets = max_sets.next_power_of_two() >> usize::from(!max_sets.is_power_of_two());
+        let sets = sets.max(1);
+        let slots = sets * 2;
+        Some(Self {
+            sets,
+            row,
+            tags: vec![usize::MAX; slots],
+            data: vec![0u8; slots * row],
+            victim: vec![0u8; sets],
+        })
+    }
+
+    #[inline]
+    fn set_of(&self, r: usize) -> usize {
+        // Fibonacci / splitmix hash so strided PLE heads distribute uniformly across sets.
+        let h = (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
+        ((h ^ (h >> 32)) as usize) & (self.sets - 1)
+    }
+
+    #[inline]
+    fn get(&mut self, r: usize, dst: &mut [u8]) -> bool {
+        let s = self.set_of(r);
+        let base = s * 2;
+        if self.tags[base] == r {
+            dst.copy_from_slice(&self.data[base * self.row..(base + 1) * self.row]);
+            self.victim[s] = 1;
+            return true;
+        }
+        if self.tags[base + 1] == r {
+            dst.copy_from_slice(&self.data[(base + 1) * self.row..(base + 2) * self.row]);
+            self.victim[s] = 0;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn insert(&mut self, r: usize, src: &[u8]) {
+        let s = self.set_of(r);
+        let base = s * 2;
+        let way = if self.tags[base] == usize::MAX {
+            0
+        } else if self.tags[base + 1] == usize::MAX {
+            1
+        } else {
+            self.victim[s] as usize & 1
+        };
+        let slot = base + way;
+        self.tags[slot] = r;
+        self.data[slot * self.row..(slot + 1) * self.row].copy_from_slice(src);
+        self.victim[s] = (way ^ 1) as u8;
+    }
+
+    fn slots(&self) -> usize { self.sets * 2 }
+    fn bytes(&self) -> usize { self.data.len() + self.tags.len() * std::mem::size_of::<usize>() + self.victim.len() }
+}
+
+fn ple_cache_budget_bytes() -> usize {
+    const DEFAULT_MB: usize = 32;
+    let mb = std::env::var("STRATA_PLE_CACHE_MB").ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MB);
+    mb.saturating_mul(1 << 20)
+}
+
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
 /// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
 /// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
 /// does not fit in RAM (when it fits, the preload keeps the table in the page cache). `--ple-rows` decides instead of it.
+/// Hot rows are served from a strictly bounded in-RAM 2-way cache (`STRATA_PLE_CACHE_MB`, default 32 MiB; `0` disables).
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
+pub struct DirectRows { f: std::fs::File, at: u64, row: usize, cache: Option<std::sync::Mutex<DirectRowCache>> }
 
 impl DirectRows {
     /// For the table at byte `at` of `path`, `row` bytes a row. `rows`: the model's `--ple-rows`.
@@ -673,8 +758,14 @@ impl DirectRows {
                 else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
             match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
                 Ok(f) => {
-                    crate::say!("reading rows of {} with O_DIRECT (`--ple-rows ram` maps them)", path.display());
-                    return Some(DirectRows { f, at, row });
+                    let cache = DirectRowCache::new(row, ple_cache_budget_bytes());
+                    if let Some(c) = &cache {
+                        crate::say!("reading rows of {} with O_DIRECT + {:.1} MiB row cache ({} rows; STRATA_PLE_CACHE_MB=0 disables)",
+                            path.display(), c.bytes() as f64 / 1048576.0, c.slots());
+                    } else {
+                        crate::say!("reading rows of {} with O_DIRECT (`--ple-rows ram` maps them)", path.display());
+                    }
+                    return Some(DirectRows { f, at, row, cache: cache.map(std::sync::Mutex::new) });
                 }
                 Err(e) => crate::say!("O_DIRECT open of {}: {e}; its rows are read through the map", path.display()),
             }
@@ -682,8 +773,14 @@ impl DirectRows {
         None
     }
 
-    /// The bytes of row `r`, read into `buf` (whole 4 KiB pages, as O_DIRECT needs).
+    /// The bytes of row `r`, read into `buf` (cached in RAM when enabled, else `O_DIRECT` whole 4 KiB pages).
     pub fn read<'b>(&self, r: usize, buf: &'b mut Vec<u8>) -> std::io::Result<&'b [u8]> {
+        if let Some(cache) = &self.cache {
+            if buf.len() < self.row { buf.resize(self.row, 0); }
+            if cache.lock().unwrap().get(r, &mut buf[..self.row]) {
+                return Ok(&buf[..self.row]);
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -691,7 +788,8 @@ impl DirectRows {
             let o = self.at + (r * self.row) as u64;
             let a = o & !(P - 1);
             let (len, start) = ((((o + self.row as u64) + P - 1) & !(P - 1)) - a, (o - a) as usize);
-            buf.resize(len as usize + P as usize, 0);
+            let need = len as usize + P as usize;
+            if buf.len() < need { buf.resize(need, 0); }
             let s = buf.as_ptr().align_offset(P as usize);
             let w = &mut buf[s..s + len as usize];
             let mut n = 0;
@@ -701,7 +799,11 @@ impl DirectRows {
                 if k == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
                 n += k;
             }
-            Ok(&buf[s + start..s + start + self.row])
+            let slice = &buf[s + start..s + start + self.row];
+            if let Some(cache) = &self.cache {
+                cache.lock().unwrap().insert(r, slice);
+            }
+            Ok(slice)
         }
         #[cfg(not(unix))]
         { let _ = (r, buf); Err(std::io::ErrorKind::Unsupported.into()) }
@@ -744,12 +846,45 @@ fn direct_rows_read_what_the_file_holds() {
     // tmpfs has no O_DIRECT before Linux 6.6; then there is nothing to check.
     if let Some(d) = d {
         let mut buf = Vec::new();
-        for r in [0, 3, 4, 18] {
-            let o = at as usize + r * row;
-            assert_eq!(d.read(r, &mut buf).unwrap(), &bytes[o..o + row], "row {r}");
+        for pass in 0..2 {
+            for r in [0, 3, 4, 18] {
+                let o = at as usize + r * row;
+                assert_eq!(d.read(r, &mut buf).unwrap(), &bytes[o..o + row], "pass {pass} row {r}");
+            }
         }
     }
     std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn direct_row_cache_hits_evicts_and_stays_exact() {
+    // 72-byte rows (Qwen4 PLE IQ4_NL row size) in a small 16 KiB budget.
+    let mut cache = DirectRowCache::new(72, 16 << 10).unwrap();
+    assert!(cache.bytes() <= (16 << 10));
+    assert!(cache.slots() >= 64);
+    let mut out = [0u8; 72];
+    assert!(!cache.get(42, &mut out));
+    let row_data = |r: usize| -> [u8; 72] {
+        let mut b = [0u8; 72];
+        for (i, x) in b.iter_mut().enumerate() { *x = ((r * 31 + i * 13) & 0xFF) as u8; }
+        b
+    };
+    for r in 0..500 {
+        let src = row_data(r);
+        cache.insert(r, &src);
+        assert!(cache.get(r, &mut out));
+        assert_eq!(out, src, "row {r} corrupted immediately after insert");
+    }
+    // Every retained row must still return its exact bytes (never stale data from another row).
+    let mut hits = 0usize;
+    for r in 0..500 {
+        if cache.get(r, &mut out) {
+            assert_eq!(out, row_data(r), "cached row {r} returned wrong bytes");
+            hits += 1;
+        }
+    }
+    assert!(hits > 0 && hits <= cache.slots(), "hits={hits} slots={}", cache.slots());
+    assert!(DirectRowCache::new(72, 0).is_none());
 }
 
 #[cfg(test)]

@@ -490,11 +490,14 @@ impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
-        // ponytail: Vulkan turbo gave wrong text on Qwen3-4B (RTX 3060) and its hd 128 prefill needs 64000 B of shared
-        // memory; refused until fixed, `STRATA_VK_TURBO=1` opens it for tests.
-        let ready = |m: u32| m < 4 || m == 7;  // f16, q8, q4, q2 and q5
-        ensure!((ready(kv_k_mode) && ready(kv_v_mode)) || std::env::var_os("STRATA_VK_TURBO").is_some(),
-            "--kv turbo* is not ready on Vulkan yet; use the CUDA backend or --kv q8/q4/q5");
+        // TurboQuant K/V modes (4..=6) are supported across kv_store, rms_norm, attn_decode, attn_merge,
+        // attn_prefill (<=48 KiB LDS coop-matrix with automatic fallback to attn_prefill_tile), and attn_prefill_gather.
+        // Set STRATA_VK_TURBO=0 to opt out explicitly.
+        let ready = |m: u32| m <= 7;
+        let turbo_off = std::env::var("STRATA_VK_TURBO").ok().as_deref() == Some("0");
+        ensure!(ready(kv_k_mode) && ready(kv_v_mode)
+            && !(turbo_off && (crate::cuda::kv_turbo(kv_k_mode) || crate::cuda::kv_turbo(kv_v_mode))),
+            "--kv turbo* disabled via STRATA_VK_TURBO=0");
         ensure!(!(crate::cuda::kv_mode() > 0 && crate::cuda::llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
         // RADV hides VK_AMD_device_coherent_memory on RDNA4 (RX 9000) unless this driconf option is set, and without
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
@@ -2242,7 +2245,7 @@ impl Backend for Vk {
         self.run("attn_prefill_gather", &[0, (nh / nkv) as u32], [t, nkv, 1],
                  &[&q, &kc, &vc, &qg, &out, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale])
     }
-    /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
+    /// Supports all K/V cache modes including turbo4/turbo3/turbo2 (`attn_prefill_gather.comp` rotates Q and V).
     fn has_qsa_gather(&self) -> bool { crate::cuda::attn_prefill_gather_reads_kv(self.0.kv_k_mode, self.0.kv_v_mode) }
     /// Vulkan's QSA gather is opt-in: `STRATA_VK_QSA_GATHER=N` with N > 0 is the prompt-position threshold; unset or
     /// `0` keeps the tile sweep.
@@ -2846,6 +2849,168 @@ mod tests {
             assert_eq!(actual, expect, "row {r} mismatch");
         }
     }
+
+    /// Cooperative-matrix prefill with TurboQuant K/V must fit in 48 KiB LDS (no fallback to slow attn_prefill_tile).
+    #[test]
+    fn attn_prefill_turbo_fits_48kb() {
+        for name in ["attn_prefill_128", "attn_prefill_256"] {
+            for (km, vm) in [(4u32, 4u32), (5, 5), (6, 6), (4, 1), (1, 4)] {
+                let smem = spv_smem::shared_bytes_split(name, &[], km, vm).unwrap();
+                assert!(smem <= 49152, "{name} turbo K={km}/V={vm} needs {smem} B shared memory (> 48 KiB)");
+            }
+        }
+    }
+
+    /// Verify warp-cooperative `qw_sb` in `deq.glsl` for IQ4_XS, Q5_K, Q4_K, Q8_0, and IQ3_S against CPU dequantization.
+    /// Uses odd super-block counts (cols = 768 = 3 super-blocks) so odd rows exercise 2-byte-unaligned super-blocks too.
+    #[test]
+    fn vulkan_qw_sb_matches_cpu_dequant() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let (rows, cols) = (17usize, 768usize);
+        let mut seed = 0x1357_9bdfu32;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 17 % 31) as f32 - 15.0) * 0.03).collect();
+        let bx = vk.alloc(cols * 4).unwrap();
+        vk.htod(unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), cols * 4) }, &bx, 0).unwrap();
+
+        let mut xq_deq = vec![0f32; cols];
+        for b in 0..(cols / 32) {
+            let blk = &x[b * 32..(b + 1) * 32];
+            let mx = blk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let d = mx / 127.0;
+            let id = if mx > 0.0 { 127.0 / mx } else { 0.0 };
+            for i in 0..32 {
+                xq_deq[b * 32 + i] = (blk[i] * id).round_ties_even() * d;
+            }
+        }
+
+        for ty in [GgmlType::IQ4XS, GgmlType::Q5K, GgmlType::Q4K, GgmlType::Q8_0, GgmlType::IQ3S] {
+            let rb = ty.row_bytes(cols as u64);
+            let mut raw = vec![0u8; rows * rb];
+            for b in &mut raw { *b = next_u8(); }
+            let sb_bytes = ty.block_bytes() * 256 / ty.block_elems();
+            for r in 0..rows {
+                for s in 0..(cols / 256) {
+                    let base = r * rb + s * sb_bytes;
+                    let fix_f16 = |buf: &mut [u8], off: usize| {
+                        let lo = buf[off];
+                        let hi = (buf[off + 1] & 0x03) | 0x30;
+                        buf[off] = lo;
+                        buf[off + 1] = hi;
+                    };
+                    match ty {
+                        GgmlType::IQ4XS | GgmlType::IQ3S => fix_f16(&mut raw, base),
+                        GgmlType::Q4K | GgmlType::Q5K => { fix_f16(&mut raw, base); fix_f16(&mut raw, base + 2); }
+                        GgmlType::Q8_0 => { for k in 0..8 { fix_f16(&mut raw, base + k * 34); } }
+                        _ => {}
+                    }
+                }
+            }
+
+            let bw = vk.alloc(raw.len()).unwrap();
+            vk.htod(&raw, &bw, 0).unwrap();
+            let by = vk.alloc(rows * 4).unwrap();
+            let gt = crate::backend::GpuTensor::new(ty, rows, cols, bw);
+            vk.gemv(&gt, bx.addr(), by.addr()).unwrap();
+            let mut got = vec![0f32; rows];
+            vk.dtoh(&by, 0, unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr().cast::<u8>(), rows * 4) }).unwrap();
+
+            let mut w_row = vec![0f32; cols];
+            for r in 0..rows {
+                crate::quant::dequant_row(ty, &raw[r * rb..(r + 1) * rb], &mut w_row);
+                let want: f32 = w_row.iter().zip(&xq_deq).map(|(a, b)| a * b).sum();
+                let tol = 2e-3f32.max(want.abs() * 2e-4);
+                assert!((got[r] - want).abs() <= tol,
+                    "qw_sb {ty:?} row {r}: got {} want {} (diff {})", got[r], want, (got[r] - want).abs());
+            }
+        }
+    }
+
+    /// Verify Vulkan `attn_prefill_gather` matches `attn_prefill_m` across f16, q5, turbo4, turbo3, turbo2, and mixed turbo pairs.
+    #[test]
+    fn vulkan_qsa_gather_turbo_matches_masked_attention() {
+        const HD: usize = 256; const NH: usize = 16; const NKV: usize = 2; const T: usize = 32;
+        let scale = 1.0 / (HD as f32).sqrt();
+        let step0 = 127usize;
+        let rows = step0 + T;
+        let total = rows * NKV * HD;
+        let mut seed = 0x5eed_u32;
+        let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 - 0.5 };
+        let q: Vec<f32> = (0..T * NH * HD).map(|_| random()).collect();
+        let qg: Vec<f32> = (0..T * NH * 2 * HD).map(|_| 2.0 * random()).collect();
+        let kv_k: Vec<f32> = (0..total).map(|_| random()).collect();
+        let kv_v: Vec<f32> = (0..total).map(|_| random()).collect();
+
+        let top = 12usize;
+        let sst = 1 + top * 4 + 4;
+        let mw = (rows.div_ceil(4) + 1).div_ceil(32);
+        let mut sel = vec![0i32; T * sst];
+        let mut mask = vec![0u32; T * mw];
+        for r in 0..T {
+            let pos = step0 + r;
+            let complete = pos / 4;
+            let chosen: Vec<usize> = (0..=complete).filter(|b| *b == 0 || b % 3 == r % 3).rev().take(top).collect();
+            let mut cells = Vec::new();
+            for block in chosen.into_iter().rev() {
+                for key in block * 4..(block * 4 + 4).min(pos + 1) { cells.push(key); }
+            }
+            for key in complete * 4..=pos { cells.push(key); }
+            cells.sort_unstable(); cells.dedup();
+            sel[r * sst] = cells.len() as i32;
+            for (i, key) in cells.iter().copied().enumerate() {
+                sel[r * sst + 1 + i] = key as i32;
+                mask[r * mw + (key >> 7)] |= 1u32 << ((key >> 2) & 31);
+            }
+        }
+
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        for (k_name, v_name) in [("f16", "f16"), ("q5", "q5"), ("turbo4", "turbo4"), ("turbo4", "q8"), ("q8", "turbo4"), ("turbo3", "turbo3"), ("turbo2", "turbo2")] {
+            unsafe {
+                std::env::set_var("STRATA_KV_K", k_name);
+                std::env::set_var("STRATA_KV_V", v_name);
+                std::env::remove_var("STRATA_KV");
+                std::env::remove_var("STRATA_KV_Q8");
+            }
+            let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+            assert!(vk.has_qsa_gather(), "Vulkan has_qsa_gather must be true for {k_name}/{v_name}");
+            let g: &dyn Backend = &vk;
+            let up_f = |v: &[f32]| -> Buf { let b = g.alloc(v.len() * 4).unwrap(); g.put(v, &b, 0).unwrap(); b };
+            let up_i = |v: &[i32]| -> Buf { let b = g.alloc(v.len() * 4).unwrap(); g.put(v, &b, 0).unwrap(); b };
+            let up_u = |v: &[u32]| -> Buf { let b = g.alloc(v.len() * 4).unwrap(); g.put(v, &b, 0).unwrap(); b };
+            let (gk_in, gv_in) = (up_f(&kv_k), up_f(&kv_v));
+            let (kc, vc) = (g.zeros::<u16>(g.kv_words(total, HD)).unwrap(), g.zeros::<u16>(g.kv_words_v(total, HD)).unwrap());
+            let zero = up_i(&[0i32]);
+            g.kv_store(gk_in.addr(), gv_in.addr(), kc.addr(), vc.addr(), NKV * HD, rows, zero.addr(), HD).unwrap();
+
+            let (gq, gqg, gsel, gmask, gs) = (up_f(&q), up_f(&qg), up_i(&sel), up_u(&mask), up_i(&[step0 as i32]));
+            let (gather_out, masked_out) = (g.zeros::<f32>(q.len()).unwrap(), g.zeros::<f32>(q.len()).unwrap());
+            g.attn_prefill_gather(gq.addr(), kc.addr(), vc.addr(), gqg.addr(), gather_out.addr(), gs.addr(), T, NH, NKV, HD, scale, gsel.addr(), sst).unwrap();
+            g.attn_prefill_m(gq.addr(), kc.addr(), vc.addr(), gqg.addr(), masked_out.addr(), gs.addr(), T, NH, NKV, HD, scale, gmask.addr(), mw, 0, 0).unwrap();
+            g.sync().unwrap();
+
+            let gather: Vec<f32> = g.get(&gather_out, 0, q.len()).unwrap();
+            let masked: Vec<f32> = g.get(&masked_out, 0, q.len()).unwrap();
+            let (mut max_abs, mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
+            for (a, b) in gather.iter().zip(&masked) {
+                assert!(a.is_finite() && b.is_finite(), "non-finite QSA gather result for {k_name}/{v_name}");
+                let d = (*a as f64) - (*b as f64);
+                max_abs = max_abs.max(d.abs()); diff_sq += d * d; ref_sq += (*b as f64) * (*b as f64);
+            }
+            let rel_rms = (diff_sq / ref_sq.max(1e-30)).sqrt();
+            eprintln!("Vulkan QSA gather vs masked ({k_name}/{v_name}): max_abs={max_abs:.6e}, rel_rms={rel_rms:.6e}");
+            assert!(rel_rms < 0.02 && max_abs < 0.01,
+                "Vulkan QSA gather ({k_name}/{v_name}) diverges from masked attention: max_abs={max_abs}, rel_rms={rel_rms}");
+        }
+        unsafe {
+            std::env::remove_var("STRATA_KV_K");
+            std::env::remove_var("STRATA_KV_V");
+        }
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
 
 #[test]

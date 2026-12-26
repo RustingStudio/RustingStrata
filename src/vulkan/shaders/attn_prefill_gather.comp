@@ -8,8 +8,9 @@ layout(local_size_x = 256) in;
 // eight subgroups take J = 4 cells of each chunk of C = 32, lane owns the 8 dims at lane * 8, per-subgroup partial
 // scores are summed and scattered by warp_sum_scatter, online softmax, V accumulated in registers; the epilogue sums
 // the eight partials and applies 1 / sum and the output gate as attn_merge does. fp32 dots in cell order (the tile
-// path rounds q and the softmax weights to f16, so the two agree only to that rounding). Not for turbo K/V: the
-// rotated rows would need Q and the output rotated (`has_qsa_gather` is false there).
+// path rounds q and the softmax weights to f16, so the two agree only to that rounding). Supports all KV modes
+// including turbo4/turbo3/turbo2: TQ_K rotates Q in shared memory once before the loop and TQ_V inverse-rotates the
+// merged head output before the gate.
 layout(constant_id = 1) const uint G = 8;  // query heads of one KV head: 1, 2, 4, 8, 12 or 16
 const uint PER = 8, HD = 256, C = 32, J = 4, NW = 8;  // dims per lane; cells per chunk, per subgroup; subgroups
 // Heads per score scatter: J * GB <= 32 scores share one subgroup reduction; G / GB scatters a chunk.
@@ -21,7 +22,7 @@ shared float ss[G * C], sc[G], sm[G], sl[G];  // chunk scores then weights; resc
 
 float hraw(uint r, uint d) { return unpackHalf2x16(r)[d & 1]; }
 
-// This lane's PER / 2 words (2 f16 each; q8 / q4 / q2 dequantized by ldkv4) of K (key) or V row word r; 0 unless ok.
+// This lane's PER / 2 words (2 f16 each; q8 / q4 / q2 / q5 / turbo dequantized by ldkv4) of K (key) or V row word r; 0 unless ok.
 void ldrow(U32 c, uint r, bool ok, bool key, out uint w[PER / 2]) {
     if ((key ? KV_MODE : VKV_MODE) == 0u) {
         uvec4 k = UV4(uint64_t(c)).v[r / 4];
@@ -47,6 +48,16 @@ void main() {
     precise float acc[G * PER];
     [[unroll]] for (uint i = 0; i < G * PER; i++) acc[i] = 0.0;
     barrier();
+    if (TQ_K) {
+        // Rotate all G query heads' 128-value groups into the stored K domain in parallel across all NW=8 subgroups.
+        for (uint idx = w; idx < G * (HD / 128u); idx += NW) {
+            uint base = idx * 128u + 4u * lane;
+            vec4 qv = vec4(sq[base], sq[base + 1u], sq[base + 2u], sq[base + 3u]);
+            qv = tq_wht4(qv, lane, false);
+            sq[base] = qv.x; sq[base + 1u] = qv.y; sq[base + 2u] = qv.z; sq[base + 3u] = qv.w;
+        }
+        barrier();
+    }
     for (uint c0 = 0; c0 < n; c0 += C) {
         float kf[J][PER];
         [[unroll]] for (uint j = 0; j < J; j++) {
@@ -109,12 +120,33 @@ void main() {
         barrier();
         uint h = h0 + i;
         float l = sl[i];
-        for (uint x = tid; x < HD; x += 256) {
-            float o = 0.0;
-            [[unroll]] for (uint k = 0; k < NW; k++) o += sq[k * HD + x];
-            o = l > 0.0 ? fdiv(o, l) : 0.0;
-            if (uint64_t(p.qg) != 0) o *= sigmoid(p.qg.v[(t * p.nh + h) * 2 * HD + HD + x]);
-            p.o.v[(t * p.nh + h) * HD + x] = o;
+        if (TQ_V) {
+            for (uint x = tid; x < HD; x += 256) {
+                float o = 0.0;
+                [[unroll]] for (uint k = 0; k < NW; k++) o += sq[k * HD + x];
+                sq[x] = l > 0.0 ? fdiv(o, l) : 0.0;
+            }
+            barrier();
+            if (w < HD / 128u) {
+                uint base = w * 128u + 4u * lane;
+                vec4 ov = vec4(sq[base], sq[base + 1u], sq[base + 2u], sq[base + 3u]);
+                ov = tq_wht4(ov, lane, true);
+                sq[base] = ov.x; sq[base + 1u] = ov.y; sq[base + 2u] = ov.z; sq[base + 3u] = ov.w;
+            }
+            barrier();
+            for (uint x = tid; x < HD; x += 256) {
+                float o = sq[x];
+                if (uint64_t(p.qg) != 0) o *= sigmoid(p.qg.v[(t * p.nh + h) * 2 * HD + HD + x]);
+                p.o.v[(t * p.nh + h) * HD + x] = o;
+            }
+        } else {
+            for (uint x = tid; x < HD; x += 256) {
+                float o = 0.0;
+                [[unroll]] for (uint k = 0; k < NW; k++) o += sq[k * HD + x];
+                o = l > 0.0 ? fdiv(o, l) : 0.0;
+                if (uint64_t(p.qg) != 0) o *= sigmoid(p.qg.v[(t * p.nh + h) * 2 * HD + HD + x]);
+                p.o.v[(t * p.nh + h) * HD + x] = o;
+            }
         }
         barrier();
     }
