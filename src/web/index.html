@@ -2584,7 +2584,8 @@ function engineOpts() {
 function mtpNote() {
   // A blank slot count keeps the server's value, just as it does on load.
   const { gpu, parallel, mtp } = { ...loadedOpts, ...engineOpts() };
-  $('emtpparallel').hidden = !(gpu && parallel > 1 && mtp > 0);
+  const multiple = Number.isInteger(parallel) && parallel > 1 && parallel <= Number($('eparallel').max);
+  $('emtpparallel').hidden = !(gpu && multiple && mtp > 0);
 }
 function showOpts(o) {
   if (!o) return;
@@ -3057,6 +3058,10 @@ function selftest() {
       const p = $('eparallel'), note = $('emtpparallel'), was = [p.value, p.dataset.dirty, loadedOpts];
       try {
         loadedOpts = { gpu: true, parallel: 1, mtp: 2 };
+        for (const value of ['1.5', '256']) {
+          p.value = value; p.dispatchEvent(new Event('input'));
+          if (!note.hidden || engineOpts().parallel !== Number(value)) return false;
+        }
         p.value = '4'; p.dispatchEvent(new Event('input'));
         const warned = !note.hidden && engineOpts().parallel === 4 && !('mtp' in engineOpts());
         loadedOpts.mtp = 0; mtpNote();
