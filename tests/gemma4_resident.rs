@@ -32,6 +32,7 @@ fn resident_logits_match_host_on_a_fixed_sequence() {
     let _layers = std::env::var("STRATA_G4_TEST_LAYERS").ok().map(|l| common::EnvVar::set(&lock, "STRATA_G4_LAYERS", Box::leak(l.into_boxed_str())));
     let text = std::env::var("STRATA_G4_TEST_TEXT").unwrap_or("The capital of Germany is Berlin. The capital of France is Paris. The capital of Italy is".into());
     let toks = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).unwrap().encode_special(&text, true).unwrap();
+    assert!(toks.len() >= 5, "STRATA_G4_TEST_TEXT needs at least five tokens for prefill and four decode steps");
     let np = toks.len() - 4;
     eprintln!("tokens: {toks:?}");
 
