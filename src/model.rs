@@ -426,8 +426,13 @@ impl<'a> Model<'a> {
         if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
         let c = &self.cfg;
         let q = cpu_moe::q8o::MmCache::new();
-        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
-            .map(|p| self.route_layer_logits(il, p)).collect();
+        let gate = self.t(il, "ffn_gate_inp.weight");
+        let logits = if c.arch == mellum::ARCH {
+            hs.par_iter().map(|h| self.router_projection(&gate, h)).collect()
+        } else {
+            self.mm(&gate, hs, &q)
+        };
+        let routes: Vec<_> = logits.into_iter().map(|p| self.route_layer_logits(il, p)).collect();
         let n = c.n_expert;
         let mut by_expert = vec![Vec::new(); n];
         // Record each token's row in its experts' batches, in the order used by the scalar reduction.
@@ -1754,12 +1759,25 @@ impl<'a> Model<'a> {
 
     /// Router scores, top-k and normalized weights: (expert, weight) pairs.
     pub fn route(&self, il: usize, h: &[f32]) -> Vec<(usize, f32)> {
-        self.route_layer_logits(il, self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
+        self.route_layer_logits(il, self.router_projection(&self.t(il, "ffn_gate_inp.weight"), h))
+    }
+
+    fn router_projection(&self, gate: &Tensor, h: &[f32]) -> Vec<f32> {
+        if self.cfg.arch == mellum::ARCH && gate.ty == crate::quant::GgmlType::F32 {
+            let mut logits = mellum::router_projection(gate, h);
+            self.lora_add(gate, h, &mut logits);
+            logits
+        } else {
+            self.mv(gate, h)
+        }
     }
 
     /// `route` from the router's output `p`.
     fn route_logits(&self, mut p: Vec<f32>) -> Vec<(usize, f32)> {
         let c = &self.cfg;
+        if c.arch == mellum::ARCH {
+            return mellum::route_logits(p, c.n_expert_used, c.expert_weights_scale);
+        }
         if c.router_sigmoid {
             for v in &mut p { *v = ops::sigmoid(*v); }
         } else {
