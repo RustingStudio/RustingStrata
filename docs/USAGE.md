@@ -342,7 +342,7 @@ call.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--think false` | on | Turns thinking off (`chat` and `serve`). |
+| `--think`, `--think false` | on | Enables or disables thinking in `chat` and `serve`. SparkV1.1 also supports `generate --think`. |
 | `--thinking-budget N` | 0 (no limit) | Ends thinking after N tokens by inserting `</think>` (`chat` and `serve`). |
 | `--reasoning-effort LEVEL` | none | `serve`: the `reasoning_effort` of a request that sends none. |
 | `--preserve-thinking false` | on | Follows the template. See [Prompt caching](#prompt-caching). |

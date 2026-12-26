@@ -854,7 +854,7 @@ fn cached_or_publish(dir: &Path, path: &Path, bytes: Vec<u8>) -> Vec<u8> {
 /// unlike PTX, needs no driver JIT at load (~6 s per start whenever the driver's own JIT cache missed). The hash
 /// covers `(src, arch, NVRTC version + options)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache
 /// entry is no longer reusable and the run reports the missing library instead of silently reusing a cubin.
-fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
+pub(crate) fn ptx(src: &str, arch: &str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     let nvrtc = nvrtc::version();
     // A device/NVRTC mismatch is fatal: no "CUDA init" context, or `backend::open` and the tests swallow it as a skip.
     if let Some(nv) = nvrtc {

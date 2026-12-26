@@ -287,9 +287,13 @@ struct Engine {
     /// template's default.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     preserve_thinking: bool,
-    /// Let the model think before answering (chat and `serve`); `--think false` turns it off. A request's `chat_template_kwargs.enable_thinking` overrides it in `serve`.
+    /// Think before answering in chat and serve, and in generate for SparkV1.1.
+    /// Enabled by default. Use --think false to disable.
+    /// A request's chat_template_kwargs.enable_thinking overrides this in serve.
     #[arg(long = "think", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     think_default: bool,
+    #[arg(skip)]
+    spark_think_prefix: Option<String>,
     /// A Jinja chat template file to build the prompt with instead of the model's (chat and `serve`), as llama.cpp's
     /// `--chat-template-file`. Tool calls and thinking still follow the model's own format.
     #[arg(long, value_name = "FILE")]
@@ -567,7 +571,7 @@ enum TextModel<'a> {
 
 impl TextModel<'_> {
     fn vocab(&self) -> usize {
-        match self { Self::Standard(m) => m.cfg.n_vocab, Self::Spark(_) => spark::VOCAB }
+        match self { Self::Standard(m) => m.cfg.n_vocab, Self::Spark(g) => spark::vocab(g) }
     }
 }
 
@@ -667,6 +671,7 @@ impl Runner<'_> {
     /// Backend name of the first part (`"cpu"` on the CPU, `"slot"` for a serve slot).
     fn backend_name(&self) -> &'static str {
         match self {
+            Runner::Spark(m) if m.is_cuda() => "cuda",
             Runner::Cpu(..) | Runner::Spark(_) => "cpu",
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
@@ -774,6 +779,18 @@ impl Engine {
         Ok((interval, self.pretty, self.graph))
     }
 
+    // Spark's template ignores enable_thinking. Apply the checkpoint's control
+    // text to this turn before rendering, counting tokens or checking the cache.
+    fn prepare_thinking(&self, msgs: &mut [Msg], requested: Option<bool>) -> bool {
+        let think = requested.unwrap_or(self.think_default);
+        if think && let Some(prefix) = &self.spark_think_prefix
+            && let Some(user) = msgs.iter_mut().rev().find(|m| m.role == "user")
+            && !user.content.starts_with(prefix) {
+            user.content.insert_str(0, prefix);
+        }
+        think
+    }
+
     fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
         self.open_model_with_defer(path, false)
     }
@@ -792,11 +809,18 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload, ple_rows: self.ple_rows(),
         })?;
+        self.spark_think_prefix = if spark::arch(&g) == spark::ARCH11 {
+            Some(g.get("spark11.think_prefix")?.as_str().filter(|s| !s.is_empty())
+                .context("invalid spark11.think_prefix")?.to_owned())
+        } else { None };
         if spark::is(&g) {
-            self.ctx = rusting_strata::ctx_limit(spark::WINDOW);
+            self.ctx = rusting_strata::ctx_limit(spark::default_ctx(&g));
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
                 && self.mtp.unwrap_or(0) == 0, "Spark V1 does not support RPC, speculative decoding or LoRA");
-            if self.gpu { say!("Spark V1 runs on CPU"); self.gpu = false; }
+            if self.gpu && spark::arch(&g) == spark::ARCH { say!("Spark V1 runs on CPU"); self.gpu = false; }
+            if self.gpu {
+                anyhow::ensure!(self.backend.as_deref().is_none_or(|b| b == "cuda") && self.device.len() <= 1, "SparkV1.1 supports a single CUDA device or CPU");
+            }
             return Ok(g);
         }
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
@@ -2167,7 +2191,9 @@ impl Engine {
     fn text_runner<'a>(&mut self, model: &'a TextModel<'a>, path: &Path) -> anyhow::Result<Runner<'a>> {
         match model {
             TextModel::Standard(m) => self.runner(m, path),
-            TextModel::Spark(g) => Ok(Runner::Spark(Box::new(spark::Spark::new(g, self.ctx)?))),
+            TextModel::Spark(g) => Ok(Runner::Spark(Box::new(if self.gpu {
+                spark::Spark::new_cuda(g, self.ctx, self.device.first().copied().unwrap_or(0))?
+            } else { spark::Spark::new(g, self.ctx)? }))),
         }
     }
 
@@ -3107,7 +3133,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
             if spark::is(&g) {
-                println!("Spark V1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
+                let ns = spark::arch(&g);
+                println!("Spark {ns} {}\n{}", g.get(&format!("{ns}.variant"))?.as_str().unwrap_or(""), g.get(&format!("{ns}.model_json"))?.as_str().context("Spark model_json")?);
             } else if g.get("general.architecture")?.as_str() == Some(rusting_strata::cascade::ARCH) {
                 println!("{:#?}", rusting_strata::cascade::Config::from_gguf(&g)?);
             } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
@@ -3312,6 +3339,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut s = String::new();
                 std::io::stdin().read_to_string(&mut s)?;
                 s
+            } else { prompt };
+            let prompt = if let Some(prefix) = &engine.spark_think_prefix && engine.think_default {
+                if let Some((before, user)) = prompt.rsplit_once("<|user|>") {
+                    format!("{before}<|user|>{prefix}{}", user.trim_start_matches(prefix.as_str()))
+                } else {
+                    let (tpl, jinja) = template(&g, &engine)?;
+                    let mut msgs = [Msg::new("user", &prompt)];
+                    engine.prepare_thinking(&mut msgs, None);
+                    tpl.prompt(jinja.as_ref(), &msgs, &[], true, engine.preserve_thinking, true)?
+                }
             } else { prompt };
             let vision_prompt = if image.is_empty() && video.is_none() {
                 None
@@ -3643,10 +3680,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Check { model, backend, device } => {
             let g = Gguf::open(&model)?;
             if spark::is(&g) {
-                let mut m = spark::Spark::new(&g, spark::WINDOW)?;
+                let cuda = backend.as_deref() == Some("cuda") && spark::arch(&g) == spark::ARCH11;
+                let mut m = if cuda {
+                    spark::Spark::new_cuda(&g, spark::default_ctx(&g), device)?
+                } else { spark::Spark::new(&g, spark::default_ctx(&g))? };
                 let tok = Tokenizer::from_gguf(&g)?;
                 m.prefill(&tok.encode("Hello")?)?;
-                println!("check: Spark V1 CPU ok, {} tensors, tokenizer and forward verified", g.tensors.len());
+                println!("check: {} {} ok, {} tensors, tokenizer and forward verified", spark::arch(&g), if cuda { "CUDA" } else { "CPU" }, g.tensors.len());
                 return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
@@ -3753,12 +3793,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Chat { model, system, n, image, video, mut engine } => {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-            let think = engine.think_default;
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            let think = engine.think_default;
             engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
@@ -3903,6 +3943,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if line.trim().is_empty() { continue; }
                 let text = if video_pending { video_pending = false; format!("<video>{}", line.trim_end()) } else { line.trim_end().to_string() };
                 msgs.push(Msg::new("user", &text));
+                engine.prepare_thinking(&mut msgs, None);
                 // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
                 // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
                 // image prompt can still run into "context full".
@@ -6048,7 +6089,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
 fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<String> {
     let lv = |v: &[&str]| v.iter().map(|&s| s.to_string()).collect::<Vec<_>>();
     match arch {
-        spark::ARCH => lv(&["none"]),
+        spark::ARCH | spark::ARCH11 => lv(&["none"]),
         rusting_strata::raon::ARCH => match names {
             Some(n) => { let mut v = lv(&["none"]); for s in n { if !v.contains(s) { v.push(s.clone()); } } v }
             None => lv(&["none", "high"]),
@@ -6948,7 +6989,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
-            _ => ("cpu".into(), String::new(), engine.ctx, 1),
+            _ => (r.backend_name().into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
@@ -7536,7 +7577,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return rusting_strata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &grids);
                 }
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
-                let (_, prompt) = tpl.generation_prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
+                let think = e.prepare_thinking(&mut req.messages, think);
+                let (_, prompt) = tpl.generation_prompt(l.jinja, &req.messages, &req.tools, think, req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.target.path);
@@ -7641,7 +7683,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // Room is checked on the full prompt before any state changes.
             let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
-            let think = req.think.unwrap_or(e.think_default);
+            let think = e.prepare_thinking(&mut req.messages, req.think);
             // A Jinja template can refuse a conversation (`raise_exception`): that is a bad request.
             let (open, prompt) = match tpl.generation_prompt(jinja, &req.messages, &req.tools, think, preserve) {
                 Ok(x) => x,

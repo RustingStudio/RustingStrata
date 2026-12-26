@@ -14,6 +14,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | <a name="recursive-flint"></a>Recursive Flint | `flint` | same | sampling | |
+| [SparkV1.1 50M Chat](#sparkv11-50m-chat) | `spark11` | CPU, CUDA | sampling | Chat, text only |
 | [SparkV1-10M-A7M](#sparkv1-10m-a7m) | `kazet` | CPU only | sampling | Chat, text only |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
@@ -74,6 +75,33 @@ types.
 - `Gyro-M-TQ2_0` (TQ2_T) has the same layout but was not run here.
 - Gyro-L (TQP5 to TQP7) is not supported yet.
 
+## SparkV1.1 50M Chat
+
+Use any of the four [SparkV1.1 Chat GGUFs](https://huggingface.co/rusting-studio/SparkV1.1-50M-A36M) from RustingLLM. F32, F8, Q6_K and Q4_K each include the tokenizer, chat template and n-gram tables.
+
+```bash
+M=SparkV1.1-50M-chat-F32.gguf
+rustingstrata check --model "$M" --backend cuda
+rustingstrata chat --model "$M" --gpu --temp 0
+rustingstrata serve --model "$M" --gpu --addr 127.0.0.1:8080
+rustingstrata bench --model "$M" --gpu --pp 32,1023,1025,2048,4096,8192 --tg 32
+```
+
+Omit `--gpu` for CPU inference. On a single CUDA device, Spark batches up to 512 prompt tokens and keeps the transformer weights and caches in FP32 on the GPU. Smaller files save disk space. Both paths look up n-gram rows on the CPU as needed.
+
+The default context is 2,048 tokens including the reply. The local attention window covers 1,024 tokens and the global attention layers see the whole prefix. Use `--ctx` for up to 32,768 tokens. Recall beyond the training length of 2,048 is experimental.
+
+SparkV1.1 requests worked answers by default in `chat`, `generate` and `serve`. Use `--think false` to disable the automatic `/think ` prefix. The server accepts `chat_template_kwargs.enable_thinking` to override the default per request.
+
+```bash
+rustingstrata chat --model "$M" --gpu --think false
+rustingstrata generate --model "$M" --gpu --temp 0 --prompt "What is 2 + 2?"
+```
+
+To compare with RustingLLM's Dialog27 runtime, set `STRATA_SPARK11_DIR` to the folder containing the four GGUFs and run
+`cargo test --release --lib spark::tests::dialog27_reference -- --ignored`. For CUDA parity run
+`cargo test --release --test spark -- --ignored`.
+
 ## SparkV1-10M-A7M
 
 Use the [Spark V1 Chat GGUF](https://huggingface.co/rusting-studio/SparkV1-10M-A7M) for interactive chat and the server. It includes the tokenizer, template and n-gram memory.
@@ -88,12 +116,12 @@ rustingstrata bench --model "$M" --pp 32,384 --tg 128
 
 With F32 and greedy decoding, asking `Tell me something cool` gives `The Pacific is the largest ocean on Earth.`
 Other quantizations can give different replies. The CPU forward expands the transformer weights to F32 once
-and reads only the needed rows of the memory tables from the GGUF. Passing `--gpu` still runs Spark on the CPU.
+and reads only the needed rows of the memory tables from the GGUF. Passing `--gpu` still runs the 10M model on the CPU.
 
 The default context is 512 tokens including the reply. Explicit `--ctx` values can reach the checkpoint limit, up to 32,768 tokens. Recall at long lengths is experimental. The benchmark counts all requested decode steps even across end markers.
 
 To check all four Chat files against native reference results, set `STRATA_SPARK_DIR` to their folder and run
-`cargo test --release --lib spark:: -- --include-ignored`.
+`cargo test --release --lib spark::tests::chat_reference -- --ignored`.
 
 ## MiniCPM5-15B-A2.5B
 

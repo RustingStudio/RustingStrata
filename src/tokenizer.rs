@@ -107,7 +107,7 @@ impl Tokenizer {
     /// Whether `g`'s tokenizer metadata (`tokenizer.ggml.model` and `tokenizer.ggml.pre`), when present,
     /// is supported by `from_gguf`. Omitted keys remain allowed for minimal header-only test fixtures.
     pub fn supports_gguf(g: &Gguf) -> bool {
-        if crate::spark::is(g) { return g.meta.get("kazet.tokenizer_json").and_then(|v| v.as_str()).is_some(); }
+        if crate::spark::is(g) { return g.meta.get(&format!("{}.tokenizer_json", crate::spark::arch(g))).and_then(|v| v.as_str()).is_some(); }
         let Some(val) = g.meta.get("tokenizer.ggml.model") else { return true };
         let Some(model) = val.as_str() else { return false };
         if model == "gemma4" { return true; }
@@ -120,17 +120,19 @@ impl Tokenizer {
 
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Tokenizer> {
         if crate::spark::is(g) {
-            let json = g.get("kazet.tokenizer_json")?.as_str().context("kazet.tokenizer_json")?;
+            let ns = crate::spark::arch(g);
+            let json = g.get(&format!("{ns}.tokenizer_json"))?.as_str().context("Spark tokenizer_json")?;
             let inner: tokenizers::Tokenizer = serde_json::from_str(json).context("invalid Spark tokenizer")?;
-            let vocab = crate::spark::VOCAB;
+            let vocab = crate::spark::vocab(g);
+            let user = (vocab - 9) as u32;
             anyhow::ensure!(inner.get_vocab_size(true) == vocab, "invalid Spark vocabulary");
             for (i, marker) in ["<|user|>", "<|assistant|>", "<|system|>", "<|end|>", "<|endoftext|>"].iter().enumerate() {
-                anyhow::ensure!(inner.token_to_id(marker) == Some(8183 + i as u32), "invalid Spark marker {marker}");
+                anyhow::ensure!(inner.token_to_id(marker) == Some(user + i as u32), "invalid Spark marker {marker}");
             }
-            let mut eos = vec![8186, 8187];
-            if g.get("kazet.variant")?.as_str() == Some("chat") { eos.extend([8183, 8184, 8185]); }
+            let mut eos = vec![user + 3, user + 4];
+            if g.get(&format!("{ns}.variant"))?.as_str() == Some("chat") { eos.extend([user, user + 1, user + 2]); }
             return Ok(Self { inner, eos, bos: None,
-                special: (0..vocab).map(|id| id >= 8183).collect(), spm: false,
+                special: (0..vocab).map(|id| id >= user as usize).collect(), spm: false,
                 bytes: Default::default(), gbytes: Default::default() });
         }
         if Gguf::is_ple_only(&g.tensors) && !g.meta.contains_key("tokenizer.ggml.model") {

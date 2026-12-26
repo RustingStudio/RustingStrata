@@ -1,3 +1,5 @@
+#[path = "gpu.rs"]
+pub(super) mod gpu;
 use super::*;
 
 pub(super) enum Mixer {
@@ -16,44 +18,47 @@ impl Mixer {
     pub fn load(l: &Loader, i: usize) -> Result<Self> {
         let m = |name: &str, c, r| l.matrix(&format!("blk.{i}.{name}.weight"), c, r);
         let v = |name: &str, n| l.vector(&format!("blk.{i}.{name}.weight"), n);
-        Ok(match i {
-            0 | 2 | 4 => Self::Delta(Delta {
-                q: m("delta_q", 256, 128)?,
-                k: m("delta_k", 256, 128)?,
-                v: m("delta_v", 256, 384)?,
-                conv: m("delta_conv", 4, 640)?,
-                decay: m("delta_decay", 256, 4)?,
-                write: m("delta_write", 256, 4)?,
+        let d = l.dim;
+        let k = d / 8;
+        let vdim = if l.v11 { 128 } else { 96 };
+        let kv = if l.v11 { 128 } else { 256 };
+        Ok(match (l.v11, i) {
+            (true, 0 | 3 | 5 | 8) | (false, 0 | 2 | 4) => Self::Delta(Delta {
+                q: m("delta_q", d, 4 * k)?,
+                k: m("delta_k", d, 4 * k)?,
+                v: m("delta_v", d, 4 * vdim)?,
+                conv: m("delta_conv", 4, 8 * k + 4 * vdim)?,
+                decay: m("delta_decay", d, 4)?,
+                write: m("delta_write", d, 4)?,
                 bias: v("delta_decay_bias", 4)?,
                 scale: v("delta_decay_scale", 4)?,
-                down: m("delta_gate_down", 256, 16)?,
-                up: m("delta_gate_up", 16, 384)?,
-                norm: v("delta_norm", 96)?,
-                output: m("delta_output", 384, 256)?,
+                down: m("delta_gate_down", d, k / 2)?,
+                up: m("delta_gate_up", k / 2, 4 * vdim)?,
+                norm: v("delta_norm", vdim)?,
+                output: m("delta_output", 4 * vdim, d)?,
             }),
-            1 | 5 => Self::Mla(Mla {
-                q: m("attn_q", 256, 256)?,
-                kv: m("attn_kv_a", 256, 64)?,
-                norm: v("attn_kv_a_norm", 64)?,
-                rope: m("attn_k_rope", 256, 32)?,
-                kb: m("attn_k_b", 64, 128)?,
-                vb: m("attn_v_b", 64, 256)?,
-                output: m("attn_output", 256, 256)?,
+            (true, 2 | 7 | 9) | (false, 1 | 5) => Self::Mla(Mla {
+                q: m("attn_q", d, d)?,
+                kv: m("attn_kv_a", d, 2 * k)?,
+                norm: v("attn_kv_a_norm", 2 * k)?,
+                rope: m("attn_k_rope", d, k)?,
+                kb: m("attn_k_b", 2 * k, 4 * k)?,
+                vb: m("attn_v_b", 2 * k, d)?,
+                output: m("attn_output", d, d)?,
             }),
-            3 => Self::Attention(Attention {
-                q: m("attn_q", 256, 256)?,
-                k: m("attn_k", 256, 256)?,
-                v: m("attn_v", 256, 256)?,
-                output: m("attn_output", 256, 256)?,
+            _ => Self::Attention(Attention {
+                q: m("attn_q", d, d)?,
+                k: m("attn_k", d, kv)?,
+                v: m("attn_v", d, kv)?,
+                output: m("attn_output", d, d)?,
             }),
-            _ => unreachable!(),
         })
     }
     pub fn cache(&self) -> Cache {
         match self {
-            Self::Delta(_) => Cache::Delta {
-                history: vec![0.; 640 * 3],
-                state: vec![0.; 384 * 32],
+            Self::Delta(d) => Cache::Delta {
+                history: vec![0.; d.conv.data.len() / 4 * 3],
+                state: vec![0.; d.output.cols * (d.q.cols / 8)],
             },
             _ => Cache::Attention {
                 keys: Vec::new(),
@@ -92,18 +97,21 @@ impl Delta {
         let mut raw = self.q.mv(x);
         raw.extend(self.k.mv(x));
         raw.extend(self.v.mv(x));
-        let mut y = [0.; 640];
-        for i in 0..640 {
+        let n = raw.len();
+        let kd = x.len() / 8;
+        let vd = self.norm.len();
+        let mut y = vec![0.; n];
+        for i in 0..n {
             let w = self.conv.row(i);
             let mut s = raw[i] * w[0];
             for lag in 0..3 {
-                s += history[lag * 640 + i] * w[lag + 1];
+                s += history[lag * n + i] * w[lag + 1];
             }
             y[i] = s * sigmoid(s);
         }
-        history.copy_within(..1280, 640);
-        history[..640].copy_from_slice(&raw);
-        for head in y[..256].chunks_exact_mut(32) {
+        history.copy_within(..2 * n, n);
+        history[..n].copy_from_slice(&raw);
+        for head in y[..8 * kd].chunks_exact_mut(kd) {
             let len = squares(head).sqrt().max(1e-6);
             for t in head {
                 *t /= len;
@@ -111,20 +119,20 @@ impl Delta {
         }
         let decay = self.decay.mv(x);
         let write = self.write.mv(x);
-        let mut out = vec![0.; 384];
+        let mut out = vec![0.; 4 * vd];
         for h in 0..4 {
             let z = decay[h] + self.bias[h];
             let softplus = if z > 20. { z } else { z.exp().ln_1p() };
             let alpha = (-self.scale[h].exp() * softplus).exp();
             let beta = sigmoid(write[h]);
-            let q = &y[h * 32..h * 32 + 32];
-            let k = &y[128 + h * 32..160 + h * 32];
-            for j in h * 96..(h + 1) * 96 {
-                let row = &mut state[j * 32..j * 32 + 32];
+            let q = &y[h * kd..h * kd + kd];
+            let k = &y[4 * kd + h * kd..5 * kd + h * kd];
+            for j in h * vd..(h + 1) * vd {
+                let row = &mut state[j * kd..j * kd + kd];
                 for v in row.iter_mut() {
                     *v *= alpha;
                 }
-                let delta = beta * (y[256 + j] - dot(row, k));
+                let delta = beta * (y[8 * kd + j] - dot(row, k));
                 add(row, k, delta);
                 if active {
                     out[j] = dot(row, q);
@@ -134,7 +142,7 @@ impl Delta {
         if !active {
             return Vec::new();
         }
-        for head in out.chunks_exact_mut(96) {
+        for head in out.chunks_exact_mut(vd) {
             normalize(head, &self.norm);
         }
         for (v, g) in out.iter_mut().zip(self.up.mv(&self.down.mv(x))) {
@@ -180,18 +188,21 @@ impl Attention {
             return Vec::new();
         }
         let mut q = self.q.mv(x);
-        let mut out = [0.; 256];
-        let start = (pos + 1).saturating_sub(WINDOW) * 256;
+        let mut out = vec![0.; x.len()];
+        let kv = self.k.data.len() / x.len();
+        let group = x.len() / kv;
+        let start = (pos + 1).saturating_sub(if group == 1 { WINDOW } else { 1024 }) * kv;
         for (h, query) in q.chunks_exact_mut(64).enumerate() {
             rope(query, pos);
-            let r = h * 64..h * 64 + 64;
+            let offset = h / group * 64;
+            let r = offset..offset + 64;
             let mut scores: Vec<_> = keys[start..]
-                .chunks_exact(256)
+                .chunks_exact(kv)
                 .map(|k| dot(query, &k[r.clone()]) / 8.)
                 .collect();
             softmax(&mut scores);
-            for (p, v) in scores.into_iter().zip(values[start..].chunks_exact(256)) {
-                add(&mut out[r.clone()], &v[r.clone()], p);
+            for (p, v) in scores.into_iter().zip(values[start..].chunks_exact(kv)) {
+                add(&mut out[h * 64..h * 64 + 64], &v[r.clone()], p);
             }
         }
         self.output.mv(&out)
@@ -216,26 +227,28 @@ impl Mla {
         normalize(&mut latent, &self.norm);
         latents.extend(latent);
         let mut q = self.q.mv(x);
-        let mut out = [0.; 256];
-        for (h, query) in q.chunks_exact_mut(64).enumerate() {
-            let (content, rotary) = query.split_at_mut(32);
+        let mut out = vec![0.; x.len()];
+        let rank = x.len() / 4;
+        let half = rank / 2;
+        for (h, query) in q.chunks_exact_mut(rank).enumerate() {
+            let (content, rotary) = query.split_at_mut(half);
             rope(rotary, pos);
             // Absorb the key up-projection in the query and attend in latent space.
-            let mut absorbed = [0.; 64];
+            let mut absorbed = vec![0.; rank];
             for (i, &c) in content.iter().enumerate() {
-                add(&mut absorbed, self.kb.row(h * 32 + i), c);
+                add(&mut absorbed, self.kb.row(h * half + i), c);
             }
             let mut scores: Vec<_> = keys
-                .chunks_exact(32)
-                .zip(latents.chunks_exact(64))
-                .map(|(k, l)| (dot(&absorbed, l) + dot(rotary, k)) / 8.)
+                .chunks_exact(half)
+                .zip(latents.chunks_exact(rank))
+                .map(|(k, l)| (dot(&absorbed, l) + dot(rotary, k)) / (rank as f32).sqrt())
                 .collect();
             softmax(&mut scores);
-            let mut mixed = [0.; 64];
-            for (p, l) in scores.into_iter().zip(latents.chunks_exact(64)) {
+            let mut mixed = vec![0.; rank];
+            for (p, l) in scores.into_iter().zip(latents.chunks_exact(rank)) {
                 add(&mut mixed, l, p);
             }
-            for i in h * 64..h * 64 + 64 {
+            for i in h * rank..h * rank + rank {
                 out[i] = dot(self.vb.row(i), &mixed);
             }
         }

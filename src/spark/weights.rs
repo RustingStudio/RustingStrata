@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 
 pub(super) struct Loader<'a> {
     g: &'a Gguf,
+    pub v11: bool,
+    pub dim: usize,
     encoding: GgmlType,
     pub thresholds: [f32; 2],
     pub primes: [usize; 8],
@@ -13,15 +15,17 @@ pub(super) struct Loader<'a> {
 impl<'a> Loader<'a> {
     pub fn new(g: &'a Gguf, ctx: usize) -> Result<Self> {
         ensure!(is(g), "expected a Spark GGUF");
+        let ns = arch(g);
+        let v11 = ns == ARCH11;
         let string = |k: &str| {
             g.meta
-                .get(k)
+                .get(&format!("{ns}.{k}"))
                 .and_then(|v| v.as_str())
                 .with_context(|| format!("missing {k}"))
         };
-        let encoding = match g.get("kazet.layout_version")?.as_u64() {
+        let encoding = match g.get(&format!("{ns}.layout_version"))?.as_u64() {
             Some(1) => GgmlType::F32,
-            Some(2) => match string("kazet.encoding")? {
+            Some(2) => match string("encoding")? {
                 "F8_E4M3FN" => GgmlType::F8E4M3,
                 "Q4_K" => GgmlType::Q4K,
                 "Q6_K" => GgmlType::Q6K,
@@ -30,20 +34,20 @@ impl<'a> Loader<'a> {
             _ => anyhow::bail!("unsupported Spark layout"),
         };
         ensure!(
-            matches!(string("kazet.variant")?, "chat" | "base"),
+            matches!(string("variant")?, "chat" | "base"),
             "unsupported Spark variant"
         );
-        let model: Value = serde_json::from_str(string("kazet.model_json")?)?;
-        let ng: Value = serde_json::from_str(string("kazet.ngram_json")?)?;
+        let model: Value = serde_json::from_str(string("model_json")?)?;
+        let ng: Value = serde_json::from_str(string("ngram_json")?)?;
         // These are the dimensions and operations of the Spark V1 forward below.
         // Optimizer fields and the optional Base MTP head don't affect next-token logits.
         let cfg = &model["config"];
         let limit = g
-            .get("kazet.context_length")?
+            .get(&format!("{ns}.context_length"))?
             .as_u64()
             .context("invalid Spark context length")?;
         check_context(limit, ctx)?;
-        let expected = json!({
+        let mut expected = json!({
             "vocab_size":VOCAB,"d_model":256,"n_layers":6,"n_heads":4,"n_kv_heads":4,"head_dim":64,
             "d_ff":640,"moe_d_ff":256,"num_experts":8,"experts_per_token":2,"moe_layers":[2,3],
             "mixers":["GatedDelta","Mla","GatedDelta","Attention","GatedDelta","Mla"],
@@ -56,16 +60,37 @@ impl<'a> Loader<'a> {
             "attention_window":WINDOW,
             "ngram_memory":{"orders":[2,3],"heads":4,"rows":131072,"width":16,"pad_id":8191,"seed":0,"fuse_before":[1,2]}
         });
+        if v11 {
+            ensure!(
+                string("loop_policy")? == "direct_first",
+                "unsupported Spark loop policy"
+            );
+            let overrides = json!({
+                "vocab_size":16384,"d_model":512,"n_layers":10,"n_heads":8,"n_kv_heads":2,
+                "d_ff":2208,"moe_d_ff":384,"moe_layers":[],
+                "mixers":["GatedDelta","Attention","Mla","GatedDelta","Attention","GatedDelta","Attention","Mla","GatedDelta","Mla"],
+                "mla":{"n_heads":4,"content_dim":64,"rope_dim":64,"value_dim":128,"kv_rank":128},
+                "gated_delta":{"n_heads":4,"key_dim":64,"value_dim":128,"conv_size":4,"gate_rank":32,"chunk":64},
+                "looping":{"start":3,"len":4,"count":2},"attention_window":1024,
+                "ngram_memory":{"orders":[2,3],"heads":4,"rows":234375,"width":16,"pad_id":16379,"seed":0,"fuse_before":[1,3]}
+            });
+            expected
+                .as_object_mut()
+                .unwrap()
+                .extend(overrides.as_object().unwrap().clone());
+        }
         for (k, v) in expected.as_object().unwrap() {
             ensure!(cfg.get(k) == Some(v), "unsupported Spark config field {k}");
         }
         let mor = &cfg["mor"];
         ensure!(
-            mor["gate"] == "Plain" && mor["exited"] == "Visible" && mor["alpha"] == 1.0,
+            mor["gate"] == "Plain"
+                && mor["exited"] == "Visible"
+                && mor["alpha"] == if v11 { 0.1 } else { 1.0 },
             "unsupported Spark depth routing"
         );
         ensure!(
-            ng["config"] == cfg["ngram_memory"] && ng["vocab_size"] == VOCAB,
+            ng["config"] == cfg["ngram_memory"] && ng["vocab_size"] == vocab(g),
             "inconsistent Spark memory config"
         );
         let thresholds: [f32; 2] = serde_json::from_value(model["depth_thresholds"].clone())?;
@@ -80,6 +105,8 @@ impl<'a> Loader<'a> {
         );
         Ok(Self {
             g,
+            v11,
+            dim: if v11 { 512 } else { 256 },
             encoding,
             thresholds,
             primes,
@@ -107,7 +134,7 @@ impl<'a> Loader<'a> {
         // Only layout 2 uses GGML I8 as raw FP8 storage.
         let scale = if ty == GgmlType::F8E4M3 {
             ensure!(t.ty == 24, "expected I8 storage for {name}");
-            let key = format!("kazet.fp8_scale.{name}");
+            let key = format!("{}.fp8_scale.{name}", arch(self.g));
             self.g
                 .get(&key)?
                 .as_f32()

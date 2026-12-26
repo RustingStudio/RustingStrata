@@ -18,7 +18,7 @@ Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.
 [GigaChat 4](docs/MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb),
 [Muse Glimmer 1.5](docs/MODELS.md#muse-glimmer-15-30b),
 [NemoChonk Nano](docs/MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb),
-[Spark V1](docs/MODELS.md#sparkv1-10m-a7m)
+[SparkV1.1 50M](docs/MODELS.md#sparkv11-50m-chat), [Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m)
 and [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0).
 The GGUF types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
@@ -148,7 +148,8 @@ rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 
 Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
 usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
-[Spark V1](docs/MODELS.md#sparkv1-10m-a7m) runs on the CPU without extra flags.
+[SparkV1.1 50M](docs/MODELS.md#sparkv11-50m-chat) runs on CPU or CUDA with `--gpu`.
+[Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m) runs on the CPU without extra flags.
 
 ## Docs
 

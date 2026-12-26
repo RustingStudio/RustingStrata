@@ -9,13 +9,33 @@ use weights::{Loader, Tensor};
 
 // Spark V1 GGUFs retain the original architecture ID and metadata namespace.
 pub const ARCH: &str = "kazet";
+pub const ARCH11: &str = "spark11";
+
+pub fn arch(g: &Gguf) -> &'static str {
+    if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some(ARCH11) {
+        ARCH11
+    } else {
+        ARCH
+    }
+}
+pub fn vocab(g: &Gguf) -> usize {
+    if arch(g) == ARCH11 { 16384 } else { VOCAB }
+}
+pub fn default_ctx(g: &Gguf) -> usize {
+    if arch(g) == ARCH11 { 2048 } else { WINDOW }
+}
+
 pub const VOCAB: usize = 8192;
 pub const WINDOW: usize = 512;
 pub const MAX_CTX: usize = 32_768;
+const SCHEDULE11: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 3, 4, 5, 6, 7, 8, 9];
 const SCHEDULE: [usize; 10] = [0, 1, 2, 3, 2, 3, 2, 3, 4, 5];
 
 pub fn is(g: &Gguf) -> bool {
-    g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some(ARCH)
+    g.meta
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .is_some_and(|a| matches!(a, ARCH | ARCH11))
 }
 
 #[inline]
@@ -87,12 +107,12 @@ impl Fusion {
     fn load(l: &Loader, i: usize) -> Result<Self> {
         let name = |s: &str| format!("ngram.fusion.{i}.{s}");
         Ok(Self {
-            key: l.matrix(&name("key.weight"), 128, 256)?,
-            value: l.matrix(&name("value.weight"), 128, 256)?,
-            kbias: l.vector(&name("key.bias"), 256)?,
-            vbias: l.vector(&name("value.bias"), 256)?,
-            qn: l.vector(&name("query_norm.weight"), 256)?,
-            kn: l.vector(&name("key_norm.weight"), 256)?,
+            key: l.matrix(&name("key.weight"), 128, l.dim)?,
+            value: l.matrix(&name("value.weight"), 128, l.dim)?,
+            kbias: l.vector(&name("key.bias"), l.dim)?,
+            vbias: l.vector(&name("value.bias"), l.dim)?,
+            qn: l.vector(&name("query_norm.weight"), l.dim)?,
+            kn: l.vector(&name("key_norm.weight"), l.dim)?,
         })
     }
     fn apply(&self, x: &mut [f32], memory: &[f32]) {
@@ -101,7 +121,7 @@ impl Fusion {
         let mut k = self.key.mv(memory);
         add(&mut k, &self.kbias, 1.);
         normalize(&mut k, &self.kn);
-        let score = dot(&q, &k) / 16.;
+        let score = dot(&q, &k) / (x.len() as f32).sqrt();
         let gate = sigmoid(if score == 0. {
             0.
         } else {
@@ -121,9 +141,9 @@ struct Ffn {
 impl Ffn {
     fn load(l: &Loader, prefix: &str, width: usize) -> Result<Self> {
         Ok(Self {
-            gate: l.matrix(&format!("{prefix}ffn_gate.weight"), 256, width)?,
-            up: l.matrix(&format!("{prefix}ffn_up.weight"), 256, width)?,
-            down: l.matrix(&format!("{prefix}ffn_down.weight"), width, 256)?,
+            gate: l.matrix(&format!("{prefix}ffn_gate.weight"), l.dim, width)?,
+            up: l.matrix(&format!("{prefix}ffn_up.weight"), l.dim, width)?,
+            down: l.matrix(&format!("{prefix}ffn_down.weight"), width, l.dim)?,
         })
     }
     fn run(&self, x: &[f32]) -> Vec<f32> {
@@ -148,7 +168,9 @@ struct Block {
 impl Block {
     fn load(l: &Loader, i: usize) -> Result<Self> {
         let p = format!("blk.{i}.");
-        let (shared, moe) = if matches!(i, 2 | 3) {
+        let (shared, moe) = if l.v11 {
+            (Ffn::load(l, &p, 2208)?, None)
+        } else if matches!(i, 2 | 3) {
             let routers = (0..3)
                 .map(|pass| l.matrix(&format!("{p}ffn_router.{pass}.weight"), 256, 8))
                 .collect::<Result<_>>()?;
@@ -156,7 +178,7 @@ impl Block {
                 .map(|e| Ffn::load(l, &format!("{p}expert.{e}."), 256))
                 .collect::<Result<_>>()?;
             (
-                Ffn::load(l, &format!("{p}shared."), 256)?,
+                Ffn::load(l, &format!("{p}shared."), l.dim)?,
                 Some(Moe { routers, experts }),
             )
         } else {
@@ -164,8 +186,8 @@ impl Block {
         };
         Ok(Self {
             mixer: Mixer::load(l, i)?,
-            attn_norm: l.vector(&format!("{p}attn_norm.weight"), 256)?,
-            ffn_norm: l.vector(&format!("{p}ffn_norm.weight"), 256)?,
+            attn_norm: l.vector(&format!("{p}attn_norm.weight"), l.dim)?,
+            ffn_norm: l.vector(&format!("{p}ffn_norm.weight"), l.dim)?,
             shared,
             moe,
         })
@@ -197,15 +219,18 @@ impl Block {
     }
 }
 
-fn memory_rows(history: &[u32], mult: &[u64; 3], primes: &[usize; 8]) -> [usize; 8] {
+fn memory_rows(pad: u32, history: &[u32], mult: &[u64; 3], primes: &[usize; 8]) -> [usize; 8] {
     let mut tokens = history.iter().rev().copied();
-    let mut product = |i: usize| mult[i].wrapping_mul(tokens.next().unwrap_or(8191) as u64);
+    let mut product = |i: usize| mult[i].wrapping_mul(tokens.next().unwrap_or(pad) as u64);
     let bi = product(0) ^ product(1);
     let tri = bi ^ product(2);
     std::array::from_fn(|i| ((if i < 4 { bi } else { tri }) % primes[i] as u64) as usize)
 }
 
 pub struct Spark<'a> {
+    gpu: Option<mixer::gpu::Gpu>,
+    v11: bool,
+    schedule: &'static [usize],
     embedding: Matrix,
     norm: Vec<f32>,
     blocks: Vec<Block>,
@@ -222,30 +247,56 @@ pub struct Spark<'a> {
 impl<'a> Spark<'a> {
     pub fn new(g: &'a Gguf, ctx: usize) -> Result<Self> {
         let l = Loader::new(g, ctx)?;
-        let blocks = (0..6)
+        let schedule: &[usize] = if l.v11 { &SCHEDULE11 } else { &SCHEDULE };
+        let blocks = (0..if l.v11 { 10 } else { 6 })
             .map(|i| Block::load(&l, i))
             .collect::<Result<Vec<_>>>()?;
-        let cache = SCHEDULE.map(|i| blocks[i].mixer.cache()).into();
+        let cache = schedule.iter().map(|&i| blocks[i].mixer.cache()).collect();
         Ok(Self {
-            embedding: l.matrix("token_embd.weight", 256, VOCAB)?,
-            norm: l.vector("output_norm.weight", 256)?,
+            gpu: None,
+            v11: l.v11,
+            schedule,
+            embedding: l.matrix("token_embd.weight", l.dim, vocab(g))?,
+            norm: l.vector("output_norm.weight", l.dim)?,
             blocks,
             routers: (0..3)
-                .map(|i| l.vector(&format!("depth_router.{i}.weight"), 256))
+                .map(|i| l.vector(&format!("depth_router.{i}.weight"), l.dim))
                 .collect::<Result<_>>()?,
             thresholds: l.thresholds,
             tables: (0..8).map(|i| l.table(i)).collect::<Result<_>>()?,
             primes: l.primes,
             multipliers: l.multipliers,
-            fusion: [Fusion::load(&l, 1)?, Fusion::load(&l, 2)?],
+            fusion: [
+                Fusion::load(&l, 1)?,
+                Fusion::load(&l, if l.v11 { 3 } else { 2 })?,
+            ],
             cache,
             history: Vec::new(),
             ctx,
         })
     }
+    pub fn new_cuda(g: &'a Gguf, ctx: usize, device: usize) -> Result<Self> {
+        ensure!(arch(g) == ARCH11, "CUDA requires SparkV1.1");
+        let mut model = Self::new(g, ctx)?;
+        model.gpu = Some(mixer::gpu::Gpu::new(&model, device)?);
+        model.blocks.clear();
+        model.cache.clear();
+        Ok(model)
+    }
+    pub fn is_cuda(&self) -> bool {
+        self.gpu.is_some()
+    }
+
     pub fn reset(&mut self) {
         self.history.clear();
-        self.cache = SCHEDULE.map(|i| self.blocks[i].mixer.cache()).into();
+        if self.is_cuda() {
+            return;
+        }
+        self.cache = self
+            .schedule
+            .iter()
+            .map(|&i| self.blocks[i].mixer.cache())
+            .collect();
     }
     /// Only an exact extension can reuse a recurrent state. Diverging
     /// conversations must restart because a delta state cannot be truncated.
@@ -271,51 +322,97 @@ impl<'a> Spark<'a> {
             self.ctx
         );
         ensure!(
-            ids.iter().all(|&id| (id as usize) < VOCAB),
+            ids.iter()
+                .all(|&id| (id as usize) < self.embedding.data.len() / self.embedding.cols),
             "Spark token out of range"
         );
         let mut x = Vec::new();
-        for &id in ids {
+        let batch = if self.is_cuda() { mixer::gpu::BATCH } else { 1 };
+        let end = self.history.len() + ids.len();
+        let mut input = Vec::new();
+        for chunk in ids.chunks(batch) {
             let pos = self.history.len();
-            self.history.push(id);
-            let mut mem = [0.; 128];
-            let rows = memory_rows(&self.history, &self.multipliers, &self.primes);
-            for (i, t) in self.tables.iter().enumerate() {
-                t.lookup(rows[i], &mut mem[i * 16..i * 16 + 16]);
+            let n = chunk.len();
+            input.resize(640 * n, 0.);
+            let (embeddings, memory) = input.split_at_mut(512 * n);
+            for (j, &id) in chunk.iter().enumerate() {
+                self.history.push(id);
+                if self.is_cuda() {
+                    embeddings[j * 512..][..512].copy_from_slice(self.embedding.row(id as usize));
+                }
+                let mem = &mut memory[j * 128..][..128];
+                let rows = memory_rows(
+                    if self.v11 { 16379 } else { 8191 },
+                    &self.history,
+                    &self.multipliers,
+                    &self.primes,
+                );
+                for (i, t) in self.tables.iter().enumerate() {
+                    t.lookup(rows[i], &mut mem[i * 16..i * 16 + 16]);
+                }
             }
-            if !mem.iter().all(|v| v.is_finite()) {
+            if !memory.iter().all(|v| v.is_finite()) {
                 self.reset();
                 anyhow::bail!("nonfinite Spark memory row");
             }
+            if let Some(gpu) = &mut self.gpu {
+                let last = self.history.len() == end;
+                let result = gpu.forward(&input, pos, last);
+                if result.is_err() {
+                    self.reset();
+                    return result;
+                }
+                progress(n);
+                if last {
+                    return result;
+                }
+                continue;
+            }
+            let mem = &memory[..128];
+            let id = chunk[0];
             x = self.embedding.row(id as usize).to_vec();
             self.blocks[0].run(&mut x, &mut self.cache[0], pos, 0, true);
-            self.fusion[0].apply(&mut x, &mem);
+            self.fusion[0].apply(&mut x, mem);
             self.blocks[1].run(&mut x, &mut self.cache[1], pos, 0, true);
+            let v11 = self.v11;
+            let (start, len, passes) = if v11 {
+                self.blocks[2].run(&mut x, &mut self.cache[2], pos, 0, true);
+                (3, 4, 2)
+            } else {
+                (2, 2, 3)
+            };
             let mut active = true;
-            for pass in 0..3 {
-                let gate = sigmoid(dot(&self.routers[pass], &x));
+            for pass in 0..passes {
+                let direct = v11 && pass == 0;
+                let gate = if direct {
+                    1.
+                } else {
+                    sigmoid(dot(&self.routers[pass], &x)) * if v11 { 0.1 } else { 1. }
+                };
                 active &= pass == 0 || gate > self.thresholds[pass - 1];
-                // An exited token remains visible. Both mixers see the same
-                // frozen input and advance their state without changing x.
+                // Exited tokens still write to every mixer's independent cache.
                 let mut branch = x.clone();
                 if active {
-                    self.fusion[1].apply(&mut branch, &mem);
+                    self.fusion[1].apply(&mut branch, mem);
                 }
-                for i in 2..4 {
+                for i in start..start + len {
                     self.blocks[i].run(
                         &mut branch,
-                        &mut self.cache[i + 2 * pass],
+                        &mut self.cache[i + len * pass],
                         pos,
                         pass,
                         active,
                     );
                 }
-                if active {
+                if direct {
+                    x = branch;
+                } else if active {
                     add(&mut x, &branch, gate);
                 }
             }
-            self.blocks[4].run(&mut x, &mut self.cache[8], pos, 0, true);
-            self.blocks[5].run(&mut x, &mut self.cache[9], pos, 0, true);
+            for i in start + len * passes..self.schedule.len() {
+                self.blocks[self.schedule[i]].run(&mut x, &mut self.cache[i], pos, 0, true);
+            }
             progress(1);
         }
         normalize(&mut x, &self.norm);
@@ -340,18 +437,45 @@ mod tests {
             131101, 131111, 131113, 131129, 131143, 131149, 131171, 131203,
         ];
         assert_eq!(
-            memory_rows(&[8183], &mult, &primes),
+            memory_rows(8191, &[8183], &mult, &primes),
             [88635, 38307, 30918, 151, 10351, 104063, 104827, 73509]
         );
         assert_eq!(
-            memory_rows(&[7, 8183, 332, 854], &mult, &primes),
+            memory_rows(8191, &[7, 8183, 332, 854], &mult, &primes),
             [20269, 40811, 71371, 68384, 72138, 129154, 31416, 9394]
         );
         let large = [u64::MAX, 0, 0];
         assert_eq!(
-            memory_rows(&[2], &large, &primes)[0],
+            memory_rows(8191, &[2], &large, &primes)[0],
             ((u64::MAX - 1) % 131101) as usize
         );
+    }
+
+    #[test]
+    #[ignore = "set STRATA_SPARK11_DIR to the four Spark V1.1 Chat GGUFs"]
+    fn dialog27_reference() -> Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var("STRATA_SPARK11_DIR")?);
+        for fmt in ["F32", "F8", "Q6_K", "Q4_K"] {
+            let g = Gguf::open(&dir.join(format!("SparkV1.1-50M-chat-{fmt}.gguf")))?;
+            let tok = Tokenizer::from_gguf(&g)?;
+            let mut model = Spark::new(&g, 2048)?;
+            for (prompt, answer) in [
+                (
+                    "Tell me something cool",
+                    "The Moon is slowly moving away from Earth.",
+                ),
+                ("/think What is 2 + 2?", "<think>2 + 2 = 4.</think>\n4"),
+            ] {
+                model.reset();
+                let ids = tok.encode_special(&format!("<|user|>{prompt}<|assistant|>"), true)?;
+                let mut logits = model.prefill(&ids)?;
+                for id in tok.encode_special(&format!("{answer}<|end|>"), false)? {
+                    assert_eq!(crate::ops::argmax(&logits) as u32, id, "{fmt} {prompt}");
+                    logits = model.prefill(&[id])?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The reference scorer uses each file's own decoded weights. Quantizing
