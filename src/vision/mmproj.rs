@@ -20,7 +20,7 @@ impl ProjectorKind {
             "glm4v" => Self::Glm4V,
             "inkling2v" => Self::Inkling2V,
             "deepseek41v" => Self::DeepSeek41V,
-            "muse-glimmer-1.5" => Self::MuseGlimmer,
+            "muse-glimmer-1.5" | "muse-glimmer" => Self::MuseGlimmer,
             _ => return None,
         })
     }
