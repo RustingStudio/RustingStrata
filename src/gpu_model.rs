@@ -3804,13 +3804,12 @@ impl<'a> GpuModel<'a> {
         }
         w.flush()?;
         w.into_inner()?.sync_all()?;
-        drop(std::fs::File::open(&tmp)?);
         std::fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let df = std::fs::File::open(parent)?;
-                df.sync_all()?;
-            }
+        // Windows cannot open a directory with File::open. The file itself was synced above.
+        #[cfg(unix)]
+        {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            std::fs::File::open(parent)?.sync_all()?;
         }
         Ok(())
     }
