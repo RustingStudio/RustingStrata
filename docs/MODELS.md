@@ -77,7 +77,7 @@ types.
 
 ## SparkV1.1 50M Chat
 
-Use any of the four [SparkV1.1 Chat GGUFs](https://huggingface.co/rusting-studio/SparkV1.1-50M-A36M) from RustingLLM. F32, F8, Q6_K and Q4_K each include the tokenizer, chat template and n-gram tables.
+Use any of the four [SparkV1.1 Chat GGUFs](https://huggingface.co/rusting-studio/SparkV1.1-50M) from Hugging Face. F32, F8, Q6_K and Q4_K each include the tokenizer, chat template and n-gram tables.
 
 ```bash
 M=SparkV1.1-50M-chat-F32.gguf
