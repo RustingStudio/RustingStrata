@@ -260,8 +260,9 @@ fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() 
 /// kernel where the device refuses it); also 24 and 32 heads (3 and 4 a warp) on the wide f32 kernel.
 #[test]
 fn attn_sel_one_kv_head_matches_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (hd, nkv, ns) = (256usize, 90usize, 100usize);
     let cnt: Vec<i32> = vec![40, 17, 1, 33, 16, 0, 100];
     let nt = cnt.len();
@@ -290,6 +291,7 @@ fn attn_sel_one_kv_head_matches_host() {
             let o = &got[t * nh * hd..(t + 1) * nh * hd];
             assert!(if keys.is_empty() { o.iter().all(|&x| x == 0.0) } else { rel(o, &want) < tol }, "attn_sel {nh} heads query {t}: rel err {:e}", rel(o, &want));
         }
+    }
     }
 }
 
@@ -364,7 +366,7 @@ fn nemo_relu_sqr_matches_host_with_partial_block() {
 /// projections give exact rankings including ties.
 #[test]
 fn nemo_sparse_keys_and_attention_match_host() {
-    for (name, gpu) in common::backends_except(&["hip"]) {
+    for (name, gpu) in common::backends() {
         eprintln!("checking sparse attention on {name}");
         let g = &*gpu;
         for (n, nt) in [(2051usize, 6usize), (4099, 3), (4099, 20), (8193, 1)] {
@@ -417,6 +419,7 @@ fn nemo_sparse_keys_and_attention_match_host() {
                     }
                 }
             }
+            if name == "hip" { continue; }  // no nemo_attend there: `attn_sel` runs the attention
             g.nemo_attend(qdev.addr(), kdev.addr(), vdev.addr(), ids.addr(), out.addr(), n-nt, nt, nh, 1.0/16.0).unwrap();
             let got: Vec<f32> = common::down(g, &out);
             let err = rel(&got, &want);
@@ -435,7 +438,7 @@ fn nemo_sparse_keys_and_attention_match_host() {
 #[test]
 fn nemo_select_matches_reference() {
     let top = 2048usize;
-    for (name, gpu) in common::backends_except(&["hip"]) {
+    for (name, gpu) in common::backends() {
         let g = &*gpu;
         // (case, keys nk, queries nt)
         for (case, nk, nt) in [("random", 65536 + 37, 3), ("random", 2050, 4), ("random", 1027, 3), ("random", 3075, 4),
