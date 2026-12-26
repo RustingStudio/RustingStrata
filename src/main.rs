@@ -1307,7 +1307,7 @@ impl Engine {
             say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
             g.set_cvec(host)?;
         }
-        settings(self, self.chunk(), mtp);
+        settings(self, g.pf_chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
         if let Some(p) = &self.prompt_cache {

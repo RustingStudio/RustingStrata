@@ -388,7 +388,8 @@ flags work with the Qwen-family models only.
 - `--chunk`: without the flag, a GPU load that runs out of VRAM halves the chunk down to 512 and says so. With a fixed
   `--chunk N` the load fails. A model that cannot hold the arena loads a fixed 4096 instead (and halves that on the same
   retry); a `dynamic` load that still runs out of VRAM halves `STRATA_CHUNK_MAX` first, down to `STRATA_CHUNK_MIN`.
-- `--chunk dynamic`: one arena holds the expert pools from its start and the prompt's buffer at its top, so the VRAM a
+- `--chunk dynamic` uses GPU memory independently of `--arena`, which loads weights into system RAM.
+  One GPU arena holds the expert pools from its start and the prompt's buffer at its top, so the VRAM a
   prompt does not use stays with the experts (6180 slots resident against 6060 with `--chunk 2048` on a 16 GB card). A
   prompt longer than the buffer hands the coldest experts to a host buffer, page-locked where the backend registers it
   for writes, and the pools take that VRAM back after it. The buffer costs up to a quarter of the RAM, and that cap is

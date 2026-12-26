@@ -1275,17 +1275,16 @@ impl<'a> GpuModel<'a> {
         let up = |name: &str| -> anyhow::Result<GpuTensor> { arena.upload(&*gpu, &m.w.get(name)?) };
         let auto_min = auto.map_or(0, |(min, _)| min);
         let auto = auto.filter(|&(min, _)| chunk >= min && chunk > 0);
-        let auto_given = auto.is_some();
-        let arena_ok = auto.is_some() && Self::arena_possible(m, ns);
-        let auto = auto.filter(|_| arena_ok);
-        let chunk = match (auto_given, arena_ok) {
-            (true, false) => {
+        let blocked = auto.and_then(|_| Self::fixed_chunk_reason(m, ns));
+        let auto = auto.filter(|_| blocked.is_none());
+        let chunk = match blocked {
+            Some(reason) => {
                 let chunk = chunk.max(4096.min(ctx));
-                crate::say!("--chunk dynamic: no arena for this model, so the chunk stays {chunk}");
+                crate::say!("--chunk dynamic: {reason} prevents sharing GPU memory with the expert pool, using a fixed chunk of {chunk}");
                 chunk
             }
-            (false, false) if auto_min > chunk => {
-                crate::say!("--chunk dynamic: the chunk {chunk} is below the dynamic minimum {auto_min}, so this load has no arena");
+            None if auto_min > chunk => {
+                crate::say!("--chunk dynamic: the chunk {chunk} is below the dynamic minimum {auto_min}, so this load uses a fixed chunk");
                 chunk
             }
             _ => chunk,
@@ -2898,10 +2897,16 @@ impl<'a> GpuModel<'a> {
     /// mapped experts and the growing KV cache keep a fixed chunk instead, and only those loads run at a chunk other
     /// than the resting one.
     pub fn arena_possible(m: &Model, ns: usize) -> bool {
-        let c = &m.cfg;
-        c.is_moe() && c.mhc_streams == 0 && ns == 1 && m.loras.is_empty()
-            && !crate::expert_cache::map_wanted(m)
-            && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
+        Self::fixed_chunk_reason(m, ns).is_none()
+    }
+
+    fn fixed_chunk_reason(m: &Model, ns: usize) -> Option<&'static str> {
+        if !m.cfg.is_moe() { return Some("a dense model"); }
+        if m.cfg.mhc_streams != 0 { return Some("a multi-stream model"); }
+        if ns != 1 { return Some("--parallel above 1"); }
+        if !m.loras.is_empty() { return Some("an active LoRA"); }
+        if crate::expert_cache::map_wanted(m) { return Some("mapped experts"); }
+        std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0").then_some("a growing KV cache")
     }
 
     fn pf_set(&mut self, chunk: usize) -> anyhow::Result<bool> {
