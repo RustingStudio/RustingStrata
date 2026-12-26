@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 use super::Q8K;
 #[cfg(target_feature = "avx2")]
-use super::{AffineDot, avx2, int_dot4, uses_avx2_dot};
+use super::{AffineDot, avx2, int_dot4_with_policy, KQuantAccumPolicy, uses_avx2_dot};
 use crate::quant::GgmlType;
 use crate::weights::Tensor;
 
@@ -64,7 +64,7 @@ impl KPrefill {
                         dot,
                         dot2: avx2::$batch::<2>,
                         dot3: avx2::$batch::<3>,
-                        dot4: int_dot4(ty)?,
+                        dot4: int_dot4_with_policy(ty, KQuantAccumPolicy::ScalarOrder)?,
                         dot5: Some(avx2::$batch::<5>),
                         dot6: Some(avx2::$batch::<6>),
                         dot7: Some(avx2::$batch::<7>),
@@ -77,7 +77,7 @@ impl KPrefill {
                         dot,
                         dot2: avx2::$batch::<2>,
                         dot3: avx2::$batch::<3>,
-                        dot4: int_dot4(ty)?,
+                        dot4: int_dot4_with_policy(ty, KQuantAccumPolicy::ScalarOrder)?,
                         // Q5_K carries both `sumi` and `acc` per token; cap at 4 to avoid register spills.
                         dot5: None,
                         dot6: None,
