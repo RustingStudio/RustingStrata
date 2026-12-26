@@ -4539,7 +4539,7 @@ impl<'a> GpuModel<'a> {
         }).min(cap_delta).min(self.tmax() - 1);
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
-            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let next = if smp.is_raw_greedy() { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
         }
 
@@ -4731,8 +4731,10 @@ impl<'a> GpuModel<'a> {
         }
 
         let k_prop = toks.len() - 1;
-        let (n, next) = if greedy {
+        let (n, next) = if smp.is_raw_greedy() {
             self.verify_greedy(&toks, |am| (0..k_prop).take_while(|&i| am[i] == toks[i + 1]).count())?
+        } else if greedy {
+            self.verify_spec_sampled(&toks, smp)?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
@@ -4839,7 +4841,7 @@ impl<'a> GpuModel<'a> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().ext_draft.is_none() {
-            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let next = if smp.is_raw_greedy() { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
@@ -4894,8 +4896,10 @@ impl<'a> GpuModel<'a> {
             }
         }
         let start = self.pos;
-        let (n, next) = if greedy {
+        let (n, next) = if smp.is_raw_greedy() {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
+        } else if greedy {
+            self.verify_spec_sampled(&toks, smp)?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
@@ -4946,7 +4950,7 @@ impl<'a> GpuModel<'a> {
         let k = self.k;
         // No draft head (an image prompt dropped it, see `prefill_image`): plain steps.
         if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() {
-            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { self.step_sampled(t, smp)? };
+            let next = if smp.is_raw_greedy() { self.step_greedy(t)? } else { self.step_sampled(t, smp)? };
             return Ok((vec![t], next, 0));
         }
         let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
@@ -4965,7 +4969,7 @@ impl<'a> GpuModel<'a> {
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;
-            let next = if smp.temp <= 0.0 {
+            let next = if smp.is_raw_greedy() {
                 self.step_greedy(t)?
             } else {
                 self.step_sampled(t, smp)?
@@ -4986,7 +4990,7 @@ impl<'a> GpuModel<'a> {
             toks.push(d);
         }
         let start = self.pos;
-        let (n, next) = if smp.temp <= 0.0 {
+        let (n, next) = if smp.is_raw_greedy() {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
             self.verify_spec_sampled(&toks, smp)?
@@ -5032,7 +5036,7 @@ impl<'a> GpuModel<'a> {
                 toks.push(t);
                 toks.extend_from_slice(&draft);
                 let start = self.pos;
-                let (n, next) = if smp.temp <= 0.0 {
+                let (n, next) = if smp.is_raw_greedy() {
                     self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
                 } else {
                     self.verify_spec_sampled(&toks, smp)?
@@ -5063,7 +5067,7 @@ impl<'a> GpuModel<'a> {
             toks.push(t);
             toks.extend_from_slice(&draft);
             let start = self.pos;
-            let (n, next) = if smp.temp <= 0.0 {
+            let (n, next) = if smp.is_raw_greedy() {
                 self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
             } else {
                 self.verify_spec_sampled(&toks, smp)?
@@ -5092,7 +5096,7 @@ impl<'a> GpuModel<'a> {
         toks.push(t);
         toks.extend_from_slice(&draft);
         let start = self.pos;
-        let (n, next) = if smp.temp <= 0.0 {
+        let (n, next) = if smp.is_raw_greedy() {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
             self.verify_spec_sampled(&toks, smp)?
@@ -5129,7 +5133,7 @@ impl<'a> GpuModel<'a> {
         };
         if draft.is_empty() {
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&[t]); }
-            let next = if smp.temp <= 0.0 {
+            let next = if smp.is_raw_greedy() {
                 self.step_greedy(t)?
             } else {
                 self.step_sampled(t, smp)?
@@ -5141,7 +5145,7 @@ impl<'a> GpuModel<'a> {
         toks.push(t);
         toks.extend_from_slice(&draft);
         let start = self.pos;
-        let (n, next) = if smp.temp <= 0.0 {
+        let (n, next) = if smp.is_raw_greedy() {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
             self.verify_spec_sampled(&toks, smp)?
