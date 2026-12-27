@@ -218,11 +218,18 @@ fn qwen4exp_batched_prefill_matches_steps() {
     }
     assert!(same_bits(&want, &got), "prefill logits differ from the steps'");
     assert!(same_bits(&a.ple_hist, &b.ple_hist), "PLE history differs");
-    use rusting_strata::model::LayerState::*;
+    use rusting_strata::model::{KvBuf, LayerState::*};
+    fn same_kv(xs: &KvBuf, ys: &KvBuf) -> bool {
+        match (xs, ys) {
+            (KvBuf::F32(a), KvBuf::F32(b)) => same_bits(a, b),
+            (KvBuf::F16(a), KvBuf::F16(b)) => a.iter().map(|x| x.to_bits()).eq(b.iter().map(|y| y.to_bits())),
+            _ => false,
+        }
+    }
     for (il, (one, batch)) in a.layers.iter().zip(&b.layers).enumerate() {
         let equal = match (one, batch) {
             (Recurrent { conv, s }, Recurrent { conv: bc, s: bs }) => same_bits(conv, bc) && same_bits(s, bs),
-            (Attn { k, v, ik }, Attn { k: bk, v: bv, ik: bik }) => same_bits(k, bk) && same_bits(v, bv) && same_bits(ik, bik),
+            (Attn { k, v, ik }, Attn { k: bk, v: bv, ik: bik }) => same_kv(k, bk) && same_kv(v, bv) && same_bits(ik, bik),
             _ => false,
         };
         assert!(equal, "prefill state differs at layer {il}");

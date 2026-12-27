@@ -8,6 +8,7 @@ use crate::cpu_moe::{self, Q8K};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod delta_avx2;
+use crate::mellum::cpu as mellum;
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
 use anyhow::Context;
@@ -39,6 +40,8 @@ pub struct Model<'a> {
     ple: Option<Ple>,
     /// Precomputed F64 NeoX RoPE frequency profile for 1-D (non-M-RoPE) models.
     rope_default: Option<ops::RopeFreq>,
+    /// Mellum-specific local SWA NeoX + global YaRN RoPE profiles.
+    mellum_rope: Option<mellum::MellumRope>,
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
@@ -52,7 +55,7 @@ pub struct Model<'a> {
 struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
 
 #[inline]
-fn rope_cs_slice<'a>(
+pub(crate) fn rope_cs_slice<'a>(
     profile: Option<&ops::RopeFreq>,
     pos: usize,
     stack: &'a mut [(f32, f32); 128],
@@ -121,12 +124,16 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
     if (pos + 1) % QSA_POOL == 0 { finish(block); }
 }
 
+mod cpu_kv;
+mod flash_attention;
+pub use cpu_kv::{CpuKvPrecision, KvBuf};
+
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: one rotated QSA key per full block
     /// followed by the running mean contribution of any incomplete block.
-    Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32> },
 }
 
 pub struct State {
@@ -134,6 +141,8 @@ pub struct State {
     pub pos: usize,
     /// M-RoPE positions for the next token: `[t, y, x, z]`. Text tokens use `pos` in all four slots.
     pub rope_pos: [i32; 4],
+    /// Precision used by `LayerState::Attn` K/V storage in this state.
+    pub kv_precision: CpuKvPrecision,
     /// qwen4exp PLE: the last PLE_HIST normalized rows (hc * n_embd each, oldest first), and the two previous
     /// tokens (newest first, -1 for none) for the n-gram hash.
     pub ple_hist: Vec<f32>,
@@ -141,7 +150,13 @@ pub struct State {
 }
 
 impl State {
+    /// F32 reference CPU state (preserved for bit-exact reference checks and existing unit tests).
     pub fn new(c: &ModelConfig) -> State {
+        Self::new_with_kv(c, CpuKvPrecision::F32)
+    }
+
+    /// CPU state with explicit K/V cache precision (`F16` or `F32`).
+    pub fn new_with_kv(c: &ModelConfig, kv_precision: CpuKvPrecision) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
         let layers = c.layers.iter()
             .map(|k| match k {
@@ -149,11 +164,36 @@ impl State {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
-                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                LayerKind::Attn => LayerState::Attn {
+                    k: KvBuf::new(kv_precision),
+                    v: KvBuf::new(kv_precision),
+                    ik: Vec::new(),
+                },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State { layers, pos: 0, rope_pos: [0; 4], kv_precision, ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+    }
+
+    /// Reset all layer caches and positions while preserving the configured KV precision.
+    pub fn reset(&mut self, c: &ModelConfig) {
+        *self = Self::new_with_kv(c, self.kv_precision);
+    }
+
+    /// Logical K/V payload bytes currently stored across all attention layers.
+    pub fn kv_logical_bytes(&self) -> usize {
+        self.layers.iter().map(|l| match l {
+            LayerState::Attn { k, v, .. } => k.logical_bytes() + v.logical_bytes(),
+            LayerState::Recurrent { .. } => 0,
+        }).sum()
+    }
+
+    /// Retained allocated K/V buffer bytes across all attention layers.
+    pub fn kv_allocated_bytes(&self) -> usize {
+        self.layers.iter().map(|l| match l {
+            LayerState::Attn { k, v, .. } => k.allocated_bytes() + v.allocated_bytes(),
+            LayerState::Recurrent { .. } => 0,
+        }).sum()
     }
 }
 
@@ -161,7 +201,12 @@ impl State {
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
 
 impl Default for Mtp {
-    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() }, pos: 0 } }
+    fn default() -> Mtp {
+        Mtp {
+            kv: LayerState::Attn { k: KvBuf::new(CpuKvPrecision::F32), v: KvBuf::new(CpuKvPrecision::F32), ik: Vec::new() },
+            pos: 0,
+        }
+    }
 }
 
 impl<'a> Model<'a> {
@@ -202,9 +247,21 @@ impl<'a> Model<'a> {
         let _ = (x, il, hc);
     }
 
+    pub(crate) fn kquant_policy(&self) -> cpu_moe::KQuantAccumPolicy {
+        mellum::kquant_policy(&self.cfg)
+    }
+
+    fn reduction_policy(&self) -> ops::reductions::ReductionPolicy {
+        mellum::reduction_policy(&self.cfg)
+    }
+
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         let block = cpu_moe::affine_block_elems(t.ty).unwrap_or(256);
-        if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
+        if self.fast_matvec && t.cols % block == 0 {
+            cpu_moe::int_dot_with_policy(t.ty, self.kquant_policy())
+        } else {
+            None
+        }
     }
 
     fn mv(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
@@ -214,7 +271,7 @@ impl<'a> Model<'a> {
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &cpu_moe::q8o::MvCache) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
-        if self.fast_matvec && cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
+        if self.fast_matvec && mellum::uses_q8o(&self.cfg, t) {
             activation.matvec_q8o(t, x, &mut y);
         } else if let Some(dot) = self.integer_kernel(t) {
             activation.debug_check_input(x);
@@ -233,7 +290,7 @@ impl<'a> Model<'a> {
         if !self.fast_matvec || xs.len() <= 1 {
             return xs.iter().map(|x| self.mv(t, x)).collect();
         }
-        let mut ys = if cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
+        let mut ys = if mellum::uses_q8o(&self.cfg, t) {
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
             xq.matmul_q8o_packed(t, &refs)
         } else if let Some(dot) = self.integer_kernel(t) {
@@ -291,7 +348,8 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let norm = |w: &str, xs: &[Vec<f32>]| {
             let w = self.f(il, w);
-            xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::rms_norm(x, &w, c.eps, &mut h); h }).collect::<Vec<_>>()
+            let prec = self.reduction_policy().rms_norm;
+            xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::reductions::rms_norm_with(x, &w, c.eps, &mut h, prec); h }).collect::<Vec<_>>()
         };
         let hs = norm("attn_norm.weight", xs);
         let mix = self.mixer_batch(il, &hs, ls, pos, rope);
@@ -368,8 +426,13 @@ impl<'a> Model<'a> {
         if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
         let c = &self.cfg;
         let q = cpu_moe::q8o::MmCache::new();
-        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
-            .map(|p| self.route_layer_logits(il, p)).collect();
+        let gate = self.t(il, "ffn_gate_inp.weight");
+        let logits = if c.arch == mellum::ARCH {
+            hs.par_iter().map(|h| self.router_projection(&gate, h)).collect()
+        } else {
+            self.mm(&gate, hs, &q)
+        };
+        let routes: Vec<_> = logits.into_iter().map(|p| self.route_layer_logits(il, p)).collect();
         let n = c.n_expert;
         let mut by_expert = vec![Vec::new(); n];
         // Record each token's row in its experts' batches, in the order used by the scalar reduction.
@@ -673,7 +736,8 @@ impl<'a> Model<'a> {
             }
             None
         };
-        let rope_default = (cfg.mrope_sections.is_none() && cfg.n_rot > 0)
+        let mellum_rope = mellum::MellumRope::from_config(&cfg);
+        let rope_default = (mellum_rope.is_none() && cfg.mrope_sections.is_none() && cfg.n_rot > 0)
             .then(|| ops::RopeFreq::neox(cfg.n_rot, cfg.rope_base));
         let mut m = Model {
             cfg,
@@ -682,6 +746,7 @@ impl<'a> Model<'a> {
             draft_model,
             ple,
             rope_default,
+            mellum_rope,
             fast_matvec,
             lora_rt: HashMap::new(),
             #[cfg(feature = "cvec")]
@@ -1173,14 +1238,15 @@ impl<'a> Model<'a> {
     /// One decoder block (mixer and FFN, each with residual) on x at position `pos`.
     fn block(&self, il: usize, x: &mut [f32], ls: &mut LayerState, pos: usize, rope_pos: [i32; 4]) {
         let c = &self.cfg;
+        let norm_prec = self.reduction_policy().rms_norm;
         let mut h = vec![0f32; c.n_embd];
-        ops::rms_norm(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
+        ops::reductions::rms_norm_with(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h, norm_prec);
         let mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
         };
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
-        ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
+        ops::reductions::rms_norm_with(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h, norm_prec);
         let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
         for (a, b) in x.iter_mut().zip(&ffn) { *a += b; }
     }
@@ -1188,7 +1254,7 @@ impl<'a> Model<'a> {
     /// Logits of the output head on rms_norm(x) with weights `norm`.
     fn head(&self, x: &[f32], norm: &[f32]) -> Vec<f32> {
         let mut h = vec![0f32; self.cfg.n_embd];
-        ops::rms_norm(x, norm, self.cfg.eps, &mut h);
+        ops::reductions::rms_norm_with(x, norm, self.cfg.eps, &mut h, self.reduction_policy().rms_norm);
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
         // A dense rotated file's head is rotated, for the trunk and the MTP draft alike.
         let h = match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(&h), None => h };
@@ -1468,9 +1534,17 @@ impl<'a> Model<'a> {
         }).collect()
     }
 
+    /// Precomputed F64 RoPE frequency profile for layer `il` (Mellum local SWA NeoX / global YaRN, or default NeoX).
+    fn rope_profile(&self, il: usize) -> Option<&ops::RopeFreq> {
+        if let Some(m) = &self.mellum_rope {
+            return Some(m.select(self.cfg.swa[il]));
+        }
+        self.rope_default.as_ref()
+    }
+
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
-    fn rope(&self, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
-        if let Some(profile) = &self.rope_default {
+    fn rope(&self, il: usize, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
+        if let Some(profile) = self.rope_profile(il) {
             return profile.apply(x, kv_pos);
         }
         match self.cfg.mrope_sections {
@@ -1484,7 +1558,7 @@ impl<'a> Model<'a> {
             let start = pos + 1 - QSA_POOL;
             let mean = block.to_vec();
             ops::rms_norm(&mean, &self.f(il, "indexer.k_norm.weight"), self.cfg.eps, block);
-            self.rope(block, start, [start as i32; 4]);
+            self.rope(il, block, start, [start as i32; 4]);
         });
     }
 
@@ -1523,14 +1597,14 @@ impl<'a> Model<'a> {
         let qn = self.f(il, "indexer.q_norm.weight");
         let mut cs_stack = [(0.0f32, 0.0f32); 128];
         let mut cs_heap = Vec::new();
-        let q_rope_cs = rope_cs_slice(self.rope_default.as_ref(), pos, &mut cs_stack, &mut cs_heap);
+        let q_rope_cs = rope_cs_slice(self.rope_profile(il), pos, &mut cs_stack, &mut cs_heap);
         let mut q = vec![0f32; nh * d];
         for i in 0..nh {
             ops::rms_norm(&qr[i * d..(i + 1) * d], &qn, c.eps, &mut q[i * d..(i + 1) * d]);
             if let Some(cs) = q_rope_cs {
                 ops::apply_rope_neox_cs(&mut q[i * d..(i + 1) * d], cs);
             } else {
-                self.rope(&mut q[i * d..(i + 1) * d], pos, rope_pos);
+                self.rope(il, &mut q[i * d..(i + 1) * d], pos, rope_pos);
             }
         }
         let mut score = vec![0f32; nb];
@@ -1550,7 +1624,7 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
@@ -1573,7 +1647,7 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1584,36 +1658,43 @@ impl<'a> Model<'a> {
         let mut cs_stack = [(0.0f32, 0.0f32); 128];
         let mut cs_heap = Vec::new();
         let rope_cs = if use_rope {
-            rope_cs_slice(self.rope_default.as_ref(), pos, &mut cs_stack, &mut cs_heap)
+            rope_cs_slice(self.rope_profile(il), pos, &mut cs_stack, &mut cs_heap)
         } else {
             None
         };
+        let red = self.reduction_policy();
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
-            if let Some((qn, _)) = &norms { ops::rms_norm(&qg[i * qs..i * qs + hd], qn, c.eps, qh); }
+            if let Some((qn, _)) = &norms { ops::reductions::rms_norm_with(&qg[i * qs..i * qs + hd], qn, c.eps, qh, red.rms_norm); }
             else { qh.copy_from_slice(&qg[i * qs..i * qs + hd]); }
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(qh, cs); }
-            else if use_rope { self.rope(qh, pos, rope_pos); }
+            else if use_rope { self.rope(il, qh, pos, rope_pos); }
         }
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
-            if let Some((_, kn)) = &norms { ops::rms_norm(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh); }
+            if let Some((_, kn)) = &norms { ops::reductions::rms_norm_with(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh, red.rms_norm); }
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(kh, cs); }
-            else if use_rope { self.rope(kh, pos, rope_pos); }
+            else if use_rope { self.rope(il, kh, pos, rope_pos); }
         }
-        kc.extend_from_slice(&k);
-        vc.extend_from_slice(v);
+        kc.push_f32(&k);
+        vc.push_f32(v);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
-        if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64 {
+        if flash_attention::try_attention(
+            mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled(),
+            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks, red,
+        ) {
+            // Handled by blocked CPU Flash Attention (Mellum default or STRATA_CPU_FLASH_ATTN=1).
+        } else if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
+            && let (KvBuf::F32(keys), KvBuf::F32(values)) = (&*kc, &*vc) {
             out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
                 let start = group * 4 * hd;
-                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, kc, vc, cells.len(), scale,
+                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, keys, values, cells.len(), scale,
                     |i| (cells[i] * nkv + group / 2) * hd, ops::softmax);
             });
         } else {
@@ -1621,15 +1702,13 @@ impl<'a> Model<'a> {
             for i in 0..nh {
                 let g = i / (nh / nkv);
                 let qh = &q[i * hd..(i + 1) * hd];
-                for (&t, s) in cells.iter().zip(sc.iter_mut()) {
-                    let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                for (&t, score) in cells.iter().zip(sc.iter_mut()) {
+                    *score = kc.dot_slice((t * nkv + g) * hd, qh) * scale;
                 }
-                ops::softmax_sink(&mut sc, sinks.get(i).copied());
+                ops::reductions::softmax_sink_with(&mut sc, sinks.get(i).copied(), red.attn_softmax);
                 let oh = &mut out[i * hd..(i + 1) * hd];
                 for (&t, p) in cells.iter().zip(&sc) {
-                    let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                    for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                    vc.axpy_slice((t * nkv + g) * hd, *p, oh);
                 }
             }
         }
@@ -1680,16 +1759,29 @@ impl<'a> Model<'a> {
 
     /// Router scores, top-k and normalized weights: (expert, weight) pairs.
     pub fn route(&self, il: usize, h: &[f32]) -> Vec<(usize, f32)> {
-        self.route_layer_logits(il, self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
+        self.route_layer_logits(il, self.router_projection(&self.t(il, "ffn_gate_inp.weight"), h))
+    }
+
+    fn router_projection(&self, gate: &Tensor, h: &[f32]) -> Vec<f32> {
+        if self.cfg.arch == mellum::ARCH && gate.ty == crate::quant::GgmlType::F32 {
+            let mut logits = mellum::router_projection(gate, h);
+            self.lora_add(gate, h, &mut logits);
+            logits
+        } else {
+            self.mv(gate, h)
+        }
     }
 
     /// `route` from the router's output `p`.
     fn route_logits(&self, mut p: Vec<f32>) -> Vec<(usize, f32)> {
         let c = &self.cfg;
+        if c.arch == mellum::ARCH {
+            return mellum::route_logits(p, c.n_expert_used, c.expert_weights_scale);
+        }
         if c.router_sigmoid {
             for v in &mut p { *v = ops::sigmoid(*v); }
         } else {
-            ops::softmax(&mut p);
+            ops::reductions::softmax_with(&mut p, self.reduction_policy().router_softmax);
         }
         select_experts(&p, None, c.n_expert_used, c.expert_weights_scale)
     }
