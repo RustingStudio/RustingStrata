@@ -2073,7 +2073,8 @@ impl<'a> GpuModel<'a> {
             init_strategy,
         );
         let mut kv_tracker = arena::OwnedAllocTracker::default();
-        for l in layers.iter().chain(mtp_head.as_ref().map(|h| &h.layer)) {
+        for (il, l) in (range.start..).zip(&layers).chain(mtp_head.as_ref().map(|h| (c.n_layer, &h.layer))) {
+            if il < c.n_layer && crate::host_attn::on_host(il) { continue; }
             if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                 for b in kc.iter().chain(vc.iter()) {
                     kv_tracker.record(b, b.len());
@@ -2234,7 +2235,7 @@ impl<'a> GpuModel<'a> {
         }
         crate::say!(
             "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
-            mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
+            mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * range.clone().filter(|&il| c.layers[il] == LayerKind::Attn && !crate::host_attn::on_host(il)).count()),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
             if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
             cache.as_ref().map_or(String::new(), |x| if x.mapped() {
