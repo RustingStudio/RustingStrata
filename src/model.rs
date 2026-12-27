@@ -264,6 +264,20 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn projection(&self, t: &Tensor) -> cpu_moe::Projection {
+        use cpu_moe::Projection;
+        if self.cfg.arch == mellum::ARCH {
+            return cpu_moe::projection(self, t, false, false);
+        }
+        if !self.fast_matvec {
+            return Projection::Float;
+        }
+        if cpu_moe::q8o::q8o_opt_in() && t.ty != crate::quant::GgmlType::IQ4NL && cpu_moe::q8o::ggml_uses_q8o(t) {
+            return Projection::Q8O;
+        }
+        self.integer_kernel(t).map_or(Projection::Float, Projection::Q8K)
+    }
+
     fn mv(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
         self.mv_cached(t, x, &cpu_moe::q8o::MvCache::new())
     }
@@ -271,15 +285,16 @@ impl<'a> Model<'a> {
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &cpu_moe::q8o::MvCache) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
-        if self.fast_matvec && mellum::uses_q8o(&self.cfg, t) {
-            activation.matvec_q8o(t, x, &mut y);
-        } else if let Some(dot) = self.integer_kernel(t) {
-            activation.debug_check_input(x);
-            cpu_moe::matvec_q8k(t, activation.q8k.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
-        } else if self.fast_matvec {
-            t.matmul(x, 1, &mut y);
-        } else {
-            t.matvec(x, &mut y);
+        use cpu_moe::Projection;
+        match self.projection(t) {
+            Projection::Q8O => activation.matvec_q8o(t, x, &mut y),
+            Projection::Q8A => y = cpu_moe::q8o::matmul_q8a(t, &[x]).remove(0),
+            Projection::Q8K(dot) | Projection::PartialQ8K(dot) => {
+                activation.debug_check_input(x);
+                cpu_moe::matvec_q8k(t, activation.q8k.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
+            }
+            Projection::Float if self.fast_matvec => t.matmul(x, 1, &mut y),
+            Projection::Float => t.matvec(x, &mut y),
         }
         self.lora_add(t, x, &mut y);
         y
@@ -287,19 +302,29 @@ impl<'a> Model<'a> {
 
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &cpu_moe::q8o::MmCache) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || xs.len() <= 1 {
+        use cpu_moe::Projection;
+        let layout = self.projection(t);
+        if xs.len() <= 1 || (!self.fast_matvec && matches!(layout, Projection::Float)) {
             return xs.iter().map(|x| self.mv(t, x)).collect();
         }
-        let mut ys = if mellum::uses_q8o(&self.cfg, t) {
+        let mut ys = if matches!(layout, Projection::Q8O) {
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
             xq.matmul_q8o_packed(t, &refs)
-        } else if let Some(dot) = self.integer_kernel(t) {
+        } else if matches!(layout, Projection::Q8A) {
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            cpu_moe::q8o::matmul_q8a(t, &refs)
+        } else if let Projection::Q8K(dot) | Projection::PartialQ8K(dot) = layout {
             #[cfg(debug_assertions)]
             {
                 let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
                 xq.debug_check_inputs(&refs);
             }
-            cpu_moe::matmul_q8k(t, xq.q8k.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
+            let inputs = xq.q8k.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect());
+            if matches!(layout, Projection::PartialQ8K(_)) {
+                cpu_moe::partial_q8k::matmul_q8k_partial(t, inputs, dot)
+            } else {
+                cpu_moe::matmul_q8k(t, inputs, dot)
+            }
         } else {
             // Any format with a row decoder can batch here. Decode each row only once.
             let input: Vec<f32> = xs.iter().flatten().copied().collect();
@@ -423,7 +448,9 @@ impl<'a> Model<'a> {
     /// `moe` of each of `hs`. The tokens are grouped by expert, so an expert's rows are read once for every token of
     /// the chunk that routes to it; each token's sum keeps its route's order, so the bits are those of `moe`.
     fn moe_batch(&self, il: usize, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
+        if (!self.fast_matvec && self.cfg.arch != mellum::ARCH) || hs.len() <= 1 {
+            return hs.iter().map(|h| self.moe(il, h)).collect();
+        }
         let c = &self.cfg;
         let q = cpu_moe::q8o::MmCache::new();
         let gate = self.t(il, "ffn_gate_inp.weight");
@@ -1797,11 +1824,19 @@ impl<'a> Model<'a> {
 
     /// Router, top-k and the weighted sum of routed experts (no shared expert).
     pub fn routed_experts(&self, il: usize, h: &[f32]) -> Vec<f32> {
-        let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
+        self.project_routed_experts(il, h, &self.route(il, h))
+    }
+
+    pub(crate) fn project_expert(&self, il: usize, e: usize, h: &[f32]) -> Vec<f32> {
         let n = self.cfg.n_expert;
+        let t = |name| self.t(il, name).expert(e, n);
+        self.ffn(il, &t("ffn_gate_exps.weight"), &t("ffn_up_exps.weight"), &t("ffn_down_exps.weight"),
+            "ffn_down_exps.weight", Some(e), h)
+    }
+
+    pub(crate) fn project_routed_experts(&self, il: usize, h: &[f32], route: &[(usize, f32)]) -> Vec<f32> {
         let mut y = vec![0f32; self.cfg.n_embd];
-        let route = self.route(il, h);
-        let expert = |&(e, _): &(usize, f32)| self.ffn(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), h);
+        let expert = |&(e, _): &(usize, f32)| self.project_expert(il, e, h);
         // One expert's matvecs are too small to keep every core busy (512 rows on Qwen4), so the experts run side by
         // side. Each output is the same either way and the sum keeps the route's order: same bits.
         let outs: Vec<Vec<f32>> = route.par_iter().map(expert).collect();

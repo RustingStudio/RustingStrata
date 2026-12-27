@@ -5043,6 +5043,9 @@ fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32], pol
 
 /// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert).
 pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
+    if m.cfg.arch == crate::mellum::config::ARCH {
+        return m.project_routed_experts(il, h, sel);
+    }
     let c = &m.cfg;
     let mut y = vec![0f32; c.n_embd];
     if sel.is_empty() { return y; }
@@ -5081,12 +5084,63 @@ impl<T> Clone for SendPtr<T> { fn clone(&self) -> Self { *self } }
 unsafe impl<T: Send> Send for SendPtr<T> {}
 unsafe impl<T: Send> Sync for SendPtr<T> {}
 
+type Q8KDot = fn(&[u8], &[Q8K]) -> f32;
+
+/// Activation layout selected before choosing any row or batched kernel.
+#[derive(Clone, Copy)]
+pub(crate) enum Projection {
+    Float,
+    Q8O,
+    Q8A,
+    Q8K(Q8KDot),
+    PartialQ8K(Q8KDot),
+}
+
+/// Mellum's verified integer contracts follow llama.cpp 7b923e6's CPU type
+/// traits. A 896-column row can hold 28 Q8_0 blocks, but cannot hold whole
+/// K-quant or superblock IQ weights. Keep the legacy dispatch for other models.
+pub(crate) fn projection(m: &Model, t: &Tensor, q8o_opt_in: bool, legacy_partial: bool) -> Projection {
+    use GgmlType::*;
+    if m.cfg.arch == crate::mellum::config::ARCH {
+        return match t.ty {
+            // Keep the validated F32 activation path for floating weights.
+            F32 | F16 | BF16 => Projection::Float,
+            Q4_0 | Q5_0 | Q8_0 | IQ4NL if t.cols % 32 == 0 => Projection::Q8O,
+            Q4_1 | Q5_1 if t.cols % 32 == 0 => Projection::Q8A,
+            Q2K | Q3K | Q4K | Q5K | Q6K | IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S
+            | IQ3XXS | IQ3S | IQ4XS if t.cols % 256 == 0 => {
+                int_dot_with_policy(t.ty, m.kquant_policy()).map_or(Projection::Float, Projection::Q8K)
+            }
+            _ => Projection::Float,
+        };
+    }
+    if q8o_opt_in && t.ty != IQ4NL && q8o::ggml_uses_q8o(t) {
+        return Projection::Q8O;
+    }
+    if legacy_partial && q8o_opt_in && partial_q8k::partial_q8k_eligible(t.ty, t.cols)
+        && let Some(dot) = partial_q8k::partial_block_dot(t.ty)
+    {
+        return Projection::PartialQ8K(dot);
+    }
+    int_dot_with_policy(t.ty, m.kquant_policy()).map_or(Projection::Float, Projection::Q8K)
+}
+
+fn fused_q8k_dot(layout: Projection) -> Q8KDot {
+    match layout {
+        Projection::Q8K(dot) | Projection::PartialQ8K(dot) => dot,
+        Projection::Q8O => |_, _| unreachable!("Q8_0 activation uses its own row kernel"),
+        _ => unreachable!("fused experts require Q8_0 or Q8_K activations"),
+    }
+}
+
 /// Whether the fused CPU experts support layer `il` (integer kernels for gate, up and down, no rotation).
 pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
     let t = |s: &str| m.w.layer(il, s).ok();
     let (Some(g), Some(u), Some(d)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight")) else { return false };
-    m.cfg.hadamard.is_none() && g.ty == u.ty && float_dot(g.ty).is_none() && float_dot(d.ty).is_none()
-        && int_dot(g.ty).is_some() && int_dot(d.ty).is_some()
+    m.cfg.hadamard.is_none() && g.ty == u.ty && [&g, &d].into_iter().all(|t| {
+        float_dot(t.ty).is_none()
+            && matches!(projection(m, t, q8o::q8o_opt_in(), true), Projection::Q8O | Projection::Q8K(_) | Projection::PartialQ8K(_))
+    })
 }
 
 /// Claim a chunk from any ready expert, favoring the last expert this worker visited for locality.
@@ -5194,12 +5248,14 @@ impl DecodeExpertScratch {
         if k == 0 { return &self.combined; }
         let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
         let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
-        let gate_q8o = q8o_on && gate.ty == up.ty && q8o::ggml_uses_q8o(&gate);
-        let down_q8o = q8o_on && q8o::ggml_uses_q8o(&down);
-        let gate_partial = partial_q8k::partial_q8k_eligible(gate.ty, ne) && q8o_on;
-        let down_partial = partial_q8k::partial_q8k_eligible(down.ty, ff) && q8o_on;
-        let dg = if gate_partial { partial_q8k::partial_block_dot(gate.ty).unwrap() } else { int_dot_with_policy(gate.ty, m.kquant_policy()).unwrap() };
-        let dd = if down_partial { partial_q8k::partial_block_dot(down.ty).unwrap() } else { int_dot_with_policy(down.ty, m.kquant_policy()).unwrap() };
+        let gate_layout = projection(m, &gate, q8o_on, true);
+        let down_layout = projection(m, &down, q8o_on, true);
+        let gate_q8o = matches!(gate_layout, Projection::Q8O);
+        let down_q8o = matches!(down_layout, Projection::Q8O);
+        let gate_partial = matches!(gate_layout, Projection::PartialQ8K(_));
+        let down_partial = matches!(down_layout, Projection::PartialQ8K(_));
+        let dg = fused_q8k_dot(gate_layout);
+        let dd = fused_q8k_dot(down_layout);
         if gate_q8o {
             q8o::quantize_q8o_into(h, &mut self.input_q8o);
         } else {
@@ -5588,10 +5644,12 @@ impl MultiExpertScratch {
         }
         let ng = self.g_exp.len();
 
-        let gate_q8o = q8o_on && gate.ty == up.ty && q8o::ggml_uses_q8o(&gate);
-        let down_q8o = q8o_on && q8o::ggml_uses_q8o(&down);
-        let gate_partial = partial_q8k::partial_q8k_eligible(gate.ty, ne) && q8o_on;
-        let down_partial = partial_q8k::partial_q8k_eligible(down.ty, ff) && q8o_on;
+        let gate_layout = projection(m, &gate, q8o_on, true);
+        let down_layout = projection(m, &down, q8o_on, true);
+        let gate_q8o = matches!(gate_layout, Projection::Q8O);
+        let down_q8o = matches!(down_layout, Projection::Q8O);
+        let gate_partial = matches!(gate_layout, Projection::PartialQ8K(_));
+        let down_partial = matches!(down_layout, Projection::PartialQ8K(_));
 
         if gate_q8o {
             if self.inputs_q8o.len() < hs.len() { self.inputs_q8o.resize_with(hs.len(), Vec::new); }
@@ -5614,9 +5672,9 @@ impl MultiExpertScratch {
         }
 
         let (dg, dg4, dg8) = if gate_partial {
-            (partial_q8k::partial_block_dot(gate.ty).unwrap(), partial_q8k::partial_block_dot4(gate.ty), None)
+            (fused_q8k_dot(gate_layout), partial_q8k::partial_block_dot4(gate.ty), None)
         } else {
-            (int_dot_with_policy(gate.ty, m.kquant_policy()).unwrap(), int_dot4_with_policy(gate.ty, m.kquant_policy()), int_dot8(gate.ty))
+            (fused_q8k_dot(gate_layout), int_dot4_with_policy(gate.ty, m.kquant_policy()), int_dot8(gate.ty))
         };
         let dgo = if gate_partial || gate_q8o { None } else { int_dot16_off(gate.ty).zip(int_dot8_off(gate.ty)) };
         if dgo.is_some() {
@@ -5634,9 +5692,9 @@ impl MultiExpertScratch {
             }
         }
         let (dd, dd4, dd8, dd16) = if down_partial {
-            (partial_q8k::partial_block_dot(down.ty).unwrap(), partial_q8k::partial_block_dot4(down.ty), None, None)
+            (fused_q8k_dot(down_layout), partial_q8k::partial_block_dot4(down.ty), None, None)
         } else {
-            (int_dot_with_policy(down.ty, m.kquant_policy()).unwrap(), int_dot4_with_policy(down.ty, m.kquant_policy()), int_dot8(down.ty), int_dot16(down.ty))
+            (fused_q8k_dot(down_layout), int_dot4_with_policy(down.ty, m.kquant_policy()), int_dot8(down.ty), int_dot16(down.ty))
         };
 
         #[cfg(target_feature = "avx2")]
@@ -6020,6 +6078,9 @@ pub fn expert_rows(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize
 }
 
 pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Vec<f32> {
+    if m.cfg.arch == crate::mellum::config::ARCH {
+        return pairs.par_iter().flat_map_iter(|&(t, e, _)| m.project_expert(il, e, &hs[t])).collect();
+    }
     let c = &m.cfg;
     if pairs.is_empty() { return vec![]; }
     let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
@@ -7258,8 +7319,47 @@ mod tests {
     /// Build a synthetic 1-layer quantized `qwen3moe` GGUF (`n_embd=256, n_ff_exp=256, n_expert=4`)
     /// so `MultiExpertScratch` and `DecodeExpertScratch` can be verified bit-for-bit against
     /// `experts_multi` and `experts` without needing an external model file.
+    #[test]
+    fn mellum_experts_use_the_same_contract_at_896_and_2304() {
+        let path = std::env::temp_dir().join(format!("strata-mellum-expert-layout-{}.gguf", std::process::id()));
+        for (gate_ty, gate_id) in [(GgmlType::Q4_0, 2), (GgmlType::Q4K, 12), (GgmlType::IQ4NL, 20)] {
+            make_quant_moe_fixture(&path, (2304, 896), gate_ty, gate_id, GgmlType::Q8_0, 8);
+            let g = crate::gguf::Gguf::open(&path).unwrap();
+            let mut m = Model::load(&g).unwrap();
+            let down = m.w.layer(0, "ffn_down_exps.weight").unwrap();
+            assert!(matches!(projection(&m, &down, false, true), Projection::Q8K(_)));
+            assert!(matches!(projection(&m, &down, true, true), Projection::Q8O));
+            m.cfg.arch = crate::mellum::config::ARCH.into();
+            let hs: Vec<Vec<f32>> = (0..2).map(|t| {
+                (0..2304).map(|i| ((i * 43 + t * 19) % 131) as f32 / 130.0 - 0.5).collect()
+            }).collect();
+            let sels = vec![vec![(1, 0.75), (0, 0.25)], vec![(1, 0.625), (2, 0.375)]];
+            assert!(fused_experts_supported(&m, 0));
+            let mut single = DecodeExpertScratch::new();
+            let mut multi = MultiExpertScratch::new();
+            let batch = multi.run(&m, 0, &hs, &sels).unwrap();
+            let pairs = [(0, 1, 0.75), (0, 0, 0.25), (1, 1, 0.625), (1, 2, 0.375)];
+            let two_pass = expert_rows_two_pass(&m, 0, &hs, &pairs);
+            for (t, h) in hs.iter().enumerate() {
+                let expected = m.project_routed_experts(0, h, &sels[t]);
+                let decode = single.run_with_q8o(&m, 0, h, &sels[t], false);
+                for (i, ((&expected, &decode), &batched)) in expected.iter().zip(decode).zip(&batch[t * 2304..][..2304]).enumerate() {
+                    let fallback = sels[t][0].1 * two_pass[t * 4608 + i] + sels[t][1].1 * two_pass[t * 4608 + 2304 + i];
+                    let tolerance = 1e-5 * expected.abs().max(1.0);
+                    assert!((expected - decode).abs() <= tolerance, "{gate_ty:?} decode {i}: {expected} vs {decode}");
+                    assert!((expected - batched).abs() <= tolerance, "{gate_ty:?} batch {i}: {expected} vs {batched}");
+                    assert_eq!(expected.to_bits(), fallback.to_bits());
+                }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     fn make_quant_moe_gguf(path: &std::path::Path, gate_ty: GgmlType, gate_id: u32, down_ty: GgmlType, down_id: u32) {
-        const N: usize = 256;
+        make_quant_moe_fixture(path, (256, 256), gate_ty, gate_id, down_ty, down_id);
+    }
+
+    fn make_quant_moe_fixture(path: &std::path::Path, (width, ff): (usize, usize), gate_ty: GgmlType, gate_id: u32, down_ty: GgmlType, down_id: u32) {
         const N_EXPERT: usize = 4;
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
@@ -7269,21 +7369,21 @@ mod tests {
         s(&mut kvs, "general.architecture", "qwen3moe");
         s(&mut kvs, "tokenizer.ggml.model", "gpt2");
         u(&mut kvs, "qwen3moe.block_count", 1);
-        u(&mut kvs, "qwen3moe.embedding_length", N as u32);
-        u(&mut kvs, "qwen3moe.feed_forward_length", N as u32);
+        u(&mut kvs, "qwen3moe.embedding_length", width as u32);
+        u(&mut kvs, "qwen3moe.feed_forward_length", width as u32);
         u(&mut kvs, "qwen3moe.attention.head_count", 4);
         u(&mut kvs, "qwen3moe.attention.head_count_kv", 2);
         u(&mut kvs, "qwen3moe.attention.key_length", 64);
         w_kv(&mut kvs, "qwen3moe.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
         u(&mut kvs, "qwen3moe.expert_count", N_EXPERT as u32);
         u(&mut kvs, "qwen3moe.expert_used_count", 2);
-        u(&mut kvs, "qwen3moe.expert_feed_forward_length", N as u32);
+        u(&mut kvs, "qwen3moe.expert_feed_forward_length", ff as u32);
 
         let mut hdr = Vec::new();
         let mut body = Vec::new();
         let mut seed = 0x1234_5678u32;
         let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed };
-        let n = N as u64;
+        let (n, ff) = (width as u64, ff as u64);
         {
             let mut add_f32 = |name: &str, dims: &[u64], scale: f32| {
                 let n: usize = dims.iter().map(|&d| d as usize).product();
@@ -7332,9 +7432,9 @@ mod tests {
             body.extend_from_slice(&raw);
             while body.len() % 32 != 0 { body.push(0); }
         };
-        add_q("blk.0.ffn_gate_exps.weight", &[n, n, N_EXPERT as u64], gate_ty, gate_id);
-        add_q("blk.0.ffn_up_exps.weight", &[n, n, N_EXPERT as u64], gate_ty, gate_id);
-        add_q("blk.0.ffn_down_exps.weight", &[n, n, N_EXPERT as u64], down_ty, down_id);
+        add_q("blk.0.ffn_gate_exps.weight", &[n, ff, N_EXPERT as u64], gate_ty, gate_id);
+        add_q("blk.0.ffn_up_exps.weight", &[n, ff, N_EXPERT as u64], gate_ty, gate_id);
+        add_q("blk.0.ffn_down_exps.weight", &[ff, n, N_EXPERT as u64], down_ty, down_id);
         let mut gg = Vec::new();
         gg.extend(b"GGUF");
         gg.extend(3u32.to_le_bytes());

@@ -7,16 +7,9 @@
 pub(crate) use super::config::ARCH;
 use crate::config::ModelConfig;
 use crate::cpu_moe::kquant_fma::{self, KQuantAccumPolicy};
-use crate::cpu_moe::q8o;
 use crate::ops::RopeFreq;
 use crate::ops::reductions::ReductionPolicy;
 use crate::weights::Tensor;
-
-/// Mellum uses `Q8O` for 32-element quantized projections (e.g. 896-column `ffn_down_exps`).
-#[inline]
-pub(crate) fn uses_q8o(cfg: &ModelConfig, t: &Tensor) -> bool {
-    (cfg.mellum_rope.is_some() || q8o::q8o_opt_in()) && q8o::ggml_uses_q8o(t)
-}
 
 /// Mellum uses blocked CPU Flash Attention on compatible CPU paths.
 /// Non-Mellum models remain behind the explicit `STRATA_CPU_FLASH_ATTN=1` opt-in.
@@ -492,8 +485,5 @@ mod tests {
         });
         assert_eq!(reduction_policy(&cfg), ReductionPolicy::FP64_ACCUM);
         assert_eq!(kquant_policy(&cfg), KQuantAccumPolicy::SimdFma);
-        let dummy = [0u8; 34 * 28];
-        let q8_down = Tensor { ty: GgmlType::Q8_0, cols: 896, rows: 1, data: &dummy, scale: 1.0 };
-        assert!(uses_q8o(&cfg, &q8_down));
     }
 }
