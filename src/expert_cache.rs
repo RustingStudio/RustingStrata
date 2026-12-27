@@ -99,7 +99,6 @@ fn pool_slots(frac: f64, k: usize, min: usize) -> usize { crate::gpu_arena::pool
 /// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
 /// something to say.
 fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
-    let _strict = crate::backend::strict_margin();
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
     loop {
         let r = specs.iter().map(|&(slot_bytes, k)| {
@@ -407,7 +406,10 @@ impl ExpertCache {
         self.pools.clear();
         // Queued work may still read the old pools; the backend frees them for good at this sync.
         gpu.sync_freed()?;
-        self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
+        self.pools = {
+            let _strict = crate::backend::strict_margin();
+            alloc_pools(gpu, &self.specs, frac, 1, self.margin)?
+        };
         self.fill(m, gpu, false)?;
         Ok(true)
     }
@@ -418,20 +420,22 @@ impl ExpertCache {
 
     /// Storage strategy reported to the shared `gpu_arena` contract.
     pub fn storage_strategy(&self) -> crate::gpu_arena::StorageStrategy {
-        crate::gpu_arena::StorageStrategy::select_for_capability(self.arena, false, self.mapped)
+        // The prefill slab is one contiguous allocation shared with the pools.
+        crate::gpu_arena::StorageStrategy::select_for_capability(false, false, self.mapped)
     }
 
     /// Estimate a `gpu_arena::ExpertBudgetReservation` before pool allocation (used by load-time
     /// `DeviceLedger` sizing to account for lookup table metadata and mapped/contiguous strategy).
     pub fn planned_budget_reservation(
-        m: &Model,
+        m: &dyn ExpertSource,
         target_bytes: usize,
+        mapped: bool,
     ) -> anyhow::Result<crate::gpu_arena::ExpertBudgetReservation> {
-        if map_wanted(m) {
+        if mapped {
             return Ok(crate::gpu_arena::ExpertBudgetReservation::mapped());
         }
-        let moe_layers = (0..m.cfg.n_layer).filter(|&il| m.cfg.is_moe_layer(il)).count();
-        let total_experts = moe_layers.saturating_mul(m.cfg.n_expert);
+        let moe_layers = (0..m.n_layer()).filter(|&il| m.is_moe(il)).count();
+        let total_experts = moe_layers.saturating_mul(m.n_expert());
         let layer_table_bytes = total_experts.saturating_mul(std::mem::size_of::<i32>());
         crate::gpu_arena::ExpertBudgetReservation::contiguous(0, target_bytes, 0)
             .with_metadata_bytes(layer_table_bytes)
@@ -455,8 +459,9 @@ impl ExpertCache {
     }
 
     /// Unified reclamation entrypoint bridging `gpu_arena::ReclamationTarget` to upstream `fit_below`
-    /// or `resize` without duplicating eviction/relocation logic.
-    pub(crate) fn reclaim(&mut self, m: &Model, gpu: &dyn Backend, target: crate::gpu_arena::ReclamationTarget) -> anyhow::Result<(u64, bool)> {
+    /// or `resize` without duplicating eviction/relocation logic. Returns the pool end address
+    /// for `BelowAddress`, or the remaining slot bytes for `Bytes`, along with whether storage changed.
+    pub(crate) fn reclaim(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, target: crate::gpu_arena::ReclamationTarget) -> anyhow::Result<(u64, bool)> {
         match target {
             crate::gpu_arena::ReclamationTarget::BelowAddress(limit) => self.fit_below(m, gpu, limit),
             crate::gpu_arena::ReclamationTarget::Bytes(bytes) => {
@@ -534,7 +539,7 @@ impl ExpertCache {
         self.pools.iter().filter(|p| p.buf.len() > 0).map(|p| p.buf.addr() + p.buf.len() as u64).max().unwrap_or(first)
     }
 
-    pub(crate) fn fit_below(&mut self, m: &Model, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
+    pub(crate) fn fit_below(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
         anyhow::ensure!(!gpu.beside_active(), "fit_below runs outside a block that splits the queues (beside, batch, a copy block), so its copies share one");
         anyhow::ensure!(self.arena, "fit_below moves the pools of one arena, not separately allocated ones");
         if self.pools.is_empty() { return Ok((limit, false)) }
@@ -653,7 +658,7 @@ impl ExpertCache {
     /// One more slot at the end of pool `p`: the hottest of the pool's experts with a host copy, else the hottest of
     /// its experts that are off the card, from the model. Returns its layer and whether it had a host copy; None when
     /// every expert of the pool is on the card.
-    fn restore_slot(&mut self, m: &Model, gpu: &dyn Backend, p: usize, stride: usize)
+    fn restore_slot(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, p: usize, stride: usize)
         -> anyhow::Result<Option<(usize, bool)>> {
         let n = self.n_expert;
         let layers = &self.layers;

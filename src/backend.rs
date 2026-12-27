@@ -223,7 +223,7 @@ thread_local! {
     static STRICT_MARGIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// RAII guard for placement allocations (`ExpertCache::alloc_pools`): while active on this thread, `check_margin`
+/// RAII guard for placement allocations: while active on this thread, `check_margin`
 /// enforces the full `--vram-margin` rather than letting placement eat into the half-margin cushion reserved for
 /// later buffers. Adapted from PR #492 (Nyshone, 9922e29d).
 pub struct StrictMargin(std::marker::PhantomData<*const ()>);

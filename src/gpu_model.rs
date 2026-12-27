@@ -2110,7 +2110,7 @@ impl<'a> GpuModel<'a> {
             Some(c)
         } else if c.is_moe() {
             let free_now = free1.min(gpu.mem_info()?.0);
-            let expert_plan = ExpertCache::planned_budget_reservation(m, 0)?;
+            let expert_plan = ExpertCache::planned_budget_reservation(m, 0, init_strategy == crate::gpu_arena::StorageStrategy::Mapped)?;
             let override_bytes = std::env::var("STRATA_EXPERT_MB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -2140,6 +2140,7 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={} override active (reported free device heap: {} MB)", req >> 20, free_now >> 20);
                 }
             }
+            let _strict = crate::backend::strict_margin();
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         if let Some(ca) = &cache {
