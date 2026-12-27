@@ -1094,10 +1094,25 @@ pub struct GpuModel<'a> {
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
     /// Authoritative live per-device VRAM and host-memory budget ledger.
     ledger: crate::gpu_arena::DeviceLedger,
+    /// Replacements may still be in use after a failed copy or queue synchronization.
+    kv_replacements: Vec<Buf>,
+    #[cfg(test)]
+    kv_resize_fault: Option<KvResizeFault>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum KvResizeFault {
+    LaterCopy,
+    Sync,
 }
 
 impl Drop for GpuModel<'_> {
     fn drop(&mut self) {
+        if !self.kv_replacements.is_empty() && self.gpu.sync().is_err() {
+            crate::say!("gpu model drop: could not drain pending KV copies");
+            std::process::abort();
+        }
         if self.cache.as_ref().is_some_and(|c| c.has_pinned_evicted()) {
             // Drain all GPU queues before unpinning or dropping evicted-expert host buffers (#597-compatible).
             if self.gpu.sync_freed().is_err() {
@@ -2239,7 +2254,8 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], branches: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), ledger })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), ledger,
+                      kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -2798,88 +2814,116 @@ impl<'a> GpuModel<'a> {
     /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
     /// The recorded graphs, which hold the old caches' addresses, go.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
+        let result = self.try_kv_resize(s, new, keep);
+        if result.is_err() && !self.kv_replacements.is_empty() && self.gpu.sync().is_ok() {
+            self.kv_replacements.clear();
+        }
+        self.ledger.clear_pending_peak();
+        result
+    }
+
+    fn try_kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
+        use crate::gpu_arena::{BudgetCategory, ReclamationTarget};
+
+        let g = &*self.gpu;
+        if !self.kv_replacements.is_empty() {
+            // A previous attempt may have submitted work before reporting an error.
+            g.sync()?;
+            self.kv_replacements.clear();
+            g.sync_freed()?;
+        }
+        let no_room = |why: &dyn std::fmt::Display| KvNoRoom(format!(
+            "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {why}"));
         #[cfg(test)]
         if keep && new > KV_FAIL_ABOVE.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(KvNoRoom(format!("no VRAM to grow a slot's KV cache to {new} positions (test)")).into());
+            return Err(no_room(&"injected capacity limit").into());
         }
-        let (g, cap) = (&*self.gpu, self.kv_cap[s]);
-        let grow = |this: &Self| -> anyhow::Result<Vec<Buf>> {
-            let mut fresh = vec![];
-            for l in this.layers.iter().chain(this.mtp.as_ref().map(|h| &h.layer)) {
-                if let Mixer::Attn { kc, vc, .. } = &l.mixer {
-                    for b in [&kc[s], &vc[s]] {
-                        fresh.push(g.alloc(kv_replacement_bytes(b.len(), cap, new)).map_err(|e| KvNoRoom(format!(
-                            "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}")))?);
-                    }
-                }
-            }
-            Ok(fresh)
-        };
-        // Peak additional memory while both sets of buffers are live.
-        let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
-            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| kv_replacement_bytes(b.len(), cap, new)).sum::<usize>()),
-            _ => None,
-        }).sum();
-        if let Ok((free, _)) = g.mem_info() {
+
+        let cap = self.kv_cap[s];
+        let sizes = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer))
+            .filter_map(|l| match &l.mixer {
+                Mixer::Attn { kc, vc, .. } => Some([kc[s].len(), vc[s].len()]),
+                _ => None,
+            }).flatten().map(|bytes| kv_replacement_bytes(bytes, cap, new)).collect::<Vec<_>>();
+        let need = sizes.iter().sum();
+        // Graphs can capture expert pool addresses as well as KV addresses.
+        g.graph_clear()?;
+        let mut may_reclaim = self.cache.as_ref().is_some_and(|c| c.can_resize_pools());
+        loop {
+            let (free, total) = g.mem_info()?;
             self.ledger.reconcile(free);
+            let shortfall = match self.ledger.check_replacement_peak(need, true) {
+                Ok(()) => {
+                    let allocated = sizes.iter().try_for_each(|&bytes| {
+                        self.kv_replacements.push(g.alloc(bytes)?);
+                        Ok::<(), anyhow::Error>(())
+                    });
+                    match allocated {
+                        Ok(()) => break,
+                        Err(e) => {
+                            g.sync()?;
+                            self.kv_replacements.clear();
+                            g.sync_freed()?;
+                            self.ledger.clear_pending_peak();
+                            if !may_reclaim { return Err(no_room(&format_args!("{e:#}")).into()); }
+                            0
+                        }
+                    }
+                }
+                Err(short) if may_reclaim => short,
+                Err(short) => return Err(no_room(&format_args!("replacement peak is {short} bytes short")).into()),
+            };
+            may_reclaim = false;
+            let free = g.mem_info()?.0;
+            let margin = if crate::backend::margin_floor() && self.vram_margin < total { self.vram_margin } else { 0 };
+            let reclaim = shortfall.max(kv_growth_shrink(need, free, margin));
+            let cache = self.cache.as_mut().unwrap();
+            let result = cache.reclaim(self.m, g, ReclamationTarget::Bytes(reclaim));
+            // Reclamation can release old pools before returning an error.
+            let res = cache.budget_reservation(0)?;
+            self.ledger.commit_expert_cache(res.target_bytes, res.metadata_bytes, res.segment_slack_bytes, res.strategy);
+            result?;
+            g.sync_freed()?;
         }
-        let _ = self.ledger.check_replacement_peak(need, true);
-        let mut fresh = match grow(self) {
-            Ok(f) => f,
-            Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
-                // Reclaim enough expert slots for the full retry, including the configured margin.
-                let short = g.mem_info().map_or(need, |(free, total)| {
-                    let margin = if crate::backend::margin_floor() && self.vram_margin < total { self.vram_margin } else { 0 };
-                    kv_growth_shrink(need, free, margin)
-                });
-                let cache = self.cache.as_mut().unwrap();
-                let reclaimed = cache.reclaim(self.m, g, crate::gpu_arena::ReclamationTarget::Bytes(short));
-                let moved = match reclaimed {
-                    Ok((_, m)) => m,
-                    Err(err) => {
-                        self.ledger.clear_pending_peak();
-                        return Err(err);
-                    }
-                };
-                if moved {
-                    g.graph_clear()?;
-                    let res = cache.budget_reservation(0)?;
-                    self.ledger.commit_expert_cache(res.target_bytes, res.metadata_bytes, res.segment_slack_bytes, res.strategy);
+
+        if keep {
+            let old = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer))
+                .filter_map(|l| match &l.mixer {
+                    Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]]),
+                    _ => None,
+                }).flatten();
+            #[cfg(test)]
+            let mut copied_one = false;
+            for (b, nb) in old.zip(&self.kv_replacements) {
+                #[cfg(test)]
+                if std::mem::replace(&mut copied_one, true) && matches!(self.kv_resize_fault, Some(KvResizeFault::LaterCopy)) {
+                    bail!("injected later KV copy failure");
                 }
-                match grow(self) {
-                    Ok(f) => f,
-                    Err(err) => {
-                        self.ledger.clear_pending_peak();
-                        return Err(err);
-                    }
-                }
+                g.dtod(b, 0, nb, 0, b.len().min(nb.len()))?;
             }
-            Err(e) => {
-                self.ledger.clear_pending_peak();
-                return Err(e);
-            }
-        };
+        }
+        #[cfg(test)]
+        if matches!(self.kv_resize_fault, Some(KvResizeFault::Sync)) {
+            bail!("injected KV sync failure");
+        }
         g.sync()?;
-        let mut fresh = fresh.drain(..);
+
+        let mut fresh = self.kv_replacements.drain(..);
         for l in self.layers.iter_mut().chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
             if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
                 for b in [&mut kc[s], &mut vc[s]] {
-                    let nb = fresh.next().unwrap();
-                    if keep { g.dtod(b, 0, &nb, 0, b.len().min(nb.len()))?; }
-                    *b = nb;
+                    *b = fresh.next().unwrap();
                 }
             }
         }
         self.kv_cap[s] = new;
-        self.ledger.clear_pending_peak();
         let kv_total: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
             Mixer::Attn { kc, vc, .. } => Some(kc.iter().chain(vc.iter()).map(|b| b.len()).sum::<usize>()),
             _ => None,
         }).sum::<usize>() + self.kv_stage.as_ref().map_or(0, |(k, v)| k.len() + v.len());
-        self.ledger.set_category(crate::gpu_arena::BudgetCategory::KvCache, kv_total);
+        self.ledger.set_category(BudgetCategory::KvCache, kv_total);
         crate::detail!("{}", self.ledger.detail_summary());
-        g.sync()?;
-        g.graph_clear()
+        Ok(())
     }
 
     /// Positions the current slot's attention KV holds.
@@ -6743,6 +6787,69 @@ mod tests {
         assert!(free + old - need < margin);
         // A shrink never underflows when free already covers margin + need.
         assert_eq!(super::kv_growth_shrink(10 << 20, 2000 << 20, margin), 64 << 20);
+    }
+
+    fn check_kv_resize_fault(fault: super::KvResizeFault, message: &str) {
+        let Some(path) = std::env::var_os("STRATA_KV_RESIZE_TEST_MODEL") else {
+            eprintln!("STRATA_KV_RESIZE_TEST_MODEL unset, skipping Vulkan KV fault injection");
+            return;
+        };
+        let gguf = crate::gguf::Gguf::open(path.as_ref()).unwrap();
+        let model = crate::model::Model::load(&gguf).unwrap();
+        let gpu = Box::new(crate::vulkan::Vk::new(0).unwrap());
+        let mut gm = GpuModel::load_slots(&model, gpu, 2048, 256, 0, 2).unwrap();
+        let cap = gm.kv_cap[0];
+        let addresses = |gm: &GpuModel| {
+            gm.layers.iter().filter_map(|l| match &l.mixer {
+                super::Mixer::Attn { kc, vc, .. } => Some([kc[0].addr(), vc[0].addr()]),
+                _ => None,
+            }).flatten().collect::<Vec<_>>()
+        };
+        let old_addrs = addresses(&gm);
+        assert!(old_addrs.len() > 2);
+        gm.prefill(&prompt(16, 0)).unwrap();
+        gm.step_greedy(100).unwrap();
+        let old_bytes = attn_kv(&gm);
+        let committed = gm.ledger.allocated_bytes();
+        let old_kv = gm.ledger.budget.kv_cache_bytes;
+        let evicted = gm.ledger.expert_evicted_bytes;
+        let new = 2 * cap;
+        assert!(new <= gm.ctx);
+
+        gm.kv_resize_fault = Some(fault);
+        let err = gm.kv_resize(0, new, true).unwrap_err();
+        assert_eq!(err.to_string(), message);
+        assert_eq!(gm.kv_cap[0], cap);
+        assert_eq!(addresses(&gm), old_addrs);
+        assert_eq!(gm.ledger.pending_peak_bytes, 0);
+        assert_eq!(gm.ledger.allocated_bytes(), committed);
+        assert_eq!(gm.ledger.budget.kv_cache_bytes, old_kv);
+        assert_eq!(gm.ledger.expert_evicted_bytes, evicted);
+        assert!(gm.kv_replacements.is_empty());
+        assert_eq!(attn_kv(&gm), old_bytes);
+
+        gm.kv_resize_fault = None;
+        gm.kv_resize(0, new, true).unwrap();
+        assert_eq!(gm.kv_cap[0], new);
+        assert!(addresses(&gm).iter().zip(old_addrs).all(|(&a, b)| a != b));
+        assert_eq!(gm.ledger.pending_peak_bytes, 0);
+        assert!(gm.kv_replacements.is_empty());
+        let new_bytes = attn_kv(&gm);
+        let old_slot = old_bytes.iter().map(Vec::len).sum::<usize>();
+        let new_slot = new_bytes.iter().map(Vec::len).sum::<usize>();
+        assert_eq!(gm.ledger.budget.kv_cache_bytes, old_kv - old_slot + new_slot);
+        assert!(new_bytes.iter().zip(&old_bytes).all(|(a, b)| &a[..b.len()] == b));
+        gm.step_greedy(100).unwrap();
+    }
+
+    #[test]
+    fn kv_resize_later_copy_failure_is_retryable() {
+        check_kv_resize_fault(super::KvResizeFault::LaterCopy, "injected later KV copy failure");
+    }
+
+    #[test]
+    fn kv_resize_sync_failure_is_retryable() {
+        check_kv_resize_fault(super::KvResizeFault::Sync, "injected KV sync failure");
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the

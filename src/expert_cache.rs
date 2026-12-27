@@ -391,12 +391,14 @@ impl ExpertCache {
         Ok(())
     }
 
+    pub(crate) fn can_resize_pools(&self) -> bool { !self.mapped && !self.arena }
+
     /// Give the pools `budget` bytes, between one slot a pool and their size at the load, and fill them again with
     /// the hottest experts by the routing counts; the others run on the CPU. The old pools are freed before the new
     /// ones are allocated, so another program can have their VRAM. Graphs captured before hold the old addresses: the
     /// caller clears them. Returns whether the slots changed.
     pub fn resize(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
-        if self.mapped || self.arena { return Ok(false); }
+        if !self.can_resize_pools() { return Ok(false); }
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
         let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();

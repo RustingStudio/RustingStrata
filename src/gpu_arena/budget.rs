@@ -514,8 +514,9 @@ impl DeviceLedger {
     /// Returns `Ok(())` and records `pending_peak_bytes`, or `Err(shortfall)` indicating how many
     /// bytes must be reclaimed from elastic consumers (e.g. `ExpertCache`) first.
     pub fn check_replacement_peak(&mut self, peak_additional: usize, allow_half_margin: bool) -> Result<(), usize> {
-        let cushion = if allow_half_margin { self.budget.reserve_bytes / 2 } else { 0 };
-        let avail = self.budget.uncommitted_bytes.saturating_add(cushion);
+        let margin = self.budget.reserve_bytes;
+        let floor = if allow_half_margin { margin / 2 } else { margin };
+        let avail = self.budget.available_bytes.saturating_sub(self.allocated_bytes().saturating_add(floor));
         if peak_additional <= avail {
             self.pending_peak_bytes = peak_additional;
             Ok(())
@@ -745,6 +746,14 @@ mod tests {
         assert!(summary.contains("evicted=0 MiB"));
         assert!(summary.contains("restored=0 MiB"));
         assert!(summary.contains("remaining=184 MiB"));
+    }
+
+    #[test]
+    fn replacement_peak_respects_half_margin_below_full_reserve() {
+        let mut ledger = DeviceLedger::new(1024 << 20, 1024 << 20, 128 << 20, false, StorageStrategy::Contiguous);
+        ledger.reconcile(80 << 20);
+        assert_eq!(ledger.check_replacement_peak(32 << 20, true), Err(16 << 20));
+        assert_eq!(ledger.pending_peak_bytes, 0);
     }
 
     #[test]
