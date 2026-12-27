@@ -41,7 +41,7 @@ pub struct Model<'a> {
     /// Precomputed F64 NeoX RoPE frequency profile for 1-D (non-M-RoPE) models.
     rope_default: Option<ops::RopeFreq>,
     /// Mellum-specific local SWA NeoX + global YaRN RoPE profiles.
-    mellum_rope: Option<mellum::MellumRope>,
+    pub(crate) mellum_rope: Option<mellum::MellumRope>,
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,

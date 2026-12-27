@@ -1,0 +1,36 @@
+#version 460
+#define NO_FP64
+layout(local_size_x = 64) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 x; I32 step; F32 freq; uint stride; uint per; uint n_rot; float gain; } p;
+void table_cs(float pos, vec2 f, out float sn, out float cs) {
+    vec2 theta = df_mulf(f, pos);
+    float k = roundEven(theta.x * 0.63661977236758134);  // 2 / pi; pos < 2^24, so k is exact
+    vec2 y = df_add(theta, -df_two_prod(k, PIO2_1));
+    y = df_add(y, -df_two_prod(k, PIO2_2));
+    precise float k3 = -k * PIO2_3;
+    y = df_add(y, vec2(k3, 0.0));
+    vec2 y2 = df_mul(y, y);
+    vec2 s = vec2(1.0, 0.0), c = vec2(1.0, 0.0);  // Taylor to y^17 and y^16 on |y| <= pi / 4
+    for (int j = 8; j >= 1; j--) {
+        s = df_add(vec2(1.0, 0.0), -df_mul(df_mul(y2, ROPE_S[j - 1]), s));
+        c = df_add(vec2(1.0, 0.0), -df_mul(df_mul(y2, ROPE_C[j - 1]), c));
+    }
+    s = df_mul(s, y);
+    int q = int(k) & 3;
+    sn = q == 0 ? s.x : q == 1 ? c.x : q == 2 ? -s.x : -c.x; cs = q == 0 ? c.x : q == 1 ? -s.x : q == 2 ? -c.x : s.x;
+}
+void main() {
+    uint t = gl_WorkGroupID.x, half_ = p.n_rot / 2;
+    float pos = float(p.step.v[0] + int(t));
+    for (uint i = gl_LocalInvocationID.x; i < half_; i += 64) {
+        float sn, cs;
+        table_cs(pos, vec2(p.freq.v[2*i], p.freq.v[2*i+1]), sn, cs);
+        sn *= p.gain; cs *= p.gain;
+        for (uint hd = 0; hd < p.per; hd++) {
+            uint h = (t * p.per + hd) * p.stride;
+            float a = p.x.v[h+i], b = p.x.v[h+i+half_];
+            p.x.v[h+i] = a*cs-b*sn; p.x.v[h+i+half_] = a*sn+b*cs;
+        }
+    }
+}
