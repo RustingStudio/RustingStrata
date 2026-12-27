@@ -946,6 +946,8 @@ pub struct GpuModel<'a> {
     pub prompt_cache_path: Option<std::path::PathBuf>,
     ctx: usize,
     pub pos: usize,
+    /// Scratch name and final row of the latest plain forward. No extra copy during inference.
+    last_head: Option<(&'static str, usize)>,
     pub cache: Option<ExpertCache>,
     /// Swap experts every this many tokens (0 = fixed placement).
     pub adapt_every: usize,
@@ -2100,7 +2102,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], branches: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], branches: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2108,6 +2110,7 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.last_head = None;
         self.branches.clear();
         crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
         self.saved_ids.clear();
@@ -3192,16 +3195,29 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// Like `step`, also returning the n_embd floats fed to the output projection, before
-    /// activation quantization. Includes the final hyper-connection read or dense rotation
-    /// where applicable. Copies the row before another forward can reuse the scratch buffer.
-    pub fn step_with_head_input(&mut self, token: u32) -> anyhow::Result<(Vec<f32>, Vec<f32>)> {
-        ensure!(self.tail().output.is_some(), "no output head on this part");
-        let logits = self.step(token)?;
+    fn decode_head_buffer(&self) -> &'static str {
+        if self.tail().hada.is_some() && self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense) { "hr" } else { "h" }
+    }
+
+    /// The last n_embd floats fed to the output projection, before activation quantization.
+    /// Call immediately after a successful nonempty step, verify or prefill on a single sequence
+    /// without drafts or prompt caching. Other operations can reuse the scratch buffer.
+    pub fn last_head_input(&self) -> anyhow::Result<Vec<f32>> {
+        let (name, row) = self.last_head.context("no head input available")?;
         let t = self.tail();
-        let name = if t.hada.is_some() && self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense) { "hr" } else { "h" };
-        let input = t.gpu.get::<f32>(&t.bufs[name], 0, self.m.cfg.n_embd)?;
-        Ok((logits, input))
+        let ne = self.m.cfg.n_embd;
+        t.gpu.get::<f32>(&t.bufs[name], row * ne, ne)
+    }
+
+    /// Like `verify`, also returning one projection input per token in the same order.
+    /// The batch size is limited by `tmax()`.
+    #[allow(clippy::type_complexity)]
+    pub fn verify_with_head_inputs(&mut self, tokens: &[u32]) -> anyhow::Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        let logits = self.verify(tokens)?;
+        let t = self.tail();
+        let ne = self.m.cfg.n_embd;
+        let inputs = t.gpu.get::<f32>(&t.bufs[self.decode_head_buffer()], 0, tokens.len() * ne)?;
+        Ok((logits, inputs.chunks_exact(ne).map(|row| row.to_vec()).collect()))
     }
 
     /// Run one token; returns logits over the vocabulary.
@@ -3223,6 +3239,7 @@ impl<'a> GpuModel<'a> {
         if t.finish(1, gq_min(self.pos, 1), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?; }
         let t3 = prof.then(std::time::Instant::now);
         self.after_forward(1)?;
+        self.last_head = Some((self.decode_head_buffer(), 0));
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
             let t4 = std::time::Instant::now();
             crate::say!("step_prof pos={}: embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
@@ -3241,6 +3258,7 @@ impl<'a> GpuModel<'a> {
     pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
         let nvoc = self.m.cfg.n_vocab;
         let logits = self.verify_flat(tokens)?;
+        self.last_head = Some((self.decode_head_buffer(), tokens.len() - 1));
         Ok(logits.chunks(nvoc).map(|c| c.to_vec()).collect())
     }
 

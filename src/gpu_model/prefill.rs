@@ -395,7 +395,10 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
-        g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
+        let logits = g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)?;
+        // Chunked prefill rotates the dense head in place, unlike decode.
+        self.last_head = Some(("h", 0));
+        Ok(logits)
     }
 
     /// Whether `prefill_with` may pipeline this prompt over the parts of a `--device` split: one request

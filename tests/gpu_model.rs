@@ -1827,14 +1827,30 @@ fn head_input_matches_final_norm() {
     if m.cfg.hc_n > 0 || m.cfg.hadamard.is_some() { return; }
     let norm = m.w.get("output_norm.weight").unwrap().to_f32();
     for (bk, gpu) in common::backends() {
-        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        let mut gm = GpuModel::load(&m, gpu, 256, 4, 512 << 20, 0).unwrap();
+        assert!(gm.last_head_input().is_err());
+        gm.short = 0;
         for token in [1, 2, 3] {
-            let (logits, input) = gm.step_with_head_input(token).unwrap();
+            let logits = if token == 1 { gm.prefill(&[4, 5, 6, 7, token]).unwrap() } else { gm.step(token).unwrap() };
+            let input = gm.last_head_input().unwrap();
             assert_eq!(logits.len(), m.cfg.n_vocab);
             assert_eq!(input.len(), m.cfg.n_embd);
             let mut expected = vec![0.; input.len()];
             ops::rms_norm(&gm.hidden().unwrap(), &norm, m.cfg.eps, &mut expected);
             assert!(input.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4 * (1. + b.abs())), "{bk} token {token}");
         }
+        let (logits, rows) = gm.verify_with_head_inputs(&[8, 9, 10]).unwrap();
+        assert_eq!((logits.len(), rows.len()), (3, 3));
+        assert_eq!(gm.last_head_input().unwrap(), rows[2]);
+        let head = m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")).unwrap();
+        for (row, want) in rows.iter().zip(logits) {
+            let mut projected = vec![0.; want.len()];
+            head.matvec(row, &mut projected);
+            let error: f32 = projected.iter().zip(&want).map(|(x, y)| (x - y).powi(2)).sum();
+            let scale: f32 = want.iter().map(|x| x * x).sum();
+            assert!(error < 0.01 * scale, "{bk} head projection error {error}, scale {scale}");
+        }
+        gm.reset().unwrap();
+        assert!(gm.last_head_input().is_err());
     }
 }
