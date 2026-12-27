@@ -975,6 +975,11 @@ impl Engine {
         if std::env::var_os("STRATA_CALIB_CHILD").is_some() || std::env::var_os("STRATA_NO_AVXVNNI").is_some() {
             return;
         }
+        // An explicit `--backend` names the calibration file without opening the device: with no file there, this
+        // startup probe costs no backend open (and no kernel compile).
+        if let Some(name) = self.backend.as_deref().filter(|_| self.gpu) {
+            if !calibration_path(model, name, &self.device).exists() { return; }
+        }
         let backend = if self.gpu {
             self.device.first().and_then(|&d| backend::open(self.backend.as_deref(), d).ok()).map(|b| b.name().to_string())
         } else {
@@ -1100,6 +1105,11 @@ impl Engine {
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };
+        // An explicit `--backend` names the file without opening the device: with no file there, this startup probe
+        // costs no backend open (and no kernel compile).
+        if let Some(name) = self.backend.as_deref() {
+            if !calibration_path(model, name, &self.device).exists() { return; }
+        }
         let Ok(b) = backend::open(self.backend.as_deref(), d) else { return };
         let path = calibration_path(model, b.name(), &self.device);
         let v = read_calibration(model, &path, b.name(), true);
