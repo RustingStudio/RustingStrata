@@ -142,6 +142,8 @@ The 515 quantizes a chunk still runs are the routed down projections'.
 int8 path needs a multiple of 128 columns, and a card with an int8 branch: gfx11/gfx12 with `STRATA_HIP_WMMA` on
 (8-bit WMMA), or gfx1030..gfx1032 on the native `__dp4a` (`v_dot4_i32_i8`; `STRATA_NO_DP4A=1` keeps the f16 GEMM).
 
+On gfx10 the gather runs the wave32 kernel (`attn_prefill_gather_w32`, f16 or q8 cache, head_dim 256, 8 query
+heads a KV head): one wave a block, a lane a selected cell, f16x2 dots for Q K and one online softmax a wave.
 QSA prompt attention past `STRATA_QSA_GATHER` positions (the gather of each query's selected cells) can run on the f16
 WMMA matrix cores on gfx12 with `STRATA_QSA_GATHER_WMMA=1` (off by default, the output is not bit-identical; `attn_prefill_gather_wmma`, after
 hipfire's gathered WMMA kernel): the query heads of a KV head are the rows of a 16-row tile, scores and P V are WMMA over 64-cell tiles, V goes through shared memory, and the

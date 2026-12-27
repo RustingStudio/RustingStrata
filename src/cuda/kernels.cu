@@ -5927,7 +5927,7 @@ template <int N, int S = N / 2> __device__ __forceinline__ float warp_sum_scatte
         bool hi = threadIdx.x & (S * 32 / N);
 #pragma unroll
         for (int i = 0; i < S; i++) {
-            float keep = hi ? v[i + S] : v[i], send = hi ? v[i] : v[i + S];
+            const float vi = v[i], vs = v[i + S], keep = hi ? vs : vi, send = hi ? vi : vs;
 #if STRATA_HIP
             v[i] = keep + xor_lanes<S * 32 / N>(send);
 #else
@@ -9298,6 +9298,117 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
 }
 
 #if STRATA_HIP
+#if STRATA_HIP
+template <int G>
+__device__ __forceinline__ void attn_prefill_gather_w32_t(const float* q, const u16* kc, const u16* vc, const float* qg,
+                                                          float* out, const int* step, int nh, int nkv, float scale,
+                                                          const int* sel, int sst) {
+    constexpr int hd = 256, PER = 8, ST = hd / PER, C = 32;
+    __shared__ uint4 sq[G][ST];
+    __shared__ float sp[C][G];
+    __shared__ float sm_[G], sl_[G];
+    const int qi = blockIdx.x, kvh = blockIdx.y, lane = threadIdx.x;
+    const int* s = sel + (size_t)qi * sst;
+    int n = s[0];
+    const bool dense = n < 0;
+    if (dense) n = step[0] + qi + 1;
+    auto cell = [&](int i) -> int { return dense ? i : s[1 + i]; };
+    const size_t qbase = ((size_t)qi * nh + kvh * G) * hd;
+    for (int i = lane; i < G * ST; i += 32) {
+        const int g = i / ST, a = i % ST;
+        const float* qp = q + qbase + g * hd + a * PER;
+        sq[g][a] = make_uint4(h2pack(qp[0] * scale, qp[1] * scale), h2pack(qp[2] * scale, qp[3] * scale),
+                              h2pack(qp[4] * scale, qp[5] * scale), h2pack(qp[6] * scale, qp[7] * scale));
+    }
+    if (lane < G) { sm_[lane] = -INFINITY; sl_[lane] = 0.0f; }
+    __syncwarp();
+    float acc[G][PER];
+#pragma unroll
+    for (int g = 0; g < G; g++)
+#pragma unroll
+        for (int d = 0; d < PER; d++) acc[g][d] = 0.0f;
+    for (int c0 = 0; c0 < n; c0 += C) {
+        const int t = c0 + lane;
+        float sc[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) sc[g] = -INFINITY;
+        if (t < n) {
+            const size_t r0 = ((size_t)cell(t) * nkv + kvh) * hd;
+#pragma unroll
+            for (int g = 0; g < G; g++) sc[g] = 0.0f;
+#pragma unroll 1
+            for (int a = 0; a < ST; a++) {
+                unsigned kr[PER / 2];
+                ldkv<K_MODE, PER, TQ_KBITS>(kc, r0 + a * PER, hd, kr);
+#pragma unroll
+                for (int g = 0; g < G; g++) {
+                    const uint4 qv = sq[g][a];
+                    sc[g] = strata_hip::fdot2(kr[0], qv.x, sc[g]);
+                    sc[g] = strata_hip::fdot2(kr[1], qv.y, sc[g]);
+                    sc[g] = strata_hip::fdot2(kr[2], qv.z, sc[g]);
+                    sc[g] = strata_hip::fdot2(kr[3], qv.w, sc[g]);
+                }
+            }
+        }
+        float e[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+            const float mg = sm_[g];
+            const float cm = warp_max(sc[g]);
+            const float mn = fmaxf(mg, cm);
+            const float cs = mg == -INFINITY ? 0.0f : __expf(mg - mn);
+            const float ev = sc[g] == -INFINITY ? 0.0f : __expf(sc[g] - mn);
+            e[g] = ev;
+            const float lg = sl_[g] * cs + warp_sum(ev);
+            if (lane == 0) { sm_[g] = mn; sl_[g] = lg; }
+#pragma unroll
+            for (int d = 0; d < PER; d++) acc[g][d] *= cs;
+        }
+#pragma unroll
+        for (int g = 0; g < G; g++) sp[lane][g] = e[g];
+        __syncwarp();
+#pragma unroll 2
+        for (int j = 0; j < C; j++) {
+            if (c0 + j >= n) break;
+            unsigned vr[PER / 2];
+            ldkv<V_MODE, PER, TQ_VBITS>(vc, ((size_t)cell(c0 + j) * nkv + kvh) * hd + lane * PER, hd, vr);
+            float vf[PER];
+#pragma unroll
+            for (int d = 0; d < PER; d++) vf[d] = hraw(vr, d);
+            float ej[G];
+#pragma unroll
+            for (int g = 0; g < G; g++) ej[g] = sp[j][g];
+#pragma unroll
+            for (int g = 0; g < G; g++)
+#pragma unroll
+                for (int d = 0; d < PER; d++) acc[g][d] = fmaf(ej[g], vf[d], acc[g][d]);
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+        const float lg = sl_[g];
+        const float inv = lg > 0.0f ? __fdividef(1.0f, lg) : 0.0f;
+        const size_t hrow = (size_t)qi * nh + kvh * G + g;
+        float* orow = out + hrow * hd + lane * PER;
+        const float* grow = qg ? qg + hrow * 2 * hd + hd + lane * PER : nullptr;
+#pragma unroll
+        for (int d = 0; d < PER; d++) {
+            float v = acc[g][d] * inv;
+            if (grow) v *= sigmoid(grow[d]);
+            orow[d] = v;
+        }
+    }
+}
+
+
+extern "C" __global__ void __launch_bounds__(32) attn_prefill_gather_w32(const float* q, const u16* kc, const u16* vc,
+                                                                         const float* qg, float* out, const int* step, int T,
+                                                                         int nh, int nkv, float scale, const int* sel, int sst) {
+    attn_prefill_gather_w32_t<8>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst);
+}
+#endif
+
 // A pair of signed q8 bytes (low byte first, the cache's even-then-odd order) times one block scale, as two f16
 // values: q * d rounded once to f16, which is ldkv's M == 1 result.
 __device__ __forceinline__ u32 q8_h2(u32 x, float s) {
