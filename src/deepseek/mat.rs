@@ -231,6 +231,8 @@ pub(crate) mod dev {
         cache_limit: usize,
         /// Host pages registered with the first GPU (`HostPins`).
         pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
+        #[cfg(test)]
+        arena_override: Option<bool>,
     }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
@@ -446,21 +448,48 @@ pub(crate) mod dev {
         }
     }
 
+    #[derive(Debug)]
     pub(in crate::deepseek) struct Snapshot {
         slots: Vec<(u32, usize, u64, f32)>,
         now: u64,
         lookups: u64,
     }
 
+    #[derive(Debug)]
+    pub(in crate::deepseek) enum GroupReady {
+        /// One GPU: grouped prefill runs without split cache replay.
+        SingleCard,
+        /// Multi-GPU split with a full, replayable LRU pool.
+        Ready(Snapshot),
+        /// Multi-GPU split cannot group; carries the user-facing reason.
+        Disabled(&'static str),
+    }
+
     // A split can change the fused vs per-matrix decode path when an expert
     // moves to another card. Replay only a stable, fully allocated LRU pool.
-    pub(in crate::deepseek) fn snapshot(min_bytes: usize) -> Result<Option<Snapshot>, ()> {
-        let d = get().ok_or(())?.lock().unwrap();
-        if d.parts.len() < 2 { return Ok(None); }
-        if d.parts.iter().any(|p| p.budget.saturating_sub(p.bytes) >= min_bytes)
-            || !d.pinned.is_empty() || std::env::var_os("STRATA_DS_LFU").is_some()
-            || std::env::var_os("STRATA_DS_NOEVICT").is_some() { return Err(()); }
-        Ok(Some(Snapshot { slots: d.exs.clone(), now: d.now, lookups: d.lookups }))
+    pub(in crate::deepseek) fn snapshot(min_bytes: usize) -> GroupReady {
+        let Some(dev) = get() else { return GroupReady::Disabled("no GPU device"); };
+        let mut d = dev.lock().unwrap();
+        snapshot_of(
+            &mut d,
+            min_bytes,
+            std::env::var_os("STRATA_DS_LFU").is_some(),
+            std::env::var_os("STRATA_DS_NOEVICT").is_some(),
+        )
+    }
+
+    fn snapshot_of(d: &mut Dev, min_bytes: usize, lfu: bool, noevict: bool) -> GroupReady {
+        if d.parts.len() < 2 { return GroupReady::SingleCard; }
+        d.reclaim();
+        if noevict { return GroupReady::Disabled("STRATA_DS_NOEVICT is set"); }
+        if lfu { return GroupReady::Disabled("STRATA_DS_LFU is set"); }
+        if !d.pinned.is_empty() { return GroupReady::Disabled("pinned expert slots are active"); }
+        if d.lending { return GroupReady::Disabled("expert slots are lent to another prompt"); }
+        if min_bytes == 0 { return GroupReady::Disabled("the model has no expert matrices"); }
+        if (0..d.parts.len()).any(|i| d.expert_fits(i, min_bytes)) {
+            return GroupReady::Disabled("the expert cache still has allocation capacity");
+        }
+        GroupReady::Ready(Snapshot { slots: d.exs.clone(), now: d.now, lookups: d.lookups })
     }
 
     // Route the same IDs in the order of ungrouped prefill, using the real
@@ -1011,6 +1040,444 @@ pub(crate) mod dev {
         assert!(!d.resident(&data));
         d.pending.remove(&0);
         assert!(d.resident(&data));
+    }
+
+    #[cfg(test)]
+    struct HipStub {
+        next: std::sync::atomic::AtomicU64,
+        chunks: Mutex<Vec<(u64, usize)>>,
+        writes: Option<std::sync::Arc<Mutex<std::collections::BTreeMap<u64, Vec<u8>>>>>,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[cfg(test)]
+    impl HipStub {
+        fn new() -> Box<dyn Backend> {
+            Box::new(HipStub {
+                next: std::sync::atomic::AtomicU64::new(0x1_0000_0000),
+                chunks: Mutex::new(vec![]),
+                writes: None,
+                fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+        }
+        fn with_log(
+            base: u64,
+            writes: std::sync::Arc<Mutex<std::collections::BTreeMap<u64, Vec<u8>>>>,
+            fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Box<dyn Backend> {
+            Box::new(HipStub {
+                next: std::sync::atomic::AtomicU64::new(base),
+                chunks: Mutex::new(vec![]),
+                writes: Some(writes),
+                fail,
+            })
+        }
+    }
+    #[cfg(test)]
+    impl Backend for HipStub {
+        fn name(&self) -> &'static str { "hip" }
+        fn device(&self) -> String { "hip stub".into() }
+        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+            let n = bytes.max(1);
+            let at = self.next.fetch_add(n.next_multiple_of(2 << 20) as u64, std::sync::atomic::Ordering::Relaxed);
+            self.chunks.lock().unwrap().push((at, n));
+            Ok(Buf::new(at, n, ()))
+        }
+        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail.load(std::sync::atomic::Ordering::Relaxed), "injected failure");
+            let at = dst.addr() + off as u64;
+            let in_chunk = self.chunks.lock().unwrap().iter().any(|&(base, len)| {
+                at >= base && at.saturating_add(src.len() as u64) <= base.saturating_add(len as u64)
+            });
+            anyhow::ensure!(in_chunk, "htod target outside allocated HIP chunk");
+            if let Some(writes) = &self.writes {
+                writes.lock().unwrap().insert(at, src.to_vec());
+            }
+            Ok(())
+        }
+        fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
+        fn dtod(&self, _a: &Buf, _b: usize, _c: &Buf, _d: usize, _e: usize) -> anyhow::Result<()> { Ok(()) }
+        fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
+        fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
+        fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+        fn host_mailbox(&self, _words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+            anyhow::bail!("host_mailbox unsupported in HipStub")
+        }
+        fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+        fn kv_rows(&self) -> bool { true }
+        fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+        fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+        fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
+        fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
+        fn dequant(&self, _w: &crate::backend::GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
+        fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _o: u64) -> anyhow::Result<()> { Ok(()) }
+        fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _st: u64, _b: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _n: usize, _r: usize, _e: f32, _p: usize, _nr: usize, _st: u64, _b: f32, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+        fn add(&self, _x: u64, _y: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }
+        fn conv_silu(&self, _q: u64, _s: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _nn: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn deltanet(&self, y: u64, s: u64, b: u64, g: u64, d: u64, a: u64, o: u64, nk: usize, nv: usize, i: bool, dk: usize, dv: usize, sc: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+            let _ = (y, s, b, g, d, a, o, nk, nv, i, dk, dv, sc, t, ych, snap, nsnap);
+            Ok(())
+        }
+        fn conv_seq(&self, _q: u64, _s: u64, _w: u64, _y: u64, _c: usize, _k: usize, _t: usize, _snap: u64, _ns: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dflash2_conv(&self, _x: u64, _dw: u64, _b: u64, _o: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _p: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _st: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine_seq(&self, _x: u64, _ye: u64, _wt: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+        fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _st: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _p: u64, _st: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wt: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
+        fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wt: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _st: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn snapshot_matches_hip_arena_capacity() {
+        const MIB: usize = 1 << 20;
+        let empty = || Buf::new(0, 0, ());
+        let make_hip = |budget: usize| {
+            let mut d = Dev { arena_override: Some(true), ..Dev::default() };
+            for device in 0..2 {
+                d.parts.push(Part { index: device, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
+                    bytes: 0, budget, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+                    free_ts: Default::default(), arena: vec![], dense: None });
+            }
+            assert!(d.arena_on_part(0));
+            assert!(d.parts[0].be.host_mailbox(1).is_err());
+            d
+        };
+        let mat3m = vec![0u8; 3 * MIB];
+        // Case 1 (false-full on HIP): allocating one 3 MiB matrix allocates a 64 MiB arena chunk and charges the full
+        // 64 MiB to `p.bytes`, leaving `budget - bytes == 0` while 61 MiB remain usable inside `p.arena.last()`.
+        let mut d = make_hip(64 * MIB);
+        assert!(d.upload_expert(0, &mat3m, GgmlType::F32, 768, 1024, 1.0).is_some());
+        assert!(d.upload_expert(1, &mat3m, GgmlType::F32, 768, 1024, 1.0).is_some());
+        assert_eq!((d.parts[0].bytes, d.parts[1].bytes), (64 * MIB, 64 * MIB));
+        assert!(matches!(snapshot_of(&mut d, 3 * MIB, false, false), GroupReady::Disabled("the expert cache still has allocation capacity")));
+        // Fill the remaining 20 × 3 MiB slots per card (63 MiB used, 1 MiB tail left in each 64 MiB chunk).
+        for _ in 0..20 {
+            assert!(d.upload_expert(0, &mat3m, GgmlType::F32, 768, 1024, 1.0).is_some());
+            assert!(d.upload_expert(1, &mat3m, GgmlType::F32, 768, 1024, 1.0).is_some());
+        }
+        assert!(matches!(snapshot_of(&mut d, 3 * MIB, false, false), GroupReady::Ready(_)));
+        // Mixed-size check: a smaller 512 KiB matrix still fits in the 1 MiB chunk tail, so `min_bytes = 512 KiB`
+        // keeps the pool classified as capable of growth even when 3 MiB matrices do not fit.
+        assert!(matches!(snapshot_of(&mut d, 512 << 10, false, false), GroupReady::Disabled("the expert cache still has allocation capacity")));
+
+        // Case 2 (false-not-full on HIP): 67 MiB budget leaves 3 MiB uncharged after the 64 MiB chunk (63 MiB used),
+        // which is >= 2.5 MiB nominally, yet `chunk_size(3 MiB, 2.5 MiB)` rounds down to 2 MiB and returns None.
+        let mut d2 = make_hip(67 * MIB);
+        for _ in 0..21 {
+            assert!(d2.upload_expert(0, &mat3m, GgmlType::F32, 768, 1024, 1.0).is_some());
+            assert!(d2.upload_expert(1, &mat3m, GgmlType::F32, 768, 1024, 1.0).is_some());
+        }
+        let mat25 = 5 * MIB / 2;
+        assert!(d2.parts[0].budget.saturating_sub(d2.parts[0].bytes) >= mat25);
+        assert!(!d2.expert_fits(0, mat25) && !d2.expert_fits(1, mat25));
+        assert!(matches!(snapshot_of(&mut d2, mat25, false, false), GroupReady::Ready(_)));
+        // With arenas disabled (`STRATA_DS_ARENA=0`), the same 3 MiB remaining budget fits a 2.5 MiB plain allocation.
+        d2.arena_override = Some(false);
+        assert!(d2.expert_fits(0, mat25) && d2.expert_fits(1, mat25));
+        assert!(matches!(snapshot_of(&mut d2, mat25, false, false), GroupReady::Disabled("the expert cache still has allocation capacity")));
+    }
+
+    #[test]
+    fn hip_arena_grouped_replay_restores_routed_payloads() {
+        use std::collections::BTreeMap;
+        use std::io::Write;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        const MIB: usize = 1 << 20;
+        const NE: usize = 56;
+        const ROWS: usize = 72;
+        const COLS: usize = 128;
+        const SLOT_BYTES: usize = ROWS * COLS * 4; // 36,864 B: 113 slots in a 4 MiB chunk with a 28 KiB tail.
+        const SLOTS_PER_CARD: usize = (4 * MIB) / SLOT_BYTES;
+        assert_eq!(SLOTS_PER_CARD, 113);
+
+        let fnv64 = |bytes: &[u8]| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        };
+        let total_mats = 6 * NE;
+        let mut raw = vec![0u8; total_mats * SLOT_BYTES];
+        let mut mat_fps = Vec::with_capacity(total_mats);
+        for m in 0..total_mats {
+            let slot = &mut raw[m * SLOT_BYTES..(m + 1) * SLOT_BYTES];
+            let mut v = (m as u32 + 1).wrapping_mul(0x9e37_79b9);
+            for w in slot.chunks_exact_mut(4) {
+                v = v.wrapping_mul(1664525).wrapping_add(1013904223);
+                w.copy_from_slice(&v.to_le_bytes());
+            }
+            mat_fps.push(fnv64(slot));
+        }
+        let raw_fp = fnv64(&raw);
+
+        // Back weights with a read-only file mapping so `weights::cold()` (`MADV_DONTNEED`) cannot zero pages
+        // when `fits_ram()` is false. Exercise `NO_FIT = true` explicitly and verify source integrity afterward.
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+        }
+        struct NoFitGuard;
+        impl Drop for NoFitGuard {
+            fn drop(&mut self) { crate::weights::NO_FIT.set(false); }
+        }
+        let tmp_path = std::env::temp_dir().join(format!(
+            "rs-hip-replay-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _tmp = TempFile(tmp_path.clone());
+        {
+            let mut f = std::fs::File::create(&tmp_path).expect("create hip fixture file");
+            f.write_all(&raw).expect("write hip fixture file");
+            f.sync_all().expect("sync hip fixture file");
+        }
+        drop(raw);
+        let ro = std::fs::File::open(&tmp_path).expect("open hip fixture file");
+        let mmap = unsafe { memmap2::Mmap::map(&ro).expect("mmap hip fixture file") };
+        let data: &[u8] = &mmap;
+        assert_eq!(fnv64(data), raw_fp);
+        let key_fp: std::collections::HashMap<usize, u64> = (0..total_mats)
+            .map(|m| (data[m * SLOT_BYTES..].as_ptr() as usize, mat_fps[m]))
+            .collect();
+
+        crate::weights::NO_FIT.set(true);
+        let _no_fit = NoFitGuard;
+
+        // Exact `swiglu_chunk` eligibility predicate (`mat.rs`: requires unit scales and one common card).
+        let swiglu_eligible = |mats: &[Mat]| {
+            batch_card(true, mats.iter().map(|m| if m.scale == 1.0 { m.gpu } else { None })).is_some()
+        };
+
+        let run_case = |unit_scale: bool| {
+            let stack = |i: usize| Mat {
+                data: &data[i * NE * SLOT_BYTES..(i + 1) * NE * SLOT_BYTES],
+                ty: GgmlType::F32, rows: NE * ROWS, cols: COLS, cpu: false, gpu: None,
+                scale: if unit_scale { 1.0 } else { (i + 1) as f32 },
+            };
+            let layers = [[stack(0), stack(1), stack(2)], [stack(3), stack(4), stack(5)]];
+            // Include both 28-expert batches (driving pool evictions) and 6-expert batches (small enough for
+            // single-card `swiglu_chunk` fusion to flip during the actual schedules when `unit_scale` is true).
+            let order: Vec<Vec<usize>> = [
+                (0, 28), (3, 28), (18, 28), (12, 28), (26, 28), (22, 6), (7, 6), (19, 28),
+            ].into_iter()
+                .map(|(start, count)| (0..count).map(|k| (start + k) % NE).collect())
+                .collect();
+            let grouped = [0, 2, 4, 6, 1, 3, 5, 7];
+
+            let make = || {
+                let mut d = Dev { arena_override: Some(true), ..Dev::default() };
+                let mem = Arc::new(Mutex::new(BTreeMap::new()));
+                let fail = Arc::new(AtomicBool::new(false));
+                let empty = || Buf::new(0, 0, ());
+                // Budget 5 MiB per card: allocates one 4 MiB arena chunk (113 slots, 28 KiB tail), leaving 1 MiB
+                // uncharged. Nominal `budget - bytes == 1 MiB >= SLOT_BYTES`, yet `chunk_size(1 MiB, SLOT_BYTES)` is None.
+                for device in 0..2 {
+                    let be = HipStub::with_log(0x1_0000_0000 * (device as u64 + 1), mem.clone(), fail.clone());
+                    d.parts.push(Part {
+                        index: device, be, ts: vec![], x: empty(), y: empty(), stage: empty(),
+                        bytes: 0, budget: 5 * MIB, room: 0, device, hits: 0, fills: 0,
+                        scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+                        free_ts: Default::default(), arena: vec![], dense: None,
+                    });
+                }
+                // Populate the pool through real routed lookups, checking mid-fill (false-full guard) and post-fill
+                // (false-not-full 2 MiB rounding fix).
+                let mut populated = 0usize;
+                for e in 0..NE {
+                    for stacks in &layers {
+                        for stack in stacks {
+                            let m = stack.expert_host(e, NE);
+                            let before = d.now;
+                            assert!(d.expert_before(m.data, m.ty, m.rows, m.cols, m.scale, true, before, None, false).is_some());
+                            populated += 1;
+                            if populated == 2 {
+                                assert_eq!((d.parts[0].bytes, d.parts[1].bytes), (4 * MIB, 4 * MIB));
+                                assert!(matches!(
+                                    snapshot_of(&mut d, SLOT_BYTES, false, false),
+                                    GroupReady::Disabled("the expert cache still has allocation capacity")
+                                ));
+                            }
+                        }
+                    }
+                    if d.exs.len() == 2 * SLOTS_PER_CARD && d.now >= 240 { break; }
+                }
+                assert_eq!(d.exs.len(), 2 * SLOTS_PER_CARD);
+                for p in &d.parts {
+                    assert_eq!(p.bytes, 4 * MIB);
+                    assert!(p.budget.saturating_sub(p.bytes) >= SLOT_BYTES);
+                }
+                assert!(!d.expert_fits(0, SLOT_BYTES) && !d.expert_fits(1, SLOT_BYTES));
+                (d, mem, fail)
+            };
+
+            let run_schedule = |d: &mut Dev, schedule: &[usize]| {
+                let mut step_fused = vec![false; order.len()];
+                let mut step_sub6 = vec![Vec::new(); order.len()];
+                for &step in schedule {
+                    let mut victims = Victims::default();
+                    let before = d.now;
+                    let mut resolved = Vec::with_capacity(order[step].len() * 3);
+                    for &e in &order[step] {
+                        for stack in layers[step % 2] {
+                            let mut m = stack.expert_host(e, NE);
+                            let id = d.expert_before(m.data, m.ty, m.rows, m.cols, m.scale, true, before, Some(&mut victims), false).unwrap();
+                            assert_ne!(id, STAGED, "routed eviction must succeed on populated HIP arena pool");
+                            m.gpu = Some(id);
+                            resolved.push(m);
+                        }
+                    }
+                    step_fused[step] = swiglu_eligible(&resolved);
+                    step_sub6[step] = resolved.chunks_exact(18).map(swiglu_eligible).collect();
+                }
+                (step_fused, step_sub6)
+            };
+
+            let (mut main, expected, _) = make();
+            assert!(matches!(snapshot_of(&mut main, SLOT_BYTES, false, false), GroupReady::Ready(_)));
+            let (main_fused, main_sub6) = run_schedule(&mut main, &[0, 1, 2, 3, 4, 5, 6, 7]);
+
+            let (mut fixed, actual, fail) = make();
+            let GroupReady::Ready(saved) = snapshot_of(&mut fixed, SLOT_BYTES, false, false) else {
+                panic!("expected HIP arena pool with unallocatable 1 MiB remainder to be Ready");
+            };
+            let (grp_fused, grp_sub6) = run_schedule(&mut fixed, &grouped);
+
+            let card = |d: &Dev, k: usize| d.ex.get(&k).map(|&p| gpu_of(d.exs[p].0));
+            let moved = main.ex.keys().filter(|&&k| fixed.ex.contains_key(&k) && card(&main, k) != card(&fixed, k)).count();
+            assert!(moved > 0, "grouped order must change card placement on HIP arena pool");
+
+            let post_swiglu = |d: &Dev| {
+                let mut paths = Vec::new();
+                for stacks in layers {
+                    for start in 0..=NE - 6 {
+                        let mats: Option<Vec<Mat>> = (start..start + 6)
+                            .flat_map(|e| stacks.map(|m| m.expert_host(e, NE)))
+                            .map(|mut m| {
+                                let &p = d.ex.get(&(m.data.as_ptr() as usize))?;
+                                m.gpu = Some(d.exs[p].0);
+                                Some(m)
+                            })
+                            .collect();
+                        paths.push(mats.map(|ms| swiglu_eligible(&ms)));
+                    }
+                }
+                paths
+            };
+            let baseline = post_swiglu(&main);
+            if unit_scale {
+                let sched_diff = main_fused.iter().zip(&grp_fused).filter(|(a, b)| a != b).count()
+                    + main_sub6.iter().flatten().zip(grp_sub6.iter().flatten()).filter(|(a, b)| a != b).count();
+                let post_diff = baseline.iter().zip(post_swiglu(&fixed))
+                    .filter(|(a, b)| a.is_some() && b.is_some() && **a != *b).count();
+                assert!(sched_diff > 0, "unit-scale grouping must change swiglu_chunk eligibility during scheduled batches");
+                assert!(post_diff > 0, "unit-scale grouping must change post-schedule swiglu_chunk eligibility before replay");
+            } else {
+                assert!(main_fused.iter().all(|&x| !x) && grp_fused.iter().all(|&x| !x), "non-unit scales must decline swiglu_chunk");
+                assert!(baseline.iter().flatten().all(|&x| !x), "non-unit scales must decline post-schedule swiglu_chunk");
+            }
+
+            assert!(replay_order(&mut fixed, saved, &layers, NE, &order));
+            assert_eq!(post_swiglu(&fixed), baseline);
+            assert_eq!(fixed.exs, main.exs);
+            assert_eq!(fixed.ex, main.ex);
+            assert_eq!((fixed.now, fixed.lookups), (main.now, main.lookups));
+            let pending = fixed.pending.len();
+            assert!(pending > 0);
+            fail.store(true, Ordering::Relaxed);
+            assert_eq!(materialize(&mut fixed, &layers, NE), 0);
+            assert_eq!(fixed.pending.len(), pending);
+            fail.store(false, Ordering::Relaxed);
+            assert_eq!(materialize(&mut fixed, &layers, NE), pending * SLOT_BYTES);
+            assert!(fixed.pending.is_empty());
+            assert_eq!(materialize(&mut fixed, &layers, NE), 0);
+            assert_eq!(actual.lock().unwrap().len(), 2 * SLOTS_PER_CARD);
+            assert_eq!(*actual.lock().unwrap(), *expected.lock().unwrap());
+            for &(id, key, ..) in &main.exs {
+                assert_eq!(fixed.tensor(id).scale, main.tensor(id).scale);
+                let bytes = &actual.lock().unwrap()[&fixed.tensor(id).ptr];
+                assert_eq!(fnv64(bytes), key_fp[&key], "restored slot payload must match original source bytes");
+            }
+
+            let subsequent = |d: &mut Dev| {
+                for p in &mut d.parts { p.fills = 0; p.hits = 0; }
+                let mut steps = vec![];
+                for t in 0..64 {
+                    let mut ids = vec![];
+                    for (il, stacks) in layers.iter().enumerate() {
+                        for e in [(t * 5 + il * 11) % NE, (t * 13 + il * 7 + 3) % NE] {
+                            for stack in stacks {
+                                let m = stack.expert_host(e, NE);
+                                ids.push(d.expert(m.data, m.ty, m.rows, m.cols, m.scale, true).unwrap());
+                            }
+                        }
+                    }
+                    steps.push((ids, d.parts.iter().map(|p| (p.hits, p.fills)).collect::<Vec<_>>()));
+                }
+                steps
+            };
+            assert_eq!(subsequent(&mut fixed), subsequent(&mut main));
+            assert_eq!(fixed.exs, main.exs);
+            assert_eq!(*actual.lock().unwrap(), *expected.lock().unwrap());
+            assert_eq!(fnv64(data), raw_fp, "file-backed source weights must remain intact after MADV_DONTNEED");
+        };
+
+        // Run both unit-scale (actual `swiglu_chunk` eligibility during and after schedules) and non-unit-scale
+        // (distinct scale restoration across all 226 arena slots).
+        run_case(true);
+        run_case(false);
+    }
+
+    #[test]
+    fn snapshot_reclaims_freed_bytes_and_checks_all_gates() {
+        const MIB: usize = 1 << 20;
+        let empty = || Buf::new(0, 0, ());
+        let part = |device: usize, bytes: usize, budget: usize| Part {
+            index: device, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+            stage: empty(), bytes, budget, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+            free_ts: Default::default(), arena: vec![], dense: None,
+        };
+        // Single GPU always returns SingleCard (groups without split replay), even with free capacity.
+        let mut one = Dev::default();
+        one.parts.push(part(0, 0, 8 * MIB));
+        assert!(matches!(snapshot_of(&mut one, 2 * MIB, false, false), GroupReady::SingleCard));
+
+        // Two-GPU pool appears full, but pending freed bytes on GPU 0 restore capacity once reclaimed.
+        let mut d = Dev::default();
+        d.parts.push(part(0, 8 * MIB, 8 * MIB));
+        d.parts.push(part(1, 8 * MIB, 8 * MIB));
+        d.freed.store(4 * MIB, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(snapshot_of(&mut d, 2 * MIB, false, false), GroupReady::Disabled("the expert cache still has allocation capacity")));
+        assert_eq!(d.parts[0].bytes, 4 * MIB, "snapshot must run reclaim before checking expert_fits");
+        assert_eq!(d.freed.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Once GPU 0 is genuinely full, snapshot succeeds and checks all permanent/state gates.
+        d.parts[0].bytes = 8 * MIB;
+        assert!(matches!(snapshot_of(&mut d, 2 * MIB, false, false), GroupReady::Ready(_)));
+        assert!(matches!(snapshot_of(&mut d, 0, false, false), GroupReady::Disabled("the model has no expert matrices")));
+        assert!(matches!(snapshot_of(&mut d, 2 * MIB, false, true), GroupReady::Disabled("STRATA_DS_NOEVICT is set")));
+        assert!(matches!(snapshot_of(&mut d, 2 * MIB, true, false), GroupReady::Disabled("STRATA_DS_LFU is set")));
+        d.lending = true;
+        assert!(matches!(snapshot_of(&mut d, 2 * MIB, false, false), GroupReady::Disabled("expert slots are lent to another prompt")));
+        d.lending = false;
+        d.pinned.insert(0x1000);
+        assert!(matches!(snapshot_of(&mut d, 2 * MIB, false, false), GroupReady::Disabled("pinned expert slots are active")));
+        d.pinned.clear();
+        assert!(matches!(snapshot_of(&mut d, 2 * MIB, false, false), GroupReady::Ready(_)));
     }
 
     /// The pool pins and unpins its slots for as long as it runs: `ts` must not grow with the swaps, and every hole
@@ -1692,14 +2159,19 @@ pub(crate) mod dev {
             if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
+        fn arena_on_part(&self, d: usize) -> bool {
+            #[cfg(test)]
+            if let Some(on) = self.arena_override { return self.parts[d].be.name() == "hip" && on; }
+            arena_on(&*self.parts[d].be)
+        }
         /// Whether GPU `d` takes a cached expert of `len` bytes: in its current chunk, or in a new one the budget has
         /// room for.
         fn expert_fits(&self, d: usize, len: usize) -> bool {
             let p = &self.parts[d];
             // The arena may have less memory bound than the budget: a prompt's rows can hold some of the room.
-            if d == 0 && let Some(t) = tier() { return p.bytes + len <= p.budget && t.lock().unwrap_or_else(|e| e.into_inner()).fits(len); }
-            if !arena_on(&*p.be) { return p.bytes + len <= p.budget; }
-            p.arena.last().is_some_and(|(b, used)| used + len.next_multiple_of(CHUNK_ALIGN) <= b.len())
+            if d == 0 && let Some(t) = tier() { return p.bytes.saturating_add(len) <= p.budget && t.lock().unwrap_or_else(|e| e.into_inner()).fits(len); }
+            if !self.arena_on_part(d) { return p.bytes.saturating_add(len) <= p.budget; }
+            p.arena.last().is_some_and(|(b, used)| used.saturating_add(len.next_multiple_of(CHUNK_ALIGN)) <= b.len())
                 || chunk_size(p.budget.saturating_sub(p.bytes), len.next_multiple_of(CHUNK_ALIGN)).is_some()
         }
         /// `upload_on` for a cached expert: a slice of GPU `d`'s current arena chunk, after a new chunk when it is full.
@@ -1719,7 +2191,7 @@ pub(crate) mod dev {
                 crate::weights::cold(data);
                 return Some(p.ts.len() as u32 - 1);
             }
-            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty { return self.upload_on(d, data, ty, rows, cols, scale); }
+            if !self.arena_on_part(d) || crate::backend::upload_type(ty) != ty { return self.upload_on(d, data, ty, rows, cols, scale); }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
@@ -1743,7 +2215,7 @@ pub(crate) mod dev {
         /// chunk, or no budget left for a chunk. A failed copy is also None, and the caller then retries on its own.
         #[allow(clippy::too_many_arguments)]
         fn upload_dense(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
-            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty || data.len() > CHUNK { return None; }
+            if !self.arena_on_part(d) || crate::backend::upload_type(ty) != ty || data.len() > CHUNK { return None; }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
