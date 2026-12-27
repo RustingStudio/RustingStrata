@@ -2327,6 +2327,9 @@ impl<'a> GpuModel<'a> {
         let mellum_rope = m.mellum_rope.as_ref()
             .map(|profiles| crate::mellum::gpu::MellumGpuRope::upload(&*gpu, profiles))
             .transpose()?;
+        if let Some(mellum_rope) = &mellum_rope {
+            mellum_rope.record_owned(&arena, gpu.name());
+        }
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         let pf_min = chunk.min(ctx);
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);

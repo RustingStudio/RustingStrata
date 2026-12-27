@@ -172,6 +172,13 @@ impl MellumGpuRope {
         Ok(Self { tables: [upload_one(false)?, upload_one(true)?] })
     }
 
+    /// Record the two owned device RoPE frequency tables once in `arena`'s resident-dense tracker.
+    pub(crate) fn record_owned(&self, arena: &crate::gpu_arena::weights::WeightArena, gpu_name: &str) {
+        for (buf, _) in &self.tables {
+            arena.record_owned(buf, gpu_name);
+        }
+    }
+
     /// Rotate `nt * per` heads for one Mellum layer using the uploaded frequency table and gain.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
@@ -187,5 +194,35 @@ impl MellumGpuRope {
     ) -> anyhow::Result<()> {
         let (buf, gain) = &self.tables[usize::from(is_swa)];
         gpu.rope_table(x, stride, nt * per, per, n_rot, pos, buf.addr(), *gain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu_arena::weights::{standalone_alloc_bytes, OwnedAllocTracker, HIP_ALLOC_GRANULARITY};
+
+    #[test]
+    fn mellum_rope_tables_accounted_once_per_owned_buffer() {
+        let rope = MellumGpuRope {
+            tables: [
+                (Buf::new(0x1000, 64 * 8, ()), 1.2772589),
+                (Buf::new(0x2000, 64 * 8, ()), 1.0),
+            ],
+        };
+        for (backend, expected_each) in [
+            ("vulkan", standalone_alloc_bytes(512, "vulkan")),
+            ("cuda", standalone_alloc_bytes(512, "cuda")),
+            ("hip", HIP_ALLOC_GRANULARITY),
+        ] {
+            let mut tracker = OwnedAllocTracker::default();
+            for (buf, _) in &rope.tables {
+                assert!(tracker.record(buf, standalone_alloc_bytes(buf.len(), backend)));
+            }
+            for (buf, _) in &rope.tables {
+                assert!(!tracker.record(buf, standalone_alloc_bytes(buf.len(), backend)));
+            }
+            assert_eq!(tracker.bytes(), 2 * expected_each, "{backend}");
+        }
     }
 }
