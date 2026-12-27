@@ -2,8 +2,8 @@
 //! attention) chained on the device without a readback. The host steps in once a layer, for the FFN: the block input and
 //! the router input come back in one readback, the host runs the FFN (`moe` or `dense`), and its output goes back up
 //! with the stream write queued behind it.
-//! Valid for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps every key, so
-//! the attention needs no selection.
+//! Attention runs plain over the cache within `CTX` keys, the model's indexer `top_k`; a token beyond grows the caches
+//! to at most the configured context (`kv_max`) and lets the device select the top-2048 keys of the cache for it.
 use crate::backend::Buf;
 use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
@@ -11,10 +11,15 @@ use std::sync::atomic::Ordering::Relaxed;
 /// Rows of the device K/V and indexer caches of an attention layer.
 pub(super) const CTX: usize = 2048;
 
+/// Sparse-attention attribution (`STRATA_NEMO_PROF_ATTN`): run time of the selection scoring and of the
+/// gather-attend, each drained right after its enqueue.
+pub(super) static SELECT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static ATTEND_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A stream block's weights: read (3), write (3), mix (3 x 3, row-major), as one buffer.
 pub(super) struct DevHc(pub(super) Buf);
 
-/// `nw`, `nb`: the indexer keys' norm; `qw`, `qb`: the indexer queries' norm (prompt chunks).
+/// `nw`, `nb`: the indexer keys' norm; `qw`, `qb`: the indexer queries' norm.
 pub(super) struct DevKv { pub kc: Buf, pub vc: Buf, pub ic: Buf, pub nw: Buf, pub nb: Buf, pub qw: Buf, pub qb: Buf }
 
 /// `route`: the router's stream read weights and norm; `rnorm`: the norm of the routed sums (MoE layers).
@@ -35,6 +40,17 @@ pub(super) struct NemoDev {
     pub v: Buf,
     pub ik: Buf,
     pub att: Buf,
+    /// The selection's scratch: the block input through the query norm, the indexer projections, and the scores and
+    /// ids of the top-2048 pick (the last two with the first cache growth).
+    pub lnorm: Buf,
+    pub iq: Buf,
+    pub iw: Buf,
+    pub sel_scores: Option<Buf>,
+    pub sel_ids: Option<Buf>,
+    /// Rows the K/V and indexer caches hold.
+    pub kv_cap: usize,
+    /// The largest the caches grow to: the configured context (`n_ctx`).
+    pub kv_max: usize,
     pub logits: Buf,
     pub head_read: Buf,
     pub out_norm: Buf,
@@ -43,7 +59,7 @@ pub(super) struct NemoDev {
 
 /// Dimensions the attention ops need.
 #[derive(Clone, Copy)]
-pub(super) struct AttnDims { pub nh: usize, pub hd: usize, pub id: usize }
+pub(super) struct AttnDims { pub nh: usize, pub hd: usize, pub id: usize, pub ih: usize }
 
 fn be(d: &Dev) -> &dyn crate::backend::Backend { &*d.parts[0].be }
 
@@ -53,6 +69,14 @@ pub(super) fn upload(d: &Dev, v: &[f32]) -> Option<Buf> {
 
 pub(super) fn zeros(d: &Dev, n: usize) -> Option<Buf> {
     if 4 * n > 1 << 20 { crate::deepseek::mat::dev::big_alloc(be(d), 4 * n).ok() } else { d.small_f32(&vec![0f32; n]) }
+}
+
+/// Allocate `bytes` on the first GPU, giving back expert slots first when VRAM is short (as `rows_on` does).
+fn grow_alloc(d: &mut Dev, bytes: usize) -> Option<Buf> {
+    match be(d).alloc(bytes) {
+        Ok(b) => Some(b),
+        Err(_) => { d.release(0, bytes); be(d).alloc(bytes).ok() }
+    }
 }
 
 pub(super) fn hc_buf(d: &Dev, read: &[f32], write: &[f32], mix: &[f32]) -> Option<DevHc> {
@@ -124,6 +148,47 @@ impl NemoDev {
         Some(())
     }
 
+    /// Attention layer `il` at position `pos >= CTX`, queued: like `mix_attn`, but the indexer scores the cache and
+    /// picks the top-2048 keys for the query, and the attention runs over those. The caches must hold row `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_attn_sel(&self, d: &Dev, il: usize, ms: [&Mat; 7], norm_eps: f32, dims: AttnDims, pos: usize, eps: f32) -> Option<()> {
+        let [q, k, v, o, idx_k, idx_q, idx_w] = ms;
+        if !resident(d, &ms) || pos + 1 > self.kv_max { return None; }
+        let p = &d.parts[0];
+        let all = [*q, *k, *v, *idx_k, *idx_q, *idx_w, *o];
+        let (owned, ts) = d.tensors(p, &[&all[..]])?;
+        let kv = self.layers[il].kv.as_ref()?;
+        let AttnDims { nh, hd, id, ih } = dims;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let wscale = 1.0 / ((id * ih) as f32).sqrt();
+        self.mixer_io(d, il, eps, &|| {
+            let (cur, b) = (Self::a(&self.cur), &*p.be);
+            b.gemv(&ts[0], cur, Self::a(&self.q)).ok()?;
+            b.gemv(&ts[1], cur, Self::a(&self.k)).ok()?;
+            b.gemv(&ts[2], cur, Self::a(&self.v)).ok()?;
+            b.gemv(&ts[3], cur, Self::a(&self.ik)).ok()?;
+            b.nemo_kv(Self::a(&self.k), Self::a(&self.v), Self::a(&self.ik), Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic), pos, hd, id, norm_eps).ok()?;
+            b.vit_norm(cur, Self::a(&self.lnorm), Self::a(&kv.qw), Self::a(&kv.qb), 1, self.n, norm_eps).ok()?;
+            b.gemv(&ts[4], Self::a(&self.lnorm), Self::a(&self.iq)).ok()?;
+            b.gemv(&ts[5], cur, Self::a(&self.iw)).ok()?;
+            let (scores, ids) = (Self::a(self.sel_scores.as_ref()?), Self::a(self.sel_ids.as_ref()?));
+            let prof = std::env::var_os("STRATA_NEMO_PROF_ATTN").is_some();
+            b.nemo_select(Self::a(&self.iq), Self::a(&self.iw), Self::a(&kv.ic), scores, ids, 1, pos + 1, wscale).ok()?;
+            if prof { let t = std::time::Instant::now(); self.drain(d)?; SELECT_NS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed); }
+            b.nemo_attend(Self::a(&self.q), Self::a(&kv.kc), Self::a(&kv.vc), ids, Self::a(&self.att), pos, 1, nh, scale).ok()?;
+            if prof { let t = std::time::Instant::now(); self.drain(d)?; ATTEND_NS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed); }
+            b.gemv(&ts[6], Self::a(&self.att), Self::a(&self.upd)).ok()
+        })?;
+        drop(owned);
+        Some(())
+    }
+
+    /// Sync the stream with a minimal readback: everything queued before it has run. Attribution only — the fused
+    /// projection's readback would otherwise include the drain of the attention.
+    pub fn drain(&self, d: &Dev) -> Option<()> {
+        be(d).get::<f32>(&self.fin, 0, 4).ok().map(|_| ())
+    }
+
     /// The FFN's block input and router input of layer `il`, read back in one trip.
     pub fn ffn_in(&self, d: &Dev, il: usize, eps: f32) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         let f = self.layers[il].ffn.as_ref()?;
@@ -174,6 +239,34 @@ impl NemoDev {
         let kv = self.layers[il].kv.as_ref()?;
         let b = be(d);
         if !k.is_empty() { b.put(k, &kv.kc, 0).ok()?; b.put(v, &kv.vc, 0).ok()?; b.put(idx, &kv.ic, 0).ok()?; }
+        Some(())
+    }
+
+    /// Grow the K/V and indexer caches to hold `need` rows, keeping the device's first `rows` of them; the selection
+    /// scratch is allocated with the first growth. The capacity overshoots `need` by a quarter (clamped to `kv_max`,
+    /// so it never passes the configured context) to spare repeated reallocations. None unless a reallocation or the
+    /// copy fails.
+    pub fn grow_kv(&mut self, d: &mut Dev, need: usize, rows: usize, dims: AttnDims) -> Option<()> {
+        let cap = (need + 128 + need / 4).next_multiple_of(CTX).min(self.kv_max);
+        if cap <= self.kv_cap { return Some(()); }
+        let AttnDims { hd, id, .. } = dims;
+        for l in &mut self.layers {
+            let Some(kv) = &mut l.kv else { continue };
+            let old = if rows > 0 {
+                Some((be(d).get::<f32>(&kv.kc, 0, rows * hd).ok()?, be(d).get::<f32>(&kv.vc, 0, rows * hd).ok()?, be(d).get::<f32>(&kv.ic, 0, rows * id).ok()?))
+            } else { None };
+            kv.kc = grow_alloc(d, 4 * cap * hd)?;
+            kv.vc = grow_alloc(d, 4 * cap * hd)?;
+            kv.ic = grow_alloc(d, 4 * cap * id)?;
+            if let Some((k, v, i)) = old { be(d).put(&k, &kv.kc, 0).ok()?; be(d).put(&v, &kv.vc, 0).ok()?; be(d).put(&i, &kv.ic, 0).ok()?; }
+        }
+        if self.sel_scores.is_none() {
+            // One query over `nk <= kv_max` keys scores into `nk` floats and picks 2048 ids.
+            self.sel_scores = Some(grow_alloc(d, 4 * self.kv_max)?);
+            self.sel_ids = Some(grow_alloc(d, 4 * 2048)?);
+        }
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        self.kv_cap = cap;
         Some(())
     }
 }

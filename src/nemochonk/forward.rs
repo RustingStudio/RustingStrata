@@ -955,8 +955,8 @@ impl<'a> NemoModel<'a> {
         let mut layers = vec![];
         for l in &self.layers {
             let kv = match &l.mixer {
-                Mixer::Attn { q, k, v, o, idx_k, k_norm, q_norm, .. } => {
-                    if ![q, k, v, o, idx_k].iter().all(|m| ok(m)) { return None; }
+                Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, k_norm, q_norm, .. } => {
+                    if ![q, k, v, o, idx_k, idx_q, idx_w].iter().all(|m| ok(m)) { return None; }
                     Some(DevKv { kc: nd::zeros(d, nd::CTX * cfg.head_dim)?, vc: nd::zeros(d, nd::CTX * cfg.head_dim)?, ic: nd::zeros(d, nd::CTX * cfg.idx_dim)?,
                                  nw: nd::upload(d, &k_norm.0)?, nb: nd::upload(d, &k_norm.1)?, qw: nd::upload(d, &q_norm.0)?, qb: nd::upload(d, &q_norm.1)? })
                 }
@@ -976,13 +976,14 @@ impl<'a> NemoModel<'a> {
         Some(nd::NemoDev {
             n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
-            att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: nd::zeros(d, cfg.n_vocab)?,
+            att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, lnorm: nd::zeros(d, n)?, iq: nd::zeros(d, cfg.idx_heads * cfg.idx_dim)?, iw: nd::zeros(d, cfg.idx_heads)?,
+            sel_scores: None, sel_ids: None, kv_cap: nd::CTX, kv_max: cfg.n_ctx, logits: nd::zeros(d, cfg.n_vocab)?,
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, layers,
         })
     }
 
     fn attn_dims(&self) -> super::dev::AttnDims {
-        super::dev::AttnDims { nh: self.cfg.n_head, hd: self.cfg.head_dim, id: self.cfg.idx_dim }
+        super::dev::AttnDims { nh: self.cfg.n_head, hd: self.cfg.head_dim, id: self.cfg.idx_dim, ih: self.cfg.idx_heads }
     }
 
     /// The host `kv` is current (rows `0..dev_rows` come back from the device).
@@ -1001,8 +1002,11 @@ impl<'a> NemoModel<'a> {
     /// The device caches are current: `rows` rows of the host `kv` go up.
     fn kv_to_device(&mut self, rows: usize) {
         if self.kv_dev { return; }
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
-        let nd = self.ndev.as_ref().unwrap();
+        let dims = self.attn_dims();
+        let mut d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let nd = self.ndev.as_mut().unwrap();
+        // Rows past the caches' capacity (a token beyond CTX): grow first, the upload below fills them.
+        if rows > nd.kv_cap { nd.grow_kv(&mut d, rows, 0, dims).expect("nemochonk: grow the K/V caches"); }
         for il in 0..self.layers.len() {
             if nd.layers[il].kv.is_none() { continue; }
             let kv = &self.kv[il];
@@ -1195,7 +1199,7 @@ impl<'a> NemoModel<'a> {
         let p0 = self.toks.len();
         if std::env::var_os("STRATA_NEMO_CHECK_DEV").is_some() && toks.len() == 1 && want && !self.dumping() && !self.force_host {
             self.open_gdev();
-            if self.ndev.is_some() && p0 < super::dev::CTX {
+            if self.ndev.is_some() && (p0 < super::dev::CTX || self.dev_sel_ok(p0 + 1)) {
                 self.rec_to_host();
                 self.kv_to_host();
                 let (rec, kv) = (self.rec.clone(), self.kv.clone());
@@ -1242,7 +1246,7 @@ impl<'a> NemoModel<'a> {
         // A matrix not in VRAM, or no device state for a layer: the recurrent layers of the chunk run on the CPU.
         if nt >= gpu_moe_min() && !dump && !self.force_host && self.gdev.is_empty()
             && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() && std::env::var_os("STRATA_NEMO_NOGDP").is_none() { cpu_fallback(REC); }
-        if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX {
+        if gpu_gdp && self.ndev.is_some() && (p0 < super::dev::CTX || self.dev_sel_ok(p0 + 1)) {
             self.lend_end();
             self.chunk_found.1 = 0;
             self.rec_to_device();
@@ -1781,8 +1785,15 @@ impl<'a> NemoModel<'a> {
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let mut emb = vec![0f32; cfg.n_embd];
         self.tok_embd.row_into(tok as usize, &mut emb);
-        let nd = self.ndev.as_ref().unwrap();
         let lock = || dev::get().unwrap().lock().unwrap();
+        // A token past CTX needs the caches to hold row `p0`; the device's rows 0..p0 are the current ones (the gate synced them).
+        if p0 >= super::dev::CTX {
+            let dims = self.attn_dims();
+            let mut d = lock();
+            let nd = self.ndev.as_mut().unwrap();
+            if p0 + 1 > nd.kv_cap { nd.grow_kv(&mut d, p0 + 1, p0, dims).expect("nemochonk: grow the K/V caches"); }
+        }
+        let nd = self.ndev.as_ref().unwrap();
         nd.embed(&lock(), &emb).expect("nemochonk: embed");
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         for il in 0..cfg.n_layer {
@@ -1795,8 +1806,12 @@ impl<'a> NemoModel<'a> {
                 match &l.mixer {
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
                         nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, (h, dk, dv, r), cfg.eps, cfg.decay_min),
-                    Mixer::Attn { q, k, v, o, idx_k, .. } =>
-                        nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps),
+                    Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } =>
+                        if p0 < super::dev::CTX {
+                            nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps)
+                        } else {
+                            nd.mix_attn_sel(&d, il, [q, k, v, o, idx_k, idx_q, idx_w], cfg.norm_eps, self.attn_dims(), p0, cfg.eps)
+                        },
                 }.expect("nemochonk: mixer on the GPU");
                 t_mix += t1.elapsed().as_secs_f64();
                 l.ffn.as_ref().map(|_| nd.ffn_in(&d, il, cfg.eps).expect("nemochonk: FFN input"))
@@ -1830,6 +1845,9 @@ impl<'a> NemoModel<'a> {
             eprintln!("PROF 1 at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips [device streams]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
                 crate::deepseek::mat::TRIPS.swap(0, Relaxed));
             { let t = &crate::deepseek::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
+            if std::env::var_os("STRATA_NEMO_PROF_ATTN").is_some() {
+                eprintln!("  attn split: select {:.1} ms, attend {:.1} ms", super::dev::SELECT_NS.swap(0, Relaxed) as f64 / 1e6, super::dev::ATTEND_NS.swap(0, Relaxed) as f64 / 1e6);
+            }
             eprintln!("  moe: join {:.1} ms (cpu experts {:.1}, gpu side {:.1}), host routing {:.1} ms", JOIN_NS.swap(0, Relaxed) as f64 / 1e6, CPU_NS.swap(0, Relaxed) as f64 / 1e6, GPUS_NS.swap(0, Relaxed) as f64 / 1e6, ROUTE_NS.swap(0, Relaxed) as f64 / 1e6);
             eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms, experts in VRAM {} of {}, admitted {}", R2_NS.swap(0, Relaxed) as f64 / 1e6,
                 M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, hits_vram, hits_total, ADMITS.swap(0, Relaxed));
@@ -1841,6 +1859,14 @@ impl<'a> NemoModel<'a> {
     /// card's prompt path (`card_prompt`; its softmax and dot sums round differently from the host path's), with no dump.
     fn gpu_attention(&self) -> bool {
         !self.dumping() && !self.force_host && card_prompt() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+    }
+
+    /// Device decode past `CTX`: the selection attention over the grown caches, for the model's exact attention shapes
+    /// and within the configured context, with GPU attention allowed.
+    fn dev_sel_ok(&self, n_kv: usize) -> bool {
+        if std::env::var_os("STRATA_NEMO_NOGPUATT").is_some() { return false; }
+        let cfg = &self.cfg;
+        n_kv <= cfg.n_ctx && (cfg.idx_heads, cfg.idx_dim, cfg.idx_top_k, cfg.n_head, cfg.head_dim) == (4, 128, 2048, 16, 256)
     }
 
 
