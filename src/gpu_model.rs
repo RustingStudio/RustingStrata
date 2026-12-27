@@ -4907,12 +4907,26 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// Apply the configured policy and System/Shared reservation to the store. Pure construction-time config: a
-    /// policy change on a live store would make eviction time-dependent mid-flight, so callers apply it before the
-    /// first request (a reload), not while serving.
-    pub fn set_prompt_store_config(&mut self, policy: Option<Policy>, reserve_mb: Option<usize>) {
+    /// Apply the configured policy, System/Shared reservation, and disk budget (MiB) to the store.
+    pub fn set_prompt_store_config(&mut self, policy: Option<Policy>, reserve_mb: Option<usize>, disk_mb: Option<usize>) {
         if let Some(p) = policy { self.parked.set_policy(p); }
         if let Some(mb) = reserve_mb { self.parked.set_reserve_mb(mb); }
+        if let Some(mb) = disk_mb { self.parked.set_disk_mb(mb); }
+    }
+
+    /// Snapshot the current live saved state and flush all RAM-resident Prompt Store entries to disk before exit.
+    pub fn flush_prompt_store_on_exit(&mut self) -> anyhow::Result<()> {
+        if !self.parked.has_disk() { return Ok(()); }
+        if self.tail().drafts_off.is_none() {
+            if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+                let stash = self.stash_parked(&pk)?.filter(|st| snap_bytes(st) + snap_bytes(&pk) <= self.cache_ram);
+                self.insert_snapshot(pk)?;
+                if let Some(st) = stash { self.insert_snapshot(st)?; }
+            }
+        }
+        let flushed = self.parked.flush_to_disk()?;
+        crate::detail!("prompt store exit flush: {flushed} newly persisted, {} B on disk", self.parked.disk_bytes());
+        Ok(())
     }
 
     /// Drop every cached state, releasing what only they referenced; keeps the lifetime counters. Returns how many

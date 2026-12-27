@@ -33,6 +33,9 @@ const MS_PER_TOKEN: f64 = 0.05;
 /// Default borrowable reservation for System/Shared entries, in MiB (`STRATA_PROMPT_STORE_SYSTEM_RESERVE_MB`).
 const DEFAULT_RESERVE_MB: usize = 0;
 
+/// Default persistent Prompt Store disk budget, in MiB (8 GiB).
+pub const DEFAULT_DISK_MB: usize = 8192;
+
 /// A host copy of one part's saved state: its history ring position, saved slot buffers and KV rows.
 #[derive(Clone)]
 pub struct PartSnap {
@@ -203,6 +206,8 @@ pub struct Store {
     /// Borrowable reservation for System/Shared entries, in bytes. Enforcement is via tier priority in scoring;
     /// the reservation is stored configuration exposed to callers.
     system_reserve_bytes: usize,
+    /// Persistent disk budget in bytes (default 8 GiB). `0` disables the quota.
+    disk_budget_bytes: u64,
     /// Pinned entry indices (in-flight restores): never evicted while pinned.
     pinned: HashSet<usize>,
     /// Optional disk backing: objects written here on insert, read lazily on restore.
@@ -237,6 +242,7 @@ impl Store {
             policy: Policy::from_env(),
             clock: 0,
             system_reserve_bytes: reserve_mb * 1024 * 1024,
+            disk_budget_bytes: (DEFAULT_DISK_MB as u64) * 1024 * 1024,
             pinned: HashSet::new(),
             disk: None,
             hits: 0,
@@ -291,6 +297,21 @@ impl Store {
     /// The System/Shared reservation, in MiB.
     pub fn reserve_mb(&self) -> usize { self.system_reserve_bytes / (1024 * 1024) }
 
+    /// Override the persistent disk budget in MiB (default 8192 = 8 GiB; 0 = unlimited).
+    pub fn with_disk_mb(mut self, mb: usize) -> Self {
+        self.disk_budget_bytes = (mb as u64) * 1024 * 1024;
+        self
+    }
+
+    /// Set the persistent disk budget in MiB on a live store.
+    pub fn set_disk_mb(&mut self, mb: usize) { self.disk_budget_bytes = (mb as u64) * 1024 * 1024; }
+
+    /// The persistent disk budget, in MiB.
+    pub fn disk_mb(&self) -> usize { (self.disk_budget_bytes / (1024 * 1024)) as usize }
+
+    /// Whether disk backing is enabled.
+    pub fn has_disk(&self) -> bool { self.disk.is_some() }
+
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn len(&self) -> usize { self.entries.len() }
     /// The `n` most-recent entries (newest first), for callers that inspect the head of the LRU.
@@ -318,6 +339,9 @@ impl Store {
         self.pinned_insert_at(0);
         self.entries.insert(0, entry);
         self.tick();
+        if self.disk.is_some() && self.disk_budget_bytes > 0 {
+            let _ = self.evict_disk_to(self.disk_budget_bytes);
+        }
         Ok(())
     }
 
@@ -363,6 +387,9 @@ impl Store {
         self.pinned_insert_at(0);
         self.entries.insert(0, entry);
         self.tick();
+        if self.disk.is_some() && self.disk_budget_bytes > 0 {
+            let _ = self.evict_disk_to(self.disk_budget_bytes);
+        }
         Ok(())
     }
 
@@ -410,22 +437,28 @@ impl Store {
             let mut dropped = 0;
             while self.bytes > budget {
                 let protect_reserved = self.system_reserve_bytes > 0
-                    && self.protected_bytes() <= self.system_reserve_bytes;
+                    && self.protected_bytes() < self.system_reserve_bytes;
                 let eligible = |i: usize| !self.pinned.contains(&i)
                     && (!protect_reserved || self.entries[i].tier == Tier::Chat);
                 let Some(i) = (0..self.entries.len()).rev().find(|&i| eligible(i)
                     && self.reclaimable_bytes_entry(&self.entries[i]) > 0)
                     .or_else(|| (0..self.entries.len()).rev().find(|&i| eligible(i) && self.entries[i].resident))
                     .or_else(|| (0..self.entries.len()).rev().find(|&i| !self.pinned.contains(&i) && self.entries[i].resident)) else { break };
-                if self.entries[i].disk_id.is_some() && self.disk.is_some() {
-                    let mut e = self.entries.remove(i);
-                    self.demote_entry(&mut e);
-                    self.entries.insert(i, e);
-                } else {
-                    let e = self.entries.remove(i);
-                    self.pinned_shift_after_removal(i);
-                    self.release_entry(&e)?;
+                if self.disk.is_some() {
+                    if self.entries[i].disk_id.is_none() {
+                        let _ = self.persist_entry_at(i);
+                    }
+                    if self.entries[i].disk_id.is_some() {
+                        let mut e = self.entries.remove(i);
+                        self.demote_entry(&mut e);
+                        self.entries.insert(i, e);
+                        dropped += 1;
+                        continue;
+                    }
                 }
+                let e = self.entries.remove(i);
+                self.pinned_shift_after_removal(i);
+                self.release_entry(&e)?;
                 dropped += 1;
             }
             self.evicted = self.evicted.saturating_add(dropped as u64);
@@ -436,7 +469,7 @@ impl Store {
         loop {
             if self.bytes <= budget { break; }
             let protect_reserved = self.system_reserve_bytes > 0
-                && self.protected_bytes() <= self.system_reserve_bytes;
+                && self.protected_bytes() < self.system_reserve_bytes;
             let mut best: Option<(usize, f64)> = None;
             for i in 0..self.entries.len() {
                 if self.pinned.contains(&i) { continue; }
@@ -461,19 +494,109 @@ impl Store {
                 }
             }
             let Some((i, _)) = best else { break }; // nothing can free bytes
-            if self.entries[i].disk_id.is_some() && self.disk.is_some() {
-                let mut e = self.entries.remove(i);
-                self.demote_entry(&mut e);
-                self.entries.insert(i, e);
-            } else {
-                let e = self.entries.remove(i);
-                self.pinned_shift_after_removal(i);
-                self.release_entry(&e)?;
+            if self.disk.is_some() {
+                if self.entries[i].disk_id.is_none() {
+                    let _ = self.persist_entry_at(i);
+                }
+                if self.entries[i].disk_id.is_some() {
+                    let mut e = self.entries.remove(i);
+                    self.demote_entry(&mut e);
+                    self.entries.insert(i, e);
+                    dropped += 1;
+                    continue;
+                }
             }
+            let e = self.entries.remove(i);
+            self.pinned_shift_after_removal(i);
+            self.release_entry(&e)?;
             dropped += 1;
         }
         self.evicted = self.evicted.saturating_add(dropped as u64);
         if let Some(disk) = &self.disk { disk.gc()?; }
+        Ok(dropped)
+    }
+
+    /// Persist a single RAM-resident entry to the disk store (used before RAM eviction and on exit).
+    fn persist_entry_at(&mut self, i: usize) -> anyhow::Result<()> {
+        let Some(disk) = &self.disk else { return Ok(()) };
+        let Some(e) = self.entries.get(i) else { return Ok(()) };
+        if e.disk_id.is_some() || !e.resident { return Ok(()); }
+        let blocks: Vec<(u64, Arc<[u8]>)> = e.blocks.iter()
+            .filter_map(|&id| self.blocks.get(&id).map(|b| (id, b.data.clone())))
+            .collect();
+        if blocks.len() != e.blocks.len() { bail!("missing block in RAM for entry {i}"); }
+        let tail = self.tails.get(&e.tail).map(|b| b.data.clone()).ok_or_else(|| anyhow::anyhow!("missing tail in RAM"))?;
+        let ckpt = self.ckpts.get(&e.ckpt).map(|b| b.data.clone()).ok_or_else(|| anyhow::anyhow!("missing ckpt in RAM"))?;
+        for (id, data) in &blocks {
+            disk.put_obj(OBJ_BLOCK, *id, data)?;
+        }
+        disk.put_obj(OBJ_TAIL, e.tail, &tail)?;
+        disk.put_obj(OBJ_CKPT, e.ckpt, &ckpt)?;
+        let record = serialize_entry(e);
+        let entry_hash = key(ENTRY_SALT, &[], None, &record);
+        let mut hashes = e.blocks.clone();
+        hashes.extend([e.tail, e.ckpt]);
+        disk.put_obj(OBJ_ENTRY, entry_hash, &record)?;
+        disk.note_refs(entry_hash, &hashes)?;
+        self.entries[i].disk_id = Some(entry_hash);
+        Ok(())
+    }
+
+    /// Flush all RAM-resident entries to the persistent disk store and enforce the disk budget.
+    /// Called on clean exit, Ctrl+C (SIGINT), SIGTERM, and model unload.
+    pub fn flush_to_disk(&mut self) -> anyhow::Result<usize> {
+        if self.disk.is_none() { return Ok(0); }
+        let mut flushed = 0usize;
+        for i in 0..self.entries.len() {
+            if self.entries[i].resident && self.entries[i].disk_id.is_none() {
+                if let Err(e) = self.persist_entry_at(i) {
+                    crate::detail!("prompt store flush entry {i}: {e:#}");
+                } else {
+                    flushed += 1;
+                }
+            }
+        }
+        if self.disk_budget_bytes > 0 {
+            let _ = self.evict_disk_to(self.disk_budget_bytes);
+        }
+        if let Some(disk) = &self.disk {
+            let _ = disk.gc();
+            disk.flush()?;
+        }
+        Ok(flushed)
+    }
+
+    /// Evict persisted entries using the active policy (`ranked` or `lru`) until disk usage is <= `budget_bytes`.
+    pub fn evict_disk_to(&mut self, budget_bytes: u64) -> anyhow::Result<usize> {
+        let Some(disk) = &self.disk else { return Ok(0); };
+        if disk.disk_bytes() <= budget_bytes { return Ok(0); }
+        let mut dropped = 0usize;
+        loop {
+            let cur = self.disk.as_ref().map_or(0, |d| d.disk_bytes());
+            if cur <= budget_bytes { break; }
+            let candidate = if self.policy == Policy::Lru {
+                (0..self.entries.len()).rev().find(|&i| !self.pinned.contains(&i) && self.entries[i].disk_id.is_some())
+            } else {
+                let mut best: Option<(usize, f64)> = None;
+                for i in 0..self.entries.len() {
+                    if self.pinned.contains(&i) || self.entries[i].disk_id.is_none() { continue; }
+                    let score = self.entry_score(&self.entries[i]);
+                    let replace = match best {
+                        None => true,
+                        Some((bi, bs)) => score < bs || (score == bs && i > bi),
+                    };
+                    if replace { best = Some((i, score)); }
+                }
+                best.map(|(i, _)| i)
+            };
+            let Some(i) = candidate else { break };
+            let e = self.entries.remove(i);
+            self.pinned_shift_after_removal(i);
+            self.release_entry(&e)?;
+            if let Some(disk) = &self.disk { disk.gc()?; }
+            dropped += 1;
+        }
+        self.evicted = self.evicted.saturating_add(dropped as u64);
         Ok(dropped)
     }
 
@@ -1440,6 +1563,49 @@ mod tests {
     }
 
     /// `CacheSummary` JSON reports counts and bytes but no ids, no owner values, no prompt text.
+    #[test]
+    fn default_disk_budget_is_8gb() {
+        let st = Store::new();
+        assert_eq!(st.disk_mb(), 8192, "default Prompt Store disk budget must be 8 GiB (8192 MiB)");
+    }
+
+    #[test]
+    fn flush_to_disk_persists_ram_entries() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-flush-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = snap(5, &ids(17), &(0..17).map(|i| i as u8).collect::<Vec<_>>());
+        {
+            let mut st = Store::with_disk(&dir).unwrap();
+            st.insert(s.clone()).unwrap();
+            // Simulate an entry that stayed in RAM without a disk_id (e.g. deferred or failed write).
+            st.entries[0].disk_id = None;
+            assert_eq!(st.flush_to_disk().unwrap(), 1);
+            assert!(st.entries[0].disk_id.is_some());
+        }
+        let st = Store::with_disk(&dir).unwrap();
+        assert_eq!(st.len(), 1);
+        assert_same_parts(&st.restore(st.get(0).unwrap()).unwrap(), &s.parts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evict_disk_to_enforces_budget_with_policy() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-disk-budget-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = Store::with_disk(&dir).unwrap().with_policy(Policy::Lru);
+        let first = snap_slot(1, &ids(16), &[1u8; 16], 1);
+        let second = snap_slot(2, &ids(16), &[2u8; 16], 2);
+        st.insert(first.clone()).unwrap();
+        st.insert(second.clone()).unwrap();
+        let before = st.disk_bytes();
+        assert!(before > 0);
+        let dropped = st.evict_disk_to(before / 2).unwrap();
+        assert!(dropped >= 1);
+        assert!(st.disk_bytes() <= before / 2);
+        assert!(!st.iter().any(|e| e.owner == 1), "LRU evicts oldest entry from disk first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn cache_summary_exposes_no_ids_or_owners() {
         let mut st = Store::new().with_policy(Policy::Ranked);

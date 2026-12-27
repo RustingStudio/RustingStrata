@@ -286,6 +286,9 @@ struct Engine {
     /// `STRATA_PROMPT_STORE_SYSTEM_RESERVE_MB` decides).
     #[arg(long, value_name = "MB")]
     prompt_store_reserve_mb: Option<usize>,
+    /// Maximum persistent Prompt Store size on disk, in MiB (default: 8192 = 8 GiB; 0 = unlimited).
+    #[arg(long, value_name = "MB")]
+    prompt_store_mb: Option<usize>,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -854,6 +857,9 @@ impl Runner<'_> {
                 detail!("device {i}: {}", snap.detail_summary());
             }
             stream_cli::log_transfer_stats(g);
+            if let Err(e) = g.flush_prompt_store_on_exit() {
+                say!("warning: could not flush prompt store on exit: {e:#}");
+            }
             if let Err(e) = g.sync_saved_to_prompt_cache() {
                 say!("warning: could not save prompt cache: {e:#}");
             }
@@ -1220,6 +1226,7 @@ impl Engine {
             e.prompt_store_policy = Some(s.to_string());
         }
         if let Some(n) = num("prompt_store_reserve_mb", 0, 65536)? { e.prompt_store_reserve_mb = Some(n); }
+        if let Some(n) = num("prompt_store_mb", 0, 1 << 20)? { e.prompt_store_mb = Some(n); }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if v["chunk"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("dynamic")) { e.chunk = Some(ChunkArg::Dynamic); } else if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(ChunkArg::Fixed(n)); }
         // 0 is the server's own; `serve` puts `--threads` back for it.
@@ -1573,7 +1580,7 @@ impl Engine {
             Some("ranked") => Some(rusting_strata::prompt_cache::Policy::Ranked),
             Some(other) => anyhow::bail!("prompt_store_policy must be lru or ranked, not {other:?}"),
         };
-        g.set_prompt_store_config(policy, self.prompt_store_reserve_mb);
+        g.set_prompt_store_config(policy, self.prompt_store_reserve_mb, self.prompt_store_mb);
         if let Some(p) = &self.prompt_cache {
             let path = prompt_cache_path(p, model);
             if let Err(e) = g.load_prompt_cache(&path) {
@@ -4542,12 +4549,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // the server exits. The model thread does that itself, after saving the expert profile (`Serving::stopped`);
             // this thread covers a server with no model or one loading. Two looks 0.2 s apart cover a connection counted
             // just before the signal, and the model thread gets 3 s to save first.
+            // Give `serve_model` enough time to flush the prompt store and expert profile to disk before fallback exit.
             let oc = open_conns.clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(200));
                 if !stop.load(Relaxed) { continue; }
                 let n = oc.load(Relaxed);
-                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(3)); say!("stopped"); std::process::exit(0); } }
+                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(15)); say!("stopped"); std::process::exit(0); } }
                 else { say!("stopping: {n} requests to finish"); std::thread::sleep(Duration::from_secs(5)); }
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
@@ -6770,15 +6778,21 @@ enum Next {
     Stop,
 }
 
-/// A flag that SIGTERM sets (instead of ending the process). Never set on Windows.
+/// A flag that SIGTERM, SIGINT (Ctrl+C), or SIGHUP sets (instead of ending the process immediately),
+/// so the server finishes flushing the prompt store and expert profile before exiting. Never set on Windows.
 fn on_sigterm() -> &'static std::sync::atomic::AtomicBool {
     static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(unix)]
     {
         extern "C" fn h(_: i32) { STOP.store(true, Relaxed); }
         unsafe extern "C" { fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize; }
-        // SAFETY: the handler only stores to an atomic, which is async-signal-safe. 15 is SIGTERM on Linux and macOS.
-        unsafe { signal(15, h); }
+        // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+        // 1 = SIGHUP, 2 = SIGINT (Ctrl+C), 15 = SIGTERM on Linux and macOS.
+        unsafe {
+            signal(1, h);
+            signal(2, h);
+            signal(15, h);
+        }
     }
     &STOP
 }
@@ -8080,6 +8094,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
                 "prompt_store_policy": e.prompt_store_policy.as_deref().unwrap_or("ranked"),
                 "prompt_store_reserve_mb": e.prompt_store_reserve_mb.unwrap_or(0),
+                "prompt_store_mb": e.prompt_store_mb.unwrap_or(rusting_strata::prompt_cache::DEFAULT_DISK_MB),
                 // The loaded model's projector and n-gram table as the page chose them ("" for the default), and the
                 // projector it uses.
                 "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),

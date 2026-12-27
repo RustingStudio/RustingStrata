@@ -124,6 +124,7 @@ impl DiskStore {
             .with_context(|| format!("cannot open journal in {}", dir.display()))?;
 
         let (mut meta, mut needs_upgrade) = Self::read_meta(dir)?;
+        Self::sweep_tmp(dir);
         let actual_disk_bytes = Self::measure_disk_bytes(dir)?;
         if meta.disk_bytes != actual_disk_bytes {
             meta.disk_bytes = actual_disk_bytes;
@@ -175,6 +176,18 @@ impl DiskStore {
         }
     }
 
+    /// Remove leftover `.tmp-*` staging files from an interrupted write.
+    fn sweep_tmp(dir: &Path) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for item in rd.flatten() {
+                let name = item.file_name();
+                if let Some(s) = name.to_str() && (s.starts_with(".tmp-") || s == "meta.tmp") {
+                    let _ = fs::remove_file(item.path());
+                }
+            }
+        }
+    }
+
     /// Reconcile logical payload accounting after an unclean exit or a partial metadata update.
     fn measure_disk_bytes(dir: &Path) -> anyhow::Result<u64> {
         let mut total = 0u64;
@@ -208,6 +221,7 @@ impl DiskStore {
             f.into_inner()?.sync_all()?;
         }
         fs::rename(&tmp, dir.join("meta"))?;
+        if let Ok(df) = File::open(dir) { let _ = df.sync_all(); }
         Ok(())
     }
 
@@ -420,12 +434,21 @@ impl DiskStore {
         *self.bytes_written.lock().unwrap()
     }
 
+    /// Flush journal and metadata to disk for clean shutdown (Ctrl+C / SIGTERM / exit).
+    pub fn flush(&self) -> anyhow::Result<()> {
+        let _write = self.write_gate.lock().unwrap();
+        if let Ok(j) = self.journal.lock() { let _ = j.sync_all(); }
+        self.write_meta()?;
+        Ok(())
+    }
+
     /// Garbage collect payload objects with no references. Scanning directories also removes
     /// files orphaned by a crash before the previous process could journal a decrement.
     pub fn gc(&self) -> anyhow::Result<usize> {
         let refs = self.refs.lock().unwrap();
         let mut removed = 0;
         let mut bytes_removed = 0u64;
+        let mut removed_hashes = Vec::new();
         for (kind, sub) in [(OBJ_BLOCK, "blocks"), (OBJ_TAIL, "tails"), (OBJ_CKPT, "ckpts")] {
             for item in fs::read_dir(self.dir.join(sub))? {
                 let item = item?;
@@ -436,11 +459,21 @@ impl DiskStore {
                 let len = item.metadata()?.len();
                 fs::remove_file(item.path())?;
                 bytes_removed = bytes_removed.saturating_add(len.saturating_sub(24));
+                removed_hashes.push(hash);
                 let _ = kind;
                 removed += 1;
             }
         }
         drop(refs);
+        if !removed_hashes.is_empty() {
+            let mut objs = self.objects.lock().unwrap();
+            let mut cached = self.cached_bytes.lock().unwrap();
+            for h in removed_hashes {
+                if let Some(old) = objs.remove(&h) {
+                    *cached = cached.saturating_sub(old.data.len());
+                }
+            }
+        }
         self.refs.lock().unwrap().retain(|_, &mut v| v > 0);
         if bytes_removed > 0 {
             let mut meta = self.meta.lock().unwrap();
