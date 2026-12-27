@@ -3969,7 +3969,7 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    fn persist_parked(&self) {
+    fn persist_parked(&mut self) {
         if self.prompt_cache_path.is_some() {
             if let Err(e) = self.save_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
