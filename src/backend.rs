@@ -381,6 +381,8 @@ pub trait Portions: Send + Sync {
 }
 
 pub trait Backend: Send {
+    /// Configure projection arithmetic for the model that owns this backend.
+    fn set_mellum_projections(&mut self) {}
     /// "cuda", "vulkan", "hip" or "metal".
     fn name(&self) -> &'static str;
     /// Activation representation expected by `gemvq`/`moe_gemv` when `xq == 0` for weight type `ty`.

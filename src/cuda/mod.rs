@@ -20,10 +20,10 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
-pub(crate) const KERNELS: [&str; 128] = [
+pub(crate) const KERNELS: [&str; 129] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "rope_table", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
-    "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
+    "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "quant_q8_d4", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_rope_tab", "to_f16", "swiglu_f16", "add_norm_f16", "vit_v_tiles", "vit_attn_tc_80", "vit_attn_tc_128",
@@ -140,6 +140,7 @@ impl InkFlags {
 }
 
 pub struct Gpu {
+    mellum_projections: bool,
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
     /// Takes every second launch inside `batch`, so a captured graph runs them as parallel branches.
@@ -158,9 +159,9 @@ pub struct Gpu {
     dp4a_gemm: bool,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
-    q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
+    q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 5]>)>,
     prefill_input: std::sync::Mutex<Option<PrefillInput>>,
-    moe_gate_q8: std::sync::Mutex<Option<(CudaSlice<u8>, Option<[u64; 4]>)>>,
+    moe_gate_q8: std::sync::Mutex<Option<(CudaSlice<u8>, Option<[u64; 5]>)>>,
     /// `gemmd_*` scratch for a GEMM that two blocks share the columns of: a slot per stream (see `GEMMD_SLOT`),
     /// allocated by the first such GEMM.
     gd: Lazy,
@@ -939,6 +940,9 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
         .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
+        .chain(["gemv", "gemvn", "gemvr", "moe_gemv"].into_iter().flat_map(|prefix| {
+            [format!("{prefix}_q8_0_q8_1"), format!("{prefix}_q8_0_q8_1_p")]
+        }))
         .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
         .chain(["gemm_x16", "vit_attn_x16"].into_iter().filter(move |_| sm80).map(String::from))
@@ -1261,7 +1265,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { mellum_projections: false, ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1360,6 +1364,19 @@ impl Gpu {
 
     /// GEMV column count (a multiple of 32 and of the type's block) and kernel name: a partial last super-block
     /// (cols % 256 != 0) takes the `_p` kernel, keeping its tail out of the full-row one.
+    fn projection_gemv(&self, prefix: &str, ty: GgmlType, cols: usize, xq: u64) -> anyhow::Result<(i32, String, u64)> {
+        let (cols, kernel) = Self::gemv_cols(prefix, ty, cols)?;
+        if self.mellum_projections && ty == GgmlType::Q8_0 {
+            let kernel = kernel.replacen("q8_0", "q8_0_q8_1", 1);
+            return Ok((cols, kernel, 0));
+        }
+        Ok((cols, kernel, xq))
+    }
+
+    fn projection_q8_d4(&self, ty: GgmlType) -> bool {
+        self.mellum_projections && ty == GgmlType::Q8_0
+    }
+
     fn gemv_cols(prefix: &str, ty: GgmlType, cols: usize) -> anyhow::Result<(i32, String)> {
         let b = ty.block_elems().max(32);
         if cols % b != 0 { bail!("{} tensor with {cols} columns: GEMV needs a multiple of {b}", ty.name()); }
@@ -1418,7 +1435,7 @@ impl Gpu {
                 gate.as_mut().unwrap()
             } else { &mut *q8 }
         } else { &mut *q8 };
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.projection_q8_d4(ty) as u64]);
         let reuse = same && q8.1 == key;
         // Without SAME_X x may hold new rows: the f16 copy of an earlier gemmm_* must not serve a later SAME_X GEMM
         // (an int8 or tile-list GEMM converts nothing, so its x would match the old key).
@@ -1535,13 +1552,14 @@ impl Gpu {
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
-    fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+    fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 5]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         let Some(need) = self.q8_need(ty, cols, n_x) else { return Ok(None) };
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.projection_q8_d4(ty) as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         self.q8_room(q8, need)?;
         let xq = self.ptr(&q8.0);
-        launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
+        let kernel = if self.projection_q8_d4(ty) { "quant_q8_d4" } else { "quant_q8" };
+        launch!(self, kernel, cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
         Ok(Some(xq))
     }
@@ -1640,7 +1658,7 @@ impl Gpu {
     /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
-        let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (ncols, k1, xq) = self.projection_gemv("gemv", w.ty, w.cols, xq)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
@@ -1964,6 +1982,9 @@ fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
 }
 
 impl Backend for Gpu {
+    fn set_mellum_projections(&mut self) { self.mellum_projections = true; }
+    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && ty == GgmlType::Q8_0 }
+
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
@@ -1985,6 +2006,7 @@ impl Backend for Gpu {
             dp4a_gemm: self.dp4a_gemm,
             q8,
             prefill_input: Default::default(),
+            mellum_projections: self.mellum_projections,
             moe_gate_q8: Default::default(),
             gd: Default::default(),
             sk: Default::default(),
@@ -2437,7 +2459,7 @@ impl Backend for Gpu {
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (ncols, kn, _) = self.projection_gemv("gemv", w.ty, w.cols, 0)?;
         let (c, rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
         Ok(())
@@ -2473,7 +2495,7 @@ impl Backend for Gpu {
     }
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
+        let (ncols, kn, xq) = self.projection_gemv("moe_gemv", ty, cols, xq)?;
         let (mut c, mut rpw) = Self::gemv_cfg(ty, rows, cols, k);
         // At least 2 rows per warp: an expert's x quantization (once per block) then covers 2 * warps rows.
         if rpw == 1 && !Self::float_ty(ty) {
@@ -2488,7 +2510,7 @@ impl Backend for Gpu {
     }
 
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
+        let (ncols, kn, xq) = self.projection_gemv("moe_gemv", ty, cols, xq)?;
         let (mut c, _) = Self::gemv_cfg(ty, rows, cols, k);
         let wpb = c.block_dim.0 as usize / 32;
         let rpw = rows.div_ceil(wpb * blocks.max(1)).max(1);
@@ -2511,7 +2533,7 @@ impl Backend for Gpu {
         if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
-        let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
+        let (ncols, kn, xq) = self.projection_gemv("gemvr", w.ty, w.cols, xq)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         for t0 in (0..nt).step_by(4) {
@@ -4419,8 +4441,8 @@ mod tests {
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 645 + extra);
-        assert_eq!(sm70.len(), 568 + extra);
+        assert_eq!(sm80.len(), 654 + extra);
+        assert_eq!(sm70.len(), 577 + extra);
         assert!(sm70.contains(&"rope_table".to_string()));
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
@@ -4447,6 +4469,12 @@ mod tests {
                 assert!(names.contains(&kernel));
             }
             assert!(names.contains(&format!("gemvn_{suffix}_p")));
+        }
+        assert!(names.iter().any(|name| name == "quant_q8_d4"));
+        for prefix in ["gemv", "gemvn", "gemvr", "moe_gemv"] {
+            for tail in ["", "_p"] {
+                assert!(names.contains(&format!("{prefix}_q8_0_q8_1{tail}")));
+            }
         }
         Ok(())
     }
@@ -4500,7 +4528,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 618 + extra);
+        assert_eq!(tu11x.len(), 627 + extra);
         assert!(tu11x.contains(&"rope_table".to_string()));
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));

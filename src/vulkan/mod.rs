@@ -261,7 +261,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
 /// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>);
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 5]>)>, Mutex<(Buf, Option<[u64; 5]>)>, Mutex<Option<Buf>>, bool);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -1131,6 +1131,7 @@ impl Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            false,
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -1888,6 +1889,24 @@ impl Vk {
         ensure!(dv % (sgs as usize / l) == 0 && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
         Ok((nc, sgs, rows))
     }
+    /// The reference Vulkan Q8_0 GEMV dequantizes when integer dot is unavailable.
+    /// For single activations on Intel, MMVQ starts at width 2048.
+    fn mellum_q8_float_gemv(&self, ty: GgmlType, cols: usize, nt: usize) -> bool {
+        if !self.gemv_needs_float_input(ty) { return false; }
+        let vendor = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) }.vendor_id;
+        !self.0.dp4 || (vendor == 0x8086 && nt == 1 && cols < 2048)
+    }
+
+    fn quant_projection(&self, ty: GgmlType, x: u64, xs: usize, cols: usize, nt: usize) -> anyhow::Result<()> {
+        let out = self.1.addr();
+        if self.gemv_needs_float_input(ty) {
+            self.run("quant_xq", &[0, 1], [cols.div_ceil(256), nt, 1],
+                &[&x, &out, &0u64, &(xs as u32), &(cols as u32)])
+        } else {
+            self.quant_xq(x, xs, cols, nt, out)
+        }
+    }
+
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {
         let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
         let t = self.2.addr();
@@ -1896,7 +1915,7 @@ impl Vk {
 }
 
 impl Vk {
-    fn q8_mutex(&self, n_x: usize, cols: usize) -> &Mutex<(Buf, Option<[u64; 4]>)> {
+    fn q8_mutex(&self, n_x: usize, cols: usize) -> &Mutex<(Buf, Option<[u64; 5]>)> {
         let need = n_x * (cols + cols / 8 + cols / 4);
         if n_x <= crate::cpu_worker::TMAX && need <= (1 << 20) { &self.4 } else { &self.3 }
     }
@@ -1910,9 +1929,9 @@ impl Vk {
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
-    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 5]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         if !self.mmq_ty(ty) || !cols.is_multiple_of(128) { return Ok(None); }
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.gemv_needs_float_input(ty) as u64]);
         if q8.1 == key { return Ok(Some(q8.0.addr())); }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
@@ -1923,7 +1942,7 @@ impl Vk {
             q8.0 = self.alloc(need)?;
         }  // dropping the old buffer waits for work that uses it
         let xq = q8.0.addr();
-        self.run("quant_q8", &[self.0.llama], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
+        self.run("quant_q8", &[self.0.llama, self.gemv_needs_float_input(ty) as u32], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
         q8.1 = key;
         Ok(Some(xq))
     }
@@ -1956,7 +1975,7 @@ impl Vk {
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);  // as on CUDA
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.gemv_needs_float_input(ty) as u64]);  // as on CUDA
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
@@ -2186,6 +2205,9 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 
 #[allow(unused_variables)]
 impl Backend for Vk {
+    fn set_mellum_projections(&mut self) { self.6 = true; }
+    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.6 && ty == GgmlType::Q8_0 }
+
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
     fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && self.mmq_ty(ty) }
@@ -2201,6 +2223,7 @@ impl Backend for Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            self.6,
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         Ok(Box::new(v))
@@ -2756,17 +2779,18 @@ impl Backend for Vk {
             let spec = [&spec[..], &[32 * wpb as u32, r as u32]].concat();
             return self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
         }
-        if w.ty.float_x() {
+        if w.ty.float_x() || self.mellum_q8_float_gemv(w.ty, w.cols, nt) {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
+            let xs = x_stride.max(w.cols);
             spec.push(32 * wpb as u32);
             // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
-            if x % 16 == 0 && x_stride % 4 == 0 { spec.push(1); }
-            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+            if x % 16 == 0 && xs % 4 == 0 { spec.push(1); }
+            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(xs as u32), &(y_stride.max(w.rows) as u32), &nc, &(w.rows as u32), &w.scale]);
         }
-        let xq = if xq != 0 { xq } else {
+        let xq = if xq != 0 && !self.gemv_needs_float_input(w.ty) { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
-            self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
+            self.quant_projection(w.ty, x, x_stride.max(w.cols), w.cols, nt)?;
             self.1.addr()
         };
         let split = self.gemv_split(w.rows, w.cols);
@@ -2774,15 +2798,15 @@ impl Backend for Vk {
         self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
-        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
+        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || self.mellum_q8_float_gemv(a.ty, a.cols, nt) {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
         }
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 { xq } else {
+        let xq = if xq != 0 && !self.gemv_needs_float_input(a.ty) { xq } else {
             ensure!(nt * a.cols * 9 / 8 <= XQ, "gemvq2: {nt} x {} inputs do not fit the quantized-x buffer", a.cols);
-            self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
+            self.quant_projection(a.ty, x, x_stride, a.cols, nt)?;
             self.1.addr()
         };
         let split = self.gemv_split(a.rows + b.rows, a.cols);
@@ -2815,9 +2839,9 @@ impl Backend for Vk {
         ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 { xq } else {
+        let xq = if xq != 0 && !self.gemv_needs_float_input(w.ty) { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv_rows: {nt} x {} do not fit quantized-x buffer", w.cols);
-            self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
+            self.quant_projection(w.ty, x, x_stride.max(w.cols), w.cols, nt)?;
             self.1.addr()
         };
         self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
@@ -4060,7 +4084,7 @@ impl Vk {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
-        if ty.float_x() {
+        if ty.float_x() || self.mellum_q8_float_gemv(ty, cols, ntok) {
             let z = if pair.is_some() { 2 } else { 1 };
             let mut vec_spec = [1; 6];
             vec_spec[..ws.len()].copy_from_slice(&ws);
@@ -4069,9 +4093,9 @@ impl Vk {
             return self.run("moe_gemv_f", spec, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
                 &(x_stride as u32), &(rows as u32), &nc, &(xg as u32)]);
         }
-        let xq = if xq != 0 { xq } else {
+        let xq = if xq != 0 && !self.gemv_needs_float_input(ty) { xq } else {
             ensure!(ntok * cols * 9 / 8 <= XQ, "moe_gemv: {ntok} x {cols} inputs do not fit the quantized-x buffer");
-            self.quant_xq(x, x_stride, cols, ntok, self.1.addr())?;
+            self.quant_projection(ty, x, x_stride, cols, ntok)?;
             self.1.addr()
         };
         // Two tokens (an MTP verify step) share an expert in about one MoE call of five: the one-slot kernel reads it twice (the
@@ -6887,6 +6911,35 @@ fn vulkan_batch_quant_xq_scratch_ordering() {
         }
         gpu.graph_clear().unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_q8_1_activation() -> anyhow::Result<()> {
+    let mut vk = Vk::new(0)?;
+    vk.set_mellum_projections();
+    let gpu = &vk as &dyn Backend;
+    for cols in [896usize, 2304] {
+        let x: Vec<f32> = (0..2 * cols).map(|i| {
+            let magnitude = 2.713_f32 + (i / 32 % 7) as f32 * 0.193;
+            match i % 32 {
+                0 => -magnitude,
+                j => (j as f32 - 16.125) * magnitude / 19.0,
+            }
+        }).collect();
+        let src = gpu.zeros::<f32>(x.len())?;
+        gpu.put(&x, &src, 0)?;
+        vk.quant_projection(GgmlType::Q8_0, src.addr(), cols, cols, 2)?;
+        let codes = gpu.get::<u8>(&vk.1, 0, x.len())?;
+        let scales = gpu.get::<f32>(&vk.1, x.len() / 4, x.len() / 32)?;
+        for (i, v) in x.chunks_exact(32).enumerate() {
+            let d = v[0].abs() / 127.0;
+            assert_eq!(scales[i].to_bits(), half::f16::from_f32(d).to_f32().to_bits());
+            let want: Vec<_> = v.iter().map(|&value| (value * (1.0 / d)).round() as i8 as u8).collect();
+            assert_eq!(&codes[i * 32..][..32], want, "width {cols}, block {i}");
+        }
+    }
+    Ok(())
 }
 
 #[test]

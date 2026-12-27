@@ -68,6 +68,7 @@ thread_local! {
 mod ffi;
 
 pub struct Gpu {
+    mellum_projections: bool,
     /// The runtime, shared with every allocation and graph so none of them outlives the library that frees it.
     hip: Arc<ffi::Hip>,
     device: usize,
@@ -164,10 +165,10 @@ pub struct Gpu {
     moe_plan: std::cell::RefCell<Option<(usize, usize, Vec<u32>, Vec<f32>)>>,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None when they hold nothing.
-    q8: Mutex<(Buf, Option<[u64; 4]>)>,
+    q8: Mutex<(Buf, Option<[u64; 5]>)>,
     /// The same for the routed experts' gate and up (`MOE_GATE_X`): their down GEMMs quantize other rows into `q8` in
     /// between, which would otherwise make every step quantize the layer's input again. As on CUDA (`moe_gate_q8`).
-    q8_gate: Mutex<(Buf, Option<[u64; 4]>)>,
+    q8_gate: Mutex<(Buf, Option<[u64; 5]>)>,
     /// Q6_K repack scratch (`STRATA_Q6K_REPACK=1`): (buf, weight ptr, rows, cols, byte stride) of the last repacked
     /// dense weight, or a None key.
     q6r: Mutex<(Buf, Option<[u64; 4]>)>,
@@ -652,7 +653,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, reads, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, fp8_gemm, gemmi_r, gemmi_r_runs: Default::default(), dp4a, am: am_buf, qsel,
+        Ok(Gpu { mellum_projections: false, hip, device, stream, side, reads, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, fp8_gemm, gemmi_r, gemmi_r_runs: Default::default(), dp4a, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -804,6 +805,19 @@ impl Gpu {
     /// (`cuda::Gpu::float_ty`): giving them the int8 grid (rpw > 1) leaves most rows of the GEMV unwritten.
     fn float_ty(ty: GgmlType) -> bool { ty.float_x() }
 
+    fn projection_gemv(&self, prefix: &str, ty: GgmlType, cols: usize, xq: u64) -> anyhow::Result<(i32, String, u64)> {
+        let (cols, kernel) = Self::gemv_cols(prefix, ty, cols)?;
+        if self.mellum_projections && ty == GgmlType::Q8_0 {
+            let kernel = kernel.replacen("q8_0", "q8_0_q8_1", 1);
+            return Ok((cols, kernel, 0));
+        }
+        Ok((cols, kernel, xq))
+    }
+
+    fn projection_q8_d4(&self, ty: GgmlType) -> bool {
+        self.mellum_projections && ty == GgmlType::Q8_0
+    }
+
     fn gemv_cols(prefix: &str, ty: GgmlType, cols: usize) -> anyhow::Result<(i32, String)> {
         let b = ty.block_elems().max(32);
         if cols % b != 0 { bail!("{} tensor with {cols} columns: GEMV needs a multiple of {b}", ty.name()); }
@@ -919,7 +933,7 @@ impl Gpu {
     /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
-        let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (ncols, k1, xq) = self.projection_gemv("gemv", w.ty, w.cols, xq)?;
         let (mut c, mut rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
@@ -968,7 +982,7 @@ impl Gpu {
         // q8 rows are loaded 16 bytes at a time, aligned only for a multiple of 128 columns (Q8_ROW's stride). The
         // scratch grows with hipMalloc, which a capture forbids: a graph that needs a bigger one keeps the f16 kernel.
         let mut q8 = if moe_gate { self.q8_gate.lock().unwrap() } else { self.q8.lock().unwrap() };
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.projection_q8_d4(ty) as u64]);
         let reuse = same && q8.1 == key;
         let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
         let int8 = self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
@@ -1024,9 +1038,9 @@ impl Gpu {
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Mirrors CUDA's `Gpu::q8_x`.
-    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 5]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         if !self.int8_gemm(ty) || !cols.is_multiple_of(128) { return Ok(None); }
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.projection_q8_d4(ty) as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
@@ -1034,7 +1048,8 @@ impl Gpu {
             q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
         }
         let xq = self.ptr(&q8.0);
-        launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
+        let kernel = if self.projection_q8_d4(ty) { "quant_q8_d4" } else { "quant_q8" };
+        launch!(self, kernel, cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
         Ok(Some(xq))
     }
@@ -1460,6 +1475,9 @@ fn host_malloc_buf(hip: &Arc<ffi::Hip>, bytes: usize, flags: u32) -> anyhow::Res
 }
 
 impl Backend for Gpu {
+    fn set_mellum_projections(&mut self) { self.mellum_projections = true; }
+    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && ty == GgmlType::Q8_0 }
+
     fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
                     x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         let full_act = act;
@@ -1815,7 +1833,7 @@ impl Backend for Gpu {
     fn mmq(&self, ty: GgmlType) -> bool { self.int8_gemm(ty) }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (ncols, kn, _) = self.projection_gemv("gemv", w.ty, w.cols, 0)?;
         let (c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32, 0.0f32);
         Ok(())
@@ -1860,7 +1878,7 @@ impl Backend for Gpu {
         if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
-        let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
+        let (ncols, kn, xq) = self.projection_gemv("gemvr", w.ty, w.cols, xq)?;
         let (mut c, rpw) = self.gemv_cfg(w.ty, n_rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         let cap = if xq == 0 { (self.max_smem / (per as usize).max(1)).clamp(1, 4) } else { 4 };
@@ -1877,7 +1895,7 @@ impl Backend for Gpu {
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize,
                 xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
+        let (ncols, kn, xq) = self.projection_gemv("moe_gemv", ty, cols, xq)?;
         let (mut c, mut rpw) = self.gemv_cfg(ty, rows, cols, k);
         if rpw == 1 && !Self::float_ty(ty) {
             rpw = 2;
@@ -1922,7 +1940,7 @@ impl Backend for Gpu {
         let xq = self.ptr(&q8.0);
         launch!(self, "rms_norm_streams_q8", cfg(((nt * hc) as u32, 1), 512, 0), x, w, out, n as i32, eps, hc as i32, xq);
         // The key a gemm_dense of `out` (rows hc * n apart) has: the rows are those it would quantize.
-        q8.1 = Some([out, cols as u64, nt as u64, cols as u64]);
+        q8.1 = Some([out, cols as u64, nt as u64, cols as u64, 0]);
         Ok(true)
     }
 

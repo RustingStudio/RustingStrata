@@ -1631,12 +1631,13 @@ impl<'a> GpuModel<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn load_part_with_placement(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(DensePlacementPlan, WeightStreamConfig)>, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
+    fn load_part_with_placement(m: &'a Model<'a>, mut gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(DensePlacementPlan, WeightStreamConfig)>, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
         let stream_resident = stream_spec.as_ref().map(|(plan, _)| plan.fully_resident_layer_count(m));
         let placement_guard = stream_spec.as_ref().map(|(plan, _)| plan.clone());
         if m.cfg.arch == crate::mellum::config::ARCH {
             ensure!(stream_spec.is_none(), "Mellum GPU does not support dense layer streaming");
             crate::mellum::gpu::validate_gpu_load(&m.cfg, &*gpu, ctx, &range, ns, k, snap)?;
+            gpu.set_mellum_projections();
         }
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
