@@ -214,9 +214,10 @@ pub trait DeviceTimer {
 /// Bytes copied on a second queue beside the kernels (Vulkan's transfer queue inside `beside`), for `STRATA_DS_PROF`.
 pub static SIDE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Explicit asynchronous H2D transfer capability for dense weight streaming (`--weight-stream async`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AsyncCopyCapability {
     /// Backend does not provide GPU-ordered asynchronous weight streaming (rejected when `async` is requested).
+    #[default]
     Unsupported,
     /// Backend submits non-blocking GPU-ordered copies without per-layer CPU sync, but shares one hardware queue
     /// with compute (e.g. Vulkan devices without a dedicated transfer-only queue family).

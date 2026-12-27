@@ -134,8 +134,8 @@ pub mod pf_prof;
 pub mod rpc;
 
 pub use dense_stream::{
-    AvoidableStagingAssessment, CoordinatedPlacement, DensePlacementPlan, DenseStreamBudget,
-    DenseStreamStats, OptimizedPlacement, PlacementEvaluation, WeightStreamConfig, WeightStreamMode,
+    CoordinatedPlacement, DensePlacementPlan, DenseStreamBudget, DenseStreamStats,
+    OptimizedPlacement, PlacementEvaluation, WeightStreamConfig, WeightStreamMode,
 };
 use dense_stream::DenseStream;
 #[cfg(test)]
@@ -1138,23 +1138,20 @@ impl Drop for GpuModel<'_> {
         if has_stream || has_pinned_evicted {
             // Drain all outstanding async copy and compute queues before unpinning or dropping
             // packed host buffers, evicted-expert host caches, and device staging allocations.
-            let join = if has_stream { self.gpu.copy_join() } else { Ok(()) };
-            if self.gpu.sync_freed().is_err() {
+            let (join_err, sync_err) = self.drain_stream_queues();
+            if sync_err.is_some() {
                 let _ = std::io::Write::write_all(
                     &mut std::io::stderr().lock(),
                     b"gpu model drop: final GPU drain failed; terminating before pinned host DMA buffers can be released\n",
                 );
                 std::process::abort();
             }
-            if let Err(e) = join {
+            if let Some(e) = join_err {
                 eprintln!("dense streaming: copy_join failed ({e:#}); all GPU queues were drained by sync_freed");
             }
-            if let Some(stream) = self.stream.as_mut() {
-                stream.mark_all_slots_idle();
-                if stream.host_pinned {
-                    self.gpu.unpin_host(&stream.host_slab);
-                    stream.host_pinned = false;
-                }
+            if let Some(stream) = self.stream.as_mut() && stream.host_pinned {
+                self.gpu.unpin_host(&stream.host_slab);
+                stream.host_pinned = false;
             }
             if let Some(cache) = self.cache.as_mut() {
                 cache.unpin_evicted_after_drain(&*self.gpu);
@@ -1175,7 +1172,7 @@ pub(super) fn dense_hadamard_extra_width(c: &crate::config::ModelConfig) -> anyh
     Ok(wide.first().copied().unwrap_or(c.n_embd))
 }
 
-pub(super) fn decode_sizes(c: &crate::config::ModelConfig, ke: usize) -> Vec<(&'static str, usize)> {
+pub(super) fn decode_sizes(c: &crate::config::ModelConfig, ke: usize, qsa_on: bool) -> Vec<(&'static str, usize)> {
     let nv = c.ssm_dt_rank;
     let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
     let kv = c.n_head_kv * c.head_dim;
@@ -1183,7 +1180,7 @@ pub(super) fn decode_sizes(c: &crate::config::ModelConfig, ke: usize) -> Vec<(&'
     let df_q = c.dflash.as_ref().map_or(0, |d| d.n_head * d.head_dim);
     let ff = (ke * c.n_ff_exp).max(c.n_ff).max(df_ff);
     let att_dim = (c.n_head * c.head_dim).max(df_q);
-    vec![
+    let mut sizes = vec![
         ("h", c.n_embd), ("hq", c.n_embd * 9 / 32), ("mix", c.n_embd), ("qkv", channels), ("z", c.ssm_d_inner), ("beta", nv), ("g", nv),
         ("y", channels), ("o", c.ssm_d_inner), ("qg", c.n_head * 2 * c.head_dim), ("q", c.n_head * c.head_dim),
         ("kraw", kv), ("k", kv), ("v", kv), ("att", c.n_head * c.head_dim), ("rl", c.n_expert), ("wts", ke),
@@ -1191,8 +1188,21 @@ pub(super) fn decode_sizes(c: &crate::config::ModelConfig, ke: usize) -> Vec<(&'
         ("shy", c.n_embd), ("sg", 1), ("wh", ke), ("attp", c.n_head * ATT_SPLITS * (c.head_dim + 2)),
         ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
         ("oq", c.ssm_d_inner * 9 / 32),
-        ("sh_x", c.n_embd * 9 / 32),
-    ]
+    ];
+    if qsa_on {
+        sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]);
+    }
+    if c.hc_n > 0 {
+        let d = c.hc_n * c.n_embd;
+        sizes.extend([
+            ("xn", d), ("xnq", d * 9 / 32), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
+            ("pk", d), ("pq", d), ("pg", d), ("pn", d), ("pv", c.n_embd), ("emb", c.n_embd),
+        ]);
+    } else if c.mhc_streams > 0 {
+        let d = c.mhc_streams * c.n_embd;
+        sizes.extend([("mr", d), ("xn", d), ("mo", c.n_embd)]);
+    }
+    sizes
 }
 
 fn optional_hc_inject<'a>(m: &Model<'a>, name: &str) -> anyhow::Result<Option<crate::weights::Tensor<'a>>> {
@@ -1868,28 +1878,7 @@ impl<'a> GpuModel<'a> {
         } else { None };
 
         let ke = c.n_expert_used.max(1);
-        let df_ff = c.dflash.as_ref().map_or(0, |d| d.n_ff);
-        let df_q = c.dflash.as_ref().map_or(0, |d| d.n_head * d.head_dim);
-        let ff = (ke * c.n_ff_exp).max(c.n_ff).max(df_ff);
-        let att_dim = (c.n_head * c.head_dim).max(df_q);
-        let mut sizes = vec![
-            ("h", c.n_embd), ("hq", c.n_embd * 9 / 32), ("mix", c.n_embd), ("qkv", channels), ("z", c.ssm_d_inner), ("beta", nv), ("g", nv),
-            ("y", channels), ("o", c.ssm_d_inner), ("qg", c.n_head * 2 * c.head_dim), ("q", c.n_head * c.head_dim),
-            ("kraw", kv), ("k", kv), ("v", kv), ("att", c.n_head * c.head_dim), ("rl", c.n_expert), ("wts", ke),
-            ("ge", ff), ("ue", ff), ("ye", ke * c.n_embd), ("shg", c.n_ff_shexp), ("shu", c.n_ff_shexp),
-            ("shy", c.n_embd), ("sg", 1), ("wh", ke), ("attp", c.n_head * ATT_SPLITS * (c.head_dim + 2)),
-            ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
-            ("oq", c.ssm_d_inner * 9 / 32),
-        ];
-        if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
-        if c.hc_n > 0 {
-            let d = c.hc_n * c.n_embd;
-            sizes.extend([("xn", d), ("xnq", d * 9 / 32), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
-                          ("pk", d), ("pq", d), ("pg", d), ("pn", d), ("pv", c.n_embd), ("emb", c.n_embd)]);
-        } else if c.mhc_streams > 0 {
-            let d = c.mhc_streams * c.n_embd;
-            sizes.extend([("mr", d), ("xn", d), ("mo", c.n_embd)]);
-        }
+        let mut sizes = decode_sizes(c, ke, qsa_on);
         let mhc_ones = if c.mhc_streams > 0 {
             let d = c.mhc_streams * c.n_embd;
             let b = gpu.zeros::<f32>(d)?;
@@ -1912,10 +1901,7 @@ impl<'a> GpuModel<'a> {
                     // A dense file rotates the inputs of its mixer and FFN matrices; the attention and ssm_out inputs go
                     // through "hr" at their own width: n_embd (signs 0) or one other width for both (signs 2; Ternary
                     // Bonsai 2.5 27B: 6144 against an n_embd of 5120).
-                    let wide: Vec<usize> = [c.n_head * c.head_dim, c.ssm_d_inner].into_iter().filter(|&w| w != 0 && w != c.n_embd).collect();
-                    anyhow::ensure!(wide.iter().all(|&w| w == wide[0]),
-                        "a rotated (prism.hadamard) dense file runs on the GPU with at most one attention and ssm_out width besides n_embd");
-                    let w = wide.first().copied().unwrap_or(c.n_embd);
+                    let w = dense_hadamard_extra_width(c)?;
                     sizes.push(("hr", w.max(c.n_embd)));
                     Some([up(c.n_embd)?, up(c.n_ff)?, up(w)?])
                 } else {
@@ -2236,10 +2222,7 @@ impl<'a> GpuModel<'a> {
         } else if c.is_moe() {
             let free_now = free1.min(gpu.mem_info()?.0);
             let addressing = crate::expert_cache::ExpertAddressing::from_env();
-            let indirect = addressing == crate::expert_cache::ExpertAddressing::Indirect && gpu.moe_indirect_supported();
-            let expert_plan = ExpertCache::planned_budget_reservation(
-                m, 0, init_strategy == crate::gpu_arena::StorageStrategy::Mapped, indirect,
-            )?;
+            let expert_plan = Self::planned_expert_reservation(m, &*gpu, 0)?;
             let override_bytes = std::env::var("STRATA_EXPERT_MB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())

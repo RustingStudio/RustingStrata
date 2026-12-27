@@ -25,71 +25,57 @@ fn dense_stream_bench_json(
     cfg: WeightStreamConfig,
     capability: backend::AsyncCopyCapability,
 ) -> serde_json::Value {
-    if let Some(st) = stats {
-        json!({
-            "active": true,
-            "resident_layers": st.resident_layers,
-            "total_layers": st.total_layers,
-            "mode": st.mode.as_str(),
-            "buffers": st.buffers,
-            "prefetch": st.prefetch,
-            "async_capability": st.capability.as_str(),
-            "copy_queue_overlap": st.copy_queue_overlap,
-            "staging_slot_bytes": st.staging_slot_bytes,
-            "staging_slot_capacities": &st.staging_slot_capacities[..st.buffers.min(st.staging_slot_capacities.len())],
-            "staging_bytes": st.staging_total_bytes,
-            "packed_host_bytes": st.packed_host_bytes,
-            "host_slab_bytes": st.host_slab_bytes,
-            "host_pinned": st.host_pinned,
-            "pinned_host_bytes": st.pinned_host_bytes,
-            "htod_bytes": st.htod_bytes,
-            "htod_transfers": st.htod_transfers,
-            "per_layer_host_syncs": st.per_layer_host_syncs,
-            "consumed_waits": st.consumed_waits,
-            "ready_waits": st.ready_waits,
-            "slot_transfers": st.slot_transfers,
-            "overlap_opportunities": st.overlap_opportunities,
-            "ping_pong_switches": st.ping_pong_switches,
-            "transfer_submit_ms": st.transfer_submit_ns as f64 / 1e6,
-            "sync_wait_ms": st.sync_wait_ns as f64 / 1e6,
-            "layer_compute_dispatch_ms": st.layer_compute_dispatch_ns as f64 / 1e6,
-            "op_wall_ms": st.op_wall_ns as f64 / 1e6,
-            "device_op_ms": (st.device_op_samples > 0).then_some(st.device_op_ns as f64 / 1e6),
-            "measured_rss_bytes": st.measured_rss_bytes,
-            "measured_hwm_bytes": st.measured_hwm_bytes,
-        })
+    let active = stats.is_some();
+    let st = stats.unwrap_or(DenseStreamStats {
+        resident_layers,
+        total_layers,
+        mode: cfg.mode,
+        buffers: cfg.buffers,
+        prefetch: cfg.prefetch,
+        capability,
+        copy_queue_overlap: cfg.mode == WeightStreamMode::Async && capability.has_copy_queue_overlap(),
+        ..Default::default()
+    });
+    let slot_caps = if active {
+        &st.staging_slot_capacities[..st.buffers.min(st.staging_slot_capacities.len())]
     } else {
-        json!({
-            "active": false,
-            "resident_layers": resident_layers,
-            "total_layers": total_layers,
-            "mode": cfg.mode.as_str(),
-            "buffers": cfg.buffers,
-            "prefetch": cfg.prefetch,
-            "async_capability": capability.as_str(),
-            "copy_queue_overlap": cfg.mode == WeightStreamMode::Async && capability.has_copy_queue_overlap(),
-            "staging_slot_bytes": 0,
-            "staging_slot_capacities": [],
-            "staging_bytes": 0,
-            "packed_host_bytes": 0,
-            "host_slab_bytes": 0,
-            "host_pinned": false,
-            "pinned_host_bytes": 0,
-            "htod_bytes": 0,
-            "htod_transfers": 0,
-            "per_layer_host_syncs": 0,
-            "consumed_waits": 0,
-            "ready_waits": 0,
-            "slot_transfers": [0, 0],
-            "overlap_opportunities": 0,
-            "ping_pong_switches": 0,
-            "transfer_submit_ms": 0.0,
-            "sync_wait_ms": 0.0,
-            "layer_compute_dispatch_ms": 0.0,
-            "op_wall_ms": 0.0,
-            "device_op_ms": serde_json::Value::Null,
-        })
+        &[]
+    };
+    let mut v = json!({
+        "active": active,
+        "resident_layers": st.resident_layers,
+        "total_layers": st.total_layers,
+        "mode": st.mode.as_str(),
+        "buffers": st.buffers,
+        "prefetch": st.prefetch,
+        "async_capability": st.capability.as_str(),
+        "copy_queue_overlap": st.copy_queue_overlap,
+        "staging_slot_bytes": st.staging_slot_bytes,
+        "staging_slot_capacities": slot_caps,
+        "staging_bytes": st.staging_total_bytes,
+        "packed_host_bytes": st.packed_host_bytes,
+        "host_slab_bytes": st.host_slab_bytes,
+        "host_pinned": st.host_pinned,
+        "pinned_host_bytes": st.pinned_host_bytes,
+        "htod_bytes": st.htod_bytes,
+        "htod_transfers": st.htod_transfers,
+        "per_layer_host_syncs": st.per_layer_host_syncs,
+        "consumed_waits": st.consumed_waits,
+        "ready_waits": st.ready_waits,
+        "slot_transfers": st.slot_transfers,
+        "overlap_opportunities": st.overlap_opportunities,
+        "ping_pong_switches": st.ping_pong_switches,
+        "transfer_submit_ms": st.transfer_submit_ns as f64 / 1e6,
+        "sync_wait_ms": st.sync_wait_ns as f64 / 1e6,
+        "layer_compute_dispatch_ms": st.layer_compute_dispatch_ns as f64 / 1e6,
+        "op_wall_ms": st.op_wall_ns as f64 / 1e6,
+        "device_op_ms": (st.device_op_samples > 0).then_some(st.device_op_ns as f64 / 1e6),
+    });
+    if active {
+        v["measured_rss_bytes"] = json!(st.measured_rss_bytes);
+        v["measured_hwm_bytes"] = json!(st.measured_hwm_bytes);
     }
+    v
 }
 
 /// Resolve `WeightStreamConfig` for `--resident-layers`, honoring explicit CLI/env overrides first and falling back
@@ -276,11 +262,7 @@ pub(super) fn prepare_dense_stream_settings(s: &CalibSettings, g: &Gguf, arch: &
             // near-full streaming candidates using the unified `gpu_arena::DeviceBudget` coordinator when full
             // residency fits within the same complete VRAM while protecting any expert cache overhead.
             if grid.contains(&n_layer) {
-                let mapped = rusting_strata::expert_cache::map_wanted(&m);
-                let indirect = rusting_strata::expert_cache::ExpertAddressing::from_env()
-                    == rusting_strata::expert_cache::ExpertAddressing::Indirect
-                    && gpu.moe_indirect_supported();
-                let experts = rusting_strata::expert_cache::ExpertCache::planned_budget_reservation(&m, 0, mapped, indirect)?;
+                let experts = GpuModel::planned_expert_reservation(&m, &*gpu, 0)?;
                 grid.retain(|&r| {
                     r == n_layer || !stream_configs.iter().all(|&cfg| {
                         GpuModel::coordinate_stream_budget(&m, &*gpu, s.ctx, min_chunk, r, margin, cfg, experts, free0)

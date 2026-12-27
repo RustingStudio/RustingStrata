@@ -40,10 +40,7 @@ impl<'a> GpuModel<'a> {
     ) -> anyhow::Result<GpuModel<'a>> {
         dense_stream::validate_resident_layers(m, resident_layers)?;
         let effective_res = if resident_layers < m.cfg.n_layer {
-            let mapped = crate::expert_cache::map_wanted(m);
-            let indirect = crate::expert_cache::ExpertAddressing::from_env() == crate::expert_cache::ExpertAddressing::Indirect
-                && gpu.moe_indirect_supported();
-            let experts = ExpertCache::planned_budget_reservation(m, expert_cache_bytes, mapped, indirect)?;
+            let experts = Self::planned_expert_reservation(m, &*gpu, expert_cache_bytes)?;
             let base_eval = dense_stream::evaluate_placement(
                 m,
                 &*gpu,
@@ -105,10 +102,8 @@ impl<'a> GpuModel<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn load_with_stream_config(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, resident_layers: usize, stream_config: WeightStreamConfig, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
         dense_stream::validate_resident_layers(m, resident_layers)?;
-        stream_config.validate()?;
-        let snap = std::env::var_os("STRATA_SPEC_SNAP").is_some();
         let placement = DensePlacementPlan::prefix(m, resident_layers)?;
-        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, snap, Some((placement, stream_config)), host_cap)
+        Self::load_with_placement(m, gpu, ctx, chunk, vram_margin, k, placement, stream_config, host_cap)
     }
 
     /// Single-device load with an explicit per-tensor `DensePlacementPlan` (supports full residency,
@@ -200,6 +195,17 @@ impl GpuModel<'_> {
         self.reply_kept = false;
     }
 
+    /// Drain any in-flight async copy and compute queues before releasing or reusing DMA buffers,
+    /// always running `sync_freed` even if `copy_join` fails, and marking all staging slots idle.
+    pub(super) fn drain_stream_queues(&self) -> (Option<anyhow::Error>, Option<anyhow::Error>) {
+        let join_err = if self.stream.is_some() { self.gpu.copy_join().err() } else { None };
+        let sync_err = self.gpu.sync_freed().err();
+        if let Some(s) = self.stream.as_ref() {
+            s.mark_all_slots_idle();
+        }
+        (join_err, sync_err)
+    }
+
     /// Execute a GPU operation on a streamed dense model within a synchronized health boundary.
     pub(super) fn stream_operation<T>(&mut self, work: impl FnOnce(&mut Self) -> anyhow::Result<T>) -> anyhow::Result<T> {
         self.check_stream_ready()?;
@@ -235,15 +241,8 @@ impl GpuModel<'_> {
             s.in_operation = false;
         }
         result.map_err(|error| {
-            // Drain all outstanding async transfers and compute work before returning an error so no
-            // in-flight DMA can touch staging slots or host buffers after failure. Always run sync_freed
-            // even if copy_join itself returns an error.
-            let join_err = self.gpu.copy_join().err();
-            let sync_err = self.gpu.sync_freed().err();
+            let (join_err, sync_err) = self.drain_stream_queues();
             let drain_err = join_err.or(sync_err);
-            if let Some(s) = self.stream.as_ref() {
-                s.mark_all_slots_idle();
-            }
             if driver_context_lost(&error)
                 || drain_err.is_some()
                 || self.stream.as_ref().is_some_and(|s| s.health == StreamHealth::ReloadRequired)
@@ -444,14 +443,10 @@ impl GpuModel<'_> {
             bail!("streamed dense GPU recovery failed or the context is unusable; reload the model or restart the process");
         }
         if self.stream.is_some() {
-            let join_err = self.gpu.copy_join().err();
-            let sync_err = self.gpu.sync_freed().err();
+            let (join_err, sync_err) = self.drain_stream_queues();
             if let Some(e) = join_err.or(sync_err) {
                 self.invalidate_stream(StreamHealth::ReloadRequired);
                 return Err(e.context("dense stream reset sync failed; reload the model or restart the process"));
-            }
-            if let Some(s) = self.stream.as_ref() {
-                s.mark_all_slots_idle();
             }
         }
         let r = self.reset_inner().and_then(|()| {

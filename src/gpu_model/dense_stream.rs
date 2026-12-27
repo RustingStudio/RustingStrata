@@ -28,8 +28,9 @@ pub(super) const STREAM_ALIGN: usize = arena::CHUNK_ALIGN;
 pub(super) const HOST_PAGE_ALIGN: usize = 4096;
 
 /// Dense weight streaming transfer mode (`--weight-stream sync|async`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WeightStreamMode {
+    #[default]
     Sync,
     Async,
 }
@@ -468,7 +469,7 @@ pub(crate) fn process_memory_bytes() -> (Option<u64>, Option<u64>) {
 }
 
 /// Detailed dense streaming configuration, H2D accounting, synchronization, and timing telemetry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DenseStreamStats {
     pub resident_layers: usize,
     pub total_layers: usize,
@@ -1451,36 +1452,6 @@ pub(super) fn build_dense_stream(
     ))
 }
 
-/// Actual device allocation size for a single standalone `gpu.alloc(bytes)` on `gpu_name`.
-pub(super) fn standalone_alloc_bytes(bytes: usize, gpu_name: &str) -> usize {
-    arena::standalone_alloc_bytes(bytes, gpu_name)
-}
-
-/// Estimate actual device allocation bytes with an explicit `arena_on` flag by reusing
-/// `gpu_arena::WeightArena`'s 64 MiB first-fit packing logic on HIP.
-pub(super) fn persistent_alloc_bytes_with_arena(
-    tensors: &[(usize, bool)],
-    gpu_name: &str,
-    arena_on: bool,
-) -> anyhow::Result<usize> {
-    arena::WeightArena::packed_alloc_bytes(tensors, gpu_name, arena_on)
-}
-
-/// Comparison of a streaming placement against the existing upstream fully-resident dense path
-/// under the complete VRAM budget (`resident_dense + staging + expert_cache + remaining_runtime`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AvoidableStagingAssessment {
-    pub baseline_resident_layers: usize,
-    pub total_layers: usize,
-    pub baseline_dense_alloc_bytes: usize,
-    pub baseline_staging_alloc_bytes: usize,
-    pub full_dense_alloc_bytes: usize,
-    pub preserved_expert_cache_bytes: usize,
-    pub baseline_complete_vram: usize,
-    pub full_resident_complete_vram: usize,
-    pub full_residency_feasible: bool,
-}
-
 /// Collect `(compute_bytes, arena_eligible)` for all resident dense tensors in `placement`
 /// plus output norm / `output_hc_*`.
 pub(super) fn placement_resident_alloc_entries(
@@ -1490,25 +1461,18 @@ pub(super) fn placement_resident_alloc_entries(
 ) -> anyhow::Result<Vec<(usize, bool)>> {
     let c = &m.cfg;
     let mut entries = Vec::new();
+    let mut push = |t: crate::weights::Tensor<'_>, name: &str, force_f32: bool| -> anyhow::Result<()> {
+        let (src_ty, layout) = tensor_upload_layout_mode(t, gpu_name, name, force_f32)?;
+        entries.push((layout.bytes, !force_f32 && arena::WeightArena::can_pack(src_ty, layout.bytes)));
+        Ok(())
+    };
     let mut seen_phys: HashSet<(usize, &'static str)> = HashSet::new();
     for il in 0..c.n_layer {
         let phys = c.phys_layer.get(il).copied().unwrap_or(il);
         for name in layer_dense_tensor_names(m, il) {
-            if !placement.is_resident(il, name) {
-                continue;
+            if placement.is_resident(il, name) && seen_phys.insert((phys, name)) {
+                push(m.w.layer(il, name)?, &format!("blk.{il}.{name}"), name == "ple_conv1d.weight")?;
             }
-            if !seen_phys.insert((phys, name)) {
-                continue;
-            }
-            let force_f32 = name == "ple_conv1d.weight";
-            let (src_ty, layout) = tensor_upload_layout_mode(
-                m.w.layer(il, name)?,
-                gpu_name,
-                &format!("blk.{il}.{name}"),
-                force_f32,
-            )?;
-            let in_arena = !force_f32 && arena::WeightArena::can_pack(src_ty, layout.bytes);
-            entries.push((layout.bytes, in_arena));
         }
     }
     if c.hc_n > 0 {
@@ -1518,18 +1482,10 @@ pub(super) fn placement_resident_alloc_entries(
                 let Some(t) = super::optional_hc_inject(m, &name)? else { continue };
                 t
             } else { m.w.get(&name)? };
-            let (src_ty, layout) = tensor_upload_layout(t, gpu_name, &name)?;
-            let in_arena = arena::WeightArena::can_pack(src_ty, layout.bytes);
-            entries.push((layout.bytes, in_arena));
+            push(t, &name, false)?;
         }
     } else {
-        let (src_ty, norm_layout) = tensor_upload_layout(
-            m.w.get("output_norm.weight")?,
-            gpu_name,
-            "output_norm.weight",
-        )?;
-        let in_arena = arena::WeightArena::can_pack(src_ty, norm_layout.bytes);
-        entries.push((norm_layout.bytes, in_arena));
+        push(m.w.get("output_norm.weight")?, "output_norm.weight", false)?;
     }
     Ok(entries)
 }
@@ -1785,26 +1741,22 @@ pub(crate) fn optimize_dense_placement(
             }
         };
 
-        for &il in &bottleneck_layers {
+        let push_layer_groups = |il: usize, push_cand: &mut dyn FnMut(Vec<(usize, &'static str)>)| {
             for name in layer_dense_tensor_names(m, il) {
                 if !current.plan.is_resident(il, name) {
-                    let grp: Vec<_> = indivisible_tensor_group(m, il, name).into_iter().map(|n| (il, n)).collect();
-                    push_cand(grp);
+                    push_cand(indivisible_tensor_group(m, il, name).into_iter().map(|n| (il, n)).collect());
                 }
             }
-        }
+        };
+        for &il in &bottleneck_layers { push_layer_groups(il, &mut push_cand); }
         if bottleneck_layers.len() > 1 {
             let first_il = bottleneck_layers[0];
             for name in layer_dense_tensor_names(m, first_il) {
-                if current.plan.is_resident(first_il, name) {
-                    continue;
-                }
+                if current.plan.is_resident(first_il, name) { continue; }
                 let mut tied_grp = Vec::new();
                 for &il in &bottleneck_layers {
                     if !current.plan.is_resident(il, name) && m.w.layer(il, name).is_ok() {
-                        for member in indivisible_tensor_group(m, il, name) {
-                            tied_grp.push((il, member));
-                        }
+                        tied_grp.extend(indivisible_tensor_group(m, il, name).into_iter().map(|n| (il, n)));
                     }
                 }
                 if tied_grp.len() > indivisible_tensor_group(m, first_il, name).len() {
@@ -1813,57 +1765,28 @@ pub(crate) fn optimize_dense_placement(
             }
         }
         for &il in &current.streamed_layers {
-            if bottleneck_layers.contains(&il) {
-                continue;
-            }
-            for name in layer_dense_tensor_names(m, il) {
-                if !current.plan.is_resident(il, name) {
-                    let grp: Vec<_> = indivisible_tensor_group(m, il, name).into_iter().map(|n| (il, n)).collect();
-                    push_cand(grp);
-                }
-            }
+            if !bottleneck_layers.contains(&il) { push_layer_groups(il, &mut push_cand); }
         }
 
+        let eval_score = |ev: &PlacementEvaluation| (
+            current.streamed_layers.len().saturating_sub(ev.streamed_layers.len()),
+            current.staging_alloc_bytes > ev.staging_alloc_bytes,
+            current.packed_h2d_bytes_per_pass.saturating_sub(ev.packed_h2d_bytes_per_pass),
+            std::cmp::Reverse(ev.total_vram_bytes),
+        );
         let mut best: Option<(Vec<(usize, &'static str)>, PlacementEvaluation)> = None;
         for grp in candidates {
             let mut cand_plan = current.plan.clone();
-            for &(il, name) in &grp {
-                cand_plan.resident_tensors.insert((il, name));
-            }
+            cand_plan.resident_tensors.extend(grp.iter().copied());
             let eval = evaluate_placement(m, gpu, ctx, chunk, margin, config, cand_plan, preserved_experts)?;
-            if eval.total_vram_bytes > cap {
-                continue;
-            }
-            let h2d_saved = current.packed_h2d_bytes_per_pass.saturating_sub(eval.packed_h2d_bytes_per_pass);
-            let staging_saved = current.staging_alloc_bytes.saturating_sub(eval.staging_alloc_bytes);
-            if h2d_saved == 0 && staging_saved == 0 {
-                continue;
-            }
-            let layers_removed = current.streamed_layers.len().saturating_sub(eval.streamed_layers.len());
-            let score = (
-                layers_removed,
-                staging_saved > 0,
-                h2d_saved,
-                std::cmp::Reverse(eval.total_vram_bytes),
-            );
-            let better = match &best {
-                None => true,
-                Some((best_grp, best_eval)) => {
-                    let best_layers = current.streamed_layers.len().saturating_sub(best_eval.streamed_layers.len());
-                    let best_h2d = current.packed_h2d_bytes_per_pass.saturating_sub(best_eval.packed_h2d_bytes_per_pass);
-                    let best_stg = current.staging_alloc_bytes.saturating_sub(best_eval.staging_alloc_bytes);
-                    let best_score = (
-                        best_layers,
-                        best_stg > 0,
-                        best_h2d,
-                        std::cmp::Reverse(best_eval.total_vram_bytes),
-                    );
-                    score > best_score || (score == best_score && grp < *best_grp)
-                }
-            };
-            if better {
-                best = Some((grp, eval));
-            }
+            if eval.total_vram_bytes > cap { continue; }
+            let score = eval_score(&eval);
+            if !score.1 && score.2 == 0 { continue; }
+            let better = best.as_ref().is_none_or(|(best_grp, best_eval)| {
+                let best_score = eval_score(best_eval);
+                score > best_score || (score == best_score && grp < *best_grp)
+            });
+            if better { best = Some((grp, eval)); }
         }
         match best {
             Some((_, next)) => current = next,
@@ -1881,6 +1804,21 @@ pub(crate) fn optimize_dense_placement(
         baseline.clone()
     };
     finalize(selected)
+}
+
+/// Comparison of a streaming placement against the existing upstream fully-resident dense path
+/// under the complete VRAM budget (`resident_dense + staging + expert_cache + remaining_runtime`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AvoidableStagingAssessment {
+    pub baseline_resident_layers: usize,
+    pub total_layers: usize,
+    pub baseline_dense_alloc_bytes: usize,
+    pub baseline_staging_alloc_bytes: usize,
+    pub full_dense_alloc_bytes: usize,
+    pub preserved_expert_cache_bytes: usize,
+    pub baseline_complete_vram: usize,
+    pub full_resident_complete_vram: usize,
+    pub full_residency_feasible: bool,
 }
 
 /// Evaluate whether the remaining streamed dense layers can become permanently resident using
@@ -2060,7 +1998,7 @@ pub(super) fn compute_budget_for_layout(
         acc.checked_add(b).context("dense resident weight budget overflow")
     })?;
     let resident_dense_alloc_bytes =
-        persistent_alloc_bytes_with_arena(&resident_entries, gpu_name, arena_enabled)?;
+        arena::WeightArena::packed_alloc_bytes(&resident_entries, gpu_name, arena_enabled)?;
     let slot_caps = layout.slot_capacities(config.buffers);
     let staging_slot = slot_caps.iter().copied().max().unwrap_or(0);
     let packed_host = layout.total_bytes;
@@ -2076,7 +2014,7 @@ pub(super) fn compute_budget_for_layout(
             .checked_add(cap)
             .context("dense stream total staging VRAM overflow")?;
         staging_alloc_bytes = staging_alloc_bytes
-            .checked_add(standalone_alloc_bytes(cap, gpu_name))
+            .checked_add(arena::standalone_alloc_bytes(cap, gpu_name))
             .context("dense stream total staging allocation overflow")?;
     }
     let host_slab_bytes = slab_bytes(packed_host)?;
@@ -2117,32 +2055,7 @@ pub(super) fn compute_budget_for_layout(
     };
     let qsa_on = qsa_layers > 0;
     let ke = c.n_expert_used.max(1);
-    let mut decode_sizes = super::decode_sizes(c, ke);
-    if qsa_on {
-        decode_sizes.extend([
-            ("ik", super::QSA_D),
-            ("iq", super::QSA_H * super::QSA_D),
-            ("iqn", super::QSA_H * super::QSA_D),
-        ]);
-    }
-    if c.hc_n > 0 {
-        let d = c.hc_n * c.n_embd;
-        decode_sizes.extend([
-            ("xn", d),
-            ("xnq", d * 9 / 32),
-            ("lo", c.hc_rank),
-            ("hg", d),
-            ("inj", c.hc_n),
-            ("mo", c.n_embd),
-            ("pk", d),
-            ("pq", d),
-            ("pg", d),
-            ("pn", d),
-            ("pv", c.n_embd),
-            ("emb", c.n_embd),
-        ]);
-    }
-    let mut decode_bytes = decode_sizes
+    let mut decode_bytes = super::decode_sizes(c, ke, qsa_on)
         .into_iter()
         .map(|(_, width)| (size_of::<f32>() * width * TMAX).max(1))
         .sum::<usize>();
@@ -2255,63 +2168,23 @@ pub(super) fn compute_budget_for_layout(
     })
 }
 
-/// Identify fatal device/context errors that cannot be recovered by `reset()` alone.
 impl GpuModel<'_> {
+    /// Plan an `ExpertBudgetReservation` for `(m, gpu, target_bytes)` using the active
+    /// mapped/indirect expert policy without duplicating env/capability checks across callers.
+    pub fn planned_expert_reservation(
+        m: &Model<'_>,
+        gpu: &dyn Backend,
+        target_bytes: usize,
+    ) -> anyhow::Result<crate::gpu_arena::ExpertBudgetReservation> {
+        let mapped = crate::expert_cache::map_wanted(m);
+        let indirect = crate::expert_cache::ExpertAddressing::from_env() == crate::expert_cache::ExpertAddressing::Indirect
+            && gpu.moe_indirect_supported();
+        crate::expert_cache::ExpertCache::planned_budget_reservation(m, target_bytes, mapped, indirect)
+    }
+
     /// Estimate VRAM and owned host RAM for a single-GPU dense load with explicit `WeightStreamConfig`.
     pub fn stream_budget(m: &Model<'_>, gpu: &dyn Backend, ctx: usize, chunk: usize, resident_layers: usize, vram_margin: usize, config: WeightStreamConfig) -> anyhow::Result<DenseStreamBudget> {
         compute_budget(m, gpu, ctx, chunk, resident_layers, vram_margin, config)
-    }
-
-    /// Deterministic budget-aware dense placement optimizer (Stage C3) evaluating
-    /// `resident_dense + staging + expert_cache + remaining_runtime` without reducing `expert_cache_bytes`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn optimize_dense_placement(
-        m: &Model<'_>,
-        gpu: &dyn Backend,
-        ctx: usize,
-        chunk: usize,
-        resident_layers: usize,
-        vram_margin: usize,
-        config: WeightStreamConfig,
-        expert_cache_bytes: usize,
-        vram_cap: Option<usize>,
-    ) -> anyhow::Result<OptimizedPlacement> {
-        optimize_dense_placement(
-            m,
-            gpu,
-            ctx,
-            chunk,
-            resident_layers,
-            vram_margin,
-            config,
-            expert_cache_bytes,
-            vram_cap,
-        )
-    }
-
-    /// Evaluate whether all remaining streamed dense layers can be promoted to permanent residency
-    /// using the VRAM freed by eliminating staging buffers, preserving `expert_cache_bytes`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn assess_avoidable_staging(
-        m: &Model<'_>,
-        gpu: &dyn Backend,
-        ctx: usize,
-        chunk: usize,
-        resident_layers: usize,
-        vram_margin: usize,
-        config: WeightStreamConfig,
-        expert_cache_bytes: usize,
-    ) -> anyhow::Result<AvoidableStagingAssessment> {
-        assess_avoidable_staging(
-            m,
-            gpu,
-            ctx,
-            chunk,
-            resident_layers,
-            vram_margin,
-            config,
-            expert_cache_bytes,
-        )
     }
 
     /// Coordinate dense placement optimization with an `gpu_arena::ExpertBudgetReservation` under
@@ -4823,13 +4696,13 @@ pub(super) mod tests {
     fn stage_d0_budget_contract_arena_hard_cap_and_expert_reservation() {
         // D0.1: HIP arena enabled (64 MiB chunk packing) vs disabled (2 MiB standalone rounding).
         let small = vec![(100usize << 10, true); 40]; // 40 x 100 KiB (~3.9 MiB logical)
-        let hip_arena_on = persistent_alloc_bytes_with_arena(&small, "hip", true).unwrap();
-        let hip_arena_off = persistent_alloc_bytes_with_arena(&small, "hip", false).unwrap();
+        let hip_arena_on = arena::WeightArena::packed_alloc_bytes(&small, "hip", true).unwrap();
+        let hip_arena_off = arena::WeightArena::packed_alloc_bytes(&small, "hip", false).unwrap();
         assert_eq!(hip_arena_on, arena::CHUNK, "40 small tensors pack into one 64 MiB HIP chunk");
         assert_eq!(hip_arena_off, 40 * arena::HIP_ALLOC_GRANULARITY, "STRATA_WEIGHT_ARENA=0 rounds each tensor to 2 MiB");
         assert!(hip_arena_on < hip_arena_off);
 
-        let cuda_alloc = persistent_alloc_bytes_with_arena(&small, "cuda", false).unwrap();
+        let cuda_alloc = arena::WeightArena::packed_alloc_bytes(&small, "cuda", false).unwrap();
         assert_eq!(cuda_alloc, 40 * (100usize << 10).next_multiple_of(STREAM_ALIGN));
 
         // D0.1: evaluate_placement and assess_avoidable_staging agree on logical vs alloc bytes.

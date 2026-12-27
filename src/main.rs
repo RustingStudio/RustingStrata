@@ -5317,6 +5317,7 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
 fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<String>)> {
     let d = arch_default_chunk(arch)?;
     let p = s.pp.iter().max().copied().unwrap_or(0);
+    if s.dense_stream_active() { return Some(calibrate::stream_chunk_candidates(&s.chunk_values, s.ctx, p)); }
     let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
     let mut added: Vec<String> = Vec::new();
     let mut drop = |c: usize, reason: String| match dropped.iter_mut().find(|(r, _)| *r == reason) {
