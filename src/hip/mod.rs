@@ -121,6 +121,7 @@ pub struct Gpu {
     /// `attn_prefill_gather_wmma` (gfx12 WMMA compiled in, only with `STRATA_QSA_GATHER_WMMA=1`: its output is not bit-identical to the fp32 gather): the QSA gather on the matrix cores
     /// for f16 or q8 caches, hd 256, groups of up to 16; any other shape keeps `attn_prefill_gather`.
     gather_wmma: bool,
+    dp4a: bool,
     /// `argmax_rows` partials.
     am: Buf,
     /// Scratch of the multi-block QSA selection (`qsa_sel_*` in kernels.cu): `QSEL_ROW` ints for each of `QSEL_ROWS`
@@ -618,6 +619,7 @@ impl Gpu {
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
         let gather_wmma = wm && arch.starts_with("gfx12") && std::env::var("STRATA_QSA_GATHER_WMMA").is_ok_and(|v| v == "1");
+        let dp4a = dp4a_arch(&arch) && std::env::var_os("STRATA_NO_DP4A").is_none();
         let q8 = alloc_raw(&hip, None, 1)?;
         let q6r = alloc_raw(&hip, None, 1)?;
         let q8_gate = alloc_raw(&hip, None, 1)?;
@@ -626,7 +628,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, dp4a, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -828,6 +830,10 @@ impl Gpu {
         wmma_arch(&self.arch) && std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)
     }
 
+    fn mmq_on(&self, ty: GgmlType) -> bool {
+        crate::cuda::Gpu::mmq(ty) || (self.dp4a && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
+    }
+
     fn capturing(&self) -> bool {
         self.use_dev();
         let mut status = 0;
@@ -929,7 +935,7 @@ impl Gpu {
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         let reuse = same && q8.1 == key;
         let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
-        let int8 = self.wmma_gemm() && self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
+        let int8 = self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
         if !int8 {
             if !same { q8.1 = None; }
             launch!(self, &kname(if sm { "gemms" } else { "gemm" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
@@ -959,7 +965,7 @@ impl Gpu {
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Mirrors CUDA's `Gpu::q8_x`.
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if !self.int8_gemm(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
@@ -1274,6 +1280,10 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
+}
+
+fn dp4a_arch(arch: &str) -> bool {
+    matches!(arch.split(':').next().unwrap_or(arch), "gfx1030" | "gfx1031" | "gfx1032")
 }
 
 /// Whether `compat.h` defines `STRATA_WMMA` for `arch`, so `kernels.cu` compiles its WMMA paths when
@@ -1649,7 +1659,7 @@ impl Backend for Gpu {
         let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
         let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
         let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
-            && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !self.int8_gemm(w.ty)
+            && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !(self.int8_gemm(w.ty) && cols % 128 == 0)
             && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0
             && x_stride >= cols && y_stride >= rows;
         if take {
@@ -1670,9 +1680,9 @@ impl Backend for Gpu {
     }
 
     /// Whether the dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*) runs for `ty`: the type policy, and only on a
-    /// target where `kernels.cu` compiles the int8 WMMA branch (`GEMMI_WMMA`: gfx11/gfx12 with `STRATA_HIP_WMMA` on).
-    /// The column gate (cols % 128) is per call, in `gemm_raw`.
-    fn int8_gemm(&self, ty: GgmlType) -> bool { self.wmma_gemm() && crate::cuda::Gpu::mmq(ty) }
+    /// target that compiles an int8 branch (`GEMMI_WMMA`: gfx11/gfx12 with `STRATA_HIP_WMMA` on; `GEMMI_DP4A`:
+    /// gfx1030..gfx1032 on the native `__dp4a`). The column gate (cols % 128) is per call, in `gemm_raw`.
+    fn int8_gemm(&self, ty: GgmlType) -> bool { (self.wmma_gemm() || self.dp4a) && self.mmq_on(ty) }
 
     /// The same question as `int8_gemm`, and they must not disagree: the tests build their reference from this, and
     /// a `true` here with `int8_gemm` false made them read a Q2_0 GEMM 0.0043 off the f16 result (#228). The trait

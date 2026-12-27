@@ -139,7 +139,8 @@ are the same bits (perplexity 4.2083 both, `--fixed-experts`). Per Qwen4 prefill
 The 515 quantizes a chunk still runs are the routed down projections'.
 
 `STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
-int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 128 columns.
+int8 path needs a multiple of 128 columns, and a card with an int8 branch: gfx11/gfx12 with `STRATA_HIP_WMMA` on
+(8-bit WMMA), or gfx1030..gfx1032 on the native `__dp4a` (`v_dot4_i32_i8`; `STRATA_NO_DP4A=1` keeps the f16 GEMM).
 
 QSA prompt attention past `STRATA_QSA_GATHER` positions (the gather of each query's selected cells) can run on the f16
 WMMA matrix cores on gfx12 with `STRATA_QSA_GATHER_WMMA=1` (off by default, the output is not bit-identical; `attn_prefill_gather_wmma`, after
@@ -429,6 +430,7 @@ Environment variables for tests and tuning.
 | Variable | What it does |
 |---|---|
 | `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. Prefill at pp 1024: 737 tok/s, against 1684. |
+| `STRATA_NO_DP4A=1` | HIP gfx1030..gfx1032: the f16 GEMM instead of the int8 `__dp4a` prefill GEMM (same switch as on CUDA). |
 | `STRATA_MMQ=types` | The weight types the dense int8 prefill GEMM keeps for. Empty is the f16 GEMM for all. |
 | `STRATA_Q6K_REPACK=1` | Dense Q6_K weights are repacked to int8 in a scratch of at most 34 MB before the int8 prefill GEMM. Same output; prefill about 1.5-2.5 % faster on Qwen3.8-Flash-Next, +34 MB VRAM. |
 | `STRATA_DS_ARENA=0` | DeepSeek-style models (NemoChonk, GigaChat 4, ...) on HIP: one allocation per cached expert matrix, dense matrix and small per-layer vector, instead of shared 64, 64 and 4 MiB chunks. Each allocation rounds up to 2 MiB. |
