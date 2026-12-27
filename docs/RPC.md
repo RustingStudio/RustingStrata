@@ -22,7 +22,9 @@ rustingstrata serve --model model.gguf --gpu --rpc 192.168.1.5:50052
 
 The load prints the split, such as `layers 0-11 on 192.168.1.5:50052, 12-35 on this machine`.
 
-- Without `--split`, the layers follow the free VRAM of each card. `--split 40,60` sets them by hand: the workers'
+- Without `--split`, the layers follow the free VRAM of each card. For dense models the last local card's
+  share is calculated after subtracting the output head. This estimate excludes KV, scratch and desktop activity.
+  If prefill stalls, check shared GPU memory on Windows and move a few layers away from the crowded card. `--split 40,60` sets them by hand: the workers'
   shares first, in `--rpc` order, then the local devices.
 - `--rpc a:50052,b:50052` uses several workers, in that order. `--device 0,1` on the main machine works too.
 - A worker uses one GPU (`--device N`). It serves one main machine at a time and waits for the next one after it
@@ -41,7 +43,9 @@ The load prints the split, such as `layers 0-11 on 192.168.1.5:50052, 12-35 on t
   default address and use an SSH tunnel.
 - Each token sends one hidden state each way, about 20 KB for a 27B model. A 4k-token prompt sends about 80 MB, so
   prefill over WiFi is slow. Wired Ethernet is better.
-- `STRATA_RPC_TIMEOUT` sets how many seconds the main machine waits on a worker (default 120).
+- `STRATA_RPC_TIMEOUT` sets how many seconds the main machine waits on a worker. By default it allows 600 seconds
+  for each startup reply (GPU initialization and layer loading) and 120 seconds during inference. An explicit
+  value applies to both phases. Set it on the main machine.
 
 ## What works
 

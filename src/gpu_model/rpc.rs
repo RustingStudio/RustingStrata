@@ -124,10 +124,20 @@ pub struct Hello {
 /// The main machine's connection to one worker, which runs the layers `range`.
 pub struct Remote {
     s: TcpStream,
+    startup_timeout: Duration,
     pub addr: String,
     pub range: Range<usize>,
     /// The worker's prefill chunk (0: it has none, the prompt goes through its decode step).
     chunk: usize,
+}
+
+/// Only the last device uploads the head. Deduct it before dividing dense layers by free memory.
+pub fn dense_shares(m: &Model<'_>, free: &mut [f64]) -> anyhow::Result<()> {
+    let head = super::part_weight_bytes(m, 0..0, true);
+    let last = free.last_mut().context("no local device")?;
+    ensure!(*last > head as f64, "last GPU needs {} MiB for the output head alone", head >> 20);
+    *last -= head as f64;
+    Ok(())
 }
 
 impl Remote {
@@ -136,10 +146,12 @@ impl Remote {
             .with_context(|| format!("worker address {addr}: no such host"))?;
         let s = TcpStream::connect_timeout(&sa, Duration::from_secs(10)).with_context(|| format!("cannot reach worker {addr}"))?;
         s.set_nodelay(true)?;
-        let secs = std::env::var("STRATA_RPC_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        let configured = std::env::var("STRATA_RPC_TIMEOUT").ok().and_then(|v| v.parse().ok());
+        let secs = configured.unwrap_or(120);
+        let startup_timeout = Duration::from_secs(configured.unwrap_or(600));
         s.set_read_timeout(Some(Duration::from_secs(secs)))?;
         s.set_write_timeout(Some(Duration::from_secs(secs)))?;
-        Ok(Remote { s, addr: addr.to_string(), range: 0..0, chunk: 0 })
+        Ok(Remote { s, startup_timeout, addr: addr.to_string(), range: 0..0, chunk: 0 })
     }
 
     fn lost(&self, e: io::Error) -> anyhow::Error {
@@ -158,9 +170,19 @@ impl Remote {
         Ok(b)
     }
 
+    // HELLO opens the device (possibly compiling kernels), LOAD uploads the weights.
+    // Restore the shorter inference timeout even when the worker refuses a load.
+    fn startup_reply(&mut self, want: u8) -> anyhow::Result<Vec<u8>> {
+        let old = self.s.read_timeout()?;
+        self.s.set_read_timeout(Some(self.startup_timeout))?;
+        let result = self.recv(want);
+        self.s.set_read_timeout(old)?;
+        result
+    }
+
     pub fn hello(&mut self) -> anyhow::Result<Hello> {
         self.send(HELLO, &Body::new().bytes(MAGIC).u32(VERSION).bytes(&key()).0)?;
-        let b = self.recv(HELLO_OK)?;
+        let b = self.startup_reply(HELLO_OK)?;
         let mut r = Rd(&b);
         let version = r.u32()?;
         ensure!(version == VERSION, "worker speaks another protocol version ({version}, this machine {VERSION}): update RustingStrata on both");
@@ -173,7 +195,7 @@ impl Remote {
     pub fn load(&mut self, range: Range<usize>, ctx: usize, chunk: usize, k: usize, kv: &str, llama_numerics: bool, spec_snap: bool) -> anyhow::Result<(usize, usize)> {
         self.send(LOAD, &Body::new().u32(range.start as u32).u32(range.end as u32).u64(ctx as u64).u64(chunk as u64)
             .u32(k as u32).str(kv).u8(llama_numerics as u8).u8(spec_snap as u8).0)?;
-        let b = self.recv(LOADED)?;
+        let b = self.startup_reply(LOADED)?;
         let mut r = Rd(&b);
         let (nsnap, chunk, k) = (r.u32()? as usize, r.u64()? as usize, r.u32()? as usize);
         (self.range, self.chunk) = (range, chunk);
@@ -564,6 +586,19 @@ mod tests {
             if let Some((op, b)) = reply { write_frame(&mut s, op, &b).unwrap(); }
         });
         (addr, t)
+    }
+
+    #[test]
+    fn startup_restores_inference_timeout_even_on_load_error() {
+        let (addr, t) = fake_worker(VERSION, Some((ERR, Body::new().str("load refused").0)));
+        let mut r = Remote::connect(&addr).unwrap();
+        r.s.set_read_timeout(Some(Duration::from_secs(17))).unwrap();
+        let old = r.s.read_timeout().unwrap();
+        r.hello().unwrap();
+        assert_eq!(r.s.read_timeout().unwrap(), old);
+        assert!(r.load(0..2, 256, 4, 0, "q4/q4", false, false).unwrap_err().to_string().contains("load refused"));
+        assert_eq!(r.s.read_timeout().unwrap(), old);
+        t.join().unwrap();
     }
 
     #[test]

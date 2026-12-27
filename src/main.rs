@@ -1331,6 +1331,7 @@ impl Engine {
         let mut conns = vec![];
         for a in &self.rpc {
             let mut r = Remote::connect(a)?;
+            say!("waiting for worker {a} to open its GPU (first-run kernel compilation can take several minutes)");
             let h = r.hello()?;
             rusting_strata::gpu_model::rpc::check_model(a, &h, hash)?;
             detail!("worker {a}: {} {} ({}), {} MB free", h.backend, h.device, h.n_layer, h.free_vram >> 20);
@@ -1339,7 +1340,11 @@ impl Engine {
         let n = self.rpc.len() + bk.len();
         let share = match split_arg(self.split.as_deref(), n)? {
             Some(s) => s,
-            None => conns.iter().map(|c| Ok(c.1)).chain(bk.iter().map(|b| Ok(b.mem_info()?.0 as f64))).collect::<anyhow::Result<Vec<_>>>()?,
+            None => {
+                let mut free = conns.iter().map(|c| Ok(c.1)).chain(bk.iter().map(|b| Ok(b.mem_info()?.0 as f64))).collect::<anyhow::Result<Vec<_>>>()?;
+                if !m.cfg.is_moe() { rusting_strata::gpu_model::rpc::dense_shares(m, &mut free)?; }
+                free
+            }
         };
         let ends = rusting_strata::gpu_model::split_ends(&share, m.cfg.n_layer);
         let start = ends[self.rpc.len()];

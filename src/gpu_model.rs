@@ -6395,6 +6395,10 @@ mod tests {
         let head = super::part_weight_bytes(&m, 0..0, true);
         let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true);
         assert!(layers > 0 && head > 0);
+        let mut free = [100., 200., (300 + head) as f64];
+        super::rpc::dense_shares(&m, &mut free).unwrap();
+        assert_eq!(free, [100., 200., 300.]);
+        assert!(super::rpc::dense_shares(&m, &mut [head as f64]).is_err());
         assert_eq!(full, layers + head);
         assert_eq!(super::part_weight_bytes(&m, 0..0, false), 0);
         // A range split in two adds up to the whole: no layer counted twice, none missed.
