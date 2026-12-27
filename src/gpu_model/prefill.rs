@@ -2,6 +2,19 @@
 //! run as grouped GEMMs over the chunk's (token, expert) pairs sorted by expert; experts not resident in the cache are
 //! copied into a small staging area, a group of them at a time, each group's copy beside the previous group's GEMMs.
 
+#[derive(Default)]
+pub(super) struct GatherStats {
+    chunks: usize,
+    gathered: usize,
+}
+
+impl GatherStats {
+    fn record(&mut self, layers: usize) {
+        self.chunks += 1;
+        self.gathered += usize::from(layers > 0);
+    }
+}
+
 use super::{Ffn, GpuModel, HcAt, Mixer};
 use anyhow::Context;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
@@ -857,6 +870,7 @@ impl GpuModel<'_> {
         // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in and an
         // `auto` mode resolved against this model's QSA top-k; HIP retains its existing STRATA_QSA_GATHER/default
         // policy; Vulkan is opt-in through STRATA_VK_QSA_GATHER.
+        let mut gather_layers = 0;
         let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
@@ -1212,6 +1226,7 @@ impl GpuModel<'_> {
                         // table, not this slot's cache, and rows never take the gather gate).
                         g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
                                               1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                        gather_layers += 1;
                     } else if rows.is_none() {
                         g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
                     } else {
@@ -1692,6 +1707,11 @@ impl GpuModel<'_> {
         }
         self.pos += toks.len();
         pp.mark(&*self.gpu, pf_prof::TAIL)?;
+        if let Some(stats) = self.qsa.as_mut().and_then(|q| q.stats.as_mut()) {
+            stats.record(gather_layers);
+            crate::say!("QSA first_layer={} pos={pos0} rows={t} gather_layers={gather_layers} gather_chunks={}/{}",
+                self.first, stats.gathered, stats.chunks);
+        }
         if let Some(o) = out {
             let nrow = toks.len() * d;
             let slab = &self.pf.as_ref().unwrap().slab;
@@ -1856,6 +1876,14 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+
+    #[test]
+    fn gather_counts_chunks_once_even_with_many_layers() {
+        let mut stats = super::GatherStats::default();
+        for layers in [0, 0, 10, 4, 0] { stats.record(layers); }
+        assert_eq!((stats.gathered, stats.chunks), (2, 5));
+    }
+
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;

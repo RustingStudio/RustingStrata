@@ -218,9 +218,10 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   KV cache of its full-attention layers for this many positions (sliding-window layers keep a bounded ring of rows),
   and reserves 4096 without the flag.
 - `--vram-margin`: without the flag the expert slots leave 512 MB free and nothing else changes. With it, the margin is
-  also a floor for every later allocation on the device (CUDA, HIP and Vulkan, every model, the vision encoder): an
-  allocation of 1 MiB or more that would leave less free fails as out of memory, and the caller's fallback (a CPU path,
-  a smaller expert pool) runs. Gemma 4, Kolibri and Raon
+  target for later device allocations too. The shared guard checks allocations of at least 1 MiB. It warns once
+  when a buffer dips into the margin and refuses it if less than half would remain. The driver reports free
+  memory after other applications' allocations. On a laptop, check which GPU drives the desktop and leave room
+  for other programs, scratch and KV growth even on an idle card. Gemma 4, Kolibri and Raon
   then also keep a reserve for their K/V cache and prompt scratch, and Inkling 2's pool leaves the margin on top of its
   K/V room, so a given margin loads fewer experts than the same run without the flag. `--vram-margin 256` keeps more
   experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of memory. The floor is untested on CUDA.
@@ -764,6 +765,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_VK_FAST_SUM=1` | Use native subgroup sums on Intel Vulkan. This changes rounding. `--llama-numerics` disables it. |
 | `STRATA_VK_F16_TRUNC=1` | Only `tests/kernels.rs` reads this. It makes the reference round f16 values toward zero for Vulkan drivers that do so. Any value enables it, including `0`. Unset it to turn it off. It has no effect on inference. |
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
+| `STRATA_QSA_STATS=1` | Log each QSA prefill chunk by first layer and position. `gather_layers` counts layers that invoked gather. `gather_chunks=X/Y` counts chunks with at least one such layer out of all chunks on that part since load. Take differences around a request to exclude warm-up. |
 | `STRATA_CUDA_QSA_GATHER=N`, `STRATA_CUDA_QSA_GATHER=auto` | CUDA QSA prefill only: from prompt position N on, eligible selected cells go through the gather kernel instead of the tile sweep. Unset or `0` keeps masked attention. `auto` resolves the model's QSA `idx_top_k` times `STRATA_CUDA_QSA_GATHER_FACTOR`; a missing top-k or overflow keeps gather off. Experimental, measure other models and GPUs before use. |
 | `STRATA_CUDA_QSA_GATHER_FACTOR=N` | The `auto` multiplier (default 50), read only when the gather threshold is `auto`. A numeric threshold keeps precedence. |
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
