@@ -363,3 +363,45 @@ fn shared_system_prompt_parks_kept_replies() {
     drop(g);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn greedy_penalties_match_with_and_without_ngram_drafts() {
+    use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::Model, ops::{Sampler, argmax},
+        ngram::{NgramConfig, NgramDrafter, SpecType}};
+    let _lock = common::gpu_lock();
+    let path = std::env::temp_dir().join(format!("strata_penalties_{}.gguf", std::process::id()));
+    testutil::make_qwen3(&path, 0);
+    let g = Gguf::open(&path).unwrap();
+    let m = Model::load(&g).unwrap();
+    for (bk, dev) in common::backends() {
+        let mut gm = GpuModel::load(&m, dev, 128, 0, 0, 0).unwrap();
+        let prompt = [0, 1, 2, 3, 4, 5, 1];
+        gm.prefill(&prompt).unwrap();
+        let logits = gm.step(2).unwrap();
+        // Force a different choice from both raw argmax and the proposed 3.
+        let target = (0..8).find(|&t| t != argmax(&logits) && t != 3).unwrap();
+        let sampler = || Sampler { presence: 1000., hist: (0..8).filter(|&t| t != target).collect(), ..Sampler::greedy() };
+        let mut plain = sampler();
+        let expected = plain.pick(&logits).unwrap();
+        assert_eq!(expected, target);
+        for draft in [false, true] {
+            gm.reset().unwrap();
+            if draft {
+                gm.ngram = Some(NgramDrafter::new(NgramConfig {
+                    types: vec![SpecType::NgramSimple], size_n: 2, size_m: 2, draft_max: 2,
+                    n_vocab: 8, ..Default::default()
+                }, None).unwrap());
+            }
+            gm.prefill(&prompt).unwrap();
+            let mut s = sampler();
+            let (accepted, next) = gm.ngram_spec_step(2, &mut s).unwrap();
+            assert_eq!(accepted, [2], "{bk}");
+            assert_eq!(next as usize, expected, "{bk}");
+            assert_eq!(s.hist, plain.hist);
+            assert_eq!(gm.drafts.0 > 0, draft);
+        }
+    }
+    drop(m);
+    drop(g);
+    std::fs::remove_file(path).unwrap();
+}
