@@ -92,6 +92,28 @@ impl ExpertSource for Model<'_> {
 #[derive(Clone, Copy)]
 pub struct Mat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub off: usize, pub bytes: usize }
 
+// Both streaming preflight and pool allocation need exactly the same padded matrix offsets.
+fn slot_layout(m: &dyn ExpertSource, il: usize) -> anyhow::Result<([Mat; 3], usize)> {
+    let mut off = 0usize;
+    let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
+    for (i, t) in m.expert(il, 0)?.into_iter().enumerate() {
+        mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
+        off = off.checked_add(t.data.len()).and_then(|x| x.checked_next_multiple_of(16))
+            .ok_or_else(|| anyhow::anyhow!("expert slot size overflow"))?;
+    }
+    Ok((mats, off))
+}
+
+pub(crate) fn full_cache_bytes(m: &dyn ExpertSource) -> anyhow::Result<usize> {
+    let mut total = 0usize;
+    for il in (0..m.n_layer()).filter(|&il| m.is_moe(il)) {
+        let (_, stride) = slot_layout(m, il)?;
+        total = stride.checked_mul(m.n_expert()).and_then(|bytes| total.checked_add(bytes))
+            .ok_or_else(|| anyhow::anyhow!("full expert cache size overflow"))?;
+    }
+    Ok(total)
+}
+
 pub struct LayerExperts {
     pub pool: usize,
     pub mats: [Mat; 3],
@@ -390,7 +412,7 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
 
 /// Whether the experts are read in place: `STRATA_MAP_EXPERTS=1`, unless a LoRA rewrites the weights after the load
 /// or `STRATA_EXPERT_MB` asks for the pools with an explicit slot budget.
-pub(crate) fn map_wanted(m: &Model) -> bool {
+pub fn map_wanted(m: &Model) -> bool {
     if !std::env::var_os("STRATA_MAP_EXPERTS").is_some_and(|v| v != "0") || !m.loras.is_empty() { return false; }
     if std::env::var_os("STRATA_EXPERT_MB").is_some() {
         crate::say!("expert pages: STRATA_EXPERT_MB sets an explicit slot budget, so the experts go to the pools (STRATA_MAP_EXPERTS ignored)");
@@ -423,12 +445,7 @@ impl ExpertCache {
         let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
         for il in 0..n_layers {
             if !m.is_moe(il) || !range.contains(&il) { layers.push(None); continue; }
-            let mut off = 0;
-            let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
-            for (i, t) in m.expert(il, 0)?.into_iter().enumerate() {
-                mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
-                off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
-            }
+            let (mats, off) = slot_layout(m, il)?;
             let pid = pool_specs
                 .iter()
                 .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)

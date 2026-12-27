@@ -20,9 +20,12 @@ use std::ffi::c_void;
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// `STRATA_STAGE_EARLY=N` (N > 0): prefill copies the next layer's predicted missed experts on a copy queue of their
-/// own beside the layer's mixer (`copy_beside`). Unset, HIP keeps the copies on the kernels' stream and prefill stages
-/// nothing early, as before; `gpu_model::prefill` reads the same variable for the window size.
+/// own beside the layer's mixer (`copy_beside`). `gpu_model::prefill` reads the same variable for the window size.
 static STAGE_EARLY: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_STAGE_EARLY").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > 0));
+
+fn copy_queue_enabled(stage_early: bool, stream_copy: bool) -> bool {
+    stage_early || stream_copy
+}
 /// `copy_mark` events: more than the staging sections of one layer (`STRATA_STAGE_EARLY` up to 1024 experts).
 const COPY_MARKS: usize = 64;
 /// `STRATA_HIP_SYNC`: one sync per launch (see `Gpu::launch`).
@@ -86,6 +89,7 @@ pub struct Gpu {
     /// and re-record the slot at an earlier point than the copies.
     copyq: ffi::Stream,
     copying: std::sync::atomic::AtomicBool,
+    stream_copy: std::sync::atomic::AtomicBool,
     copy_ev: Event,
     copy_pending: std::sync::atomic::AtomicBool,
     /// `copy_mark`'s events, a ring of their own: only `copyq` records them, one per staged group of a layer, and
@@ -626,7 +630,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -1514,12 +1518,27 @@ impl Backend for Gpu {
         r
     }
 
-    fn copy_beside_overlaps(&self) -> bool { *STAGE_EARLY }
+    fn copy_beside_overlaps(&self) -> bool {
+        copy_queue_enabled(*STAGE_EARLY, self.stream_copy.load(std::sync::atomic::Ordering::Relaxed))
+    }
 
-    /// `STRATA_STAGE_EARLY`: the copies of `f` on `copyq`, after the kernels queued so far and beside those queued
-    /// after, until `copy_join`. Unset: `f` as is, on the kernels' stream.
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+    }
+
+    fn enable_stream_copy(&self) {
+        self.stream_copy.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return Ok(()); }
+        self.wait_mark(self.copyq, main_mark)
+    }
+
+    /// With early expert staging or async weight streaming, the copies of `f` run on `copyq` after the kernels
+    /// queued so far and beside those queued after, until `copy_join`.
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if !*STAGE_EARLY { return f() }
+        if !self.copy_beside_overlaps() { return f() }
         let start = self.mark(self.stream)?;
         self.wait_mark(self.copyq, start)?;
         self.copy_independent(f)
@@ -1527,14 +1546,26 @@ impl Backend for Gpu {
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
-        if !*STAGE_EARLY { return f() }
+        if !self.copy_beside_overlaps() { return f() }
         self.use_dev();
+        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, Relaxed); }
+        }
         let prev = self.copying.swap(true, Relaxed);
+        let _off = Off(&self.copying, prev);
         let r = f();
-        self.copying.store(prev, Relaxed);
-        self.copy_ev.record(self.copyq)?;
-        self.copy_pending.store(true, Relaxed);
-        r
+        let rec = self.copy_ev.record(self.copyq);
+        if rec.is_ok() {
+            self.copy_pending.store(true, Relaxed);
+        }
+        if r.is_err() || rec.is_err() {
+            // Drain copyq on partial submission error so callers never reclaim buffers with in-flight DMAs.
+            let _ = unsafe { (self.hip.stream_sync)(self.copyq) };
+            self.copy_pending.store(false, Relaxed);
+        }
+        r?;
+        rec
     }
 
     fn copy_join(&self) -> anyhow::Result<()> {
@@ -1544,7 +1575,7 @@ impl Backend for Gpu {
     }
 
     fn copy_mark(&self) -> anyhow::Result<usize> {
-        if !*STAGE_EARLY { return Ok(0) }
+        if !self.copy_beside_overlaps() { return Ok(0) }
         self.use_dev();
         let i = self.next_copy_mark.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % COPY_MARKS;
         self.copy_marks[i].record(self.copyq)?;
@@ -1552,7 +1583,7 @@ impl Backend for Gpu {
     }
 
     fn copy_wait(&self, m: usize) -> anyhow::Result<()> {
-        if !*STAGE_EARLY { return self.copy_join() }
+        if !self.copy_beside_overlaps() { return self.copy_join() }
         self.use_dev();
         self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, self.copy_marks[m % COPY_MARKS].ev, 0) }, "hipStreamWaitEvent(copy mark)")
     }
@@ -2448,6 +2479,7 @@ impl Backend for Gpu {
 
     fn moe_indirect_supported(&self) -> bool { true }
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_stream_partial_cache_supported(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { false }
 
     fn dense_prefetch_supported(&self) -> bool { self.arch.starts_with("gfx12") }
@@ -2469,6 +2501,19 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_queue_enabled_for_early_staging_or_streaming() {
+        for (stage_early, stream_copy, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            assert_eq!(copy_queue_enabled(stage_early, stream_copy), expected,
+                "stage_early={stage_early}, stream_copy={stream_copy}");
+        }
+    }
 
     /// The dense GEMV's launch is sized to ~2 blocks per CU: check the shapes the measurement covered on gfx1201
     /// (64 CUs, 8 warps per 256-thread block).
