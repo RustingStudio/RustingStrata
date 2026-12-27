@@ -71,8 +71,10 @@ impl StorageStrategy {
 /// What a caller asks an expert cache / arena to reclaim to satisfy a memory request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReclamationTarget {
-    /// Reclaim at least `bytes` of VRAM (e.g. KV growth, `vram_reserve`, dense streaming promotion).
+    /// Request `bytes` of VRAM. The caller rechecks available headroom after reclamation.
     Bytes(usize),
+    /// Require a fully resident device cache and reject any request that needs to shrink it.
+    BytesWithFullResidency(usize),
     /// Shrink trailing pools so no occupied slot extends past `limit` (`ExpertCache::fit_below`).
     BelowAddress(u64),
 }

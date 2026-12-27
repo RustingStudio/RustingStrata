@@ -560,6 +560,14 @@ impl ExpertCache {
         Ok(())
     }
 
+    /// Cache storage may change only between queue-sharing operations.
+    fn sync_storage(&self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        anyhow::ensure!(!gpu.beside_active(), "expert cache storage changes require an idle copy scope");
+        let joined = gpu.copy_join();
+        let drained = gpu.sync_freed();
+        joined.and(drained)
+    }
+
     /// Give the pools `budget` bytes, between one slot a pool and their size at the load.
     /// - Contiguous (default): full rebuild (existing upstream behavior).
     /// - Indirect (`STRATA_EXPERT_ADDRESSING=indirect`): incremental O(delta) segmented shrink/grow with strict
@@ -578,16 +586,22 @@ impl ExpertCache {
         if want.iter().zip(&self.pools).all(|(&w, p)| w == p.slot_cap()) { return Ok(false); }
         let (w0, m0, d0) = (self.weight_htod_bytes, self.metadata_htod_bytes, self.dtod_bytes);
         let released: u64 = self.pools.iter().map(|p| p.total_bytes() as u64).sum();
-        gpu.sync_freed()?;
+        self.sync_storage(gpu)?;
+        gpu.graph_clear()?;
         for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
         for p in &mut self.pools { p.slot_addrs.fill(0); }
         self.pools.clear();
-        gpu.sync_freed()?;
-        self.pools = {
-            let _strict = crate::backend::strict_margin();
-            alloc_pools(gpu, &self.specs, frac, 1, self.margin, self.addressing)?
-        };
-        self.fill(m, gpu, false)?;
+        let rebuild = (|| {
+            gpu.sync_freed()?;
+            self.pools = {
+                let _strict = crate::backend::strict_margin();
+                alloc_pools(gpu, &self.specs, frac, 1, self.margin, self.addressing)?
+            };
+            self.fill(m, gpu, false)
+        })();
+        if let Err(err) = rebuild {
+            return Err(self.quarantine(gpu, err.context("rebuilding expert pools")));
+        }
         let alloc_b: u64 = self.pools.iter().map(|p| p.total_bytes() as u64).sum();
         self.last_resize = ResizeTelemetry {
             requested_budget_bytes: budget as u64,
@@ -610,10 +624,11 @@ impl ExpertCache {
     pub(crate) fn resize_accounted(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, budget: usize,
                                    ledger: &mut DeviceLedger) -> anyhow::Result<bool> {
         self.ensure_available()?;
-        if !self.indirect() {
-            return self.resize(m, gpu, budget);
-        }
-        let result = self.resize_indirect(m, gpu, budget, Some(ledger));
+        let result = if self.indirect() {
+            self.resize_indirect(m, gpu, budget, Some(ledger))
+        } else {
+            self.resize(m, gpu, budget)
+        };
         ledger.clear_pending_peak();
         self.commit_budget(ledger)?;
         if let Ok((free, _)) = gpu.mem_info() { ledger.reconcile(free); }
@@ -686,9 +701,18 @@ impl ExpertCache {
 
     /// Unified reclamation entrypoint bridging `gpu_arena::ReclamationTarget` to upstream `fit_below`
     /// or `resize` without duplicating eviction/relocation logic. Returns the pool end address
-    /// for `BelowAddress`, or the remaining slot bytes for `Bytes`, along with whether storage changed.
+    /// for `BelowAddress`, or the remaining allocated slot bytes for either byte target,
+    /// along with whether storage changed. A pending request stays separate from committed
+    /// ledger categories until its allocation succeeds.
     pub(crate) fn reclaim(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, target: crate::gpu_arena::ReclamationTarget, ledger: &mut DeviceLedger) -> anyhow::Result<(u64, bool)> {
+        self.ensure_available()?;
         match target {
+            crate::gpu_arena::ReclamationTarget::BytesWithFullResidency(bytes) => {
+                anyhow::ensure!(!self.mapped && self.fully_resident(), "a fully resident device expert cache is required");
+                anyhow::ensure!(bytes == 0, "reclaiming {bytes} bytes would require shrinking a fully resident expert cache");
+                Ok((self.slot_bytes_total() as u64, false))
+            }
+            crate::gpu_arena::ReclamationTarget::Bytes(0) => Ok((self.slot_bytes_total() as u64, false)),
             crate::gpu_arena::ReclamationTarget::BelowAddress(limit) => self.fit_below(m, gpu, limit),
             crate::gpu_arena::ReclamationTarget::Bytes(bytes) => {
                 let want = self.slot_bytes_total().saturating_sub(bytes);

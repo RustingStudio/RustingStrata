@@ -516,12 +516,16 @@ impl DeviceLedger {
     pub fn check_replacement_peak(&mut self, peak_additional: usize, allow_half_margin: bool) -> Result<(), usize> {
         let margin = self.budget.reserve_bytes;
         let floor = if allow_half_margin { margin / 2 } else { margin };
-        let avail = self.budget.available_bytes.saturating_sub(self.allocated_bytes().saturating_add(floor));
-        if peak_additional <= avail {
+        let available = self.budget.available_bytes;
+        let committed = self.allocated_bytes().saturating_add(floor);
+        let room = available.saturating_sub(committed);
+        let deficit = committed.saturating_sub(available);
+        let shortfall = peak_additional.saturating_sub(room).saturating_add(deficit);
+        if shortfall == 0 {
             self.pending_peak_bytes = peak_additional;
             Ok(())
         } else {
-            Err(peak_additional - avail)
+            Err(shortfall)
         }
     }
 
@@ -753,6 +757,10 @@ mod tests {
         let mut ledger = DeviceLedger::new(1024 << 20, 1024 << 20, 128 << 20, false, StorageStrategy::Contiguous);
         ledger.reconcile(80 << 20);
         assert_eq!(ledger.check_replacement_peak(32 << 20, true), Err(16 << 20));
+        assert_eq!(ledger.pending_peak_bytes, 0);
+
+        ledger.reconcile(48 << 20);
+        assert_eq!(ledger.check_replacement_peak(32 << 20, true), Err(48 << 20));
         assert_eq!(ledger.pending_peak_bytes, 0);
     }
 
