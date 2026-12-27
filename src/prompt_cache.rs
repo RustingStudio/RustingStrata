@@ -270,6 +270,8 @@ impl Store {
             }
         }
         recovered.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.stats.last_access));
+        // A newly persisted entry must sort ahead of the recovered entries on the next open.
+        if let Some((_, newest)) = recovered.first() { s.clock = newest.stats.last_access.saturating_add(1); }
         s.entries = recovered.into_iter().map(|(_, e)| e).collect();
         s.disk = Some(disk);
         if let Some(disk) = &s.disk { disk.gc()?; }
@@ -436,10 +438,9 @@ impl Store {
         if self.policy == Policy::Lru {
             let mut dropped = 0;
             while self.bytes > budget {
-                let protect_reserved = self.system_reserve_bytes > 0
-                    && self.protected_bytes() < self.system_reserve_bytes;
+                let reserved = self.reserved_entries(budget);
                 let eligible = |i: usize| !self.pinned.contains(&i)
-                    && (!protect_reserved || self.entries[i].tier == Tier::Chat);
+                    && !reserved.contains(&i);
                 let Some(i) = (0..self.entries.len()).rev().find(|&i| eligible(i)
                     && self.reclaimable_bytes_entry(&self.entries[i]) > 0)
                     .or_else(|| (0..self.entries.len()).rev().find(|&i| eligible(i) && self.entries[i].resident))
@@ -468,13 +469,12 @@ impl Store {
         let mut dropped = 0;
         loop {
             if self.bytes <= budget { break; }
-            let protect_reserved = self.system_reserve_bytes > 0
-                && self.protected_bytes() < self.system_reserve_bytes;
+            let reserved = self.reserved_entries(budget);
             let mut best: Option<(usize, f64)> = None;
             for i in 0..self.entries.len() {
                 if self.pinned.contains(&i) { continue; }
                 if !self.entries[i].resident { continue; }
-                if protect_reserved && self.entries[i].tier != Tier::Chat { continue; }
+                if reserved.contains(&i) { continue; }
                 let score = self.entry_score(&self.entries[i]);
                 let replace = match best {
                     None => true,
@@ -886,19 +886,35 @@ impl Store {
         r
     }
 
-    /// Unique resident bytes held by System and Shared entries. The configured reserve protects this amount from
-    /// ordinary chat eviction; if the whole cache is over budget, the fallback still evicts reserved entries.
-    fn protected_bytes(&self) -> usize {
+    /// Reserve whole System and Shared entries, newest first. An oversized entry leaves the
+    /// space available for smaller ones. Only charge shared objects once.
+    fn reserved_entries(&self, budget: usize) -> HashSet<usize> {
+        let mut reserved = HashSet::new();
+        let mut left = self.system_reserve_bytes.min(budget);
+        if left == 0 { return reserved; }
         let mut seen = HashSet::new();
-        let mut bytes = 0usize;
-        for e in self.entries.iter().filter(|e| e.resident && e.tier != Tier::Chat) {
-            for &id in &e.blocks {
-                if seen.insert((OBJ_BLOCK, id)) { bytes += self.blocks.get(&id).map_or(0, |b| b.data.len()); }
+        let mut added = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            if !e.resident || e.tier == Tier::Chat { continue; }
+            let mut bytes = 0;
+            added.clear();
+            let mut charge = |kind, id, objects: &HashMap<u64, Blob>| {
+                if seen.insert((kind, id)) {
+                    added.push((kind, id));
+                    bytes += objects.get(&id).map_or(0, |b| b.data.len());
+                }
+            };
+            for &id in &e.blocks { charge(OBJ_BLOCK, id, &self.blocks); }
+            charge(OBJ_TAIL, e.tail, &self.tails);
+            charge(OBJ_CKPT, e.ckpt, &self.ckpts);
+            if bytes <= left {
+                reserved.insert(i);
+                left -= bytes;
+            } else {
+                for key in &added { seen.remove(key); }
             }
-            if seen.insert((OBJ_TAIL, e.tail)) { bytes += self.tails.get(&e.tail).map_or(0, |b| b.data.len()); }
-            if seen.insert((OBJ_CKPT, e.ckpt)) { bytes += self.ckpts.get(&e.ckpt).map_or(0, |b| b.data.len()); }
         }
-        bytes
+        reserved
     }
 
     /// After an entry was removed at index `removed`, shift pinned indices above it down by one and drop it if it
@@ -1097,7 +1113,42 @@ mod tests {
             parts: vec![PartSnap { ple_prev: [0, 0], slot: vec![vec![7u8; 4]], kv: vec![kv.to_vec()] }] }
     }
 
+    #[test]
+    fn small_system_entry_fits_reserve_when_another_is_oversized() {
+        for policy in [Policy::Ranked, Policy::Lru] {
+            let mut store = Store::new().with_policy(policy).with_reserve_mb(1);
+            let mut small = snap(1, &ids(17), &[1; 17]);
+            small.sys = true;
+            store.push(small).unwrap();
+            let mut large = snap(2, &ids(17), &[2; 17]);
+            large.sys = true;
+            large.parts[0].slot = vec![vec![3; 2 << 20]];
+            store.push(large).unwrap();
+            store.push(snap(3, &ids(17), &[4; 17])).unwrap();
+            store.evict_to(1024 * 1024).unwrap();
+            assert!(store.iter().any(|e| e.owner == 1));
+        }
+    }
+
     fn ids(n: u32) -> Vec<u32> { (1..=n).collect() }
+    #[test]
+    fn new_entries_stay_newest_across_two_restarts() {
+        let dir = std::env::temp_dir().join(format!("strata-clock-{}-{:?}", std::process::id(), std::thread::current().id()));
+        {
+            let mut store = Store::with_disk(&dir).unwrap();
+            for owner in 1..=3 { store.push(snap(owner, &ids(17), &[1; 17])).unwrap(); }
+        }
+        {
+            let mut store = Store::with_disk(&dir).unwrap();
+            store.push(snap(4, &ids(17), &[1; 17])).unwrap();
+        }
+        let store = Store::with_disk(&dir).unwrap();
+        let owners: Vec<_> = store.iter().map(|e| e.owner).collect();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(owners, [4, 3, 2, 1]);
+    }
+
 
     /// Like `snap`, but with a distinct slot byte so checkpoints don't dedupe across entries.
     fn snap_slot(owner: u64, ids: &[u32], kv: &[u8], slot_byte: u8) -> Snapshot {
@@ -1430,7 +1481,7 @@ mod tests {
         let chat_ids: Vec<u32> = (100..117).collect();
         st.insert(system).unwrap();
         st.insert(snap(0, &chat_ids, &[2u8; 17])).unwrap();
-        assert_eq!(st.protected_bytes(), 37);
+        assert!(st.reserved_entries(37).contains(&1));
         st.evict_to(37).unwrap();
         assert_eq!(st.len(), 1);
         assert!(st.get(0).unwrap().sys, "chat state should be evicted before reserved system state");

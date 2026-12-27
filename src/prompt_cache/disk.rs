@@ -221,6 +221,7 @@ impl DiskStore {
             f.into_inner()?.sync_all()?;
         }
         fs::rename(&tmp, dir.join("meta"))?;
+        #[cfg(unix)]
         if let Ok(df) = File::open(dir) { let _ = df.sync_all(); }
         Ok(())
     }
@@ -256,7 +257,8 @@ impl DiskStore {
         }
         fs::rename(&tmp, &path).with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()))?;
 
-        // Parent directory fsync for durability.
+        // Parent directory fsync for durability (Unix only; Windows cannot open a directory with File::open).
+        #[cfg(unix)]
         if let Some(parent) = path.parent() {
             if let Ok(df) = File::open(parent) { let _ = df.sync_all(); }
         }
