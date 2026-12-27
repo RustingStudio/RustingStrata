@@ -1817,3 +1817,24 @@ fn cvec_step_rows_opposite_slots_and_swap() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn head_input_matches_final_norm() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.hc_n > 0 || m.cfg.hadamard.is_some() { return; }
+    let norm = m.w.get("output_norm.weight").unwrap().to_f32();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        for token in [1, 2, 3] {
+            let (logits, input) = gm.step_with_head_input(token).unwrap();
+            assert_eq!(logits.len(), m.cfg.n_vocab);
+            assert_eq!(input.len(), m.cfg.n_embd);
+            let mut expected = vec![0.; input.len()];
+            ops::rms_norm(&gm.hidden().unwrap(), &norm, m.cfg.eps, &mut expected);
+            assert!(input.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4 * (1. + b.abs())), "{bk} token {token}");
+        }
+    }
+}

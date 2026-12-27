@@ -3191,6 +3191,18 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Like `step`, also returning the n_embd floats fed to the output projection, before
+    /// activation quantization. Includes the final hyper-connection read or dense rotation
+    /// where applicable. Copies the row before another forward can reuse the scratch buffer.
+    pub fn step_with_head_input(&mut self, token: u32) -> anyhow::Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(self.tail().output.is_some(), "no output head on this part");
+        let logits = self.step(token)?;
+        let t = self.tail();
+        let name = if t.hada.is_some() && self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense) { "hr" } else { "h" };
+        let input = t.gpu.get::<f32>(&t.bufs[name], 0, self.m.cfg.n_embd)?;
+        Ok((logits, input))
+    }
+
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
