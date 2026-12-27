@@ -2119,7 +2119,11 @@ impl<'a> GpuModel<'a> {
             Some(c)
         } else if c.is_moe() {
             let free_now = free1.min(gpu.mem_info()?.0);
-            let expert_plan = ExpertCache::planned_budget_reservation(m, 0, init_strategy == crate::gpu_arena::StorageStrategy::Mapped)?;
+            let addressing = crate::expert_cache::ExpertAddressing::from_env();
+            let indirect = addressing == crate::expert_cache::ExpertAddressing::Indirect && gpu.moe_indirect_supported();
+            let expert_plan = ExpertCache::planned_budget_reservation(
+                m, 0, init_strategy == crate::gpu_arena::StorageStrategy::Mapped, indirect,
+            )?;
             let override_bytes = std::env::var("STRATA_EXPERT_MB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -2150,7 +2154,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
             let _strict = crate::backend::strict_margin();
-            Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
+            Some(ExpertCache::new_with_addressing(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, None, addressing)?)
         } else { None };
         if let Some(ca) = &cache {
             let res = ca.budget_reservation(0)?;
@@ -2889,7 +2893,7 @@ impl<'a> GpuModel<'a> {
             let margin = if crate::backend::margin_floor() && self.vram_margin < total { self.vram_margin } else { 0 };
             let reclaim = shortfall.max(kv_growth_shrink(need, free, margin));
             let cache = self.cache.as_mut().unwrap();
-            let result = cache.reclaim(self.m, g, ReclamationTarget::Bytes(reclaim));
+            let result = cache.reclaim(self.m, g, ReclamationTarget::Bytes(reclaim), &mut self.ledger);
             // Reclamation can release old pools before returning an error.
             let res = cache.budget_reservation(0)?;
             self.ledger.commit_expert_cache(res.target_bytes, res.metadata_bytes, res.segment_slack_bytes, res.strategy);
@@ -2945,6 +2949,7 @@ impl<'a> GpuModel<'a> {
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        self.ensure_expert_caches_available()?;
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
@@ -2995,6 +3000,7 @@ impl<'a> GpuModel<'a> {
     /// The forward of `step_rows` (input in `x`) through this part and the parts after it, as `pass`. Each forward
     /// is graphed by its slots and attention regimes; the last part's is left running.
     fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize]) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let nt = rows.len();
         #[cfg(feature = "cvec")]
         if self.cvec.is_some() {
@@ -3032,6 +3038,13 @@ impl<'a> GpuModel<'a> {
         self.parts().map(|p| p.ledger.clone()).collect()
     }
 
+    fn ensure_expert_caches_available(&self) -> anyhow::Result<()> {
+        for part in self.parts() {
+            if let Some(cache) = &part.cache { cache.ensure_available()?; }
+        }
+        Ok(())
+    }
+
     pub fn parts(&self) -> impl Iterator<Item = &GpuModel<'a>> { std::iter::successors(Some(self), |p| p.next.as_deref()) }
 
     /// Only during load. A failed resize invalidates the cache, so the caller must drop the model.
@@ -3042,7 +3055,7 @@ impl<'a> GpuModel<'a> {
             if g.pf_arena.is_none() && let Some(cache) = g.cache.as_mut() {
                 let before = cache.slot_bytes_total();
                 let reclaim_bytes = (before / 8).max(128 << 20);
-                if before > 0 && cache.reclaim(g.m, &*g.gpu, crate::gpu_arena::ReclamationTarget::Bytes(reclaim_bytes))?.1 {
+                if before > 0 && cache.reclaim(g.m, &*g.gpu, crate::gpu_arena::ReclamationTarget::Bytes(reclaim_bytes), &mut g.ledger)?.1 {
                     g.gpu.graph_clear()?;
                     g.gpu.sync_freed()?;
                     let res = cache.budget_reservation(0)?;
@@ -3084,9 +3097,9 @@ impl<'a> GpuModel<'a> {
                         keep,
                     );
                     let changed = if want < before {
-                        cache.reclaim(g.m, &*g.gpu, crate::gpu_arena::ReclamationTarget::Bytes(before - want))?.1
+                        cache.reclaim(g.m, &*g.gpu, crate::gpu_arena::ReclamationTarget::Bytes(before - want), &mut g.ledger)?.1
                     } else {
-                        cache.resize(g.m, &*g.gpu, want)?
+                        cache.resize_accounted(g.m, &*g.gpu, want, &mut g.ledger)?
                     };
                     if changed {
                         g.gpu.graph_clear()?;
@@ -3169,7 +3182,7 @@ impl<'a> GpuModel<'a> {
             if let (Some(arena), Some(cache)) = (q.pf_arena.as_ref(), q.cache.as_mut()) {
                 let end = arena.addr() + arena.len() as u64;
                 let limit = end.saturating_sub(prefill::Scratch::slab_bytes(q.m, chunk) as u64) & !15;
-                let (pools_end, moved) = match cache.reclaim(q.m, &*q.gpu, crate::gpu_arena::ReclamationTarget::BelowAddress(limit)) {
+                let (pools_end, moved) = match cache.reclaim(q.m, &*q.gpu, crate::gpu_arena::ReclamationTarget::BelowAddress(limit), &mut q.ledger) {
                     Ok(v) => v,
                     Err(e) => { let _ = q.gpu.graph_clear(); return Err(e) }
                 };
@@ -3202,7 +3215,7 @@ impl<'a> GpuModel<'a> {
                         None => return Err(e).with_context(|| format!("prefill buffer of {chunk} tokens")),
                         Some(old) => {
                             let want = prefill::Scratch::slab_bytes(q.m, old);
-                            let (pools_end, moved) = match cache.reclaim(q.m, &*q.gpu, crate::gpu_arena::ReclamationTarget::BelowAddress(end.saturating_sub(want as u64) & !15)) {
+                            let (pools_end, moved) = match cache.reclaim(q.m, &*q.gpu, crate::gpu_arena::ReclamationTarget::BelowAddress(end.saturating_sub(want as u64) & !15), &mut q.ledger) {
                                 Ok(v) => v,
                                 Err(e2) => { let _ = q.gpu.graph_clear(); return Err(e2) }
                             };
@@ -3247,7 +3260,7 @@ impl<'a> GpuModel<'a> {
             let mut err = None;
             for attempt in 0..2 {
                 if let Some(cache) = q.cache.as_mut() {
-                    if cache.resize(q.m, &*q.gpu, budget)? { q.gpu.graph_clear()?; }
+                    if cache.resize_accounted(q.m, &*q.gpu, budget, &mut q.ledger)? { q.gpu.graph_clear()?; }
                 }
                 q.gpu.sync_freed()?;
                 match prefill::Scratch::new(q.m, &*q.gpu, chunk) {
@@ -3338,7 +3351,7 @@ impl<'a> GpuModel<'a> {
         crate::detail!("vision VRAM before encode (bytes): need {need}, free {free}, expert pool {prev_budget}, margin {}", self.vram_margin);
         if free >= need { return f(); }
         let want = (prev_budget + free).saturating_sub(need);
-        if !cache.resize(self.m, &*self.gpu, want)? {
+        if !cache.resize_accounted(self.m, &*self.gpu, want, &mut self.ledger)? {
             crate::detail!("vision expert pool unchanged (bytes): target {want}, actual {}", cache.slot_bytes_total());
             return f();
         }
@@ -3351,14 +3364,14 @@ impl<'a> GpuModel<'a> {
             let target = (cur_budget + free)
                 .saturating_sub(self.vram_margin)
                 .min(prev_budget);
-            let resized = match cache.resize(self.m, &*self.gpu, target) {
+            let resized = match cache.resize_accounted(self.m, &*self.gpu, target, &mut self.ledger) {
                 Ok(changed) => changed,
                 Err(e) => {
                     crate::detail!("vision expert pool restore failed at {target} bytes: {e:#}");
                     // Target growth failed (e.g. VRAM taken elsewhere); recover the smaller valid pool size
                     // (or 1-slot floor) so the cache is never left with empty pools.
-                    cache.resize(self.m, &*self.gpu, cur_budget)
-                        .or_else(|_| cache.resize(self.m, &*self.gpu, 0))
+                    cache.resize_accounted(self.m, &*self.gpu, cur_budget, &mut self.ledger)
+                        .or_else(|_| cache.resize_accounted(self.m, &*self.gpu, 0, &mut self.ledger))
                         .map_err(|r| anyhow::anyhow!("restoring expert cache failed ({r:#}) after {e:#}"))?;
                     true
                 }
@@ -3472,6 +3485,7 @@ impl<'a> GpuModel<'a> {
 
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.ensure_expert_caches_available()?;
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_room(1)?;
         self.dflash_commit_ctx()?;
@@ -3620,6 +3634,7 @@ impl<'a> GpuModel<'a> {
 
     /// Enqueue the forward of `verify` (no logits copy).
     fn verify_run(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let nt = tokens.len();
         if !(1..=self.tmax()).contains(&nt) { bail!("verify: {nt} tokens (1 to {})", self.tmax()); }
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -4450,7 +4465,11 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
+    #[cfg(test)]
+    pub(crate) fn run_test_graph(&self) -> anyhow::Result<()> { self.run(1) }
+
     fn run(&self, nt: usize) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let gq = gq_min(self.pos, nt);
         if self.forward_graph_allowed() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
@@ -4462,6 +4481,7 @@ impl<'a> GpuModel<'a> {
     /// Enqueue (or record into a graph) the forward of `nt` tokens; per-token values come from `step_buf`. `from`:
     /// resume at that layer's MoE combine (see `finish`).
     fn forward(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
@@ -4665,6 +4685,7 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn dflash_commit_ctx(&mut self) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         if self.next.is_some() {
             return self.tail_mut().dflash_commit_ctx();
         }
@@ -4892,6 +4913,7 @@ impl<'a> GpuModel<'a> {
     /// over `6` DFlash layers, verifies all `b_len` tokens `[t, d_1..]` on the target model in parallel, and
     /// preserves lossless output (`--temp 0` greedy / `--temp > 0` Leviathan residual rejection sampling).
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        self.ensure_expert_caches_available()?;
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
         // Acceptance-following draft length (the #154 controller): `STRATA_DFLASH_GATE` replaces the fixed
@@ -5587,6 +5609,7 @@ impl<'a> GpuModel<'a> {
     }
 
     fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
+        self.ensure_expert_caches_available()?;
         if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short); }
         let nt = tokens.len();
         // The head's KV grows with the slot's (#150).
@@ -5663,6 +5686,7 @@ impl<'a> GpuModel<'a> {
 
     /// Enqueue the draft head (see `mtp_run`).
     fn mtp_forward(&self, hid: u64, nt: usize, head: bool, gq: i32, resume: bool, short_on: bool) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let (c, g, h) = (&self.m.cfg, &self.gpu, self.mtp.as_ref().unwrap());
         if let Some(eg) = &h.eagle {
             let ec = &eg.cfg;
@@ -6202,7 +6226,8 @@ impl<'a> GpuModel<'a> {
                         && shared.as_ref().is_some_and(|s| !s.down.ty.float_x());
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
-                            let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
+                            let w2 = if cache.indirect() { (mu.off as i64) - (mg.off as i64) } else { wu.wrapping_sub(wg) as i64 };
+                            let pair = (w2, p("ue") as i64 - p("ge") as i64);
                             g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), Some(pair), p("hq"))?;
                         } else {
                             g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;

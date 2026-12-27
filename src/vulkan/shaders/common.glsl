@@ -18,6 +18,7 @@ layout(constant_id = 17) const bool FAST_SUM = false;
 #define NWARPS ((gl_WorkGroupSize.x + 31u) / 32u)
 #define TURBO(N) (N >= 4u && N < 7u)
 
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };

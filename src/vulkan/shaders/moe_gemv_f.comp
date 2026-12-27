@@ -13,7 +13,15 @@ void main() {
     uint k = gl_WorkGroupID.y, row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
     int e = p.ids.v[k];
     if (e < 0) return;
-    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride + gl_WorkGroupID.z * p.w2);
+    uint64_t wbase;
+    if ((p.stride & (uint64_t(1) << 63)) != 0ul) {
+        uint64_t sb = U64(uint64_t(p.w)).v[e];
+        if (sb == 0ul) return;
+        wbase = sb + (p.stride & ~(uint64_t(1) << 63));
+    } else {
+        wbase = uint64_t(p.w) + uint64_t(e) * p.stride;
+    }
+    U8 w = U8(wbase + gl_WorkGroupID.z * p.w2);
     F32 y = F32(uint64_t(p.y) + gl_WorkGroupID.z * p.y2);
     uint xo = k / p.xg * p.xs;
     float acc = 0.0, v[8];

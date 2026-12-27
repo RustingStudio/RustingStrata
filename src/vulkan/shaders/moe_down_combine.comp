@@ -69,7 +69,15 @@ void main() {
         uint t = tk * k + j;
         int e = p.slots.v[t];
         if (e < 0) continue;  // a miss: weight 0, the CPU's result is added below
-        U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride);
+        uint64_t wbase;
+        if ((p.stride & (uint64_t(1) << 63)) != 0ul) {
+            uint64_t sb = U64(uint64_t(p.w)).v[e];
+            if (sb == 0ul) continue;
+            wbase = sb + (p.stride & ~(uint64_t(1) << 63));
+        } else {
+            wbase = uint64_t(p.w) + uint64_t(e) * p.stride;
+        }
+        U8 w = U8(wbase);
         if (p.nsb == 2u) {
             uint o0 = t * 2u * 64u + lane * 2u, o1 = o0 + 64u;
             uint a0 = p.xq.v[o0], c0 = p.xq.v[o0 + 1u];
