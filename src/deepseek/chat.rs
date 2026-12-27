@@ -168,6 +168,13 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
     serve_images(g, tok, name, None)
 }
 
+fn begin_sse(c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest) {
+    if q.stream && !q.head_sent {
+        let _ = write!(c, "{}", crate::serve::sse_head(c));
+        q.head_out.set(true);
+    }
+}
+
 pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: Option<std::path::PathBuf>) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     ds_defaults();
@@ -189,7 +196,7 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
             if m.cvec_kv_on() != want { m.reset(); m.set_cvec_enabled(want); }
         }
         let keep = if images.is_empty() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+        begin_sse(c, q);
         let mut logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], &features) })?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
@@ -246,4 +253,41 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
         }
         Ok(d)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn sse_error_after_head_writes_data_frame_not_second_http_status() {
+        for after_token in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            let client = std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(addr).expect("connect loopback");
+                let mut out = String::new();
+                stream.read_to_string(&mut out).expect("read loopback");
+                out
+            });
+            let (mut srv, _) = listener.accept().expect("accept loopback");
+            let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#).unwrap();
+            assert!(!q.head_sent && !q.head_out.get());
+            begin_sse(&mut srv, &q);
+            assert!(q.head_out.get(), "begin_sse must mark head_out so main.rs emits SSE errors");
+            if after_token {
+                write!(srv, "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n").unwrap();
+            }
+            let err = anyhow::anyhow!("GPU 0 sync failed after expert slot copy");
+            let reply = crate::serve::error_reply(&srv, q.head_sent || q.head_out.get(), &err);
+            srv.write_all(reply.as_bytes()).unwrap();
+            drop(srv);
+            let raw = client.join().unwrap();
+            assert_eq!(raw.matches("HTTP/1.1 ").count(), 1, "must emit exactly one HTTP status line: {raw}");
+            assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(raw.contains("data: {\"error\":"));
+            assert!(raw.contains("GPU 0 sync failed after expert slot copy"));
+        }
+    }
 }
