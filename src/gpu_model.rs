@@ -3565,6 +3565,16 @@ impl<'a> GpuModel<'a> {
             .collect()
     }
 
+    fn snapshot_bytes(&self, n: usize) -> usize {
+        let mut size = 0;
+        let mut p = Some(self);
+        while let Some(q) = p {
+            size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
+            p = q.next.as_deref();
+        }
+        size
+    }
+
     /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
@@ -3573,12 +3583,7 @@ impl<'a> GpuModel<'a> {
             crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})", n, self.saved_pos, self.windowed(self.cur));
             return Ok(None)
         }
-        let mut size = 0;
-        let mut p = Some(self);
-        while let Some(q) = p {
-            size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
-            p = q.next.as_deref();
-        }
+        let size = self.snapshot_bytes(n);
         if size > cap {
             crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked");
             return Ok(None)
@@ -3666,18 +3671,42 @@ impl<'a> GpuModel<'a> {
             && s.3.len() < self.saved_ids.len() && self.saved_ids.starts_with(&s.3))
     }
 
+    /// On a conversation switch keep both ways of rendering the last turn
+    /// when they fit. A template can omit reasoning, so the shorter history
+    /// keeps priority if there is only room for one snapshot.
+    fn park_conversation(&mut self) -> anyhow::Result<()> {
+        if self.reply_on_stash() {
+            let n = self.sys.as_ref().unwrap().3.len();
+            if self.cache_ram > 0 && let Some(cap) = self.cache_ram.checked_sub(self.snapshot_bytes(n))
+                && let Some(pk) = self.snapshot_saved(cap)?
+                && let Some(st) = self.stash_parked(&pk)?
+            {
+                self.insert_parked(pk);
+                self.insert_parked(st);
+                self.persist_parked();
+                return Ok(());
+            }
+            self.unstash()?;
+        }
+        self.park()
+    }
+
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
     /// least recently parked states go when they exceed `cache_ram`.
     fn park(&mut self) -> anyhow::Result<()> {
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
             self.insert_parked(pk);
-            if self.prompt_cache_path.is_some() {
-                if let Err(e) = self.save_prompt_cache() {
-                    crate::say!("warning: could not save prompt cache: {e:#}");
-                }
-            }
+            self.persist_parked();
         }
         Ok(())
+    }
+
+    fn persist_parked(&self) {
+        if self.prompt_cache_path.is_some() {
+            if let Err(e) = self.save_prompt_cache() {
+                crate::say!("warning: could not save prompt cache: {e:#}");
+            }
+        }
     }
 
     /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
@@ -3974,9 +4003,7 @@ impl<'a> GpuModel<'a> {
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
         self.branches.clear();
         let p = self.parked.remove(i);
-        // As `cache_begin`: park the history before a kept reply, not the reply.
-        if self.reply_on_stash() { self.unstash()?; }
-        self.park()?;
+        self.park_conversation()?;
         self.kv_need(self.cur, p.ids.len())?;
         // A slot that never saved has no buffers to take the state yet.
         if self.saved.is_empty() { self.save_state()?; }
