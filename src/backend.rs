@@ -25,11 +25,26 @@ pub const GEMM_BM: usize = 128;
 pub struct Buf {
     addr: u64,
     len: usize,
+    is_view: bool,
     _owner: std::sync::Arc<dyn Any + Send + Sync>,
 }
 
 impl Buf {
-    pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
+    pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf {
+        Buf { addr, len, is_view: false, _owner: std::sync::Arc::new(owner) }
+    }
+    /// Share the original allocation directly, even for a view of another view.
+    pub(crate) fn view(&self, offset: usize, len: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(offset <= self.len && len <= self.len - offset, "device buffer view out of bounds");
+        let addr = self.addr.checked_add(offset as u64).ok_or_else(|| anyhow::anyhow!("device address overflow"))?;
+        Ok(Self { addr, len, is_view: true, _owner: self._owner.clone() })
+    }
+    /// Unique identifier for the underlying allocation owner, shared across clones and views.
+    pub(crate) fn owner_key(&self) -> usize {
+        std::sync::Arc::as_ptr(&self._owner) as *const () as usize
+    }
+    /// Whether this buffer is a non-owning sub-range alias created by [`Buf::view`].
+    pub(crate) fn is_view(&self) -> bool { self.is_view }
     pub(crate) fn owner<T: Any>(&self) -> Option<&T> { self._owner.downcast_ref() }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
@@ -1252,6 +1267,19 @@ mod tests {
         assert!(check_margin(22 * M, 751 * M, 768 * M).is_err());
         drop(outer);
         assert!(check_margin(22 * M, 751 * M, 768 * M).is_ok());
+    }
+
+    #[test]
+    fn buf_view_checks_bounds_and_shares_ownership() {
+        let base = super::Buf::new(0x1000, 1024, 42u32);
+        let v1 = base.view(256, 512).unwrap();
+        assert_eq!((v1.addr(), v1.len()), (0x1100, 512));
+        let v2 = v1.view(128, 256).unwrap();
+        assert_eq!((v2.addr(), v2.len()), (0x1180, 256));
+        assert!(std::sync::Arc::ptr_eq(&base._owner, &v2._owner));
+        assert!(base.view(1025, 0).is_err());
+        assert!(base.view(512, 513).is_err());
+        assert!(super::Buf::new(u64::MAX - 4, 16, ()).view(8, 1).is_err());
     }
 
     #[test]
