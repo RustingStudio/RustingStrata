@@ -7390,6 +7390,7 @@ impl<'a> GpuModel<'a> {
                     }
                     let route = || match bias {
                         Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout().h(), step, nt, pid, hid, hmin),
+                        None if self.mellum_rope.is_some() => g.moe_route_fp64(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout().h(), step, nt, pid, hid, hmin),
                         None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout().h(), step, nt, pid, c.router_sigmoid, hid, hmin),
                     };
                     // With a CPU part the route (which raises the worker's request) goes right after the router, so the

@@ -71,6 +71,21 @@ __device__ __forceinline__ unsigned warp_min_u(unsigned v) {
     return v;
 }
 #endif
+template <int M> __device__ __forceinline__ double xor_f64(double a) {
+    union { double d; unsigned u[2]; } x = {a};
+#if STRATA_HIP
+    x.u[0] = xor_lanes<M>(x.u[0]);
+    x.u[1] = xor_lanes<M>(x.u[1]);
+#else
+    x.u[0] = __shfl_xor_sync(0xffffffff, x.u[0], M);
+    x.u[1] = __shfl_xor_sync(0xffffffff, x.u[1], M);
+#endif
+    return x.d;
+}
+__device__ __forceinline__ double warp_sum_f64(double v) {
+    v += xor_f64<16>(v); v += xor_f64<8>(v); v += xor_f64<4>(v); v += xor_f64<2>(v); v += xor_f64<1>(v);
+    return v;
+}
 // Sum over the whole block; every thread gets the result. blockDim.x must be a multiple of 32.
 __device__ float block_sum(float v) {
     __shared__ float s[32];
@@ -8699,10 +8714,11 @@ extern "C" __global__ void minicpm5_router_topk(const float* p, const float* bia
 }
 
 __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int lane, int& id, float& w, int sigmoid) {
+    bool precise = sigmoid == 2;
     float v[TOPK_R];
 #pragma unroll
     for (int r = 0; r < TOPK_R; r++) { int i = lane + 32 * r; v[r] = i < n ? p[i] : -INFINITY; }
-    if (sigmoid) {
+    if (sigmoid == 1) {
 #pragma unroll
         for (int r = 0; r < TOPK_R; r++) v[r] = 1.0f / (1.0f + expf(-v[r]));
     } else {
@@ -8710,15 +8726,31 @@ __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int l
 #pragma unroll
         for (int r = 0; r < TOPK_R; r++) m = fmaxf(m, v[r]);
         m = warp_max(m);
-        float s = 0.0f;
+        if (precise) {
+            if (m == -INFINITY) {
 #pragma unroll
-        for (int r = 0; r < TOPK_R; r++) if (lane + 32 * r < n) { v[r] = expf(v[r] - m); s += v[r]; }
-        s = warp_sum(s);
+                for (int r = 0; r < TOPK_R; r++) v[r] = 0.0f;
+            } else {
+                double s = 0.0;
 #pragma unroll
-        for (int r = 0; r < TOPK_R; r++) v[r] /= s;
+                for (int r = 0; r < TOPK_R; r++) if (lane + 32 * r < n) { v[r] = expf(v[r] - m); s += (double)v[r]; }
+                s = warp_sum_f64(s);
+                float inv = (float)(1.0 / s);
+#pragma unroll
+                for (int r = 0; r < TOPK_R; r++) v[r] *= inv;
+            }
+        } else {
+            float s = 0.0f;
+#pragma unroll
+            for (int r = 0; r < TOPK_R; r++) if (lane + 32 * r < n) { v[r] = expf(v[r] - m); s += v[r]; }
+            s = warp_sum(s);
+#pragma unroll
+            for (int r = 0; r < TOPK_R; r++) v[r] /= s;
+        }
     }
     unsigned taken = 0;
     float sum = 0.0f, mine = 0.0f;
+    double sum_f64 = 0.0;
     id = 0;
     for (int j = 0; j < k; j++) {
         // v >= 0, so its bits order like it; key = bits + 1 leaves 0 for "none". Max key, then the lowest index of it.
@@ -8738,11 +8770,18 @@ __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int l
         float bv = __uint_as_float(mk - 1);
         if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
         if (lane == j) { id = bi; mine = bv; }
-        sum += bv;
+        if (precise) sum_f64 += (double)bv;
+        else sum += bv;
     }
-    float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
-    if (extra_scale != 0.0f) scale *= extra_scale;
-    w = mine * scale;
+    if (precise) {
+        float divisor = fmaxf((float)sum_f64, 6.103515625e-5f);
+        w = mine / divisor;
+        if (extra_scale != 0.0f && extra_scale != 1.0f) w *= extra_scale;
+    } else {
+        float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
+        if (extra_scale != 0.0f) scale *= extra_scale;
+        w = mine * scale;
+    }
 }
 
 // One warp per token (grid = tokens).

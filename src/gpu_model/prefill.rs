@@ -1479,6 +1479,8 @@ impl GpuModel<'_> {
                     }
                     if let Some(bias) = bias {
                         g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
+                    } else if self.mellum_rope.is_some() {
+                        g.router_topk_fp64(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
                     } else {
                         g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
                     }

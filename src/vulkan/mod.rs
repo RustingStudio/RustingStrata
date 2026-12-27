@@ -245,12 +245,14 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("ink_conv_clip_kv", include_bytes!("spv/ink_conv_clip_kv_nofp64.spv")),
     ("ink_mix_norm_q", include_bytes!("spv/ink_mix_norm_q_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
+    ("moe_route", include_bytes!("spv/moe_route_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),
     ("qsa_pool", include_bytes!("spv/qsa_pool_nofp64.spv")),
     ("quant_q8", include_bytes!("spv/quant_q8_nofp64.spv")),
     ("quant_xq", include_bytes!("spv/quant_xq_nofp64.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm_nofp64.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox_nofp64.spv")),
+    ("router_topk", include_bytes!("spv/router_topk_nofp64.spv")),
     ("situ_q", include_bytes!("spv/situ_q_nofp64.spv")),
     ("swiglu_q", include_bytes!("spv/quant_xq_nofp64.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope_nofp64.spv")),
@@ -2133,8 +2135,15 @@ fn down_split(rows: usize, cols: usize, k: usize) -> usize {
     split
 }
 
-/// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
-fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
+/// Specialization of the router top-k kernels (R = 8 up to 256 experts, 16 otherwise; PRECISE = 1 for Mellum FP64/df).
+fn topk_spec(n: usize, precise: bool) -> &'static [u32] {
+    match (n <= 256, precise) {
+        (true, false) => &[0, 8],
+        (false, false) => &[],
+        (true, true) => &[0, 8, 1],
+        (false, true) => &[0, 16, 1],
+    }
+}
 
 /// GPU span of a flush in timestamp ticks: from the first dispatch's start to the last one's end. 0 for a flush with no dispatches.
 fn flush_span(t: &[u64], n: usize) -> u64 {
@@ -3933,13 +3942,23 @@ impl Backend for Vk {
     }
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
-        self.run("router_topk", topk_spec(n), [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
+        self.run("router_topk", topk_spec(n, false), [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
+    }
+    fn router_topk_fp64(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize) -> anyhow::Result<()> {
+        ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
+        self.run("router_topk", topk_spec(n, true), [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &0u32])
     }
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
         let _ = (hid, hmin);
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
         ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        self.run("moe_route", topk_spec(n), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
+        self.run("moe_route", topk_spec(n, false), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
+    }
+    fn moe_route_fp64(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        let _ = (hid, hmin);
+        debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
+        ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
+        self.run("moe_route", topk_spec(n, true), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &0u32])
     }
     fn moe_indirect_supported(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { !self.0.gfx11 && !self.0.igpu }
@@ -6900,6 +6919,97 @@ fn mellum_vulkan_rope_tables() -> anyhow::Result<()> {
             let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(err < 2e-5, "gain={} pos={pos} max_err={err}", table.gain);
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_router_parity() -> anyhow::Result<()> {
+    let vk = Vk::new(0)?;
+    let gpu = &vk as &dyn Backend;
+    eprintln!("Vulkan fp64={}", vk.0.fp64);
+
+    let expected_logits: [&[u32]; 2] = [
+        &[
+            0x40c4525a, 0xc07d4c86, 0x40241f89, 0xc08364e4, 0xbffacf77, 0xbf8da14d,
+            0x3fca4fd4, 0xc0b31839, 0x405157e6, 0xbe87f914, 0xbf1c4c50, 0xc0d27a90,
+            0x4092c01b, 0x3f8aae7f, 0x3f5b34cf, 0xc04dff43, 0xbf6d89ab,
+        ],
+        &[
+            0xc030414e, 0x421d87a9, 0x41083fdc, 0xc181a4ae, 0x420acbf6, 0xc2825fcc,
+            0x413611f7, 0x424309e1, 0xc26f66ee, 0x42795123, 0xc1836a46, 0x4238d9e1,
+            0xc20c69d0, 0x3dbd7900, 0xc1c60aba, 0x42274cc5, 0xc1020620,
+        ],
+    ];
+    // Hardware exp2 in expf_ vs AVX2 polynomial exp_nonpositive on CPU accounts for 1-5 ULP
+    // (11 ULP near exp(-70) subnormals); ties and all--inf inputs must match bit-for-bit.
+    let mut cases: Vec<(String, Vec<f32>, f32, u32, f32)> = Vec::new();
+    for (idx, bits) in expected_logits.iter().enumerate() {
+        let logits: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+        let (ulp_tol, abs_tol) = if idx == 0 { (4, 1e-7) } else { (12, 1e-12) };
+        cases.push((format!("pinned_{idx}_s0"), logits.clone(), 0.0, ulp_tol, abs_tol));
+        cases.push((format!("pinned_{idx}_s0.7"), logits.clone(), 0.7, ulp_tol, abs_tol));
+        cases.push((format!("pinned_{idx}_s1"), logits, 1.0, ulp_tol, abs_tol));
+    }
+    cases.push(("ties_64".into(), vec![0.0; 64], 0.0, 0, 0.0));
+    let mut near_ties = vec![-10.0f32; 64];
+    for i in 0..16 { near_ties[i * 4] = 1.0; }
+    near_ties[12] = f32::from_bits(1.0f32.to_bits() + 1);
+    near_ties[28] = f32::from_bits(1.0f32.to_bits() - 1);
+    cases.push(("near_ties_64".into(), near_ties, 0.0, 0, 0.0));
+    cases.push(("neg_inf_17".into(), vec![f32::NEG_INFINITY; 17], 0.0, 0, 0.0));
+
+    let mut seed = 0x12345678u32;
+    for r in 0..16 {
+        let logits: Vec<f32> = (0..64).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) as i32 - 32768) as f32 / 1024.0
+        }).collect();
+        cases.push((format!("rand64_{r}"), logits, if r % 2 == 0 { 0.0 } else { 0.7 }, 6, 1e-7));
+    }
+
+    for (name, logits, scale, ulp_tol, abs_tol) in &cases {
+        let n = logits.len();
+        let k = 8usize;
+        let cpu_route = crate::mellum::cpu::route_logits(logits.clone(), k, *scale);
+        let cpu_ids: Vec<i32> = cpu_route.iter().map(|&(id, _)| id as i32).collect();
+        let cpu_wts: Vec<f32> = cpu_route.iter().map(|&(_, w)| w).collect();
+
+        let dp = gpu.zeros::<f32>(n)?;
+        gpu.put(logits, &dp, 0)?;
+        let dids = gpu.zeros::<i32>(k)?;
+        let dwts = gpu.zeros::<f32>(k)?;
+        gpu.router_topk_fp64(dp.addr(), n, k, *scale, dids.addr(), dwts.addr(), 1)?;
+
+        let dtable = gpu.zeros::<i32>(n)?;
+        gpu.put(&(0..n as i32).collect::<Vec<_>>(), &dtable, 0)?;
+        let dids_dec = gpu.zeros::<i32>(k)?;
+        let dwts_dec = gpu.zeros::<f32>(k)?;
+        let dslots = gpu.zeros::<i32>(k)?;
+        let dwh = gpu.zeros::<f32>(k)?;
+        let dh = gpu.zeros::<f32>(16)?;
+        let dstep = gpu.zeros::<i32>(2)?;
+        gpu.moe_route_fp64(dp.addr(), n, k, *scale, dtable.addr(), dids_dec.addr(), dwts_dec.addr(), dslots.addr(), dwh.addr(), dh.addr(), 0, 16, 0, dstep.addr(), 1, 0, 0, 0)?;
+        gpu.sync()?;
+
+        let pf_ids = gpu.get::<i32>(&dids, 0, k)?;
+        let pf_wts = gpu.get::<f32>(&dwts, 0, k)?;
+        let dec_ids = gpu.get::<i32>(&dids_dec, 0, k)?;
+        let dec_wts = gpu.get::<f32>(&dwts_dec, 0, k)?;
+
+        assert_eq!(pf_ids, dec_ids, "{name}: prefill vs decode ids");
+        assert_eq!(pf_wts.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), dec_wts.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "{name}: prefill vs decode wts");
+        assert_eq!(pf_ids, cpu_ids, "{name}: cpu vs gpu ids");
+        let max_ulp = pf_wts.iter().zip(&cpu_wts).map(|(a, b)| a.to_bits().abs_diff(b.to_bits())).max().unwrap_or(0);
+        let max_abs = pf_wts.iter().zip(&cpu_wts).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("ALIGNED {name}: id_ok=true max_ulp={max_ulp} max_abs={max_abs:.3e}");
+        if max_ulp > *ulp_tol {
+            for (i, ((id, g), c)) in pf_ids.iter().zip(&pf_wts).zip(&cpu_wts).enumerate() {
+                eprintln!("  [{i}] id={id} gpu={g:.9} ({:#010x}) cpu={c:.9} ({:#010x}) ulp={}", g.to_bits(), c.to_bits(), g.to_bits().abs_diff(c.to_bits()));
+            }
+        }
+        assert!(max_ulp <= *ulp_tol && max_abs <= *abs_tol, "{name}: max_ulp={max_ulp} (tol {ulp_tol}), max_abs={max_abs:.3e} (tol {abs_tol:.3e})");
     }
     Ok(())
 }
