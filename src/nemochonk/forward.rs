@@ -7,6 +7,7 @@
 //! are f32 values rounded to f16, like llama.cpp's f16 cache.
 use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
 use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
+use crate::deepseek::host_pins::HostPins;
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::hy4::forward::{sigmoid, silu};
@@ -144,8 +145,8 @@ pub struct NemoModel<'a> {
     uses: std::sync::Mutex<(Vec<f32>, f32)>,
     /// The prompt that was read still borrows the expert cache: `reseed_experts` runs when the loan ends.
     reseed_due: bool,
-    /// Mapped expert ranges (start, length) this model registered with the device (`pin_experts`), released by `Drop`.
-    pinned: Vec<(usize, usize)>,
+    /// The experts' mapped pages registered with the device (`pin_experts`): the trunk's and the head's.
+    pins: Vec<HostPins<'a>>,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -523,7 +524,7 @@ fn att_widths(cfg: &NemoConfig) -> [usize; 7] {
 
 fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
 
-/// The model's rows on the card and its page registrations (`pin_experts`) go with it.
+/// The model's rows on the card go with it.
 impl Drop for NemoModel<'_> {
     fn drop(&mut self) {
         crate::deepseek::mat::forget_rows(&self.card_keys());
@@ -535,10 +536,6 @@ impl Drop for NemoModel<'_> {
             if let Some(p) = d.parts.first() { let _ = p.be.sync(); }
             drop(lend);
             d.forget_lent();
-        }
-        // The registrations go while the files they point into are still mapped: the model borrows them for `'a`.
-        for &(start, len) in &self.pinned {
-            crate::deepseek::mat::dev::unpin_host(unsafe { std::slice::from_raw_parts(start as *const u8, len) });
         }
     }
 }
@@ -689,7 +686,7 @@ impl<'a> NemoModel<'a> {
             all_logits: false,
             uses: Default::default(),
             reseed_due: false,
-            pinned: vec![],
+            pins: vec![],
             _repacked: packs.boxes,
             homed,
             _homes: homes,
@@ -699,9 +696,8 @@ impl<'a> NemoModel<'a> {
     }
 
     /// `STRATA_MLOCK_EXPERTS` with the model in RAM, on a GPU: page-lock the expert tensors of `g` with the device, so a
-    /// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`). Registers the merged ranges of
-    /// `Gguf::expert_ranges`: neighbouring tensors share a page, and the runtime refuses a range that overlaps one it
-    /// holds. Stops at the first refusal or error (one warning line); the rest stage through the ring.
+    /// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`). Stops at the first refusal or
+    /// error (one warning line); the rest stage through the ring.
     fn pin_experts(&mut self, g: &'a Gguf) {
         if !(crate::weights::mlock_experts_on() && crate::weights::fits_ram()) { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
@@ -709,25 +705,10 @@ impl<'a> NemoModel<'a> {
         // since its GeForce fallback remaps the pages).
         if d.lock().unwrap().parts.first().is_none_or(|p| p.be.pin_cold_only()) { return; }
         let t0 = std::time::Instant::now();
-        let ranges = g.expert_ranges();
-        let mut bytes = 0usize;
-        for (k, &(_, start, len)) in ranges.iter().enumerate() {
-            // Already registered: the head's experts when the head's file is the trunk's.
-            if self.pinned.iter().any(|&(s, n)| s <= start && start + len <= s + n) { continue; }
-            let data = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
-            let r = d.lock().unwrap().parts.first().map(|p| p.be.pin_host(data));
-            match r {
-                Some(Ok(true)) => { self.pinned.push((start, len)); bytes += len; }
-                // A backend that registers nothing (Vulkan) stays silent; a refusal after some registered, or an error, warns.
-                Some(Ok(false)) if self.pinned.is_empty() => break,
-                r => {
-                    let why = match r { Some(Err(e)) => format!("{e:#}"), _ => "the backend takes no host registration".into() };
-                    crate::say!("warning: registering the expert pages failed at range {} of {} ({why}); the rest stage through the ring", k + 1, ranges.len());
-                    break;
-                }
-            }
-        }
-        if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
+        let (pins, r) = HostPins::register(&g.expert_tensors());
+        if let Err(e) = r { crate::say!("warning: registering the expert pages stopped ({e:#}); the rest stage through the ring"); }
+        if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
+        self.pins.push(pins);
     }
 
     /// The routed-expert tensors `--arena` moved to host memory the GPU copies from.

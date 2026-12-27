@@ -455,6 +455,15 @@ impl Gguf {
         merge_ranges(rs)
     }
 
+    /// The bytes of each routed-expert tensor in the mapped files, for `HostPins::register`.
+    pub fn expert_tensors(&self) -> Vec<&[u8]> {
+        self.tensors.values().filter(|t| is_expert(&t.name)).filter_map(|t| {
+            let ty = GgmlType::from_u32(t.ty).ok()?;
+            let n = ty.row_bytes(t.dims.first().copied().unwrap_or(0)) * t.dims.iter().skip(1).product::<u64>() as usize;
+            self.raw_bytes(t, n).ok().filter(|b| !b.is_empty())
+        }).collect()
+    }
+
     /// Locks the expert tensors' mapped pages (`mlock`), so memory pressure cannot reclaim them while a prompt streams
     /// them. Returns the bytes locked, or 0 when nothing was locked or a range failed, and then the ranges locked
     /// before it are released again; the locks last until the process exits. Best effort: a failure says a warning
