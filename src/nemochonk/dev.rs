@@ -1,11 +1,12 @@
 //! NemoChonk decode with the residual streams on the GPU: one token at a time, or a token and its MTP draft, the layers' mixers (recurrent and
 //! attention) chained on the device without a readback. The host steps in once a layer, for the FFN: the block input and
 //! the router input come back in one readback, the host runs the FFN (`moe` or `dense`), and its output goes back up
-//! with the stream write queued behind it.
+//! with the stream write queued behind it. Where the host can wait for a part of the queue (`Ahead`), a MoE layer's router
+//! logits and latent come back before its mixer has run, so the CPU experts start beside the mixer.
 //! The attention runs here for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps
 //! every key, so it needs no selection. Past that an attention layer reads its input back and runs from the host's caches
 //! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
-use crate::backend::Buf;
+use crate::backend::{Buf, GpuTensor, HostSignal, SignalWaiter};
 use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -43,7 +44,37 @@ pub(super) struct NemoDev {
     pub logits: Buf,
     pub head_read: Buf,
     pub out_norm: Buf,
+    pub ahead: Option<Ahead>,
     pub layers: Vec<DevLayer>,
+}
+
+/// Host memory the card copies a MoE layer's router logits, latent and shared expert row to, one after another, each
+/// read once the signal queued behind its copy is up.
+pub(super) struct Ahead { buf: Buf, ptr: usize, wait: SignalWaiter }
+
+impl Ahead {
+    /// Room for `floats`; None on a backend that cannot signal the host from within the queue.
+    pub fn new(d: &Dev, floats: usize) -> Option<Ahead> {
+        let wait = be(d).signal_waiter()?;
+        let (buf, ptr) = be(d).alloc_host_mapped(4 * floats).ok()??;
+        Some(Ahead { buf, ptr: ptr as usize, wait })
+    }
+
+    /// Queue the copy of `n` floats at `y` of the first GPU's output scratch to float `at`, and submit with a signal.
+    fn send(&self, d: &Dev, y: usize, at: usize, n: usize) -> Option<HostSignal> {
+        let p = &d.parts[0];
+        p.be.dtod(&p.y, 4 * y, &self.buf, 4 * at, 4 * n).ok()?;
+        p.be.kick_signal().ok()?
+    }
+
+    /// The `n` floats at `at` once `signal` is up. Needs no device lock.
+    pub fn take(&self, signal: HostSignal, at: usize, n: usize) -> Option<Vec<f32>> {
+        assert!(4 * (at + n) <= self.buf.len());
+        (self.wait)(signal).ok()?;
+        // SAFETY: in bounds of the mapping `buf` owns; the copy behind `signal` is done, and the next one to these floats is
+        // queued only after this read (`forward_dev` takes a layer's rows before it queues the next layer).
+        Some(unsafe { std::slice::from_raw_parts((self.ptr as *const f32).add(at), n) }.to_vec())
+    }
 }
 
 /// Dimensions the attention ops need.
@@ -90,6 +121,42 @@ impl NemoDev {
         let Some(DevFfn { route: Some((w, norm)), .. }) = &self.layers[il].ffn else { return Some(()) };
         for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * self.n), Self::a(w), Self::a(norm), Self::row(&self.fin, 2 * t + 1, self.n), self.n, eps).ok()?; }
         Some(())
+    }
+
+    /// `m` on `nt` rows of the first GPU, inputs `xs` floats apart and outputs one after another.
+    fn mv(d: &Dev, m: &GpuTensor, x: u64, xs: usize, y: u64, nt: usize) -> Option<()> {
+        if nt == 1 { be(d).gemv(m, x, y).ok() } else { be(d).gemvn(m, x, xs, y, m.rows, nt).ok() }
+    }
+
+    /// The router logits and the latent of the router inputs in `fin`, queued and submitted ahead of the mixer: the
+    /// projections of `Dev::nemo_moe_in` and `nemo_moe_chunk_in`. None, with nothing queued, unless `ahead` is there and
+    /// the layer's four input matrices are in VRAM on the first GPU.
+    pub fn moe_route_ahead(&self, d: &Dev, ms: [&Mat; 4], nt: usize) -> Option<HostSignal> {
+        let (ahead, p, [gate, lat, up_sh, down_sh]) = (self.ahead.as_ref()?, &d.parts[0], ms);
+        let (ng, nl) = (gate.rows, lat.rows);
+        if !resident(d, &ms) || 4 * nt * (ng + nl + self.n) > ahead.buf.len() || down_sh.rows != self.n || 4 * nt * (ng + nl).max(up_sh.rows + self.n) > p.y.len() { return None; }
+        let (owned, ts) = d.tensors(p, &[&[*gate, *lat][..]])?;
+        let (xr, y) = (Self::row(&self.fin, 1, self.n), p.y.addr());
+        Self::mv(d, &ts[0], xr, 2 * self.n, y, nt)?;
+        Self::mv(d, &ts[1], xr, 2 * self.n, y + 4 * (nt * ng) as u64, nt)?;
+        let s = ahead.send(d, 0, 0, nt * (ng + nl));
+        drop(owned);
+        s
+    }
+
+    /// The shared expert on the FFN's block inputs of layer `il`, queued behind the mixer and submitted; its rows go to
+    /// float `at` of `ahead`.
+    pub fn moe_shared_ahead(&self, d: &Dev, il: usize, up_sh: &Mat, down_sh: &Mat, nt: usize, at: usize, lim: f32, eps: f32) -> Option<HostSignal> {
+        let (ahead, p) = (self.ahead.as_ref()?, &d.parts[0]);
+        self.ffn_read(d, il, nt, eps)?;
+        let (owned, ts) = d.tensors(p, &[&[*up_sh, *down_sh][..]])?;
+        let y = p.y.addr();
+        Self::mv(d, &ts[0], Self::a(&self.fin), 2 * self.n, y, nt)?;
+        p.be.relu_sqr(y, nt * up_sh.rows, lim).ok()?;
+        Self::mv(d, &ts[1], y, up_sh.rows, y + 4 * (nt * up_sh.rows) as u64, nt)?;
+        let s = ahead.send(d, nt * up_sh.rows, at, nt * self.n);
+        drop(owned);
+        s
     }
 
     /// The mixer's block inputs, then the mixer into `upd`, then the stream writes.
@@ -152,11 +219,18 @@ impl NemoDev {
         Some(())
     }
 
+    /// The FFN's block inputs of layer `il` into their rows of `fin`, queued.
+    fn ffn_read(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
+        let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
+        for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), f.hc.read(), Self::a(&f.norm), Self::row(&self.fin, 2 * t, n), n, eps).ok()?; }
+        Some(())
+    }
+
     /// The FFN's block inputs and router inputs of layer `il`, read back in one trip.
     #[allow(clippy::type_complexity)]
     pub fn ffn_in(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
         let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
-        for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), f.hc.read(), Self::a(&f.norm), Self::row(&self.fin, 2 * t, n), n, eps).ok()?; }
+        self.ffn_read(d, il, nt, eps)?;
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
         let v = be(d).get::<f32>(&self.fin, 0, if f.route.is_some() { 2 * nt * n } else { (2 * nt - 1) * n }).ok()?;
         let rows: Vec<Vec<f32>> = v.chunks_exact(n).map(|c| c.to_vec()).collect();

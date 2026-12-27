@@ -40,6 +40,7 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
 enum Exps {
     F32,
     Iq2Xxs,
+    Mxfp4,
     /// The first MoE layer IQ2_XXS, the later ones F32: files mix types from layer to layer.
     Mixed,
 }
@@ -65,6 +66,21 @@ fn iq2xxs(vals: &[f32]) -> Vec<u8> {
         b[0..2].copy_from_slice(&d);
         for x in &mut b[2..] { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *x = s as u8; }
         b
+    }).collect()
+}
+
+/// MXFP4 bytes of `vals`: per 32-value block the E8M0 exponent `e`, then 16 bytes with the codes of values j (low half)
+/// and j + 16 (high half), signs in bit 3, of the E2M1 grid times 2^(e - 127).
+fn mxfp4(vals: &[f32]) -> Vec<u8> {
+    let grid = [0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    vals.chunks_exact(32).flat_map(|blk| {
+        let max = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let e = (max / 6.0).log2().ceil().max(-126.0) as i32 + 127;
+        let code = |v: f32| {
+            let a = v.abs() / 2f32.powi(e - 127);
+            (0..8).min_by(|&i, &j| (grid[i] - a).abs().total_cmp(&(grid[j] - a).abs())).unwrap() as u8 | (v < 0.0) as u8 * 8
+        };
+        std::iter::once(e as u8).chain((0..16).map(move |j| code(blk[j]) | code(blk[j + 16]) << 4)).collect::<Vec<u8>>()
     }).collect()
 }
 
@@ -189,6 +205,8 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
         for &d in dims { hdr.extend_from_slice(&d.to_le_bytes()); }
         let (ty, raw): (u32, Vec<u8>) = if (exps == Exps::Iq2Xxs || exps == Exps::Mixed && name.starts_with("blk.1.")) && name.contains("_exps") {
             (16, iq2xxs(vals))
+        } else if exps == Exps::Mxfp4 && name.contains("_exps") {
+            (39, mxfp4(vals))
         } else {
             (0, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
         };
@@ -556,6 +574,93 @@ fn mtp_head_follows_the_prompt_path_on_the_card() {
     assert!(far.iter().all(|&d| d <= 0.01) && drafts == want, "the card and the host differ");
     drop((m, h));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decode with the CPU experts running beside a layer's mixer against the same steps with the mixer first: every logit is the
+/// same bit for bit, with about a quarter of the experts in VRAM and slots changing hands, for single tokens with and without an
+/// MTP head and for a token and its draft, before and across the top-k. A MoE layer of a step reads the card twice less
+/// that way, which shows that the steps took it. Each order runs in a process of its own: the experts in VRAM, which decide
+/// the rounding, follow what ran before.
+#[test]
+fn cpu_experts_beside_the_mixer_keep_every_bit() {
+    const NAME: &str = "cpu_experts_beside_the_mixer_keep_every_bit";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !backend_open() { return; }
+    let Ok(order) = std::env::var("NEMO_TEST_ORDER") else {
+        // The expert cache of the tests before holds the card's free memory.
+        rusting_strata::deepseek::mat::dev_free();
+        let dir = std::env::temp_dir().join(format!("strata_nemochonk_order_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        build_impl(&dir.join("tiny.gguf"), 7, Exps::Mxfp4, 32, 6, LAT, 256, true);
+        let run = |order: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
+                .env("NEMO_TEST_ORDER", order).env("NEMO_TEST_BACKEND", backend_name()).env("NEMO_TEST_DIR", &dir).env_remove("STRATA_DS_PROF").output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{err}");
+            assert!(out.status.success(), "the run with the {order} first failed");
+            let bytes = std::fs::read(dir.join(order)).ok()?;
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            Some((words[0], words[1], words[2..].to_vec()))
+        };
+        if let Some((steps, trips, mixer)) = run("mixer") {
+            let (n, fewer, router) = run("router").unwrap();
+            eprintln!("{steps} steps: {trips} round trips with the mixer first, {fewer} with the router first");
+            assert_eq!(mixer.len(), router.len());
+            if let Some(i) = (0..mixer.len()).find(|&i| mixer[i] != router[i]) {
+                panic!("logit {} of row {}: {} with the mixer first, {} with the router first", i % VOCAB, i / VOCAB, f32::from_bits(mixer[i]), f32::from_bits(router[i]));
+            }
+            assert!(n == steps && trips - fewer == 2 * 3 * steps, "the CPU experts did not start before the mixer in every MoE layer");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let dir = std::path::PathBuf::from(std::env::var_os("NEMO_TEST_DIR").unwrap());
+    let g = Gguf::open(&dir.join("tiny.gguf")).unwrap();
+    let (mut plain, mut exps) = (0usize, 0usize);
+    for t in g.tensors.values() { if t.name.contains("_exps") { exps += g.bytes(t).len() } else if t.dims.len() == 2 && t.name != "token_embd.weight" { plain += g.bytes(t).len() } }
+    // SAFETY: this child runs only this test; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", backend_name());
+        std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 4) as f64 / 1e9));
+        std::env::set_var("STRATA_NEMO_MTP_MIN_P", "0");
+    }
+    let trips = || rusting_strata::deepseek::mat::TRIPS.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    let (mut rows, mut steps, mut read) = (vec![], 0u32, 0u32);
+    // The head first: its matrices fill the room that would hold every expert without them.
+    for head in [true, false] {
+        let mut m = NemoModel::new(&g).unwrap();
+        if head { m.attach_mtp(&g).unwrap(); }
+        if order == "mixer" && !m.mixer_first() { return eprintln!("SKIP {}: the mixer is always first", backend_name()); }
+        for (len, seed) in [(300, 5), (2030, 3)] {
+            m.reset();
+            rows.push(m.prefill(&toks(len, seed)).unwrap());
+            let before = trips();
+            for (i, &t) in toks(30, seed + 1).iter().enumerate() {
+                if head && i % 4 != 3 {
+                    m.draft(t).unwrap();
+                    let (a, b) = m.verify(t, (t + 7) % VOCAB as u32).unwrap();
+                    rows.extend([a, b]);
+                    match i % 4 {
+                        0 => m.accept(),
+                        1 => { rows.push(m.rollback(Some((t + 11) % VOCAB as u32)).unwrap()); steps += 1; }
+                        _ => { m.rollback(None).unwrap(); }
+                    }
+                } else { rows.push(m.step(t).unwrap()); }
+                steps += 1;
+            }
+            read += trips() - before;
+        }
+    }
+    let (_, slots, _) = rusting_strata::deepseek::mat::dev_info().unwrap();
+    // The up and the down matrix of each expert, of three layers and the head.
+    let all = 2 * 4 * 32;
+    eprintln!("{slots} of {all} expert matrices in VRAM");
+    assert!(slots > 0 && slots < all * 2 / 3, "{slots} of {all} expert matrices in VRAM");
+    assert!(rusting_strata::deepseek::mat::RELU2_T[2].load(std::sync::atomic::Ordering::Relaxed) > 0, "no expert ran on the card");
+    assert!(rows.iter().flatten().all(|x| x.is_finite()));
+    let words = [steps, read].into_iter().chain(rows.iter().flatten().map(|x| x.to_bits()));
+    std::fs::write(dir.join(&order), words.flat_map(u32::to_le_bytes).collect::<Vec<u8>>()).unwrap();
 }
 
 /// A card with room for a token and not for its draft beside it: `verify` fails and leaves the model and its head as before
