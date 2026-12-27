@@ -1,0 +1,84 @@
+# Compare RustingStrata with llama.cpp
+
+Use the same GGUF on the same machine. Start with a dense model that fits on one GPU, such as Qwen3-0.6B
+Q8_0. The first example compares raw text generation. The second checks the next token each engine picks
+when both see exactly the same token IDs.
+
+## Generate from the same prompt
+
+Run these Bash commands from the RustingStrata checkout. Set `M` to your file and `L` to the directory
+containing a CUDA build of llama.cpp. The commands below use the llama.cpp b9819 flags.
+
+```bash
+cargo build --release --locked
+M="$HOME/models/Qwen3-0.6B-Q8_0.gguf"
+L="$HOME/llama.cpp/build/bin"
+export LD_LIBRARY_PATH="$L:${LD_LIBRARY_PATH:-}"
+P='The capital of France is'
+
+git rev-parse HEAD
+"$L/llama-completion" --version
+sha256sum "$M"
+
+target/release/rustingstrata generate --model "$M" --prompt "$P" \
+  --gpu --backend cuda --ctx 4096 --chunk 512 --kv f16 --threads 6 \
+  --fixed-experts --llama-numerics --temp 0 --repeat-penalty 1 -n 32 \
+  >target/strata.txt 2>target/strata.log
+
+"$L/llama-completion" -m "$M" -p "$P" -ngl 99 -c 4096 -b 512 -ub 512 \
+  -ctk f16 -ctv f16 -t 6 --temp 0 --repeat-penalty 1 -n 32 \
+  --no-conversation --no-display-prompt --color off --verbose \
+  >target/llama.txt 2>target/llama.log
+
+grep -E 'cuda device|GPU memory|settings|prompt .* tok' target/strata.log
+grep -E 'offloaded|n_ctx +|temp =|eval time' target/llama.log
+diff -u target/strata.txt target/llama.txt
+```
+
+Check the logs before comparing the text or speed.
+
+- Confirm both used the intended GPU. Look for the number of layers actually offloaded in llama.cpp.
+  A CPU-only build can accept `-ngl 99` and still run on the CPU.
+- Both commands use raw text, a 4096-token context, f16 K and V, six host threads, greedy decoding and
+  a limit of 32 new tokens. Check the prompt counts. A chat template, a leading special token or a trailing
+  newline can change the input. The CLIs can also print different final newlines.
+- `--chunk 512` and `-b 512 -ub 512` set comparable prefill limits. Each engine chooses its own kernels.
+  `--fixed-experts` keeps MoE placement from adapting in RustingStrata. `--llama-numerics` brings some
+  calculations closer to llama.cpp. Neither guarantees identical output. One different token changes the
+  input to every following step.
+
+For timing, use a longer prompt, warm up each engine and repeat the runs separately with verbose logging
+off. Compare RustingStrata's prompt and generation rates with llama.cpp's prompt eval and eval rates
+separately. Check the denominators. A 32-token reply can show 31 eval runs because prefill predicts the
+first token. Include the logs, model hash, build versions, GPU, and any environment overrides when sharing
+results. For MoE models also report how many experts each engine kept on the GPU.
+
+## Check the same token IDs
+
+Keep the variables above. Start a single-slot server in the same shell and wait for it to be ready.
+This example needs enough memory for both engines at once. Stop the server before timing either engine.
+
+```bash
+"$L/llama-server" -m "$M" -ngl 99 -c 4096 -b 512 -ub 512 -ctk f16 -ctv f16 \
+  -t 6 -np 1 --host 127.0.0.1 --port 18271 >target/llama-server.log 2>&1 &
+server_pid=$!
+```
+
+```bash
+curl -fsS http://127.0.0.1:18271/health
+D=$(mktemp -d target/compare.XXXXXX)
+python3 -I tools/parity.py "$M" --port 18271 --limit 2 --n 8 \
+  --ref "$D/ref.json" --alt "$D/unused.json" --tag "${D#target/}" \
+  --extra="--gpu --backend cuda --ctx 4096 --chunk 512 --kv f16 --threads 6 --fixed-experts --llama-numerics"
+kill "$server_pid"
+wait "$server_pid"
+```
+
+[parity.py](../tools/parity.py) takes two prompts from [prompts.json](../tools/prompts.json), gets up to
+eight greedy tokens each from llama.cpp and passes the prompt and continuation IDs to RustingStrata
+`score`. At each position both engines see the same prefix, even after a disagreement. This tests different
+prompts from the single sentence above.
+
+The fresh directory prevents reuse of an old reference or an alternate batch result. Read `TOP1 AGREEMENT`
+and each prompt's `first_miss` (zero-based). The script exits with an error below 99% agreement.
+Increase `--limit` and `--n` for a longer check. Use a fresh directory whenever the model or reference build changes.

@@ -1,5 +1,7 @@
 # Benchmarks
 
+For commands you can run on your own model, see [Compare RustingStrata with llama.cpp](COMPARE.md).
+
 Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. Raw logs and
 older runs are in the [benchmark history](README.md#benchmark-history). See [how to compare engines](COMPARING.md) for a reproducible setup.
 
