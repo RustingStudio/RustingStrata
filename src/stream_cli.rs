@@ -317,6 +317,7 @@ fn write_dense_stream_calibration(
     let path = calibration_path(&s.model, backend, &s.device);
     std::fs::create_dir_all(path.parent().unwrap())?;
     let old: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let old = if super::calibration_fits(&old, gpu) { old } else { serde_json::Value::Null };
     let best = &result.best;
     let first = best.measurements.first().cloned().unwrap_or_default();
     let res = s.resolve_resident_layers(&best.knobs).unwrap_or(0);

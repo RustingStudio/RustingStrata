@@ -5894,7 +5894,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         }
     }
     let path = if s.dense_stream_active() {
-        stream_cli::save_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
+        stream_cli::save_calibration(s, &result, &workloads, &arch, &backend_name, gpu.first().context("streaming needs one GPU")?)?
     } else {
         write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
     };
