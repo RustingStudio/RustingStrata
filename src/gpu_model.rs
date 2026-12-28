@@ -1221,6 +1221,14 @@ enum KvResizeFault {
 
 impl Drop for GpuModel<'_> {
     fn drop(&mut self) {
+        // Stop and join all CPU expert workers before backend/buffer teardown and before `self.m` ends.
+        self.worker.take();
+        if let Some(h) = self.mtp.as_mut() {
+            h.worker.take();
+        }
+        if let Some((Some(h), _, _)) = self.drafts_off.as_mut() {
+            h.worker.take();
+        }
         if !self.kv_replacements.is_empty() && self.gpu.sync().is_err() {
             crate::say!("gpu model drop: could not drain pending KV copies");
             std::process::abort();
@@ -1248,6 +1256,13 @@ impl Drop for GpuModel<'_> {
             if let Some(cache) = self.cache.as_mut() {
                 cache.unpin_evicted_after_drain(&*self.gpu);
             }
+        }
+        // Release host registrations while `self.gpu` and the mapped model file (`self.m`) are still alive.
+        for s in self.pinned_host.drain(..) {
+            self.gpu.unpin_host(s);
+        }
+        if let Some(cache) = self.cache.as_mut() {
+            cache.unpin_mapped(&*self.gpu);
         }
     }
 }
@@ -1302,26 +1317,6 @@ fn optional_hc_inject<'a>(m: &Model<'a>, name: &str) -> anyhow::Result<Option<cr
         Ok(t) => Ok(Some(t)),
         Err(e) if e.to_string() == format!("missing tensor {name}") => Ok(None),
         Err(e) => Err(e),
-    }
-}
-
-impl Drop for GpuModel<'_> {
-    fn drop(&mut self) {
-        // Stop and join all CPU expert workers before backend/buffer teardown and before `self.m` ends.
-        self.worker.take();
-        if let Some(h) = self.mtp.as_mut() {
-            h.worker.take();
-        }
-        if let Some((Some(h), _, _)) = self.drafts_off.as_mut() {
-            h.worker.take();
-        }
-        // Release host registrations while `self.gpu` and the mapped model file (`self.m`) are still alive.
-        for s in self.pinned_host.drain(..) {
-            self.gpu.unpin_host(s);
-        }
-        if let Some(cache) = self.cache.as_mut() {
-            cache.unpin_mapped(&*self.gpu);
-        }
     }
 }
 

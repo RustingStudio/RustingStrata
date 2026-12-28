@@ -134,7 +134,18 @@ pub(crate) fn make_qwen3moe_sized(path: &Path, layers: usize, n_expert: usize) {
         add_t(&format!("blk.{l}.ffn_gate_exps.weight"), &[n, n, n_expert as u64], 0.01);
         add_t(&format!("blk.{l}.ffn_up_exps.weight"), &[n, n, n_expert as u64], 0.01);
         // A dense tensor of at least two OS pages splits their mapped pages into separate ranges, as a real file's do.
-        let sep_rows = ((2 * crate::gguf::sys_page_size()).div_ceil(4 * N) as u64).max(n * 2);
+        let page = {
+            #[cfg(unix)]
+            {
+                const SC_PAGESIZE: std::ffi::c_int = if cfg!(target_os = "macos") { 29 } else { 30 };
+                unsafe extern "C" { fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long; }
+                let p = unsafe { sysconf(SC_PAGESIZE) };
+                if p > 0 && (p as usize).is_power_of_two() { p as usize } else { 4096 }
+            }
+            #[cfg(not(unix))]
+            { 4096usize }
+        };
+        let sep_rows = ((2 * page).div_ceil(4 * N) as u64).max(n * 2);
         add_t(&format!("blk.{l}.ffn_norm_dense.weight"), &[n, sep_rows], 0.01);
         add_t(&format!("blk.{l}.ffn_down_exps.weight"), &[n, n, n_expert as u64], 0.01);
     }

@@ -133,7 +133,7 @@ pub struct Remote {
 
 /// Only the last device uploads the head. Deduct it before dividing dense layers by free memory.
 pub fn dense_shares(m: &Model<'_>, free: &mut [f64]) -> anyhow::Result<()> {
-    let head = super::part_weight_bytes(m, 0..0, true);
+    let head = super::part_weight_bytes(m, 0..0, true, true, super::TMAX);
     let last = free.last_mut().context("no local device")?;
     ensure!(*last > head as f64, "last GPU needs {} MiB for the output head alone", head >> 20);
     *last -= head as f64;

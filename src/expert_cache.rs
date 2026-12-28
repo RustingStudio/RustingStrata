@@ -70,8 +70,8 @@ pub trait ExpertSource {
     /// Expert `e` of layer `il`: its gate, up and down matrices.
     fn expert(&self, il: usize, e: usize) -> anyhow::Result<[Tensor<'_>; 3]>;
     fn profile_path(&self) -> PathBuf;
-    /// `STRATA_MAP_EXPERTS` (see `map_experts`): the device address of each layer's three tensors, or None for pools.
-    fn map(&self, _gpu: &dyn Backend, _layers: &[Option<(usize, [Mat; 3])>]) -> anyhow::Result<Option<Vec<[u64; 3]>>> { Ok(None) }
+    /// `STRATA_MAP_EXPERTS` (see `map_experts`): the device address of each layer's three tensors and pinned host ranges, or None for pools.
+    fn map(&self, _gpu: &dyn Backend, _layers: &[Option<(usize, [Mat; 3])>]) -> anyhow::Result<Option<(Vec<[u64; 3]>, Vec<(usize, usize)>)>> { Ok(None) }
 }
 
 impl ExpertSource for Model<'_> {
@@ -84,7 +84,7 @@ impl ExpertSource for Model<'_> {
         Ok([self.w.layer(il, MATS[0])?.expert(e, n), self.w.layer(il, MATS[1])?.expert(e, n), self.w.layer(il, MATS[2])?.expert(e, n)])
     }
     fn profile_path(&self) -> PathBuf { profile_path(self) }
-    fn map(&self, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>]) -> anyhow::Result<Option<Vec<[u64; 3]>>> {
+    fn map(&self, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>]) -> anyhow::Result<Option<(Vec<[u64; 3]>, Vec<(usize, usize)>)>> {
         if map_wanted(self) { map_experts(self, gpu, layers, crate::weights::fits_ram()) } else { Ok(None) }
     }
 }
@@ -493,8 +493,10 @@ impl ExpertCache {
         let steady = (m.n_used() * 8) as f32 / (1.0 - KEEP);
         let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
 
-        let host = m.map(gpu, &layers)?;
-        let mut mapped_guard = MappedRangesGuard { gpu, ranges: Vec::new() };
+        let (host, mut mapped_guard) = match m.map(gpu, &layers)? {
+            Some((h, r)) => (Some(h), MappedRangesGuard { gpu, ranges: r }),
+            None => (None, MappedRangesGuard { gpu, ranges: Vec::new() }),
+        };
         let mapped = host.is_some();
         if mapped { pool_specs.clear(); }
         let addressing = if requested_addr == ExpertAddressing::Indirect {
@@ -1297,7 +1299,9 @@ impl ExpertCache {
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
             smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
-            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
+            let mut cold: Vec<usize> = (0..self.pools[p].owner.len())
+                .filter(|&s| !self.pools[p].is_indirect() || self.pools[p].slot_locs.get(s).is_some_and(Option::is_some))
+                .collect();
             let cnt = |s: usize, me: &Self| match me.pools[p].owner[s] {
                 Some((il, e)) => me.counts[il * n + e],
                 None => f32::NEG_INFINITY,
