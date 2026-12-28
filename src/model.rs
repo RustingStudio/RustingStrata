@@ -8,6 +8,7 @@ use crate::cpu_moe::{self, Q8K};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod delta_avx2;
+use crate::mellum::cpu as mellum;
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
 use anyhow::Context;
@@ -39,6 +40,8 @@ pub struct Model<'a> {
     ple: Option<Ple>,
     /// Precomputed F64 NeoX RoPE frequency profile for 1-D (non-M-RoPE) models.
     rope_default: Option<ops::RopeFreq>,
+    /// Mellum-specific local SWA NeoX + global YaRN RoPE profiles.
+    mellum_rope: Option<mellum::MellumRope>,
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
@@ -52,7 +55,7 @@ pub struct Model<'a> {
 struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
 
 #[inline]
-fn rope_cs_slice<'a>(
+pub(crate) fn rope_cs_slice<'a>(
     profile: Option<&ops::RopeFreq>,
     pos: usize,
     stack: &'a mut [(f32, f32); 128],
@@ -244,9 +247,35 @@ impl<'a> Model<'a> {
         let _ = (x, il, hc);
     }
 
+    pub(crate) fn kquant_policy(&self) -> cpu_moe::KQuantAccumPolicy {
+        mellum::kquant_policy(&self.cfg)
+    }
+
+    fn reduction_policy(&self) -> ops::reductions::ReductionPolicy {
+        mellum::reduction_policy(&self.cfg)
+    }
+
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         let block = cpu_moe::affine_block_elems(t.ty).unwrap_or(256);
-        if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
+        if self.fast_matvec && t.cols % block == 0 {
+            cpu_moe::int_dot_with_policy(t.ty, self.kquant_policy())
+        } else {
+            None
+        }
+    }
+
+    fn projection(&self, t: &Tensor) -> cpu_moe::Projection {
+        use cpu_moe::Projection;
+        if self.cfg.arch == mellum::ARCH {
+            return cpu_moe::projection(self, t, false, false);
+        }
+        if !self.fast_matvec {
+            return Projection::Float;
+        }
+        if cpu_moe::q8o::q8o_opt_in() && t.ty != crate::quant::GgmlType::IQ4NL && cpu_moe::q8o::ggml_uses_q8o(t) {
+            return Projection::Q8O;
+        }
+        self.integer_kernel(t).map_or(Projection::Float, Projection::Q8K)
     }
 
     fn mv(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
@@ -256,15 +285,16 @@ impl<'a> Model<'a> {
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &cpu_moe::q8o::MvCache) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
-        if self.fast_matvec && cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
-            activation.matvec_q8o(t, x, &mut y);
-        } else if let Some(dot) = self.integer_kernel(t) {
-            activation.debug_check_input(x);
-            cpu_moe::matvec_q8k(t, activation.q8k.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
-        } else if self.fast_matvec {
-            t.matmul(x, 1, &mut y);
-        } else {
-            t.matvec(x, &mut y);
+        use cpu_moe::Projection;
+        match self.projection(t) {
+            Projection::Q8O => activation.matvec_q8o(t, x, &mut y),
+            Projection::Q8A => y = cpu_moe::q8o::matmul_q8a(t, &[x]).remove(0),
+            Projection::Q8K(dot) | Projection::PartialQ8K(dot) => {
+                activation.debug_check_input(x);
+                cpu_moe::matvec_q8k(t, activation.q8k.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
+            }
+            Projection::Float if self.fast_matvec => t.matmul(x, 1, &mut y),
+            Projection::Float => t.matvec(x, &mut y),
         }
         self.lora_add(t, x, &mut y);
         y
@@ -272,19 +302,29 @@ impl<'a> Model<'a> {
 
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &cpu_moe::q8o::MmCache) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || xs.len() <= 1 {
+        use cpu_moe::Projection;
+        let layout = self.projection(t);
+        if xs.len() <= 1 || (!self.fast_matvec && matches!(layout, Projection::Float)) {
             return xs.iter().map(|x| self.mv(t, x)).collect();
         }
-        let mut ys = if cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
+        let mut ys = if matches!(layout, Projection::Q8O) {
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
             xq.matmul_q8o_packed(t, &refs)
-        } else if let Some(dot) = self.integer_kernel(t) {
+        } else if matches!(layout, Projection::Q8A) {
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            cpu_moe::q8o::matmul_q8a(t, &refs)
+        } else if let Projection::Q8K(dot) | Projection::PartialQ8K(dot) = layout {
             #[cfg(debug_assertions)]
             {
                 let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
                 xq.debug_check_inputs(&refs);
             }
-            cpu_moe::matmul_q8k(t, xq.q8k.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
+            let inputs = xq.q8k.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect());
+            if matches!(layout, Projection::PartialQ8K(_)) {
+                cpu_moe::partial_q8k::matmul_q8k_partial(t, inputs, dot)
+            } else {
+                cpu_moe::matmul_q8k(t, inputs, dot)
+            }
         } else {
             // Any format with a row decoder can batch here. Decode each row only once.
             let input: Vec<f32> = xs.iter().flatten().copied().collect();
@@ -333,7 +373,8 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let norm = |w: &str, xs: &[Vec<f32>]| {
             let w = self.f(il, w);
-            xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::rms_norm(x, &w, c.eps, &mut h); h }).collect::<Vec<_>>()
+            let prec = self.reduction_policy().rms_norm;
+            xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::reductions::rms_norm_with(x, &w, c.eps, &mut h, prec); h }).collect::<Vec<_>>()
         };
         let hs = norm("attn_norm.weight", xs);
         let mix = self.mixer_batch(il, &hs, ls, pos, rope);
@@ -407,11 +448,18 @@ impl<'a> Model<'a> {
     /// `moe` of each of `hs`. The tokens are grouped by expert, so an expert's rows are read once for every token of
     /// the chunk that routes to it; each token's sum keeps its route's order, so the bits are those of `moe`.
     fn moe_batch(&self, il: usize, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
+        if (!self.fast_matvec && self.cfg.arch != mellum::ARCH) || hs.len() <= 1 {
+            return hs.iter().map(|h| self.moe(il, h)).collect();
+        }
         let c = &self.cfg;
         let q = cpu_moe::q8o::MmCache::new();
-        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
-            .map(|p| self.route_layer_logits(il, p)).collect();
+        let gate = self.t(il, "ffn_gate_inp.weight");
+        let logits = if c.arch == mellum::ARCH {
+            hs.par_iter().map(|h| self.router_projection(&gate, h)).collect()
+        } else {
+            self.mm(&gate, hs, &q)
+        };
+        let routes: Vec<_> = logits.into_iter().map(|p| self.route_layer_logits(il, p)).collect();
         let n = c.n_expert;
         let mut by_expert = vec![Vec::new(); n];
         // Record each token's row in its experts' batches, in the order used by the scalar reduction.
@@ -715,7 +763,8 @@ impl<'a> Model<'a> {
             }
             None
         };
-        let rope_default = (cfg.mrope_sections.is_none() && cfg.n_rot > 0)
+        let mellum_rope = mellum::MellumRope::from_config(&cfg);
+        let rope_default = (mellum_rope.is_none() && cfg.mrope_sections.is_none() && cfg.n_rot > 0)
             .then(|| ops::RopeFreq::neox(cfg.n_rot, cfg.rope_base));
         let mut m = Model {
             cfg,
@@ -724,6 +773,7 @@ impl<'a> Model<'a> {
             draft_model,
             ple,
             rope_default,
+            mellum_rope,
             fast_matvec,
             lora_rt: HashMap::new(),
             #[cfg(feature = "cvec")]
@@ -1215,14 +1265,15 @@ impl<'a> Model<'a> {
     /// One decoder block (mixer and FFN, each with residual) on x at position `pos`.
     fn block(&self, il: usize, x: &mut [f32], ls: &mut LayerState, pos: usize, rope_pos: [i32; 4]) {
         let c = &self.cfg;
+        let norm_prec = self.reduction_policy().rms_norm;
         let mut h = vec![0f32; c.n_embd];
-        ops::rms_norm(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
+        ops::reductions::rms_norm_with(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h, norm_prec);
         let mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
         };
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
-        ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
+        ops::reductions::rms_norm_with(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h, norm_prec);
         let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
         for (a, b) in x.iter_mut().zip(&ffn) { *a += b; }
     }
@@ -1230,7 +1281,7 @@ impl<'a> Model<'a> {
     /// Logits of the output head on rms_norm(x) with weights `norm`.
     fn head(&self, x: &[f32], norm: &[f32]) -> Vec<f32> {
         let mut h = vec![0f32; self.cfg.n_embd];
-        ops::rms_norm(x, norm, self.cfg.eps, &mut h);
+        ops::reductions::rms_norm_with(x, norm, self.cfg.eps, &mut h, self.reduction_policy().rms_norm);
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
         // A dense rotated file's head is rotated, for the trunk and the MTP draft alike.
         let h = match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(&h), None => h };
@@ -1510,9 +1561,17 @@ impl<'a> Model<'a> {
         }).collect()
     }
 
+    /// Precomputed F64 RoPE frequency profile for layer `il` (Mellum local SWA NeoX / global YaRN, or default NeoX).
+    fn rope_profile(&self, il: usize) -> Option<&ops::RopeFreq> {
+        if let Some(m) = &self.mellum_rope {
+            return Some(m.select(self.cfg.swa[il]));
+        }
+        self.rope_default.as_ref()
+    }
+
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
-    fn rope(&self, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
-        if let Some(profile) = &self.rope_default {
+    fn rope(&self, il: usize, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
+        if let Some(profile) = self.rope_profile(il) {
             return profile.apply(x, kv_pos);
         }
         match self.cfg.mrope_sections {
@@ -1526,7 +1585,7 @@ impl<'a> Model<'a> {
             let start = pos + 1 - QSA_POOL;
             let mean = block.to_vec();
             ops::rms_norm(&mean, &self.f(il, "indexer.k_norm.weight"), self.cfg.eps, block);
-            self.rope(block, start, [start as i32; 4]);
+            self.rope(il, block, start, [start as i32; 4]);
         });
     }
 
@@ -1565,14 +1624,14 @@ impl<'a> Model<'a> {
         let qn = self.f(il, "indexer.q_norm.weight");
         let mut cs_stack = [(0.0f32, 0.0f32); 128];
         let mut cs_heap = Vec::new();
-        let q_rope_cs = rope_cs_slice(self.rope_default.as_ref(), pos, &mut cs_stack, &mut cs_heap);
+        let q_rope_cs = rope_cs_slice(self.rope_profile(il), pos, &mut cs_stack, &mut cs_heap);
         let mut q = vec![0f32; nh * d];
         for i in 0..nh {
             ops::rms_norm(&qr[i * d..(i + 1) * d], &qn, c.eps, &mut q[i * d..(i + 1) * d]);
             if let Some(cs) = q_rope_cs {
                 ops::apply_rope_neox_cs(&mut q[i * d..(i + 1) * d], cs);
             } else {
-                self.rope(&mut q[i * d..(i + 1) * d], pos, rope_pos);
+                self.rope(il, &mut q[i * d..(i + 1) * d], pos, rope_pos);
             }
         }
         let mut score = vec![0f32; nb];
@@ -1626,25 +1685,26 @@ impl<'a> Model<'a> {
         let mut cs_stack = [(0.0f32, 0.0f32); 128];
         let mut cs_heap = Vec::new();
         let rope_cs = if use_rope {
-            rope_cs_slice(self.rope_default.as_ref(), pos, &mut cs_stack, &mut cs_heap)
+            rope_cs_slice(self.rope_profile(il), pos, &mut cs_stack, &mut cs_heap)
         } else {
             None
         };
+        let red = self.reduction_policy();
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
-            if let Some((qn, _)) = &norms { ops::rms_norm(&qg[i * qs..i * qs + hd], qn, c.eps, qh); }
+            if let Some((qn, _)) = &norms { ops::reductions::rms_norm_with(&qg[i * qs..i * qs + hd], qn, c.eps, qh, red.rms_norm); }
             else { qh.copy_from_slice(&qg[i * qs..i * qs + hd]); }
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(qh, cs); }
-            else if use_rope { self.rope(qh, pos, rope_pos); }
+            else if use_rope { self.rope(il, qh, pos, rope_pos); }
         }
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
-            if let Some((_, kn)) = &norms { ops::rms_norm(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh); }
+            if let Some((_, kn)) = &norms { ops::reductions::rms_norm_with(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh, red.rms_norm); }
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(kh, cs); }
-            else if use_rope { self.rope(kh, pos, rope_pos); }
+            else if use_rope { self.rope(il, kh, pos, rope_pos); }
         }
         kc.push_f32(&k);
         vc.push_f32(v);
@@ -1653,10 +1713,10 @@ impl<'a> Model<'a> {
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
         if flash_attention::try_attention(
-            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks,
-            ops::reductions::ReductionPolicy::FP32,
+            mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled(),
+            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks, red,
         ) {
-            // Handled by opt-in blocked CPU Flash Attention (`STRATA_CPU_FLASH_ATTN=1`).
+            // Handled by blocked CPU Flash Attention (Mellum default or STRATA_CPU_FLASH_ATTN=1).
         } else if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
             && let (KvBuf::F32(keys), KvBuf::F32(values)) = (&*kc, &*vc) {
             out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
@@ -1672,7 +1732,7 @@ impl<'a> Model<'a> {
                 for (&t, score) in cells.iter().zip(sc.iter_mut()) {
                     *score = kc.dot_slice((t * nkv + g) * hd, qh) * scale;
                 }
-                ops::softmax_sink(&mut sc, sinks.get(i).copied());
+                ops::reductions::softmax_sink_with(&mut sc, sinks.get(i).copied(), red.attn_softmax);
                 let oh = &mut out[i * hd..(i + 1) * hd];
                 for (&t, p) in cells.iter().zip(&sc) {
                     vc.axpy_slice((t * nkv + g) * hd, *p, oh);
@@ -1726,16 +1786,29 @@ impl<'a> Model<'a> {
 
     /// Router scores, top-k and normalized weights: (expert, weight) pairs.
     pub fn route(&self, il: usize, h: &[f32]) -> Vec<(usize, f32)> {
-        self.route_layer_logits(il, self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
+        self.route_layer_logits(il, self.router_projection(&self.t(il, "ffn_gate_inp.weight"), h))
+    }
+
+    fn router_projection(&self, gate: &Tensor, h: &[f32]) -> Vec<f32> {
+        if self.cfg.arch == mellum::ARCH && gate.ty == crate::quant::GgmlType::F32 {
+            let mut logits = mellum::router_projection(gate, h);
+            self.lora_add(gate, h, &mut logits);
+            logits
+        } else {
+            self.mv(gate, h)
+        }
     }
 
     /// `route` from the router's output `p`.
     fn route_logits(&self, mut p: Vec<f32>) -> Vec<(usize, f32)> {
         let c = &self.cfg;
+        if c.arch == mellum::ARCH {
+            return mellum::route_logits(p, c.n_expert_used, c.expert_weights_scale);
+        }
         if c.router_sigmoid {
             for v in &mut p { *v = ops::sigmoid(*v); }
         } else {
-            ops::softmax(&mut p);
+            ops::reductions::softmax_with(&mut p, self.reduction_policy().router_softmax);
         }
         select_experts(&p, None, c.n_expert_used, c.expert_weights_scale)
     }
@@ -1751,11 +1824,19 @@ impl<'a> Model<'a> {
 
     /// Router, top-k and the weighted sum of routed experts (no shared expert).
     pub fn routed_experts(&self, il: usize, h: &[f32]) -> Vec<f32> {
-        let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
+        self.project_routed_experts(il, h, &self.route(il, h))
+    }
+
+    pub(crate) fn project_expert(&self, il: usize, e: usize, h: &[f32]) -> Vec<f32> {
         let n = self.cfg.n_expert;
+        let t = |name| self.t(il, name).expert(e, n);
+        self.ffn(il, &t("ffn_gate_exps.weight"), &t("ffn_up_exps.weight"), &t("ffn_down_exps.weight"),
+            "ffn_down_exps.weight", Some(e), h)
+    }
+
+    pub(crate) fn project_routed_experts(&self, il: usize, h: &[f32], route: &[(usize, f32)]) -> Vec<f32> {
         let mut y = vec![0f32; self.cfg.n_embd];
-        let route = self.route(il, h);
-        let expert = |&(e, _): &(usize, f32)| self.ffn(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), h);
+        let expert = |&(e, _): &(usize, f32)| self.project_expert(il, e, h);
         // One expert's matvecs are too small to keep every core busy (512 rows on Qwen4), so the experts run side by
         // side. Each output is the same either way and the sum keeps the route's order: same bits.
         let outs: Vec<Vec<f32>> = route.par_iter().map(expert).collect();

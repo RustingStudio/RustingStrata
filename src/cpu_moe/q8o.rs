@@ -147,6 +147,7 @@ pub(crate) fn dot_q8o(ty: GgmlType, row: &[u8], x: &[Q8O]) -> f32 {
             GgmlType::Q4_0 => avx2::dot_q8o::<18>(row, x),
             GgmlType::Q5_0 => avx2::dot_q8o::<22>(row, x),
             GgmlType::Q8_0 => avx2::dot_q8o::<34>(row, x),
+            GgmlType::IQ4NL => avx2::dot_iq4nl(row, x),
             _ => unreachable!("unexpected weight type for Q8_0 activations"),
         };
     }
@@ -163,6 +164,7 @@ pub(crate) fn dot_q8o_scalar(ty: GgmlType, row: &[u8], x: &[Q8O]) -> f32 {
             GgmlType::Q4_0 => crate::quant::unpack_q4_0(block, &mut put),
             GgmlType::Q5_0 => crate::quant::unpack_q5_0(block, &mut put),
             GgmlType::Q8_0 => crate::quant::unpack_q8_0(block, &mut put),
+            GgmlType::IQ4NL => crate::quant::unpack_iq4nl(block, &mut put),
             _ => unreachable!("unexpected weight type for Q8_0 activations"),
         }
         let dot = signed_codes_dot(&codes, &activation.qs);
@@ -222,7 +224,7 @@ pub(crate) fn row_group_q8o_with_mode<'a>(
 
 /// True when `t` can use Q8_0 activation kernels based purely on format and width.
 pub(crate) fn ggml_uses_q8o(t: &Tensor) -> bool {
-    matches!(t.ty, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0) && t.cols % 32 == 0
+    matches!(t.ty, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::IQ4NL) && t.cols % 32 == 0
 }
 
 /// `y = t · x` for a single vector using Q8_0 activation quantization.
@@ -240,7 +242,7 @@ fn matvec_q8o_cached(t: &Tensor, xq: &[Q8O], y: &mut [f32]) {
     y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
         let mut k = 0;
         #[cfg(target_feature = "avx2")]
-        if *Q8O_SIMD {
+        if *Q8O_SIMD && t.ty != GgmlType::IQ4NL {
             while k + 4 <= ys.len() {
                 let r = c * 32 + k;
                 let rows = &t.data[r * rb..(r + 4) * rb];
@@ -260,6 +262,49 @@ fn matvec_q8o_cached(t: &Tensor, xq: &[Q8O], y: &mut [f32]) {
             k += 1;
         }
     });
+}
+
+/// The Q8_1 contract used by CPU Q4_1 and Q5_1 has the same codes as Q8_0
+/// and a separate half-precision scaled sum computed before rounding the scale.
+pub(crate) fn matmul_q8a(t: &Tensor, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
+    let packed: Vec<Vec<_>> = inputs.iter().map(|input| input.chunks_exact(32).map(|v| {
+        let q = quantize_q8o_block(v);
+        let max = v.iter().map(|x| x.abs()).fold(0.0, f32::max);
+        let sum: i32 = q.qs.iter().map(|&x| i32::from(x)).sum();
+        (q, f16::from_f32((max / 127.0) * sum as f32).to_f32())
+    }).collect()).collect();
+
+    let mut out = vec![vec![0.0; t.rows]; packed.len()];
+    let rb = t.row_bytes();
+    out.par_iter_mut().zip(&packed).for_each(|(out, x)| {
+        out.par_iter_mut().zip(t.data.par_chunks_exact(rb)).for_each(|(y, row)| {
+            let mut acc = [0.0; 8];
+            let mut offset = 0.0;
+            for (block, (q, sum)) in row.chunks_exact(t.ty.block_bytes()).zip(x) {
+                let mut dot = [0; 8];
+                let mut d = 0.0;
+                let mut m = 0.0;
+                let emit = |i: usize, w: i16, scale, min| {
+                    dot[i / 4] += i32::from(w) * i32::from(q.qs[i]);
+                    d = scale;
+                    m = min;
+                };
+                match t.ty {
+                    GgmlType::Q4_1 => crate::quant::unpack_q4_1(block, emit),
+                    GgmlType::Q5_1 => crate::quant::unpack_q5_1(block, emit),
+                    _ => unreachable!("Q8_1 CPU projection requires Q4_1 or Q5_1"),
+                }
+                let scale = d * q.d.to_f32();
+                for (a, dot) in acc.iter_mut().zip(dot) {
+                    *a = scale.mul_add(dot as f32, *a);
+                }
+                offset += m * sum;
+            }
+            let a: [f32; 4] = std::array::from_fn(|i| acc[i] + acc[i + 4]);
+            *y = (((a[0] + a[2]) + (a[1] + a[3])) + offset) * t.scale;
+        });
+    });
+    out
 }
 
 /// Single-token activation quantization cache for one immutable input scope (`Q8_K` and/or `Q8_0`).
@@ -473,6 +518,28 @@ mod avx2 {
     /// GGML's AVX2 order: eight four-product sums per block, accumulated with FMA before reduction.
     pub(super) fn dot_q8o<const BYTES: usize>(row: &[u8], x: &[Q8O]) -> f32 {
         dotn_q8o::<BYTES, 1>(row, [x])[0]
+    }
+
+    /// IQ4_NL pairs even and odd blocks into independent FMA accumulators.
+    pub(super) fn dot_iq4nl(row: &[u8], x: &[Q8O]) -> f32 {
+        unsafe {
+            let table = _mm_loadu_si128(crate::quant::tables::KVALUES_IQ4NL.as_ptr().cast());
+            let table = _mm256_broadcastsi128_si256(table);
+            let mut acc = [_mm256_setzero_ps(); 2];
+            let paired = x.len() / 2 * 2;
+            for (i, (block, y)) in row.chunks_exact(18).zip(x).take(paired).enumerate() {
+                let w = _mm256_shuffle_epi8(table, unpack_nibbles(&block[2..]));
+                let q = _mm256_loadu_si256(y.qs.as_ptr().cast());
+                let dot = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(q, w)),
+                    _mm256_set1_epi16(1),
+                );
+                let d = _mm256_set1_ps(d16(block) * y.d.to_f32());
+                acc[i % 2] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(dot), acc[i % 2]);
+            }
+            hsum(_mm256_add_ps(acc[0], acc[1]))
+                + super::dot_q8o_scalar(crate::quant::GgmlType::IQ4NL, &row[paired * 18..], &x[paired..])
+        }
     }
 
     /// Four weight rows against one activation: loads each activation block once across 4 rows.

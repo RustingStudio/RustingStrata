@@ -49,7 +49,7 @@ impl<'a> Tensor<'a> {
         self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
     }
 
-    fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
+    pub(crate) fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
         assert_eq!((x.len(), y.len()), (self.cols, self.rows));
         if let Some(w) = self.as_f32() {
             return y.par_chunks_mut(16).enumerate().for_each(|(ci, ys)| {
