@@ -933,9 +933,7 @@ impl Engine {
         let path = calibration_path(model, backend, &self.device);
         let v = read_calibration(model, &path, backend, false);
         if v.is_null() { return; }
-        if let Some(gpu) = self.device.first().and_then(|&d| backend::open(self.backend.as_deref(), d).ok()).map(|b| b.device().to_string()) {
-            if !calibration_fits(&v, &gpu) { return; }
-        }
+        if self.gpu && !calibration_devices_fit(&v, &self.device, &device_names(backend, &self.device)) { return; }
         apply_calibrated_avx_vnni(&v);
     }
 
@@ -1054,8 +1052,13 @@ impl Engine {
         let Ok(b) = backend::open(self.backend.as_deref(), d) else { return };
         let path = calibration_path(model, b.name(), &self.device);
         let v = read_calibration(model, &path, b.name(), true);
-        let gpu = b.device();
-        if !calibration_fits(&v, &gpu) { return; }
+        if v.is_null() { return; }
+        let mut names = vec![b.device()];
+        names.extend(device_names(b.name(), &self.device[1..]));
+        if !calibration_devices_fit(&v, &self.device, &names) {
+            say!("warning: {} was measured on a different GPU setup, ignoring it", path.display());
+            return;
+        }
         if v["bytes"].as_u64().is_some_and(|n| std::fs::metadata(model).is_ok_and(|m| m.len() != n)) { return; }
         // GLM reads its own variable, Gemma 4 its own, the others read STRATA_DS_CHUNK. Explicit values win.
         if let Some(n) = v["chunk"].as_u64() {
@@ -1187,8 +1190,9 @@ impl Engine {
         let default_kv = if bk.is_some() { "f16" } else { "f32" };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
         let mut v = read_calibration(model, &path, bk.as_ref().map_or("cuda", |b| b[0].name()), true);
-        if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
-            say!("warning: {} was measured on {}, not on {gpu}: ignored", path.display(), v["gpu"]);
+        if !v.is_null() && let Some(cards) = &bk
+            && !calibration_devices_fit(&v, &self.device, &cards.iter().map(|b| b.device()).collect::<Vec<_>>()) {
+            say!("warning: {} does not match the current GPU order, ignoring it", path.display());
             v = serde_json::Value::Null;
         }
         if !v.is_null() { say!("calibration: {}", path.display()); }
@@ -5578,10 +5582,27 @@ fn calib_backend_name(s: &CalibSettings, measured: &RefCell<String>) -> String {
     if real.is_empty() { s.backend.clone().unwrap_or_else(|| "cuda".into()) } else { real }
 }
 
-/// The physical device the search measured on, for the v1 `gpu` compatibility check.
-fn calib_gpu_name(s: &CalibSettings, backend_name: &str) -> String {
-    s.device.first().and_then(|&d| backend::open(Some(backend_name), d).ok())
-        .map(|b| b.device().to_string()).unwrap_or_default()
+fn device_names(backend: &str, devices: &[usize]) -> Vec<String> {
+    devices.iter().map(|&d| backend::open(Some(backend), d).map(|b| b.device()).unwrap_or_default()).collect()
+}
+
+// Older split profiles already carry the full order. A first GPU alone cannot identify a multi-card run.
+fn calibration_devices_fit(v: &serde_json::Value, devices: &[usize], names: &[String]) -> bool {
+    if names.len() != devices.len() { return false; }
+    if devices.len() <= 1 {
+        return v["devices"].as_array().is_none_or(|ds| ds.len() <= 1)
+            && calibration_fits(v, names.first().map_or("", String::as_str));
+    }
+    let id = if v["gpus"].is_array() { v } else { &v["split"] };
+    names.iter().all(|n| !n.is_empty()) && id["devices"] == json!(devices) && id["gpus"] == json!(names)
+}
+
+fn record_devices(v: &mut serde_json::Value, devices: &[usize], names: &[String]) {
+    v["gpu"] = json!(names.first().map_or("", String::as_str));
+    if devices.len() > 1 {
+        v["devices"] = json!(devices);
+        v["gpus"] = json!(names);
+    }
 }
 
 fn write_report(s: &CalibSettings, result: &calibrate::SearchResult) -> anyhow::Result<()> {
@@ -5604,17 +5625,17 @@ fn drop_split(v: &mut serde_json::Value) {
 /// `calibrate spec` has somewhere to put its result. Only identity and measured rates are recorded; a stale chunk
 /// left by an older file of this name must not survive.
 fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workloads: &[Workload], arch: &str,
-                              backend: &str, gpu: &str) -> anyhow::Result<PathBuf> {
+                              backend: &str, gpu: &[String]) -> anyhow::Result<PathBuf> {
     let path = calibration_path(&s.model, backend, &s.device);
     std::fs::create_dir_all(path.parent().unwrap())?;
     let mut v: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if !calibration_devices_fit(&v, &s.device, gpu) { v = serde_json::Value::Null; }
     drop_split(&mut v);
     let first = baseline.iter().find(|m| m.valid()).cloned().unwrap_or_default();
     v["schema"] = json!(2);
     v["backend"] = json!(backend);
     v["arch"] = json!(arch);
-    v["gpu"] = json!(gpu);
-    if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
+    record_devices(&mut v, &s.device, gpu);
     v["bytes"] = json!(std::fs::metadata(&s.model)?.len());
     v["measured"] = json!({
         "prefill_tok_s": round1(first.prefill_tok_s),
@@ -5626,10 +5647,11 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
     Ok(path)
 }
 
-fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, workloads: &[Workload], arch: &str, backend: &str, gpu: &str) -> anyhow::Result<PathBuf> {
+fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, workloads: &[Workload], arch: &str, backend: &str, gpu: &[String]) -> anyhow::Result<PathBuf> {
     let path = calibration_path(&s.model, backend, &s.device);
     std::fs::create_dir_all(path.parent().unwrap())?;
     let mut v: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if !calibration_devices_fit(&v, &s.device, gpu) { v = serde_json::Value::Null; }
     drop_split(&mut v);
     let best = &result.best;
     let first = best.measurements.first().cloned().unwrap_or_default();
@@ -5642,8 +5664,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
     set_calibrated_avx_vnni(&mut v, &best.knobs);
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
-    v["gpu"] = json!(gpu);
-    if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
+    record_devices(&mut v, &s.device, gpu);
     v["bytes"] = json!(std::fs::metadata(&s.model)?.len());
     v["measured"] = json!({
         "prefill_tok_s": round1(first.prefill_tok_s),
@@ -5675,11 +5696,13 @@ fn merge_spec_calibration(mut old: serde_json::Value, spec: &serde_json::Value, 
 }
 
 /// A spec sweep only adds its `spec` section: it must not replace the engine knobs measured by a previous run.
-fn write_spec_calibration(s: &CalibSettings, result: &calibrate::SearchResult, arch: &str, backend: &str, gpu: &str, spec: &serde_json::Value) -> anyhow::Result<PathBuf> {
+fn write_spec_calibration(s: &CalibSettings, result: &calibrate::SearchResult, arch: &str, backend: &str, gpu: &[String], spec: &serde_json::Value) -> anyhow::Result<PathBuf> {
     let path = calibration_path(&s.model, backend, &s.device);
     std::fs::create_dir_all(path.parent().unwrap())?;
     let old: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut v = merge_spec_calibration(old, spec, arch, gpu, std::fs::metadata(&s.model)?.len());
+    let old = if calibration_devices_fit(&old, &s.device, gpu) { old } else { serde_json::Value::Null };
+    let mut v = merge_spec_calibration(old, spec, arch, gpu.first().map_or("", String::as_str), std::fs::metadata(&s.model)?.len());
+    record_devices(&mut v, &s.device, gpu);
     v["backend"] = json!(backend);
     v["spec_search"] = json!({"samples_used": result.samples_used,
                               "score": round1(result.best.score * 1000.0) / 1000.0,
@@ -5719,7 +5742,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
     }).collect();
     say!("calibrate {arch}: {} workloads, {}-sample budget, scoring prefill and decode equally", workloads.len(), s.samples);
-    // Each sample is a `bench` run of its own on every device given; this process opens only the first, for its name.
+    // Each sample is a `bench` run of its own on every device given; this process records the device names in order.
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
     say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
@@ -5757,7 +5780,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         }
     }
     let backend_name = calib_backend_name(s, &backend);
-    let gpu = calib_gpu_name(s, &backend_name);
+    let gpu = device_names(&backend_name, &s.device);
     if space.is_empty() {
         let path = write_knobless_calibration(s, &baseline, &workloads, &arch, &backend_name, &gpu)?;
         say!("{arch}: this engine reads no chunk, MTP count or short threshold; nothing to tune");
@@ -5877,7 +5900,7 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
         }));
     }
     let backend_name = calib_backend_name(s, &backend);
-    let path = write_spec_calibration(s, &result, &arch, &backend_name, &calib_gpu_name(s, &backend_name), &serde_json::Value::Object(spec))?;
+    let path = write_spec_calibration(s, &result, &arch, &backend_name, &device_names(&backend_name, &s.device), &serde_json::Value::Object(spec))?;
     say!("spec sweep written to {}", path.display());
     Ok(())
 }
@@ -8739,6 +8762,21 @@ mod flag_tests {
         for bad in ["hgih", "", "1", "-0.1", "medium-ish"] { assert!(super::parse_effort(bad).is_err(), "{bad}"); }
         assert!(super::Cli::try_parse_from(["rustingstrata", "serve", "--reasoning-effort", "hgih"]).is_err());
         assert!(super::Cli::try_parse_from(["rustingstrata", "serve", "--reasoning-effort", "xhigh"]).is_ok());
+    }
+
+    #[test]
+    fn calibration_checks_every_card_before_applying_knobs() {
+        let mut v = serde_json::json!({"chunk": 4096, "gpu": "A", "devices": [0,1,2]});
+        let cards = ["A".to_string(), "B".to_string(), "C".to_string()];
+        assert!(!super::calibration_devices_fit(&v, &[0,1,2], &cards));
+        super::record_devices(&mut v, &[0,1,2], &cards);
+        assert!(super::calibration_devices_fit(&v, &[0,1,2], &cards));
+        assert!(!super::calibration_devices_fit(&v, &[0,1], &cards[..2]));
+        assert!(!super::calibration_devices_fit(&v, &[0,2,1], &cards));
+        let mut changed = cards.clone();
+        changed.swap(1,2);
+        assert!(!super::calibration_devices_fit(&v, &[0,1,2], &changed));
+        assert!(!super::calibration_devices_fit(&v, &[0,1,2], &cards[..2]));
     }
 
     #[test]
