@@ -1520,6 +1520,7 @@ impl<'a> GpuModel<'a> {
         };
         let hcn = c.hc_n.max(1);
         let (free0, _) = gpu.mem_info()?;
+        let uma = gpu.is_uma();
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let channels = c.ssm_d_inner + 2 * nk * dk;
         let kv = c.n_head_kv * c.head_dim;
@@ -1532,27 +1533,42 @@ impl<'a> GpuModel<'a> {
         let grow = (ns > 1 && !c.is_moe() || grow_one) && ctx > KV_START
             && !(0..c.n_layer).any(crate::host_attn::on_host);
         let mut kv0 = if grow { KV_START } else { ctx };
-        // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
-        // state may take the VRAM its weights leave (less 512 MB of scratch); an MoE's at most half, so that the other
-        // half holds experts. A request past the slots waits for one (`serve_slots`).
-        // ponytail: Vulkan keeps each slot's saved state in VRAM too (no `host_buf`), not counted here.
+        let k = k.min(gpu.verify_rows() - 1);
+        // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
+        let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
+        // Each slot owns its live state. Leave 512 MiB of scratch, and half the remaining room on MoE
+        // models for experts. Snapshot storage is outside this estimate.
         let ns = if ns > 1 {
-            let lay = &c.layers[range.clone()];
-            let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) }).sum::<usize>();
+            // Attention-only models have no convolution state (ssm_conv is zero).
+            let delta_bytes = 4 * (c.ssm_conv.saturating_sub(1) * channels + nv * c.ssm_dv() * dk);
+            let attn_bytes = |rows, heads, dim| 2 * (gpu.kv_words(rows * heads * dim, dim) + gpu.kv_words_v(rows * heads * dim, dim));
+            let on_host = crate::host_attn::on_host;
+            let stage_bytes = if std::env::var_os("STRATA_HA_NO_STAGE").is_none()
+                && range.clone().any(|il| c.layers[il] == LayerKind::Attn && on_host(il))
+            {
+                // Host KV disables growth, so the single shared staging pair covers ctx rows.
+                attn_bytes(ctx, c.n_head_kv, c.head_dim)
+            } else { 0 };
+            let per = |rows| {
+                let attn = attn_bytes(rows, c.n_head_kv, c.head_dim);
+                let draft = if mtp {
+                    c.eagle3.as_ref().map_or(attn, |ec| attn_bytes(ctx, ec.n_head_kv, ec.head_dim))
+                } else { 0 };
+                slot_state_bytes(range.clone(), &c.layers, delta_bytes, attn, uma, on_host) + draft
+            };
             let w = part_weight_bytes(m, range.clone(), last);
-            let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
-            // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
-            if grow && room / per(kv0).max(1) < ns { kv0 = KV_MIN; }
-            let fit = (room / per(kv0).max(1)).clamp(1, ns);
-            if fit < ns { crate::say!("--parallel {ns}: the state of {fit} slots fits in VRAM; the other requests wait for a free slot"); }
+            let room = free0.saturating_sub(w.saturating_add(vram_margin).saturating_add(1 << 29))
+                / if c.is_moe() { 2 } else { 1 };
+            let room = room.saturating_sub(stage_bytes);
+            let fit = |rows| room.checked_div(per(rows)).unwrap_or(ns);
+            if grow && fit(kv0) < ns { kv0 = KV_MIN; }
+            let fit = fit(kv0).clamp(1, ns);
+            if fit < ns { crate::say!("--parallel {ns}: the state of {fit} slots fits in GPU memory; the other requests wait for a free slot"); }
             fit
         } else { ns };
         let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
 
-        let k = k.min(gpu.verify_rows() - 1);
-        // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
-        let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
         let nsnap = if k > 0 {
             k.min(SNAP_MAX)
         } else if snap {
@@ -2174,23 +2190,17 @@ impl<'a> GpuModel<'a> {
             total1,
             free0,
             vram_margin.saturating_add(slack),
-            gpu.name() == "vulkan" && gpu.mem_used().is_none(),
+            uma,
             init_strategy,
         );
-        let mut kv_tracker = arena::OwnedAllocTracker::default();
-        for (il, l) in (range.start..).zip(&layers).chain(mtp_head.as_ref().map(|h| (c.n_layer, &h.layer))) {
-            if il < c.n_layer && crate::host_attn::on_host(il) { continue; }
-            if let Mixer::Attn { kc, vc, .. } = &l.mixer {
-                for b in kc.iter().chain(vc.iter()) {
-                    kv_tracker.record(b, b.len());
-                }
-            }
-        }
-        if let Some((k, v)) = &kv_stage {
-            kv_tracker.record(k, k.len());
-            kv_tracker.record(v, v.len());
-        }
-        let kv_live_bytes = kv_tracker.bytes();
+        let kv_usage = measure_kv_usage(
+            range.start,
+            c.n_layer,
+            layers.iter().map(attn_kv_bufs),
+            mtp_head.as_ref().and_then(|h| attn_kv_bufs(&h.layer)),
+            kv_stage.as_ref(),
+            crate::host_attn::on_host,
+        );
         let mut saved_tracker = arena::OwnedAllocTracker::default();
         for (a, b) in saved.iter().chain(seqs.iter().flat_map(|q| q.saved.iter())) {
             saved_tracker.record(a, a.len());
@@ -2223,7 +2233,7 @@ impl<'a> GpuModel<'a> {
         let dense_live_bytes = arena.allocated_bytes();
         ledger.set_category(crate::gpu_arena::BudgetCategory::ResidentDense, dense_live_bytes);
         ledger.set_category(crate::gpu_arena::BudgetCategory::Staging, staging_live_bytes);
-        ledger.set_category(crate::gpu_arena::BudgetCategory::KvCache, kv_live_bytes);
+        ledger.set_category(crate::gpu_arena::BudgetCategory::KvCache, kv_usage.ledger_kv_bytes(uma));
         ledger.set_category(crate::gpu_arena::BudgetCategory::SavedState, saved_live_bytes.saturating_add(pending_saved));
         ledger.set_category(crate::gpu_arena::BudgetCategory::PrefillScratch, pf_live_bytes.saturating_add(lazy));
         ledger.set_category(crate::gpu_arena::BudgetCategory::AfterPools, after);
@@ -3119,11 +3129,15 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.kv_cap[s] = new;
-        let kv_total: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
-            Mixer::Attn { kc, vc, .. } => Some(kc.iter().chain(vc.iter()).map(|b| b.len()).sum::<usize>()),
-            _ => None,
-        }).sum::<usize>() + self.kv_stage.as_ref().map_or(0, |(k, v)| k.len() + v.len());
-        self.ledger.commit_reservation(kv_total);
+        let kv_usage = measure_kv_usage(
+            self.first,
+            self.m.cfg.n_layer,
+            self.layers.iter().map(attn_kv_bufs),
+            self.mtp.as_ref().and_then(|h| attn_kv_bufs(&h.layer)),
+            self.kv_stage.as_ref(),
+            crate::host_attn::on_host,
+        );
+        self.ledger.commit_reservation(kv_usage.ledger_kv_bytes(self.ledger.uma));
         crate::detail!("{}", self.ledger.detail_summary());
         Ok(())
     }
@@ -7593,6 +7607,123 @@ mod tests {
             gm.reset().unwrap();
         });
     }
+
+    fn fake_buf(addr: u64, len: usize) -> super::Buf {
+        super::Buf::new(addr, len, ())
+    }
+
+    #[test]
+    fn kv_usage_gpu_only_host_all_and_partial() {
+        let l0 = (vec![fake_buf(1, 10)], vec![fake_buf(2, 20)]);
+        let l1 = (vec![fake_buf(3, 30)], vec![fake_buf(4, 40)]);
+        let l2 = (vec![fake_buf(5, 50)], vec![fake_buf(6, 60)]);
+        let stage = (fake_buf(7, 50), fake_buf(8, 60));
+        let layers = [
+            Some((l0.0.as_slice(), l0.1.as_slice())),
+            Some((l1.0.as_slice(), l1.1.as_slice())),
+            Some((l2.0.as_slice(), l2.1.as_slice())),
+        ];
+
+        // GPU-only: all layers in device_bytes, zero host_bytes.
+        let gpu_only = super::measure_kv_usage(0, 3, layers, None, None, |_| false);
+        assert_eq!(gpu_only.device_bytes, 210);
+        assert_eq!(gpu_only.host_bytes, 0);
+        assert_eq!(gpu_only.ledger_kv_bytes(false), 210);
+        assert_eq!(gpu_only.ledger_kv_bytes(true), 210);
+
+        // Host-all: model layers in host_bytes, kv_stage retained in device_bytes.
+        let host_all = super::measure_kv_usage(0, 3, layers, None, Some(&stage), |_| true);
+        assert_eq!(host_all.device_bytes, 110);
+        assert_eq!(host_all.host_bytes, 210);
+        assert_eq!(host_all.ledger_kv_bytes(false), 110);
+        assert_eq!(host_all.ledger_kv_bytes(true), 320);
+
+        // Partial host placement (layers 1..3 on host) + duplicate clone and view excluded.
+        let dup_clone = l0.0[0].clone();
+        let view = l0.1[0].view(0, 10).unwrap();
+        let l0_dup = (vec![l0.0[0].clone(), dup_clone], vec![l0.1[0].clone(), view]);
+        let partial_layers = [
+            Some((l0_dup.0.as_slice(), l0_dup.1.as_slice())),
+            Some((l1.0.as_slice(), l1.1.as_slice())),
+            Some((l2.0.as_slice(), l2.1.as_slice())),
+        ];
+        let partial = super::measure_kv_usage(0, 3, partial_layers, None, Some(&stage), |il| il >= 1);
+        assert_eq!(partial.device_bytes, 30 + 110);
+        assert_eq!(partial.host_bytes, 180);
+    }
+
+    #[test]
+    fn kv_usage_uses_global_indices_on_split_models() {
+        // Model has 6 layers; this split part owns global layers 3..6 (local indices 0..3).
+        let l3 = (vec![fake_buf(1, 100)], vec![fake_buf(2, 120)]);
+        let l4 = (vec![fake_buf(3, 200)], vec![fake_buf(4, 240)]);
+        let l5 = (vec![fake_buf(5, 300)], vec![fake_buf(6, 360)]);
+        let layers = [
+            Some((l3.0.as_slice(), l3.1.as_slice())),
+            Some((l4.0.as_slice(), l4.1.as_slice())),
+            Some((l5.0.as_slice(), l5.1.as_slice())),
+        ];
+        let on_host = |il: usize| il >= 4;
+        let stage = (fake_buf(7, 300), fake_buf(8, 360));
+        let usage = super::measure_kv_usage(3, 6, layers, None, Some(&stage), on_host);
+        assert_eq!(usage.device_bytes, 220 + 660);
+        assert_eq!(usage.host_bytes, 440 + 660);
+    }
+
+    #[test]
+    fn kv_usage_keeps_mtp_on_device_even_when_all_layers_on_host() {
+        let l0 = (vec![fake_buf(1, 40)], vec![fake_buf(2, 60)]);
+        let mtp = (vec![fake_buf(3, 15)], vec![fake_buf(4, 25)]);
+        let stage = (fake_buf(5, 40), fake_buf(6, 60));
+        let layers = [Some((l0.0.as_slice(), l0.1.as_slice()))];
+        // Even if on_host(_) returns true for il >= n_layer, MTP head KV stays in device_bytes.
+        let usage = super::measure_kv_usage(
+            0,
+            1,
+            layers,
+            Some((mtp.0.as_slice(), mtp.1.as_slice())),
+            Some(&stage),
+            |_| true,
+        );
+        assert_eq!(usage.host_bytes, 100);
+        assert_eq!(usage.device_bytes, 40 + 100);
+        assert_eq!(usage.ledger_kv_bytes(false), 140);
+        assert_eq!(usage.ledger_kv_bytes(true), 240);
+    }
+
+    #[test]
+    fn parallel_slot_state_bytes_respects_host_kv_split_ranges_and_uma() {
+        use crate::config::LayerKind;
+        let kinds = [
+            LayerKind::Delta,
+            LayerKind::Attn,
+            LayerKind::Attn,
+            LayerKind::Delta,
+            LayerKind::Attn,
+        ];
+        let delta = 10;
+        let attn = 100;
+        let on_host = |il: usize| il == 2 || il == 4;
+
+        // Full model, discrete: excludes host-KV attn layers 2 and 4; keeps Delta 0,3 and attn 1.
+        assert_eq!(super::slot_state_bytes(0..5, &kinds, delta, attn, false, on_host), 120);
+        // Split range 2..5, discrete: uses global indices so attn 2 and 4 are excluded, Delta 3 kept.
+        assert_eq!(super::slot_state_bytes(2..5, &kinds, delta, attn, false, on_host), 10);
+        // UMA: host-KV attn layers share physical memory with the GPU so they remain counted.
+        assert_eq!(super::slot_state_bytes(0..5, &kinds, delta, attn, true, on_host), 320);
+        assert_eq!(super::slot_state_bytes(2..5, &kinds, delta, attn, true, on_host), 210);
+
+        // Parallel slots (ns = 2): measure_kv_usage sums both slots per layer separately by pool.
+        let l0 = (vec![fake_buf(1, 50), fake_buf(2, 50)], vec![fake_buf(3, 60), fake_buf(4, 60)]);
+        let l1 = (vec![fake_buf(5, 50), fake_buf(6, 50)], vec![fake_buf(7, 60), fake_buf(8, 60)]);
+        let layers = [
+            Some((l0.0.as_slice(), l0.1.as_slice())),
+            Some((l1.0.as_slice(), l1.1.as_slice())),
+        ];
+        let usage = super::measure_kv_usage(0, 2, layers, None, None, |il| il == 1);
+        assert_eq!(usage.device_bytes, 220);
+        assert_eq!(usage.host_bytes, 220);
+    }
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
@@ -7602,4 +7733,80 @@ fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyh
     if !crate::host_attn::on_host(il) { gpu.alloc(bytes) }
     else if cpu_reads { gpu.alloc_host(bytes) }
     else { gpu.alloc_host_gpu_reads(bytes) }
+}
+
+fn attn_kv_bufs(l: &Layer) -> Option<(&[Buf], &[Buf])> {
+    match &l.mixer {
+        Mixer::Attn { kc, vc, .. } => Some((kc.as_slice(), vc.as_slice())),
+        _ => None,
+    }
+}
+
+/// Measured KV cache allocations split by backing memory pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KvUsage {
+    /// Device-resident KV cache allocations (including MTP head KV and any `kv_stage` buffer pair).
+    device_bytes: usize,
+    /// Host-RAM KV cache allocations (`STRATA_KV_HOST`).
+    host_bytes: usize,
+}
+
+impl KvUsage {
+    /// Bytes to charge to `BudgetCategory::KvCache`: on UMA, host-mapped KV shares physical memory
+    /// with the GPU so both pools count against the shared budget; on discrete GPUs only device KV
+    /// (plus MTP head KV and `kv_stage`) counts against VRAM.
+    fn ledger_kv_bytes(self, uma: bool) -> usize {
+        if uma {
+            self.device_bytes.saturating_add(self.host_bytes)
+        } else {
+            self.device_bytes
+        }
+    }
+}
+
+/// Collect unique owned device and host KV allocations across `layers` (starting at global index
+/// `first_layer`), an optional MTP head layer (always device-resident at `il >= n_layer`), and an
+/// optional `kv_stage` VRAM buffer pair.
+fn measure_kv_usage<'a>(
+    first_layer: usize,
+    n_layer: usize,
+    layers: impl IntoIterator<Item = Option<(&'a [Buf], &'a [Buf])>>,
+    mtp: Option<(&'a [Buf], &'a [Buf])>,
+    kv_stage: Option<&'a (Buf, Buf)>,
+    on_host: impl Fn(usize) -> bool,
+) -> KvUsage {
+    let mut dev = arena::OwnedAllocTracker::default();
+    let mut host = arena::OwnedAllocTracker::default();
+    for (il, kv) in (first_layer..).zip(layers).chain(mtp.map(|kv| (n_layer, Some(kv)))) {
+        let Some((kc, vc)) = kv else { continue };
+        let tracker = if il < n_layer && on_host(il) { &mut host } else { &mut dev };
+        for b in kc.iter().chain(vc.iter()) {
+            tracker.record(b, b.len());
+        }
+    }
+    if let Some((k, v)) = kv_stage {
+        dev.record(k, k.len());
+        dev.record(v, v.len());
+    }
+    KvUsage { device_bytes: dev.bytes(), host_bytes: host.bytes() }
+}
+
+/// Per-slot device state bytes for `--parallel` budget estimation across `range`.
+/// Host-KV attention layers are excluded on discrete GPUs (`!uma`), while on UMA they still
+/// share physical memory with the GPU and remain counted.
+fn slot_state_bytes(
+    range: std::ops::Range<usize>,
+    layers: &[LayerKind],
+    delta_bytes: usize,
+    attn_kv_bytes: usize,
+    uma: bool,
+    on_host: impl Fn(usize) -> bool,
+) -> usize {
+    range
+        .map(|il| match layers[il] {
+            LayerKind::Delta => delta_bytes,
+            LayerKind::Attn if !uma && on_host(il) => 0,
+            LayerKind::Attn => attn_kv_bytes,
+        })
+        .sum()
 }
