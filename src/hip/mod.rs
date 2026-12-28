@@ -1283,7 +1283,7 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
-              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
+              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_attend", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
 }
 
@@ -2342,6 +2342,12 @@ impl Backend for Gpu {
         anyhow::ensure!((1..=65535).contains(&nt) && nt <= nk && nk <= i32::MAX as usize && nt * nk < 1 << 32 && scale > 0.0, "nemo_select: {nt} queries over {nk} keys, scale {scale}");
         self.idx_score(q, w, k, scratch, nt, nk, 4, 128)?;
         launch!(self, "idx_select", cfg((nt as u32, 1), 1024, 0), scratch, ids, (nk - nt) as u32, nk as u32, 2048u32);
+        Ok(())
+    }
+
+    /// NemoChonk's decode attention over `nemo_select`'s ids, as on CUDA: the `nemo_attend` kernel of kernels.cu over f32 rows.
+    fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_attend", cfg((nh as u32, nt as u32), 256, 0), q, k, v, ids, out, p0 as i32, nh as i32, scale);
         Ok(())
     }
 

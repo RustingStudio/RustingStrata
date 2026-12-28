@@ -3415,7 +3415,9 @@ extern "C" __global__ void nemo_select(const unsigned* scores, unsigned* ids, in
         }
     }
 }
+#endif
 
+// HIP runs this for decode's sparse attention over its f32 caches; there, scoring and picking go through idx_score/idx_select.
 extern "C" __global__ void nemo_attend(const float* q, const float* k, const float* v,
     const unsigned* ids, float* out, int p0, int nh, float scale) {
     int t = blockIdx.y, at = (t*nh + blockIdx.x)*256, i = threadIdx.x;
@@ -3444,7 +3446,6 @@ extern "C" __global__ void nemo_attend(const float* q, const float* k, const flo
     for (int j = 0; j < n; ++j) acc += sc[j] * v[sel[j]*256+i];
     out[at+i] = acc/z;
 }
-#endif
 
 // Q and the three keys use sqrt(sum(x*x) + eps), unlike conv_silu's floor.
 extern "C" __global__ void nemo_l2(float* mixed, int ch) {
