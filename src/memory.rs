@@ -9,6 +9,13 @@
 //! (`spawn_ws_governor`, Windows) trims the process working set toward a measured-private-commit target so the
 //! watchdog's floor is reached later — or never.
 
+/// All Windows FFI (single declarations) lives here: memory-status and
+/// process-counter queries, the validated pagefile parser, token-privilege
+/// enabling, and the governor's soft-quota trimmer. Platform-gated callers:
+/// off Windows several items are intentionally unused.
+#[allow(dead_code)]
+pub(crate) mod windows_controls;
+
 /// Total physical RAM in bytes, or `None` if undetectable. On Linux the memory limit of the process's cgroup when it
 /// is lower: a container sees the host's MemTotal (issue #132), and its page cache counts toward the limit.
 pub fn total_ram() -> Option<u64> {
@@ -22,21 +29,10 @@ pub fn total_ram() -> Option<u64> {
     }
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemStatus {
-            len: u32,
-            load: u32,
-            total: u64,
-            avail: u64,
-            rest: [u64; 5],
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
-        }
-        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
-        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.total > 0 {
-            return Some(m.total);
+        if let Some(m) = windows_controls::global_memory_status()
+            && m.total_phys > 0
+        {
+            return Some(m.total_phys);
         }
     }
     None
@@ -51,21 +47,10 @@ pub fn available_ram() -> Option<u64> {
     }
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemStatus {
-            len: u32,
-            load: u32,
-            total: u64,
-            avail: u64,
-            rest: [u64; 5],
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
-        }
-        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
-        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.avail > 0 {
-            return Some(m.avail);
+        if let Some(m) = windows_controls::global_memory_status()
+            && m.avail_phys > 0
+        {
+            return Some(m.avail_phys);
         }
     }
     #[allow(unreachable_code)]
@@ -147,127 +132,17 @@ pub fn ws_shed_bytes() -> u64 {
 /// This process's working-set bytes (Windows `K32GetProcessMemoryInfo`; 0
 /// where unmeasurable — callers then read 0, never a guess).
 pub fn process_ws_bytes() -> u64 {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct ProcessMemoryCounters {
-            cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_non_paged_pool_usage: usize,
-            quota_non_paged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut core::ffi::c_void;
-            fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
-        }
-        let mut c = ProcessMemoryCounters {
-            cb: size_of::<ProcessMemoryCounters>() as u32,
-            page_fault_count: 0,
-            peak_working_set_size: 0,
-            working_set_size: 0,
-            quota_peak_paged_pool_usage: 0,
-            quota_paged_pool_usage: 0,
-            quota_peak_non_paged_pool_usage: 0,
-            quota_non_paged_pool_usage: 0,
-            pagefile_usage: 0,
-            peak_pagefile_usage: 0,
-        };
-        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
-            return c.working_set_size as u64;
-        }
-    }
-    0
+    windows_controls::process_memory_counters().map_or(0, |p| p.working_set as u64)
 }
 
 /// This process's pagefile usage in bytes (Windows; 0 where unmeasurable).
 /// Cost signal for the watchdog log line: pagefile delta corroborates spill.
 pub fn pagefile_bytes() -> u64 {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct ProcessMemoryCounters {
-            cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_non_paged_pool_usage: usize,
-            quota_non_paged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut core::ffi::c_void;
-            fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
-        }
-        let mut c = ProcessMemoryCounters {
-            cb: size_of::<ProcessMemoryCounters>() as u32,
-            page_fault_count: 0,
-            peak_working_set_size: 0,
-            working_set_size: 0,
-            quota_peak_paged_pool_usage: 0,
-            quota_paged_pool_usage: 0,
-            quota_peak_non_paged_pool_usage: 0,
-            quota_non_paged_pool_usage: 0,
-            pagefile_usage: 0,
-            peak_pagefile_usage: 0,
-        };
-        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
-            return c.pagefile_usage as u64;
-        }
-    }
-    0
+    windows_controls::process_memory_counters().map_or(0, |p| p.pagefile_usage as u64)
 }
 
 fn process_private_commit_bytes() -> u64 {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct ProcessMemoryCountersEx {
-            cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_non_paged_pool_usage: usize,
-            quota_non_paged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-            private_usage: usize,
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut core::ffi::c_void;
-            fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, counters: *mut ProcessMemoryCountersEx, cb: u32) -> i32;
-        }
-        let mut c = ProcessMemoryCountersEx {
-            cb: size_of::<ProcessMemoryCountersEx>() as u32,
-            page_fault_count: 0,
-            peak_working_set_size: 0,
-            working_set_size: 0,
-            quota_peak_paged_pool_usage: 0,
-            quota_paged_pool_usage: 0,
-            quota_peak_non_paged_pool_usage: 0,
-            quota_non_paged_pool_usage: 0,
-            pagefile_usage: 0,
-            peak_pagefile_usage: 0,
-            private_usage: 0,
-        };
-        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
-            return c.private_usage as u64;
-        }
-    }
-    0
+    windows_controls::process_memory_counters().map_or(0, |p| p.private_usage as u64)
 }
 
 /// Watchdog counters (atomic-only: the watchdog poll path reads trim
@@ -365,21 +240,8 @@ pub fn ws_refault_rebound_count() -> u64 {
 fn watchdog_avail() -> Option<u64> {
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemStatus {
-            len: u32,
-            load: u32,
-            total: u64,
-            avail: u64,
-            rest: [u64; 5],
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
-        }
-        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
-        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
-            return Some(m.avail);
+        if let Some(m) = windows_controls::global_memory_status() {
+            return Some(m.avail_phys);
         }
     }
     #[cfg(target_os = "linux")]
@@ -406,59 +268,13 @@ fn watchdog_avail() -> Option<u64> {
 /// match on this box. That value ONLY grows when the memory manager WRITES to
 /// disk, so it is a direct, false-positive-free disk-wear signal.
 pub fn pagefile_current_bytes() -> Option<u64> {
+    // Windows: `windows_controls::system_pagefile_in_use_bytes` — aligned
+    // buffer, retry on length mismatch, and a parser that validates the
+    // returned length and every entry offset/alignment before reading
+    // (truncated data yields `None`, never a partial sum).
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct SystemPagefileInformation {
-            next_entry_offset: u32,
-            total_size: u32,
-            total_in_use: u32,
-            peak_usage: u32,
-            page_file_name: [u8; 8],
-        }
-        #[link(name = "ntdll")]
-        unsafe extern "system" {
-            fn NtQuerySystemInformation(
-                info_class: u32,
-                buf: *mut std::ffi::c_void,
-                len: u32,
-                out_len: *mut u32,
-            ) -> i32;
-        }
-        const SYSTEM_PAGEFILE_INFORMATION: u32 = 18;
-        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
-        const STATUS_BUFFER_TOO_SMALL: i32 = 0xC0000023u32 as i32;
-        let mut cap: u32 = 4096;
-        let mut buf: Vec<u8> = vec![0u8; cap as usize];
-        loop {
-            let mut out = 0u32;
-            let st = unsafe {
-                NtQuerySystemInformation(
-                    SYSTEM_PAGEFILE_INFORMATION,
-                    buf.as_mut_ptr() as *mut std::ffi::c_void,
-                    cap,
-                    &mut out,
-                )
-            };
-            if st == 0 {
-                let mut total_in_use_pages = 0u64;
-                let mut off = 0usize;
-                while off + size_of::<SystemPagefileInformation>() <= out as usize {
-                    let p = unsafe { &*(buf.as_ptr().add(off) as *const SystemPagefileInformation) };
-                    total_in_use_pages += p.total_in_use as u64;
-                    if p.next_entry_offset == 0 { break; }
-                    off += p.next_entry_offset as usize;
-                }
-                const PAGE_SIZE: u64 = 4096;
-                return Some(total_in_use_pages * PAGE_SIZE);
-            }
-            if st != STATUS_INFO_LENGTH_MISMATCH && st != STATUS_BUFFER_TOO_SMALL {
-                return None;
-            }
-            cap = if out > cap { out } else { cap.saturating_mul(2) };
-            if cap > 1 << 20 { return None; }
-            buf.resize(cap as usize, 0);
-        }
+        return windows_controls::system_pagefile_in_use_bytes();
     }
     #[cfg(target_os = "linux")]
     {
@@ -628,74 +444,24 @@ fn wd_anon_thrash_trip(
 }
 
 /// Process-attributable disk bytes (reads+writes) for the IO-rate trip.
-/// Windows: `GetProcessIoCounters`. Other platforms: no signal (None —
-/// the slope/below-floor/thrash trips remain armed there).
-#[cfg(windows)]
+/// Windows: `GetProcessIoCounters` (via `windows_controls`). Other
+/// platforms: no signal (None — the slope/below-floor/thrash trips
+/// remain armed there).
 fn process_io_bytes() -> Option<u64> {
-    #[repr(C)]
-    struct IoCounters {
-        read_ops: u64,
-        write_ops: u64,
-        other_ops: u64,
-        read_bytes: u64,
-        write_bytes: u64,
-        other_bytes: u64,
-    }
-    unsafe extern "system" {
-        fn GetProcessIoCounters(process: *mut std::ffi::c_void, counters: *mut IoCounters) -> i32;
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-    }
-    let mut c = IoCounters { read_ops: 0, write_ops: 0, other_ops: 0, read_bytes: 0, write_bytes: 0, other_bytes: 0 };
-    unsafe {
-        if GetProcessIoCounters(GetCurrentProcess(), &mut c) != 0 {
-            Some(c.read_bytes.saturating_add(c.write_bytes))
-        } else {
-            None
-        }
-    }
+    windows_controls::process_io_counters().map(|c| c.read_bytes.saturating_add(c.write_bytes))
 }
 
-/// Process-attributable disk READ bytes and ops (`GetProcessIoCounters`), for the
-/// read-storm trips. Separate from `process_io_bytes()` (read+write) so a faulty read loop
-/// is detected distinctly from pagefile write-out, and ops distinguish scattered 4 KiB
-/// refault storms from healthy sequential 1 MiB pread streams.
-#[cfg(windows)]
+/// Process-attributable disk READ bytes and ops (`GetProcessIoCounters`),
+/// for the read-storm trips. Separate from `process_io_bytes()`
+/// (read+write) so a faulty read loop is detected distinctly from
+/// pagefile write-out, and ops distinguish scattered 4 KiB refault
+/// storms from healthy sequential 1 MiB pread streams.
 fn process_read_counters() -> Option<(u64, u64)> {
-    #[repr(C)]
-    struct IoCounters {
-        read_ops: u64,
-        write_ops: u64,
-        other_ops: u64,
-        read_bytes: u64,
-        write_bytes: u64,
-        other_bytes: u64,
-    }
-    unsafe extern "system" {
-        fn GetProcessIoCounters(process: *mut std::ffi::c_void, counters: *mut IoCounters) -> i32;
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-    }
-    let mut c = IoCounters { read_ops: 0, write_ops: 0, other_ops: 0, read_bytes: 0, write_bytes: 0, other_bytes: 0 };
-    unsafe {
-        if GetProcessIoCounters(GetCurrentProcess(), &mut c) != 0 {
-            Some((c.read_bytes, c.read_ops))
-        } else {
-            None
-        }
-    }
+    windows_controls::process_io_counters().map(|c| (c.read_bytes, c.read_ops))
 }
 
 fn process_read_bytes() -> Option<u64> {
     process_read_counters().map(|(b, _)| b)
-}
-
-#[cfg(not(windows))]
-fn process_read_counters() -> Option<(u64, u64)> {
-    None
-}
-
-#[cfg(not(windows))]
-fn process_io_bytes() -> Option<u64> {
-    None
 }
 
 /// Shed/refault thrash (the iter3 shape): at least 6 governor trims
@@ -1158,79 +924,34 @@ pub fn spawn_ws_governor() -> bool {
     }
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct CountersEx {
-            cb: u32,
-            page_fault_count: u32,
-            peak_ws: usize,
-            ws: usize,
-            quota_peak_paged: usize,
-            quota_paged: usize,
-            quota_peak_nonpaged: usize,
-            quota_nonpaged: usize,
-            pagefile_usage: usize,
-            peak_pagefile: usize,
-            private_usage: usize,
-        }
         let spawn = std::thread::Builder::new().name("strata-ws-governor".into()).spawn(move || {
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn GetCurrentProcess() -> *mut core::ffi::c_void;
-                fn GetProcessWorkingSetSize(proc: *mut core::ffi::c_void, min: *mut usize, max: *mut usize) -> i32;
-                fn SetProcessWorkingSetSizeEx(proc: *mut core::ffi::c_void, min: usize, max: usize, flags: u32) -> i32;
-                fn SetProcessWorkingSetSize(proc: *mut core::ffi::c_void, min: usize, max: usize) -> i32;
-                fn K32GetProcessMemoryInfo(proc: *mut core::ffi::c_void, counters: *mut CountersEx, cb: u32) -> i32;
-                fn GetLastError() -> u32;
-            }
-            #[link(name = "advapi32")]
-            unsafe extern "system" {
-                fn OpenProcessToken(proc: *mut core::ffi::c_void, access: u32, tok: *mut *mut core::ffi::c_void) -> i32;
-                fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut (u32, i32)) -> i32;
-                fn AdjustTokenPrivileges(tok: *mut core::ffi::c_void, disable_all: i32, new_state: *const u32, len: u32, prev: *mut core::ffi::c_void, ret_len: *mut u32) -> i32;
-            }
             // Enable WS-quota privileges (wave 2, err-203 fix; see doc above).
-            unsafe {
-                #[repr(C)]
-                struct TokenPrivs { count: u32, low: u32, high: i32, attr: u32 }
-                let mut tok: *mut core::ffi::c_void = core::ptr::null_mut();
-                if OpenProcessToken(GetCurrentProcess(), 0x28, &mut tok) != 0 {
-                    for name in ["SeIncreaseWorkingSetPrivilege", "SeIncreaseQuotaPrivilege"] {
-                        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                        let mut luid = (0u32, 0i32);
-                        if LookupPrivilegeValueW(core::ptr::null(), wide.as_ptr(), &mut luid) != 0 {
-                            let mut tp = TokenPrivs { count: 1, low: luid.0, high: luid.1, attr: 2 };
-                            let ok = AdjustTokenPrivileges(tok, 0, &mut tp as *mut TokenPrivs as *const u32, std::mem::size_of::<TokenPrivs>() as u32, core::ptr::null_mut(), core::ptr::null_mut());
-                            let err = GetLastError();
-                            if ok != 0 && err == 0 {
-                                eprintln!("working-set governor: {name} enabled");
-                            } else {
-                                eprintln!("working-set governor: {name} not enabled (ok={ok} err={err}; 1300=not assigned in token)");
-                            }
-                        }
-                    }
-                }
-            }
+            // Err 203 (ERROR_ENVVAR_NOT_FOUND) on quota raises: raising the
+            // max quota requires SeIncreaseWorkingSetPrivilege/
+            // SeIncreaseQuotaPrivilege enabled in the process token
+            // (granted-but-disabled by default), so the governor enables
+            // them first via windows_controls (success judged by
+            // GetLastError: AdjustTokenPrivileges returns nonzero even on
+            // ERROR_NOT_ALL_ASSIGNED 1300; the token handle is closed
+            // there). The governor proceeds regardless — total trim
+            // failure is logged once at trim time.
+            let priv_outcome = windows_controls::enable_privileges(&[
+                "SeIncreaseWorkingSetPrivilege",
+                "SeIncreaseQuotaPrivilege",
+            ]);
+            eprintln!(
+                "working-set governor: privileges enabled={} not_assigned={} adjust_failed={} lookup_failed={} token_open_failed={} (1300=not assigned in token)",
+                priv_outcome.enabled, priv_outcome.not_assigned, priv_outcome.adjust_failed, priv_outcome.lookup_failed, priv_outcome.token_open_failed
+            );
             // Soft quota trim (same primitive as the normal path): lower the
-            // max WS quota to `quota`, preserving the current minimum (or
-            // 204800 when absent/above quota). The OS sheds clean file-backed
-            // pages preferentially — zero dirty-anon pagefile write-out.
-            let soft_quota_trim = |proc: *mut core::ffi::c_void, quota: usize| -> bool {
-                unsafe {
-                    let (mut cur_min, mut _cur_max) = (0usize, 0usize);
-                    if GetProcessWorkingSetSize(proc, &mut cur_min, &mut _cur_max) == 0 {
-                        cur_min = 0;
-                    }
-                    let qmin = if cur_min == usize::MAX || cur_min == 0 || cur_min > quota {
-                        204800usize.min(quota)
-                    } else {
-                        cur_min
-                    };
-                    SetProcessWorkingSetSizeEx(proc, qmin, quota, 0) != 0
-                }
-            };
-            let mut logged_fail = false;
+            // max WS quota toward the target, preserving the current minimum
+            // (or 204800 when absent/above quota) — the OS sheds clean
+            // file-backed pages preferentially, zero dirty-anon pagefile
+            // write-out. The trimmer owns the variant-fallback state and
+            // the discovery/failure-once logging; this thread keeps the
+            // quota_cur gradual-lowering state and all trim accounting.
+            let mut trimmer = windows_controls::SoftQuotaTrimmer::default();
             let mut trims: u64 = 0;
-            let mut variant: u8 = 0;
             let mut last_log: Option<std::time::Instant> = None;
             // Per-trim ws-delta + emergency/escalation surge state: `last_trim_ws`
             // is the WS measured at the last soft trim; `ineffective` counts
@@ -1262,218 +983,169 @@ pub fn spawn_ws_governor() -> bool {
             // once per tick here, plus immediately on a surge re-measure).
             let mut shed_baseline: usize = 0;
             loop {
-                unsafe {
-                    let proc = GetCurrentProcess();
-                    let mut c = CountersEx {
-                        cb: std::mem::size_of::<CountersEx>() as u32,
-                        page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
-                        quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
-                        pagefile_usage: 0, peak_pagefile: 0, private_usage: 0,
-                    };
-                    // Skip the tick on measurement failure: never trim on zeros.
-                    if K32GetProcessMemoryInfo(proc, &mut c, c.cb) != 0 {
-                        let floor_b: u64 = watchdog_floor_mb() << 20;
-                        let mut avail_now = watchdog_avail();
-                        let env_cap_mb: u64 = std::env::var("STRATA_WS_CAP_MB")
-                            .ok()
-                            .and_then(|v| v.trim().parse::<u64>().ok())
-                            .unwrap_or(0);
-                        let private_commit = c.private_usage as u64;
-                        let (target_u64, degraded) = gov_target(c.ws as u64, private_commit, avail_now, floor_b, env_cap_mb);
-                        if degraded {
-                            WS_DEGRADED_SECS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Skip the tick on measurement failure: never trim on zeros.
+                if let Some(mut c) = windows_controls::process_memory_counters() {
+                    let floor_b: u64 = watchdog_floor_mb() << 20;
+                    let mut avail_now = watchdog_avail();
+                    let env_cap_mb: u64 = std::env::var("STRATA_WS_CAP_MB")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let private_commit = c.private_usage as u64;
+                    let (target_u64, degraded) = gov_target(c.working_set as u64, private_commit, avail_now, floor_b, env_cap_mb);
+                    if degraded {
+                        WS_DEGRADED_SECS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let target = target_u64 as usize;
+                    let rebounds = ws_refault_rebound_count();
+                    // Trim-effectiveness signal: the live working-set excess over target.
+                    // Large + many trims == the trim cannot reclaim the WS (locked pages or
+                    // a re-fault hot set), which is the trim-storm diagnosis, not a quota mistake.
+                    WS_OVER_TARGET.store(c.working_set.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
+                    // Shed accounting: credit last tick's soft-trim drop once.
+                    if shed_baseline > 0 && c.working_set < shed_baseline {
+                        WS_SHED_BYTES.fetch_add((shed_baseline - c.working_set) as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    shed_baseline = c.working_set;
+                    // Sheddable clean excess: WS minus measured private commit (the
+                    // genuine un-trimmable estimate for this general governor).
+                    let mut clean_excess = c.working_set.saturating_sub(private_commit as usize);
+                    // Avail-emergency soft surge: inside the saturation zone
+                    // (avail < floor + 512 MiB), lower the WS quota by half the
+                    // clean excess (floored at `target`) so it steps rather than
+                    // one-shot dumping. Soft quota trim lets the OS shed clean
+                    // file-backed pages preferentially; `target` already reserves
+                    // the private-commit floor, so dirty anon is NOT forced to the
+                    // pagefile (the SSD wear the watchdog exists to prevent).
+                    // Cooldown 2 s; never suppressed by trim_cooldown. The watchdog
+                    // floor itself is never overridden — sustained exhaustion still aborts.
+                    let emergency_gate = floor_b + ANON_SATURATION_MARGIN;
+                    let emergency_quota = c.working_set.saturating_sub(clean_excess / 2).max(target);
+                    if let Some(av) = avail_now
+                        && av < emergency_gate
+                        && clean_excess >= HARD_CLEAN_EXCESS_MIN
+                        && anon_safe_shed_ok(c.working_set as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
+                        && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+                        && trimmer.trim(emergency_quota)
+                    {
+                        hard_trims += 1;
+                        last_hard = Some(std::time::Instant::now());
+                        HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("working-set governor: avail-emergency soft trim #{} (quota lowered to {} MiB); avail {} MiB, ws {} MiB, target {} MiB", hard_trims, emergency_quota >> 20, av >> 20, c.working_set >> 20, target >> 20);
+                        // Quota state is stale across a surge — re-measure NOW
+                        // before any soft trim this tick (the soft gate below
+                        // reads the fresh c.working_set/avail). Carry `emergency_quota`
+                        // forward so the normal step below can only lower the
+                        // quota further, never raise it back above the surge.
+                        quota_cur = emergency_quota;
+                        last_trim_ws = 0;
+                        ineffective = 0;
+                        let pre_ws = c.working_set;
+                        if let Some(c2) = windows_controls::process_memory_counters() {
+                            WS_SHED_BYTES.fetch_add(pre_ws.saturating_sub(c2.working_set) as u64, std::sync::atomic::Ordering::Relaxed);
+                            c = c2;
+                            shed_baseline = c.working_set;
+                            WS_OVER_TARGET.store(c.working_set.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
+                            avail_now = watchdog_avail();
+                            clean_excess = c.working_set.saturating_sub(c.private_usage);
                         }
-                        let target = target_u64 as usize;
-                        let rebounds = ws_refault_rebound_count();
-                        // Trim-effectiveness signal: the live working-set excess over target.
-                        // Large + many trims == the trim cannot reclaim the WS (locked pages or
-                        // a re-fault hot set), which is the trim-storm diagnosis, not a quota mistake.
-                        WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
-                        // Shed accounting: credit last tick's soft-trim drop once.
-                        if shed_baseline > 0 && c.ws < shed_baseline {
-                            WS_SHED_BYTES.fetch_add((shed_baseline - c.ws) as u64, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        shed_baseline = c.ws;
-                        // Sheddable clean excess: WS minus measured private commit (the
-                        // genuine un-trimmable estimate for this general governor).
-                        let mut clean_excess = c.ws.saturating_sub(private_commit as usize);
-                        // Avail-emergency soft surge: inside the saturation zone
-                        // (avail < floor + 512 MiB), lower the WS quota by half the
-                        // clean excess (floored at `target`) so it steps rather than
-                        // one-shot dumping. Soft quota trim lets the OS shed clean
-                        // file-backed pages preferentially; `target` already reserves
-                        // the private-commit floor, so dirty anon is NOT forced to the
-                        // pagefile (the SSD wear the watchdog exists to prevent).
-                        // Cooldown 2 s; never suppressed by trim_cooldown. The watchdog
-                        // floor itself is never overridden — sustained exhaustion still aborts.
-                        let emergency_gate = floor_b + ANON_SATURATION_MARGIN;
-                        let emergency_quota = c.ws.saturating_sub(clean_excess / 2).max(target);
-                        if let Some(av) = avail_now
-                            && av < emergency_gate
-                            && clean_excess >= HARD_CLEAN_EXCESS_MIN
-                            && anon_safe_shed_ok(c.ws as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
-                            && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
-                            && soft_quota_trim(proc, emergency_quota)
-                        {
-                            hard_trims += 1;
-                            last_hard = Some(std::time::Instant::now());
-                            HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!("working-set governor: avail-emergency soft trim #{} (quota lowered to {} MiB); avail {} MiB, ws {} MiB, target {} MiB", hard_trims, emergency_quota >> 20, av >> 20, c.ws >> 20, target >> 20);
-                            // Quota state is stale across a surge — re-measure NOW
-                            // before any soft trim this tick (the soft gate below
-                            // reads the fresh c.ws/avail). Carry `emergency_quota`
-                            // forward so the normal step below can only lower the
-                            // quota further, never raise it back above the surge.
-                            quota_cur = emergency_quota;
-                            last_trim_ws = 0;
+                    }
+                    // Soft-trim gate: only lower the quota when system avail is
+                    // actually below floor+256 MiB. Trimming on WS excess alone
+                    // (avail healthy) just writes dirty anon to the pagefile and
+                    // evicts clean pages decode is about to refault — the
+                    // intermittent spike-settle sawtooth seen in Task Manager.
+                    // Bounded-mode avail legitimately hovers ~2.4 GiB in decode, so
+                    // the gate must sit near the floor, not at floor+2 GiB.
+                    // Wave-7 anti-thrash suppression: after a trim,
+                    // shed→refault oscillation is broken by waiting
+                    // (`trim_cooldown`, escalating on ineffective trims),
+                    // released early only when avail recovers above
+                    // floor+3 GiB (engagement + 1 GiB hysteresis: the
+                    // post-window soft gate at floor+256 MiB).
+                    let trim_suppressed = suppress_until.is_some_and(|t| std::time::Instant::now() < t)
+                        && avail_now.is_some_and(|a| a < floor_b + (3u64 << 30));
+                    if (c.working_set > target + target / 4
+                        && avail_now.is_some_and(|a| a < floor_b + (256u64 << 20)))
+                        && !trim_suppressed
+                        && anon_safe_shed_ok(c.working_set as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
+                    {
+                        // Per-trim ws-delta + surge escalation. If the last soft trim did not
+                        // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
+                        // (5 consecutive) AND a 30 s cooldown, lower the soft quota to `target`
+                        // and measure whether it reclaims anything. A surge that still leaves the WS over target
+                        // proves the excess is un-trimmable (locked pages or a re-fault hot set), not a quota mistake.
+                        // The cooldown keeps surges from thrashing the file pages decode reads.
+                        if last_trim_ws > 0 && c.working_set + target / 8 >= last_trim_ws {
+                            ineffective += 1;
+                            // Shed→refault rebound — counted, and the cool-down below
+                            // escalates on the streak (never a larger shed step).
+                            WS_REFUALT_REBOUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
                             ineffective = 0;
-                            let pre_ws = c.ws;
-                            let mut c2 = CountersEx {
-                                cb: std::mem::size_of::<CountersEx>() as u32,
-                                page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
-                                quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
-                                pagefile_usage: 0, peak_pagefile: 0, private_usage: 0,
-                            };
-                            if K32GetProcessMemoryInfo(proc, &mut c2, c2.cb) != 0 {
-                                WS_SHED_BYTES.fetch_add(pre_ws.saturating_sub(c2.ws) as u64, std::sync::atomic::Ordering::Relaxed);
-                                c = c2;
-                                shed_baseline = c.ws;
-                                WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
-                                avail_now = watchdog_avail();
-                                clean_excess = c.ws.saturating_sub(c.private_usage);
+                        }
+                        let hard_due = last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
+                        // Escalate only on LARGE clean excess (WS minus measured
+                        // private commit) — a surge cannot reclaim un-trimmable
+                        // pages and only forces their refault.
+                        if ineffective >= 5 && hard_due
+                            && clean_excess >= HARD_CLEAN_EXCESS_MIN
+                            && anon_safe_shed_ok(c.working_set as u64, c.private_usage as u64, ANON_SAFE_CLEAN_ROOM, rebounds)
+                            && avail_now.is_some_and(|a| a < floor_b + (1u64 << 30))
+                        {
+                            ineffective = 0;
+                            if trimmer.trim(target) {
+                                hard_trims += 1;
+                                last_hard = Some(std::time::Instant::now());
+                                HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                suppress_until = Some(std::time::Instant::now() + trim_cooldown(quota_step(c.working_set.saturating_sub(target), true), ineffective));
+                                eprintln!("working-set governor: soft surge #{} (quota lowered to {} MiB) after ineffective soft trims; ws {} MiB, target {} MiB", hard_trims, target >> 20, c.working_set >> 20, target >> 20);
+                                // Re-measure before the soft trim below, so it
+                                // steps from the fresh WS. Carry `target` forward
+                                // so the normal step cannot raise the quota back
+                                // above the surge.
+                                quota_cur = target;
+                                last_trim_ws = 0;
+                                let pre_ws = c.working_set;
+                                if let Some(c2) = windows_controls::process_memory_counters() {
+                                    WS_SHED_BYTES.fetch_add(pre_ws.saturating_sub(c2.working_set) as u64, std::sync::atomic::Ordering::Relaxed);
+                                    c = c2;
+                                    shed_baseline = c.working_set;
+                                    WS_OVER_TARGET.store(c.working_set.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
+                                    avail_now = watchdog_avail();
+                                }
                             }
                         }
-                        // Soft-trim gate: only lower the quota when system avail is
-                        // actually below floor+256 MiB. Trimming on WS excess alone
-                        // (avail healthy) just writes dirty anon to the pagefile and
-                        // evicts clean pages decode is about to refault — the
-                        // intermittent spike-settle sawtooth seen in Task Manager.
-                        // Bounded-mode avail legitimately hovers ~2.4 GiB in decode, so
-                        // the gate must sit near the floor, not at floor+2 GiB.
-                        // Wave-7 anti-thrash suppression: after a trim,
-                        // shed→refault oscillation is broken by waiting
-                        // (`trim_cooldown`, escalating on ineffective trims),
-                        // released early only when avail recovers above
-                        // floor+3 GiB (engagement + 1 GiB hysteresis: the
-                        // post-window soft gate at floor+256 MiB).
-                        let trim_suppressed = suppress_until.is_some_and(|t| std::time::Instant::now() < t)
-                            && avail_now.is_some_and(|a| a < floor_b + (3u64 << 30));
-                        if (c.ws > target + target / 4
-                            && avail_now.is_some_and(|a| a < floor_b + (256u64 << 20)))
-                            && !trim_suppressed
-                            && anon_safe_shed_ok(c.ws as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
-                        {
-                            // Per-trim ws-delta + surge escalation. If the last soft trim did not
-                            // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
-                            // (5 consecutive) AND a 30 s cooldown, lower the soft quota to `target`
-                            // and measure whether it reclaims anything. A surge that still leaves the WS over target
-                            // proves the excess is un-trimmable (locked pages or a re-fault hot set), not a quota mistake.
-                            // The cooldown keeps surges from thrashing the file pages decode reads.
-                            if last_trim_ws > 0 && c.ws + target / 8 >= last_trim_ws {
-                                ineffective += 1;
-                                // Shed→refault rebound — counted, and the cool-down below
-                                // escalates on the streak (never a larger shed step).
-                                WS_REFUALT_REBOUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            } else {
-                                ineffective = 0;
-                            }
-                            let hard_due = last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
-                            // Escalate only on LARGE clean excess (WS minus measured
-                            // private commit) — a surge cannot reclaim un-trimmable
-                            // pages and only forces their refault.
-                            if ineffective >= 5 && hard_due
-                                && clean_excess >= HARD_CLEAN_EXCESS_MIN
-                                && anon_safe_shed_ok(c.ws as u64, c.private_usage as u64, ANON_SAFE_CLEAN_ROOM, rebounds)
-                                && avail_now.is_some_and(|a| a < floor_b + (1u64 << 30))
-                            {
-                                ineffective = 0;
-                                if soft_quota_trim(proc, target) {
-                                    hard_trims += 1;
-                                    last_hard = Some(std::time::Instant::now());
-                                    HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    suppress_until = Some(std::time::Instant::now() + trim_cooldown(quota_step(c.ws.saturating_sub(target), true), ineffective));
-                                    eprintln!("working-set governor: soft surge #{} (quota lowered to {} MiB) after ineffective soft trims; ws {} MiB, target {} MiB", hard_trims, target >> 20, c.ws >> 20, target >> 20);
-                                    // Re-measure before the soft trim below, so it
-                                    // steps from the fresh WS. Carry `target` forward
-                                    // so the normal step cannot raise the quota back
-                                    // above the surge.
-                                    quota_cur = target;
-                                    last_trim_ws = 0;
-                                    let pre_ws = c.ws;
-                                    let mut c2 = CountersEx {
-                                        cb: std::mem::size_of::<CountersEx>() as u32,
-                                        page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
-                                        quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
-                                        pagefile_usage: 0, peak_pagefile: 0, private_usage: 0,
-                                    };
-                                    if K32GetProcessMemoryInfo(proc, &mut c2, c2.cb) != 0 {
-                                        WS_SHED_BYTES.fetch_add(pre_ws.saturating_sub(c2.ws) as u64, std::sync::atomic::Ordering::Relaxed);
-                                        c = c2;
-                                        shed_baseline = c.ws;
-                                        WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
-                                        avail_now = watchdog_avail();
-                                    }
-                                }
-                            }
-                            last_trim_ws = c.ws;
-                            let (mut cur_min, mut _cur_max) = (0usize, 0usize);
-                            if GetProcessWorkingSetSize(proc, &mut cur_min, &mut _cur_max) == 0 {
-                                cur_min = 0;
-                            }
-                            // A literal 0 minimum is rejected (err 87) where a
-                            // quota floor exists; 204800 is the observed
-                            // default minimum quota.
-                            // Gradual quota lowering: step the quota down toward
-                            // target by clamp(excess/2, 256 MiB, 1 GiB) under avail
-                            // pressure instead of a flat 256 MiB — fault-in runs
-                            // >=768 MiB/s, so a flat step can never catch up and
-                            // periodically forces a full quota surge. Half-the-excess
-                            // (capped at 1 GiB) sheds faster than faults arrive while
-                            // still avoiding a one-shot cut's write/read spike pair.
-                            // Raises apply immediately.
-                            let step = quota_step(
-                                c.ws.saturating_sub(target),
-                                avail_now.is_some_and(|a| a < floor_b + (2u64 << 30)),
-                            );
-                            if quota_cur == 0 || quota_cur > target + step {
-                                quota_cur = (if quota_cur == 0 { c.ws } else { quota_cur }).saturating_sub(step).max(target);
-                            } else if quota_cur < target {
-                                quota_cur = target;
-                            }
-                            let quota = quota_cur;
-                            let qmin = if cur_min == usize::MAX || cur_min > quota || cur_min == 0 {
-                                204800usize.min(quota)
-                            } else {
-                                cur_min
-                            };
-                            // Variant fallback: first success wins and is remembered;
-                            // logged once per variant discovery.
-                            let mut ok = false;
-                            let mut used = variant;
-                            if variant == 0 || variant == 1 {
-                                if SetProcessWorkingSetSizeEx(proc, qmin, quota, 0) != 0 { ok = true; used = 1; }
-                            }
-                            if !ok && (variant == 0 || variant == 2) {
-                                if SetProcessWorkingSetSizeEx(proc, 0, quota, 0) != 0 { ok = true; used = 2; }
-                            }
-                            if !ok && (variant == 0 || variant == 3) {
-                                if SetProcessWorkingSetSize(proc, qmin, quota) != 0 { ok = true; used = 3; }
-                            }
-                            if ok {
-                                if variant == 0 {
-                                    variant = used;
-                                    eprintln!("working-set governor: trim variant {variant} active (target {} MiB)", target >> 20);
-                                }
-                                trims += 1;
-                                WS_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                suppress_until = Some(std::time::Instant::now() + trim_cooldown(step, ineffective));
-                                if last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
-                                    last_log = Some(std::time::Instant::now());
-                                    eprintln!("working-set governor: trim #{trims}: ws {} MiB above target {} MiB (private {} MiB), quota lowered", c.ws >> 20, target >> 20, private_commit >> 20);
-                                }
-                            } else if !logged_fail {
-                                logged_fail = true;
-                                eprintln!("working-set governor: all trim variants refused (target {} MiB, err {})", target >> 20, GetLastError());
+                        last_trim_ws = c.working_set;
+                        // Gradual quota lowering: step the quota down toward
+                        // target by clamp(excess/2, 256 MiB, 1 GiB) under avail
+                        // pressure instead of a flat 256 MiB — fault-in runs
+                        // >=768 MiB/s, so a flat step can never catch up and
+                        // periodically forces a full quota surge. Half-the-excess
+                        // (capped at 1 GiB) sheds faster than faults arrive while
+                        // still avoiding a one-shot cut's write/read spike pair.
+                        // Raises apply immediately.
+                        let step = quota_step(
+                            c.working_set.saturating_sub(target),
+                            avail_now.is_some_and(|a| a < floor_b + (2u64 << 30)),
+                        );
+                        if quota_cur == 0 || quota_cur > target + step {
+                            quota_cur = (if quota_cur == 0 { c.working_set } else { quota_cur }).saturating_sub(step).max(target);
+                        } else if quota_cur < target {
+                            quota_cur = target;
+                        }
+                        let quota = quota_cur;
+                        // Physical trim via the trimmer (variant fallback +
+                        // discovery/failure-once logging inside
+                        // windows_controls); quota_cur state and trim
+                        // accounting stay here.
+                        if trimmer.trim(quota) {
+                            trims += 1;
+                            WS_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            suppress_until = Some(std::time::Instant::now() + trim_cooldown(step, ineffective));
+                            if last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+                                last_log = Some(std::time::Instant::now());
+                                eprintln!("working-set governor: trim #{trims}: ws {} MiB above target {} MiB (private {} MiB), quota lowered", c.working_set >> 20, target >> 20, private_commit >> 20);
                             }
                         }
                     }
