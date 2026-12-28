@@ -7178,6 +7178,54 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_gemv_f_vec4_and_unaligned() -> anyhow::Result<()> {
+    const ROWS: usize = 64;
+    let mut max_error = 0.0f32;
+    for (cols, nt, unaligned) in [
+        (2304usize, 1usize, false),
+        (2304, 4, false),
+        (896, 1, false),
+        (896, 4, false),
+        (2304, 1, true),
+        (896, 4, true),
+    ] {
+        let mut vk = Vk::new(0)?;
+        vk.set_mellum_projections();
+        let gpu = &vk as &dyn Backend;
+        let x_off = usize::from(unaligned);
+        let weights: Vec<f32> = (0..ROWS * cols).map(|i| ((i * 17 + cols) % 31) as f32 / 16.0 - 1.0).collect();
+        let input: Vec<f32> = (0..x_off + nt * cols).map(|i| ((i * 13 + nt) % 29) as f32 / 16.0 - 0.875).collect();
+        let w_buf = gpu.zeros::<f32>(weights.len())?;
+        let x_buf = gpu.zeros::<f32>(input.len())?;
+        let y_buf = gpu.zeros::<f32>(nt * ROWS)?;
+        gpu.put(&weights, &w_buf, 0)?;
+        gpu.put(&input, &x_buf, 0)?;
+        let w = GpuTensor::new(GgmlType::F32, ROWS, cols, w_buf);
+        gpu.gemvq(&w, x_buf.addr() + (4 * x_off) as u64, cols, 0, y_buf.addr(), ROWS, nt)?;
+        let pipes: Vec<_> = vk.0.st().pipes.keys()
+            .filter(|(name, _)| *name == "gemv_f")
+            .cloned().collect();
+        assert_eq!(pipes.len(), 1, "cols={cols} nt={nt} unaligned={unaligned}");
+        let want_spec: &[u32] = if unaligned { &[nt as u32, 32] } else { &[nt as u32, 32, 1] };
+        assert_eq!(&pipes[0].1[5..], want_spec, "cols={cols} nt={nt} unaligned={unaligned}");
+        let actual = gpu.get::<f32>(&y_buf, 0, nt * ROWS)?;
+        for t in 0..nt {
+            let x = &input[x_off + t * cols..][..cols];
+            for r in 0..ROWS {
+                let wr = &weights[r * cols..][..cols];
+                let expected = wr.iter().zip(x).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>() as f32;
+                let err = (actual[t * ROWS + r] - expected).abs();
+                max_error = max_error.max(err);
+                assert!(err <= 1e-4, "cols={cols} nt={nt} unaligned={unaligned} t={t} r={r}: {} vs {expected}", actual[t * ROWS + r]);
+            }
+        }
+    }
+    eprintln!("Mellum gemv_f vec4/unaligned: max dot error {max_error}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
 fn mellum_vulkan_q8_1_activation() -> anyhow::Result<()> {
     let mut vk = Vk::new(0)?;
     vk.set_mellum_projections();
