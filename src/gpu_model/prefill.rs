@@ -1918,6 +1918,7 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+    use crate::gpu_model::Parked;
 
     #[test]
     fn gather_counts_chunks_once_even_with_many_layers() {
@@ -1925,7 +1926,6 @@ mod tests {
         for layers in [0, 0, 10, 4, 0] { stats.record(layers); }
         assert_eq!((stats.gathered, stats.chunks), (2, 5));
     }
-
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -2629,6 +2629,7 @@ mod tests {
         let host_off = stub_cvec_host(2, 64, 1.0, false);
         let host_other = stub_cvec_host(2, 64, 2.0, true);
 
+
         {
             let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
             gm.short = 1;
@@ -2758,5 +2759,100 @@ mod tests {
         gm.set_cvec_enabled(false).unwrap();
         let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
         assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
+    }
+
+
+
+    #[test]
+    fn prompt_cache_distinguishes_same_shape_adapter_weights() {
+        let path = write_tiny_mtp_gguf("pc_lora", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let fingerprint = |a: f32, b: f32| {
+            let mut m = Model::load(&gg).unwrap();
+            let entry = crate::model::LoraEntry {
+                rank: 1, in_dim: 64, out_dim: 64, n_expert: 1,
+                a: vec![vec![a; 64]], b: vec![vec![b; 64]],
+            };
+            m.loras.push(crate::model::Lora {
+                scale: 1.0, alpha: 1.0, entries: [("blk.0.attn_q.weight".into(), entry)].into(),
+            });
+            let gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 0).unwrap();
+            gm.prompt_cache_fingerprint()
+        };
+        let fp = fingerprint(1.0, 1.0);
+        assert_eq!(fp, fingerprint(1.0, 1.0));
+        assert_ne!(fp, fingerprint(2.0, 1.0));
+        assert_ne!(fp, fingerprint(1.0, 2.0));
+    }
+
+    /// K/V format collision: two models with the same row widths but different K/V mode identifiers must have
+    /// different fingerprints. A width match alone is not format compatibility.
+    #[test]
+    fn prompt_cache_kv_format_collision_is_rejected() {
+        let path = write_tiny_mtp_gguf("pc_kv_collide", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+        let fp_default = gm.prompt_cache_fingerprint();
+        // Simulate a different K/V mode (e.g. q4 vs turbo4) by changing kv_kind directly.
+        gm.kv_kind = ("q4".to_string(), "turbo4".to_string());
+        let fp_changed = gm.prompt_cache_fingerprint();
+        assert_ne!(fp_default, fp_changed, "K/V mode change must alter the fingerprint");
+    }
+
+    /// sys flag preservation: a parked state with sys=true must survive save/load round-trip.
+    #[test]
+    fn prompt_cache_sys_flag_survives_save_load() {
+        let path = write_tiny_mtp_gguf("pc_sys_flag", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_sys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sys.stratapc");
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            gm.prefill(&[1, 2, 3]).unwrap();
+            gm.save_state().unwrap();
+            // save_state clears saved_ids; set it so snapshot_saved can capture the state.
+            gm.saved_ids = vec![1, 2, 3];
+            let pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+            gm.insert_parked(Parked { sys: true, ..pk });
+            assert!(gm.parked.iter().any(|p| p.sys), "sys flag must be set before save");
+            gm.save_prompt_cache().unwrap();
+        }
+        {
+            let mut gm2 = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm2.short = 1;
+            gm2.cache_ram = 8 << 20;
+            gm2.load_prompt_cache(&file).unwrap();
+            assert!(gm2.parked.iter().any(|p| p.sys), "sys flag must survive save/load round-trip");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1 format rejection: a v1 cache file must be rejected with a clear error and left untouched.
+    #[test]
+    fn prompt_cache_old_files_are_rejected_without_overwriting() {
+        let path = write_tiny_mtp_gguf("pc_v1_reject", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_v1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("v1.stratapc");
+        for ver in [1u32, 2] {
+            let bytes: Vec<u8> = b"STRATAPC".iter().copied().chain(ver.to_le_bytes()).collect();
+            std::fs::write(&file, &bytes).unwrap();
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm.cache_ram = 8 << 20;
+            let err = gm.load_prompt_cache(&file).unwrap_err().to_string();
+            assert!(err.contains(&format!("version {ver}")), "{err}");
+            assert!(gm.prompt_cache_path.is_none());
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

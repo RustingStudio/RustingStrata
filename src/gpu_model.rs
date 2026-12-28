@@ -992,6 +992,13 @@ pub struct GpuModel<'a> {
     pub cache_ram: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
+    /// Resolved K/V cache mode identifiers (`STRATA_KV_K`/`STRATA_KV_V`, e.g. `("q4", "turbo4")`): part of the cache
+    /// compatibility identity so a q4 and a turbo4 state never share a fingerprint merely because their row widths match.
+    pub kv_kind: (String, String),
+    /// Whether any `parked` state was saved to disk since the last successful write; `save_prompt_cache` skips a
+    /// no-op rewrite when this is false.
+    pub prompt_cache_dirty: bool,
+    adapter_identity: std::sync::OnceLock<Vec<u8>>,
     ctx: usize,
     pub pos: usize,
     /// Scratch name and final row of the latest plain forward. No extra copy during inference.
@@ -1310,6 +1317,13 @@ fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool
         }
     }
     (win, true)
+}
+
+// v1/v2 snapshots predate the system-state marker and stable model/adapter identity.
+const PROMPT_CACHE_VERSION: u32 = 3;
+
+fn kv_kind() -> (String, String) {
+    (crate::cuda::kv_k_mode().to_string(), crate::cuda::kv_v_mode().to_string())
 }
 
 impl<'a> GpuModel<'a> {
@@ -2382,7 +2396,8 @@ impl<'a> GpuModel<'a> {
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), stream: dense_stream, ledger,
-                      kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None })
+                      kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
+                      kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
     }
 
     /// Dense streaming configuration, synchronization, memory, and timing telemetry when active.
@@ -4133,6 +4148,7 @@ impl<'a> GpuModel<'a> {
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
         self.trim_branches();
+        self.prompt_cache_dirty = true;
         let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
         while total > self.cache_ram {
             match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
@@ -4177,7 +4193,7 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    fn persist_parked(&self) {
+    fn persist_parked(&mut self) {
         if self.prompt_cache_path.is_some() {
             if let Err(e) = self.save_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
@@ -4189,7 +4205,7 @@ impl<'a> GpuModel<'a> {
     pub fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.tail().drafts_off.is_some() { return Ok(()) }
-        if !self.saved_ids.is_empty()
+        if !self.prompt_cache_dirty && !self.saved_ids.is_empty()
             && path.exists()
             && self.parked.iter().take(2).any(|pk| pk.owner == self.saved_owner && pk.cvec == self.saved_cvec && pk.ids == self.saved_ids)
         {
@@ -4209,38 +4225,95 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    fn prompt_cache_fingerprint(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.m.cfg.n_layer.hash(&mut h);
-        self.m.cfg.n_embd.hash(&mut h);
-        self.m.cfg.n_vocab.hash(&mut h);
-        self.m.cfg.n_head.hash(&mut h);
-        self.m.cfg.n_head_kv.hash(&mut h);
-        self.m.cfg.head_dim.hash(&mut h);
-        self.m.cfg.ssm_d_inner.hash(&mut h);
-        self.m.cfg.ssm_d_state.hash(&mut h);
-        if let Some(q) = &self.qsa { q.ring[0].len().hash(&mut h); }
+    /// Stable, versioned cache identity: format version, model architecture and config, resolved K/V modes,
+    /// context/chunk, MTP draft length, part layout and row widths. Hashed with FNV-1a (stable across Rust releases,
+    /// unlike `DefaultHasher`). A width match alone (q4 vs turbo4) is not compatibility.
+    fn prompt_cache_identity(&self) -> Vec<u8> {
+        let c = &self.m.cfg;
+        let mut b = Vec::new();
+        b.extend_from_slice(&PROMPT_CACHE_VERSION.to_le_bytes());
+        b.extend_from_slice(&(c.arch.len() as u32).to_le_bytes());
+        b.extend_from_slice(c.arch.as_bytes()); // arch string
+        // GGUF header identity includes every shard's header and file size. It is a cheap guard, not a proof
+        // that tensor payloads match; full weight hashing remains too expensive on the load path.
+        let (model_size, model_header_hash) = self.m.w.g.header_hash();
+        b.extend_from_slice(&model_size.to_le_bytes());
+        b.extend_from_slice(&model_header_hash.to_le_bytes());
+        b.extend_from_slice(&(c.n_layer as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_embd as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_head as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_head_kv as u32).to_le_bytes());
+        b.extend_from_slice(&(c.head_dim as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_vocab as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_rot as u32).to_le_bytes());
+        b.extend_from_slice(&(c.ssm_d_inner as u32).to_le_bytes());
+        b.extend_from_slice(&(c.ssm_d_state as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_nextn as u32).to_le_bytes());
+        b.extend_from_slice(&(self.kv_kind.0.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.kv_kind.0.as_bytes());
+        b.extend_from_slice(&(self.kv_kind.1.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.kv_kind.1.as_bytes());
+        b.extend_from_slice(&(self.ctx as u32).to_le_bytes());
         #[cfg(feature = "cvec")]
-        if let Some(cv) = &self.cvec { cv.digest.hash(&mut h); }
+        if let Some(cv) = &self.cvec { b.extend_from_slice(&cv.digest.to_le_bytes()); }
+        // A replacement adapter can have exactly the same shapes. Read its weights only on first cache use.
+        b.extend_from_slice(self.adapter_identity.get_or_init(|| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(self.m.loras.len() as u32).to_le_bytes());
+            for lora in &self.m.loras {
+                b.extend_from_slice(&lora.scale.to_le_bytes());
+                b.extend_from_slice(&lora.alpha.to_le_bytes());
+                b.extend_from_slice(&(lora.entries.len() as u32).to_le_bytes());
+                let mut names: Vec<&String> = lora.entries.keys().collect();
+                names.sort();
+                for name in names {
+                    b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    b.extend_from_slice(name.as_bytes());
+                    let e = &lora.entries[name];
+                    b.extend_from_slice(&(e.rank as u32).to_le_bytes());
+                    b.extend_from_slice(&(e.in_dim as u32).to_le_bytes());
+                    b.extend_from_slice(&(e.out_dim as u32).to_le_bytes());
+                    b.extend_from_slice(&(e.n_expert as u32).to_le_bytes());
+                    let bytes = e.a.iter().chain(&e.b).flatten().flat_map(|x| x.to_le_bytes());
+                    b.extend_from_slice(&crate::gguf::fnv1a64_iter(bytes).to_le_bytes());
+                }
+            }
+            b
+        }));
+
         let mut p = Some(self);
         while let Some(q) = p {
-            q.layers.len().hash(&mut h);
-            q.kv_bufs().len().hash(&mut h);
-            for (b, r) in q.kv_bufs() { (b.len() / r).hash(&mut h); }
+            b.extend_from_slice(&(q.layers.len() as u32).to_le_bytes());
+            b.extend_from_slice(&(q.kv_bufs().len() as u32).to_le_bytes());
+            for (buf, rows) in q.kv_bufs() {
+                b.extend_from_slice(&((buf.len() / rows) as u32).to_le_bytes());
+            }
             p = q.next.as_deref();
         }
-        h.finish()
+        b
     }
 
-    /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
-    pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
+    fn prompt_cache_fingerprint(&self) -> u64 {
+        crate::gguf::fnv1a64(&self.prompt_cache_identity())
+    }
+
+    /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path`, skipping a no-op rewrite when nothing
+    /// changed since the last save.
+    pub fn save_prompt_cache(&mut self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
-        let entries: Vec<&Parked> = self.parked.iter().take(4).collect();
-        self.write_states(path, &entries)
+        if !self.prompt_cache_dirty {
+            crate::detail!("prompt cache: nothing changed since the last save, skipping rewrite");
+            return Ok(());
+        }
+        let result = self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>());
+        if result.is_ok() { self.prompt_cache_dirty = false; }
+        result
+
     }
 
-    /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
+    /// Write `entries` to `path` (a temporary file, fsynced, renamed over the old file, then the parent directory
+    /// fsynced), in the format `read_states` reads. Version 3 records the `sys` flag per entry.
     fn write_states(&self, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
         use std::io::Write;
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
@@ -4251,20 +4324,19 @@ impl<'a> GpuModel<'a> {
         let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
-        let ver = if self.has_cvec() { 2u32 } else { 1u32 };
         w.write_all(b"STRATAPC")?;
-        w.write_all(&ver.to_le_bytes())?;
+        w.write_all(&PROMPT_CACHE_VERSION.to_le_bytes())?;
+
         w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
-            if ver >= 2 {
-                w.write_all(&[u8::from(pk.cvec)])?;
-            }
+            w.write_all(&[u8::from(pk.cvec)])?;
             w.write_all(&pk.owner.to_le_bytes())?;
             w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
             for &id in &pk.ids {
                 w.write_all(&id.to_le_bytes())?;
             }
+            w.write_all(&(pk.sys as u32).to_le_bytes())?; // system-prompt marker
             w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
             for part in &pk.parts {
                 w.write_all(&part.ple_prev[0].to_le_bytes())?;
@@ -4282,8 +4354,14 @@ impl<'a> GpuModel<'a> {
             }
         }
         w.flush()?;
-        drop(w);
+        w.into_inner()?.sync_all()?;
         std::fs::rename(&tmp, path)?;
+        // Windows cannot open a directory with File::open. The file itself was synced above.
+        #[cfg(unix)]
+        {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -4313,6 +4391,7 @@ impl<'a> GpuModel<'a> {
             total_bytes += pk.bytes();
             self.insert_parked(pk);
         }
+        self.prompt_cache_dirty = false;
         if !self.parked.is_empty() {
             crate::say!(
                 "warm start: loaded {} cached prefix state(s) ({total_toks} tokens, {:.1} MB) from {}",
@@ -4341,7 +4420,8 @@ impl<'a> GpuModel<'a> {
         let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
         let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1 || ver == 2, "unsupported prompt cache version {ver}");
+        ensure!(ver == PROMPT_CACHE_VERSION,
+            "prompt cache version {ver} is not compatible (expected {PROMPT_CACHE_VERSION}), use a new cache path");
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
@@ -4351,13 +4431,11 @@ impl<'a> GpuModel<'a> {
         let n_parts_expected = self.parts().count();
         let mut loaded = Vec::new();
         for _ in 0..n_entries {
-            let cvec = if ver >= 2 {
+            let cvec = {
                 let mut b = [0u8; 1];
                 r.read_exact(&mut b)?;
                 ensure!(b[0] <= 1, "corrupt prompt cache cvec flag");
                 b[0] != 0
-            } else {
-                false
             };
             r.read_exact(&mut u8b)?;
             let owner = u64::from_le_bytes(u8b);
@@ -4371,6 +4449,8 @@ impl<'a> GpuModel<'a> {
                 r.read_exact(&mut u4)?;
                 ids.push(u32::from_le_bytes(u4));
             }
+            r.read_exact(&mut u4)?; // system-prompt marker
+            let sys = u32::from_le_bytes(u4) != 0;
             r.read_exact(&mut u4)?;
             let n_parts = u32::from_le_bytes(u4) as usize;
             ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
@@ -4404,7 +4484,8 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts, sys: false, cvec });
+            loaded.push(Parked { ids, owner, parts, sys, cvec });
+
         }
         Ok(loaded)
     }

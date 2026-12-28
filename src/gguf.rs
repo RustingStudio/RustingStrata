@@ -1142,8 +1142,12 @@ fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u6
 
 /// FNV-1a, 64-bit: a stable hash (the std hasher is not stable across versions).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_iter(bytes.iter().copied())
+}
+
+pub(crate) fn fnv1a64_iter(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
+    for b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x100000001b3);
     }
