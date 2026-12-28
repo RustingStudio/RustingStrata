@@ -153,23 +153,26 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 
 ### RAM watchdog
 
-Every generate-class run (`generate`/`chat`/`serve`/`bench`) arms a RAM watchdog at runner entry. It polls
-available RAM every 500 ms and hard-exits the process (exit code 3, with a `*** RAM WATCHDOG TRIP [...]` line on
-stderr) to stop dirty pages spilling to the pagefile and wearing the SSD. It never trips on healthy high
-utilization; it trips only near the floor or on detected spill, pagefile growth, or read storms.
+Every generate-class run (`generate`/`chat`/`serve`/`bench`/`score`/`perplexity`/`rpc-worker`) arms the RAM
+watchdog and the working-set governor at `run()` entry (all architectures, including own-arch/Spark CPU paths)
+and again at runner entry. The watchdog polls available RAM every 500 ms and hard-exits the process (exit code
+3, with a `*** RAM WATCHDOG TRIP [...]` line on stderr) to stop dirty pages spilling to the pagefile and wearing
+the SSD. It never trips on healthy high utilization; it trips only near the floor or on detected spill,
+pagefile growth, or read storms.
 
 - `STRATA_RAM_FLOOR_MB` sets the floor in MiB (default 2048, clamped 512-16384). There is no kill-switch: the
   floor is always armed. A machine already below the floor trips after ~2 s by design; lower the floor (minimum
   512) only if you accept the spill risk.
 - `STRATA_WD_READ_STORM=0` disables only the ungated read-storm sub-trips (scattered-ops, sustained-bandwidth,
   and decode-amplification trips). The floor, spill, pagefile, and saturation-zone trips stay armed.
-- Windows gets the full set. Linux is partial: below-floor and swap-pagefile trips work, but the process-IO and
-  read-storm trips are inert (no counters). On other platforms the watchdog does not spawn at all, since
-  available RAM cannot be measured there.
-- Without a working-set governor, the trim-based trips read zero trims and stay inert; the floor and spill
-  trips need no governor.
-- Limitation: code paths that bypass `Engine::runner` (for example library embedding or a custom harness)
-  are not covered. The watchdog arms only on the runner path.
+- Windows gets the full set: the governor trims the working set toward measured private commit plus file room
+  (soft quota only, never below private + 512 MiB, so dirty anon is never forced to spill), and the trim-based
+  thrash trips are live. `STRATA_WS_CAP_MB` tightens the governor target only, never below private + 2 GiB.
+- Linux is watchdog-only (the governor is Windows-only): below-floor and swap-pagefile trips work, but the
+  process-IO and read-storm trips are inert (no counters). On other platforms the watchdog does not spawn at
+  all, since available RAM cannot be measured there.
+- Limitation: library embedding that bypasses both `run()` and `Engine::runner` (for example a custom
+  harness) is not covered.
 
 ## Docs
 

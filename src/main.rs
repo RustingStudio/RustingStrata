@@ -1099,13 +1099,14 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
-        // Wave 7: RAM watchdog armed UNCONDITIONALLY at runner entry — before
-        // fill, prefill and decode, independent of bounded mode, projection
-        // registration, window state or the bounded latch (it is the
-        // last-resort disk guard; see memory::spawn_ram_watchdog). Every
-        // generate-class entry point (generate/chat/serve/bench) funnels
-        // through here; spawn is once-per-process.
-        rusting_strata::memory::spawn_ram_watchdog();
+        // RAM guards (watchdog + working-set governor) armed UNCONDITIONALLY
+        // at runner entry — before fill, prefill and decode, independent of
+        // bounded mode, projection registration, window state or the bounded
+        // latch (the watchdog is the last-resort disk guard; see
+        // memory::arm_ram_guards). Spawn is once-per-process; generate-class
+        // commands also arm at run() entry so models that never reach a
+        // runner (own-arch/Spark CPU paths) are covered too.
+        rusting_strata::memory::arm_ram_guards();
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
@@ -3098,6 +3099,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     if std::arch::is_x86_feature_detected!("avx2") {
         say!("warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with \
                    RUSTFLAGS=\"-C target-cpu=native\" (or x86-64-v3), or use a release binary.");
+    }
+    // Arm the RAM guards (watchdog + working-set governor) for every
+    // generate-class command, all architectures: models that never reach
+    // Engine::runner (own-arch/Spark CPU paths) still get spill protection.
+    // Info/tokenize/stats/update/check/interface/calibrate do not arm.
+    if matches!(&cmd, Cmd::RpcWorker { .. } | Cmd::Score { .. } | Cmd::Generate { .. } | Cmd::Perplexity { .. } | Cmd::Bench { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }) {
+        rusting_strata::memory::arm_ram_guards();
     }
     match cmd {
         Cmd::Stats => {
