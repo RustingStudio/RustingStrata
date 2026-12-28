@@ -1650,6 +1650,11 @@ pub trait Backend: Send {
         Ok(false)
     }
 
+    /// Whether the routed down projection needs the unquantized SwiGLU output for this token batch.
+    fn moe_down_needs_float_input(&self, ty: GgmlType, _cols: usize, _tokens: usize) -> bool {
+        self.gemv_input(ty) != GemvInput::Q8_32
+    }
+
     /// `moe_gemv` of the down experts (`k` slots per token, x pre-quantized at `xq` when not 0) into `ye`, then
     /// `moe_combine` of ye into x.
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,

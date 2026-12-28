@@ -7356,15 +7356,17 @@ impl<'a> GpuModel<'a> {
                     if !fast { self.mailbox_writes.set(self.mailbox_writes.get() + 1); }
                     // The previous token's routing of this layer, for the next token's prefetch (R3a).
                     let pid = self.pids.as_ref().map_or(0, |b| b.addr() + (4 * k * il) as u64);
-                    // Resuming: what the skipped part left (the swiglu_q of Vulkan, the only backend that resumes).
-                    if resume { dq = if g.gemv_input(md.ty) != crate::backend::GemvInput::Q8_32 { 0 } else { p("ffq") }; }
+                    let down_float = g.moe_down_needs_float_input(md.ty, md.cols, nt);
+                    // Resuming: reuse the activation representation the skipped SwiGLU produced.
+                    if resume { dq = if down_float { 0 } else { p("ffq") }; }
                     // Gyro files: the routed experts read the rotated h ("hr") and the rotated SwiGLU output, both as
                     // floats (`config::Hadamard`). The CPU worker rotates the plain h of the mailbox itself.
                     let rot = self.hada.as_ref().zip(c.hadamard.as_ref());
                     let hx = if rot.is_some() { p("hr") } else { p("h") };
                     let swd = || match rot {
                         Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), c.n_ff_exp, r.block, kt).map(|_| 0),
-                        None => sw(md.ty, "ge", "ue", c.n_ff_exp, kt, "ffq"),
+                        None if down_float => g.swiglu(p("ge"), p("ue"), kt * c.n_ff_exp).map(|_| 0),
+                        None => g.swiglu_q(p("ge"), p("ue"), c.n_ff_exp, kt, p("ffq")),
                     };
                     // The host share needs the CPU part (a mailbox) and a backend that is not resuming.
                     let hs = self.host_exp.as_ref().filter(|_| !fast && !resume && rot.is_none())
@@ -7415,9 +7417,7 @@ impl<'a> GpuModel<'a> {
                     if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt)?; }
                     if fast { route()?; }
                     // A backend whose batch runs in order (HIP) does the routed and the shared SwiGLU in one launch.
-                    let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps()
-                        && g.gemv_input(md.ty) == crate::backend::GemvInput::Q8_32
-                        && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0
+                    let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps() && !down_float && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0
                         && shared.as_ref().is_some_and(|s| g.gemv_input(s.down.ty) == crate::backend::GemvInput::Q8_32);
                     let mut gu_fused = false;
                     g.batch(&mut || {

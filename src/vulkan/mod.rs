@@ -1892,9 +1892,16 @@ impl Vk {
     /// The reference Vulkan Q8_0 GEMV dequantizes when integer dot is unavailable.
     /// For single activations on Intel, MMVQ starts at width 2048.
     fn mellum_q8_float_gemv(&self, ty: GgmlType, cols: usize, nt: usize) -> bool {
-        if !self.gemv_needs_float_input(ty) { return false; }
-        let vendor = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) }.vendor_id;
-        !self.0.dp4 || (vendor == 0x8086 && nt == 1 && cols < 2048)
+        self.gemv_needs_float_input(ty) && (!self.0.dp4 || self.intel_short_single_gemv(cols, nt))
+    }
+
+    fn intel_short_single_gemv(&self, cols: usize, tokens: usize) -> bool {
+        tokens == 1 && cols < 2048
+            && unsafe { self.0.instance.get_physical_device_properties(self.0.pd) }.vendor_id == 0x8086
+    }
+
+    fn mellum_q45_down_float_gemv(&self, ty: GgmlType, cols: usize, tokens: usize) -> bool {
+        self.6 && matches!(ty, GgmlType::Q4_0 | GgmlType::Q5_0) && self.intel_short_single_gemv(cols, tokens)
     }
 
     fn quant_projection(&self, ty: GgmlType, x: u64, xs: usize, cols: usize, nt: usize) -> anyhow::Result<()> {
@@ -2847,10 +2854,10 @@ impl Backend for Vk {
         self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
-        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
+        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1), false)
     }
     fn moe_gemv_dup(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
-        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, max_dup)
+        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, max_dup, false)
     }
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()> {
         self.run("dequant", &self.wspec(w.ty), [rows, 1, 1], &[&w.ptr, &out, &gemv_cols(0, w.ty, w.cols)?, &w.scale])
@@ -3992,10 +3999,14 @@ impl Backend for Vk {
         if mb != 0 { self.0.skip_rest(&mut self.0.st())?; }
         Ok(())
     }
+    fn moe_down_needs_float_input(&self, ty: GgmlType, cols: usize, tokens: usize) -> bool {
+        self.gemv_needs_float_input(ty) || self.mellum_q45_down_float_gemv(ty, cols, tokens)
+    }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
-            self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
+        let float_down = self.mellum_q45_down_float_gemv(ty, cols, t);
+        if float_down || t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+            self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t, float_down)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
         // Rows per workgroup as moe_gemv's rows per subgroup: each subgroup takes a slot.
@@ -4080,13 +4091,13 @@ impl Vk {
         }
         None
     }
-    fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, tokens: usize) -> anyhow::Result<()> {
+    fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, tokens: usize, float_down: bool) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, input_rows) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
         // The reference indexed GEMV selects MMVQ using the token dimension (src1->ne[2]).
         // Down projections have one distinct activation row per routed expert.
-        if ty.float_x() || self.mellum_q8_float_gemv(ty, cols, tokens) {
+        if float_down || ty.float_x() || self.mellum_q8_float_gemv(ty, cols, tokens) {
             let z = if pair.is_some() { 2 } else { 1 };
             let mut vec_spec = [1; 6];
             vec_spec[..ws.len()].copy_from_slice(&ws);
@@ -5367,8 +5378,8 @@ mod tests {
             vk.memset(&y_ref).unwrap();
             vk.memset(&y_got).unwrap();
             // Reference: max_dup = 1 (no dedup, single-slot path) vs max_dup = 4 (ballot dedup + preload2 + rpw > 1)
-            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_ref.addr(), None, xq_b.addr(), 1).unwrap();
-            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_got.addr(), None, xq_b.addr(), 4).unwrap();
+            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_ref.addr(), None, xq_b.addr(), 1, false).unwrap();
+            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_got.addr(), None, xq_b.addr(), 4, false).unwrap();
             assert_eq!(read_f32(&vk, &y_got, ids.len() * rows), read_f32(&vk, &y_ref, ids.len() * rows),
                 "moe_gemv_q mismatch ty={:?} {}x{} xg={}", ty, rows, cols, xg);
         }
@@ -6971,6 +6982,134 @@ fn mellum_vulkan_expert_down_dispatch() -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
+    use crate::backend::INDIRECT_STRIDE_FLAG;
+
+    const TOP_K: usize = 8;
+    const ROWS: usize = 5;
+    const WEIGHT_OFFSET: usize = 32;
+    let mut max_error = 0.0f32;
+    let mut cases = 0;
+    for ty in [GgmlType::Q4_0, GgmlType::Q5_0] {
+        let code_count = if ty == GgmlType::Q4_0 { 16 } else { 32 };
+        for (mellum, cols, tokens, float) in [
+            (true, 896, 1, true),
+            (true, 896, 2, false),
+            (true, 2304, 1, false),
+            (true, 2304, 2, false),
+            (false, 896, 1, false),
+        ] {
+            let mut vk = Vk::new(0)?;
+            let vendor = unsafe { vk.0.instance.get_physical_device_properties(vk.0.pd) }.vendor_id;
+            ensure!(vendor == 0x8086 && vk.0.dp4, "requires Intel Vulkan with signed integer dot products");
+            if mellum { vk.set_mellum_projections(); }
+            let gpu = &vk as &dyn Backend;
+            assert_eq!(gpu.moe_down_needs_float_input(ty, cols, tokens), float);
+            assert!(!gpu.gemv_needs_float_input(ty));
+
+            let routes = tokens * TOP_K;
+            let row_bytes = cols / 32 * ty.block_bytes();
+            let slot_stride = (WEIGHT_OFFSET + ROWS * row_bytes).next_multiple_of(32);
+            let mut weights = vec![0u8; TOP_K * slot_stride];
+            let mut dequantized = vec![vec![0.0f32; cols]; TOP_K * ROWS];
+            for (expert, slot) in weights.chunks_exact_mut(slot_stride).enumerate() {
+                let matrix = &mut slot[WEIGHT_OFFSET..][..ROWS * row_bytes];
+                for (row, bytes) in matrix.chunks_exact_mut(row_bytes).enumerate() {
+                    for (b, block) in bytes.chunks_exact_mut(ty.block_bytes()).enumerate() {
+                        let scale = (1 + (expert + row + b) % 7) as f32 / 64.0;
+                        block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+                        let codes: [u8; 32] = std::array::from_fn(|j| ((j * 13 + b * 7 + row * 5 + expert * 3) % code_count) as u8);
+                        let codes_start = if code_count == 32 {
+                            let hi = codes.iter().enumerate().fold(0u32, |hi, (j, &q)| hi | (u32::from(q >> 4) << j));
+                            block[2..6].copy_from_slice(&hi.to_le_bytes());
+                            6
+                        } else {
+                            2
+                        };
+                        for j in 0..16 {
+                            block[codes_start + j] = (codes[j] & 15) | ((codes[j + 16] & 15) << 4);
+                        }
+                    }
+                    // GGUF block dequantization followed by an independent f64 dot is the floating reference.
+                    crate::quant::dequant_row(ty, bytes, &mut dequantized[expert * ROWS + row]);
+                }
+            }
+            let input: Vec<f32> = (0..routes * cols).map(|i| {
+                let route = i / cols;
+                let b = i % cols / 32;
+                let j = i % 32;
+                if j == 0 { return 127.0 / 64.0; }
+                let q = ((j * 19 + b * 3 + route * 17) % 251) as f32 - 125.0;
+                // Integer control cases are exactly Q8-representable. Float cases distinguish raw from quantized input.
+                (q + if float { 0.25 } else { 0.0 }) / 64.0
+            }).collect();
+            let weights_buf = gpu.zeros::<u8>(weights.len())?;
+            let input_buf = gpu.zeros::<f32>(input.len())?;
+            let address_buf = gpu.zeros::<u64>(TOP_K)?;
+            let routing_weights = gpu.zeros::<f32>(routes)?;
+            let step = gpu.zeros::<i32>(2)?;
+            gpu.put(&weights, &weights_buf, 0)?;
+            gpu.put(&input, &input_buf, 0)?;
+            let addresses: Vec<_> = (0..TOP_K).rev().map(|e| weights_buf.addr() + (e * slot_stride) as u64).collect();
+            gpu.put(&addresses, &address_buf, 0)?;
+            gpu.put(&[1.0f32 / TOP_K as f32; TOP_K].repeat(tokens), &routing_weights, 0)?;
+            let poison_q = if float { Some(gpu.zeros::<u8>(routes * cols * 9 / 8)?) } else { None };
+
+            for indirect in [false, true] {
+                let (w, stride) = if indirect {
+                    (address_buf.addr(), INDIRECT_STRIDE_FLAG | WEIGHT_OFFSET)
+                } else {
+                    (weights_buf.addr() + WEIGHT_OFFSET as u64, slot_stride)
+                };
+                for resident in [TOP_K, 3] {
+                    let slots: Vec<i32> = (0..routes).map(|i| {
+                        let expert = (i + i / TOP_K * 3) % TOP_K;
+                        if expert >= resident { -1 }
+                        else if indirect { (TOP_K - 1 - expert) as i32 }
+                        else { expert as i32 }
+                    }).collect();
+                    let slots_buf = gpu.zeros::<i32>(routes)?;
+                    let expert_out = gpu.zeros::<f32>(routes * ROWS)?;
+                    let output = gpu.zeros::<f32>(tokens * ROWS)?;
+                    gpu.put(&slots, &slots_buf, 0)?;
+                    vk.moe_down_combine(ty, ROWS, cols, w, stride, slots_buf.addr(), TOP_K, input_buf.addr(), expert_out.addr(),
+                        poison_q.as_ref().map_or(0, Buf::addr), output.addr(), routing_weights.addr(), 0, 0, 0, 0, step.addr(), tokens)?;
+                    let names: Vec<_> = vk.0.st().pipes.keys()
+                        .filter_map(|(name, _)| matches!(*name, "moe_gemv_f" | "moe_gemv_q" | "moe_down_combine").then_some(*name)).collect();
+                    let case = (ty, cols, tokens, mellum, indirect, resident);
+                    assert_eq!(names, [if float { "moe_gemv_f" } else { "moe_gemv_q" }], "{case:?}");
+                    let actual = gpu.get::<f32>(&expert_out, 0, routes * ROWS)?;
+                    let combined = gpu.get::<f32>(&output, 0, tokens * ROWS)?;
+                    let mut expected_sum = vec![0.0; combined.len()];
+                    for (route, actual) in actual.chunks_exact(ROWS).enumerate() {
+                        let token = route / TOP_K;
+                        let expert = (route + token * 3) % TOP_K;
+                        for (row, &got) in actual.iter().enumerate() {
+                            let w = &dequantized[expert * ROWS + row];
+                            let x = &input[route * cols..][..cols];
+                            let expected = if slots[route] < 0 { 0.0 } else {
+                                w.iter().zip(x).map(|(&w, &x)| f64::from(w) * f64::from(x)).sum::<f64>() as f32
+                            };
+                            let error = (got - expected).abs();
+                            max_error = max_error.max(error);
+                            assert!(error <= 1e-4, "{case:?} route {route} row {row}: {got} vs {expected}");
+                            expected_sum[token * ROWS + row] += expected / TOP_K as f32;
+                        }
+                    }
+                    for (got, expected) in combined.into_iter().zip(expected_sum) {
+                        assert!((got - expected).abs() <= 1e-4, "{case:?} combined: {got} vs {expected}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    eprintln!("Mellum Q4_0/Q5_0 Vulkan expert downs: {cases} cases, max dot error {max_error}");
     Ok(())
 }
 
