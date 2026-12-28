@@ -1113,6 +1113,7 @@ pub struct GpuModel<'a> {
 enum KvResizeFault {
     LaterCopy,
     Sync,
+    SyncFreed,
 }
 
 impl Drop for GpuModel<'_> {
@@ -2825,25 +2826,48 @@ impl<'a> GpuModel<'a> {
     /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows), the MTP
     /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
     /// The recorded graphs, which hold the old caches' addresses, go.
+    fn kv_resize_sync_freed(&self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if matches!(self.kv_resize_fault, Some(KvResizeFault::SyncFreed)) {
+            bail!("injected KV sync_freed failure");
+        }
+        self.gpu.sync_freed()
+    }
+
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
         let result = self.try_kv_resize(s, new, keep);
-        if result.is_err() && !self.kv_replacements.is_empty() && self.gpu.sync().is_ok() {
-            self.kv_replacements.clear();
+        if result.is_err() {
+            if !self.kv_replacements.is_empty() {
+                if self.gpu.sync().is_ok() {
+                    self.kv_replacements.clear();
+                    if self.kv_resize_sync_freed().is_ok() {
+                        self.ledger.abort_reservation();
+                    } else {
+                        self.ledger.retain_reservation();
+                    }
+                } else {
+                    self.ledger.retain_reservation();
+                }
+            } else if self.ledger.retained_bytes() == 0 {
+                self.ledger.abort_reservation();
+            }
         }
-        self.ledger.clear_pending_peak();
         result
     }
 
     fn try_kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
-        use crate::gpu_arena::{BudgetCategory, ReclamationTarget};
+        use crate::gpu_arena::{BudgetCategory, ReclamationTarget, ReservationError};
 
-        let g = &*self.gpu;
-        if !self.kv_replacements.is_empty() {
-            // A previous attempt may have submitted work before reporting an error.
-            g.sync()?;
-            self.kv_replacements.clear();
-            g.sync_freed()?;
+        if !self.kv_replacements.is_empty() || self.ledger.retained_bytes() > 0 {
+            // A previous attempt may have submitted work or left freed memory unconfirmed.
+            if !self.kv_replacements.is_empty() {
+                self.gpu.sync()?;
+                self.kv_replacements.clear();
+            }
+            self.kv_resize_sync_freed()?;
+            self.ledger.release_retained();
         }
+        let g = &*self.gpu;
         let no_room = |why: &dyn std::fmt::Display| KvNoRoom(format!(
             "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {why}"));
         #[cfg(test)]
@@ -2864,26 +2888,49 @@ impl<'a> GpuModel<'a> {
         loop {
             let (free, total) = g.mem_info()?;
             self.ledger.reconcile(free);
-            let shortfall = match self.ledger.check_replacement_peak(need, true) {
+            let shortfall = match self.ledger.begin_reservation(BudgetCategory::KvCache, need, true) {
                 Ok(()) => {
-                    let allocated = sizes.iter().try_for_each(|&bytes| {
-                        self.kv_replacements.push(g.alloc(bytes)?);
-                        Ok::<(), anyhow::Error>(())
-                    });
-                    match allocated {
-                        Ok(()) => break,
-                        Err(e) => {
-                            g.sync()?;
-                            self.kv_replacements.clear();
-                            g.sync_freed()?;
-                            self.ledger.clear_pending_peak();
+                    let mut alloc_err = None;
+                    for &bytes in &sizes {
+                        match g.alloc(bytes) {
+                            Ok(buf) => {
+                                let _ = self.ledger.record_reservation_alloc(buf.len());
+                                self.kv_replacements.push(buf);
+                            }
+                            Err(e) => {
+                                alloc_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    match alloc_err {
+                        None => break,
+                        Some(e) => {
+                            if g.sync().is_ok() {
+                                self.kv_replacements.clear();
+                                if self.kv_resize_sync_freed().is_ok() {
+                                    self.ledger.abort_reservation();
+                                } else {
+                                    self.ledger.retain_reservation();
+                                    return Err(no_room(&format_args!("{e:#} (freed memory unconfirmed after sync_freed failure)")).into());
+                                }
+                            } else {
+                                self.ledger.retain_reservation();
+                                return Err(no_room(&format_args!("{e:#} (replacement buffers retained after sync failure)")).into());
+                            }
                             if !may_reclaim { return Err(no_room(&format_args!("{e:#}")).into()); }
                             0
                         }
                     }
                 }
-                Err(short) if may_reclaim => short,
-                Err(short) => return Err(no_room(&format_args!("replacement peak is {short} bytes short")).into()),
+                Err(ReservationError::InsufficientHeadroom { shortfall }) if may_reclaim => shortfall,
+                Err(ReservationError::InsufficientHeadroom { shortfall }) => return Err(no_room(&format_args!("replacement peak is {shortfall} bytes short")).into()),
+                Err(ReservationError::ActiveReservation(active)) => return Err(no_room(&format_args!(
+                    "another reservation is already active ({} bytes {:?})",
+                    active.allocated_bytes.max(active.reserved_bytes),
+                    active.state
+                )).into()),
+                Err(ReservationError::NoActiveReservation) => return Err(no_room(&"no active reservation").into()),
             };
             may_reclaim = false;
             let free = g.mem_info()?.0;
@@ -2915,7 +2962,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         #[cfg(test)]
-        if matches!(self.kv_resize_fault, Some(KvResizeFault::Sync)) {
+        if matches!(self.kv_resize_fault, Some(KvResizeFault::Sync | KvResizeFault::SyncFreed)) {
             bail!("injected KV sync failure");
         }
         g.sync()?;
@@ -2933,7 +2980,7 @@ impl<'a> GpuModel<'a> {
             Mixer::Attn { kc, vc, .. } => Some(kc.iter().chain(vc.iter()).map(|b| b.len()).sum::<usize>()),
             _ => None,
         }).sum::<usize>() + self.kv_stage.as_ref().map_or(0, |(k, v)| k.len() + v.len());
-        self.ledger.set_category(BudgetCategory::KvCache, kv_total);
+        self.ledger.commit_reservation(kv_total);
         crate::detail!("{}", self.ledger.detail_summary());
         Ok(())
     }
@@ -6924,6 +6971,76 @@ mod tests {
     #[test]
     fn kv_resize_sync_failure_is_retryable() {
         check_kv_resize_fault(super::KvResizeFault::Sync, "injected KV sync failure");
+    }
+
+    #[test]
+    fn kv_resize_sync_freed_failure_fails_closed_until_recovery() {
+        let Some(path) = std::env::var_os("STRATA_KV_RESIZE_TEST_MODEL") else {
+            eprintln!("STRATA_KV_RESIZE_TEST_MODEL unset, skipping Vulkan KV sync_freed fault injection");
+            return;
+        };
+        let gguf = crate::gguf::Gguf::open(path.as_ref()).unwrap();
+        let model = crate::model::Model::load(&gguf).unwrap();
+        let gpu = Box::new(crate::vulkan::Vk::new(0).unwrap());
+        let mut gm = GpuModel::load_slots(&model, gpu, 2048, 256, 0, 2).unwrap();
+        let cap = gm.kv_cap[0];
+        let addresses = |gm: &GpuModel| {
+            gm.layers.iter().filter_map(|l| match &l.mixer {
+                super::Mixer::Attn { kc, vc, .. } => Some([kc[0].addr(), vc[0].addr()]),
+                _ => None,
+            }).flatten().collect::<Vec<_>>()
+        };
+        let old_addrs = addresses(&gm);
+        gm.prefill(&prompt(16, 0)).unwrap();
+        gm.step_greedy(100).unwrap();
+        let old_bytes = attn_kv(&gm);
+        let old_kv = gm.ledger.budget.kv_cache_bytes;
+        let old_slot = old_bytes.iter().map(Vec::len).sum::<usize>();
+        let new = 2 * cap;
+        let expected_need = old_bytes.iter().map(|v| super::kv_replacement_bytes(v.len(), cap, new)).sum::<usize>();
+
+        // Attempt 1: sync() succeeds and buffers are dropped, but sync_freed() fails.
+        // Reservation must stay Retained (fail-closed) until device-memory availability is confirmed.
+        gm.kv_resize_fault = Some(super::KvResizeFault::SyncFreed);
+        let err = gm.kv_resize(0, new, true).unwrap_err();
+        assert_eq!(err.to_string(), "injected KV sync failure");
+        assert!(gm.kv_replacements.is_empty());
+        assert_eq!(gm.kv_cap[0], cap);
+        assert_eq!(addresses(&gm), old_addrs);
+        assert_eq!(gm.ledger.retained_bytes(), expected_need);
+        assert_eq!(gm.ledger.pending_peak_bytes, expected_need);
+        assert_eq!(
+            gm.ledger.active_reservation.map(|r| r.state),
+            Some(crate::gpu_arena::ReservationState::Retained)
+        );
+        assert_eq!(gm.ledger.budget.kv_cache_bytes, old_kv);
+        assert_eq!(attn_kv(&gm), old_bytes);
+
+        // Attempt 2: retry while sync_freed() still fails must fail closed before begin_reservation.
+        let err2 = gm.kv_resize(0, new, true).unwrap_err();
+        assert_eq!(err2.to_string(), "injected KV sync_freed failure");
+        assert!(gm.kv_replacements.is_empty());
+        assert_eq!(gm.kv_cap[0], cap);
+        assert_eq!(addresses(&gm), old_addrs);
+        assert_eq!(gm.ledger.retained_bytes(), expected_need);
+        assert_eq!(gm.ledger.pending_peak_bytes, expected_need);
+        assert_eq!(gm.ledger.budget.kv_cache_bytes, old_kv);
+        assert_eq!(attn_kv(&gm), old_bytes);
+
+        // Attempt 3: sync_freed() recovers -> releases retained accounting and completes replacement.
+        gm.kv_resize_fault = None;
+        gm.kv_resize(0, new, true).unwrap();
+        assert_eq!(gm.kv_cap[0], new);
+        assert!(addresses(&gm).iter().zip(old_addrs).all(|(&a, b)| a != b));
+        assert_eq!(gm.ledger.retained_bytes(), 0);
+        assert_eq!(gm.ledger.pending_peak_bytes, 0);
+        assert_eq!(gm.ledger.active_reservation, None);
+        assert!(gm.kv_replacements.is_empty());
+        let new_bytes = attn_kv(&gm);
+        let new_slot = new_bytes.iter().map(Vec::len).sum::<usize>();
+        assert_eq!(gm.ledger.budget.kv_cache_bytes, old_kv - old_slot + new_slot);
+        assert!(new_bytes.iter().zip(&old_bytes).all(|(a, b)| &a[..b.len()] == b));
+        gm.step_greedy(100).unwrap();
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the

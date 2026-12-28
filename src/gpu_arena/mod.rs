@@ -12,9 +12,9 @@ pub mod weights;
 
 pub use budget::{
     device_reserve_bytes, room_from_usage, tier_headroom_bytes, wddm_slack_bytes,
-    BudgetCategory, DeviceBudget, DeviceBudgetParts, DeviceLedger, ExpertBudgetReservation,
-    DISCRETE_RESERVE_FLOOR, LARGE_GPU_THRESHOLD, MAX_TIER_HEADROOM, MIN_DEVICE_RESERVE,
-    MIN_TIER_HEADROOM,
+    AllocationReservation, BudgetCategory, DeviceBudget, DeviceBudgetParts, DeviceLedger,
+    ExpertBudgetReservation, ReservationError, ReservationState, DISCRETE_RESERVE_FLOOR,
+    LARGE_GPU_THRESHOLD, MAX_TIER_HEADROOM, MIN_DEVICE_RESERVE, MIN_TIER_HEADROOM,
 };
 pub use contiguous::{pool_slots, retry_frac, FreeOffsets, RETRY_STEP};
 pub use segmented::{SegmentPlan, DEFAULT_SEGMENT};
