@@ -392,6 +392,10 @@ struct Inner {
     rdna2: bool,
     /// Intel GPU (vendor ID 0x8086), cached from physical device properties.
     intel: bool,
+    /// PCI vendor ID cached from physical device properties.
+    vendor_id: u32,
+    /// Intel proprietary Windows driver (conservative float fallback for non-Xe2).
+    intel_win_prop: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Whether compute pipelines may request an explicit subgroup size.
@@ -1094,7 +1098,9 @@ impl Vk {
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
-        let intel = dev_props.vendor_id == 0x8086;
+        let vendor_id = dev_props.vendor_id;
+        let intel = vendor_id == 0x8086;
+        let intel_win_prop = intel && drv.driver_id == vk::DriverId::INTEL_PROPRIETARY_WINDOWS;
         let fuse_down = !intel;
         let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
         let gemv_wgs = if intel { 128 } else { 0 };
@@ -1112,7 +1118,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, intel, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, intel, vendor_id, intel_win_prop, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1894,7 +1900,7 @@ impl Vk {
     /// The reference Vulkan Q8_0 GEMV dequantizes when integer dot is unavailable.
     /// For single activations on Intel, MMVQ starts at width 2048.
     fn mellum_q8_float_gemv(&self, ty: GgmlType, cols: usize, nt: usize) -> bool {
-        self.gemv_needs_float_input(ty) && (!self.0.dp4 || self.intel_short_single_gemv(cols, nt))
+        vk_kquant_float_gemv(self.6, self.0.dp4, self.0.vendor_id, self.0.intel_win_prop, ty, cols, nt)
     }
 
     fn intel_short_single_gemv(&self, cols: usize, tokens: usize) -> bool {
@@ -2210,6 +2216,65 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
     let dec = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<usize>().ok());
     let total = dec(dev.join("mem_info_vram_total"))?;
     Some(total.saturating_sub(dec(dev.join("mem_info_vram_used"))?))
+}
+
+/// Matches pinned llama.cpp `ggml_vk_should_use_mmvq` (7b923e60, ggml-vulkan.cpp:8274-8362)
+/// for Mellum `Q8_0` and K-quants (`Q2_K`..`Q6_K`). Returns `true` when the float GEMV path
+/// should be selected instead of `Q8_1` integer-dot MMVQ.
+///
+/// Intentionally retained conservative differences (no device-architecture enum cached in `Inner`):
+/// - Pre-Turing NVIDIA `Q8_0` and AMD GCN `Q8_0` fall back to float at `cols <= 4096` / `>= 2048`.
+/// - Intel Xe2 on Windows proprietary driver falls back to float (perf-only heuristic).
+pub(crate) fn vk_kquant_float_gemv(
+    mellum: bool,
+    dp4: bool,
+    vendor_id: u32,
+    intel_win_prop: bool,
+    ty: GgmlType,
+    cols: usize,
+    tokens: usize,
+) -> bool {
+    if !mellum_q8_1_input(mellum, ty) {
+        return false;
+    }
+    if !dp4 {
+        return true;
+    }
+    use GgmlType::*;
+    const VK_VENDOR_NVIDIA: u32 = 0x10DE;
+    const VK_VENDOR_AMD: u32 = 0x1002;
+    const VK_VENDOR_INTEL: u32 = 0x8086;
+    const VK_VENDOR_ARM: u32 = 0x13B5;
+    const VK_VENDOR_QUALCOMM: u32 = 0x5143;
+
+    if vendor_id == VK_VENDOR_ARM || vendor_id == VK_VENDOR_QUALCOMM {
+        return true;
+    }
+    if ty == Q6K && vendor_id != VK_VENDOR_INTEL {
+        return true;
+    }
+    if tokens > 1 {
+        return false;
+    }
+    match vendor_id {
+        VK_VENDOR_NVIDIA => match ty {
+            Q2K | Q3K => false,
+            Q8_0 | Q4K | Q5K => cols <= 4096,
+            _ => false,
+        },
+        VK_VENDOR_AMD => match ty {
+            _ if cols < 2048 => true,
+            Q8_0 => true,
+            _ => false,
+        },
+        VK_VENDOR_INTEL => {
+            if intel_win_prop {
+                return true;
+            }
+            cols < 2048
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn mellum_q8_1_input(mellum: bool, ty: GgmlType) -> bool {
@@ -7211,6 +7276,58 @@ fn mellum_vulkan_kquant_q8_1_dispatch() {
         assert_eq!(vk_q8_mode(true, ty), 2);
         assert_eq!(vk_q8_mode(false, ty), 0);
     }
+}
+
+#[test]
+fn mellum_vulkan_vendor_mmvq_dispatch() {
+    use GgmlType::*;
+    const NV: u32 = 0x10DE;
+    const AMD: u32 = 0x1002;
+    const INTEL: u32 = 0x8086;
+    const ARM: u32 = 0x13B5;
+
+    // Non-Mellum and ordinary Q4/Q5 never take this predicate.
+    assert!(!vk_kquant_float_gemv(false, false, INTEL, true, Q2K, 2304, 1));
+    assert!(!vk_kquant_float_gemv(true, false, INTEL, false, Q4_0, 896, 1));
+
+    // No signed integer dot -> float fallback on every vendor.
+    for v in [NV, AMD, INTEL, ARM] {
+        for ty in [Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
+            assert!(vk_kquant_float_gemv(true, false, v, false, ty, 2304, 1));
+            assert!(vk_kquant_float_gemv(true, false, v, false, ty, 2304, 4));
+        }
+    }
+
+    // Width 2304, single token (t = 1) with dp4.
+    assert!(!vk_kquant_float_gemv(true, true, NV, false, Q2K, 2304, 1));
+    assert!(!vk_kquant_float_gemv(true, true, NV, false, Q3K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q4K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q5K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q6K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q8_0, 2304, 1));
+
+    assert!(!vk_kquant_float_gemv(true, true, AMD, false, Q2K, 2304, 1));
+    assert!(!vk_kquant_float_gemv(true, true, AMD, false, Q4K, 2304, 1));
+    assert!(!vk_kquant_float_gemv(true, true, AMD, false, Q5K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, AMD, false, Q6K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, AMD, false, Q8_0, 2304, 1));
+
+    for ty in [Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
+        assert!(!vk_kquant_float_gemv(true, true, INTEL, false, ty, 2304, 1));
+        assert!(vk_kquant_float_gemv(true, true, INTEL, false, ty, 896, 1));
+        assert!(vk_kquant_float_gemv(true, true, INTEL, true, ty, 2304, 1));
+    }
+
+    // Batched (t > 1): MMVQ for all except non-Intel Q6_K and ARM.
+    for ty in [Q8_0, Q2K, Q3K, Q4K, Q5K] {
+        assert!(!vk_kquant_float_gemv(true, true, NV, false, ty, 2304, 2));
+        assert!(!vk_kquant_float_gemv(true, true, AMD, false, ty, 2304, 2));
+        assert!(!vk_kquant_float_gemv(true, true, INTEL, true, ty, 2304, 2));
+    }
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q6K, 2304, 2));
+    assert!(vk_kquant_float_gemv(true, true, AMD, false, Q6K, 2304, 2));
+    assert!(!vk_kquant_float_gemv(true, true, INTEL, false, Q6K, 2304, 2));
+    assert!(vk_kquant_float_gemv(true, true, ARM, false, Q2K, 2304, 2));
 }
 
 #[test]
