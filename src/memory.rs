@@ -1517,16 +1517,27 @@ mod tests {
     // - governor_accounting_counts_evict_once_and_locked_inside_file_room
     //   -> governor_accounting_equivalent_counts_private_once (equivalent;
     //      fork `governor_accounting` has no upstream counterpart)
+    //      Literal targets: fork 9G->general 6G (case1), 8G->5G (case2),
+    //      12G->9G (case5); case3 floors at private+512MiB (anon-safe), not
+    //      exact untrimmable (see per-test). Tuple outputs private/untrimmable
+    //      have no general return. Decode pin-remainder case F:2835-2837 NOT
+    //      covered here; see decode_pin_remainder_charged_once_general.
     // - effective_file_room_projects_and_clamps_to_headroom
     //   -> gov_file_room_legacy_and_clamps (adapted; projected-clean cases
     //      dropped-with-reason: no fill projection upstream, `gov_file_room`
     //      takes no projection param; general legacy room is 5 GiB, not the
     //      fork's 8 GiB)
+    //      E2 output (5G) coincides with legacy-5G assert — coincidence, not
+    //      projection coverage. E3 (proj 100MiB->2G) diverges: general None
+    //      room is 5G. Margin 512MiB unchanged (via ANON_SATURATION_MARGIN).
     // - anon_safe_governor_bounds_never_shed_dirty_anon
     //   -> anon_safe_governor_bounds_never_shed_dirty_anon (adapted;
     //      `discretionary_anon_budget` asserts dropped-with-reason: that
     //      fork admission-substrate fn does not exist upstream; every
     //      `anon_safe_target`/`anon_safe_shed_ok` assert is verbatim)
+    //      Fork fn (headroom/12)*5 with u64::MAX unpublished sentinel; no
+    //      discretionary scaling upstream; fixed 5GiB room is NOT a
+    //      discretionary share (A1 5G coincidence flagged per-test).
     // - wd_thrash_gating_never_trips_healthy_high_utilization
     //   -> wd_thrash_gating_never_trips_healthy_high_utilization (present,
     //      verbatim; thrash asserts inside watchdog_trip_predicates_fire_and_hold
@@ -1536,20 +1547,34 @@ mod tests {
     //      `window_active=false` inert case dropped-with-reason: general
     //      `sustainable_target_cap` has no window param and always applies
     //      below floor+4 GiB; all other fork asserts verbatim)
+    //      Margin fixed 256MiB = fork gov_recovery default branch; disabled
+    //      1GiB branch dropped (fork S1=9G,S2=8G under it); fork doc 1GiB
+    //      formula stale vs code/test. S5 inputs assert inverted (8.75G). In
+    //      gov_target the cap floor arg is measured private, not fork
+    //      private+locked_only.
     // - trim_cooldown_scales_and_caps
-    //   -> trim_cooldown_scales_and_caps (present, verbatim, plus exact-cap
-    //      boundary cases)
+    //   -> trim_cooldown_scales_and_caps (present verbatim under fork default
+    //      env only (fixed 2s base = gov_recovery branch; disabled 6s branch
+    //      dropped; fork 6s doc stale vs code/test), plus exact-cap boundary
+    //      cases)
     // - genuine_untrimmable_excludes_tl_arc_double_count
     //   -> genuine_untrimmable_equivalent_excludes_double_counted_terms
     //      (equivalent; fork `genuine_untrimmable` has no upstream counterpart,
     //      the general floor IS the measured private commit)
+    //      U2 tl-inclusive 12GiB deliberately unreproduced (general floor at
+    //      same measured pages is 10GiB; per-test).
     // - watchdog_trip_predicates_fire_and_hold / watchdog_anon_thrash_predicate_*
     //   -> same names (present, verbatim; confirmed)
     // Dropped-with-reason (fork admission substrate, helpers absent upstream):
     // pin_headroom_books_the_whole_remaining_projection,
-    // decode_growth_books_pin_remainder_plus_exact_idle (its governor-accounting
-    // intent is covered by governor_accounting_equivalent_counts_private_once:
-    // pin bytes arrive inside measured private and are counted once),
+    // decode_growth_books_pin_remainder_plus_exact_idle: governor part
+    // partially covered — pin=3G adapted in governor_accounting_equivalent;
+    // pin=3G+G/4 room=0 case (F:2835-2837) covered by
+    // decode_pin_remainder_charged_once_general. decode_projected_growth
+    // asserts (F:2827,2828,2830), admission asserts (F:2845,2846), all
+    // pin_headroom_ok asserts (F:2788-2802) have NO general equivalent
+    // (helpers absent); nearest expressible boundary is file-room margin
+    // asserts in gov_file_room_legacy_and_clamps,
     // decode_horizon_is_smooth_without_cliff, reconcile_anon_budget_is_monotone,
     // bounded_cap_scales_with_footprint / bounded_mode_threshold /
     // ws_cap_unset_is_noop.
@@ -1671,6 +1696,11 @@ mod tests {
     fn trim_cooldown_scales_and_caps() {
         let mib = 1usize << 20;
         let gib = 1usize << 30;
+        // Fork mapping: asserts verbatim under fork default env. Base fixed
+        // 2s = fork `gov_recovery_enabled()` branch (F:1300); fork disabled
+        // branch (6s base: (256MiB,0)=6s, (1G,0)=7s, (1G,3)=13s, cap case
+        // unchanged 30s) dropped. Fork doc F:1287-1294 (6s rationale) is
+        // stale vs fork code/test; port follows code/test.
         assert_eq!(trim_cooldown(256 * mib, 0), std::time::Duration::from_secs(2));
         assert_eq!(trim_cooldown(gib, 0), std::time::Duration::from_secs(3));
         assert_eq!(trim_cooldown(gib, 3), std::time::Duration::from_secs(9));
@@ -1693,6 +1723,11 @@ mod tests {
         // admission-substrate fn does not exist in the general governor (no
         // upstream counterpart). Rebound-limit boundary (LIMIT refused,
         // LIMIT-1 allowed) is asserted below exactly as in the fork.
+        // Fork fn `(headroom/12)*5` (F:1078) with MAX=unpublished sentinel has
+        // no general counterpart and no scaling exists upstream; A1's 5G
+        // output coinciding with the 5GiB room cap (gov_file_room(None)=5G)
+        // is NOT coverage. Nearest saturating case is
+        // anon_safe_target(MAX,MAX) below (different fn).
         let gib: u64 = 1 << 30;
         let mib: u64 = 1 << 20;
         let room = 512 * mib;
@@ -1710,16 +1745,21 @@ mod tests {
 
     #[test]
     fn sustainable_cap_clamps_to_measured_headroom() {
-        // Fork asserts verbatim except the `window_active=false` inert case:
-        // dropped-with-reason, general `sustainable_target_cap` has no window
-        // param (it always applies below floor+4 GiB) and a fixed 256 MiB
-        // margin (no fork gov-recovery 1 GiB branch).
+        // Fork asserts verbatim (default env) except `window_active=false`
+        // (F:2984): general fn has no window param and always applies below
+        // floor+4GiB, so fork S5 inputs assert INVERTED at floor+1GiB assert
+        // below (8.75G, not inert 12G). Margin fixed 256MiB = fork
+        // `gov_recovery_enabled()` default branch (F:1408); fork disabled
+        // branch (1GiB, STRATA_NO_GOV_RECOVERY=1) dropped — fork S1/S2 would
+        // be 9G/8G under it. Fork helper doc F:1395 (1GiB formula) is stale
+        // vs fork code/test; port follows code/test.
         let mib: u64 = 1 << 20;
         let gib: u64 = 1 << 30;
         let floor = 2048 * mib;
         // Avail floor+2 GiB: headroom 2 GiB - 256 MiB = 1.75 GiB.
         assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 2 * gib), floor, 5 * gib), 8 * gib + 7 * gib / 4);
         // Avail floor+1 GiB: headroom 1 GiB - 256 MiB = 768 MiB.
+        // Fork S5 counterpart: same inputs with window=false were inert (12G) in fork; inverted/generalized here.
         assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + gib), floor, 5 * gib), 8 * gib + 3 * gib / 4);
         // Healthy avail (>= floor+4 GiB): inert.
         assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 4 * gib), floor, 5 * gib), 12 * gib);
@@ -1745,6 +1785,12 @@ mod tests {
         // 100 MiB projection -> 2 GiB floor) have no general equivalent: there
         // is no fill projection upstream and `gov_file_room` takes no
         // projected-clean param.
+        // E2 (proj 5G,None->5G) output coincides with legacy-5G assert below —
+        // not coverage of projection input. E3 (proj 100MiB->2G) diverges at
+        // None (general 5G). Margin-boundary asserts below are extensions
+        // (fork pin-headroom margin cases F:2795-2799 have no pin-admission
+        // equivalent upstream; only this room-collapse boundary is
+        // expressible).
         let gib: u64 = 1 << 30;
         let mib: u64 = 1 << 20;
         let floor = 2048u64 << 20;
@@ -1763,6 +1809,12 @@ mod tests {
         assert_eq!(gov_file_room(Some(floor + (256 << 20)), floor), 0);
         // MIN_ROOM floor via the avail/3 clamp.
         assert_eq!(gov_file_room(Some(floor + 3 * gib), floor), 2 * gib);
+        assert_eq!(gov_file_room(Some(floor + (512 << 20)), floor), 0);
+        assert_eq!(gov_file_room(Some(floor + (512 << 20) + mib), floor), mib);
+        assert_eq!(gov_file_room(Some(floor + (512 << 20) + 2 * mib), floor), 2 * mib);
+        for avail in [None, Some(floor), Some(floor + gib), Some(floor + 20 * gib)] {
+            assert!(gov_file_room(avail, floor) <= 5 * gib);
+        }
     }
 
     #[test]
@@ -1841,6 +1893,9 @@ mod tests {
         // already excluded. Fork numeric totals are translated to that one
         // `private` input; the room is the computed `gov_file_room` (legacy
         // 5 GiB unmeasured/healthy) instead of a free file_room param.
+        // `private`/`untrimmable` are not return values generally (gov_target
+        // returns (target,degraded)); fork components pre-merged into the
+        // `private` input — see mapping note.
         let gib: u64 = 1 << 30;
         let mib: u64 = 1 << 20;
         let floor = 2048 * mib;
@@ -1850,21 +1905,25 @@ mod tests {
         for avail in [None, Some(floor + 20 * gib)] {
             let (t, d) = gov_target(8 * gib, gib, avail, floor, 0);
             assert_eq!(t, gib + gov_file_room(avail, floor));
+            assert_eq!(t, 6 * gib); // fork 9G room 8G
             assert!(!d);
         }
         // Fork case 5 (arena 1 GiB + pin projection 3 GiB -> private 4 GiB,
         // booked once): same healthy equality.
         let (t, d) = gov_target(8 * gib, 4 * gib, None, floor, 0);
         assert_eq!(t, 4 * gib + gov_file_room(None, floor));
+        assert_eq!(t, 9 * gib); // fork 12G
         assert!(!d);
         // Fork case 4 (arena 1 + extra 10 - idle 4 + tl 2 -> private 9 GiB;
         // idle capacity dropped by the measurement itself): same equality.
         let (t, _) = gov_target(8 * gib, 9 * gib, None, floor, 0);
         assert_eq!(t, 9 * gib + gov_file_room(None, floor));
+        assert_eq!(t, 14 * gib);
         // Fork case 2 (locked 3 GiB, private 0: locked consumes room and the
         // target equals the room, nothing stacked on it): exactly 0 + room.
         let (t, _) = gov_target(8 * gib, 0, None, floor, 0);
         assert_eq!(t, gov_file_room(None, floor));
+        assert_eq!(t, 5 * gib); // fork 8G
         // Bounds with env=0 at healthy avail: never below private+512 MiB and
         // never above private+room (healthy sustainable cap is inert).
         for private in [gib, 4 * gib, 9 * gib] {
@@ -1889,6 +1948,28 @@ mod tests {
         let (t, d) = gov_target(gib, 9 * gib, Some(floor), floor, 0);
         assert_eq!(t, 9 * gib + 512 * mib);
         assert!(d);
+    }
+
+    #[test]
+    fn decode_pin_remainder_charged_once_general() {
+        // Fork: decode_growth_books_pin_remainder_plus_exact_idle governor part
+        // F:2835-2837: governor_accounting(arena=1G, pin=3G+G/4, room=0) ->
+        // private == untrimmable == target == 17G/4. General gov_target has no
+        // pin/room params and returns no untrimmable, so the pin remainder is
+        // pre-summed into `private` by this test; the asserts below are the
+        // honest decomposition (healthy / collapsed / exact sustainable floor).
+        let gib: u64 = 1 << 30;
+        let mib: u64 = 1 << 20;
+        let floor = 2048 * mib;
+        let private = gib + 3 * gib + gib / 4; // 17G/4 = 4352 MiB
+        let (t, d) = gov_target(8 * gib, private, None, floor, 0);
+        assert_eq!(t, private + 5 * gib); // 37G/4; fork room was 0, general legacy room 5G
+        assert!(!d);
+        let (t, d) = gov_target(gib, private, Some(floor), floor, 0);
+        assert_eq!(t, private + 512 * mib); // 19G/4: room collapses to 0, sustainable floors at private, anon-safe adds 512MiB
+        assert!(d);
+        assert_eq!(sustainable_target_cap(12 * gib, gib, Some(floor), floor, private), private);
+        assert_eq!(anon_safe_target(private, private, 512 * mib), private + 512 * mib);
     }
 
     #[test]
