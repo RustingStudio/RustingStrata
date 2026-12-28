@@ -429,6 +429,33 @@ fn set_kv_env(k: &str, v: &str) {
     }
 }
 
+/// A failed load restores the exact environment, including unset compatibility aliases.
+struct KvEnv([Option<std::ffi::OsString>; 4]);
+
+impl KvEnv {
+    const KEYS: [&'static str; 4] = ["STRATA_KV_K", "STRATA_KV_V", "STRATA_KV", "STRATA_KV_Q8"];
+
+    fn capture() -> Self { Self(Self::KEYS.map(std::env::var_os)) }
+
+    fn restore(self) {
+        // Loads are serialized, and any backend from the failed attempt has been dropped.
+        for (key, value) in Self::KEYS.into_iter().zip(self.0) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+fn validate_gpu_kv(k: &str, v: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(k != "f32" && v != "f32",
+        "GPU KV cache does not support f32 (requested K={k}, V={v}); use f16, q8, q5, q4, q2, or turbo4/3/2");
+    Ok(())
+}
+
 /// Resolve the CPU KV-cache precision (`f16` or `f32`); explicitly rejects GPU-only quantized or mixed modes so
 /// CPU execution never claims a precision it does not allocate.
 fn resolve_cpu_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<rusting_strata::model::CpuKvPrecision> {
@@ -442,6 +469,7 @@ fn resolve_cpu_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
 
 fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<()> {
     let (k, v) = effective_kv(kv, k, v)?;
+    validate_gpu_kv(&k, &v)?;
     set_kv_env(&k, &v);
     Ok(())
 }
@@ -942,9 +970,18 @@ impl Engine {
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
         // mixed layout silently degrades to plain f16.
         if (self.kv != "auto" && self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
-            set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            // This setup also runs before the standard CPU runner.
+            if validate_gpu_kv(&k, &v).is_ok() { set_kv_env(&k, &v); }
         }
         self.own_margin()
+    }
+
+    fn prepare_own_kv(&self, load_kv: bool) -> anyhow::Result<()> {
+        let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        validate_gpu_kv(&k, &v)?;
+        if load_kv { set_kv_env(&k, &v); }
+        Ok(())
     }
 
     /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
@@ -1108,6 +1145,31 @@ impl Engine {
         Ok(())
     }
 
+    fn open_gpu_with_kv<T>(&self, use_gpu: bool, open: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+        if !use_gpu { return Ok(None); }
+        let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        let layout = validate_gpu_kv(&k, &v);
+        if !self.cpu_fallback && layout.is_err() { return layout.map(|()| None); }
+
+        let previous = KvEnv::capture();
+        // A CPU-only format can still fall back if no device opens. Probe with a supported layout.
+        if layout.is_ok() { set_kv_env(&k, &v); } else { set_kv_env("f16", "f16"); }
+        match open() {
+            Ok(gpu) if layout.is_ok() => Ok(Some(gpu)),
+            Ok(gpu) => {
+                drop(gpu);
+                previous.restore();
+                layout.map(|()| None)
+            }
+            Err(e) => {
+                previous.restore();
+                if !self.cpu_fallback { return Err(e); }
+                say!("no GPU backend ({e:#}), running on the CPU");
+                Ok(None)
+            }
+        }
+    }
+
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
         let use_gpu = check_runner_admission(&m.cfg, self.gpu, self.cpu_fallback)?;
         if let Some(cap) = self.ram_cap() {
@@ -1122,12 +1184,7 @@ impl Engine {
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
-        set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
-        let open = || backend::open_all(self.backend.as_deref(), &self.device);
-        let bk = match use_gpu.then(open).transpose() {
-            Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
-            r => r?,
-        };
+        let bk = self.open_gpu_with_kv(use_gpu, || backend::open_all(self.backend.as_deref(), &self.device))?;
         let default_kv = if bk.is_some() { "f16" } else { "f32" };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
         let mut v = read_calibration(model, &path, bk.as_ref().map_or("cuda", |b| b[0].name()), true);
@@ -1221,8 +1278,6 @@ impl Engine {
             settings(self, 0, mtp);
             return Ok(Runner::Cpu(m, State::new_with_kv(&m.cfg, cpu_kv)));
         };
-        let (kk, kv_v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
-        anyhow::ensure!(kk != "f32" && kv_v != "f32", "GPU KV cache does not support f32 (requested K={kk}, V={kv_v}); use f16, q8, q5, q4, q2, or turbo4/3/2");
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         self.notes = notes;
         for n in &self.notes { say!("{n}"); }
@@ -3133,6 +3188,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
             if engine.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
             let (k, v) = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+            validate_gpu_kv(&k, &v)?;
             set_kv_env(&k, &v);
             if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
             rusting_strata::backend::set_margin_floor(engine.margin_given());
@@ -3191,6 +3247,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Models with their own forwards take the continuation one token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
+                engine.prepare_own_kv(false)?;
                 engine.ds_env()?;
                 engine.own_reserve(&g);
                 chat::gpu_defaults();
@@ -3253,6 +3310,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
+                engine.prepare_own_kv(false)?;
+            }
             #[cfg(feature = "cvec")]
             let _cvec_own = engine.install_own_cvec(g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or(""))?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
@@ -3433,6 +3493,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Inkling 2, Muse Glimmer, Cascade and NemoChonk run their own forwards (`Model` does not load those architectures);
             // they score the same way, so `--kld-base` compares them with another build the same as it compares
             // llama.cpp with the others.
+            if rusting_strata::config::OWN_ARCHS.contains(&arch) { engine.prepare_own_kv(false)?; }
             let mut ink = if rusting_strata::inkling2::is_arch(arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
@@ -3535,6 +3596,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.ctx = engine.ctx.max(needed);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
                 if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::cascade::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH || rusting_strata::inkling2::is_arch(arch) {
+                    engine.prepare_own_kv(false)?;
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
@@ -3825,6 +3887,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
+                engine.prepare_own_kv(false)?;
+            }
             let (tpl, jinja) = template(&g, &engine)?;
             #[cfg(feature = "cvec")]
             let _cvec_own = engine.install_own_cvec(g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or(""))?;
@@ -4426,7 +4491,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let p = &target.path;
                 // The page's load options stay for later loads; a load that fails takes the old ones back.
                 let (old, old_ctx, old_ds_devices) = (engine.clone(), rusting_strata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"));
+                let old_kv = KvEnv::capture();
                 let o = s.opts.lock().unwrap().take();
+                let load_kv = !s.routed.is_empty() || !o.is_null();
                 // `--router`: each load starts from its model's flags (its section over the shared ones), or from the shared ones and the command line for
                 // a model without a section; this load's options from the page go on top. The page's projector choices stay.
                 let mut prep = Ok(());
@@ -4437,12 +4504,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     engine.aux = aux;
                     // SAFETY: between loads, as `set_kv_env_for` below; no model thread runs.
                     for (k, v) in &env0 { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } }
-                    prep = engine.ds_env_with(r.map_or_else(|| DEVICE_GIVEN.load(Relaxed), |r| r.device_given))
-                        .and_then(|()| set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref()));
+                    prep = engine.ds_env_with(r.map_or_else(|| DEVICE_GIVEN.load(Relaxed), |r| r.device_given));
                     rusting_strata::CTX.store(r.map_or(ctx0, |r| if r.ctx_given { r.engine.ctx } else { 0 }), Relaxed);
                 }
                 if prep.is_ok() && !o.is_null() {
-                    prep = engine.with(&o).and_then(|next_e| {
+                    prep = engine.with(&o).map(|next_e| {
                         engine = next_e;
                         if o["threads"] == 0 { engine.threads = threads0; }
                         // Its --router section's, else the server's.
@@ -4453,8 +4519,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             // SAFETY: between loads, before the next model opens its GPUs.
                             unsafe { std::env::set_var("STRATA_DS_DEVICES", engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
                         }
-                        // `runner` also sets it, and calibrate runs before `runner`.
-                        set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())
                     });
                 }
                 // The n-gram table the page chose for this model, else its --ple (a --router section's), else STRATA_PLE. Gguf::open and calibrate's runs read it.
@@ -4470,10 +4534,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // (they replace `--chunk`/`--mtp` and the page's earlier values).
                 let cal = if let Err(e) = prep.and(aux) { Err(e) } else if o["calibrate"] == true && engine.gpu {
                     (engine.chunk, engine.mtp) = (None, None);
-                    set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     s.stats.lock().unwrap().unload(Some(s.name(&target)));
                     // A margin the page never set stays unset in the measurements too.
-                    vram_margins(&engine.margin_spec(), &engine.device)
+                    set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())
+                        .and_then(|()| vram_margins(&engine.margin_spec(), &engine.device))
                         .map(|mb| if engine.margin_given() { mb } else { vec![] })
                         .and_then(|mb| {
                             let _ = split_arg(engine.split.as_deref(), engine.device.len())?;
@@ -4484,11 +4548,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         })
                 } else { Ok(()) };
                 // The page's CPU threads: the load runs in a pool of its own, as rayon's global pool is built once.
-                let run = cal.and_then(|()| match engine.threads.filter(|_| engine.threads != threads0) {
-                    Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("strata-cpu-{i}"))
-                        .stack_size(8 << 20).build()?.install(|| serve_model(&target, engine.clone(), &s, &mut w)),
-                    None => serve_model(&target, engine.clone(), &s, &mut w),
+                let run = cal.and_then(|()| {
+                    // Own-forward loaders bypass runner and need the per-load selection before calibration.
+                    if load_kv && Gguf::arch(p).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a.as_str())) {
+                        engine.prepare_own_kv(true)?;
+                    }
+                    match engine.threads.filter(|_| engine.threads != threads0) {
+                        Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("strata-cpu-{i}"))
+                            .stack_size(8 << 20).build()?.install(|| serve_model(&target, engine.clone(), &s, &mut w)),
+                        None => serve_model(&target, engine.clone(), &s, &mut w),
+                    }
                 });
+                if run.is_err() { old_kv.restore(); }
                 match run {
                     Ok((Next::Load(p, w), _)) => next = Some((p, Some(w))),
                     // A chat request named another model. This one comes back with the next chat if that load fails.
@@ -4527,7 +4598,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
                             None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
                         }
-                        set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                         let _ = engine.own_margin();
                         let _ = engine.vision_gpu();
                         {
@@ -6932,11 +7002,13 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.ctx = engine.ctx;
         st.ram_cap = engine.ram_cap();
     }
-    engine.own_calib(model);
     let g = engine.open_model_with_defer(model, rusting_strata::gguf::preload_defer_in_serve())?;
     engine.take_sampling(&g);
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
+    let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
+    if own { engine.prepare_own_kv(false)?; }
+    engine.own_calib(model);
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
     let (tpl, jinja) = template(&g, &engine)?;
@@ -6945,7 +7017,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     engine.vision_gpu()?;
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    let _own = own.then(OwnState::new);
     #[cfg(feature = "cvec")]
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
@@ -8366,6 +8438,102 @@ mod preset_tests {
         assert!(format!("{err:#}").contains("CPU KV cache supports f16 and f32 only"), "{err:#}");
 
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn failed_gpu_f32_load_then_f16_reload() {
+        use clap::Parser;
+        use rusting_strata::model::CpuKvPrecision;
+        use super::{Cli, Cmd, KvEnv, Runner};
+
+        // Environment writes are process-wide. Run this scenario without the other CLI tests.
+        const CHILD: &str = "STRATA_TEST_KV_RELOAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "preset_tests::failed_gpu_f32_load_then_f16_reload", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env_remove("STRATA_KV_K").env_remove("STRATA_KV_V")
+                .env_remove("STRATA_KV").env_remove("STRATA_KV_Q8")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let parse = |args: &[&str]| {
+            let Some(Cmd::Serve { engine, .. }) = Cli::parse_from(
+                ["rustingstrata", "serve", "--gpu"].into_iter().chain(args.iter().copied())
+            ).cmd else { unreachable!() };
+            engine
+        };
+        let env = || KvEnv::KEYS.map(|name| std::env::var(name).ok());
+        let expected = |values: [Option<&str>; 4]| values.map(|value| value.map(str::to_owned));
+        let f16 = expected([Some("f16"), Some("f16"), Some("f16"), None]);
+        let mixed = expected([Some("f16"), Some("q8"), None, Some("1")]);
+        parse(&["--kv", "f32"]).ds_env_with(false).unwrap();
+        assert_eq!(env(), [None, None, None, None]);
+        for mode in ["q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"] {
+            assert!(parse(&["--kv", mode]).open_gpu_with_kv(true, || Ok(())).unwrap().is_some());
+            assert_eq!(env(), expected([Some(mode), Some(mode), Some(mode), (mode == "q8").then_some("1")]));
+        }
+        let path = std::env::temp_dir().join(format!("strata-kv-reload-{}.gguf", std::process::id()));
+        write_tiny_qwen3_gguf(&path);
+        let g = rusting_strata::gguf::Gguf::open(&path).unwrap();
+        let model = rusting_strata::model::Model::load(&g).unwrap();
+
+        for (bad, reload) in [
+            (&["--kv", "f32"][..], &[][..]),
+            (&["--k", "f32", "--v", "q8"][..], &["--kv", "f16"][..]),
+            (&["--k", "q8", "--v", "f32"][..], &["--k", "f16", "--v", "f16"][..]),
+        ] {
+            assert!(parse(&["--v", "q8"]).open_gpu_with_kv(true, || Ok(())).unwrap().is_some());
+            assert_eq!(env(), mixed);
+
+            let mut failed = parse(bad);
+            let err = failed.open_gpu_with_kv::<()>(true, || panic!("F32 must be rejected before opening a GPU")).unwrap_err();
+            assert!(err.to_string().contains("GPU KV cache does not support f32"));
+            assert_eq!(env(), mixed);
+            assert!(failed.prepare_own_kv(true).is_err());
+            assert_eq!(env(), mixed);
+
+            failed.cpu_fallback = true;
+            let err = failed.open_gpu_with_kv(true, || { assert_eq!(env(), f16); Ok(()) }).unwrap_err();
+            assert!(err.to_string().contains("GPU KV cache does not support f32"));
+            assert_eq!(env(), mixed);
+
+            // A failed device open restores all variables, including the Q8 flag.
+            let valid = parse(reload);
+            assert!(valid.open_gpu_with_kv::<()>(true, || {
+                assert_eq!(env(), f16);
+                anyhow::bail!("mock device failed");
+            }).is_err());
+            assert_eq!(env(), mixed);
+            assert!(valid.open_gpu_with_kv(true, || { assert_eq!(env(), f16); Ok(()) }).unwrap().is_some());
+            assert_eq!(env(), f16);
+
+            // Own-forward reloads publish the same layout before their loader runs.
+            parse(&["--v", "q8"]).prepare_own_kv(true).unwrap();
+            let before_load = KvEnv::capture();
+            valid.prepare_own_kv(true).unwrap();
+            assert_eq!(env(), f16);
+            before_load.restore();
+            assert_eq!(env(), mixed);
+            valid.prepare_own_kv(true).unwrap();
+            assert_eq!(env(), f16);
+        }
+
+        for (args, precision) in [
+            (&[][..], CpuKvPrecision::F32),
+            (&["--kv", "f32"][..], CpuKvPrecision::F32),
+            (&["--k", "f16", "--v", "f16"][..], CpuKvPrecision::F16),
+        ] {
+            let mut fallback = parse(args);
+            fallback.backend = Some("nonexistent-gpu".into());
+            fallback.cpu_fallback = true;
+            let Runner::Cpu(_, state) = fallback.runner(&model, &path).unwrap() else { panic!("expected CPU fallback") };
+            assert_eq!(state.kv_precision, precision);
+            assert_eq!(env(), f16);
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     fn write_tiny_qwen3_gguf(path: &std::path::Path) {
