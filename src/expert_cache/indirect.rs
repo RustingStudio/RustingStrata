@@ -163,14 +163,44 @@ impl ExpertCache {
     }
 
     fn alloc_resize_segment(&self, gpu: &dyn Backend, bytes: usize, ledger: Option<&mut DeviceLedger>) -> anyhow::Result<Buf> {
+        use crate::gpu_arena::{BudgetCategory, ReservationError};
+
         let Some(ledger) = ledger else { return gpu.zeros::<u8>(bytes) };
         self.commit_budget(ledger)?;
         ledger.reconcile(gpu.mem_info()?.0);
-        ledger.check_replacement_peak(bytes, false)
-            .map_err(|short| anyhow::anyhow!("expert resize peak is {short} bytes short"))?;
-        let result = gpu.zeros::<u8>(bytes);
-        ledger.clear_pending_peak();
-        result
+        match ledger.begin_reservation(BudgetCategory::ExpertCache, bytes, false) {
+            Ok(()) => {}
+            Err(ReservationError::InsufficientHeadroom { shortfall }) => {
+                anyhow::bail!("expert resize peak is {shortfall} bytes short");
+            }
+            Err(ReservationError::ActiveReservation(r)) => {
+                anyhow::bail!(
+                    "expert resize blocked by active reservation ({} bytes {:?})",
+                    r.allocated_bytes.max(r.reserved_bytes),
+                    r.state
+                );
+            }
+            Err(ReservationError::NoActiveReservation) => {
+                anyhow::bail!("expert resize reservation state missing");
+            }
+        }
+        match gpu.zeros::<u8>(bytes) {
+            Ok(buf) => {
+                // Close the transient peak reservation without calling `set_category(ExpertCache, ..)`,
+                // so the caller's subsequent `commit_budget` records exact segment bytes and restored delta.
+                let _ = ledger.record_reservation_alloc(buf.len());
+                ledger.abort_reservation();
+                Ok(buf)
+            }
+            Err(e) => {
+                if gpu.sync().is_ok() && gpu.sync_freed().is_ok() {
+                    ledger.abort_reservation();
+                } else {
+                    ledger.retain_reservation();
+                }
+                Err(e)
+            }
+        }
     }
 
     fn resize_indirect_inner(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, budget: usize, mut ledger: Option<&mut DeviceLedger>) -> anyhow::Result<bool> {

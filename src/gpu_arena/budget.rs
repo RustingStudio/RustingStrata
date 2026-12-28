@@ -324,6 +324,7 @@ pub enum BudgetCategory {
     SavedState,
     PrefillScratch,
     AfterPools,
+    ExpertCache,
 }
 
 /// Lifecycle state of a single outstanding GPU allocation reservation on [`DeviceLedger`].
@@ -463,6 +464,7 @@ impl DeviceLedger {
             BudgetCategory::SavedState => self.budget.saved_state_bytes = bytes,
             BudgetCategory::PrefillScratch => self.budget.prefill_scratch_bytes = bytes,
             BudgetCategory::AfterPools => self.budget.after_pools_bytes = bytes,
+            BudgetCategory::ExpertCache => self.budget.expert_cache_bytes = bytes,
         }
         self.recompute_uncommitted();
     }
