@@ -324,6 +324,7 @@ pub enum BudgetCategory {
     SavedState,
     PrefillScratch,
     AfterPools,
+    ExpertCache,
 }
 
 /// Lifecycle state of a single outstanding GPU allocation reservation on [`DeviceLedger`].
@@ -463,6 +464,7 @@ impl DeviceLedger {
             BudgetCategory::SavedState => self.budget.saved_state_bytes = bytes,
             BudgetCategory::PrefillScratch => self.budget.prefill_scratch_bytes = bytes,
             BudgetCategory::AfterPools => self.budget.after_pools_bytes = bytes,
+            BudgetCategory::ExpertCache => self.budget.expert_cache_bytes = bytes,
         }
         self.recompute_uncommitted();
     }
@@ -613,6 +615,22 @@ impl DeviceLedger {
         let res = self.active_reservation.take()?;
         self.pending_peak_bytes = 0;
         self.set_category(res.category, new_category_bytes);
+        Some(res)
+    }
+
+    /// Atomically commit an active `ExpertCache` reservation into the expert cache fields,
+    /// preserving `expert_evicted_bytes` / `expert_restored_bytes` telemetry with no temporary
+    /// undercount or double counting.
+    pub fn commit_expert_reservation(
+        &mut self,
+        slot_bytes: usize,
+        metadata_bytes: usize,
+        segment_slack_bytes: usize,
+        strategy: StorageStrategy,
+    ) -> Option<AllocationReservation> {
+        let res = self.active_reservation.take()?;
+        self.pending_peak_bytes = 0;
+        self.commit_expert_cache(slot_bytes, metadata_bytes, segment_slack_bytes, strategy);
         Some(res)
     }
 
@@ -912,6 +930,10 @@ mod tests {
         let mut ledger = DeviceLedger::new(1024 << 20, 1024 << 20, 128 << 20, false, StorageStrategy::Contiguous);
         ledger.reconcile(80 << 20);
         assert_eq!(ledger.check_replacement_peak(32 << 20, true), Err(16 << 20));
+        assert_eq!(ledger.pending_peak_bytes, 0);
+
+        ledger.reconcile(48 << 20);
+        assert_eq!(ledger.check_replacement_peak(32 << 20, true), Err(48 << 20));
         assert_eq!(ledger.pending_peak_bytes, 0);
     }
 
