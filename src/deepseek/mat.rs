@@ -10,6 +10,7 @@ use std::sync::{LazyLock, Mutex};
 /// the weights fill them in order and the expert budget is divided in proportion to free VRAM.
 pub(crate) mod dev {
     mod prefill_chain { include!("prefill_chain.rs"); }
+    mod moves { include!("moves.rs"); }
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
@@ -209,6 +210,8 @@ pub(crate) mod dev {
         // Slots reserved by chunk-order replay. Their old bytes must not be
         // used until the requested matrix has actually been uploaded.
         pending: std::collections::HashSet<u32>,
+        /// Unresolved device error during slot restoration; callers discard logits and reset (`take_lost`).
+        lost: Option<String>,
         /// Rows kept on a GPU: caller key -> (buffer, rows uploaded). Under a key of `ranges` the buffer is the part of
         /// the range that has memory.
         kv: std::collections::HashMap<usize, (Buf, usize)>,
@@ -493,18 +496,36 @@ pub(crate) mod dev {
     }
 
     // Route the same IDs in the order of ungrouped prefill, using the real
-    // eviction policy. Finish physical restoration before the first decode kernel.
+    // eviction policy. On CUDA splits, matrices already on their target GPU
+    // are copied in VRAM before remaining slots are uploaded from host memory.
     pub(in crate::deepseek) fn restore_order(saved: Snapshot, layers: &[[Mat; 3]], ne: usize, order: &[Vec<usize>]) {
         let start = std::time::Instant::now();
         let mut d = get().unwrap().lock().unwrap();
+        let cuda = d.parts.iter().all(|p| p.be.name() == "cuda");
+        let held = cuda.then(|| moves::Held::of(&d));
         if !replay_order(&mut d, saved, layers, ne, order) { return; }
         let changed = d.pending.len();
-        let bytes = materialize(&mut d, layers, ne);
+        let (moved, moved_bytes) = if let Some(held) = held {
+            let (m, mb, err) = moves::run(&mut d, &held);
+            if let Some(why) = err { d.lost.get_or_insert(why); }
+            (m, mb)
+        } else { (0, 0) };
+        let before_upload = d.pending.len();
+        let uploaded_bytes = if d.lost.is_none() { materialize(&mut d, layers, ne) } else { 0 };
+        let uploaded = before_upload - d.pending.len();
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             eprintln!("DS_LRU replayed {} batches pending {} restored {} bytes {} ms {:.1}",
-                order.len(), d.pending.len(), changed - d.pending.len(), bytes, start.elapsed().as_secs_f64() * 1e3);
+                order.len(), d.pending.len(), changed - d.pending.len(), moved_bytes + uploaded_bytes, start.elapsed().as_secs_f64() * 1e3);
+            eprintln!("DS_RESTORE moved {} moved_bytes {} uploaded {} uploaded_bytes {} deferred {}",
+                moved, moved_bytes, uploaded, uploaded_bytes, d.pending.len());
         }
     }
+
+    /// Why the logits of the last prompt or step must not be used, once.
+    pub(in crate::deepseek) fn take_lost() -> Option<String> { get().and_then(|d| d.lock().unwrap().lost.take()) }
+
+    /// Whether an unresolved device error has already invalidated the current prompt or step.
+    pub(in crate::deepseek) fn has_lost() -> bool { get().is_some_and(|d| d.lock().unwrap().lost.is_some()) }
 
     fn replay_order(d: &mut Dev, saved: Snapshot, layers: &[[Mat; 3]], ne: usize, order: &[Vec<usize>]) -> bool {
         // A KV allocation may have released slots. Never reinstate a freed buffer.
@@ -2723,7 +2744,11 @@ pub(crate) mod dev {
             Some(i)
         }
         fn refill(&mut self, i: u32, data: &[u8], scale: f32) -> bool {
-            if !Self::copy_slot(&mut self.parts[gpu_of(i)], i, data, scale) { return false; }
+            if !Self::copy_slot(&mut self.parts[gpu_of(i)], i, data, scale) {
+                // `htod` may have modified `i` before failing; keep `i` pending so neither lookups nor `Held::of` trust stale bytes.
+                self.pending.insert(i);
+                return false;
+            }
             self.pending.remove(&i);
             true
         }

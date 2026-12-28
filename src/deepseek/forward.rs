@@ -803,11 +803,20 @@ impl<'a> DsModel<'a> {
     /// Feed one token at the next position; returns logits.
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], 1, true, &mut std::iter::empty(), &mut []) }
 
+    /// `logits`, unless an unresolved device error invalidated this prompt or step.
+    /// Clears sequence state when invalid so no partial KV cache survives.
+    fn usable(&mut self, logits: Vec<f32>) -> Result<Vec<f32>> {
+        let Some(why) = super::mat::dev::take_lost() else { return Ok(logits) };
+        self.reset();
+        anyhow::bail!("{why}")
+    }
+
     /// Feed prompt tokens; logits of the last one. All but the last run layer-major in chunks of `STRATA_DS_CHUNK`
     /// tokens (default 512, or 1 with a trace or tensor dump). STRATA_DS_PREFILL_GROUP=N visits N
     /// chunks per layer on CPU or with all misses assigned to the GPU. The default is one chunk.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        self.prefill_rows(toks, &[])
+        let logits = self.prefill_rows(toks, &[]);
+        self.usable(logits).unwrap_or_else(|e| panic!("{e:#}"))
     }
 
     /// Feed one projection row per IMAGE position, in prompt order, including delimiters and newlines.
@@ -815,7 +824,8 @@ impl<'a> DsModel<'a> {
         anyhow::ensure!(toks.iter().filter(|&&id| id == IMAGE).count() == images.len(), "image token count mismatch");
         anyhow::ensure!(images.is_empty() || self.supports_images(), "missing DeepSeek vision routing bias");
         anyhow::ensure!(images.iter().all(|row| row.len() == self.cfg.n_embd), "wrong DeepSeek image embedding width");
-        Ok(self.prefill_rows(toks, images))
+        let logits = self.prefill_rows(toks, images);
+        self.usable(logits)
     }
 
     fn prefill_rows(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
@@ -880,10 +890,12 @@ impl<'a> DsModel<'a> {
         if let Some(saved) = snapshot {
             let stacks: Vec<_> = self.layers.iter().map(|l| [l.gexps, l.uexps, l.dexps]).collect();
             super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order);
+            if super::mat::dev::has_lost() { return vec![]; }
         }
         if !tail.is_empty() {
             self.forward(tail, 1, false, &mut features, &mut []);
             crate::term::prefilled(1);
+            if super::mat::dev::has_lost() { return vec![]; }
         }
         let logits = self.forward(&[last], 1, true, &mut features, &mut []);
         debug_assert!(features.next().is_none());
