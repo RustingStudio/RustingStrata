@@ -824,34 +824,56 @@ impl<'a> DsModel<'a> {
         let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 512 });
         let chunk = chunk.max(1);
-        let group = std::env::var("STRATA_DS_PREFILL_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        let requested = std::env::var("STRATA_DS_PREFILL_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
         // Cache hits can change with the visit order. Keep the original schedule when misses
         // can move between CPU and GPU, or when tracing the order of individual tokens.
-        let group = if group > 1 && (chunk > 1 || super::mat::dev_info().is_none()) && !dump && std::env::var_os("STRATA_DS_FORCE_TOPK").is_none()
-            && (super::mat::dev_info().is_none() || self.share() == (0.0, true)) { group } else { 1 };
-        // A single-row tail uses the decode kernels. Finish any grouped work
-        // and put the expert slots back in chunk order before running it.
-        let mut group = group;
-        let split = group > 1 && head.len() > chunk && super::mat::dev_info().is_some();
-        let mut snapshot = None;
-        if split {
-            let min_bytes = self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps])
-                .map(|m| m.data.len() / self.cfg.n_expert).min().unwrap_or(0);
-            match super::mat::dev::snapshot(min_bytes) {
-                Ok(saved) => snapshot = saved,
-                Err(()) => group = 1,
+        let (mut group, mut fallback_why, mut snapshot) = (1usize, None, None);
+        if requested > 1 && head.len() > chunk {
+            let force_topk = std::env::var_os("STRATA_DS_FORCE_TOPK").is_some();
+            let on_gpu = !dump && !force_topk && super::mat::dev_info().is_some();
+            let fixed_gpu_only = !on_gpu || (chunk > 1 && self.share() == (0.0, true));
+            (group, fallback_why) = prefill_group_gate(
+                requested,
+                chunk,
+                head.len(),
+                dump,
+                force_topk,
+                on_gpu,
+                fixed_gpu_only,
+            );
+            // A single-row tail uses the decode kernels. Finish any grouped work
+            // and put the expert slots back in chunk order before running it.
+            if group > 1 && on_gpu {
+                let min_bytes = if self.cfg.n_expert > 0 {
+                    self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps])
+                        .map(|m| m.expert_host(0, self.cfg.n_expert).data.len()).min().unwrap_or(0)
+                } else { 0 };
+                match super::mat::dev::snapshot(min_bytes) {
+                    super::mat::dev::GroupReady::SingleCard => {}
+                    super::mat::dev::GroupReady::Ready(saved) => snapshot = Some(saved),
+                    super::mat::dev::GroupReady::Disabled(why) => { group = 1; fallback_why = Some(why); }
+                }
             }
+        }
+        if let Some(why) = fallback_why {
+            note_group_fallback(requested, why);
         }
         let tail = usize::from(snapshot.is_some() && head.len() % chunk == 1);
         let (body, tail) = head.split_at(head.len() - tail);
         let count = if snapshot.is_some() { body.len().div_ceil(chunk) * self.cfg.n_layer } else { 0 };
         let mut order = vec![Vec::new(); count];
         let mut offset = 0;
+        let (mut groups_formed, mut grouped_chunks, mut single_chunks) = (0usize, 0usize, 0usize);
         for batch in body.chunks(chunk.saturating_mul(group)) {
             if batch.len() == 1 { self.host.finish(); }
+            let chunks = batch.len().div_ceil(chunk);
+            if chunks > 1 { groups_formed += 1; grouped_chunks += chunks; } else { single_chunks += 1; }
             self.forward(batch, chunk, false, &mut features, &mut order[offset..]);
-            if snapshot.is_some() { offset += batch.len().div_ceil(chunk) * self.cfg.n_layer; }
+            if snapshot.is_some() { offset += chunks * self.cfg.n_layer; }
             crate::term::prefilled(batch.len());
+        }
+        if requested > 1 && std::env::var_os("STRATA_DS_PROF").is_some() {
+            eprintln!("DS_PREFILL_GROUP requested {requested} group_limit {group} groups {groups_formed} grouped_chunks {grouped_chunks} single_chunks {single_chunks} tail {}", tail.len());
         }
         // No more multi-row attention. Release both DMA slabs before replay or decode.
         self.host.finish();
@@ -1083,6 +1105,66 @@ fn the_chain_brings_the_reused_buffers_unless_told_otherwise() {
     for (set, short, want) in [(None, false, false), (None, true, true), (Some("0"), true, false), (Some("1"), false, true), (Some(""), true, false)] {
         assert_eq!(reuse_buffers(set, short), want, "{set:?}, short chunk with the chain {short}");
     }
+}
+
+/// Gate `STRATA_DS_PREFILL_GROUP` before checking GPU split cache eligibility.
+/// Returns `(effective_group, fallback_reason)`. No reason is reported when grouping was not requested (`<= 1`)
+/// or when the prompt has at most one chunk (`head_len <= chunk`).
+fn prefill_group_gate(
+    requested: usize,
+    chunk: usize,
+    head_len: usize,
+    dump: bool,
+    force_topk: bool,
+    on_gpu: bool,
+    fixed_gpu_only: bool,
+) -> (usize, Option<&'static str>) {
+    if requested <= 1 || head_len <= chunk { return (1, None); }
+    if dump { return (1, Some("STRATA_DS_TRACE or STRATA_DS_DUMP is set")); }
+    if force_topk { return (1, Some("STRATA_DS_FORCE_TOPK is set")); }
+    if on_gpu && chunk <= 1 { return (1, Some("STRATA_DS_CHUNK is 1 on GPU")); }
+    if on_gpu && !fixed_gpu_only { return (1, Some("the CPU share of the experts is not fixed at 0")); }
+    (requested, None)
+}
+
+fn group_fallback_once(seen: &mut std::collections::HashSet<&'static str>, why: &'static str) -> bool {
+    seen.insert(why)
+}
+
+fn note_group_fallback(requested: usize, why: &'static str) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> = std::sync::OnceLock::new();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+    if group_fallback_once(&mut seen, why) {
+        crate::say!("note: STRATA_DS_PREFILL_GROUP={requested} fell back to 1: {why}");
+    }
+}
+
+#[test]
+fn prefill_group_gate_reasons_and_once_logging() {
+    // Grouping unset (1) or zero: always silent, even with dump/force_topk/adaptive share.
+    assert_eq!(prefill_group_gate(1, 512, 4096, true, true, true, false), (1, None));
+    assert_eq!(prefill_group_gate(0, 512, 4096, true, true, true, false), (1, None));
+    // Single-chunk prompts: no spurious fallback note when grouping is requested.
+    assert_eq!(prefill_group_gate(8, 512, 512, false, false, true, true), (1, None));
+    assert_eq!(prefill_group_gate(8, 512, 256, false, false, true, false), (1, None));
+    // Multi-chunk prompts: each blocking condition yields a clear reason.
+    assert_eq!(prefill_group_gate(8, 512, 4096, true, false, true, true), (1, Some("STRATA_DS_TRACE or STRATA_DS_DUMP is set")));
+    assert_eq!(prefill_group_gate(8, 512, 4096, false, true, true, true), (1, Some("STRATA_DS_FORCE_TOPK is set")));
+    assert_eq!(prefill_group_gate(8, 1, 4096, false, false, true, true), (1, Some("STRATA_DS_CHUNK is 1 on GPU")));
+    assert_eq!(prefill_group_gate(8, 1, 4096, false, false, false, false), (8, None));
+    assert_eq!(prefill_group_gate(8, 512, 4096, false, false, true, false), (1, Some("the CPU share of the experts is not fixed at 0")));
+    assert_eq!(prefill_group_gate(8, 512, 4096, false, false, true, true), (8, None));
+    // Once-per-reason deduplication.
+    let mut seen = std::collections::HashSet::new();
+    assert!(group_fallback_once(&mut seen, "the expert cache still has allocation capacity"));
+    assert!(!group_fallback_once(&mut seen, "the expert cache still has allocation capacity"));
+    assert!(group_fallback_once(&mut seen, "STRATA_DS_NOEVICT is set"));
+    assert!(!group_fallback_once(&mut seen, "STRATA_DS_NOEVICT is set"));
+    // Verify `expert_host` byte length matches mixed-shape expert stacks (gate/up vs down) even with trailing padding.
+    let raw = vec![0u8; 4 * 8 * 4 + 16];
+    let gate = Mat { data: &raw, ty: crate::quant::GgmlType::F32, rows: 16, cols: 2, cpu: true, gpu: None, scale: 1.0 };
+    let down = Mat { data: &raw, ty: crate::quant::GgmlType::F32, rows: 8, cols: 2, cpu: true, gpu: None, scale: 1.0 };
+    assert_eq!([gate.expert_host(0, 4).data.len(), down.expert_host(0, 4).data.len()], [32, 16]);
 }
 
 #[test]
