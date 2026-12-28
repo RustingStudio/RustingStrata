@@ -151,6 +151,26 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 [SparkV1.1 50M](docs/MODELS.md#sparkv11-50m-chat) runs on CPU or CUDA with `--gpu`.
 [Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m) runs on the CPU without extra flags.
 
+### RAM watchdog
+
+Every generate-class run (`generate`/`chat`/`serve`/`bench`) arms a RAM watchdog at runner entry. It polls
+available RAM every 500 ms and hard-exits the process (exit code 3, with a `*** RAM WATCHDOG TRIP [...]` line on
+stderr) to stop dirty pages spilling to the pagefile and wearing the SSD. It never trips on healthy high
+utilization; it trips only near the floor or on detected spill, pagefile growth, or read storms.
+
+- `STRATA_RAM_FLOOR_MB` sets the floor in MiB (default 2048, clamped 512-16384). There is no kill-switch: the
+  floor is always armed. A machine already below the floor trips after ~2 s by design; lower the floor (minimum
+  512) only if you accept the spill risk.
+- `STRATA_WD_READ_STORM=0` disables only the ungated read-storm sub-trips (scattered-ops, sustained-bandwidth,
+  and decode-amplification trips). The floor, spill, pagefile, and saturation-zone trips stay armed.
+- Windows gets the full set. Linux is partial: below-floor and swap-pagefile trips work, but the process-IO and
+  read-storm trips are inert (no counters). On other platforms the watchdog does not spawn at all, since
+  available RAM cannot be measured there.
+- Without a working-set governor, the trim-based trips read zero trims and stay inert; the floor and spill
+  trips need no governor.
+- Limitation: code paths that bypass `Engine::runner` (for example library embedding or a custom harness)
+  are not covered. The watchdog arms only on the runner path.
+
 ## Docs
 
 - [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.

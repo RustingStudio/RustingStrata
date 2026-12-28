@@ -1099,6 +1099,13 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        // Wave 7: RAM watchdog armed UNCONDITIONALLY at runner entry — before
+        // fill, prefill and decode, independent of bounded mode, projection
+        // registration, window state or the bounded latch (it is the
+        // last-resort disk guard; see memory::spawn_ram_watchdog). Every
+        // generate-class entry point (generate/chat/serve/bench) funnels
+        // through here; spawn is once-per-process.
+        rusting_strata::memory::spawn_ram_watchdog();
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
@@ -5880,6 +5887,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         stop
     }} }
+    memory::mark_decode_started();
     'outer: while out.len() < n {
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
