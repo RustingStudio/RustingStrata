@@ -153,26 +153,30 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 
 ### RAM watchdog
 
-Every generate-class run (`generate`/`chat`/`serve`/`bench`/`score`/`perplexity`/`rpc-worker`) arms the RAM
-watchdog and the working-set governor at `run()` entry (all architectures, including own-arch/Spark CPU paths)
-and again at runner entry. The watchdog polls available RAM every 500 ms and hard-exits the process (exit code
-3, with a `*** RAM WATCHDOG TRIP [...]` line on stderr) to stop dirty pages spilling to the pagefile and wearing
-the SSD. It never trips on healthy high utilization; it trips only near the floor or on detected spill,
-pagefile growth, or read storms.
+Opt-in, off by default: pass `--watchdog` (a global flag, before or after the command; any generate-class
+command — `generate`/`chat`/`serve`/`bench`/`score`/`perplexity`/`rpc-worker`, all architectures including
+own-arch/Spark CPU paths — arms it) or, for library embedding, call
+`rusting_strata::memory::enable_ram_guards()` before running inference. When enabled, the RAM watchdog and
+the working-set governor arm at `run()` entry and again at runner entry (once per process). The watchdog
+polls available RAM every 500 ms and hard-exits the process (exit code 3, with a `*** RAM WATCHDOG TRIP [...]`
+line on stderr) to stop dirty pages spilling to the pagefile and wearing the SSD. It never trips on healthy
+high utilization; it trips only near the floor or on detected spill, pagefile growth, or read storms.
 
-- `STRATA_RAM_FLOOR_MB` sets the floor in MiB (default 2048, clamped 512-16384). There is no kill-switch: the
-  floor is always armed. A machine already below the floor trips after ~2 s by design; lower the floor (minimum
-  512) only if you accept the spill risk.
-- `STRATA_WD_READ_STORM=0` disables only the ungated read-storm sub-trips (scattered-ops, sustained-bandwidth,
-  and decode-amplification trips). The floor, spill, pagefile, and saturation-zone trips stay armed.
-- Windows gets the full set: the governor trims the working set toward measured private commit plus file room
-  (soft quota only, never below private + 512 MiB, so dirty anon is never forced to spill), and the trim-based
-  thrash trips are live. `STRATA_WS_CAP_MB` tightens the governor target only, never below private + 2 GiB.
-- Linux is watchdog-only (the governor is Windows-only): below-floor and swap-pagefile trips work, but the
-  process-IO and read-storm trips are inert (no counters). On other platforms the watchdog does not spawn at
-  all, since available RAM cannot be measured there.
+- `STRATA_RAM_FLOOR_MB` sets the floor in MiB (default 2048, clamped 512-16384); it takes effect only when
+  armed. Once armed there is no kill-switch. A machine already below the floor trips after ~2 s by design;
+  lower the floor (minimum 512) only if you accept the spill risk.
+- `STRATA_WD_READ_STORM=0` (when armed) disables only the ungated read-storm sub-trips (scattered-ops,
+  sustained-bandwidth, and decode-amplification trips). The floor, spill, pagefile, and saturation-zone trips
+  stay armed.
+- Windows gets the full set when armed: the governor trims the working set toward measured private commit
+  plus file room (soft quota only, never below private + 512 MiB, so dirty anon is never forced to spill),
+  and the trim-based thrash trips are live. `STRATA_WS_CAP_MB` (when armed) tightens the governor target only,
+  never below private + 2 GiB.
+- Linux is watchdog-only when armed (the governor is Windows-only): below-floor and swap-pagefile trips work,
+  but the process-IO and read-storm trips are inert (no counters). On other platforms the watchdog does not
+  spawn at all, since available RAM cannot be measured there.
 - Limitation: library embedding that bypasses both `run()` and `Engine::runner` (for example a custom
-  harness) is not covered.
+  harness) is not covered unless the harness enables and arms the guards itself.
 
 ## Docs
 

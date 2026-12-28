@@ -19,6 +19,12 @@ use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Or
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
 struct Cli {
+    /// Arm the RAM watchdog and working-set governor (opt-in SSD-wear protection; default off). When armed, the
+    /// watchdog hard-exits (code 3) if available RAM collapses toward the STRATA_RAM_FLOOR_MB floor (default
+    /// 2048 MiB) before pagefile spill can wear the SSD; the governor sheds clean file pages under pressure.
+    /// Library embedding: call `rusting_strata::memory::enable_ram_guards()` instead.
+    #[arg(long, global = true)]
+    watchdog: bool,
     /// Without a command, strata serves the chat page on 127.0.0.1:8080 on the GPU (else the CPU) and opens it in
     /// the browser.
     #[command(subcommand)]
@@ -1099,13 +1105,14 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
-        // RAM guards (watchdog + working-set governor) armed UNCONDITIONALLY
-        // at runner entry — before fill, prefill and decode, independent of
-        // bounded mode, projection registration, window state or the bounded
-        // latch (the watchdog is the last-resort disk guard; see
-        // memory::arm_ram_guards). Spawn is once-per-process; generate-class
-        // commands also arm at run() entry so models that never reach a
-        // runner (own-arch/Spark CPU paths) are covered too.
+        // RAM guards (watchdog + working-set governor): opt-in via --watchdog
+        // (or memory::enable_ram_guards() for library embedding); no-op unless
+        // enabled. When enabled, armed at runner entry — before fill, prefill
+        // and decode, independent of bounded mode, projection registration,
+        // window state or the bounded latch (the watchdog is the last-resort
+        // disk guard; see memory::arm_ram_guards). Spawn is once-per-process;
+        // generate-class commands also arm at run() entry so models that never
+        // reach a runner (own-arch/Spark CPU paths) are covered too.
         rusting_strata::memory::arm_ram_guards();
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
@@ -3077,7 +3084,14 @@ fn start() -> anyhow::Result<()> {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var("STRATA_PLE", p) };
     }
-    let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit());
+    // Opt-in RAM guards (default off): enable before run() on every path,
+    // including the no-subcommand default-serve fallback below (which
+    // re-parses from scratch and would lose the original argv flag).
+    if cli.watchdog {
+        rusting_strata::memory::enable_ram_guards();
+    }
+    let Some(cmd) = cli.cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
         let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
         engine.cpu_fallback = true;
@@ -3101,8 +3115,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                    RUSTFLAGS=\"-C target-cpu=native\" (or x86-64-v3), or use a release binary.");
     }
     // Arm the RAM guards (watchdog + working-set governor) for every
-    // generate-class command, all architectures: models that never reach
-    // Engine::runner (own-arch/Spark CPU paths) still get spill protection.
+    // generate-class command, all architectures — opt-in via --watchdog
+    // (enable_ram_guards() for library embedding), once-per-process and a
+    // no-op unless enabled: models that never reach Engine::runner
+    // (own-arch/Spark CPU paths) still get spill protection when armed.
     // Info/tokenize/stats/update/check/interface/calibrate do not arm.
     if matches!(&cmd, Cmd::RpcWorker { .. } | Cmd::Score { .. } | Cmd::Generate { .. } | Cmd::Perplexity { .. } | Cmd::Bench { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }) {
         rusting_strata::memory::arm_ram_guards();

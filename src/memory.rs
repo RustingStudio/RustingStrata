@@ -90,8 +90,10 @@ fn cgroup_limit() -> Option<u64> {
 
 /// RAM-watchdog floor in MiB (`STRATA_RAM_FLOOR_MB`, default 2048, clamped
 /// 512-16384): the single source for the watchdog. Read-only everywhere —
-/// nothing may lower or override the floor the watchdog enforces. There is
-/// no kill-switch: the floor is always armed (only the ungated read-storm
+/// nothing may lower or override the floor the watchdog enforces. The guards
+/// are opt-in (enabled via the `--watchdog` CLI flag or
+/// [`enable_ram_guards`]); when enabled, arming itself is unconditional-once
+/// with no kill-switch thereafter (only the ungated read-storm
 /// sub-trips have `STRATA_WD_READ_STORM=0`).
 pub fn watchdog_floor_mb() -> u64 {
     std::env::var("STRATA_RAM_FLOOR_MB")
@@ -810,17 +812,20 @@ fn gov_target(ws: u64, private: u64, avail: Option<u64>, floor: u64, env_cap_mb:
     (target, degraded)
 }
 
-/// RAM watchdog (wave 2; made unconditional wave 7): a hard automated
+/// RAM watchdog (wave 2; made unconditional-once wave 7, opt-in since the
+/// `--watchdog` gate): a hard automated
 /// kill BEFORE pagefile spill damages the disk. The governor trims the
 /// working set, but total committed anon plus OS/app pressure can still
 /// exhaust available RAM — at that point the memory manager writes dirty
 /// anon pages to the pagefile (the saturation/spill loop bounded mode
-/// exists to prevent). This thread exists to ALWAYS save the disk: it is
-/// armed unconditionally at runner entry (never gated on bounded mode,
+/// exists to prevent). This thread exists to ALWAYS save the disk when
+/// enabled: it is enabled via the `--watchdog` CLI flag or
+/// [`enable_ram_guards`], and when enabled arming itself is
+/// unconditional-once at runner entry (never gated on bounded mode,
 /// projection registration, window state or the bounded latch — any such
-/// dependency is a defect), polls every 500 ms on a lock-free path (direct
-/// Win32/`/proc` reads + atomic counters only: no governor, window or
-/// latch locks, no env reads after spawn), and trips on ANY of:
+/// dependency is a defect; no kill-switch thereafter), polls every 500 ms
+/// on a lock-free path (direct Win32/`/proc` reads + atomic counters only:
+/// no governor, window or latch locks, no env reads after spawn), and trips on ANY of:
 /// (i) avail below the floor (default 2048 MiB, `STRATA_RAM_FLOOR_MB`
 ///     user override, clamped 512-16384) for 4 consecutive polls (~2 s,
 ///     spanning a governor tick — single-sample dips are fill bursts);
@@ -1115,7 +1120,7 @@ pub fn spawn_ram_watchdog() {
         }
     });
     match spawned {
-        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, read-storm, read-storm-ops, read-storm-sustained, read-storm-amplification, thrash, anon-thrash, no-measure)", floor_mb),
+        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, opt-in; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, read-storm, read-storm-ops, read-storm-sustained, read-storm-amplification, thrash, anon-thrash, no-measure)", floor_mb),
         Err(e) => {
             SPAWNED.store(false, std::sync::atomic::Ordering::Relaxed);
             eprintln!("*** RAM WATCHDOG SPAWN FAILED ({e}) — disk UNPROTECTED until armed; will retry on next runner entry");
@@ -1124,6 +1129,9 @@ pub fn spawn_ram_watchdog() {
 }
 
 /// Spawn the general working-set governor (Windows; no-op elsewhere, returns false).
+/// Spawned only via [`arm_ram_guards`] when the guards are enabled (opt-in via
+/// the `--watchdog` CLI flag or [`enable_ram_guards`]; when enabled, spawn is
+/// unconditional-once per process, no kill-switch thereafter).
 /// The governor is the SINGLE owner of the WS quota: spawn is once-per-process, and the first tick runs
 /// immediately (re-asserting after any load-time trim reset the quota). Every 1 s it measures the true
 /// working set (`K32GetProcessMemoryInfo` — NOT `GetProcessWorkingSetSize`, which returns min/max
@@ -1489,11 +1497,32 @@ pub fn spawn_ws_governor() -> bool {
     false
 }
 
-/// Arm both RAM guards (watchdog + working-set governor), once per process each:
-/// the watchdog hard-exits before pagefile spill wears the SSD, and the governor
-/// (Windows) trims the working set toward its measured-private target so the
-/// floor is reached later — or never.
+/// Opt-in gate for the RAM guards (watchdog + working-set governor): default
+/// off. `arm_ram_guards` is a no-op until enabled.
+static RAM_GUARDS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enable the RAM guards (watchdog + working-set governor) for this process:
+/// opt-in, callable by library embedders before running inference (the CLI
+/// sets it from `--watchdog`). Once enabled it cannot be disabled —
+/// process-lifetime.
+pub fn enable_ram_guards() {
+    RAM_GUARDS_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the RAM guards (watchdog + working-set governor) are enabled.
+pub fn ram_guards_enabled() -> bool {
+    RAM_GUARDS_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Arm both RAM guards (watchdog + working-set governor), once per process each
+/// and only when enabled via [`enable_ram_guards`] (the CLI's `--watchdog`
+/// flag): the watchdog hard-exits before pagefile spill wears the SSD, and the
+/// governor (Windows) trims the working set toward its measured-private target
+/// so the floor is reached later — or never. No-op when not enabled.
 pub fn arm_ram_guards() {
+    if !ram_guards_enabled() {
+        return;
+    }
     spawn_ram_watchdog();
     let _ = spawn_ws_governor();
 }
@@ -2005,6 +2034,15 @@ mod tests {
         let (t, d) = gov_target(gib, private, Some(floor), floor, 0);
         assert_eq!(t, private + 512 * mib);
         assert!(d);
+    }
+
+    #[test]
+    fn ram_guards_opt_in_gate() {
+        let prev = ram_guards_enabled();
+        enable_ram_guards();
+        assert!(ram_guards_enabled());
+        RAM_GUARDS_ENABLED.store(prev, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(ram_guards_enabled(), prev);
     }
 
     #[test]
