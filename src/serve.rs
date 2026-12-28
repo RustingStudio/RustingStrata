@@ -1173,7 +1173,7 @@ pub struct Stats {
     /// empty while a model loads or none is loaded.
     #[serde(skip)]
     pub efforts: Vec<String>,
-    /// Device memory in use and in total, measured after the load and after each request.
+    /// Device memory in use and in total, measured after load, after each request and when available during generation.
     pub vram: Option<(u64, u64)>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
     pub ram_cap: Option<u64>,
@@ -1461,6 +1461,9 @@ impl Stats {
     /// (`GET /api/stats`) while a prompt prefills. The request loop itself blocks in that call, so this is where the
     /// progress the engine already reports (`term::prefilled`) becomes visible.
     pub fn refresh_live(&mut self) {
+        if self.busy > 0 && self.vram.is_some() && let Some(vram) = crate::deepseek::mat::dev::live_vram() {
+            self.vram = Some(vram);
+        }
         let Some(started) = self.prefill_started else { return };
         if self.state != "reading" { return }
         let read = crate::term::prefilled_count().saturating_sub(self.prefill_base).min(self.live_prompt);

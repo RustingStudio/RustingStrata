@@ -251,6 +251,18 @@ pub(crate) mod dev {
     pub fn get() -> Option<&'static Mutex<Dev>> {
         init(None)
     }
+    /// Sample the same first device as dev_stats without opening a GPU or waiting for a forward.
+    pub(crate) fn live_vram() -> Option<(u64, u64)> {
+        if *OPEN.try_lock().ok()? != Some(true) { return None; }
+        sample_vram(&DEV)
+    }
+
+    fn sample_vram(dev: &Mutex<Dev>) -> Option<(u64, u64)> {
+        let d = dev.try_lock().ok()?;
+        let (free, total) = d.parts.first()?.be.mem_info().ok()?;
+        Some((total.saturating_sub(free) as u64, total as u64))
+    }
+
     /// The GPU path if it is open, without opening it; also after a panic poisoned the locks (it runs from `Drop`).
     pub fn opened() -> Option<&'static Mutex<Dev>> {
         (*OPEN.lock().unwrap_or_else(|e| e.into_inner()) == Some(true)).then(|| &*DEV)
@@ -1186,6 +1198,21 @@ pub(crate) mod dev {
         fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wt: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
         fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wt: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _st: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
         fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn live_vram_skips_a_busy_or_closed_device() {
+        let dev = Mutex::new(Dev::default());
+        assert_eq!(sample_vram(&dev), None);
+        let empty = || Buf::new(0, 0, ());
+        {
+            let mut d = dev.lock().unwrap();
+            d.parts.push(Part { index: 0, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
+                bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+                free_ts: Default::default(), arena: vec![], dense: None });
+            assert_eq!(sample_vram(&dev), None);
+        }
+        assert_eq!(sample_vram(&dev), Some((1 << 30, 2 << 30)));
     }
 
     #[test]
