@@ -162,7 +162,7 @@ mod tests {
 
         // Incremental decode after prefill.
         let mut max_dec = 0.0f32;
-        for tok in [7u32, 8, 9] {
+        for tok in [7u32, 0, 1] {
             let a = m.step(&mut st32, tok);
             let b = m.step(&mut st16, tok);
             max_dec = max_dec.max(a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max));

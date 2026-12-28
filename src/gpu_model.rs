@@ -2037,7 +2037,7 @@ impl<'a> GpuModel<'a> {
         };
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
-        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
+        let kv_stage = match range.clone().zip(&layers).filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
             .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, vc, .. } => Some((kc.first()?.len(), vc.first()?.len())), _ => None })
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1))) {
             Some((bk, bv)) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(bk), gpu.alloc(bv)) {
@@ -2894,7 +2894,7 @@ impl<'a> GpuModel<'a> {
                     for &bytes in &sizes {
                         match g.alloc(bytes) {
                             Ok(buf) => {
-                                let _ = self.ledger.record_reservation_alloc(buf.len());
+                                self.ledger.record_reservation_alloc(buf.len()).map_err(|e| anyhow::anyhow!("record KV replacement: {e:?}"))?;
                                 self.kv_replacements.push(buf);
                             }
                             Err(e) => {
