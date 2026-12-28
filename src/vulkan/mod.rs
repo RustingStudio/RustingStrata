@@ -390,6 +390,8 @@ struct Inner {
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
     rdna2: bool,
+    /// Intel GPU (vendor ID 0x8086), cached from physical device properties.
+    intel: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Whether compute pipelines may request an explicit subgroup size.
@@ -1110,7 +1112,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, intel, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1896,8 +1898,7 @@ impl Vk {
     }
 
     fn intel_short_single_gemv(&self, cols: usize, tokens: usize) -> bool {
-        tokens == 1 && cols < 2048
-            && unsafe { self.0.instance.get_physical_device_properties(self.0.pd) }.vendor_id == 0x8086
+        tokens == 1 && cols < 2048 && self.0.intel
     }
 
     fn mellum_q45_down_float_gemv(&self, ty: GgmlType, cols: usize, tokens: usize) -> bool {
@@ -4099,12 +4100,15 @@ impl Vk {
         // Down projections have one distinct activation row per routed expert.
         if float_down || ty.float_x() || self.mellum_q8_float_gemv(ty, cols, tokens) {
             let z = if pair.is_some() { 2 } else { 1 };
-            let mut vec_spec = [1; 6];
-            vec_spec[..ws.len()].copy_from_slice(&ws);
-            // Every activation row must start at a 16-byte boundary. Omit VEC_X for the scalar pipeline.
-            let spec = if x % 16 == 0 && x_stride % 4 == 0 { &vec_spec[..] } else { &ws[..] };
-            return self.run("moe_gemv_f", spec, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
-                &(x_stride as u32), &(rows as u32), &nc, &(xg as u32)]);
+            let (spec, rpw, grid_x) = if self.6 {
+                let rpw = (8192 / cols).clamp(1, 8);
+                let vec_x = x % 16 == 0 && x_stride % 4 == 0;
+                ([&ws[..], &[256u32, vec_x as u32]].concat(), rpw, rows.div_ceil(8 * rpw))
+            } else {
+                (ws.to_vec(), 1usize, rows)
+            };
+            return self.run("moe_gemv_f", &spec, [grid_x, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
+                &(x_stride as u32), &(rows as u32), &nc, &(xg as u32), &(rpw as u32)]);
         }
         let xq = if xq != 0 && !self.gemv_needs_float_input(ty) { xq } else {
             ensure!(input_rows * cols * 9 / 8 <= XQ, "moe_gemv: {input_rows} x {cols} inputs do not fit the quantized-x buffer");
@@ -6991,7 +6995,7 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
     use crate::backend::INDIRECT_STRIDE_FLAG;
 
     const TOP_K: usize = 8;
-    const ROWS: usize = 5;
+    const ROWS: usize = 133;
     const WEIGHT_OFFSET: usize = 32;
     let mut max_error = 0.0f32;
     let mut cases = 0;
@@ -7079,10 +7083,15 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
                     gpu.put(&slots, &slots_buf, 0)?;
                     vk.moe_down_combine(ty, ROWS, cols, w, stride, slots_buf.addr(), TOP_K, input_buf.addr(), expert_out.addr(),
                         poison_q.as_ref().map_or(0, Buf::addr), output.addr(), routing_weights.addr(), 0, 0, 0, 0, step.addr(), tokens)?;
-                    let names: Vec<_> = vk.0.st().pipes.keys()
-                        .filter_map(|(name, _)| matches!(*name, "moe_gemv_f" | "moe_gemv_q" | "moe_down_combine").then_some(*name)).collect();
+                    let pipes: Vec<_> = vk.0.st().pipes.keys()
+                        .filter(|(name, _)| matches!(*name, "moe_gemv_f" | "moe_gemv_q" | "moe_down_combine"))
+                        .cloned().collect();
+                    let names: Vec<_> = pipes.iter().map(|(name, _)| *name).collect();
                     let case = (ty, cols, tokens, mellum, indirect, resident);
                     assert_eq!(names, [if float { "moe_gemv_f" } else { "moe_gemv_q" }], "{case:?}");
+                    if float {
+                        assert_eq!(&pipes[0].1[5..], &[256, 1], "{case:?} expected tiled vec4 moe_gemv_f spec");
+                    }
                     let actual = gpu.get::<f32>(&expert_out, 0, routes * ROWS)?;
                     let combined = gpu.get::<f32>(&output, 0, tokens * ROWS)?;
                     let mut expected_sum = vec![0.0; combined.len()];
@@ -7108,6 +7117,60 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
                 }
             }
         }
+    }
+    // Unaligned float activation (x % 16 != 0) must fall back to scalar loads (VEC_X = 0) with identical dots.
+    {
+        let mut vk = Vk::new(0)?;
+        vk.set_mellum_projections();
+        let gpu = &vk as &dyn Backend;
+        let (ty, cols) = (GgmlType::Q4_0, 896usize);
+        let row_bytes = cols / 32 * ty.block_bytes();
+        let slot_stride = (ROWS * row_bytes).next_multiple_of(32);
+        let mut weights = vec![0u8; TOP_K * slot_stride];
+        let mut deq = vec![0.0f32; cols];
+        for (expert, slot) in weights.chunks_exact_mut(slot_stride).enumerate() {
+            for (row, bytes) in slot[..ROWS * row_bytes].chunks_exact_mut(row_bytes).enumerate() {
+                for (b, block) in bytes.chunks_exact_mut(ty.block_bytes()).enumerate() {
+                    let scale = (1 + (expert + row + b) % 5) as f32 / 64.0;
+                    block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+                    for j in 0..16 { block[2 + j] = (((j + b + row + expert) & 15) | (((j * 3 + expert) & 15) << 4)) as u8; }
+                }
+            }
+        }
+        let mut padded_in = vec![0.0f32; 1 + TOP_K * cols];
+        for (i, dst) in padded_in[1..].iter_mut().enumerate() { *dst = ((i % 29) as f32 - 14.0) / 16.0; }
+        let weights_buf = gpu.zeros::<u8>(weights.len())?;
+        let input_buf = gpu.zeros::<f32>(padded_in.len())?;
+        let slots_buf = gpu.zeros::<i32>(TOP_K)?;
+        let expert_out = gpu.zeros::<f32>(TOP_K * ROWS)?;
+        let output = gpu.zeros::<f32>(ROWS)?;
+        let routing_weights = gpu.zeros::<f32>(TOP_K)?;
+        let step = gpu.zeros::<i32>(2)?;
+        gpu.put(&weights, &weights_buf, 0)?;
+        gpu.put(&padded_in, &input_buf, 0)?;
+        gpu.put(&(0..TOP_K as i32).collect::<Vec<_>>(), &slots_buf, 0)?;
+        gpu.put(&[1.0f32 / TOP_K as f32; TOP_K], &routing_weights, 0)?;
+        vk.moe_down_combine(ty, ROWS, cols, weights_buf.addr(), slot_stride, slots_buf.addr(), TOP_K,
+            input_buf.addr() + 4, expert_out.addr(), 0, output.addr(), routing_weights.addr(), 0, 0, 0, 0, step.addr(), 1)?;
+        let pipes: Vec<_> = vk.0.st().pipes.keys()
+            .filter(|(name, _)| matches!(*name, "moe_gemv_f" | "moe_gemv_q" | "moe_down_combine"))
+            .cloned().collect();
+        assert_eq!(pipes.len(), 1);
+        assert_eq!(pipes[0].0, "moe_gemv_f");
+        assert_eq!(&pipes[0].1[5..], &[256, 0], "unaligned x must disable vec4 loads");
+        let actual = gpu.get::<f32>(&expert_out, 0, TOP_K * ROWS)?;
+        for expert in 0..TOP_K {
+            let x = &padded_in[1 + expert * cols..][..cols];
+            for row in 0..ROWS {
+                let bytes = &weights[expert * slot_stride + row * row_bytes..][..row_bytes];
+                crate::quant::dequant_row(ty, bytes, &mut deq);
+                let expected = deq.iter().zip(x).map(|(&w, &x)| f64::from(w) * f64::from(x)).sum::<f64>() as f32;
+                let error = (actual[expert * ROWS + row] - expected).abs();
+                max_error = max_error.max(error);
+                assert!(error <= 1e-4, "unaligned expert {expert} row {row}: {} vs {expected}", actual[expert * ROWS + row]);
+            }
+        }
+        cases += 1;
     }
     eprintln!("Mellum Q4_0/Q5_0 Vulkan expert downs: {cases} cases, max dot error {max_error}");
     Ok(())
