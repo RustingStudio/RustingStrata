@@ -4657,7 +4657,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 661 + extra);
+        assert_eq!(tu11x.len(), 701 + extra);
         assert!(tu11x.contains(&"rope_table".to_string()));
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
