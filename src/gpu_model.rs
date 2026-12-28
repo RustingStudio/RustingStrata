@@ -2849,8 +2849,9 @@ impl<'a> GpuModel<'a> {
             // A previous attempt may have submitted work before reporting an error.
             g.sync()?;
             self.kv_replacements.clear();
-            g.sync_freed()?;
+            let freed = g.sync_freed();
             self.ledger.release_retained();
+            freed?;
         }
         let no_room = |why: &dyn std::fmt::Display| KvNoRoom(format!(
             "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {why}"));

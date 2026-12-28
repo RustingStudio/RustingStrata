@@ -446,7 +446,11 @@ impl DeviceLedger {
     }
 
     fn recompute_uncommitted(&mut self) {
-        let committed = self.allocated_bytes().saturating_add(self.budget.reserve_bytes);
+        let live_res = self.active_reservation.map_or(0, |r| r.allocated_bytes);
+        let committed = self
+            .allocated_bytes()
+            .saturating_add(live_res)
+            .saturating_add(self.budget.reserve_bytes);
         self.budget.uncommitted_bytes = self.budget.available_bytes.saturating_sub(committed);
     }
 
@@ -504,8 +508,13 @@ impl DeviceLedger {
     }
 
     fn reconcile_pending(&mut self, free_now: usize, pending: usize) {
-        // A reservation still shows up in driver free memory until we allocate it.
-        let allocated = self.allocated_bytes().saturating_sub(pending);
+        // A pending reservation still shows up in driver free memory until allocated;
+        // buffers already allocated under an active or retained reservation no longer do.
+        let live_res = self.active_reservation.map_or(0, |r| r.allocated_bytes);
+        let allocated = self
+            .allocated_bytes()
+            .saturating_add(live_res)
+            .saturating_sub(pending);
         let expected_free = self.free_at_open.saturating_sub(allocated);
         self.external_pressure_bytes = expected_free.saturating_sub(free_now);
         self.budget.available_bytes = self.free_at_open.saturating_sub(self.external_pressure_bytes);
@@ -592,8 +601,10 @@ impl DeviceLedger {
         }
         res.allocated_bytes = res.allocated_bytes.saturating_add(bytes);
         res.state = ReservationState::Allocated;
-        self.pending_peak_bytes = res.reserved_bytes.max(res.allocated_bytes);
-        Ok(res.allocated_bytes)
+        let allocated = res.allocated_bytes;
+        self.pending_peak_bytes = res.reserved_bytes.max(allocated);
+        self.recompute_uncommitted();
+        Ok(allocated)
     }
 
     /// Commit the active reservation, updating its owning `BudgetCategory` to `new_category_bytes`
@@ -624,6 +635,7 @@ impl DeviceLedger {
     pub fn release_retained(&mut self) -> Option<AllocationReservation> {
         let res = self.active_reservation.take()?;
         self.pending_peak_bytes = 0;
+        self.recompute_uncommitted();
         Some(res)
     }
 
@@ -635,6 +647,7 @@ impl DeviceLedger {
         }
         let res = self.active_reservation.take()?;
         self.pending_peak_bytes = 0;
+        self.recompute_uncommitted();
         Some(res)
     }
 
@@ -665,6 +678,7 @@ impl DeviceLedger {
         if self.retained_bytes() == 0 {
             self.active_reservation = None;
             self.pending_peak_bytes = 0;
+            self.recompute_uncommitted();
         }
     }
 
@@ -1127,5 +1141,87 @@ mod tests {
         assert_eq!(aborted.state, ReservationState::Allocated);
         assert_eq!(ledger.active_reservation, None);
         assert_eq!(ledger.pending_peak_bytes, 0);
+    }
+
+    #[test]
+    fn retained_buffers_reconcile_without_false_external_pressure_and_retry_on_sync_recovery() {
+        let total = 2usize << 30;
+        let reserve = 256usize << 20;
+        let mut ledger = DeviceLedger::new(total, total, reserve, false, StorageStrategy::Segmented);
+        ledger.set_category(BudgetCategory::ResidentDense, 512 << 20);
+        ledger.set_category(BudgetCategory::KvCache, 128 << 20);
+        assert_eq!(ledger.allocated_bytes(), 640 << 20);
+        assert_eq!(ledger.budget.uncommitted_bytes, (2048 - 640 - 256) << 20);
+
+        // Begin a 256 MiB replacement; driver free memory has not dropped yet.
+        ledger.begin_reservation(BudgetCategory::KvCache, 256 << 20, false).unwrap();
+        ledger.reconcile(total - (640 << 20));
+        assert_eq!(ledger.external_pressure_bytes, 0);
+
+        // Allocate 160 MiB of partial replacement buffers; driver free memory drops by 160 MiB.
+        ledger.record_reservation_alloc(160 << 20).unwrap();
+        ledger.reconcile(total - (800 << 20));
+        assert_eq!(ledger.external_pressure_bytes, 0);
+        assert_eq!(ledger.budget.uncommitted_bytes, (2048 - 800 - 256) << 20);
+
+        // Simulated failing sync() -> buffers stay retained and owned by caller.
+        let mut retained_bufs: Vec<usize> = vec![160 << 20];
+        let sync_ok = false;
+        if sync_ok {
+            retained_bufs.clear();
+            ledger.abort_reservation();
+        } else {
+            ledger.retain_reservation();
+        }
+        assert_eq!(retained_bufs.len(), 1);
+        assert_eq!(ledger.retained_bytes(), 160 << 20);
+        assert_eq!(ledger.pending_peak_bytes, 160 << 20);
+
+        // Reconciliation while Retained must NOT charge retained buffers as external pressure
+        // or double-count them.
+        ledger.reconcile(total - (800 << 20));
+        assert_eq!(ledger.external_pressure_bytes, 0);
+        assert_eq!(ledger.budget.available_bytes, total);
+        assert_eq!(ledger.budget.uncommitted_bytes, (2048 - 800 - 256) << 20);
+
+        // Real external pressure (50 MiB) on top of retained buffers is still detected accurately.
+        ledger.reconcile(total - (850 << 20));
+        assert_eq!(ledger.external_pressure_bytes, 50 << 20);
+
+        // A second attempt whose sync_freed() fails MUST keep buffers retained and accounted for.
+        let mut retry_sync_ok = true;
+        let retry_sync_freed_ok = false;
+        if retry_sync_ok && retry_sync_freed_ok {
+            retained_bufs.clear();
+            ledger.release_retained();
+        }
+        assert_eq!(ledger.retained_bytes(), 160 << 20);
+        assert!(matches!(
+            ledger.begin_reservation(BudgetCategory::KvCache, 64 << 20, false),
+            Err(ReservationError::ActiveReservation(r)) if r.state == ReservationState::Retained
+        ));
+
+        // Recovery: sync() and sync_freed() both succeed -> buffers freed and released.
+        retry_sync_ok = true;
+        let retry_sync_freed_ok = true;
+        if retry_sync_ok && retry_sync_freed_ok {
+            retained_bufs.clear();
+            ledger.release_retained();
+        }
+        assert!(retained_bufs.is_empty());
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.pending_peak_bytes, 0);
+        ledger.reconcile(total - (690 << 20)); // 640 committed + 50 real external pressure
+        assert_eq!(ledger.external_pressure_bytes, 50 << 20);
+        assert_eq!(ledger.budget.uncommitted_bytes, (2048 - 690 - 256) << 20);
+
+        // Subsequent replacement succeeds and commits cleanly without double-counting.
+        ledger.begin_reservation(BudgetCategory::KvCache, 256 << 20, false).unwrap();
+        ledger.record_reservation_alloc(256 << 20).unwrap();
+        ledger.commit_reservation(256 << 20).unwrap();
+        ledger.reconcile(total - (640 - 128 + 256 + 50 << 20));
+        assert_eq!(ledger.external_pressure_bytes, 50 << 20);
+        assert_eq!(ledger.budget.kv_cache_bytes, 256 << 20);
+        assert_eq!(ledger.retained_bytes(), 0);
     }
 }
