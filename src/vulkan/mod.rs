@@ -4080,11 +4080,13 @@ impl Vk {
         }
         None
     }
-    fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
+    fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, tokens: usize) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
-        let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
+        let (nc, ws, input_rows) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
-        if ty.float_x() || self.mellum_q8_float_gemv(ty, cols, ntok) {
+        // The reference indexed GEMV selects MMVQ using the token dimension (src1->ne[2]).
+        // Down projections have one distinct activation row per routed expert.
+        if ty.float_x() || self.mellum_q8_float_gemv(ty, cols, tokens) {
             let z = if pair.is_some() { 2 } else { 1 };
             let mut vec_spec = [1; 6];
             vec_spec[..ws.len()].copy_from_slice(&ws);
@@ -4094,13 +4096,13 @@ impl Vk {
                 &(x_stride as u32), &(rows as u32), &nc, &(xg as u32)]);
         }
         let xq = if xq != 0 && !self.gemv_needs_float_input(ty) { xq } else {
-            ensure!(ntok * cols * 9 / 8 <= XQ, "moe_gemv: {ntok} x {cols} inputs do not fit the quantized-x buffer");
-            self.quant_projection(ty, x, x_stride, cols, ntok)?;
+            ensure!(input_rows * cols * 9 / 8 <= XQ, "moe_gemv: {input_rows} x {cols} inputs do not fit the quantized-x buffer");
+            self.quant_projection(ty, x, x_stride, cols, input_rows)?;
             self.1.addr()
         };
         // Two tokens (an MTP verify step) share an expert in about one MoE call of five: the one-slot kernel reads it twice (the
         // second read comes from the L2) and is faster than the deduplicating variant, which costs registers and two barriers.
-        let max_nm = match max_dup.min(17) {
+        let max_nm = match tokens.min(17) {
             0..=2 => 1u32,
             3..=4 => 4,
             5..=8 => 8,
@@ -4114,7 +4116,7 @@ impl Vk {
         };
         let z = if pair.is_some() { 2 } else { 1 };
         self.run("moe_gemv_q", &spec, [rows.div_ceil(8 * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
-            &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
+            &(rows as u32), &nc, &(xg as u32), &(input_rows as u32), &(rpw as u32)])
     }
 }
 
@@ -6911,6 +6913,65 @@ fn vulkan_batch_quant_xq_scratch_ordering() {
         }
         gpu.graph_clear().unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires Intel Vulkan hardware with signed integer dot products"]
+fn mellum_vulkan_expert_down_dispatch() -> anyhow::Result<()> {
+    const TOP_K: usize = 8;
+    const ROWS: usize = 4;
+    for (mellum, cols, tokens, kernel) in [
+        (true, 896, 1, "moe_gemv_f"),
+        (true, 896, 2, "moe_gemv_q"),
+        (true, 2304, 1, "moe_gemv_q"),
+        (true, 2304, 2, "moe_gemv_q"),
+        (false, 896, 1, "moe_gemv_q"),
+    ] {
+        for resident in [TOP_K, 3] {
+            let mut vk = Vk::new(0)?;
+            let vendor = unsafe { vk.0.instance.get_physical_device_properties(vk.0.pd) }.vendor_id;
+            ensure!(vendor == 0x8086 && vk.0.dp4, "requires Intel Vulkan with signed integer dot products");
+            if mellum { vk.set_mellum_projections(); }
+            let gpu = &vk as &dyn Backend;
+            let routes = tokens * TOP_K;
+            let stride = ROWS * (cols / 32) * 34;
+            let mut weights = vec![1u8; TOP_K * stride];
+            for block in weights.chunks_exact_mut(34) {
+                block[..2].copy_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
+            }
+            let input: Vec<_> = (0..routes).flat_map(|i| std::iter::repeat_n((i + 1) as f32, cols)).collect();
+            let slots: Vec<_> = (0..routes).map(|i| {
+                let expert = i % TOP_K;
+                if expert < resident { expert as i32 } else { -1 }
+            }).collect();
+            let weights_buf = gpu.zeros::<u8>(weights.len())?;
+            let input_buf = gpu.zeros::<f32>(input.len())?;
+            let slots_buf = gpu.zeros::<i32>(routes)?;
+            let expert_out = gpu.zeros::<f32>(routes * ROWS)?;
+            let output = gpu.zeros::<f32>(tokens * ROWS)?;
+            let routing_weights = gpu.zeros::<f32>(routes)?;
+            let step = gpu.zeros::<i32>(2)?;
+            gpu.put(&weights, &weights_buf, 0)?;
+            gpu.put(&input, &input_buf, 0)?;
+            gpu.put(&slots, &slots_buf, 0)?;
+            gpu.put(&[1.0f32 / TOP_K as f32; TOP_K].repeat(tokens), &routing_weights, 0)?;
+
+            // A fresh device's kernel cache identifies the pipeline recorded by the real dispatch.
+            // Missing slots take the explicit-handoff path, where the GPU combine has no CPU mailbox.
+            vk.moe_down_combine(GgmlType::Q8_0, ROWS, cols, weights_buf.addr(), stride, slots_buf.addr(), TOP_K,
+                input_buf.addr(), expert_out.addr(), 0, output.addr(), routing_weights.addr(), 0, 0, 0, 0, step.addr(), tokens)?;
+            let pipeline_names: Vec<_> = vk.0.st().pipes.keys()
+                .filter_map(|(name, _)| matches!(*name, "moe_gemv_f" | "moe_gemv_q" | "moe_down_combine").then_some(*name))
+                .collect();
+            assert_eq!(pipeline_names, [kernel], "{cols} columns, {tokens} tokens, {resident} resident, Mellum={mellum}");
+            let actual = gpu.get::<f32>(&expert_out, 0, routes * ROWS)?;
+            for (i, rows) in actual.chunks_exact(ROWS).enumerate() {
+                let expected = if slots[i] < 0 { 0.0 } else { ((i + 1) * cols) as f32 };
+                assert!(rows.iter().all(|&x| (x - expected).abs() <= 0.001 * expected), "route {i}: {rows:?} vs {expected}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
