@@ -82,3 +82,29 @@ prompts from the single sentence above.
 The fresh directory prevents reuse of an old reference or an alternate batch result. Read `TOP1 AGREEMENT`
 and each prompt's `first_miss` (zero-based). The script exits with an error below 99% agreement.
 Increase `--limit` and `--n` for a longer check. Use a fresh directory whenever the model or reference build changes.
+
+## Compare prompt and decode speeds
+
+Use the same model, GPU and thread count as above. Pick a GPU from `"$L/llama-bench" --list-devices`.
+The example uses CUDA device 0, a 512-token chunk, f16 KV and no MTP. Close other GPU workloads first.
+
+```bash
+lengths=128,512,2048,4096,8192
+target/release/rustingstrata bench --model "$M" --gpu --backend cuda --device 0 \
+  --ctx 8320 --kv f16 --threads 6 --chunk 512 --mtp 0 --fixed-experts \
+  --pp "$lengths" --tg 128 --reps 5 --json-out target/rs-bench.json
+
+args=(-m "$M" -dev CUDA0 -ngl 99 -t 6 -fa on -ctk f16 -ctv f16 -b 512 -ub 512 -r 5)
+"$L/llama-bench" "${args[@]}" -p "$lengths" -n 0 -d 0
+"$L/llama-bench" "${args[@]}" -p 0 -n 128 -d "$lengths"
+```
+
+Compare prefill at each prompt length and decode at the matching depth. Repeat the longest case
+after warmup. The built-in inputs differ, so use the parity check above for output agreement.
+For a matched performance test, use identical prompt IDs in both engines and reset the cache between runs.
+
+For MoE models, record the expert counts at startup and check that both engines loaded any required
+sidecar weights. To approximate the same number of experts in RAM, add `-ncmoe N` to the llama.cpp
+arguments. Start with the number of nonresident experts divided by experts per layer, rounded to the
+nearest whole layer. RustingStrata can keep individual experts on the GPU, so the two placements can
+still have different hit rates.
