@@ -213,6 +213,38 @@ pub trait DeviceTimer {
 
 /// Bytes copied on a second queue beside the kernels (Vulkan's transfer queue inside `beside`), for `STRATA_DS_PROF`.
 pub static SIDE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Explicit asynchronous H2D transfer capability for dense weight streaming (`--weight-stream async`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AsyncCopyCapability {
+    /// Backend does not provide GPU-ordered asynchronous weight streaming (rejected when `async` is requested).
+    #[default]
+    Unsupported,
+    /// Backend submits non-blocking GPU-ordered copies without per-layer CPU sync, but shares one hardware queue
+    /// with compute (e.g. Vulkan devices without a dedicated transfer-only queue family).
+    SingleQueueGpuAsync,
+    /// Backend provides an independent asynchronous copy queue/stream with GPU-side event/semaphore ordering
+    /// (`copy_beside` / `copy_independent` / `copy_join` / `copy_waits` / `main_mark`).
+    DedicatedCopyQueue,
+}
+
+impl AsyncCopyCapability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::SingleQueueGpuAsync => "single_queue_gpu_async",
+            Self::DedicatedCopyQueue => "dedicated_copy_queue",
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    pub fn has_copy_queue_overlap(self) -> bool {
+        matches!(self, Self::DedicatedCopyQueue)
+    }
+}
+
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -401,6 +433,17 @@ pub trait Backend: Send {
         for &(s, d) in copies { self.htod_side(s, &Buf::new(d, s.len(), ()), 0)?; }
         Ok(())
     }
+    /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
+    fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
+    /// Enable the copy path for asynchronous weight streaming on this model-owned backend.
+    fn enable_stream_copy(&self) {}
+    /// Order the next `copy_independent` transfer after a previously recorded `main_mark` on the compute queue,
+    /// GPU-side, so a reused staging slot is never overwritten before its previous reader completes.
+    fn copy_waits(&self, _main_mark: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Whether MoE layer streaming supports a partial GPU expert cache (CPU expert miss recovery).
+    /// Backends whose MoE combines can stall and resume via conditional rendering (Vulkan) require
+    /// every routed expert to remain resident in VRAM while layer streaming is active.
+    fn moe_stream_partial_cache_supported(&self) -> bool { false }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
