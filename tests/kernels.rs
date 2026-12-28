@@ -10,9 +10,17 @@ fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
 }
 
-/// x as the integer GEMV path sees it: int8 per 32 elements with scale max|x| / 127 (float weight types read x as is).
+/// Integer kernels use 32-element blocks by default and signed 256-element q8_K scales in llama mode.
 fn as_seen(ty: GgmlType, x: &[f32]) -> Vec<f32> {
     if ty.float_x() { return x.to_vec(); }
+    if rusting_strata::cuda::llama_numerics() {
+        return x.chunks(256).flat_map(|b| {
+            let peak = b.iter().copied().fold(0f32, |p, v| if v.abs() > p.abs() { v } else { p });
+            let id = if peak == 0.0 { 0.0 } else { -127.0 / peak };
+            let d = if peak == 0.0 { 0.0 } else { 1.0 / id };
+            b.iter().map(move |v| (v * id).round_ties_even() * d)
+        }).collect();
+    }
     x.chunks(32).flat_map(|b| {
         let mx = b.iter().fold(0f32, |m, v| m.max(v.abs()));
         let id = if mx > 0.0 { 127.0 / mx } else { 0.0 };
