@@ -35,8 +35,43 @@ pub(in crate::deepseek) struct Body {
     loc: Vec<Loc>,
     /// The chunk the next `input`, `side`, `post` and `park` act on (`leave`).
     cur: usize,
-    slab: Box<dyn SharedHost>,
+    slab: Slab,
 }
+
+/// The pinned memory, and the GPU whose copy from or to it was queued without a wait that succeeded since. While one
+/// is named nothing touches the memory, neither another copy nor the host, and it is not given back, also when a panic
+/// unwinds: that GPU may still read or write it. A wait fails only on a GPU fault.
+struct Slab { mem: std::mem::ManuallyDrop<Box<dyn SharedHost>>, busy: Option<usize> }
+impl Slab {
+    /// `at` of the memory for the host, once an earlier copy has ended: only after one whose wait failed is there another wait here.
+    fn open(&mut self, dev: Option<&Dev>, at: std::ops::Range<usize>) -> Option<&mut [f32]> {
+        if let Some(d) = self.busy {
+            dev?.parts[d].be.sync_freed().ok()?;
+            self.busy = None;
+        }
+        Some(&mut self.mem.f32s()[at])
+    }
+
+    /// A copy between GPU `d` and `at` of the memory, `copy`, that has waited for its end when it returns Some.
+    fn with<T>(&mut self, dev: &Dev, d: usize, at: std::ops::Range<usize>, copy: impl FnOnce(&mut [f32]) -> Option<T>) -> Option<T> {
+        self.open(Some(dev), 0..0)?;
+        self.busy = Some(d);
+        let done = copy(&mut self.mem.f32s()[at])?;
+        self.busy = None;
+        Some(done)
+    }
+}
+impl Drop for Slab {
+    fn drop(&mut self) {
+        if self.busy.is_some() { KEPT.store(true, std::sync::atomic::Ordering::Relaxed); return; }
+        // SAFETY: dropped once, here, and not used after.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.mem) }
+    }
+}
+/// A slab was kept (`Slab`). No other is made in this process then (`DsModel::resident`), so that further prompts, one
+/// after the other, don't pile them up.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(in crate::deepseek) fn slab_kept() -> bool { KEPT.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// Where `side` puts its outputs in the shared output buffer, in f32 words after the mix rows. The normed rows come
 /// last, so that one read brings them to the host with the projections.
@@ -95,17 +130,17 @@ impl Body {
 
     fn new_on(dev: &Dev, n: usize, group: usize) -> Option<Body> {
         if dev.parts.len() < 2 || n == 0 || n > SCRATCH / NT || group == 0 || group > MAX_CHUNKS || dev.parts.iter().any(|p| !p.be.ds_hc()) { return None; }
-        let slab = dev.parts[0].be.alloc_shared_host(Self::slab_len(n, group)).ok()??;
+        let slab = Slab { mem: std::mem::ManuallyDrop::new(dev.parts[0].be.alloc_shared_host(Self::slab_len(n, group)).ok()??), busy: None };
         Some(Body { n, cards: dev.parts.iter().map(|_| None).collect(), group, loc: vec![Loc::Rows; group], cur: 0, slab })
     }
 
     /// Chunks of this forward.
     pub(in crate::deepseek) fn group(&self) -> usize { self.group }
 
-    /// Chunk `k`'s slot of the slab.
-    fn slot(&mut self, k: usize) -> &mut [f32] {
+    /// Chunk `k`'s slot of the slab, for the host (`Slab::open`).
+    fn slot(&mut self, dev: Option<&Dev>, k: usize) -> Option<&mut [f32]> {
         let len = 4 * NT * self.n;
-        &mut self.slab.f32s()[k * len..(k + 1) * len]
+        self.slab.open(dev, k * len..(k + 1) * len)
     }
 
     /// The GPU chunk `k` is on, the buffer there and its residuals' offset.
@@ -121,7 +156,7 @@ impl Body {
     fn fetch(&mut self, dev: &Dev, k: usize) -> Option<()> {
         if matches!(self.loc[k], Loc::Rows | Loc::Slab) { return Some(()); }
         let ((d, buf, at), len) = (self.at(dev, k)?, 4 * NT * self.n);
-        read_into(&*dev.parts[d].be, &buf, at / 4, len, &mut self.slab.f32s()[k * len..(k + 1) * len])?;
+        self.slab.with(dev, d, k * len..(k + 1) * len, |out| read_into(&*dev.parts[d].be, &buf, at / 4, len, out))?;
         self.loc[k] = Loc::Slab;
         Some(())
     }
@@ -129,8 +164,8 @@ impl Body {
     /// Before chunk `k`'s layer on GPU `d`: bring its residuals back where this layer needs them, into the host rows
     /// `xs` for Engram and into its slot alone for a plain move.
     pub(in crate::deepseek) fn leave(&mut self, k: usize, d: usize, engram: bool, xs: &mut [Vec<f32>]) -> Option<()> {
-        // The device lock only when a GPU's copy has to come back: none while a chunk stays on its GPU.
-        if matches!(self.loc[k], Loc::Scratch(old) if step(old, d, engram) != Step::Stay) {
+        // The device lock only when a GPU's copy has to come back or to end: none while a chunk stays on its GPU.
+        if self.slab.busy.is_some() || matches!(self.loc[k], Loc::Scratch(old) if step(old, d, engram) != Step::Stay) {
             return self.leave_on(Some(&*get()?.lock().ok()?), k, d, engram, xs);
         }
         self.leave_on(None, k, d, engram, xs)
@@ -144,7 +179,7 @@ impl Body {
         }
         if engram && self.loc[k] == Loc::Slab {
             let n = self.n;
-            for (x, v) in xs.iter_mut().zip(self.slot(k).chunks_exact(4 * n)) { x.copy_from_slice(v); }
+            for (x, v) in xs.iter_mut().zip(self.slot(dev, k)?.chunks_exact(4 * n)) { x.copy_from_slice(v); }
             self.loc[k] = Loc::Rows;
         }
         Some(())
@@ -156,21 +191,26 @@ impl Body {
 
     fn input_on(&mut self, dev: &Dev, d: usize, xs: &[Vec<f32>]) -> Option<()> {
         let k = self.cur;
-        if self.loc[k] == Loc::Rows { let n = self.n; for (v, x) in self.slot(k).chunks_exact_mut(4 * n).zip(xs) { v.copy_from_slice(x); } }
+        if self.loc[k] == Loc::Rows { let n = self.n; for (v, x) in self.slot(Some(dev), k)?.chunks_exact_mut(4 * n).zip(xs) { v.copy_from_slice(x); } }
         // Another chunk on this GPU must have been parked: its buffer is about to be overwritten.
         if (0..self.group).any(|j| self.loc[j] == Loc::Gpu(d) || j != k && self.loc[j] == Loc::Scratch(d)) { return None; }
         let (be, t) = (&dev.parts[d].be, std::time::Instant::now());
         let len = 4 * NT * self.n;
-        self.cards[d] = Some(be.alloc(sizes(self.n).1).ok()?);
+        let buf = be.alloc(sizes(self.n).1).ok()?;
+        self.cards[d] = Some(buf.clone());
         moved(0, t.elapsed().as_micros());
-        if let Loc::Scratch(s) = self.loc[k] {
-            // The only current copy: when it can't be read there is no other to go on with.
-            let (_, scr, at) = self.at(dev, k).filter(|_| s == d)?;
-            be.dtod(&scr, at, self.cards[d].as_ref()?, 0, sizes(self.n).0).ok()?;
-        } else {
-            be.put(&self.slab.f32s()[k * len..(k + 1) * len], self.cards[d].as_ref()?, 0).ok()?;
-            // The slab is reused: the copy from it must be done.
-            be.sync().ok()?;
+        match self.loc[k] {
+            Loc::Scratch(s) => {
+                // The only current copy: when it can't be read there is no other to go on with.
+                let (_, scr, at) = self.at(dev, k).filter(|_| s == d)?;
+                be.dtod(&scr, at, &buf, 0, sizes(self.n).0).ok()?;
+            }
+            Loc::Rows | Loc::Slab => {
+                // The slab is reused: the copy from it must be done.
+                self.slab.with(dev, d, k * len..(k + 1) * len, |xs| be.put(xs, &buf, 0).and_then(|_| be.sync()).ok())?;
+            }
+            // In a buffer on another GPU (`leave` was not called): the slab holds older residuals.
+            Loc::Gpu(_) => return None,
         }
         self.loc[k] = Loc::Gpu(d);
         Some(())
@@ -238,8 +278,8 @@ impl Body {
         trip();
         // The readback area: the chunk's own slot with one chunk, a separate area after the slots with several.
         let at = if self.group > 1 { self.group * 4 * NT * n } else { 0 };
-        let out = &mut self.slab.f32s()[at..at + l.norm.end];
-        read_into(be, &p.y, 0, out.len(), out)?;
+        self.slab.with(&dev, d, at..at + l.norm.end, |out| read_into(be, &p.y, 0, out.len(), out))?;
+        let out = &*self.slab.open(None, at..at + l.norm.end)?;
         Some((out[..COEFF].to_vec(), l.projections.iter().map(|r| out[r.clone()].to_vec()).collect(), &out[l.norm]))
     }
 
@@ -265,24 +305,31 @@ impl Body {
         for k in 0..self.group {
             if self.loc[k] == Loc::Rows { continue; }
             self.fetch(dev, k)?;
-            for (x, v) in rows[k].iter_mut().zip(self.slot(k).chunks_exact(4 * n)) { x.copy_from_slice(v); }
+            for (x, v) in rows[k].iter_mut().zip(self.slot(Some(dev), k)?.chunks_exact(4 * n)) { x.copy_from_slice(v); }
             self.loc[k] = Loc::Rows;
         }
         self.finish_on(dev);
         Some(())
     }
 
-    /// Free the buffers, the pinned slab included, before anything else allocates; a failed free is reported once.
+    /// Free the buffers, then the pinned slab, before anything else allocates; a failed free is reported once.
     pub(in crate::deepseek) fn finish(self) {
         if let Some(Ok(dev)) = get().map(|d| d.lock()) { self.finish_on(&dev); }
     }
 
     /// `finish` on `dev`: true when every card's frees completed.
     fn finish_on(self, dev: &Dev) -> bool {
-        let used: Vec<usize> = (0..self.cards.len()).filter(|&d| self.cards[d].is_some()).collect();
-        drop(self);
+        let Body { cards, mut slab, .. } = self;
+        let used: Vec<usize> = (0..cards.len()).filter(|&d| cards[d].is_some() || slab.busy == Some(d)).collect();
+        drop(cards);
         let mut ok = true;
-        for d in used { if let Err(e) = dev.parts[d].be.sync_freed() { cleanup_failed(d, &e); ok = false; } }
+        // The slab goes last: a copy may still use it until the wait. After a failed one nobody knows, so it is kept (`Slab`).
+        for d in used {
+            match dev.parts[d].be.sync_freed() {
+                Ok(()) => if slab.busy == Some(d) { slab.busy = None; }
+                Err(e) => { cleanup_failed(d, &e); slab.busy = Some(d); ok = false; }
+            }
+        }
         ok
     }
 }
@@ -880,7 +927,7 @@ mod tests {
         for group in [1, 2, 4, 8] {
             let (dev, mems, ctls) = small_dev(1 << 20);
             let mut body = Body::new_on(&dev, N, group).unwrap();
-            assert_eq!(body.slab.f32s().len(), Body::slab_len(N, group));
+            assert_eq!(body.slab.mem.f32s().len(), Body::slab_len(N, group));
             let mut xs: Vec<_> = (0..group).map(rows).collect();
             for il in 0..CARDS.len() { for (k, x) in xs.iter_mut().enumerate() { one(&mut body, &dev, &mems, &ctls, x, il, k, Stop::Done); } }
             // With one chunk it is still on the last GPU; with several each is parked.
@@ -974,7 +1021,7 @@ mod tests {
         let (dev, _, ctl, _) = mem_dev();
         assert_eq!(MAX_CHUNKS, 16);
         let mut body = Body::new_on(&dev, N, 16).expect("sixteen chunks");
-        assert_eq!(body.slab.f32s().len(), 16 * 4 * NT * N + SCRATCH.min(4 * NT * N));
+        assert_eq!(body.slab.mem.f32s().len(), 16 * 4 * NT * N + SCRATCH.min(4 * NT * N));
         assert!(body.finish_on(&dev));
         assert!(Body::new_on(&dev, N, 17).is_none());
         assert_eq!(ctl[0].slabs_dropped.load(SeqCst), 1, "no slab for seventeen");
@@ -1000,6 +1047,87 @@ mod tests {
                 for (a, b) in x.iter().flatten().zip(rows(k).iter().flatten()) { assert_eq!(*a, *b + if k == group - 1 { 1.0 } else { 0.0 }, "group {group} chunk {k}"); }
             }
         }
+    }
+
+    /// The pinned slab goes after the GPUs' buffers, and stays when the wait for them fails: a copy may still use it.
+    #[test]
+    fn the_slab_outlives_a_failed_wait() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for fail in [false, true] {
+            let (dev, _, ctls) = small_dev(1 << 20);
+            let mut body = Body::new_on(&dev, N, 1).unwrap();
+            body.input_on(&dev, 1, &rows(0)).unwrap();
+            ctls[1].sync_fail.store(fail, SeqCst);
+            assert_eq!((body.finish_on(&dev), ctls[0].slabs_dropped.load(SeqCst)), (!fail, usize::from(!fail)));
+        }
+    }
+
+    /// A wait that fails after an upload from the slab or a read into it: the slab goes back only once a later wait for
+    /// that GPU has succeeded, and never while a panic unwinds or when `drain_on` cannot confirm completion.
+    #[test]
+    fn the_slab_is_kept_while_a_copy_may_use_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for (upload, later) in [(true, false), (true, true), (false, false), (false, true)] {
+            for unwinds in [false, true] {
+                let (dev, _, ctls) = small_dev(1 << 20);
+                let mut body = Body::new_on(&dev, N, 4).unwrap();
+                if !upload {
+                    body.input_on(&dev, 1, &rows(0)).unwrap();
+                    // In the scratch: none of the buffers says that GPU 1 is in use.
+                    body.settle_on(&dev).unwrap();
+                }
+                assert!(body.slab.busy.is_none());
+                ctls[1].wait_fail.store(true, SeqCst);
+                assert!(if upload { body.input_on(&dev, 1, &rows(0)) } else { body.fetch(&dev, 0) }.is_none());
+                assert_eq!(body.slab.busy, Some(1));
+                // Nothing touches the slab before that copy has ended, not even another GPU's copy that would end well
+                // or fail too: only a wait for GPU 1 opens it again.
+                ctls[1].sync_fail.store(true, SeqCst);
+                let mut ran = false;
+                assert!(body.slab.with(&dev, 0, 0..1, |_| { ran = true; Some(()) }).is_none());
+                assert!(!ran && body.slab.busy == Some(1));
+                assert!(body.slot(Some(&dev), 0).is_none() && body.leave_on(Some(&dev), 1, 0, false, &mut rows(1)).is_some(),
+                    "the host's access waits too, a chunk whose rows are on the host needs none");
+                assert!(body.input_on(&dev, 0, &rows(1)).is_none() && body.slab.busy == Some(1));
+                ctls[0].wait_fail.store(true, SeqCst);
+                assert!(body.input_on(&dev, 0, &rows(1)).is_none() && body.slab.busy == Some(1), "GPU 0 failing too does not hide GPU 1");
+                ctls[0].wait_fail.store(false, SeqCst);
+                ctls[1].sync_fail.store(!later, SeqCst);
+                if unwinds {
+                    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _body = body; panic!("a lost copy") })).is_err());
+                } else {
+                    assert_eq!(body.finish_on(&dev), later);
+                }
+                assert_eq!(ctls[0].slabs_dropped.load(SeqCst), usize::from(later && !unwinds),
+                    "upload {upload}, a later wait ends well {later}, unwinds {unwinds}");
+            }
+        }
+        // `drain_on` after an unresolved upload on GPU 1 while chunk 0 waits in GPU 0's scratch must not read or drop
+        // the slab when GPU 1's drain fails; it must keep the slab and latch `slab_kept()`.
+        let (dev, _, ctls) = small_dev(1 << 20);
+        let mut body = Body::new_on(&dev, N, 2).unwrap();
+        let mut xs: Vec<_> = (0..2).map(rows).collect();
+        body.leave_on(None, 0, 0, false, &mut xs[0]).unwrap();
+        body.input_on(&dev, 0, &xs[0]).unwrap();
+        body.settle_on(&dev).unwrap();
+        body.leave_on(None, 1, 1, false, &mut xs[1]).unwrap();
+        ctls[1].wait_fail.store(true, SeqCst);
+        assert!(body.input_on(&dev, 1, &xs[1]).is_none() && body.slab.busy == Some(1));
+        ctls[1].sync_fail.store(true, SeqCst);
+        let mut rs: Vec<&mut [Vec<f32>]> = xs.iter_mut().map(|x| x.as_mut_slice()).collect();
+        assert!(body.drain_on(&dev, &mut rs).is_none());
+        assert_eq!(ctls[0].slabs_dropped.load(SeqCst), 0, "drain_on must keep the unresolved slab");
+        assert!(slab_kept(), "no other slab in this process (`DsModel::resident`)");
+    }
+
+    /// Residuals left in another GPU's buffer are not replaced by the older ones of the slab.
+    #[test]
+    fn a_buffer_left_on_another_gpu_is_not_passed_over() {
+        let (dev, _, _) = small_dev(1 << 20);
+        let (mut body, xs) = (Body::new_on(&dev, N, 1).unwrap(), rows(0));
+        body.input_on(&dev, 0, &xs).unwrap();
+        assert!(body.input_on(&dev, 1, &xs).is_none());
+        assert!(body.loc[0] == Loc::Gpu(0));
     }
 
     /// A model whose hyper-connection matrices are of a type with a quantized input keeps the host path; F32 ones, as in
@@ -1100,7 +1228,7 @@ mod tests {
         body.settle_on(&dev).unwrap();
         assert!(free(&dev) + slack >= before, "in the scratch: {} vs {before}", free(&dev));
         body.fetch(&dev, 0).unwrap();
-        assert!(body.slot(0).iter().zip(xs.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()), "word for word");
+        assert!(body.slot(None, 0).unwrap().iter().zip(xs.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()), "word for word");
         // Other buffers leave one block. `mem_info` adds what the driver's pool holds to what the driver has free.
         let ctx = cudarc::driver::CudaContext::new(1).unwrap();
         let figures = |dev: &Dev| { let (all, own) = (free(dev), ctx.mem_get_info().unwrap().0); format!("{own} bytes free and {} in the pool", all.saturating_sub(own)) };

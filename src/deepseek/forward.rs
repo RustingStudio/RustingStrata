@@ -926,6 +926,7 @@ impl<'a> DsModel<'a> {
             else if group > super::mat::dev::resident::MAX_CHUNKS {
                 Some(format!("a group of {group} chunks is over the {} the pinned slab holds (STRATA_DS_PREFILL_GROUP)", super::mat::dev::resident::MAX_CHUNKS))
             }
+            else if super::mat::dev::resident::slab_kept() { Some("an earlier copy on a GPU never ended, and its pinned memory is kept".to_string()) }
             else if self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some() { Some("a trace or dump is on".to_string()) }
             else if self.card.iter().all(|&d| d == self.card[0]) { Some("the layers are on one GPU".to_string()) }
             else if super::mat::dev::max_margin() > 0 { Some("--vram-margin is set".to_string()) }

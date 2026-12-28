@@ -1350,6 +1350,8 @@ pub(crate) mod tests {
         slab_fail: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         /// `sync_freed` fails while it is set.
         sync_fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// `sync` and the wait after a `dtoh` fail.
+        wait_fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
         slabs_dropped: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     }
     /// A card of `size` bytes that binds memory in portions (`portions_stub`).
@@ -1421,11 +1423,11 @@ pub(crate) mod tests {
     /// The pinned slab refusal switch and the slab drop counter of `mem_stub`.
     /// Also the bytes left to allocate, without a limit until a test sets one, the bytes freed but not waited for, and
     /// `StubPin::split`.
-    pub(crate) struct MemCtl { pub left: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub late: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub split: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub sync_fail: std::sync::Arc<std::sync::atomic::AtomicBool>, pub slab_fail: std::sync::Arc<std::sync::atomic::AtomicBool>, pub slabs_dropped: std::sync::Arc<std::sync::atomic::AtomicUsize> }
+    pub(crate) struct MemCtl { pub left: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub late: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub split: std::sync::Arc<std::sync::atomic::AtomicUsize>, pub sync_fail: std::sync::Arc<std::sync::atomic::AtomicBool>, pub wait_fail: std::sync::Arc<std::sync::atomic::AtomicBool>, pub slab_fail: std::sync::Arc<std::sync::atomic::AtomicBool>, pub slabs_dropped: std::sync::Arc<std::sync::atomic::AtomicUsize> }
     impl StubPin {
         pub(crate) fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
             StubPin { rows: None, copy: None, moved: None, used: None, vulkan: false, card: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default(), hc: false, freed: None, mem: None,
-                next: std::sync::atomic::AtomicU64::new(0x10_0000), left: None, late: Default::default(), split: Default::default(), kept: Default::default(), slab_fail: None, sync_fail: Default::default(), slabs_dropped: None }
+                next: std::sync::atomic::AtomicU64::new(0x10_0000), left: None, late: Default::default(), split: Default::default(), kept: Default::default(), slab_fail: None, sync_fail: Default::default(), wait_fail: Default::default(), slabs_dropped: None }
         }
         /// Grow a buffer the kernels keep, the old one beside the new as in `cuda::Gpu`.
         fn keep(&self, i: usize, bytes: usize) -> anyhow::Result<()> {
@@ -1560,7 +1562,7 @@ pub(crate) mod tests {
     pub(crate) fn mem_stub(freed: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> (Box<dyn Backend>, Mem, MemCtl) {
         let mut stub = StubPin::new(|_| Ok(false), vec![]);
         let mem = Mem::default();
-        let ctl = MemCtl { left: std::sync::Arc::new(usize::MAX.into()), late: stub.late.clone(), split: stub.split.clone(), sync_fail: stub.sync_fail.clone(), slab_fail: Default::default(), slabs_dropped: Default::default() };
+        let ctl = MemCtl { left: std::sync::Arc::new(usize::MAX.into()), late: stub.late.clone(), split: stub.split.clone(), sync_fail: stub.sync_fail.clone(), wait_fail: stub.wait_fail.clone(), slab_fail: Default::default(), slabs_dropped: Default::default() };
         (stub.hc, stub.freed, stub.mem) = (true, Some(freed), Some(mem.clone()));
         (stub.left, stub.slab_fail, stub.slabs_dropped) = (Some(ctl.left.clone()), Some(ctl.slab_fail.clone()), Some(ctl.slabs_dropped.clone()));
         (Box::new(stub), mem, ctl)
@@ -1650,7 +1652,7 @@ pub(crate) mod tests {
                 let b = m.get(&src.addr()).ok_or_else(|| anyhow::anyhow!("no buffer at {:#x}", src.addr()))?;
                 dst.copy_from_slice(b.get(off..off + dst.len()).ok_or_else(|| anyhow::anyhow!("read past the buffer"))?);
             }
-            Ok(())
+            self.sync()
         }
         fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
             if let Some(m) = &self.moved { m(src.addr() + src_off as u64, dst.addr() + dst_off as u64, bytes); }
@@ -1677,7 +1679,11 @@ pub(crate) mod tests {
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.card.as_ref().map_or((1 << 30, 2 << 30), |c| (c.size - c.used(), c.size))) }
         fn mem_used(&self) -> Option<usize> { self.card.as_ref().map(|c| c.used()).or(self.used) }
         fn beside_overlaps(&self) -> bool { self.mem.is_some() }
-        fn sync(&self) -> anyhow::Result<()> { if let Some(g) = &self.rows { g.run(); } Ok(()) }
+        fn sync(&self) -> anyhow::Result<()> {
+            if let Some(g) = &self.rows { g.run(); }
+            anyhow::ensure!(!self.wait_fail.load(std::sync::atomic::Ordering::SeqCst), "injected wait failure");
+            Ok(())
+        }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
             let v = vec![0u32; words.max(1)].into_boxed_slice();
             Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
