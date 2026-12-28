@@ -672,7 +672,8 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
-  by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  by the same model layout, `--ctx`, `--kv`, device split and drafts on or off; an incompatible or unreadable
+  existing file is left untouched.
   Snapshot version 3 checks the GGUF headers and sizes, adapter weights and KV layout. Use a new path
   for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model.
