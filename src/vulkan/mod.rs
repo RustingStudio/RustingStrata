@@ -418,8 +418,8 @@ struct State {
     /// submitted, so `htod` knows when `cur` holds nothing but its own copies.
     ops: usize,
     copied: (usize, usize),
-    /// Live buffers by start address: (buffer, bytes).
-    bufs: BTreeMap<u64, (vk::Buffer, usize)>,
+    /// Live buffers by start address: (buffer, bytes, memory heap index).
+    bufs: BTreeMap<u64, (vk::Buffer, usize, usize)>,
     /// The buffers of `alloc_host_mapped` by host address: `htod` copies from them in place.
     hosts: BTreeMap<usize, (vk::Buffer, usize)>,
     /// Host-mapped words: the error that `moe_combine` sets when it gives up waiting for the CPU worker, then the
@@ -490,7 +490,8 @@ impl Range {
             anyhow::bail!("no memory type for a sparse buffer, or an alignment of {} bytes", req.alignment);
         };
         let addr = unsafe { vk.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        vk.st().bufs.insert(addr, (buf, len));
+        let heap = vk.mem.memory_types[ty as usize].heap_index as usize;
+        vk.st().bufs.insert(addr, (buf, len, heap));
         Ok(Range { vk: vk.clone(), buf, addr, len, portion, align, ty, host, fence, mems: Mutex::new(vec![]) })
     }
     fn mems(&self) -> MutexGuard<'_, Vec<(usize, usize, vk::DeviceMemory)>> { self.mems.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -957,10 +958,10 @@ impl Vk {
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
-        st.staging = staging;
+        st.staging = (staging.0, staging.1);
         st.map = map? as usize;
         // In mailbox memory: the GPU must see the host's give-up word (err[2]) at once, as it sees the worker's answers.
-        let (b, m) = inner.buffer(12, if inner.amd_coherent { BAR_AMD } else { BAR })?;
+        let (b, m, _) = inner.buffer(12, if inner.amd_coherent { BAR_AMD } else { BAR })?;
         let p = unsafe { inner.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
         unsafe { (p as *mut [u32; 3]).write_volatile([0, 0, 0]) };
         st.err = (b, m, p as usize, unsafe { inner.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) });
@@ -1070,8 +1071,8 @@ impl Inner {
     }
 
     /// A buffer usable by kernels (device address) and copies, of at least `bytes`, in the first memory of `wants`
-    /// (`DEVICE`, `HOST` or `BAR`) there is.
-    fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
+    /// (`DEVICE`, `HOST` or `BAR`) there is. Returns `(buffer, memory, selected_heap_index)`.
+    fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory, usize)> {
         let size = buffer_size(bytes);
         let mut bi = vk::BufferCreateInfo::default().size(size).usage(self.usage());
         if self.tq.is_some() { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.qfs); }
@@ -1110,7 +1111,7 @@ impl Inner {
         if self.budget && !self.igpu && req.size >= 1 << 20 && self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
             self.check_budget(h, req.size);
         }
-        Ok((buf, mem))
+        Ok((buf, mem, h))
     }
 
     /// A warning when an allocation of `bytes` has left device-local heap `h` short, and again each time the shortfall
@@ -1551,12 +1552,12 @@ impl Vk {
 
     /// `buf`; `home`: host memory for `alloc_host_mapped`, which is not zeroed and which `htod` finds by its host address.
     fn buf_as(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], home: bool) -> anyhow::Result<(Buf, *mut u8)> {
-        let (buf, mem) = self.0.buffer(bytes, wants)?;
+        let (buf, mem, heap) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
         let mut owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes }, host: 0 };
         let mut st = self.0.st();
-        st.bufs.insert(addr, (buf, bytes));
+        st.bufs.insert(addr, (buf, bytes, heap));
         let mut ptr = std::ptr::null_mut();
         if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
@@ -1579,7 +1580,7 @@ impl Vk {
 impl State {
     /// The buffer holding `bytes` from device address `addr`, and the offset of `addr` in it.
     fn find(&self, addr: u64, bytes: usize) -> anyhow::Result<(vk::Buffer, u64)> {
-        let (&a, &(b, len)) = self.bufs.range(..=addr).next_back().with_context(|| format!("{addr:#x} is not a device buffer"))?;
+        let (&a, &(b, len, _)) = self.bufs.range(..=addr).next_back().with_context(|| format!("{addr:#x} is not a device buffer"))?;
         ensure!(addr - a + bytes as u64 <= len as u64, "{bytes} bytes at {addr:#x} pass the end of its buffer");
         Ok((b, addr - a))
     }
@@ -2064,7 +2065,7 @@ impl Backend for Vk {
         let add_freed = if crate::backend::margin_floor() { self.0.freed.sum_at(std::time::Instant::now()) } else { 0 };
         // The iGPU's sysfs figure is the BIOS carve-out, not its free space (that is GTT), so it keeps the budget path.
         let free = if !self.0.budget {
-            total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
+            total.saturating_sub(fallback_used_bytes(&self.0.st().bufs, &heaps))
         } else if self.0.igpu {
             self.0.budget_free(&heaps).saturating_add(add_freed)
         } else {
@@ -2090,6 +2091,7 @@ impl Backend for Vk {
         let _ = p;
         Some(device_local_heaps(&self.0.mem).iter().map(|&h| b.heap_usage[h] as usize).sum())
     }
+    fn is_uma(&self) -> bool { self.0.igpu }
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
     fn batch_overlaps(&self) -> bool { true }
@@ -3130,6 +3132,14 @@ fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
     heaps
 }
 
+/// Sum bytes of live buffers in `bufs` whose selected memory heap belongs to `heaps`.
+fn fallback_used_bytes(bufs: &BTreeMap<u64, (vk::Buffer, usize, usize)>, heaps: &[usize]) -> usize {
+    bufs.values()
+        .filter(|&&(_, _, h)| heaps.contains(&h))
+        .map(|&(_, bytes, _)| bytes)
+        .fold(0usize, usize::saturating_add)
+}
+
 /// The device-local heaps of a discrete GPU. RADV splits VRAM around a resizable BAR smaller than the card (an MI50
 /// with an 8 GiB BAR: 24 + 8 GiB), so every heap counts. The first always does; a later one only above 256 MiB: that
 /// is the legacy BAR window, which NVIDIA reports beside a first heap already holding all of VRAM (where a split
@@ -3571,6 +3581,91 @@ mod tests {
         m.memory_heaps[1] = vk::MemoryHeap { size: 16 << 30, flags: vk::MemoryHeapFlags::empty() };
         m.memory_heaps[2] = vk::MemoryHeap { size: 246 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
         assert_eq!(device_local_heaps(&m), vec![0]);
+    }
+
+    #[test]
+    fn fallback_accounting_separates_host_kv_and_reconciles_device_ledger() {
+        use crate::gpu_arena::{BudgetCategory, DeviceLedger, StorageStrategy};
+
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 2;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 2048 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 4096 << 20, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_type_count = 2;
+        m.memory_types[0] = vk::MemoryType { property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL, heap_index: 0 };
+        m.memory_types[1] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            heap_index: 1,
+        };
+
+        let mut bufs: BTreeMap<u64, (vk::Buffer, usize, usize)> = BTreeMap::new();
+        bufs.insert(0x1000, (vk::Buffer::null(), 128 << 20, 0)); // device KV on heap 0
+        bufs.insert(0x2000, (vk::Buffer::null(), 512 << 20, 1)); // host KV on heap 1
+
+        // Discrete fallback: only device-local heap 0 counts -> 1920 MiB free, zero false pressure.
+        let d_heaps = device_local_heaps(&m);
+        assert_eq!(d_heaps, vec![0]);
+        let d_total: usize = d_heaps.iter().map(|&h| m.memory_heaps[h].size as usize).sum();
+        assert_eq!(d_total, 2048 << 20);
+        let d_free = d_total.saturating_sub(fallback_used_bytes(&bufs, &d_heaps));
+        assert_eq!(d_free, 1920 << 20);
+
+        let mut discrete = DeviceLedger::new(d_total, d_total, 256 << 20, false, StorageStrategy::Contiguous);
+        discrete.set_category(BudgetCategory::KvCache, 128 << 20);
+        discrete.record_host_memory(0, 512 << 20);
+        discrete.reconcile(d_free);
+        assert_eq!(discrete.external_pressure_bytes, 0);
+        assert_eq!(discrete.budget.kv_cache_bytes, 128 << 20);
+        assert_eq!(discrete.host_mapped_bytes, 512 << 20);
+
+        // UMA fallback: eligible DEVICE + HOST heaps both count -> both 128 MiB + 512 MiB accounted.
+        let u_heaps = igpu_heaps(&m);
+        assert_eq!(u_heaps, vec![0, 1]);
+        let u_total: usize = u_heaps.iter().map(|&h| m.memory_heaps[h].size as usize).sum();
+        let u_used = fallback_used_bytes(&bufs, &u_heaps);
+        assert_eq!(u_used, 640 << 20);
+        let u_free = u_total.saturating_sub(u_used);
+
+        let mut uma = DeviceLedger::new(u_total, u_total, 256 << 20, true, StorageStrategy::Contiguous);
+        uma.set_category(BudgetCategory::KvCache, 640 << 20);
+        uma.record_host_memory(0, 512 << 20);
+        uma.reconcile(u_free);
+        assert_eq!(uma.external_pressure_bytes, 0);
+        assert_eq!(uma.budget.kv_cache_bytes, 640 << 20);
+        assert_eq!(uma.host_mapped_bytes, 512 << 20);
+    }
+
+    #[test]
+    fn fallback_accounting_handles_staging_bar_and_release() {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 4;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 1536 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 4096 << 20, flags: vk::MemoryHeapFlags::empty() };
+        // Heap 2: large split BAR device-local heap (> 256 MiB) -> counted by device_local_heaps.
+        m.memory_heaps[2] = vk::MemoryHeap { size: 512 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        // Heap 3: small legacy BAR window (<= 256 MiB) -> skipped by device_local_heaps.
+        m.memory_heaps[3] = vk::MemoryHeap { size: 246 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+
+        let heaps = device_local_heaps(&m);
+        assert_eq!(heaps, vec![0, 2]);
+        let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).sum();
+        assert_eq!(total, 2048 << 20);
+
+        let mut bufs: BTreeMap<u64, (vk::Buffer, usize, usize)> = BTreeMap::new();
+        bufs.insert(0x1000, (vk::Buffer::null(), 64 << 20, 0)); // device staging (kv_stage) on heap 0
+        bufs.insert(0x2000, (vk::Buffer::null(), 32 << 20, 1)); // host-only staging on heap 1
+        bufs.insert(0x3000, (vk::Buffer::null(), 16 << 20, 2)); // device-local host-visible BAR on counted heap 2
+        bufs.insert(0x4000, (vk::Buffer::null(), 8 << 20, 3));  // legacy BAR window heap 3 (not in heaps)
+
+        assert_eq!(fallback_used_bytes(&bufs, &heaps), 80 << 20);
+        assert_eq!(total.saturating_sub(fallback_used_bytes(&bufs, &heaps)), 1968 << 20);
+
+        // Dropping the device staging and BAR allocations immediately releases their bytes.
+        bufs.remove(&0x1000);
+        assert_eq!(fallback_used_bytes(&bufs, &heaps), 16 << 20);
+        bufs.remove(&0x3000);
+        assert_eq!(fallback_used_bytes(&bufs, &heaps), 0);
+        assert_eq!(total.saturating_sub(fallback_used_bytes(&bufs, &heaps)), 2048 << 20);
     }
 
     #[test]
