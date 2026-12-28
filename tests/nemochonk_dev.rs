@@ -40,6 +40,38 @@ fn nemo_read_write_match_host() {
     }
 }
 
+/// `nemo_read_rows` and `nemo_write_rows` on 5 tokens against the host's per-token code: token r's streams at `x + r * 3n`.
+#[test]
+fn nemo_read_write_rows_match_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+        eprintln!("backend {bk}");
+        let g: &dyn Backend = &*gpu;
+        let (n, eps, rows) = (3072usize, 1e-5f32, 5usize);
+        let mut s = 17;
+        let x = rand(rows * 3 * n, &mut s, 2.0);
+        let (w, norm, mix, wr, u) = (rand(3, &mut s, 1.0), rand(n, &mut s, 1.5), rand(9, &mut s, 1.0), rand(3, &mut s, 1.0), rand(rows * n, &mut s, 1.0));
+        let (xb, wb, nb, ob) = (common::up(g, &x), common::up(g, &w), common::up(g, &norm), g.zeros::<f32>(rows * n).unwrap());
+        g.nemo_read_rows(xb.addr(), wb.addr(), nb.addr(), ob.addr(), n, eps, rows).unwrap();
+        let got: Vec<f32> = common::down(g, &ob);
+        let mut want = vec![0f32; rows * n];
+        for r in 0..rows {
+            let xr = &x[r * 3 * n..][..3 * n];
+            let sum: Vec<f32> = (0..n).map(|e| (0..3).map(|s| w[s] * xr[s * n + e]).sum()).collect();
+            let inv = 1.0 / (sum.iter().map(|v| v * v).sum::<f32>() / n as f32 + eps).sqrt();
+            for e in 0..n { want[r * n + e] = sum[e] * inv * norm[e]; }
+        }
+        assert!(rel(&got, &want) < 1e-5, "{bk}: nemo_read_rows rel err {:e}", rel(&got, &want));
+        let (mb, wrb, ub) = (common::up(g, &mix), common::up(g, &wr), common::up(g, &u));
+        g.nemo_write_rows(xb.addr(), mb.addr(), wrb.addr(), ub.addr(), n, rows).unwrap();
+        let got: Vec<f32> = common::down(g, &xb);
+        let mut want = vec![0f32; rows * 3 * n];
+        for r in 0..rows { for o in 0..3 { for e in 0..n {
+            want[r * 3 * n + o * n + e] = (0..3).map(|i| mix[o * 3 + i] * x[r * 3 * n + i * n + e]).sum::<f32>() + wr[o] * u[r * n + e];
+        } } }
+        assert!(rel(&got, &want) < 1e-6, "{bk}: nemo_write_rows rel err {:e}", rel(&got, &want));
+    }
+}
+
 #[test]
 fn nemo_kv_and_attention_match_host() {
     for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
@@ -134,8 +166,8 @@ fn nemo_gdp_chunk_matches_host() {
     for (name, gpu) in common::backends() {
         eprintln!("testing {name} recurrent scan");
         check_gdp(&*gpu, false);
-        // The card's prompt path has its own scan (`nemo_gdp_ring`), on Vulkan.
-        if name == "vulkan" { check_gdp(&*gpu, true); }
+        // The card's prompt path has its own entry for the scan (`nemo_gdp_ring`), on Vulkan and HIP.
+        if name != "cuda" { check_gdp(&*gpu, true); }
     }
 }
 
@@ -223,13 +255,50 @@ fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() 
 
 
 
+/// `idx_score` at NemoChonk's shape (4 heads of 128, keys on the f16 grid), which `nemo_select` runs on HIP, against f64
+/// sums of the same f32 inputs, for chunks of 64, 1 and 40 queries over 2100 and 9100 keys: each score within 1e-4 of the
+/// magnitude of its products. Only the scores up to each query's own position are defined.
+#[test]
+fn idx_score_matches_f64() {
+    for (bk, gpu) in common::backends_except(&["vulkan"]) { // Vulkan scores inside `nemo_select`
+        let g: &dyn Backend = &*gpu;
+        let (ih, d) = (4usize, 128usize);
+        let mut s = 113;
+        for (nt, nk) in [(64usize, 2100usize), (1, 2100), (40, 9100)] {
+            let p0 = nk - nt;
+            let (q, w) = (rand(nt * ih * d, &mut s, 1.0), rand(nt * ih, &mut s, 1.0));
+            let k: Vec<f32> = rand(nk * d, &mut s, 1.0).into_iter().map(r16).collect();
+            let (qb, wb, kb, sb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k), common::up(g, &vec![f32::NAN; nt * nk]));
+            g.idx_score(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+            let got: Vec<f32> = common::down(g, &sb);
+            let mut worst = 0f64;
+            for t in 0..nt {
+                for j in 0..=p0 + t {
+                    let (mut sum, mut mag) = (0f64, 0f64);
+                    for h in 0..ih {
+                        let pr = q[(t * ih + h) * d..][..d].iter().zip(&k[j * d..][..d]).map(|(a, b)| *a as f64 * *b as f64);
+                        let (dd, ab) = pr.fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
+                        sum += dd.max(0.0) * w[t * ih + h] as f64;
+                        mag += ab * (w[t * ih + h] as f64).abs();
+                    }
+                    assert!(got[t * nk + j].is_finite(), "{bk}: idx_score {nt} x {nk}: query {t} key {j} is {}", got[t * nk + j]);
+                    worst = worst.max((got[t * nk + j] as f64 - sum).abs() / mag.max(1e-9));
+                }
+            }
+            eprintln!("{bk}: {nt} x {nk}: worst score error {worst:e} of the products' magnitude");
+            assert!(worst < 1e-4, "{bk}: idx_score {nt} x {nk}: worst error {worst:e}");
+        }
+    }
+}
+
 /// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape) over f16 rows and per-query key lists
 /// of 40, 17, 1, 33, 16, 0 and 100 keys: the cooperative-matrix kernel (f16 Q and softmax weights; the wide f32
 /// kernel where the device refuses it); also 24 and 32 heads (3 and 4 a warp) on the wide f32 kernel.
 #[test]
 fn attn_sel_one_kv_head_matches_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (hd, nkv, ns) = (256usize, 90usize, 100usize);
     let cnt: Vec<i32> = vec![40, 17, 1, 33, 16, 0, 100];
     let nt = cnt.len();
@@ -258,6 +327,7 @@ fn attn_sel_one_kv_head_matches_host() {
             let o = &got[t * nh * hd..(t + 1) * nh * hd];
             assert!(if keys.is_empty() { o.iter().all(|&x| x == 0.0) } else { rel(o, &want) < tol }, "attn_sel {nh} heads query {t}: rel err {:e}", rel(o, &want));
         }
+    }
     }
 }
 
@@ -332,7 +402,7 @@ fn nemo_relu_sqr_matches_host_with_partial_block() {
 /// projections give exact rankings including ties.
 #[test]
 fn nemo_sparse_keys_and_attention_match_host() {
-    for (name, gpu) in common::backends_except(&["hip"]) {
+    for (name, gpu) in common::backends() {
         eprintln!("checking sparse attention on {name}");
         let g = &*gpu;
         for (n, nt) in [(2051usize, 6usize), (4099, 3), (4099, 20), (8193, 1)] {
@@ -385,6 +455,7 @@ fn nemo_sparse_keys_and_attention_match_host() {
                     }
                 }
             }
+            if name == "hip" { continue; }  // no nemo_attend there: `attn_sel` runs the attention
             g.nemo_attend(qdev.addr(), kdev.addr(), vdev.addr(), ids.addr(), out.addr(), n-nt, nt, nh, 1.0/16.0).unwrap();
             let got: Vec<f32> = common::down(g, &out);
             let err = rel(&got, &want);
@@ -403,7 +474,7 @@ fn nemo_sparse_keys_and_attention_match_host() {
 #[test]
 fn nemo_select_matches_reference() {
     let top = 2048usize;
-    for (name, gpu) in common::backends_except(&["hip"]) {
+    for (name, gpu) in common::backends() {
         let g = &*gpu;
         // (case, keys nk, queries nt)
         for (case, nk, nt) in [("random", 65536 + 37, 3), ("random", 2050, 4), ("random", 1027, 3), ("random", 3075, 4),

@@ -136,9 +136,10 @@ pub struct NemoModel<'a> {
     _homes: Vec<crate::backend::Buf>,
 }
 
-/// Whether prompt chunks take the path that keeps their streams, attention and expert choice on the card: fast mode on
-/// Vulkan, the backend with its kernels. Everywhere else a chunk runs stage by stage, as `forward_inner` has it.
-pub(crate) fn card_prompt() -> bool { fast() && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan") }
+/// Whether prompt chunks take the path that keeps their streams and attention on the card: fast mode on Vulkan and HIP,
+/// the backends with its kernels. Everywhere else a chunk runs stage by stage, as `forward_inner` has it. Without
+/// host-mapped memory (HIP) the host still chooses the experts and keeps the cache rows (`attention_chunk_dev`).
+pub(crate) fn card_prompt() -> bool { fast() && crate::deepseek::mat::dev_info().is_some_and(|d| matches!(d.0, "vulkan" | "hip")) }
 
 /// The prompt chunk the user asked for (`--chunk`, `set_chunk`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,15 +207,15 @@ const MOE_IN: usize = 2;
 const EXPERTS: usize = 3;
 
 /// A prompt chunk that should have run stage `i` of `STAGES` on the GPU runs it on the CPU: say so, once a stage. Only
-/// on Vulkan, the backend with the prompt-chunk kernels; on CUDA and HIP the CPU is the expected path for these stages.
+/// where the backend has the prompt-chunk kernels: Vulkan, and HIP in fast mode; elsewhere the CPU is the expected path.
 fn cpu_fallback(i: usize) {
-    let vulkan = crate::deepseek::mat::dev::opened().is_some_and(|d| d.lock().unwrap_or_else(|e| e.into_inner()).info().0 == "vulkan");
-    if vulkan && !FALLBACK[i].swap(true, std::sync::atomic::Ordering::Relaxed) {
+    let kernels = crate::deepseek::mat::dev::opened().is_some_and(|d| match d.lock().unwrap_or_else(|e| e.into_inner()).info().0 { "vulkan" => true, "hip" => fast(), _ => false });
+    if kernels && !FALLBACK[i].swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::say!("warning: nemochonk: the GPU could not take a prompt chunk's {}; it runs on the CPU", STAGES[i]);
     }
 }
 
-/// The prompt-chunk stages that fell back to the CPU on Vulkan so far in this process (`cpu_fallback`).
+/// The prompt-chunk stages that fell back to the CPU so far in this process (`cpu_fallback`).
 pub fn cpu_fallbacks() -> Vec<&'static str> {
     STAGES.iter().zip(&FALLBACK).filter(|(_, f)| f.load(std::sync::atomic::Ordering::Relaxed)).map(|(s, _)| *s).collect()
 }
@@ -618,7 +619,7 @@ impl<'a> NemoModel<'a> {
         }
         if let Chunk::Dynamic(max) = asked {
             if !card_prompt() {
-                crate::say!("prefill chunk: dynamic needs STRATA_NEMO_FAST=1 on Vulkan, this load runs a {MIN_CHUNK} token chunk");
+                crate::say!("prefill chunk: dynamic needs STRATA_NEMO_FAST=1 on Vulkan or HIP, this load runs a {MIN_CHUNK} token chunk");
             } else if homed {
                 crate::say!("prefill chunk: dynamic, up to {max} tokens for a prompt (STRATA_CHUNK_MAX bounds it)");
             } else {

@@ -229,11 +229,14 @@ fn session(g: &Gguf, m: &mut NemoModel) -> Vec<Vec<f32>> {
 #[test]
 fn gpu_prompt_path_matches_host() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    // `NEMO_TEST_BACKEND=hip` runs the same comparison on HIP, without the arena modes: only Vulkan lends the expert cache.
+    let bk = backend_name();
+    if bk == "cuda" { return eprintln!("SKIP: CUDA has no on-card prompt chunks"); }
+    if !backend_open() { return; }
     // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
     unsafe {
         std::env::set_var("STRATA_DS_GPU", "1");
-        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_DS_BACKEND", bk);
         std::env::set_var("STRATA_NEMO_FAST", "1");
     }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_test_{}", std::process::id()));
@@ -244,6 +247,7 @@ fn gpu_prompt_path_matches_host() {
     // First, in processes of their own: this one's expert cache takes the card's free memory once it is open.
     if mode.is_none() {
         for mode in ["1", "arena", "unbound"] {
+            if bk != "vulkan" && mode != "1" { continue; }
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
