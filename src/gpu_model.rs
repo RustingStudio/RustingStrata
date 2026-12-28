@@ -1121,6 +1121,7 @@ pub struct GpuModel<'a> {
     stream: Option<DenseStream>,
     /// Authoritative live per-device VRAM and host-memory budget ledger.
     ledger: crate::gpu_arena::DeviceLedger,
+    host_kv_bytes: usize,
     /// Replacements may still be in use after a failed copy or queue synchronization.
     kv_replacements: Vec<Buf>,
     #[cfg(test)]
@@ -2237,9 +2238,10 @@ impl<'a> GpuModel<'a> {
         ledger.set_category(crate::gpu_arena::BudgetCategory::SavedState, saved_live_bytes.saturating_add(pending_saved));
         ledger.set_category(crate::gpu_arena::BudgetCategory::PrefillScratch, pf_live_bytes.saturating_add(lazy));
         ledger.set_category(crate::gpu_arena::BudgetCategory::AfterPools, after);
+        ledger.update_host_memory(0, 0, 0, kv_usage.host_bytes);
         if let Some(ds) = &dense_stream {
             let pinned = if ds.host_pinned { ds.host_slab.len() } else { 0 };
-            ledger.record_host_memory(pinned, ds.host_slab.len());
+            ledger.update_host_memory(0, pinned, 0, ds.host_slab.len());
         }
         ledger.reconcile(free1);
 
@@ -2396,16 +2398,17 @@ impl<'a> GpuModel<'a> {
         let mut cache = cache;
         if let Some(c) = &mut cache { let _ = c.pin_evicted(&*gpu); }
         if let Some(stream) = &mut dense_stream {
+            let was_pinned = stream.host_pinned;
             stream.pin_slab(&*gpu);
-            if stream.host_pinned {
-                ledger.record_host_memory(stream.host_slab.len(), stream.host_slab.len());
+            if stream.host_pinned && !was_pinned {
+                ledger.update_host_memory(0, stream.host_slab.len(), 0, 0);
             }
         }
         let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
         Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], branches: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), stream: dense_stream, ledger,
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_usage.host_bytes,
                       kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
                       kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
     }
@@ -3138,6 +3141,8 @@ impl<'a> GpuModel<'a> {
             crate::host_attn::on_host,
         );
         self.ledger.commit_reservation(kv_usage.ledger_kv_bytes(self.ledger.uma));
+        self.ledger.update_host_memory(0, 0, self.host_kv_bytes, kv_usage.host_bytes);
+        self.host_kv_bytes = kv_usage.host_bytes;
         crate::detail!("{}", self.ledger.detail_summary());
         Ok(())
     }
@@ -7689,6 +7694,33 @@ mod tests {
         assert_eq!(usage.device_bytes, 40 + 100);
         assert_eq!(usage.ledger_kv_bytes(false), 140);
         assert_eq!(usage.ledger_kv_bytes(true), 240);
+    }
+
+    #[test]
+    fn kv_usage_uma_ledger_reconciles_without_false_pressure() {
+        let total = 2usize << 30;
+        let free_at_open = 1800usize << 20;
+        let mut ledger = crate::gpu_arena::DeviceLedger::new(
+            total,
+            free_at_open,
+            256 << 20,
+            true,
+            crate::gpu_arena::StorageStrategy::Contiguous,
+        );
+        // Simulate dense streaming (#472) already recording 32 MiB pinned host memory.
+        ledger.update_host_memory(0, 32 << 20, 0, 0);
+
+        let usage = super::KvUsage { device_bytes: 100 << 20, host_bytes: 300 << 20 };
+        ledger.set_category(crate::gpu_arena::BudgetCategory::KvCache, usage.ledger_kv_bytes(ledger.uma));
+        ledger.update_host_memory(0, 0, 0, usage.host_bytes);
+
+        // Shared UMA pool drops by device + host KV (400 MiB): zero false external pressure.
+        ledger.reconcile(free_at_open - (400 << 20));
+        assert_eq!(ledger.external_pressure_bytes, 0);
+        assert_eq!(ledger.budget.kv_cache_bytes, 400 << 20);
+        assert_eq!(ledger.host_pinned_bytes, 32 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 300 << 20);
+        assert!(ledger.budget.check_invariants());
     }
 
     #[test]
