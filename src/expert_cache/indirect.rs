@@ -162,10 +162,22 @@ impl ExpertCache {
         Ok(())
     }
 
-    fn alloc_resize_segment(&self, gpu: &dyn Backend, bytes: usize, ledger: Option<&mut DeviceLedger>) -> anyhow::Result<Buf> {
+    fn alloc_and_push_segment(
+        &mut self,
+        gpu: &dyn Backend,
+        pool_idx: usize,
+        slots: usize,
+        bytes: usize,
+        ledger: Option<&mut DeviceLedger>,
+    ) -> anyhow::Result<usize> {
         use crate::gpu_arena::{BudgetCategory, ReservationError};
 
-        let Some(ledger) = ledger else { return gpu.zeros::<u8>(bytes) };
+        let Some(ledger) = ledger else {
+            let buf = gpu.zeros::<u8>(bytes)?;
+            let len = buf.len();
+            self.pools[pool_idx].segments.push(Segment { buf, slots });
+            return Ok(len);
+        };
         self.commit_budget(ledger)?;
         ledger.reconcile(gpu.mem_info()?.0);
         match ledger.begin_reservation(BudgetCategory::ExpertCache, bytes, false) {
@@ -186,19 +198,29 @@ impl ExpertCache {
         }
         match gpu.zeros::<u8>(bytes) {
             Ok(buf) => {
-                // Close the transient peak reservation without calling `set_category(ExpertCache, ..)`,
-                // so the caller's subsequent `commit_budget` records exact segment bytes and restored delta.
-                let _ = ledger.record_reservation_alloc(buf.len());
-                ledger.abort_reservation();
-                Ok(buf)
+                let len = buf.len();
+                let _ = ledger.record_reservation_alloc(len);
+                self.pools[pool_idx].segments.push(Segment { buf, slots });
+                let res = self.budget_reservation(0)?;
+                ledger.commit_expert_reservation(
+                    res.target_bytes,
+                    res.metadata_bytes,
+                    res.segment_slack_bytes,
+                    res.strategy,
+                );
+                Ok(len)
             }
             Err(e) => {
                 if gpu.sync().is_ok() && gpu.sync_freed().is_ok() {
                     ledger.abort_reservation();
+                    Err(e)
                 } else {
+                    // Device memory release is unconfirmed: keep the reserved bytes accounted for
+                    // as Retained and quarantine the cache to block unsafe inference/retries.
+                    let _ = ledger.record_reservation_alloc(bytes);
                     ledger.retain_reservation();
+                    Err(self.quarantine(gpu, e.context("failed to confirm GPU release after expert segment allocation error")))
                 }
-                Err(e)
             }
         }
     }
@@ -256,57 +278,59 @@ impl ExpertCache {
                     }
                     all_live.sort_by(|a, b| self.expert_score(b.1, b.2).total_cmp(&self.expert_score(a.1, a.2)).then(a.0.cmp(&b.0)));
                     let keep_n = target_slots.min(all_live.len());
-                    if let Ok(compact_buf) = self.alloc_resize_segment(gpu, target_slots * stride, ledger.as_deref_mut()) {
-                        let new_seg_idx = self.pools[p].segments.len();
-                        tel.allocated_gpu_bytes += compact_buf.len() as u64;
-                        self.pools[p].segments.push(Segment { buf: compact_buf, slots: target_slots });
-                        for (k, &(slot, _, _)) in all_live.iter().take(keep_n).enumerate() {
-                            let (src_seg, src_off) = self.pools[p].slot_locs[slot].unwrap();
-                            let dst_off = k * stride;
-                            self.copy_slot(gpu, p, (src_seg, src_off), (new_seg_idx, dst_off))?;
-                            let new_addr = self.pools[p].segments[new_seg_idx].buf.addr() + dst_off as u64;
-                            let old_addr = self.pools[p].slot_addrs[slot];
-                            self.pools[p].slot_locs[slot] = Some((new_seg_idx, dst_off));
-                            self.pools[p].slot_addrs[slot] = new_addr;
-                            if let Err(err) = sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes) {
-                                self.pools[p].slot_locs[slot] = Some((src_seg, src_off));
-                                self.pools[p].slot_addrs[slot] = old_addr;
-                                let restored = sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes);
-                                return Err(self.rollback(gpu, err, restored));
+                    let new_seg_idx = self.pools[p].segments.len();
+                    match self.alloc_and_push_segment(gpu, p, target_slots, target_slots * stride, ledger.as_deref_mut()) {
+                        Ok(alloc_len) => {
+                            tel.allocated_gpu_bytes += alloc_len as u64;
+                            for (k, &(slot, _, _)) in all_live.iter().take(keep_n).enumerate() {
+                                let (src_seg, src_off) = self.pools[p].slot_locs[slot].unwrap();
+                                let dst_off = k * stride;
+                                self.copy_slot(gpu, p, (src_seg, src_off), (new_seg_idx, dst_off))?;
+                                let new_addr = self.pools[p].segments[new_seg_idx].buf.addr() + dst_off as u64;
+                                let old_addr = self.pools[p].slot_addrs[slot];
+                                self.pools[p].slot_locs[slot] = Some((new_seg_idx, dst_off));
+                                self.pools[p].slot_addrs[slot] = new_addr;
+                                if let Err(err) = sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes) {
+                                    self.pools[p].slot_locs[slot] = Some((src_seg, src_off));
+                                    self.pools[p].slot_addrs[slot] = old_addr;
+                                    let restored = sync_addr_entry(&self.pools, gpu, p, slot, &mut self.metadata_htod_bytes);
+                                    return Err(self.rollback(gpu, err, restored));
+                                }
+                                tel.relocated_experts += 1;
+                                changed = true;
                             }
-                            tel.relocated_experts += 1;
-                            changed = true;
+                            for &(slot, _, _) in all_live.iter().skip(keep_n) {
+                                self.invalidate_slot(gpu, p, slot)?;
+                                tel.evicted_experts += 1;
+                                changed = true;
+                            }
+                            let freed = self.retire_unreferenced_segments(gpu)?;
+                            tel.released_gpu_bytes += freed as u64;
+                            if freed > 0 { changed = true; }
                         }
-                        for &(slot, _, _) in all_live.iter().skip(keep_n) {
-                            self.invalidate_slot(gpu, p, slot)?;
-                            tel.evicted_experts += 1;
-                            changed = true;
-                        }
-                        let freed = self.retire_unreferenced_segments(gpu)?;
-                        tel.released_gpu_bytes += freed as u64;
-                        if freed > 0 { changed = true; }
-                    } else {
-                        // Tight VRAM fallback: retire oversized segments first, then allocate exact compact segment.
-                        let hot_keep: Vec<(usize, usize)> = all_live.iter().take(keep_n).map(|&(_, il, e)| (il, e)).collect();
-                        for &(slot, _, _) in &all_live {
-                            self.invalidate_slot(gpu, p, slot)?;
-                            tel.evicted_experts += 1;
-                            changed = true;
-                        }
-                        let freed = self.retire_unreferenced_segments(gpu)?;
-                        tel.released_gpu_bytes += freed as u64;
-                        let compact_buf = self.alloc_resize_segment(gpu, target_slots * stride, ledger.as_deref_mut())?;
-                        tel.allocated_gpu_bytes += compact_buf.len() as u64;
-                        let seg_idx = self.pools[p].segments.len();
-                        self.pools[p].segments.push(Segment { buf: compact_buf, slots: target_slots });
-                        for (k, (il, e)) in hot_keep.into_iter().enumerate() {
-                            let Some((slot, reused)) = self.pools[p].alloc_logical_slot() else { break };
-                            self.pools[p].slot_locs[slot] = Some((seg_idx, k * stride));
-                            self.pools[p].owner[slot] = Some((il, e));
-                            self.admit_indirect_slot(m, gpu, p, il, e, slot)?;
-                            tel.admitted_experts += 1;
-                            if reused { tel.reused_logical_slots += 1; }
-                            changed = true;
+                        Err(err) if self.poisoned => return Err(err),
+                        Err(_) => {
+                            // Tight VRAM fallback: retire oversized segments first, then allocate exact compact segment.
+                            let hot_keep: Vec<(usize, usize)> = all_live.iter().take(keep_n).map(|&(_, il, e)| (il, e)).collect();
+                            for &(slot, _, _) in &all_live {
+                                self.invalidate_slot(gpu, p, slot)?;
+                                tel.evicted_experts += 1;
+                                changed = true;
+                            }
+                            let freed = self.retire_unreferenced_segments(gpu)?;
+                            tel.released_gpu_bytes += freed as u64;
+                            let seg_idx = self.pools[p].segments.len();
+                            let alloc_len = self.alloc_and_push_segment(gpu, p, target_slots, target_slots * stride, ledger.as_deref_mut())?;
+                            tel.allocated_gpu_bytes += alloc_len as u64;
+                            for (k, (il, e)) in hot_keep.into_iter().enumerate() {
+                                let Some((slot, reused)) = self.pools[p].alloc_logical_slot() else { break };
+                                self.pools[p].slot_locs[slot] = Some((seg_idx, k * stride));
+                                self.pools[p].owner[slot] = Some((il, e));
+                                self.admit_indirect_slot(m, gpu, p, il, e, slot)?;
+                                tel.admitted_experts += 1;
+                                if reused { tel.reused_logical_slots += 1; }
+                                changed = true;
+                            }
                         }
                     }
                     continue;
@@ -410,17 +434,17 @@ impl ExpertCache {
                 }
                 while need_slots > 0 {
                     let take = need_slots.min(per_seg);
-                    let buf = match self.alloc_resize_segment(gpu, take * stride, ledger.as_deref_mut()) {
-                        Ok(b) => b,
+                    let seg_idx = self.pools[p].segments.len();
+                    let alloc_len = match self.alloc_and_push_segment(gpu, p, take, take * stride, ledger.as_deref_mut()) {
+                        Ok(len) => len,
+                        Err(err) if self.poisoned => return Err(err),
                         Err(err) => {
                             crate::say!("expert grow: segment allocation of {} MB failed ({err:#}); keeping {} resident experts",
                                 (take * stride) >> 20, self.resident_count());
                             break;
                         }
                     };
-                    tel.allocated_gpu_bytes += buf.len() as u64;
-                    let seg_idx = self.pools[p].segments.len();
-                    self.pools[p].segments.push(Segment { buf, slots: take });
+                    tel.allocated_gpu_bytes += alloc_len as u64;
                     let mut filled_in_seg = 0usize;
                     for k in 0..take {
                         let Some((il, e)) = cand_iter.next() else { break };
@@ -1655,5 +1679,92 @@ mod tests {
             let device: Vec<i32> = gpu.get(&layer.table_dev, 0, layer.table.len()).unwrap();
             assert_eq!(device, layer.table);
         }
+    }
+
+    #[test]
+    fn expert_segment_reservation_transfers_atomically_and_quarantines_on_unconfirmed_failure() {
+        use crate::gpu_arena::{DeviceLedger, ReservationError, ReservationState, StorageStrategy};
+
+        let path = std::env::temp_dir().join(format!("strata-{}-expert-res-tx.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe_sized(&path, 2, 6);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu = FaultBackend::new();
+        let mut cache = build_indirect_cache(&m, &gpu);
+        let stride = cache.pools[0].slot_bytes;
+        let initial_bytes = cache.slot_bytes_total();
+
+        let total = 2usize << 30;
+        let mut ledger = DeviceLedger::new(total, total, 256 << 20, false, StorageStrategy::Segmented);
+        cache.commit_budget(&mut ledger).unwrap();
+        assert_eq!(ledger.budget.expert_cache_bytes, initial_bytes);
+        assert_eq!(ledger.budget.kv_cache_bytes, 0);
+
+        // 1. Multiple segment allocations transfer atomically into `expert_segment_slack_bytes`
+        //    (vacant slots) while `expert_cache_bytes` tracks occupied slots: zero undercount or double counting.
+        let len1 = cache.alloc_and_push_segment(&gpu, 0, 2, 2 * stride, Some(&mut ledger)).unwrap();
+        assert_eq!(len1, 2 * stride);
+        assert_eq!(ledger.budget.expert_cache_bytes, initial_bytes);
+        assert_eq!(ledger.budget.expert_segment_slack_bytes, 2 * stride);
+        assert_eq!(ledger.budget.expert_cache_bytes + ledger.budget.expert_segment_slack_bytes, initial_bytes + 2 * stride);
+        assert_eq!(ledger.budget.kv_cache_bytes, 0);
+        assert_eq!(ledger.active_reservation, None);
+        assert_eq!(ledger.pending_peak_bytes, 0);
+
+        let len2 = cache.alloc_and_push_segment(&gpu, 0, 1, stride, Some(&mut ledger)).unwrap();
+        assert_eq!(len2, stride);
+        assert_eq!(ledger.budget.expert_cache_bytes, initial_bytes);
+        assert_eq!(ledger.budget.expert_segment_slack_bytes, 3 * stride);
+        assert_eq!(ledger.budget.expert_cache_bytes + ledger.budget.expert_segment_slack_bytes, initial_bytes + 3 * stride);
+        assert_eq!(ledger.budget.kv_cache_bytes, 0);
+        assert_eq!(ledger.active_reservation, None);
+        assert_eq!(ledger.pending_peak_bytes, 0);
+        assert_eq!(ledger.expert_restored_bytes, 0);
+
+        // 2. Partial allocation failure with confirmed sync_freed() aborts cleanly (not poisoned, retryable).
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_alloc_on = Some(st.alloc_calls + 1);
+        }
+        assert!(cache.alloc_and_push_segment(&gpu, 0, 2, 2 * stride, Some(&mut ledger)).is_err());
+        assert!(!cache.is_poisoned());
+        assert_eq!(ledger.active_reservation, None);
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.pending_peak_bytes, 0);
+        assert_eq!(ledger.budget.expert_cache_bytes + ledger.budget.expert_segment_slack_bytes, initial_bytes + 3 * stride);
+
+        // Clean retry succeeds immediately.
+        let len3 = cache.alloc_and_push_segment(&gpu, 0, 1, stride, Some(&mut ledger)).unwrap();
+        assert_eq!(len3, stride);
+        assert_eq!(ledger.budget.expert_cache_bytes, initial_bytes);
+        assert_eq!(ledger.budget.expert_segment_slack_bytes, 4 * stride);
+        assert_eq!(ledger.budget.expert_cache_bytes + ledger.budget.expert_segment_slack_bytes, initial_bytes + 4 * stride);
+        assert_eq!(ledger.active_reservation, None);
+
+        // 3. Allocation failure with FAILED sync_freed() retains accounting and quarantines the cache.
+        {
+            let mut st = gpu.state.lock().unwrap();
+            st.fail_alloc_on = Some(st.alloc_calls + 1);
+            st.fail_sync_freed_on = Some(st.sync_freed_calls + 1);
+        }
+        let err = cache.alloc_and_push_segment(&gpu, 0, 2, 2 * stride, Some(&mut ledger)).unwrap_err();
+        assert!(err.to_string().contains("quarantined"));
+        assert!(cache.is_poisoned());
+        assert_eq!(ledger.retained_bytes(), 2 * stride);
+        assert_eq!(ledger.pending_peak_bytes, 2 * stride);
+        assert_eq!(ledger.budget.kv_cache_bytes, 0);
+        assert!(matches!(
+            ledger.active_reservation,
+            Some(r) if r.state == ReservationState::Retained && r.allocated_bytes == 2 * stride
+        ));
+        // Conflicting reservation is rejected while Retained.
+        assert!(matches!(
+            ledger.begin_reservation(crate::gpu_arena::BudgetCategory::ExpertCache, stride, false),
+            Err(ReservationError::ActiveReservation(r)) if r.state == ReservationState::Retained
+        ));
+        // Unsafe inference/retry blocked by quarantine.
+        assert!(cache.ensure_available().unwrap_err().to_string().contains("quarantined"));
+        assert!(cache.resize(&m, &gpu, initial_bytes).unwrap_err().to_string().contains("quarantined"));
+        std::fs::remove_file(path).unwrap();
     }
 }

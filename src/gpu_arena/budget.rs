@@ -618,6 +618,22 @@ impl DeviceLedger {
         Some(res)
     }
 
+    /// Atomically commit an active `ExpertCache` reservation into the expert cache fields,
+    /// preserving `expert_evicted_bytes` / `expert_restored_bytes` telemetry with no temporary
+    /// undercount or double counting.
+    pub fn commit_expert_reservation(
+        &mut self,
+        slot_bytes: usize,
+        metadata_bytes: usize,
+        segment_slack_bytes: usize,
+        strategy: StorageStrategy,
+    ) -> Option<AllocationReservation> {
+        let res = self.active_reservation.take()?;
+        self.pending_peak_bytes = 0;
+        self.commit_expert_cache(slot_bytes, metadata_bytes, segment_slack_bytes, strategy);
+        Some(res)
+    }
+
     /// Mark the active reservation's allocated buffers as retained after a failure where
     /// synchronization did not complete safely. Keeps the bytes accounted for and blocks new
     /// conflicting reservations until [`Self::release_retained`] is called.
