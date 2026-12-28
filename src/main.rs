@@ -257,12 +257,12 @@ struct Engine {
     cache_ram: usize,
     /// Context checkpoints per slot (GPU, models with recurrent layers): while a prompt is prefilled, its state is
     /// saved to host memory every `--checkpoint-min-step` tokens at least, so a request that keeps only an earlier
-    /// part of a conversation resumes from there instead of from its system prompt. They share `--cache-ram` with
-    /// the parked conversation states. 0 keeps none.
-    #[arg(long, default_value_t = 0)]
+    /// part of a conversation resumes from there instead of from its system prompt. They live in `--cache-ram`
+    /// with the parked conversation states, which take precedence. 0 keeps none.
+    #[arg(long, default_value_t = rusting_strata::gpu_model::CK_DEFAULT)]
     ctx_checkpoints: usize,
     /// Minimum spacing between context checkpoints, in tokens (`--ctx-checkpoints`).
-    #[arg(long, default_value_t = 8192, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    #[arg(long, default_value_t = rusting_strata::gpu_model::CK_STEP, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     checkpoint_min_step: usize,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]

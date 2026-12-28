@@ -209,7 +209,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
-| `--ctx-checkpoints N`, `--checkpoint-min-step N` | 0 (off), 8192 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
+| `--ctx-checkpoints N`, `--checkpoint-min-step N` | 8, 4096 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. NemoChonk on Vulkan: [the experts alone, as many as fit](MODELS.md#vulkan-execution). |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -663,9 +663,6 @@ in [MODELS.md](MODELS.md).
 When a request repeats the previous request's messages and adds new ones, only the new part is prefilled. The reply
 reports it as `usage.prompt_tokens_details.cached_tokens`.
 
-- For edits to long text prompts, the single-slot GPU engine keeps up to eight checkpoints within `--cache-ram`.
-  It saves at chunk boundaries roughly every 4096 tokens and reuses the longest matching checkpoint still available.
-  These checkpoints depend on live KV rows. They skip sliding windows, RPC and pipelined prefill.
 - Qwen3.6's template drops the think block of earlier replies, which forces a full prefill on each new user message.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
@@ -684,15 +681,13 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
 A hybrid model (Qwen3.5, Qwen3.6, Qwen4, Qwen3-Next: DeltaNet and attention layers) keeps the text before a
 position in its recurrent state, which cannot be rewound, only restored from where it was saved. A request that
 rewrites or compacts its history so that only its first part remains therefore started over from the system prompt.
-`--ctx-checkpoints N` saves the state every `--checkpoint-min-step` tokens while a prompt is prefilled, at most N per
-slot, and such a request starts from the last checkpoint inside the part it keeps. The answer is the same as without
-checkpoints.
+The engine saves the state at chunk boundaries, every `--checkpoint-min-step` tokens (4096) while a prompt is
+prefilled, at most `--ctx-checkpoints` per slot (8), and such a request starts from the last checkpoint inside the
+part it keeps. The answer is the same as without checkpoints. `--ctx-checkpoints 0` turns it off.
 
 - A checkpoint is a copy of the recurrent state in host memory, without K/V rows (they stay in the slot's cache).
-  The checkpoints have their own share of `--cache-ram`: `--ctx-checkpoints` times the size of one, at most half
-  of `--cache-ram` (the whole need when `--cache-ram` is 0); the parked conversations keep the rest, and neither
-  evicts the other. All slots together hold at most that many checkpoints; when the share is full the oldest goes,
-  the current slot's first. The load prints the split; a share too small for one checkpoint takes none.
+  It lives in `--cache-ram` with the parked conversations, which take precedence: when a parked conversation needs
+  room, the oldest checkpoint goes first. A slot keeps at most `--ctx-checkpoints`; `--cache-ram 0` keeps none.
   `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
 - The checkpoints of a slot go with the K/V rows they name: when the slot is reset, when a parked conversation is
   taken back, and when a K/V window starts. Those past the position a request starts from go with it.
