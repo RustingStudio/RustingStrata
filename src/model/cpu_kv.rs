@@ -160,15 +160,26 @@ mod tests {
         let max_pf = l32_pf.iter().zip(&l16_pf).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_pf < 2e-3, "prefill F16 vs F32 max diff {max_pf}");
 
-        // Incremental decode after prefill.
+        // The tiny fixture has eight tokens. Repeat the last token explicitly.
         let mut max_dec = 0.0f32;
-        for tok in [7u32, 0, 1] {
+        for tok in [7u32; 3] {
             let a = m.step(&mut st32, tok);
             let b = m.step(&mut st16, tok);
             max_dec = max_dec.max(a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max));
         }
         assert!(max_dec < 2e-3, "decode F16 vs F32 max diff {max_dec}");
         assert_eq!(st16.kv_logical_bytes(), 2 * m.cfg.n_layer * (prompt.len() + 3) * row_elems * 2);
+
+        // A changing sequence also exercises the wider logit range of the first token.
+        // Compare relative L2 here so a single absolute threshold does not depend on logit scale.
+        for tok in [0u32, 1, 7] {
+            let a = m.step(&mut st32, tok);
+            let b = m.step(&mut st16, tok);
+            let diff = a.iter().zip(&b).map(|(x, y)| (x - y).powi(2)).sum::<f32>();
+            let norm = a.iter().map(|x| x * x).sum::<f32>();
+            assert!((diff / norm).sqrt() < 2e-3, "relative error at token {tok}: {}", (diff / norm).sqrt());
+            assert_eq!(crate::ops::argmax(&a), crate::ops::argmax(&b));
+        }
 
         // Reset preserves F16 precision and releases prior rows.
         st16.reset(&m.cfg);
