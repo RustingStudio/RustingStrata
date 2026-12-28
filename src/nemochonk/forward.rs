@@ -427,6 +427,14 @@ fn prof_hits_delta() -> (u64, u64) {
     (now[0] - before[0], now[1] - before[1])
 }
 
+/// The expert fills the card refused since the previous PROF print, said when there were any: a refusal is a failure
+/// mode, not how a full cache behaves.
+fn prof_refused() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = std::array::from_fn(|i| crate::deepseek::mat::EX_REFUSED[i].swap(0, Relaxed));
+    if r != [0; 3] { eprintln!("  expert fills refused: budget {}, allocation {}, copy {}", r[0], r[1], r[2]); }
+}
+
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
 pub fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
 
@@ -1345,6 +1353,7 @@ impl<'a> NemoModel<'a> {
             eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms, cpu experts {:.0} ms, join {:.0} ms", R2_NS.swap(0, Relaxed) as f64 / 1e6, M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, CPU_NS.swap(0, Relaxed) as f64 / 1e6, JOIN_NS.swap(0, Relaxed) as f64 / 1e6);
             { let t = &crate::deepseek::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
             eprintln!("  recurrent cores {:.1} ms, attention {:.1} ms, experts in VRAM {} of {}, admitted {}", CORE_NS.swap(0, Relaxed) as f64 / 1e6, ATT_NS.swap(0, Relaxed) as f64 / 1e6, hits_vram, hits_total, ADMITS.swap(0, Relaxed));
+            prof_refused();
         }
         Ok(logits)
     }
@@ -1487,6 +1496,7 @@ impl<'a> NemoModel<'a> {
             let (t, r2) = (&crate::deepseek::mat::RELU2_T, R2_NS.swap(0, Relaxed));
             eprintln!("  relu2_stream {:.0} ms (host setup {:.0}, queue {:.0}); staged {:.2} GB on the transfer queue",
                 r2 as f64 / 1e6, t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, crate::backend::SIDE_BYTES.swap(0, Relaxed) as f64 / 1e9);
+            prof_refused();
         }
         Some(logits)
     }
@@ -1862,6 +1872,7 @@ impl<'a> NemoModel<'a> {
             eprintln!("  moe: join {:.1} ms (cpu experts {:.1}, gpu side {:.1}), host routing {:.1} ms", JOIN_NS.swap(0, Relaxed) as f64 / 1e6, CPU_NS.swap(0, Relaxed) as f64 / 1e6, GPUS_NS.swap(0, Relaxed) as f64 / 1e6, ROUTE_NS.swap(0, Relaxed) as f64 / 1e6);
             eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms, experts in VRAM {} of {}, admitted {}", R2_NS.swap(0, Relaxed) as f64 / 1e6,
                 M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, hits_vram, hits_total, ADMITS.swap(0, Relaxed));
+            prof_refused();
         }
         logits
     }
