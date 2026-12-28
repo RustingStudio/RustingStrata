@@ -1854,3 +1854,104 @@ fn head_input_matches_final_norm() {
         assert!(gm.last_head_input().is_err());
     }
 }
+
+/// Incremental segmented expert cache shrink/grow and numerical parity on a real MoE model.
+#[test]
+fn segmented_expert_cache_incremental_resize_and_parity() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if !m.cfg.is_moe() { eprintln!("SKIP: segmented resize requires a MoE model"); return; }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let prompt = tok.encode("The capital of France is Paris, and the capital of Germany is").unwrap();
+
+    for (bk, gpu) in common::backends() {
+        if !gpu.moe_indirect_supported() { eprintln!("SKIP: {bk} lacks indirect MoE addressing"); continue; }
+        let _addr = common::EnvVar::set(&_gpu, "STRATA_EXPERT_ADDRESSING", "indirect");
+        let mut gm = GpuModel::load(&m, gpu, 256, 32, 256 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        gm.short = 0;
+        let cache = gm.cache.as_ref().expect("MoE cache");
+        assert!(cache.indirect());
+        assert!(cache.fully_resident());
+        let total = cache.total_experts();
+        let strides = (0..m.cfg.n_layer).filter_map(|il| cache.layer(il))
+            .map(|lx| (lx.mats[2].off + lx.mats[2].bytes).next_multiple_of(16));
+        let min_stride = strides.clone().min().unwrap();
+        let max_stride = strides.max().unwrap();
+        let full_budget = cache.slot_bytes_total();
+        let partial_budget = full_budget * 2 / 5;
+        let smaller_budget = full_budget / 5;
+        let sub_seg_budget = 4 * max_stride;
+        let check_shrink = |t: rusting_strata::expert_cache::ResizeTelemetry| {
+            assert!(t.actual_allocated_bytes <= t.effective_budget_bytes, "{bk}: {t:?}");
+            let relocated = t.relocated_experts as u64;
+            assert!((relocated * min_stride as u64..=relocated * max_stride as u64).contains(&t.dtod_bytes), "{bk}: {t:?}");
+            if t.admitted_experts > 0 {
+                assert!(t.weight_htod_bytes > 0);
+                assert!(t.weight_htod_bytes <= t.admitted_experts as u64 * max_stride as u64);
+            } else {
+                assert_eq!(t.weight_htod_bytes, 0);
+            }
+        };
+
+        // Baseline full-residency logits.
+        let ref_pre = gm.prefill(&prompt).unwrap();
+        let tok0 = ops::argmax(&ref_pre) as u32;
+        let ref_dec = gm.step(tok0).unwrap();
+
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), partial_budget).unwrap();
+        check_shrink(gm.cache.as_ref().unwrap().last_resize_telemetry());
+
+        // Partial -> Smaller Partial -> Sub-segment (< 1 preferred segment) -> Full.
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), smaller_budget).unwrap();
+        let t_p2 = gm.cache.as_ref().unwrap().last_resize_telemetry();
+        check_shrink(t_p2);
+
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), sub_seg_budget).unwrap();
+        let t_sub = gm.cache.as_ref().unwrap().last_resize_telemetry();
+        check_shrink(t_sub);
+        eprintln!("{bk}: sub-segment shrink {t_sub:?}");
+
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), full_budget).unwrap();
+        assert_eq!(gm.cache.as_ref().unwrap().resident_count(), total);
+        assert!(gm.cache.as_ref().unwrap().fully_resident());
+
+        // Exercise the runtime reserve path and check that its ledger follows the live segments.
+        let before = gm.ledger_snapshots().remove(0);
+        assert_eq!(before.budget.expert_cache_bytes, full_budget);
+        let free = gm.gpu.mem_info().unwrap().0;
+        gm.vram_reserve(Some(free + full_budget - partial_budget)).unwrap();
+        let shrunk = gm.ledger_snapshots().remove(0);
+        let cache = gm.cache.as_ref().unwrap();
+        assert!(cache.slot_bytes_total() < full_budget, "{bk}: runtime reserve did not reclaim any segments");
+        assert_eq!(shrunk.budget.expert_cache_bytes + shrunk.budget.expert_segment_slack_bytes, cache.slot_bytes_total());
+        assert_eq!(shrunk.budget.expert_metadata_bytes, before.budget.expert_metadata_bytes);
+        gm.vram_reserve(Some(0)).unwrap();
+        let restored = gm.ledger_snapshots().remove(0);
+        assert_eq!(restored.budget.expert_cache_bytes, full_budget);
+        assert_eq!(restored.budget.expert_segment_slack_bytes, 0);
+        assert_eq!(restored.pending_peak_bytes, 0);
+        assert!(gm.cache.as_ref().unwrap().fully_resident());
+
+        // Post-cycle numerical parity must be bit-exact against pre-resize full-residency logits.
+        gm.reset().unwrap();
+        let post_pre = gm.prefill(&prompt).unwrap();
+        let post_dec = gm.step(tok0).unwrap();
+        assert_eq!(max_diff(&ref_pre, &post_pre), 0.0, "{bk}: prefill parity after resize cycles");
+        assert_eq!(max_diff(&ref_dec, &post_dec), 0.0, "{bk}: decode parity after resize cycles");
+        drop(gm);
+        drop(_addr);
+        let _addr = common::EnvVar::set(&_gpu, "STRATA_EXPERT_ADDRESSING", "contiguous");
+
+        let Some((_, gpu_c)) = common::backends().into_iter().find(|(b, _)| *b == bk) else { continue };
+        let mut gm_c = GpuModel::load(&m, gpu_c, 256, 32, 256 << 20, 0).unwrap();
+        gm_c.adapt_every = 0;
+        gm_c.short = 0;
+        assert!(!gm_c.cache.as_ref().unwrap().indirect());
+        gm_c.reset().unwrap();
+        assert_eq!(max_diff(&ref_pre, &gm_c.prefill(&prompt).unwrap()), 0.0, "{bk}: contiguous prefill parity");
+        assert_eq!(max_diff(&ref_dec, &gm_c.step(tok0).unwrap()), 0.0, "{bk}: contiguous decode parity");
+    }
+}

@@ -913,6 +913,10 @@ mod tests {
         ledger.reconcile(80 << 20);
         assert_eq!(ledger.check_replacement_peak(32 << 20, true), Err(16 << 20));
         assert_eq!(ledger.pending_peak_bytes, 0);
+
+        ledger.reconcile(48 << 20);
+        assert_eq!(ledger.check_replacement_peak(32 << 20, true), Err(48 << 20));
+        assert_eq!(ledger.pending_peak_bytes, 0);
     }
 
     #[test]
