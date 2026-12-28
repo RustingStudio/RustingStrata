@@ -364,10 +364,103 @@ void qw(U8 w, uint b, uint sub, out uint lo, out uint hi, out float d, out float
 
 // Shuffle within a logical 32-lane warp (works on both wave32 and wave64).
 uint shfl32(uint v, uint src) { return subgroupShuffle(v, W64 ? ((gl_SubgroupInvocationID & ~31u) | src) : src); }
+uint q8_w(uint w0, uint w1, uint w2, uint idx) {
+    uint a = shfl32(w0, idx & 31u);
+    uint b = shfl32(w1, idx & 31u);
+    uint c = shfl32(w2, idx & 3u);
+    return idx < 32u ? a : (idx < 64u ? b : c);
+}
 
 // Warp-cooperative super-block dequantization for GEMV (all 32 lanes of the logical warp pass the same w and b, with sub = LANE).
 // `full` is true for whole 256-element super-blocks; partial tail super-blocks keep the scalar per-lane path.
 void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out float d, out float m) {
+#ifdef SHARED_TABLES
+    if (full && T == 23) {  // IQ4_XS (136 bytes, 8-aligned): uniform header + 1 coalesced U32 load per lane (128 B qs) + LDS LUT
+        m = 0.0;
+        uint64_t base = uint64_t(w) + b;
+        uvec2 hd = U32x2(base).v[0];
+        uint cw = U32(base + 8ul).v[sub];
+        uint ib = sub >> 2u, widx = 4u * ib + 2u * (sub & 1u);
+        uint ls = ((hd.y >> (4u * ib)) & 15u) | (((hd.x >> (16u + 2u * ib)) & 3u) << 4u);
+        d = h2f(hd.x & 0xFFFFu) * float(int(ls) - 32);
+        uint vx = shfl32(cw, widx), vy = shfl32(cw, widx + 1u);
+        uint sh = (sub & 3u) < 2u ? 0u : 4u;
+        uint a = (vx >> sh) & 0x0F0F0F0Fu, c = (vy >> sh) & 0x0F0F0F0Fu;
+        lo = s_iq4[(a & 15u) | ((a >> 4u) & 0xF0u)] | (s_iq4[((a >> 16u) & 15u) | ((a >> 20u) & 0xF0u)] << 16u);
+        hi = s_iq4[(c & 15u) | ((c >> 4u) & 0xF0u)] | (s_iq4[((c >> 16u) & 15u) | ((c >> 20u) & 0xF0u)] << 16u);
+        return;
+    }
+#endif
+    if (full && (T == 12 || T == 13)) {  // Q4_K (144 B) / Q5_K (176 B), 8-aligned: uniform header + 1 coalesced U32 load per lane for qs (+ 8 words qh for Q5_K)
+        uint64_t base = uint64_t(w) + b;
+        U32 u = U32(base);
+        uint dm = u.v[0], sc1 = u.v[1], sc2 = u.v[2], sc3 = u.v[3];
+        uint j = sub >> 3u, h = (sub >> 2u) & 1u, r_w = 2u * (sub & 3u), bit = sub >> 2u;
+        uint sh = 8u * (bit & 3u), sa = (sc1 >> sh) & 255u, sc = (sc2 >> sh) & 255u, se = (sc3 >> sh) & 255u;
+        uint s = bit < 4u ? (sa & 63u) : ((se & 15u) | ((sa >> 6u) << 4u));
+        uint mi = bit < 4u ? (sc & 63u) : ((se >> 4u) | ((sc >> 6u) << 4u));
+        d = h2f(dm & 0xFFFFu) * float(s);
+        m = h2f(dm >> 16u) * float(mi);
+        uint qs_w = U32(base + (T == 12u ? 16ul : 48ul)).v[sub];
+        uint vx = shfl32(qs_w, 8u * j + r_w), vy = shfl32(qs_w, 8u * j + r_w + 1u);
+        lo = (vx >> (4u * h)) & 0x0F0F0F0Fu;
+        hi = (vy >> (4u * h)) & 0x0F0F0F0Fu;
+        if (T == 13u) {
+            uint qh_w = sub < 8u ? U32(base + 16ul).v[sub] : 0u;
+            uint qhx = shfl32(qh_w, r_w), qhy = shfl32(qh_w, r_w + 1u);
+            lo |= ((qhx >> bit) & 0x01010101u) << 4u;
+            hi |= ((qhy >> bit) & 0x01010101u) << 4u;
+        }
+        return;
+    }
+    if (full && T == 8) {  // Q8_0 (272 B = 68 U32 words from 2-aligned base): 2.15 coalesced U32 loads per lane + register shuffles
+        m = 0.0;
+        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
+        bool unal = (addr & 2ul) != 0ul;
+        uint raw0 = U32(base4).v[sub];
+        uint raw1 = U32(base4).v[32u + sub];
+        uint raw2 = sub < 5u ? U32(base4).v[min(64u + sub, unal ? 68u : 67u)] : 0u;
+        uint s0 = shfl32(raw0, min(sub + 1u, 31u)), s1_0 = shfl32(raw1, 0u);
+        uint next0 = sub < 31u ? s0 : s1_0;
+        uint s1 = shfl32(raw1, min(sub + 1u, 31u)), s2_0 = shfl32(raw2, 0u);
+        uint next1 = sub < 31u ? s1 : s2_0;
+        uint next2 = shfl32(raw2, min(sub + 1u, 4u));
+        uint w0 = unal ? ((raw0 >> 16u) | (next0 << 16u)) : raw0;
+        uint w1 = unal ? ((raw1 >> 16u) | (next1 << 16u)) : raw1;
+        uint w2 = unal ? ((raw2 >> 16u) | (next2 << 16u)) : raw2;
+        uint ib = sub >> 2u, l = sub & 3u;
+        bool odd = (ib & 1u) != 0u;
+        uint word_d = 17u * (ib >> 1u) + (odd ? 8u : 0u);
+        uint dw = q8_w(w0, w1, w2, word_d);
+        d = h2f(odd ? (dw >> 16u) : (dw & 0xFFFFu));
+        uint wi = word_d + (odd ? 1u : 0u) + 2u * l;
+        uint v0 = q8_w(w0, w1, w2, wi);
+        uint v1 = q8_w(w0, w1, w2, wi + 1u);
+        uint v2 = q8_w(w0, w1, w2, min(wi + 2u, 67u));
+        lo = odd ? v0 : ((v0 >> 16u) | (v1 << 16u));
+        hi = odd ? v1 : ((v1 >> 16u) | (v2 << 16u));
+        return;
+    }
+    if (full && T == 21) {  // IQ3_S (110 B = 28 U32 words from 4-aligned base): 1 coalesced U32 load per lane + LDS grid
+        m = 0.0;
+        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
+        uint align_sh = uint(addr & 2ul) * 8u;
+        uint raw = U32(base4).v[min(sub, 27u)];
+        uint next_raw = shfl32(raw, min(sub + 1u, 27u));
+        float d0 = h2f((shfl32(raw, 0u) >> align_sh) & 0xFFFFu);
+        uint w32 = align_sh == 0u ? ((raw >> 16u) | (next_raw << 16u)) : next_raw;
+        uint ib = sub >> 2u, l = sub & 3u;
+        uint qq = (shfl32(w32, sub >> 1u) >> ((sub & 1u) * 16u)) & 0xFFFFu;
+        uint hb = (shfl32(w32, 16u + (ib >> 2u)) >> (8u * (ib & 3u))) & 255u;
+        uint sg = (shfl32(w32, 18u + ib) >> (8u * l)) & 255u;
+        uint sc = (shfl32(w32, 26u) >> (4u * ib)) & 15u;
+        d = d0 * float(1u + 2u * sc);
+        uint g0 = IQ3S_GRID[(qq & 255u) | ((hb << (8u - 2u * l)) & 256u)];
+        uint g1 = IQ3S_GRID[(qq >> 8u) | ((hb << (7u - 2u * l)) & 256u)];
+        lo = apply_signs(g0, sg & 15u);
+        hi = apply_signs(g1, sg >> 4u);
+        return;
+    }
     if (full && T == 19) {  // IQ1_S (50 bytes = 13 uint32 words from 4-aligned base)
         m = 0.0;
         uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
