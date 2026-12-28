@@ -2211,10 +2211,14 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
     Some(total.saturating_sub(dec(dev.join("mem_info_vram_used"))?))
 }
 
+pub(crate) fn mellum_q8_1_input(mellum: bool, ty: GgmlType) -> bool {
+    mellum && (ty == GgmlType::Q8_0 || crate::cuda::kquant_mmvq(ty))
+}
+
 #[allow(unused_variables)]
 impl Backend for Vk {
     fn set_mellum_projections(&mut self) { self.6 = true; }
-    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.6 && ty == GgmlType::Q8_0 }
+    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { mellum_q8_1_input(self.6, ty) }
 
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
@@ -7174,6 +7178,19 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
     }
     eprintln!("Mellum Q4_0/Q5_0 Vulkan expert downs: {cases} cases, max dot error {max_error}");
     Ok(())
+}
+
+#[test]
+fn mellum_vulkan_kquant_q8_1_dispatch() {
+    use GgmlType::*;
+    for ty in [Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
+        assert!(mellum_q8_1_input(true, ty));
+        assert!(!mellum_q8_1_input(false, ty));
+    }
+    for ty in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4NL] {
+        assert!(!mellum_q8_1_input(true, ty));
+        assert!(!mellum_q8_1_input(false, ty));
+    }
 }
 
 #[test]
