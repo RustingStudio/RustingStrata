@@ -11,7 +11,7 @@
 //! so a run says exactly which kernel is missing instead of computing silently wrong numbers.
 
 use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, BATCHED, Backend, Buf, GpuTensor, GEMM_BM, MOE_GATE_X, SAME_X};
-use crate::cuda::{MmqActivation, ordinary_mmvq, ordinary_mmvq_name, AMAX_PARTS, TOPK_MAX_K, TOPK_MAX_ROWS, TOPK_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, rpw_from, gemv_block_from, tuned};
+use crate::cuda::{MmqActivation, mmvq_q8_1, ordinary_mmvq_name, AMAX_PARTS, TOPK_MAX_K, TOPK_MAX_ROWS, TOPK_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, rpw_from, gemv_block_from, tuned};
 use crate::quant::GgmlType;
 use anyhow::{Context, bail};
 use std::any::Any;
@@ -807,7 +807,7 @@ impl Gpu {
 
     fn projection_gemv(&self, prefix: &str, ty: GgmlType, cols: usize, xq: u64) -> anyhow::Result<(i32, String, u64)> {
         let (cols, kernel) = Self::gemv_cols(prefix, ty, cols)?;
-        if self.mellum_projections && ordinary_mmvq(ty) {
+        if self.mellum_projections && mmvq_q8_1(ty) {
             return Ok((cols, ordinary_mmvq_name(prefix, ty, cols as usize), 0));
         }
         Ok((cols, kernel, xq))
@@ -1492,7 +1492,7 @@ fn host_malloc_buf(hip: &Arc<ffi::Hip>, bytes: usize, flags: u32) -> anyhow::Res
 
 impl Backend for Gpu {
     fn set_mellum_projections(&mut self) { self.mellum_projections = true; }
-    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && ordinary_mmvq(ty) }
+    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && mmvq_q8_1(ty) }
 
     fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
                     x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {

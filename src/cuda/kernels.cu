@@ -1542,7 +1542,7 @@ DEF_FGEMV(141, mxfp8, 264)
                                            float sc1, float sc2 GEMV_ACT_PARAM) {                               \
         extern __shared__ __align__(16) signed char sx[];                                                       \
         QS<T>::load();                                                                                          \
-        if (!xq) quant_x<P, Q8_1, Q8_1 && T != 8>(x, cols, sx, (float*)(sx + cols));                                           \
+        if (!xq) quant_x<P, Q8_1, Q8_1 && (T == 2 || T == 3 || T == 6 || T == 7)>(x, cols, sx, (float*)(sx + cols));                                           \
         else if (QS<T>::SH) __syncthreads();                                                                    \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
@@ -1552,7 +1552,7 @@ DEF_FGEMV(141, mxfp8, 264)
         /* Called once with the global xq and once with the shared sx, never with a pointer chosen between them: */ \
         /* that would be a generic pointer, read with flat loads on HIP. */                                     \
         auto run = [&](const signed char* xs, const float* xd) {                                                \
-            if constexpr (Q8_1 && T != 8) {                                                                     \
+            if constexpr (Q8_1 && (T == 2 || T == 3 || T == 6 || T == 7)) {                                                                     \
                 for (; row < r1; row += nw) gemv_row_ordinary<T, SBB>(w + row * rb, xs, xd, y, row, cols, 1, 0, sc, GEMV_ACT);\
                 return;                                                                                         \
             }                                                                                                   \
@@ -1584,7 +1584,7 @@ DEF_FGEMV(141, mxfp8, 264)
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
-            if constexpr (Q8_1 && T != 8) {                                                                     \
+            if constexpr (Q8_1 && (T == 2 || T == 3 || T == 6 || T == 7)) {                                                                     \
                 for (; row < r1; row += nw) gemv_row_ordinary<T, SBB>(we + row * rb, xs, xd, yk, row, cols, 1, 0);\
                 return;                                                                                         \
             }                                                                                                   \
@@ -1601,7 +1601,7 @@ DEF_FGEMV(141, mxfp8, 264)
             if (QS<T>::SH) __syncthreads();                                                                     \
             run(xq + (size_t)t * cols, (const float*)(xq + (size_t)gridDim.y / xg * cols) + t * (cols >> 5));   \
         } else {                                                                                                \
-            quant_x<P, Q8_1, Q8_1 && T != 8>(x + (size_t)(k / xg) * x_stride, cols, sx, (float*)(sx + cols));                         \
+            quant_x<P, Q8_1, Q8_1 && (T == 2 || T == 3 || T == 6 || T == 7)>(x + (size_t)(k / xg) * x_stride, cols, sx, (float*)(sx + cols));                         \
             run(sx, (const float*)(sx + cols));                                                                 \
         }                                                                                                       \
     }
@@ -1616,6 +1616,16 @@ DEF_IGEMV_(6, q5_0_q8_1, 176, false, true)
 DEF_IGEMV_(6, q5_0_q8_1_p, 176, true, true)
 DEF_IGEMV_(7, q5_1_q8_1, 192, false, true)
 DEF_IGEMV_(7, q5_1_q8_1_p, 192, true, true)
+DEF_IGEMV_(10, q2_k_q8_1, 84, false, true)
+DEF_IGEMV_(10, q2_k_q8_1_p, 84, true, true)
+DEF_IGEMV_(11, q3_k_q8_1, 110, false, true)
+DEF_IGEMV_(11, q3_k_q8_1_p, 110, true, true)
+DEF_IGEMV_(12, q4_k_q8_1, 144, false, true)
+DEF_IGEMV_(12, q4_k_q8_1_p, 144, true, true)
+DEF_IGEMV_(13, q5_k_q8_1, 176, false, true)
+DEF_IGEMV_(13, q5_k_q8_1_p, 176, true, true)
+DEF_IGEMV_(14, q6_k_q8_1, 210, false, true)
+DEF_IGEMV_(14, q6_k_q8_1_p, 210, true, true)
 
 // gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
 // A given xq has its scales xdo bytes after it (a 4-row part of a larger quantized batch keeps that batch's layout).
@@ -1662,11 +1672,11 @@ DEF_IGEMV_(7, q5_1_q8_1_p, 192, true, true)
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
         if (!xq) for (int t = 0; t < nt; t++)                                                                   \
-            quant_x<P, Q8_1, Q8_1 && T != 8>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
+            quant_x<P, Q8_1, Q8_1 && (T == 2 || T == 3 || T == 6 || T == 7)>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
-            if constexpr (Q8_1 && T != 8) {                                                                     \
+            if constexpr (Q8_1 && (T == 2 || T == 3 || T == 6 || T == 7)) {                                                                     \
                 for (int row = r0; row < r1; row += nw) gemv_row_ordinary<T, SBB>(w + row * ROWB(cols, SBB), xs, xd, y, row, cols, nt, ys, sc, GEMV_ACT);\
                 return;                                                                                         \
             }                                                                                                   \
@@ -1692,6 +1702,16 @@ DEF_IGEMVN_(6, q5_0_q8_1, 176, false, true)
 DEF_IGEMVN_(6, q5_0_q8_1_p, 176, true, true)
 DEF_IGEMVN_(7, q5_1_q8_1, 192, false, true)
 DEF_IGEMVN_(7, q5_1_q8_1_p, 192, true, true)
+DEF_IGEMVN_(10, q2_k_q8_1, 84, false, true)
+DEF_IGEMVN_(10, q2_k_q8_1_p, 84, true, true)
+DEF_IGEMVN_(11, q3_k_q8_1, 110, false, true)
+DEF_IGEMVN_(11, q3_k_q8_1_p, 110, true, true)
+DEF_IGEMVN_(12, q4_k_q8_1, 144, false, true)
+DEF_IGEMVN_(12, q4_k_q8_1_p, 144, true, true)
+DEF_IGEMVN_(13, q5_k_q8_1, 176, false, true)
+DEF_IGEMVN_(13, q5_k_q8_1_p, 176, true, true)
+DEF_IGEMVN_(14, q6_k_q8_1, 210, false, true)
+DEF_IGEMVN_(14, q6_k_q8_1_p, 210, true, true)
 
 // gemvr: gemvn over an indexed subset of rows: y[t * rows + i] = W[ids[i]] x[t] for i < rows, t < nt <= 4 (the MTP
 // draft head's shortlist). x as in gemvn: quantized into shared memory here, or pre-quantized (xq, scales xdo bytes on).
@@ -1702,13 +1722,13 @@ DEF_IGEMVN_(7, q5_1_q8_1_p, 192, true, true)
                                             float sc) {                                                         \
         extern __shared__ __align__(16) signed char sx[];                                                       \
         if (!xq) for (int t = 0; t < nt; t++)                                                                   \
-            quant_x<P, Q8_1, Q8_1 && T != 8>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
+            quant_x<P, Q8_1, Q8_1 && (T == 2 || T == 3 || T == 6 || T == 7)>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
             for (int row = r0; row < r1; row += nw) {                                                           \
                 const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB);                                          \
-                if constexpr (Q8_1 && T != 8) {                                                                 \
+                if constexpr (Q8_1 && (T == 2 || T == 3 || T == 6 || T == 7)) {                                                                 \
                     gemv_row_ordinary<T, SBB>(wr, xs, xd, y, row, cols, nt, rows, sc);                          \
                     continue;                                                                                   \
                 }                                                                                               \
@@ -1731,6 +1751,16 @@ DEF_IGEMVR_(6, q5_0_q8_1, 176, false, true)
 DEF_IGEMVR_(6, q5_0_q8_1_p, 176, true, true)
 DEF_IGEMVR_(7, q5_1_q8_1, 192, false, true)
 DEF_IGEMVR_(7, q5_1_q8_1_p, 192, true, true)
+DEF_IGEMVR_(10, q2_k_q8_1, 84, false, true)
+DEF_IGEMVR_(10, q2_k_q8_1_p, 84, true, true)
+DEF_IGEMVR_(11, q3_k_q8_1, 110, false, true)
+DEF_IGEMVR_(11, q3_k_q8_1_p, 110, true, true)
+DEF_IGEMVR_(12, q4_k_q8_1, 144, false, true)
+DEF_IGEMVR_(12, q4_k_q8_1_p, 144, true, true)
+DEF_IGEMVR_(13, q5_k_q8_1, 176, false, true)
+DEF_IGEMVR_(13, q5_k_q8_1_p, 176, true, true)
+DEF_IGEMVR_(14, q6_k_q8_1, 210, false, true)
+DEF_IGEMVR_(14, q6_k_q8_1_p, 210, true, true)
 
 // ---- prefill GEMM: Y[m, n] = sum_k X[m, k] W[n, k] on tensor cores (fp16 inputs, fp32 accumulate) ----
 // Work is a list of tiles of up to GEMM_BM consecutive positions m0 .. m0 + cnt, each with its own weight matrix (so one

@@ -939,7 +939,7 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
         .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
-        .chain(QTYPES.iter().copied().filter(|&ty| ordinary_mmvq(ty)).flat_map(|ty| {
+        .chain(QTYPES.iter().copied().filter(|&ty| mmvq_q8_1(ty)).flat_map(|ty| {
             ["gemv", "gemvn", "gemvr", "moe_gemv"].into_iter().flat_map(move |prefix| {
                 let name = kname(prefix, ty);
                 [format!("{name}_q8_1"), format!("{name}_q8_1_p")]
@@ -1150,6 +1150,14 @@ pub(crate) fn ordinary_mmvq(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0)
 }
 
+pub(crate) fn kquant_mmvq(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+}
+
+pub(crate) fn mmvq_q8_1(ty: GgmlType) -> bool {
+    ordinary_mmvq(ty) || kquant_mmvq(ty)
+}
+
 pub(crate) fn ordinary_mmvq_name(prefix: &str, ty: GgmlType, cols: usize) -> String {
     kname(prefix, ty) + if cols % 256 == 0 { "_q8_1" } else { "_q8_1_p" }
 }
@@ -1162,8 +1170,8 @@ impl MmqActivation {
         if !mellum { return Self::Generic; }
         match ty {
             GgmlType::Q8_0 => Self::D4, // Preserve the existing Q8_0 batch-of-requests quantizer.
-            GgmlType::Q5_0 if !batched => Self::D4,
-            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_1 if !batched => Self::Ds4,
+            GgmlType::Q5_0 | GgmlType::Q3K | GgmlType::Q6K if !batched => Self::D4,
+            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q4K | GgmlType::Q5K if !batched => Self::Ds4,
             _ => Self::Generic,
         }
     }
@@ -1410,7 +1418,7 @@ impl Gpu {
     /// (cols % 256 != 0) takes the `_p` kernel, keeping its tail out of the full-row one.
     fn projection_gemv(&self, prefix: &str, ty: GgmlType, cols: usize, xq: u64) -> anyhow::Result<(i32, String, u64)> {
         let (cols, kernel) = Self::gemv_cols(prefix, ty, cols)?;
-        if self.mellum_projections && ordinary_mmvq(ty) {
+        if self.mellum_projections && mmvq_q8_1(ty) {
             return Ok((cols, ordinary_mmvq_name(prefix, ty, cols as usize), 0));
         }
         Ok((cols, kernel, xq))
@@ -2042,7 +2050,7 @@ fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
 
 impl Backend for Gpu {
     fn set_mellum_projections(&mut self) { self.mellum_projections = true; }
-    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && ordinary_mmvq(ty) }
+    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && mmvq_q8_1(ty) }
 
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
@@ -4530,10 +4538,31 @@ mod tests {
                 }
             }
         }
-        for ty in [Q2K, Q4K, Q6K, IQ4NL] {
+        for ty in [Q2K, Q3K, Q4K, Q5K, Q6K] {
             assert!(!super::ordinary_mmvq(ty));
-            assert_eq!(super::MmqActivation::for_projection(true, ty, false), Generic);
+            assert!(super::kquant_mmvq(ty));
+            assert!(super::mmvq_q8_1(ty));
+            let expected = match ty {
+                Q3K | Q6K => D4,
+                Q4K | Q5K => Ds4,
+                Q2K => Generic, // Q2_K prompt GEMM uses gemmi_q2_k_d2s6.
+                _ => unreachable!(),
+            };
+            assert_eq!(super::MmqActivation::for_projection(true, ty, false), expected);
+            assert_eq!(super::MmqActivation::for_projection(false, ty, false), Generic);
+            assert_eq!(super::MmqActivation::for_projection(true, ty, true), Generic);
+            for cols in [896, 2304] {
+                for prefix in ["gemv", "gemvn", "gemvr", "moe_gemv"] {
+                    assert!(names.contains(&super::ordinary_mmvq_name(prefix, ty, cols)));
+                }
+            }
         }
+        assert!(!super::mmvq_q8_1(IQ4NL));
+        assert_eq!(super::MmqActivation::for_projection(true, IQ4NL, false), Generic);
+        // Mixed-type q8_x cache keys must distinguish Generic, D4, and Ds4.
+        assert_ne!(Generic as u64, D4 as u64);
+        assert_ne!(Generic as u64, Ds4 as u64);
+        assert_ne!(D4 as u64, Ds4 as u64);
     }
 
     /// CPU-only: Volta loads the Mellum Q2_K entry without the generic int8 GEMM family.
@@ -4541,8 +4570,8 @@ mod tests {
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 688 + extra);
-        assert_eq!(sm70.len(), 611 + extra);
+        assert_eq!(sm80.len(), 728 + extra);
+        assert_eq!(sm70.len(), 651 + extra);
         assert!(sm70.contains(&"rope_table".to_string()));
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
