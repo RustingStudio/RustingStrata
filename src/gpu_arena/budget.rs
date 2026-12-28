@@ -326,6 +326,42 @@ pub enum BudgetCategory {
     AfterPools,
 }
 
+/// Lifecycle state of a single outstanding GPU allocation reservation on [`DeviceLedger`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationState {
+    /// Approved peak headroom reserved; no replacement buffers recorded yet.
+    Reserved,
+    /// One or more replacement buffers are allocated and live under this reservation.
+    Allocated,
+    /// The operation failed while allocated buffers could not yet be safely freed (e.g. failed sync).
+    /// Buffers remain owned by the caller and accounted for here until [`DeviceLedger::release_retained`].
+    Retained,
+}
+
+/// Active transactional GPU allocation reservation tracked by [`DeviceLedger`].
+///
+/// Explicitly separates reserved headroom, bytes successfully allocated under the reservation,
+/// and retained allocations after a failure until safe release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocationReservation {
+    pub category: BudgetCategory,
+    pub reserved_bytes: usize,
+    pub allocated_bytes: usize,
+    pub allow_half_margin: bool,
+    pub state: ReservationState,
+}
+
+/// Error returned when a transactional reservation cannot be acquired or advanced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationError {
+    /// Another reservation is still active or retains unreleased buffers after a failure.
+    ActiveReservation(AllocationReservation),
+    /// No active reservation exists (or it is already in `Retained` state).
+    NoActiveReservation,
+    /// Available headroom (respecting strict or half margin) is short by `shortfall` bytes.
+    InsufficientHeadroom { shortfall: usize },
+}
+
 /// Live, per-device VRAM and host-memory budget ledger owned by `GpuModel` (one per GPU part).
 ///
 /// Tracks:
@@ -344,6 +380,7 @@ pub struct DeviceLedger {
     pub free_at_open: usize,
     pub external_pressure_bytes: usize,
     pub pending_peak_bytes: usize,
+    pub active_reservation: Option<AllocationReservation>,
     pub sparse_reserved_bytes: usize,
     pub sparse_bound_bytes: usize,
     pub host_pinned_bytes: usize,
@@ -383,6 +420,7 @@ impl DeviceLedger {
             free_at_open: free_now,
             external_pressure_bytes: 0,
             pending_peak_bytes: 0,
+            active_reservation: None,
             sparse_reserved_bytes: 0,
             sparse_bound_bytes: 0,
             host_pinned_bytes: 0,
@@ -509,30 +547,137 @@ impl DeviceLedger {
         (planned_bytes, clamped)
     }
 
+    /// Begin a single outstanding transactional replacement reservation against `category`.
+    ///
+    /// Rejects conflicting reservations explicitly if another reservation is active or retains
+    /// unreleased buffers after a failure. Computes exact shortfall (including any existing
+    /// deficit below the strict or half-margin floor).
+    pub fn begin_reservation(
+        &mut self,
+        category: BudgetCategory,
+        reserved_bytes: usize,
+        allow_half_margin: bool,
+    ) -> Result<(), ReservationError> {
+        if let Some(active) = self.active_reservation {
+            return Err(ReservationError::ActiveReservation(active));
+        }
+        let margin = self.budget.reserve_bytes;
+        let floor = if allow_half_margin { margin / 2 } else { margin };
+        let available = self.budget.available_bytes;
+        let committed = self.allocated_bytes().saturating_add(floor);
+        let room = available.saturating_sub(committed);
+        let deficit = committed.saturating_sub(available);
+        let shortfall = reserved_bytes.saturating_sub(room).saturating_add(deficit);
+        if shortfall > 0 {
+            return Err(ReservationError::InsufficientHeadroom { shortfall });
+        }
+        self.active_reservation = Some(AllocationReservation {
+            category,
+            reserved_bytes,
+            allocated_bytes: 0,
+            allow_half_margin,
+            state: ReservationState::Reserved,
+        });
+        self.pending_peak_bytes = reserved_bytes;
+        Ok(())
+    }
+
+    /// Record `bytes` of a successfully allocated buffer under the active reservation.
+    pub fn record_reservation_alloc(&mut self, bytes: usize) -> Result<usize, ReservationError> {
+        let Some(res) = self.active_reservation.as_mut() else {
+            return Err(ReservationError::NoActiveReservation);
+        };
+        if res.state == ReservationState::Retained {
+            return Err(ReservationError::ActiveReservation(*res));
+        }
+        res.allocated_bytes = res.allocated_bytes.saturating_add(bytes);
+        res.state = ReservationState::Allocated;
+        self.pending_peak_bytes = res.reserved_bytes.max(res.allocated_bytes);
+        Ok(res.allocated_bytes)
+    }
+
+    /// Commit the active reservation, updating its owning `BudgetCategory` to `new_category_bytes`
+    /// and clearing the pending peak.
+    pub fn commit_reservation(&mut self, new_category_bytes: usize) -> Option<AllocationReservation> {
+        let res = self.active_reservation.take()?;
+        self.pending_peak_bytes = 0;
+        self.set_category(res.category, new_category_bytes);
+        Some(res)
+    }
+
+    /// Mark the active reservation's allocated buffers as retained after a failure where
+    /// synchronization did not complete safely. Keeps the bytes accounted for and blocks new
+    /// conflicting reservations until [`Self::release_retained`] is called.
+    pub fn retain_reservation(&mut self) -> Option<AllocationReservation> {
+        let res = self.active_reservation.as_mut()?;
+        if res.allocated_bytes == 0 {
+            let taken = self.active_reservation.take();
+            self.pending_peak_bytes = 0;
+            return taken;
+        }
+        res.state = ReservationState::Retained;
+        self.pending_peak_bytes = res.allocated_bytes;
+        Some(*res)
+    }
+
+    /// Release retained buffers ONLY after the caller has synchronized and dropped them.
+    pub fn release_retained(&mut self) -> Option<AllocationReservation> {
+        let res = self.active_reservation.take()?;
+        self.pending_peak_bytes = 0;
+        Some(res)
+    }
+
+    /// Abort an active reservation after the caller has safely synchronized and dropped any
+    /// partial allocations. Never discards a `Retained` reservation (use [`Self::release_retained`]).
+    pub fn abort_reservation(&mut self) -> Option<AllocationReservation> {
+        if matches!(self.active_reservation, Some(r) if r.state == ReservationState::Retained) {
+            return None;
+        }
+        let res = self.active_reservation.take()?;
+        self.pending_peak_bytes = 0;
+        Some(res)
+    }
+
+    /// Bytes currently retained after a failed replacement that could not yet be safely freed.
+    pub fn retained_bytes(&self) -> usize {
+        match self.active_reservation {
+            Some(r) if r.state == ReservationState::Retained => r.allocated_bytes,
+            _ => 0,
+        }
+    }
+
     /// Check whether a replacement allocation peaking at `peak_additional` extra bytes fits
     /// without eroding `reserve_bytes` (or half of `reserve_bytes` when `allow_half_margin` is set).
     /// Returns `Ok(())` and records `pending_peak_bytes`, or `Err(shortfall)` indicating how many
     /// bytes must be reclaimed from elastic consumers (e.g. `ExpertCache`) first.
     pub fn check_replacement_peak(&mut self, peak_additional: usize, allow_half_margin: bool) -> Result<(), usize> {
-        let margin = self.budget.reserve_bytes;
-        let floor = if allow_half_margin { margin / 2 } else { margin };
-        let avail = self.budget.available_bytes.saturating_sub(self.allocated_bytes().saturating_add(floor));
-        if peak_additional <= avail {
-            self.pending_peak_bytes = peak_additional;
-            Ok(())
-        } else {
-            Err(peak_additional - avail)
+        match self.begin_reservation(BudgetCategory::KvCache, peak_additional, allow_half_margin) {
+            Ok(()) => Ok(()),
+            Err(ReservationError::InsufficientHeadroom { shortfall }) => Err(shortfall),
+            Err(ReservationError::ActiveReservation(r)) => Err(r.reserved_bytes.max(r.allocated_bytes)),
+            Err(ReservationError::NoActiveReservation) => Err(peak_additional),
         }
     }
 
+    /// Clear a non-retained pending peak reservation. Does not discard `Retained` allocations
+    /// whose buffers are still live after a failed sync.
     pub fn clear_pending_peak(&mut self) {
-        self.pending_peak_bytes = 0;
+        if self.retained_bytes() == 0 {
+            self.active_reservation = None;
+            self.pending_peak_bytes = 0;
+        }
     }
 
     /// Format a compact single-line read-only snapshot for `--verbose` / `detail!` reporting.
     pub fn detail_summary(&self) -> String {
+        let retained = self.retained_bytes();
+        let retained_s = if retained > 0 {
+            format!(", retained={} MiB", retained >> 20)
+        } else {
+            String::new()
+        };
         format!(
-            "arena ledger ({}): dense={} MiB, staging={} MiB, kv={} MiB, saved={} MiB, scratch={} MiB, runtime={} MiB, experts={} MiB (meta={} MiB, slack={} MiB, evicted={} MiB, restored={} MiB), reserve={} MiB, ext_pressure={} MiB, remaining={} MiB, host_pinned={} MiB, host_mapped={} MiB",
+            "arena ledger ({}): dense={} MiB, staging={} MiB, kv={} MiB, saved={} MiB, scratch={} MiB, runtime={} MiB, experts={} MiB (meta={} MiB, slack={} MiB, evicted={} MiB, restored={} MiB), reserve={} MiB, ext_pressure={} MiB, remaining={} MiB, host_pinned={} MiB, host_mapped={} MiB{retained_s}",
             if self.uma { "UMA" } else { "discrete" },
             self.budget.resident_dense_bytes >> 20,
             self.budget.staging_bytes >> 20,
@@ -876,5 +1021,111 @@ mod tests {
         assert_eq!(ledger.budget.resident_dense_bytes, 300 << 20);
         assert_eq!(ledger.budget.expert_cache_bytes, 305 << 20);
         assert!(ledger.budget.check_invariants());
+    }
+
+    #[test]
+    fn transactional_reservation_success_and_commit() {
+        let mut ledger = DeviceLedger::new(2 << 30, 2 << 30, 256 << 20, false, StorageStrategy::Segmented);
+        ledger.set_category(BudgetCategory::ResidentDense, 512 << 20);
+        ledger.set_category(BudgetCategory::KvCache, 128 << 20);
+
+        ledger.begin_reservation(BudgetCategory::KvCache, 256 << 20, false).unwrap();
+        let active = ledger.active_reservation.unwrap();
+        assert_eq!(active.state, ReservationState::Reserved);
+        assert_eq!(active.reserved_bytes, 256 << 20);
+        assert_eq!(active.allocated_bytes, 0);
+        assert_eq!(ledger.pending_peak_bytes, 256 << 20);
+        assert_eq!(ledger.retained_bytes(), 0);
+
+        assert_eq!(ledger.record_reservation_alloc(100 << 20).unwrap(), 100 << 20);
+        assert_eq!(ledger.record_reservation_alloc(156 << 20).unwrap(), 256 << 20);
+        let active = ledger.active_reservation.unwrap();
+        assert_eq!(active.state, ReservationState::Allocated);
+        assert_eq!(active.allocated_bytes, 256 << 20);
+
+        let committed = ledger.commit_reservation(256 << 20).unwrap();
+        assert_eq!(committed.allocated_bytes, 256 << 20);
+        assert_eq!(ledger.active_reservation, None);
+        assert_eq!(ledger.pending_peak_bytes, 0);
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.budget.kv_cache_bytes, 256 << 20);
+        assert!(ledger.budget.check_invariants());
+    }
+
+    #[test]
+    fn transactional_reservation_rejects_conflicts_and_protects_retained() {
+        let mut ledger = DeviceLedger::new(2 << 30, 2 << 30, 256 << 20, false, StorageStrategy::Contiguous);
+        ledger.set_category(BudgetCategory::KvCache, 128 << 20);
+
+        // Start a reservation; a second one must fail explicitly without overwriting.
+        ledger.begin_reservation(BudgetCategory::KvCache, 200 << 20, false).unwrap();
+        let err = ledger.begin_reservation(BudgetCategory::Staging, 16 << 20, false).unwrap_err();
+        assert!(matches!(err, ReservationError::ActiveReservation(r) if r.reserved_bytes == 200 << 20 && r.state == ReservationState::Reserved));
+        assert_eq!(ledger.pending_peak_bytes, 200 << 20);
+
+        // Partial allocation followed by failed sync retains the allocated bytes.
+        ledger.record_reservation_alloc(96 << 20).unwrap();
+        let retained = ledger.retain_reservation().unwrap();
+        assert_eq!(retained.state, ReservationState::Retained);
+        assert_eq!(ledger.retained_bytes(), 96 << 20);
+        assert_eq!(ledger.pending_peak_bytes, 96 << 20);
+        assert!(ledger.detail_summary().contains("retained=96 MiB"));
+
+        // Neither clear_pending_peak nor abort_reservation may erase retained buffers.
+        ledger.clear_pending_peak();
+        assert!(ledger.abort_reservation().is_none());
+        assert_eq!(ledger.retained_bytes(), 96 << 20);
+        assert_eq!(ledger.pending_peak_bytes, 96 << 20);
+
+        // Conflicting reservation and further allocs are rejected while Retained.
+        assert!(matches!(
+            ledger.begin_reservation(BudgetCategory::KvCache, 16 << 20, true),
+            Err(ReservationError::ActiveReservation(r)) if r.state == ReservationState::Retained && r.allocated_bytes == 96 << 20
+        ));
+        assert!(matches!(
+            ledger.record_reservation_alloc(16 << 20),
+            Err(ReservationError::ActiveReservation(r)) if r.state == ReservationState::Retained
+        ));
+
+        // Explicit release after sync+drop clears retained state and allows retry.
+        let released = ledger.release_retained().unwrap();
+        assert_eq!(released.allocated_bytes, 96 << 20);
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.pending_peak_bytes, 0);
+        assert_eq!(ledger.active_reservation, None);
+
+        ledger.begin_reservation(BudgetCategory::KvCache, 256 << 20, false).unwrap();
+        assert_eq!(ledger.abort_reservation().unwrap().state, ReservationState::Reserved);
+        assert_eq!(ledger.active_reservation, None);
+        assert_eq!(ledger.pending_peak_bytes, 0);
+    }
+
+    #[test]
+    fn transactional_reservation_partial_alloc_abort_and_strict_margin_deficit() {
+        let mut ledger = DeviceLedger::new(1024 << 20, 1024 << 20, 128 << 20, false, StorageStrategy::Contiguous);
+
+        // Exact deficit when allocated + floor already exceeds available_bytes.
+        ledger.reconcile(48 << 20);
+        // Half-margin floor = 64 MiB -> deficit 16 MiB + requested 32 MiB = 48 MiB shortfall.
+        assert_eq!(
+            ledger.begin_reservation(BudgetCategory::KvCache, 32 << 20, true),
+            Err(ReservationError::InsufficientHeadroom { shortfall: 48 << 20 })
+        );
+        // Strict margin floor = 128 MiB -> deficit 80 MiB + requested 32 MiB = 112 MiB shortfall.
+        assert_eq!(
+            ledger.begin_reservation(BudgetCategory::KvCache, 32 << 20, false),
+            Err(ReservationError::InsufficientHeadroom { shortfall: 112 << 20 })
+        );
+        assert_eq!(ledger.active_reservation, None);
+
+        // When headroom is sufficient, partial alloc + clean abort leaves ledger ready for retry.
+        ledger.reconcile(512 << 20);
+        ledger.begin_reservation(BudgetCategory::KvCache, 256 << 20, false).unwrap();
+        ledger.record_reservation_alloc(64 << 20).unwrap();
+        let aborted = ledger.abort_reservation().unwrap();
+        assert_eq!(aborted.allocated_bytes, 64 << 20);
+        assert_eq!(aborted.state, ReservationState::Allocated);
+        assert_eq!(ledger.active_reservation, None);
+        assert_eq!(ledger.pending_peak_bytes, 0);
     }
 }

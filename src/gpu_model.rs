@@ -2826,15 +2826,23 @@ impl<'a> GpuModel<'a> {
     /// The recorded graphs, which hold the old caches' addresses, go.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
         let result = self.try_kv_resize(s, new, keep);
-        if result.is_err() && !self.kv_replacements.is_empty() && self.gpu.sync().is_ok() {
-            self.kv_replacements.clear();
+        if result.is_err() {
+            if !self.kv_replacements.is_empty() {
+                if self.gpu.sync().is_ok() {
+                    self.kv_replacements.clear();
+                    self.ledger.abort_reservation();
+                } else {
+                    self.ledger.retain_reservation();
+                }
+            } else {
+                self.ledger.abort_reservation();
+            }
         }
-        self.ledger.clear_pending_peak();
         result
     }
 
     fn try_kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
-        use crate::gpu_arena::{BudgetCategory, ReclamationTarget};
+        use crate::gpu_arena::{BudgetCategory, ReclamationTarget, ReservationError};
 
         let g = &*self.gpu;
         if !self.kv_replacements.is_empty() {
@@ -2842,6 +2850,7 @@ impl<'a> GpuModel<'a> {
             g.sync()?;
             self.kv_replacements.clear();
             g.sync_freed()?;
+            self.ledger.release_retained();
         }
         let no_room = |why: &dyn std::fmt::Display| KvNoRoom(format!(
             "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {why}"));
@@ -2863,26 +2872,45 @@ impl<'a> GpuModel<'a> {
         loop {
             let (free, total) = g.mem_info()?;
             self.ledger.reconcile(free);
-            let shortfall = match self.ledger.check_replacement_peak(need, true) {
+            let shortfall = match self.ledger.begin_reservation(BudgetCategory::KvCache, need, true) {
                 Ok(()) => {
-                    let allocated = sizes.iter().try_for_each(|&bytes| {
-                        self.kv_replacements.push(g.alloc(bytes)?);
-                        Ok::<(), anyhow::Error>(())
-                    });
-                    match allocated {
-                        Ok(()) => break,
-                        Err(e) => {
-                            g.sync()?;
-                            self.kv_replacements.clear();
-                            g.sync_freed()?;
-                            self.ledger.clear_pending_peak();
+                    let mut alloc_err = None;
+                    for &bytes in &sizes {
+                        match g.alloc(bytes) {
+                            Ok(buf) => {
+                                let _ = self.ledger.record_reservation_alloc(buf.len());
+                                self.kv_replacements.push(buf);
+                            }
+                            Err(e) => {
+                                alloc_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    match alloc_err {
+                        None => break,
+                        Some(e) => {
+                            if g.sync().is_ok() {
+                                self.kv_replacements.clear();
+                                let _ = g.sync_freed();
+                                self.ledger.abort_reservation();
+                            } else {
+                                self.ledger.retain_reservation();
+                                return Err(no_room(&format_args!("{e:#} (replacement buffers retained after sync failure)")).into());
+                            }
                             if !may_reclaim { return Err(no_room(&format_args!("{e:#}")).into()); }
                             0
                         }
                     }
                 }
-                Err(short) if may_reclaim => short,
-                Err(short) => return Err(no_room(&format_args!("replacement peak is {short} bytes short")).into()),
+                Err(ReservationError::InsufficientHeadroom { shortfall }) if may_reclaim => shortfall,
+                Err(ReservationError::InsufficientHeadroom { shortfall }) => return Err(no_room(&format_args!("replacement peak is {shortfall} bytes short")).into()),
+                Err(ReservationError::ActiveReservation(active)) => return Err(no_room(&format_args!(
+                    "another reservation is already active ({} bytes {:?})",
+                    active.allocated_bytes.max(active.reserved_bytes),
+                    active.state
+                )).into()),
+                Err(ReservationError::NoActiveReservation) => return Err(no_room(&"no active reservation").into()),
             };
             may_reclaim = false;
             let free = g.mem_info()?.0;
@@ -2932,7 +2960,7 @@ impl<'a> GpuModel<'a> {
             Mixer::Attn { kc, vc, .. } => Some(kc.iter().chain(vc.iter()).map(|b| b.len()).sum::<usize>()),
             _ => None,
         }).sum::<usize>() + self.kv_stage.as_ref().map_or(0, |(k, v)| k.len() + v.len());
-        self.ledger.set_category(BudgetCategory::KvCache, kv_total);
+        self.ledger.commit_reservation(kv_total);
         crate::detail!("{}", self.ledger.detail_summary());
         Ok(())
     }
