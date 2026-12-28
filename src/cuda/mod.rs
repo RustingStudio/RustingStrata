@@ -20,8 +20,8 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
-pub(crate) const KERNELS: [&str; 130] = [
-    "gemmi_q2_k_d2s6",
+pub(crate) const KERNELS: [&str; 131] = [
+    "gemmi_q2_k_d2s6", "quant_q8_ds4",
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "rope_table", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "quant_q8_d4", "gemm_splitk_sum", "x_to_f16",
@@ -939,8 +939,11 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
         .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
-        .chain(["gemv", "gemvn", "gemvr", "moe_gemv"].into_iter().flat_map(|prefix| {
-            [format!("{prefix}_q8_0_q8_1"), format!("{prefix}_q8_0_q8_1_p")]
+        .chain(QTYPES.iter().copied().filter(|&ty| ordinary_mmvq(ty)).flat_map(|ty| {
+            ["gemv", "gemvn", "gemvr", "moe_gemv"].into_iter().flat_map(move |prefix| {
+                let name = kname(prefix, ty);
+                [format!("{name}_q8_1"), format!("{name}_q8_1_p")]
+            })
         }))
         .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
@@ -1142,6 +1145,38 @@ macro_rules! launch {
 fn nr_block(n: usize) -> u32 { if n <= 128 { 128 } else { 256 } }
 
 pub(crate) fn kname(prefix: &str, ty: GgmlType) -> String { format!("{prefix}_{}", ty.name().to_lowercase()) }
+
+pub(crate) fn ordinary_mmvq(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0)
+}
+
+pub(crate) fn ordinary_mmvq_name(prefix: &str, ty: GgmlType, cols: usize) -> String {
+    kname(prefix, ty) + if cols % 256 == 0 { "_q8_1" } else { "_q8_1_p" }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MmqActivation { Generic, D4, Ds4 }
+
+impl MmqActivation {
+    pub(crate) fn for_projection(mellum: bool, ty: GgmlType, batched: bool) -> Self {
+        if !mellum { return Self::Generic; }
+        match ty {
+            GgmlType::Q8_0 => Self::D4, // Preserve the existing Q8_0 batch-of-requests quantizer.
+            GgmlType::Q5_0 if !batched => Self::D4,
+            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_1 if !batched => Self::Ds4,
+            _ => Self::Generic,
+        }
+    }
+
+    pub(crate) fn kernel(self) -> &'static str {
+        match self { Self::Generic => "quant_q8", Self::D4 => "quant_q8_d4", Self::Ds4 => "quant_q8_ds4" }
+    }
+
+    pub(crate) fn gemmi_act(self, act: i32, batched: bool) -> i32 {
+        // Kernel-private flag. SAME_X and BATCHED have already been stripped from act.
+        act | if self != Self::Generic && !batched { 4 } else { 0 }
+    }
+}
 
 /// Grouped prompt tiles and multi-row prompt GEMMs may use the Q2_K contract. A Q2_K weight row needs whole
 /// 256-value blocks, even though the D2S6 activation quantizer can pad a partial 128-value segment.
@@ -1375,15 +1410,10 @@ impl Gpu {
     /// (cols % 256 != 0) takes the `_p` kernel, keeping its tail out of the full-row one.
     fn projection_gemv(&self, prefix: &str, ty: GgmlType, cols: usize, xq: u64) -> anyhow::Result<(i32, String, u64)> {
         let (cols, kernel) = Self::gemv_cols(prefix, ty, cols)?;
-        if self.mellum_projections && ty == GgmlType::Q8_0 {
-            let kernel = kernel.replacen("q8_0", "q8_0_q8_1", 1);
-            return Ok((cols, kernel, 0));
+        if self.mellum_projections && ordinary_mmvq(ty) {
+            return Ok((cols, ordinary_mmvq_name(prefix, ty, cols as usize), 0));
         }
         Ok((cols, kernel, xq))
-    }
-
-    fn projection_q8_d4(&self, ty: GgmlType) -> bool {
-        self.mellum_projections && ty == GgmlType::Q8_0
     }
 
     fn gemv_cols(prefix: &str, ty: GgmlType, cols: usize) -> anyhow::Result<(i32, String)> {
@@ -1451,6 +1481,7 @@ impl Gpu {
         let odd = n0 < BESIDE && n0 % 2 == 1;
         let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed) };
         let int8 = self.int8_x(ty, cols);
+        let layout = MmqActivation::for_projection(self.mellum_projections, ty, batched);
         let mut q8 = self.q8.lock().unwrap();
         let mut gate = moe_gate.then(|| self.moe_gate_q8.lock().unwrap());
         let q8 = if let Some(gate) = gate.as_deref_mut() {
@@ -1462,7 +1493,7 @@ impl Gpu {
                 gate.as_mut().unwrap()
             } else { &mut *q8 }
         } else { &mut *q8 };
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.projection_q8_d4(ty) as u64]);
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, layout as u64]);
         let reuse = same && q8.1 == key;
         // Without SAME_X x may hold new rows: the f16 copy of an earlier gemmm_* must not serve a later SAME_X GEMM
         // (an int8 or tile-list GEMM converts nothing, so its x would match the old key).
@@ -1535,7 +1566,7 @@ impl Gpu {
         }
         // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
         if !same { q8.1 = None; }
-        let xq = self.q8_x(q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        let xq = self.q8_x(q8, ty, cols, n_x, x, x_stride, layout)?.expect("int8 GEMM without a quantized x");
         // A step of a batch of requests: at most 64 rows of x, no tile list.
         if self.i8_gemm && batched && tiles == 0 && xrow == 0 && nd <= 64 {
             let pb = nd.next_power_of_two().max(8);
@@ -1557,6 +1588,7 @@ impl Gpu {
                 wd, xq, nd as i32, pb as i32, ks as i32, slot + (GEMMD_SPLIT_ROWS / 128 * 4) as u64, slot, y, y_stride as i32, rows as i32, cols as i32, act, w_scale);
             return Ok(());
         }
+        let act = layout.gemmi_act(act, batched);
         pin();
         launch!(self, &kname(if sm { "gemmis" } else { "gemmi" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
             tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
@@ -1579,13 +1611,13 @@ impl Gpu {
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
-    fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 5]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+    fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 5]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize, layout: MmqActivation) -> anyhow::Result<Option<u64>> {
         let Some(need) = self.q8_need(ty, cols, n_x) else { return Ok(None) };
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.projection_q8_d4(ty) as u64]);
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, layout as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         self.q8_room(q8, need)?;
         let xq = self.ptr(&q8.0);
-        let kernel = if self.projection_q8_d4(ty) { "quant_q8_d4" } else { "quant_q8" };
+        let kernel = layout.kernel();
         launch!(self, kernel, cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
         Ok(Some(xq))
@@ -2010,7 +2042,7 @@ fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
 
 impl Backend for Gpu {
     fn set_mellum_projections(&mut self) { self.mellum_projections = true; }
-    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && ty == GgmlType::Q8_0 }
+    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && ordinary_mmvq(ty) }
 
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
@@ -2477,7 +2509,8 @@ impl Backend for Gpu {
 
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
         let mut q8 = self.q8.lock().unwrap();
-        self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
+        let layout = MmqActivation::for_projection(self.mellum_projections, w.ty, false);
+        self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride, layout)?;
         Ok(())
     }
 
@@ -4479,13 +4512,37 @@ mod tests {
         assert_eq!(super::q2k_prefill_grid(33, 2), (2, 2, 16));
     }
 
+    #[test]
+    fn mellum_ordinary_q_uses_independent_decode_and_mmq_contracts() {
+        use super::MmqActivation::{D4, Ds4, Generic};
+        use crate::quant::GgmlType::*;
+        let names = super::kernel_names_with(false, false);
+        for (ty, layout) in [(Q4_0, Ds4), (Q4_1, Ds4), (Q5_0, D4), (Q5_1, Ds4), (Q8_0, D4)] {
+            assert!(super::ordinary_mmvq(ty));
+            assert_eq!(super::MmqActivation::for_projection(true, ty, false), layout);
+            assert_eq!(super::MmqActivation::for_projection(false, ty, false), Generic);
+            assert_eq!(super::MmqActivation::for_projection(true, ty, true), if ty == Q8_0 { D4 } else { Generic });
+            assert_eq!(layout.gemmi_act(2, true), 2);
+            assert_eq!(layout.gemmi_act(2, false), 6);
+            for cols in [896, 2304] {
+                for prefix in ["gemv", "gemvn", "gemvr", "moe_gemv"] {
+                    assert!(names.contains(&super::ordinary_mmvq_name(prefix, ty, cols)));
+                }
+            }
+        }
+        for ty in [Q2K, Q4K, Q6K, IQ4NL] {
+            assert!(!super::ordinary_mmvq(ty));
+            assert_eq!(super::MmqActivation::for_projection(true, ty, false), Generic);
+        }
+    }
+
     /// CPU-only: Volta loads the Mellum Q2_K entry without the generic int8 GEMM family.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 655 + extra);
-        assert_eq!(sm70.len(), 578 + extra);
+        assert_eq!(sm80.len(), 688 + extra);
+        assert_eq!(sm70.len(), 611 + extra);
         assert!(sm70.contains(&"rope_table".to_string()));
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
@@ -4571,7 +4628,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 628 + extra);
+        assert_eq!(tu11x.len(), 661 + extra);
         assert!(tu11x.contains(&"rope_table".to_string()));
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
