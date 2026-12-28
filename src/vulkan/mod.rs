@@ -329,6 +329,8 @@ struct Inner {
     /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
     /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `BAR_AMD`).
+    explicit_handoff: bool,
+    host_mailbox: bool,
     amd_coherent: bool,
     /// An AMD GPU without it: the CPU expert mailbox cannot work (the GPU caches it), so a timeout names the fix.
     amd_plain: bool,
@@ -844,7 +846,10 @@ impl Vk {
         };
         if amd_coherent { exts.push(ash::amd::device_coherent_memory::NAME.as_ptr()) }
         let amd_plain = !amd_coherent && unsafe { instance.get_physical_device_properties(pd) }.vendor_id == 0x1002;
-        if amd_plain { crate::say!("warning: this AMD GPU has no VK_AMD_device_coherent_memory; experts on the CPU will make decode slow (the GPU \
+        let discrete = dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+        let explicit_handoff = !amd_coherent && (igpu || (discrete && tune_flag("STRATA_VK_EXPLICIT_HANDOFF", false)));
+        let host_mailbox = explicit_handoff && tune_flag("STRATA_VK_HOST_MAILBOX", false);
+        if amd_plain && !explicit_handoff { crate::say!("warning: this AMD GPU has no VK_AMD_device_coherent_memory; experts on the CPU will make decode slow (the GPU \
             does not see the CPU worker's answers in time)"); }
         let mut fcr = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default();
         let cond = has(ash::ext::conditional_rendering::NAME) && std::env::var_os("STRATA_VK_NO_COND").is_none() && {
@@ -953,7 +958,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -2316,12 +2321,14 @@ impl Backend for Vk {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
-    fn moe_explicit_handoff(&self) -> bool { self.0.igpu && !self.0.amd_coherent }
+    fn moe_explicit_handoff(&self) -> bool { self.0.explicit_handoff }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
 
-    /// Device memory mapped through the BAR (`BAR`, or `BAR_AMD`).
+    /// Explicit handoff waits for route completion before the CPU reads the mailbox.
+    /// Prefer cached host memory on request to avoid CPU readback across the BAR.
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
-        let (b, p) = self.buf(4 * words.max(1), if self.0.amd_coherent { BAR_AMD } else { BAR })?;
+        let flags = if self.0.amd_coherent { BAR_AMD } else if self.0.host_mailbox { HOST } else { BAR };
+        let (b, p) = self.buf(4 * words.max(1), flags)?;
         Ok((b, p.cast()))
     }
     fn preflight(&self, types: &[GgmlType], verbose: bool) -> anyhow::Result<()> { Vk::preflight(self, types, verbose) }

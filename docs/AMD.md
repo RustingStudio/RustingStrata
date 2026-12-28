@@ -23,7 +23,9 @@ wave64 path was tested on Radeon VII (Vega 20) with RADV Mesa 26.0.8. Expect pro
 vulkan: AMD Radeon RX 9070 XT (radv Mesa 26.2.5), device-coherent memory yes, cooperative matrix f16 yes int8 no, conditional rendering yes
 ```
 
-- `device-coherent memory` must be `yes` when not all experts fit in VRAM.
+- If `device-coherent memory` is `no` and some experts run on the CPU, try
+  `STRATA_VK_EXPLICIT_HANDOFF=1` on a discrete GPU. Compare decode speed and
+  worker stalls with and without `STRATA_VK_HOST_MAILBOX=1` on the same prompt.
 - `cooperative matrix` speeds up prefill. `int8 no` is normal on RDNA.
 - `conditional rendering`: with `no`, a slow CPU expert worker is an error.
 
@@ -54,6 +56,8 @@ Environment variables. If one of them makes a problem go away, say which one in 
 | Variable | What it does |
 |---|---|
 | `STRATA_VK_NO_COOP` | No cooperative matrices. |
+| `STRATA_VK_EXPLICIT_HANDOFF=1` | Opt into the integrated GPU's explicit MoE synchronization on discrete GPUs without AMD device-coherent memory. The CPU waits for the route submission before reading the mailbox. |
+| `STRATA_VK_HOST_MAILBOX=1` | With explicit handoff, prefer host memory for the mailbox instead of the device BAR. This can reduce CPU readback costs. Both overrides default to off. |
 | `STRATA_VK_ATTN_ADAPTIVE=1` | Adaptive slice sizing, opt-in. A small probe dispatch (1/8 of the fixed budget) measures the card's prefill-attention rate once per attention shape (head dim, heads, GQA ratio, QSA — a first call too small to time keeps the fixed default until a bigger call probes); every later slice is sized to `STRATA_VK_ATTN_TARGET_MS` of that rate — inside the driver's job timeout at any depth. Journal lines (`vk attn adaptive: probe ...`) give the measured rates. |
 | `STRATA_VK_ATTN_TARGET_MS=T` | Slice target for adaptive sizing: milliseconds of the measured rate per dispatch, default 1000. Zero or unparseable stays at the default. Raising it packs more work per submit; keep it at or below about half the driver's job timeout (2 s on recent kernels) so throttling and a stale probe still fit. |
 | `STRATA_VK_ATTN_BUDGET=N` | Query-key pairs of prefill attention per submit. Always wins over the adaptive sizing above, and setting it skips the measurement and its journal line. `0` turns slicing off. Without adaptive sizing the defaults are 268435456 with cooperative matrices and 33554432 without; Inkling 2 always uses 33554432. |
