@@ -233,6 +233,9 @@ fn tune_flag(name: &str, auto: bool) -> bool {
     match std::env::var(name).ok().as_deref() { Some("0") => false, Some(_) => true, None => auto }
 }
 
+/// STRATA_VK_HOSTTIME: (last fence done, seconds waiting for fences, seconds of host work between them, count) of the flushes that wait > 5 ms.
+static HOSTTIME: std::sync::Mutex<(Option<std::time::Instant>, f64, f64, usize)> = std::sync::Mutex::new((None, 0.0, 0.0, 0));
+
 /// How long a waiting submit polls its fence before it sleeps in the driver.
 const SPIN: std::time::Duration = std::time::Duration::from_micros(300);
 /// How long the host waits for a submission before it tells MoE combines still waiting for the CPU worker to give up
@@ -591,6 +594,10 @@ impl Drop for Range {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if std::env::var_os("STRATA_VK_HOSTTIME").is_some() {
+            let h = HOSTTIME.lock().unwrap();
+            if h.3 > 1 { eprintln!("hosttime: {} long flushes, waiting for the GPU {:.2} ms each, host work between flushes {:.2} ms each", h.3, 1e3 * h.1 / h.3 as f64, 1e3 * h.2 / (h.3 - 1) as f64); }
+        }
         let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, tot)) = &st.prof {
             let scale = self.ts_period as f64;
@@ -1223,6 +1230,7 @@ impl Inner {
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
         let fence = if wait { st.fence } else { vk::Fence::null() };
+        let t_sub = std::time::Instant::now();
         submit_signal(&mut st.cval, |signal| {
             let (wv, sv, ws, ss, wst) = ([st.twait], [signal], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
             let n = (st.twait > 0) as usize;
@@ -1251,6 +1259,16 @@ impl Inner {
                 }
             }
             if !e.is_null() { unsafe { e.add(2).write_volatile(0) } }
+            if std::env::var_os("STRATA_VK_HOSTTIME").is_some() {
+                let now = std::time::Instant::now();
+                let waited = now.duration_since(t_sub).as_secs_f64();
+                let mut h = HOSTTIME.lock().unwrap();
+                if waited > 0.005 {
+                    if let Some(prev) = h.0 { h.2 += t_sub.duration_since(prev).as_secs_f64(); }
+                    h.1 += waited; h.3 += 1;
+                }
+                h.0 = Some(now);
+            }
             unsafe {
                 self.dev.reset_fences(&[st.fence])?;
                 self.dev.reset_command_pool(st.pool, vk::CommandPoolResetFlags::empty())?;
@@ -1267,6 +1285,22 @@ impl Inner {
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
                 let mut t = vec![0u64; 2 * names.len()];
                 unsafe { self.dev.get_query_pool_results(*qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }?;
+                // STRATA_VK_TRACE=file: every dispatch of this flush in order (flush, index, label, microseconds, gap before it).
+                if let Some(path) = std::env::var_os("STRATA_VK_TRACE") {
+                    use std::io::Write;
+                    static FLUSH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    let f = FLUSH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut o) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                        let us = |ticks: u64| ticks as f64 * self.ts_period as f64 / 1000.0;
+                        // One line per flush: host wall clock (microseconds) when the results were read, and the GPU span of the flush.
+                        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+                        let _ = writeln!(o, "#flush\t{f}\t{wall}\t{:.2}\t{}", us(flush_span(&t, names.len())), names.len());
+                        for (i, n) in names.iter().enumerate() {
+                            let gap = if i > 0 { t[2 * i].saturating_sub(t[2 * i - 1]) } else { 0 };
+                            let _ = writeln!(o, "{f}\t{i}\t{n}\t{:.2}\t{:.2}", us(t[2 * i + 1].saturating_sub(t[2 * i])), us(gap));
+                        }
+                    }
+                }
                 for (i, n) in names.drain(..).enumerate() {
                     let e = tot.entry(n).or_default();
                     e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
@@ -1494,6 +1528,14 @@ impl Vk {
                     format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
                 "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
+                "gemm_f_mm" => {
+                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
+                    format!("gemm_f_mm{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
+                }
+                "gemmi_mm" => {
+                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
+                    format!("gemmi_mm{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
+                }
                 _ => label.to_string(),
             };
             // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
@@ -1759,6 +1801,12 @@ fn vk_qsa_gather_min(value: Option<&str>, has: bool) -> Option<usize> {
 
 /// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
 fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
+
+/// GPU span of a flush in timestamp ticks: from the first dispatch's start to the last one's end. 0 for a flush with no dispatches.
+fn flush_span(t: &[u64], n: usize) -> u64 {
+    if n == 0 || t.len() < 2 * n { return 0 }
+    t[2 * n - 1].saturating_sub(t[0])
+}
 
 /// GEMV column count: a multiple of 32 and of the type's block (a partial last super-block is read by the lanes
 /// inside it). llama numerics take one x scale per 256 values, so they need whole super-blocks.
@@ -3763,4 +3811,16 @@ fn vulkan_copy_beside_and_independent_round_trip() {
     let got_l2 = read_f32(&vk, &acc_l, n_large);
     for i in 0..n_small { assert_eq!(got_s2[i], 2.0 * (4.0 + small_src[i]) + small2[i], "copy_independent small[{i}]"); }
     for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    #[test]
+    fn flush_span_of_no_dispatch_is_zero() {
+        assert_eq!(flush_span(&[], 0), 0);
+        assert_eq!(flush_span(&[5, 9], 0), 0);
+        assert_eq!(flush_span(&[3, 4, 7, 12], 2), 9);
+        assert_eq!(flush_span(&[3, 4], 2), 0);
+    }
 }
