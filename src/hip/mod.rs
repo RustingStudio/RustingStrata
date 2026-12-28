@@ -818,6 +818,13 @@ impl Gpu {
         self.mellum_projections && ty == GgmlType::Q8_0
     }
 
+    fn q2k_prefill(&self, ty: GgmlType, cols: usize, grouped: bool, n_x: usize, act: i32) -> bool {
+        crate::cuda::q2k_prefill_shape(self.mellum_projections, ty, cols, grouped, n_x, act)
+            // Mellum's grouped projections have 64 experts; the reference keeps them on MMQ.
+            && (grouped || !self.arch.starts_with("gfx11") || n_x <= 128)
+            && crate::cuda::Gpu::mmq(ty)
+    }
+
     fn gemv_cols(prefix: &str, ty: GgmlType, cols: usize) -> anyhow::Result<(i32, String)> {
         let b = ty.block_elems().max(32);
         if cols % b != 0 { bail!("{} tensor with {cols} columns: GEMV needs a multiple of {b}", ty.name()); }
@@ -974,6 +981,17 @@ impl Gpu {
                 x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32, rp_wd: u64) -> anyhow::Result<()> {
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         if n_tiles == 0 { return Ok(()) }
+        let q2k_prompt = crate::cuda::q2k_prefill_shape(self.mellum_projections, ty, cols, tiles != 0, n_x, act);
+        if self.q2k_prefill(ty, cols, tiles != 0, n_x, act) {
+            if act & SAME_X == 0 {
+                let cache = if act & MOE_GATE_X != 0 { &self.q8_gate } else { &self.q8 };
+                cache.lock().unwrap().1 = None;
+            }
+            let launch = LaunchConfig { grid_dim: crate::cuda::q2k_prefill_grid(rows, n_tiles), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            launch!(self, "gemmi_q2_k_d2s6", launch, tiles, wd, nd as i32,
+                x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, cols as i32, act & 3, w_scale);
+            return Ok(());
+        }
         // Only the activation reaches the kernel: SAME_X and BATCHED (the same kernels here) are flags for the host.
         let (same, moe_gate, act) = (act & SAME_X != 0, act & MOE_GATE_X != 0, act & 3);
         let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
@@ -985,11 +1003,11 @@ impl Gpu {
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.projection_q8_d4(ty) as u64]);
         let reuse = same && q8.1 == key;
         let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
-        let int8 = self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
+        let int8 = self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing()) && !q2k_prompt;
         if self.fp8_gemm && ty == GgmlType::MXFP8 && tiles == 0 {
             // The rows share the int8 path's scratch under a key of their own (the top bit), so either path's call drops
             // the other's rows.
-            let key = Some([x, x_stride as u64, n_x as u64, cols as u64 | 1 << 63]);
+            let key = Some([x, x_stride as u64, n_x as u64, cols as u64 | 1 << 63, 0]);
             let (reuse, need) = (same && q8.1 == key, n_x * (cols + 4));
             if reuse || q8.0.len() >= need || !self.capturing() {
                 if !reuse {
@@ -1486,6 +1504,7 @@ impl Backend for Gpu {
         let dot2 = |g: &Gpu| g.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
         let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else { return dot2(self) };
         if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none() || self.int8_gemm(ty)
+            || self.q2k_prefill(ty, cols, true, n_x, full_act)
             || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
             || x_stride % 4 != 0 || y_stride % 4 != 0 || x_stride < cols || y_stride < rows {
             return dot2(self);
@@ -1801,8 +1820,10 @@ impl Backend for Gpu {
         let (rows, cols) = (w.rows, w.cols);
         let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
         let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
+        let q2k = crate::cuda::q2k_prefill_shape(self.mellum_projections, w.ty, cols, false, n, act);
         let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
-            && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !(self.int8_gemm(w.ty) && cols % 128 == 0)
+            && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && (!(self.int8_gemm(w.ty) && cols % 128 == 0) || q2k)
+            && !self.q2k_prefill(w.ty, cols, false, n, act)
             && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0
             && x_stride >= cols && y_stride >= rows;
         if take {

@@ -2234,6 +2234,133 @@ extern "C" __global__ void gemm_splitk_sum(const float* part, int ks, int nd, in
 // Same tiles, grid and block as gemm_q; K steps of 64 with X double-buffered by cp.async.
 #define Q8_ROW(cols) ((cols) + (cols) / 8 + (cols) / 4)
 
+// D2S6 holds 128 codes, two binary16 scales and six binary16 scaled sums.
+// The last two 16-value sums are recovered from the codes at dot time.
+struct Q2MmqX { u16 ds[8]; int qs[32]; };
+static_assert(sizeof(Q2MmqX) == 144, "D2S6 block");
+
+__device__ __forceinline__ float q2k_mmq_inverse(float amax) { return amax > 0.0f ? 127.0f / amax : 0.0f; }
+__device__ __forceinline__ int q2k_mmq_code(float value, float inv) { return (int)roundf(value * inv); }
+
+// One full warp owns a 128-value segment. A final activation segment can be zero-padded independently of the
+// weight format, whose rows must contain whole 256-value GGUF blocks.
+__device__ __forceinline__ void q2k_mmq_quant(const float* x, int remaining, int lane, Q2MmqX& out) {
+    const int start = 4 * lane;
+    float v[4], amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = start + i < remaining ? x[start + i] : 0.0f;
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    #pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    const float inv = q2k_mmq_inverse(amax), d = inv > 0.0f ? 1.0f / inv : 0.0f;
+    const int q0 = q2k_mmq_code(v[0], inv), q1 = q2k_mmq_code(v[1], inv);
+    const int q2 = q2k_mmq_code(v[2], inv), q3 = q2k_mmq_code(v[3], inv);
+    int sum = q0 + q1 + q2 + q3;
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    out.qs[lane] = pack4(q0, q1, q2, q3);
+    if ((lane & 15) == 0) out.ds[lane / 16] = f2h(d);
+    if (lane < 24 && (lane & 3) == 0) out.ds[2 + lane / 4] = f2h(d * (float)sum);
+}
+
+// Apply the pinned per-128-value fold. The integer dots are exact, so one DP4A implementation can feed
+// the Pascal/Volta, NVIDIA MMA and AMD WMMA accumulation orders.
+template <int Order>
+__device__ __forceinline__ float q2k_mmq_fold(float acc, const int* dot, const int* sums, const float2* dm, const u16* ds) {
+    if constexpr (Order == 0) {
+        #pragma unroll
+        for (int group = 0; group < 8; group += 4) {
+            float scaled = 0.0f, correction = 0.0f;
+            #pragma unroll
+            for (int j = group; j < group + 4; j += 2) {
+                scaled += dm[j].x * dot[j];
+                scaled += dm[j + 1].x * dot[j + 1];
+                if (j < 6) {
+                    correction -= dm[j].y * h2f(ds[2 + j]);
+                    correction -= dm[j + 1].y * h2f(ds[3 + j]);
+                } else {
+                    scaled -= dm[j].y * sums[j - 6];
+                    scaled -= dm[j + 1].y * sums[j - 5];
+                }
+            }
+            acc += correction + h2f(ds[group / 4]) * scaled;
+        }
+    } else if constexpr (Order == 1) {
+        #pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            float value = dot[j] * dm[j].x + dot[j + 1] * dm[j + 1].x;
+            if (j == 6) value -= sums[0] * dm[6].y + sums[1] * dm[7].y;
+            acc += value * h2f(ds[j / 4]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 6; ++j) acc -= dm[j].y * h2f(ds[2 + j]);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float value = dot[j] * dm[j].x;
+            if (j >= 6) value -= sums[j - 6] * dm[j].y;
+            acc += value * h2f(ds[j / 4]);
+            if (j < 6) acc -= dm[j].y * h2f(ds[2 + j]);
+        }
+    }
+    return acc;
+}
+
+extern "C" __global__ void gemmi_q2_k_d2s6(const GemmTile* tiles, const u8* wd, int nd, const float* x,
+        int x_stride, const int* xrow, float* y, int y_stride, int rows, int cols, int act, float sc) {
+    constexpr int Tokens = 8, Positions = 128;
+    __shared__ Q2MmqX activation[Tokens];
+    const GemmTile tl = tiles ? tiles[blockIdx.y] :
+        GemmTile{wd, (int)blockIdx.y * Positions, min(Positions, nd - (int)blockIdx.y * Positions)};
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, local = blockIdx.z * Tokens + warp;
+    if (local >= tl.cnt) return;
+    const int pos = tl.m0 + local, row = blockIdx.x * 32 + lane;
+    const float* input = x + (size_t)(xrow ? xrow[pos] : pos) * x_stride;
+    const u8* weights = tl.w + (size_t)(row < rows ? row : 0) * ROWB(cols, 84);
+    Q2MmqX& ax = activation[warp];
+    float acc = 0.0f;
+    for (int base = 0; base < cols; base += 128) {
+        q2k_mmq_quant(input + base, cols - base, lane, ax);
+        __syncwarp();
+        if (row < rows) {
+            const u8* block = weights + (base / 256) * 84;
+            int dots[8], sums[2];
+            float2 dm[8];
+            #pragma unroll
+            for (int group = 0; group < 8; ++group) {
+                int lo, hi, lo2, hi2;
+                float d, m;
+                const int sub = ((base & 128) / 8) + 2 * group;
+                QI<10>::get(block, sub + 1, lo2, hi2, d, m);
+                QI<10>::get(block, sub, lo, hi, d, m);
+                dm[group] = make_float2(h2f(f2h(d)), h2f(f2h(m)));
+                const int* q = ax.qs + 4 * group;
+                dots[group] = __dp4a(hi2, q[3], __dp4a(lo2, q[2], __dp4a(hi, q[1], __dp4a(lo, q[0], 0))));
+                if (group >= 6) {
+                    constexpr int ones = 0x01010101;
+                    sums[group - 6] = __dp4a(ones, q[3], __dp4a(ones, q[2], __dp4a(ones, q[1], __dp4a(ones, q[0], 0))));
+                }
+            }
+#if STRATA_HIP && STRATA_WMMA
+            acc = q2k_mmq_fold<2>(acc, dots, sums, dm, ax.ds);
+#elif !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+            acc = q2k_mmq_fold<1>(acc, dots, sums, dm, ax.ds);
+#else
+            acc = q2k_mmq_fold<0>(acc, dots, sums, dm, ax.ds);
+#endif
+        }
+        __syncwarp();
+    }
+    if (row < rows) {
+        float& val = y[(size_t)pos * y_stride + row];
+        const float v = acc * sc;
+        val = act == 0 ? v : act == 1 ? silu(val) * v : val + v;
+    }
+}
+
 // The q8 row `o` (Q8_ROW(cols) bytes) of the 16 values v[0..16) at columns i.. : int8, the scale of its 32 (or, under
 // LLAMA_Q8, 16) and the sum of its dequantized values. The two threads holding neighbouring 16-blocks (i / 16 even and
 // odd) both call it, in one warp. quant_q8 and the kernels that quantize what they produce share it, so the rows are the same bits.

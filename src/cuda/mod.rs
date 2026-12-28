@@ -20,7 +20,8 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
-pub(crate) const KERNELS: [&str; 129] = [
+pub(crate) const KERNELS: [&str; 130] = [
+    "gemmi_q2_k_d2s6",
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "rope_table", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "quant_q8_d4", "gemm_splitk_sum", "x_to_f16",
@@ -928,10 +929,8 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
     format!("cuda shared memory: opt-in {optin} B per block, {family}: {stat} B static, dynamic max {dynamic}, carveout {carveout}")
 }
 
-/// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
-/// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in. Pure so a CPU test can pin
-/// both lists (394 / 325 names). `dp4a` adds the `gemmi_*`/`gemmis_*` names without `gemmd_*` (the TU11x and HIP
-/// backends, which run the int8 GEMM on the integer dot rather than tensor cores).
+/// The kernel names to load from the cubin. The generic int8 GEMMs depend on sm_80 or DP4A availability.
+/// Mellum's specialized Q2_K prefill entry is compiled for every supported CUDA and HIP architecture.
 pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
     let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
     let int8_d = move |&&t: &&GgmlType| sm80 && !t.float_x();
@@ -1143,6 +1142,16 @@ macro_rules! launch {
 fn nr_block(n: usize) -> u32 { if n <= 128 { 128 } else { 256 } }
 
 pub(crate) fn kname(prefix: &str, ty: GgmlType) -> String { format!("{prefix}_{}", ty.name().to_lowercase()) }
+
+/// Grouped prompt tiles and multi-row prompt GEMMs may use the Q2_K contract. A Q2_K weight row needs whole
+/// 256-value blocks, even though the D2S6 activation quantizer can pad a partial 128-value segment.
+pub(crate) fn q2k_prefill_shape(mellum: bool, ty: GgmlType, cols: usize, grouped: bool, n_x: usize, act: i32) -> bool {
+    mellum && ty == GgmlType::Q2K && cols.is_multiple_of(256) && act & BATCHED == 0 && (grouped || n_x > 1)
+}
+
+pub(crate) fn q2k_prefill_grid(rows: usize, tiles: usize) -> (u32, u32, u32) {
+    (rows.div_ceil(32) as u32, tiles as u32, (GEMM_BM / 8) as u32)
+}
 
 /// The UUID of every CUDA device in CUDA's order, the order `Gpu::new` counts in: `None` for a device the driver
 /// gives none for, empty when CUDA does not load. No context is created. NVIDIA's Vulkan driver reports the same 16
@@ -1408,6 +1417,24 @@ impl Gpu {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         if n_tiles == 0 { return Ok(()); }
+        if q2k_prefill_shape(self.mellum_projections, ty, cols, tiles != 0, n_x, act)
+            // The pinned Volta dense MMQ gate stops at 64 tokens. Grouped experts keep MMQ.
+            && (self.pascal || self.turing || self.int8_mma || tiles != 0 || n_x < 64)
+            && Self::mmq(ty) && std::env::var_os("STRATA_NO_DP4A").is_none() {
+            // A following non-Q2_K projection may use SAME_X with this input address.
+            if act & SAME_X == 0 {
+                if act & MOE_GATE_X != 0 {
+                    if let Some(cache) = self.moe_gate_q8.lock().unwrap().as_mut() { cache.1 = None; }
+                } else {
+                    self.q8.lock().unwrap().1 = None;
+                }
+                *self.xk.lock().unwrap() = None;
+            }
+            let launch = LaunchConfig { grid_dim: q2k_prefill_grid(rows, n_tiles), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            launch!(self, "gemmi_q2_k_d2s6", launch, tiles, wd, nd as i32,
+                x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, cols as i32, act & 3, w_scale);
+            return Ok(());
+        }
         let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
         // A dense GEMM of few blocks (hc_*_inject: 4 rows, 8 blocks) runs as gemms_*/gemmis_*, 32 positions a block
         // instead of 128: four times the blocks, the same sums.
@@ -4435,20 +4462,36 @@ mod tests {
         assert!(super::int8_gemm_arch((9, 0)));
     }
 
-    /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out.
+    #[test]
+    fn mellum_q2k_prefill_dispatch_is_scoped_to_prompt_gemm() {
+        use crate::quant::GgmlType::{IQ2XS, Q2K, Q4_0, Q8_0};
+        let take = super::q2k_prefill_shape;
+        assert!(take(true, Q2K, 2304, true, 1, super::MOE_GATE_X));
+        assert!(take(true, Q2K, 2304, false, 9, super::SAME_X));
+        assert!(!take(true, Q2K, 896, true, 9, 0));
+        assert!(!take(true, Q2K, 2304, false, 1, 0));
+        assert!(!take(true, Q2K, 2304, false, 9, super::BATCHED));
+        assert!(!take(false, Q2K, 2304, true, 9, 0));
+        for ty in [Q4_0, Q8_0, IQ2XS] {
+            assert!(!take(true, ty, 2304, true, 9, 0));
+        }
+        assert!(super::kernel_names_with(false, false).iter().any(|n| n == "gemmi_q2_k_d2s6"));
+        assert_eq!(super::q2k_prefill_grid(33, 2), (2, 2, 16));
+    }
+
+    /// CPU-only: Volta loads the Mellum Q2_K entry without the generic int8 GEMM family.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 654 + extra);
-        assert_eq!(sm70.len(), 577 + extra);
+        assert_eq!(sm80.len(), 655 + extra);
+        assert_eq!(sm70.len(), 578 + extra);
         assert!(sm70.contains(&"rope_table".to_string()));
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
-        assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
-            "sm_70 must not load the int8 prefill GEMM: {:?}",
+        assert!(sm70.iter().all(|n| n == "gemmi_q2_k_d2s6" || (!n.starts_with("gemmi") && !n.starts_with("gemmd"))),
+            "sm_70 must skip the generic int8 prefill GEMMs: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
         assert!(sm80.contains(&"gemmi_q4_k".to_string()));
         assert!(sm80.contains(&"gemmis_q2_k".to_string()));
@@ -4528,7 +4571,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 627 + extra);
+        assert_eq!(tu11x.len(), 628 + extra);
         assert!(tu11x.contains(&"rope_table".to_string()));
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
