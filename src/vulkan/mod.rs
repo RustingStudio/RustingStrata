@@ -1939,7 +1939,8 @@ impl Vk {
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 5]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         if !self.mmq_ty(ty) || !cols.is_multiple_of(128) { return Ok(None); }
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.gemv_needs_float_input(ty) as u64]);
+        let mode = vk_q8_mode(self.6, ty);
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, mode as u64]);
         if q8.1 == key { return Ok(Some(q8.0.addr())); }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
@@ -1950,7 +1951,7 @@ impl Vk {
             q8.0 = self.alloc(need)?;
         }  // dropping the old buffer waits for work that uses it
         let xq = q8.0.addr();
-        self.run("quant_q8", &[self.0.llama, self.gemv_needs_float_input(ty) as u32], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
+        self.run("quant_q8", &[self.0.llama, (mode != 0) as u32, (mode == 2) as u32], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
         q8.1 = key;
         Ok(Some(xq))
     }
@@ -1983,7 +1984,7 @@ impl Vk {
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, self.gemv_needs_float_input(ty) as u64]);  // as on CUDA
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, vk_q8_mode(self.6, ty) as u64]);  // as on CUDA
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
@@ -2213,6 +2214,15 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 
 pub(crate) fn mellum_q8_1_input(mellum: bool, ty: GgmlType) -> bool {
     mellum && (ty == GgmlType::Q8_0 || crate::cuda::kquant_mmvq(ty))
+}
+
+/// Vulkan `quant_q8` activation mode and cache-key discriminator:
+/// - `0`: Generic (`Q8_1 = false`, `Q8_1_SUM32 = false`)
+/// - `1`: Q8_1 with per-16 sums (`Q8_1 = true`, `Q8_1_SUM32 = false`: `Q8_0`, `Q2_K`, `Q3_K`, `Q6_K`)
+/// - `2`: Q8_1 with binary16 `sum32 * d` (`Q8_1 = true`, `Q8_1_SUM32 = true`: `Q4_K`, `Q5_K`)
+pub(crate) fn vk_q8_mode(mellum: bool, ty: GgmlType) -> u32 {
+    if !mellum_q8_1_input(mellum, ty) { return 0; }
+    if matches!(ty, GgmlType::Q4K | GgmlType::Q5K) { 2 } else { 1 }
 }
 
 #[allow(unused_variables)]
@@ -7190,6 +7200,16 @@ fn mellum_vulkan_kquant_q8_1_dispatch() {
     for ty in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4NL] {
         assert!(!mellum_q8_1_input(true, ty));
         assert!(!mellum_q8_1_input(false, ty));
+        assert_eq!(vk_q8_mode(true, ty), 0);
+    }
+    // Q2_K keeps per-16 sums (mode 1), Q4_K/Q5_K use f16(sum32 * d) (mode 2).
+    for ty in [Q8_0, Q2K, Q3K, Q6K] {
+        assert_eq!(vk_q8_mode(true, ty), 1);
+        assert_eq!(vk_q8_mode(false, ty), 0);
+    }
+    for ty in [Q4K, Q5K] {
+        assert_eq!(vk_q8_mode(true, ty), 2);
+        assert_eq!(vk_q8_mode(false, ty), 0);
     }
 }
 
