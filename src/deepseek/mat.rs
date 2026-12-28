@@ -227,6 +227,9 @@ pub(crate) mod dev {
         /// by `restore`. While some are lent, a miss takes no free room.
         lent: Vec<(u32, usize, GpuTensor, u64, f32)>,
         lending: bool,
+        /// Bytes evicted for a prompt's chunk buffers whose budget returns at the prompt's end (`finish_nemo_chunk`):
+        /// until then the cache has no headroom, so the prompt's misses stream instead of being re-admitted into it.
+        chunk_lent: usize,
         /// The first GPU's free bytes and heap usage when it was opened (`room_left`).
         free0: usize,
         used0: usize,
@@ -2525,15 +2528,19 @@ pub(crate) mod dev {
         pub fn reserve_take(&mut self, bytes: usize) {
             if let [p] = &mut self.parts[..] { p.budget = p.budget.saturating_sub(bytes).max(p.bytes); }
         }
+        /// The bytes a prompt chunk's buffers add on top of what is held for them already: `rows` new, and each scratch
+        /// (`prepare_nemo_chunk` of `floats` f32 and `scr` bytes) only beyond its held size — held buffers are freed
+        /// before their larger ones come, so only the rest has to be free.
+        pub fn chunk_room_need(&self, rows: usize, floats: usize, scr: usize) -> usize {
+            let Some(p) = self.parts.first() else { return usize::MAX };
+            let held_nemo = self.nemo_scratch.lock().unwrap().as_ref().map_or(0, |b| b.len());
+            rows + (4 * floats).saturating_sub(held_nemo) + scr.saturating_sub(p.scr.lock().unwrap().len())
+        }
         /// Whether the card has room for a prompt chunk's buffers: `rows` bytes, and its scratch (`prepare_nemo_chunk`
         /// of `floats` f32 and `scr` bytes) beyond what of it is there.
         pub fn chunk_fits(&self, rows: usize, floats: usize, scr: usize) -> bool {
-            let Some(p) = self.parts.first() else { return false };
-            let grows = |need: usize, held: usize| if held < need { (need, held) } else { (0, 0) };
-            let (a, a0) = grows(4 * floats, self.nemo_scratch.lock().unwrap().as_ref().map_or(0, |b| b.len()));
-            let (b, b0) = grows(scr, p.scr.lock().unwrap().len());
-            // Held buffers are freed before their larger ones come: only the rest has to be free.
-            let need = (rows + a + b).saturating_sub(a0 + b0);
+            if self.parts.is_empty() { return false; }
+            let need = self.chunk_room_need(rows, floats, scr);
             need <= self.room_for(need)
         }
         /// The bytes of the part's scratch a NemoChonk prompt chunk of `nt` tokens takes: the more of what the indexer
@@ -2562,12 +2569,18 @@ pub(crate) mod dev {
             sections(p, &[scr])?;
             Some(att)
         }
-        /// Free a prompt's scratch (`prepare_nemo_chunk`) before the expert cache takes its room back.
-        pub fn finish_nemo_chunk(&self) {
-            let Some(p) = self.parts.first() else { return };
+        /// Free a prompt's scratch (`prepare_nemo_chunk`) and return the budget its eviction took (`evict_for_chunk`),
+        /// before the expert cache takes its room back.
+        pub fn finish_nemo_chunk(&mut self) {
+            let Some(p) = self.parts.first_mut() else { return };
             let _ = p.be.sync();
             *self.nemo_scratch.lock().unwrap() = None;
             *p.scr.lock().unwrap() = Buf::new(0, 0, ());
+            if self.chunk_lent > 0 {
+                let back = std::mem::take(&mut self.chunk_lent);
+                p.budget += back;
+                crate::detail!("nemochonk: {} MiB of the cache's room returned after the prompt", back >> 20);
+            }
         }
         /// Drop the lent slots without copying them back (their model goes away).
         pub fn forget_lent(&mut self) {

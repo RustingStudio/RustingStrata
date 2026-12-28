@@ -51,6 +51,27 @@ impl Dev {
         self.parts[0].budget = budget;
         freed
     }
+    /// Free the least recently used experts of GPU 0 until the card has room for a prompt chunk's `need` bytes.
+    /// The budget falls with the eviction and returns at the prompt's end (`finish_nemo_chunk`), so the prompt
+    /// itself finds no headroom: its misses stream through the slots as a baseline prompt's do, and the cache
+    /// takes the room back once the buffers are gone (the lazy admission). Idempotent: it evicts only while
+    /// `room_for(need)` is short. Returns the bytes freed.
+    pub fn evict_for_chunk(&mut self, need: usize) -> usize {
+        if self.parts.len() != 1 || self.lending { return 0; }
+        let mut freed = 0;
+        for all in [false, true] {
+            let room = self.room_for(need);
+            if room >= need { break; }
+            let want = if all { usize::MAX } else { need - room };
+            freed += self.release(0, want);
+            let _ = self.parts[0].be.sync_freed();
+        }
+        self.chunk_lent += freed;
+        if freed > 0 {
+            crate::detail!("nemochonk: {} MiB of experts left the cache for a prompt chunk's buffers", freed >> 20);
+        }
+        freed
+    }
     /// Memory for `rows` and `scr` bytes of the part's scratch, before a prompt chunk or a decode step uses them,
     /// after Basalt's `ensure_positions`: each has an address range as long as the context of `ctx` tokens, and what
     /// is missing before its last row is bound in one piece, rounded up to the driver's granule

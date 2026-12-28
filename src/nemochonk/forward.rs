@@ -129,6 +129,10 @@ pub struct NemoModel<'a> {
     lend: std::sync::Mutex<Option<Lend>>,
     /// Every routed expert lies in host memory the card copies from (`expert_homes`): a prompt may borrow the cache.
     homed: bool,
+    /// On HIP with `--arena`: the expert cache and a prompt's chunk buffers share one area — at the prompt's start the
+    /// cache's least recently used experts leave it for the buffers (`Dev::evict_for_chunk`), after it the area
+    /// returns to the cache through the lazy admission. No loan plan and no homes: the eviction is all there is.
+    shared: bool,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -633,6 +637,9 @@ impl<'a> NemoModel<'a> {
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
         let moe: Vec<_> = layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((up_exps, down_exps)), _ => None }).collect();
         let homed = fast() && !moe.is_empty() && homes.len() == 2 * moe.len();
+        // HIP has no host-mapped memory for `expert_homes` (only Vulkan implements `alloc_host_mapped`), so `--arena`
+        // there shares the cache's room with the prompt's buffers by eviction instead of by a loan.
+        let shared = g.moe.arena && card_prompt() && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "hip");
         if homed && card_prompt() { note_no_transfer_queue(); }
         crate::deepseek::mat::dev::tier_plan(match moe.first() {
             Some((u, d)) if card_prompt() => {
@@ -642,13 +649,16 @@ impl<'a> NemoModel<'a> {
             _ => 0,
         }, homed);
         // The reserve was sized for a loan (`--arena`) there is not: the chunk's buffers need room of their own.
+        // `shared` takes of the cache instead — its reserve holds the fixed part alone, so nothing is owed.
         let owed = asked.reserved(false, cfg.n_ctx).saturating_sub(asked.reserved(g.moe.arena, cfg.n_ctx));
-        if card_prompt() && !homed && owed > 0 && let Some(d) = crate::deepseek::mat::dev::get() {
+        if card_prompt() && !homed && !shared && owed > 0 && let Some(d) = crate::deepseek::mat::dev::get() {
             d.lock().unwrap().reserve_take(owed * crate::deepseek::mat::CHUNK_TOKEN);
         }
         if let Chunk::Dynamic(max) = asked {
             if !card_prompt() {
                 crate::say!("prefill chunk: dynamic needs STRATA_NEMO_FAST=1 on Vulkan or HIP, this load runs a {MIN_CHUNK} token chunk");
+            } else if shared {
+                crate::say!("prefill chunk: dynamic, up to {max} tokens; a prompt borrows its room from the expert cache, which takes it back after");
             } else if homed {
                 crate::say!("prefill chunk: dynamic, up to {max} tokens for a prompt (STRATA_CHUNK_MAX bounds it)");
             } else {
@@ -694,6 +704,7 @@ impl<'a> NemoModel<'a> {
             lend: Default::default(),
             _repacked: packs.boxes,
             homed,
+            shared,
             _homes: homes,
         })
     }
@@ -2612,6 +2623,22 @@ impl<'a> NemoModel<'a> {
             mats.push((0..ne).map(|e| (up_exps.expert_host(e, ne), down_exps.expert_host(e, ne))).collect());
         }
         if mats.is_empty() { return None; }
+        // Where the cache shares its room with the prompt (`--arena` on HIP): the chunk's buffers take of the experts'
+        // least recently used, and the area returns to the cache once they are freed. There is no loan plan and no
+        // staging to issue: the eviction is all there is, and `lend_end` needs none.
+        if self.shared {
+            // A re-plan at a chunk boundary counts only what the chunk adds beyond the scratch an earlier one holds:
+            // nothing, once the buffers are there. The rows are not counted — their room is reserved up front
+            // (`reserve_vulkan_for`'s context term), and `rows_ensure` makes room for them beside this.
+            let floats = nt * crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER).max(att_widths(cfg).iter().sum());
+            let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else {
+                super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt)
+            };
+            let scr = self.chunk_scratch(&d, nt, self.prompt_end);
+            let need = d.chunk_room_need(rows, floats, scr);
+            d.evict_for_chunk(need);
+            return None;
+        }
         // The staging's places serve every layer in turn, so they are as large as the largest layer's experts: a file can
         // mix types from layer to layer.
         let size = |f: fn(&(Mat, Mat)) -> usize| mats.iter().map(|l| f(&l[0]).next_multiple_of(256)).max().unwrap_or(0);
@@ -2747,7 +2774,7 @@ impl<'a> NemoModel<'a> {
         let l = self.lend.lock().unwrap().take();
         if self.cdev.is_some() || l.is_some() {
             let Some(dv) = crate::deepseek::mat::dev::get() else { return };
-            let d = dv.lock().unwrap();
+            let mut d = dv.lock().unwrap();
             let _ = d.parts[0].be.sync();
             self.cdev = None;
             self.kvh = None;
