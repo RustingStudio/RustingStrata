@@ -9,6 +9,7 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
 #include "common.glsl"
+#define SHARED_TABLES
 #include "deq.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };

@@ -11,8 +11,8 @@ layout(local_size_x = 512) in;
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
-const uint XM = 128, BK = 64, PW = (BK + 8) / 2;  // positions of a tile; smem pitch in words (2 halves each)
-shared uint xh[XM * PW], wh[64 * PW];
+const uint XM = 128, BK = 64, PW = T == 22 ? 32u : 33u;  // smem pitch (32 for IQ2_S to fit 32 KB LDS)
+shared uint xh[XM * PW], wh[32 * 64];
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
 // W step kb as halves: invocation decodes values 8 j .. 8 j + 7 of row tid / 8 (512 invocations: 64 rows x 8 parts).
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
@@ -22,7 +22,9 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
     [[unroll]] for (uint e = 0; e < 4; e++) wv[e] = h2(v[2 * e], v[2 * e + 1]);
 }
 void stw(uint tid, uint wv[4]) {
-    [[unroll]] for (uint e = 0; e < 4; e++) wh[(tid / 8) * PW + (tid % 8) * 4 + e] = wv[e];
+    uint r = tid >> 3, p4 = tid & 7;
+    uint woff = ((r & 3u) << 4) + ((r >> 2) ^ p4);
+    [[unroll]] for (uint e = 0; e < 4; e++) wh[((p4 * 4 + e) << 6) + woff] = wv[e];
 }
 void main() {
     uint tid = gl_LocalInvocationID.x, n0 = gl_WorkGroupID.x * 64, m0, cnt;
@@ -59,7 +61,8 @@ void main() {
             [[dont_unroll]] for (uint k = 0; k < BK / 2; k++) {
                 vec2 xv[4], wf[4];
                 [[unroll]] for (uint i = 0; i < 4; i++) xv[i] = unpackHalf2x16(xh[(ty * 4 + i) * PW + k]);
-                [[unroll]] for (uint j = 0; j < 4; j++) wf[j] = unpackHalf2x16(wh[(tx * 4 + j) * PW + k]);
+                uint wbase = (k << 6) + (tx ^ (k >> 2));
+                [[unroll]] for (uint j = 0; j < 4; j++) wf[j] = unpackHalf2x16(wh[wbase + j * 16]);
                 [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++)
                     acc[i][j] = fma(xv[i].y, wf[j].y, fma(xv[i].x, wf[j].x, acc[i][j]));
             }

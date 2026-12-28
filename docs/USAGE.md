@@ -237,8 +237,12 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--kv TYPE` | `f16` | `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
-| `--k TYPE`, `--v TYPE` | from `--kv` | CUDA: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. |
+| `--kv TYPE` | CPU: `f32`; GPU: `f16` | CPU: `f16` or `f32`. GPU: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
+| `--k TYPE`, `--v TYPE` | from `--kv` | CUDA/Vulkan: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. CPU accepts only matching `f16` or `f32`. |
+
+- On CPU, the default `--kv f32` preserves the legacy F32 history. Explicit `--kv f16` allocates 16-bit
+  `half::f16` K/V storage with F32 accumulation and can cause normal rounding differences. GPU-only quantized or
+  mixed modes are rejected on CPU, and `f32` is rejected on GPU.
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
@@ -402,9 +406,13 @@ flags work with the Qwen-family models only.
   free (QSA buffers, the int8 activation rows of the largest chunk), on every backend. A dense model, a LoRA, `--parallel` above 1, a multi-stream model,
   `STRATA_MAP_EXPERTS`, `STRATA_KV_GROW_MOE` other than `0`, and a load with no RAM for that host buffer keep a fixed
   4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
-- NemoChonk Nano takes `--chunk` too, with 1024 tokens as its default. With `STRATA_NEMO_FAST=1` on Vulkan the default is
-  8192, halved down to 1024 where the VRAM is short, and `dynamic` takes the largest chunk that fits each prompt, up to
+- NemoChonk Nano takes `--chunk` too, with 1024 tokens as its default. With `STRATA_NEMO_FAST=1` on Vulkan or HIP the default
+  is 8192, halved down to 1024 where the VRAM is short, and `dynamic` takes the largest chunk that fits each prompt, up to
   `STRATA_CHUNK_MAX`. Elsewhere `dynamic` runs 1024 and says so. See [MODELS.md](MODELS.md#vulkan-fast-mode-prompts).
+  If adding a second GPU moves recurrent layers to the CPU, check the device order. The GPU path needs all recurrent
+  projections on the first device. Try the card with more free VRAM first and set `STRATA_DS_PLAIN_FIRST=1` to keep
+  plain weights there while the budget and state reserve allow. Compare the same prompt with one card and look for
+  CPU fallback warnings. A smaller `--ctx` or `--chunk` can also leave more space for state and scratch.
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
 - Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
@@ -665,6 +673,8 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
   by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  Snapshot version 3 checks the GGUF headers and sizes, adapter weights and KV layout. Use a new path
+  for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 

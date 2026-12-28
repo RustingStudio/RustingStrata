@@ -19,6 +19,10 @@ pub fn att_gqa_min() -> i32 {
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
 pub const GEMM_BM: usize = 128;
+/// High bit of `stride` in `moe_gemv` / `moe_down_combine`: when set, `w` is a device pointer to a `u64`
+/// per-slot base-address table (`slot_addrs_dev`) and the lower 63 bits of `stride` are the byte offset
+/// of the matrix within each expert's allocation. A zero entry in `slot_addrs_dev` is skipped safely.
+pub const INDIRECT_STRIDE_FLAG: usize = 1usize << 63;
 
 /// `len` bytes of device memory at device address `addr`, freed when the last clone drops.
 #[derive(Clone)]
@@ -209,6 +213,38 @@ pub trait DeviceTimer {
 
 /// Bytes copied on a second queue beside the kernels (Vulkan's transfer queue inside `beside`), for `STRATA_DS_PROF`.
 pub static SIDE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Explicit asynchronous H2D transfer capability for dense weight streaming (`--weight-stream async`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AsyncCopyCapability {
+    /// Backend does not provide GPU-ordered asynchronous weight streaming (rejected when `async` is requested).
+    #[default]
+    Unsupported,
+    /// Backend submits non-blocking GPU-ordered copies without per-layer CPU sync, but shares one hardware queue
+    /// with compute (e.g. Vulkan devices without a dedicated transfer-only queue family).
+    SingleQueueGpuAsync,
+    /// Backend provides an independent asynchronous copy queue/stream with GPU-side event/semaphore ordering
+    /// (`copy_beside` / `copy_independent` / `copy_join` / `copy_waits` / `main_mark`).
+    DedicatedCopyQueue,
+}
+
+impl AsyncCopyCapability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::SingleQueueGpuAsync => "single_queue_gpu_async",
+            Self::DedicatedCopyQueue => "dedicated_copy_queue",
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    pub fn has_copy_queue_overlap(self) -> bool {
+        matches!(self, Self::DedicatedCopyQueue)
+    }
+}
+
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -397,6 +433,17 @@ pub trait Backend: Send {
         for &(s, d) in copies { self.htod_side(s, &Buf::new(d, s.len(), ()), 0)?; }
         Ok(())
     }
+    /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
+    fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
+    /// Enable the copy path for asynchronous weight streaming on this model-owned backend.
+    fn enable_stream_copy(&self) {}
+    /// Order the next `copy_independent` transfer after a previously recorded `main_mark` on the compute queue,
+    /// GPU-side, so a reused staging slot is never overwritten before its previous reader completes.
+    fn copy_waits(&self, _main_mark: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Whether MoE layer streaming supports a partial GPU expert cache (CPU expert miss recovery).
+    /// Backends whose MoE combines can stall and resume via conditional rendering (Vulkan) require
+    /// every routed expert to remain resident in VRAM while layer streaming is active.
+    fn moe_stream_partial_cache_supported(&self) -> bool { false }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
@@ -525,6 +572,9 @@ pub trait Backend: Send {
     fn int8_gemm(&self, ty: GgmlType) -> bool;
     /// y[m] (op) W x[m] for positions m < n, x and y rows `x_stride` / `y_stride` floats apart.
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()>;
+    /// Whether `gemvn` (1 to 4 rows) or `gemm_dense` with `act` 0 takes `n` rows of `cols` floats on a matrix of type `ty` as the
+    /// backend's own buffers are now, without growing one. The launch can still fail. False where that is not known.
+    fn rows_ready(&self, _ty: GgmlType, _cols: usize, _n: usize) -> bool { false }
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
@@ -1166,6 +1216,8 @@ pub trait Backend: Send {
     /// `n` f32 of `SharedHost` memory, or None where the backend has none (the hand-off then copies through `Vec`s).
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
+    /// Whether `moe_gemv` and `moe_down_combine` accept `INDIRECT_STRIDE_FLAG` in `stride`.
+    fn moe_indirect_supported(&self) -> bool { false }
     fn moe_mailbox_optional(&self) -> bool { false }
 
     /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.

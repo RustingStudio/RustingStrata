@@ -20,9 +20,12 @@ use std::ffi::c_void;
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// `STRATA_STAGE_EARLY=N` (N > 0): prefill copies the next layer's predicted missed experts on a copy queue of their
-/// own beside the layer's mixer (`copy_beside`). Unset, HIP keeps the copies on the kernels' stream and prefill stages
-/// nothing early, as before; `gpu_model::prefill` reads the same variable for the window size.
+/// own beside the layer's mixer (`copy_beside`). `gpu_model::prefill` reads the same variable for the window size.
 static STAGE_EARLY: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_STAGE_EARLY").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > 0));
+
+fn copy_queue_enabled(stage_early: bool, stream_copy: bool) -> bool {
+    stage_early || stream_copy
+}
 /// `copy_mark` events: more than the staging sections of one layer (`STRATA_STAGE_EARLY` up to 1024 experts).
 const COPY_MARKS: usize = 64;
 /// `STRATA_HIP_SYNC`: one sync per launch (see `Gpu::launch`).
@@ -86,6 +89,7 @@ pub struct Gpu {
     /// and re-record the slot at an earlier point than the copies.
     copyq: ffi::Stream,
     copying: std::sync::atomic::AtomicBool,
+    stream_copy: std::sync::atomic::AtomicBool,
     copy_ev: Event,
     copy_pending: std::sync::atomic::AtomicBool,
     /// `copy_mark`'s events, a ring of their own: only `copyq` records them, one per staged group of a layer, and
@@ -121,6 +125,7 @@ pub struct Gpu {
     /// `attn_prefill_gather_wmma` (gfx12 WMMA compiled in, only with `STRATA_QSA_GATHER_WMMA=1`: its output is not bit-identical to the fp32 gather): the QSA gather on the matrix cores
     /// for f16 or q8 caches, hd 256, groups of up to 16; any other shape keeps `attn_prefill_gather`.
     gather_wmma: bool,
+    dp4a: bool,
     /// `argmax_rows` partials.
     am: Buf,
     /// Scratch of the multi-block QSA selection (`qsa_sel_*` in kernels.cu): `QSEL_ROW` ints for each of `QSEL_ROWS`
@@ -618,6 +623,8 @@ impl Gpu {
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
         let gather_wmma = wm && arch.starts_with("gfx12") && std::env::var("STRATA_QSA_GATHER_WMMA").is_ok_and(|v| v == "1");
+        let dp4a = dp4a_arch(&arch) && std::env::var("STRATA_HIP_RDNA2").as_deref() == Ok("1")
+            && std::env::var_os("STRATA_NO_DP4A").is_none();
         let q8 = alloc_raw(&hip, None, 1)?;
         let q6r = alloc_raw(&hip, None, 1)?;
         let q8_gate = alloc_raw(&hip, None, 1)?;
@@ -626,7 +633,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, dp4a, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -828,6 +835,10 @@ impl Gpu {
         wmma_arch(&self.arch) && std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)
     }
 
+    fn mmq_on(&self, ty: GgmlType) -> bool {
+        crate::cuda::Gpu::mmq(ty) || (self.dp4a && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
+    }
+
     fn capturing(&self) -> bool {
         self.use_dev();
         let mut status = 0;
@@ -929,7 +940,7 @@ impl Gpu {
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         let reuse = same && q8.1 == key;
         let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
-        let int8 = self.wmma_gemm() && self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
+        let int8 = self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
         if !int8 {
             if !same { q8.1 = None; }
             launch!(self, &kname(if sm { "gemms" } else { "gemm" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
@@ -959,7 +970,7 @@ impl Gpu {
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Mirrors CUDA's `Gpu::q8_x`.
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if !self.int8_gemm(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
@@ -1271,9 +1282,13 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
+}
+
+fn dp4a_arch(arch: &str) -> bool {
+    matches!(arch.split(':').next().unwrap_or(arch), "gfx1030" | "gfx1031" | "gfx1032")
 }
 
 /// Whether `compat.h` defines `STRATA_WMMA` for `arch`, so `kernels.cu` compiles its WMMA paths when
@@ -1296,6 +1311,11 @@ impl Gpu {
         anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
         if wmma && self.kv_k_mode <= 1 && self.kv_v_mode <= 1 {
             launch!(self, "attn_prefill_gather_wmma", cfg((t as u32, nkv as u32), 128, 0),
+                    q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+            return Ok(());
+        }
+        if self.dp4a && self.kv_k_mode <= 1 && self.kv_v_mode <= 1 && hd == 256 && nh == 8 * nkv {
+            launch!(self, "attn_prefill_gather_w32", cfg((t as u32, nkv as u32), 32, 0),
                     q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
             return Ok(());
         }
@@ -1514,12 +1534,27 @@ impl Backend for Gpu {
         r
     }
 
-    fn copy_beside_overlaps(&self) -> bool { *STAGE_EARLY }
+    fn copy_beside_overlaps(&self) -> bool {
+        copy_queue_enabled(*STAGE_EARLY, self.stream_copy.load(std::sync::atomic::Ordering::Relaxed))
+    }
 
-    /// `STRATA_STAGE_EARLY`: the copies of `f` on `copyq`, after the kernels queued so far and beside those queued
-    /// after, until `copy_join`. Unset: `f` as is, on the kernels' stream.
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+    }
+
+    fn enable_stream_copy(&self) {
+        self.stream_copy.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return Ok(()); }
+        self.wait_mark(self.copyq, main_mark)
+    }
+
+    /// With early expert staging or async weight streaming, the copies of `f` run on `copyq` after the kernels
+    /// queued so far and beside those queued after, until `copy_join`.
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if !*STAGE_EARLY { return f() }
+        if !self.copy_beside_overlaps() { return f() }
         let start = self.mark(self.stream)?;
         self.wait_mark(self.copyq, start)?;
         self.copy_independent(f)
@@ -1527,14 +1562,26 @@ impl Backend for Gpu {
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
-        if !*STAGE_EARLY { return f() }
+        if !self.copy_beside_overlaps() { return f() }
         self.use_dev();
+        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, Relaxed); }
+        }
         let prev = self.copying.swap(true, Relaxed);
+        let _off = Off(&self.copying, prev);
         let r = f();
-        self.copying.store(prev, Relaxed);
-        self.copy_ev.record(self.copyq)?;
-        self.copy_pending.store(true, Relaxed);
-        r
+        let rec = self.copy_ev.record(self.copyq);
+        if rec.is_ok() {
+            self.copy_pending.store(true, Relaxed);
+        }
+        if r.is_err() || rec.is_err() {
+            // Drain copyq on partial submission error so callers never reclaim buffers with in-flight DMAs.
+            let _ = unsafe { (self.hip.stream_sync)(self.copyq) };
+            self.copy_pending.store(false, Relaxed);
+        }
+        r?;
+        rec
     }
 
     fn copy_join(&self) -> anyhow::Result<()> {
@@ -1544,7 +1591,7 @@ impl Backend for Gpu {
     }
 
     fn copy_mark(&self) -> anyhow::Result<usize> {
-        if !*STAGE_EARLY { return Ok(0) }
+        if !self.copy_beside_overlaps() { return Ok(0) }
         self.use_dev();
         let i = self.next_copy_mark.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % COPY_MARKS;
         self.copy_marks[i].record(self.copyq)?;
@@ -1552,7 +1599,7 @@ impl Backend for Gpu {
     }
 
     fn copy_wait(&self, m: usize) -> anyhow::Result<()> {
-        if !*STAGE_EARLY { return self.copy_join() }
+        if !self.copy_beside_overlaps() { return self.copy_join() }
         self.use_dev();
         self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, self.copy_marks[m % COPY_MARKS].ev, 0) }, "hipStreamWaitEvent(copy mark)")
     }
@@ -1649,7 +1696,7 @@ impl Backend for Gpu {
         let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
         let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
         let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
-            && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !self.int8_gemm(w.ty)
+            && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !(self.int8_gemm(w.ty) && cols % 128 == 0)
             && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0
             && x_stride >= cols && y_stride >= rows;
         if take {
@@ -1670,9 +1717,9 @@ impl Backend for Gpu {
     }
 
     /// Whether the dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*) runs for `ty`: the type policy, and only on a
-    /// target where `kernels.cu` compiles the int8 WMMA branch (`GEMMI_WMMA`: gfx11/gfx12 with `STRATA_HIP_WMMA` on).
-    /// The column gate (cols % 128) is per call, in `gemm_raw`.
-    fn int8_gemm(&self, ty: GgmlType) -> bool { self.wmma_gemm() && crate::cuda::Gpu::mmq(ty) }
+    /// target that compiles an int8 branch (`GEMMI_WMMA`: gfx11/gfx12 with `STRATA_HIP_WMMA` on; `GEMMI_DP4A`:
+    /// gfx1030..gfx1032 on the native `__dp4a`). The column gate (cols % 128) is per call, in `gemm_raw`.
+    fn int8_gemm(&self, ty: GgmlType) -> bool { (self.wmma_gemm() || self.dp4a) && self.mmq_on(ty) }
 
     /// The same question as `int8_gemm`, and they must not disagree: the tests build their reference from this, and
     /// a `true` here with `int8_gemm` false made them read a Q2_0 GEMM 0.0043 off the f16 result (#228). The trait
@@ -1778,7 +1825,7 @@ impl Backend for Gpu {
         let (cols, need) = (hc * n, nt * (hc * n + hc * n / 8 + hc * n / 4));
         let mut q8 = self.q8.lock().unwrap();
         q8.1 = None;
-        if !self.wmma_gemm() || !cols.is_multiple_of(128) || !n.is_multiple_of(512) || nt == 0 { return Ok(false); }
+        if !(self.wmma_gemm() || self.dp4a) || !cols.is_multiple_of(128) || !n.is_multiple_of(512) || nt == 0 { return Ok(false); }
         if q8.0.len() < need {
             if self.capturing() { return Ok(false); }
             self.check_floor(need)?;
@@ -1970,6 +2017,18 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn nemo_read_rows(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(rows <= 65535, "nemo_read_rows: {rows} tokens in one launch");
+        launch!(self, "nemo_read", cfg((1, rows as u32), 256, 0), x, w, norm, o, n as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_write_rows(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(rows <= 65535, "nemo_write_rows: {rows} tokens in one launch");
+        launch!(self, "nemo_write", cfg((n.div_ceil(256) as u32, rows as u32), 256, 0), x, mix, wr, u, n as i32);
+        Ok(())
+    }
+
     fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
         launch!(self, "nemo_kv", cfg((1, 1), 256, 0), k, v, ik, nw, nb, kc, vc, ic, pos as i32, hd as i32, id as i32, eps);
@@ -2015,6 +2074,13 @@ impl Backend for Gpu {
                 h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or(0.0), dmin.is_some() as i32);
         launch!(self, "nemo_gdp_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
         Ok(())
+    }
+
+    /// `nemo_gdp_scan`: HIP has no kernel that computes the records ahead, so `rec` stays unused.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, nt, ch, scale, eps, dmin)
     }
 
     fn hadamard(&self, x: u64, u: u64, s: u64, perm: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
@@ -2259,6 +2325,26 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// Attention over per-query key lists (`attn_sel_hip` of kernels.cu: `attn_sel` for a 64 KB shared memory): NemoChonk's one K/V head over f16 rows.
+    fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
+        let per = nh / nkv.max(1);
+        anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
+        if nt == 0 { return Ok(()); }
+        launch!(self, "attn_sel_hip", cfg((nt as u32, nkv as u32), (per * 32) as u32, ((32 * (hd + 1) + per * 32 + 32) * 4) as u32),
+            q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale);
+        Ok(())
+    }
+
+    /// NemoChonk's key selection: `idx_score` (without `scale`, a positive factor that keeps the order), then
+    /// `idx_select` of kernels.cu, one block of 1024 threads a query, which turns the scores in `scratch` into sortable
+    /// keys as CUDA's `nemo_scores` writes them.
+    fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!((1..=65535).contains(&nt) && nt <= nk && nk <= i32::MAX as usize && nt * nk < 1 << 32 && scale > 0.0, "nemo_select: {nt} queries over {nk} keys, scale {scale}");
+        self.idx_score(q, w, k, scratch, nt, nk, 4, 128)?;
+        launch!(self, "idx_select", cfg((nt as u32, 1), 1024, 0), scratch, ids, (nk - nt) as u32, nk as u32, 2048u32);
+        Ok(())
+    }
+
     /// Lightning-indexer scores: a few queries take `idx_score_dec`, a prompt `idx_score`, as on CUDA.
     /// `STRATA_IDX_WMMA=1` runs a prompt's scores on the matrix cores (`idx_score_wmma`, f16 products), which changes
     /// which keys a query selects where scores are close (docs/HIP.md).
@@ -2446,7 +2532,9 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn moe_indirect_supported(&self) -> bool { true }
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_stream_partial_cache_supported(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { false }
 
     fn dense_prefetch_supported(&self) -> bool { self.arch.starts_with("gfx12") }
@@ -2468,6 +2556,19 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_queue_enabled_for_early_staging_or_streaming() {
+        for (stage_early, stream_copy, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            assert_eq!(copy_queue_enabled(stage_early, stream_copy), expected,
+                "stage_early={stage_early}, stream_copy={stream_copy}");
+        }
+    }
 
     /// The dense GEMV's launch is sized to ~2 blocks per CU: check the shapes the measurement covered on gfx1201
     /// (64 CUs, 8 warps per 256-thread block).
@@ -3101,7 +3202,7 @@ mod tests {
         let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
         // (heads, KV heads, positions before the chunk, output gate): the first chunk at G 12, the kernel's smallest
         // and largest query groups, and a later chunk (step 40, so dense rows count step + qi + 1) with the q gate.
-        for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (8, 4, 40, true), (32, 2, 40, true)] {
+        for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (8, 4, 40, true), (32, 2, 40, true), (16, 2, 40, true)] {
             gather_case(&gpu, nh, nkv, step0, gated, false, 1.0, &[]);
         }
     }

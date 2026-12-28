@@ -104,7 +104,7 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 | `arch` | Architecture of the model. |
 | `chunk`, `mtp`, `short`, `threads`, `avx_vnni` | The values later runs read (`threads` only when the thread pass found a gain; `avx_vnni` only when the VNNI pass ran). A DeepSeek file has none. |
 | `ctx` | Context of the measurement. Later runs do not apply it. |
-| `gpu`, `bytes` | GPU and model file size of the measurement. |
+| `gpu`, `bytes` | First GPU name and model file size. Multi-GPU files also record `devices` and `gpus` in order. |
 | `aux` | Draft file of the measurement. |
 | `measured` | `prefill_tok_s` and `decode_tok_s` of the winner. |
 | `best` | The winner's `chunk`, `mtp` and `short`, and `threads` / `avx_vnni` when those passes ran. |
@@ -118,6 +118,7 @@ The file has no `kv`, `threads` or `split` key.
 
 - Run calibrate again after you change the GPU, the driver, the quant, the KV format or the draft file.
 - A file measured on another GPU, or on a same-name model file of another size, is ignored with a warning.
+- After a GPU disappears or changes order, rerun calibration. Older multi-GPU files with only the first GPU name are ignored. Two cards with identical names cannot be distinguished by name.
 - A flag wins over the file: `--chunk`, `--mtp`, `--short`, `--threads`. `STRATA_NO_AVXVNNI` wins over `avx_vnni`.
 - To go back to the defaults, delete the file.
 
@@ -131,7 +132,7 @@ wins over the file.
 | `STRATA_G4_CHUNK` | Gemma 4 |
 | `STRATA_GLM_CHUNK` | GLM |
 | `STRATA_DS_CHUNK` | Hy4, Kolibri, Inkling 2 |
-| `STRATA_NEMO_CHUNK` | NemoChonk Nano (not in its fast mode on Vulkan, where the chunk follows the free VRAM) |
+| `STRATA_NEMO_CHUNK` | NemoChonk Nano (not in its fast mode on Vulkan or HIP, where the chunk follows the free VRAM) |
 
 ## Comparing two cards for long prompts and long replies
 

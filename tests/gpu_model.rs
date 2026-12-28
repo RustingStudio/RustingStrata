@@ -835,7 +835,8 @@ fn reply_kept_for_next_turn() {
 }
 
 /// `--prompt-cache FILE` (issue #98): the conversations one model cached come back in a new model that reads the
-/// file, the parked one and the last one, with the logits of a run without the file.
+/// file, the parked one and the last one, with the logits of a run without the file. With a draft head loaded, its own
+/// cache comes back too: the drafted reply is the plain greedy one, with the drafts a fresh prefill gets.
 #[test]
 fn prompt_cache_file_survives_a_reload() {
     let _gpu = common::gpu_lock();
@@ -850,34 +851,58 @@ fn prompt_cache_file_survives_a_reload() {
     let tail = enc("<|im_start|>assistant\n");
     let (qa, qb, qa2) = ([&a[..], &tail].concat(), [&b[..], &tail].concat(), [&a[..], &a2, &tail].concat());
     let file = |bk: &str| std::env::temp_dir().join(format!("strata-prompt-cache-{}-{bk}.bin", std::process::id()));
-    let load = |gpu, bk: &str| {
-        let mut gm = GpuModel::load(&m, gpu, 512, 128, 512 << 20, 0).unwrap();
+    let load = |gpu, bk: &str, k: usize| {
+        let mut gm = GpuModel::load(&m, gpu, 512, 128, 512 << 20, k).unwrap();
         (gm.adapt_every, gm.cache_ram) = (0, 1 << 30);
         gm.load_prompt_cache(&file(bk)).unwrap();
         gm
     };
-    // The first model: conversation A, then a side request B that parks A. Both are in the file then.
-    for (bk, gpu) in common::backends() {
-        let _ = std::fs::remove_file(file(bk));
-        let mut gm = load(gpu, bk);
-        gm.prefill_cached(&qa, 0, a.len()).unwrap();
-        gm.prefill_cached(&qb, 0, b.len()).unwrap();
-        assert!(file(bk).exists(), "{bk}: no prompt cache file");
-    }
-    // A new model takes both back from the file.
-    for (bk, gpu) in common::backends() {
-        let mut gm = load(gpu, bk);
-        let (got_a, ra) = gm.prefill_cached(&qa2, 0, a.len() + a2.len()).unwrap();
-        let (got_b, rb) = gm.prefill_cached(&qb, 0, b.len()).unwrap();
-        let _ = std::fs::remove_file(file(bk));
-        assert_eq!((ra, rb), (a.len(), b.len()), "{bk}: tokens reused from the file");
-        (gm.prompt_cache_path, gm.cache_ram) = (None, 0);
-        let mut fresh = |parts: &[&[u32]]| {
-            gm.reset().unwrap();
-            parts.iter().map(|p| gm.prefill(p).unwrap()).last().unwrap()
-        };
-        assert_eq!(got_a, fresh(&[&a, &a2, &tail]), "{bk}: conversation A from the file");
-        assert_eq!(got_b, fresh(&[&b, &tail]), "{bk}: conversation B from the file");
+    // 32 greedy tokens after `logits`, drafted or plain, and the drafts made and accepted.
+    let reply = |gm: &mut GpuModel, logits: &[f32], drafted: bool| {
+        let (mut t, mut row, mut out) = (ops::argmax(logits) as u32, 0, vec![]);
+        gm.drafts = (0, 0);
+        while out.len() < 32 {
+            if drafted {
+                let (toks, next, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
+                (t, row) = (next, r);
+                out.extend(toks);
+            } else {
+                out.push(t);
+                t = ops::argmax(&gm.step(t).unwrap()) as u32;
+            }
+        }
+        out.truncate(32);
+        (out, gm.drafts)
+    };
+    for k in 0..=m.cfg.n_nextn.min(1) {
+        // The first model: conversation A, then a side request B that parks A. Both are in the file then.
+        for (bk, gpu) in common::backends() {
+            let _ = std::fs::remove_file(file(bk));
+            let mut gm = load(gpu, bk, k);
+            gm.prefill_cached(&qa, 0, a.len()).unwrap();
+            gm.prefill_cached(&qb, 0, b.len()).unwrap();
+            assert!(file(bk).exists(), "{bk}: no prompt cache file");
+        }
+        // A new model takes both back from the file.
+        for (bk, gpu) in common::backends() {
+            let mut gm = load(gpu, bk, k);
+            let (got_a, ra) = gm.prefill_cached(&qa2, 0, a.len() + a2.len()).unwrap();
+            let reply_a = reply(&mut gm, &got_a, k > 0);
+            let (got_b, rb) = gm.prefill_cached(&qb, 0, b.len()).unwrap();
+            let _ = std::fs::remove_file(file(bk));
+            assert_eq!((ra, rb), (a.len(), b.len()), "{bk} k {k}: tokens reused from the file");
+            (gm.prompt_cache_path, gm.cache_ram) = (None, 0);
+            let fresh = |gm: &mut GpuModel, parts: &[&[u32]]| {
+                gm.reset().unwrap();
+                parts.iter().map(|p| gm.prefill(p).unwrap()).last().unwrap()
+            };
+            assert_eq!(got_a, fresh(&mut gm, &[&a, &a2, &tail]), "{bk} k {k}: conversation A from the file");
+            eprintln!("{bk} k {k}: drafts accepted after the file {}/{}", reply_a.1.1, reply_a.1.0);
+            assert_eq!(reply_a, reply(&mut gm, &got_a, k > 0), "{bk} k {k}: the reply to A from the file");
+            fresh(&mut gm, &[&a, &a2, &tail]);
+            assert_eq!(reply_a.0, reply(&mut gm, &got_a, false).0, "{bk} k {k}: the plain greedy reply");
+            assert_eq!(got_b, fresh(&mut gm, &[&b, &tail]), "{bk} k {k}: conversation B from the file");
+        }
     }
 }
 
@@ -1852,5 +1877,106 @@ fn head_input_matches_final_norm() {
         }
         gm.reset().unwrap();
         assert!(gm.last_head_input().is_err());
+    }
+}
+
+/// Incremental segmented expert cache shrink/grow and numerical parity on a real MoE model.
+#[test]
+fn segmented_expert_cache_incremental_resize_and_parity() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if !m.cfg.is_moe() { eprintln!("SKIP: segmented resize requires a MoE model"); return; }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let prompt = tok.encode("The capital of France is Paris, and the capital of Germany is").unwrap();
+
+    for (bk, gpu) in common::backends() {
+        if !gpu.moe_indirect_supported() { eprintln!("SKIP: {bk} lacks indirect MoE addressing"); continue; }
+        let _addr = common::EnvVar::set(&_gpu, "STRATA_EXPERT_ADDRESSING", "indirect");
+        let mut gm = GpuModel::load(&m, gpu, 256, 32, 256 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        gm.short = 0;
+        let cache = gm.cache.as_ref().expect("MoE cache");
+        assert!(cache.indirect());
+        assert!(cache.fully_resident());
+        let total = cache.total_experts();
+        let strides = (0..m.cfg.n_layer).filter_map(|il| cache.layer(il))
+            .map(|lx| (lx.mats[2].off + lx.mats[2].bytes).next_multiple_of(16));
+        let min_stride = strides.clone().min().unwrap();
+        let max_stride = strides.max().unwrap();
+        let full_budget = cache.slot_bytes_total();
+        let partial_budget = full_budget * 2 / 5;
+        let smaller_budget = full_budget / 5;
+        let sub_seg_budget = 4 * max_stride;
+        let check_shrink = |t: rusting_strata::expert_cache::ResizeTelemetry| {
+            assert!(t.actual_allocated_bytes <= t.effective_budget_bytes, "{bk}: {t:?}");
+            let relocated = t.relocated_experts as u64;
+            assert!((relocated * min_stride as u64..=relocated * max_stride as u64).contains(&t.dtod_bytes), "{bk}: {t:?}");
+            if t.admitted_experts > 0 {
+                assert!(t.weight_htod_bytes > 0);
+                assert!(t.weight_htod_bytes <= t.admitted_experts as u64 * max_stride as u64);
+            } else {
+                assert_eq!(t.weight_htod_bytes, 0);
+            }
+        };
+
+        // Baseline full-residency logits.
+        let ref_pre = gm.prefill(&prompt).unwrap();
+        let tok0 = ops::argmax(&ref_pre) as u32;
+        let ref_dec = gm.step(tok0).unwrap();
+
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), partial_budget).unwrap();
+        check_shrink(gm.cache.as_ref().unwrap().last_resize_telemetry());
+
+        // Partial -> Smaller Partial -> Sub-segment (< 1 preferred segment) -> Full.
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), smaller_budget).unwrap();
+        let t_p2 = gm.cache.as_ref().unwrap().last_resize_telemetry();
+        check_shrink(t_p2);
+
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), sub_seg_budget).unwrap();
+        let t_sub = gm.cache.as_ref().unwrap().last_resize_telemetry();
+        check_shrink(t_sub);
+        eprintln!("{bk}: sub-segment shrink {t_sub:?}");
+
+        gm.cache.as_mut().unwrap().resize(&m, gm.gpu.as_ref(), full_budget).unwrap();
+        assert_eq!(gm.cache.as_ref().unwrap().resident_count(), total);
+        assert!(gm.cache.as_ref().unwrap().fully_resident());
+
+        // Exercise the runtime reserve path and check that its ledger follows the live segments.
+        let before = gm.ledger_snapshots().remove(0);
+        assert_eq!(before.budget.expert_cache_bytes, full_budget);
+        let free = gm.gpu.mem_info().unwrap().0;
+        gm.vram_reserve(Some(free + full_budget - partial_budget)).unwrap();
+        let shrunk = gm.ledger_snapshots().remove(0);
+        let cache = gm.cache.as_ref().unwrap();
+        assert!(cache.slot_bytes_total() < full_budget, "{bk}: runtime reserve did not reclaim any segments");
+        assert_eq!(shrunk.budget.expert_cache_bytes + shrunk.budget.expert_segment_slack_bytes, cache.slot_bytes_total());
+        assert_eq!(shrunk.budget.expert_metadata_bytes, before.budget.expert_metadata_bytes);
+        gm.vram_reserve(Some(0)).unwrap();
+        let restored = gm.ledger_snapshots().remove(0);
+        assert_eq!(restored.budget.expert_cache_bytes, full_budget);
+        assert_eq!(restored.budget.expert_segment_slack_bytes, 0);
+        assert_eq!(restored.pending_peak_bytes, 0);
+        assert!(gm.cache.as_ref().unwrap().fully_resident());
+
+        // Post-cycle numerical parity must be bit-exact against pre-resize full-residency logits.
+        gm.reset().unwrap();
+        let post_pre = gm.prefill(&prompt).unwrap();
+        let post_dec = gm.step(tok0).unwrap();
+        assert_eq!(max_diff(&ref_pre, &post_pre), 0.0, "{bk}: prefill parity after resize cycles");
+        assert_eq!(max_diff(&ref_dec, &post_dec), 0.0, "{bk}: decode parity after resize cycles");
+        drop(gm);
+        drop(_addr);
+        let _addr = common::EnvVar::set(&_gpu, "STRATA_EXPERT_ADDRESSING", "contiguous");
+
+        let Some((_, gpu_c)) = common::backends().into_iter().find(|(b, _)| *b == bk) else { continue };
+        let mut gm_c = GpuModel::load(&m, gpu_c, 256, 32, 256 << 20, 0).unwrap();
+        gm_c.adapt_every = 0;
+        gm_c.short = 0;
+        assert!(!gm_c.cache.as_ref().unwrap().indirect());
+        gm_c.reset().unwrap();
+        assert_eq!(max_diff(&ref_pre, &gm_c.prefill(&prompt).unwrap()), 0.0, "{bk}: contiguous prefill parity");
+        assert_eq!(max_diff(&ref_dec, &gm_c.step(tok0).unwrap()), 0.0, "{bk}: contiguous decode parity");
     }
 }

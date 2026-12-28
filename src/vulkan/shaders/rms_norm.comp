@@ -34,6 +34,24 @@ void main() {
     float s = 0.0;
     // Four loads in flight per step (the sum keeps its order).
     uint i = gl_LocalInvocationID.x;
+    if (!HAS_ROPE && !HAS_KV && uint64_t(p.q) == 0 && p.n == 2048u) {
+        uint tid = gl_LocalInvocationID.x;
+        float v[8];
+        if (HAS_RES && uint64_t(p.res) != 0) {
+            [[unroll]] for (uint j = 0; j < 4; j++) v[j] = p.x.v[xo + tid + 256u * j] + p.res.v[xo + tid + 256u * j];
+            [[unroll]] for (uint j = 0; j < 4; j++) { p.x.v[xo + tid + 256u * j] = v[j]; s += v[j] * v[j]; }
+            [[unroll]] for (uint j = 0; j < 4; j++) v[4 + j] = p.x.v[xo + 1024u + tid + 256u * j] + p.res.v[xo + 1024u + tid + 256u * j];
+            [[unroll]] for (uint j = 0; j < 4; j++) { p.x.v[xo + 1024u + tid + 256u * j] = v[4 + j]; s += v[4 + j] * v[4 + j]; }
+        } else {
+            [[unroll]] for (uint j = 0; j < 4; j++) v[j] = p.x.v[xo + tid + 256u * j];
+            [[unroll]] for (uint j = 0; j < 4; j++) v[4 + j] = p.x.v[xo + 1024u + tid + 256u * j];
+            [[unroll]] for (uint j = 0; j < 8; j++) s += v[j] * v[j];
+        }
+        float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), 2048.0) + p.eps));
+        [[unroll]] for (uint j = 0; j < 4; j++) p.o.v[oo + tid + 256u * j] = v[j] * sc * pw.v[tid + 256u * j];
+        [[unroll]] for (uint j = 0; j < 4; j++) p.o.v[oo + 1024u + tid + 256u * j] = v[4 + j] * sc * pw.v[1024u + tid + 256u * j];
+        return;
+    }
     if (HAS_RES && uint64_t(p.res) != 0) {
         // Each invocation reads back only its own x below; quant_x reads others', hence the buffer barrier.
         for (; i + 768 < p.n; i += 1024) {

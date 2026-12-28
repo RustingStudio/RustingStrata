@@ -12,6 +12,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
+| [Mellum 2.1 Instruct](#mellum-21-12b-a25b-instruct) | `mellum` | CPU only (omit `--gpu`) | sampling | draft; Vulkan, CUDA and HIP not yet supported |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | <a name="recursive-flint"></a>Recursive Flint | `flint` | same | sampling | |
 | [SparkV1.1 50M Chat](#sparkv11-50m-chat) | `spark11` | CPU, CUDA | sampling | Chat, text only |
@@ -135,6 +136,22 @@ The current MiniCPM5 GPU implementation requires CUDA; Vulkan and HIP are not im
 The model is text-only. The server processes each slot's prompt separately and interleaves individual decode steps. Speculative
 decoding (MTP, n-grams or the separate DSpark draft model) is not implemented for MiniCPM5. For split GGUFs, pass the
 first shard.
+
+## Mellum 2.1 12B-A2.5B Instruct
+
+CPU-only support for `JetBrains/Mellum2.1-12B-A2.5B-Instruct` (MoE, 28 layers, 64 experts / top-8, 3:1 sliding-window attention
+with window 1024 and YaRN on full-attention layers). Run without `--gpu`, for example:
+
+```bash
+rustingstrata generate --model Mellum2.1-12B-A2.5B-Instruct-Q4_K_M.gguf --prompt "Hello" --ctx 128 --threads 4 --temp 0 -n 16
+```
+
+- Vulkan, CUDA and HIP execution are not yet supported; explicit `--gpu` requests are rejected before backend initialization
+  and GPU-only servers exclude Mellum from model discovery.
+- Opt-in Q8_0 activation kernels (`STRATA_Q8O=1`) accelerate 32-element quantized projections (including 896-column expert down-projections)
+  when enabled.
+- Validated on the `Q4_K_M` Instruct checkpoint for short CPU generation. The Thinking variant and other checkpoints have not
+  been validated.
 
 ## Qwen models
 
@@ -392,8 +409,8 @@ It also enables grouped GPU experts for prompt chunks. GPU rounding can change t
 The default keeps the original routing and activation behavior and skips unsupported GPU work.
 CUDA attention stays on the host by default.
 
-Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. On Vulkan a prompt then runs on the card from
-end to end, see [below](#vulkan-fast-mode-prompts). Both favor prompt experts used
+Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA, Vulkan or HIP. On Vulkan a prompt then runs on the card from
+end to end, on HIP most of it does, see [below](#vulkan-fast-mode-prompts). Both favor prompt experts used
 more than four times when filling the GPU cache. A prompt chunk's experts run in one call instead of
 192 MB groups: the ones not in VRAM stream through three 64 MB slots, with the
 same results. During decode, resident experts use grouped
@@ -401,14 +418,14 @@ matrix-vector products when their addresses fit the kernel. CUDA also enables ex
 keeps the recurrent state on the GPU when its weights fit. `STRATA_NEMO_NOGDP=1` keeps that state on
 the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
 
-Past 2,048 keys, fast mode can run Nano's indexer and sparse attention on either GPU backend.
+Past 2,048 keys, fast mode can run Nano's indexer and sparse attention on the GPU.
 Each query scores only the keys it can see. The best 2,048 positions are kept in sequence order,
 with earlier positions winning ties. Each attention layer keeps a GPU copy of its key, value and
 indexer rows. Decode uploads only new rows until the buffer grows. The host still holds the full cache.
 The GPU path handles Nano's 16 attention heads of width 256 and four index heads of width 128,
 up to 32,768 keys, 1,024 queries per chunk and 16,777,216 query-key pairs per chunk. Larger shapes
-or insufficient device memory use CPU attention. On Vulkan these limits apply only
-outside the [prompt path on the card](#vulkan-fast-mode-prompts), and chunks of 16 queries or more are scored on
+or insufficient device memory use CPU attention. On Vulkan and HIP these limits apply only
+outside the [prompt path on the card](#vulkan-fast-mode-prompts), and on Vulkan chunks of 16 queries or more are scored on
 cooperative matrices. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
 
 ```bash
@@ -462,12 +479,21 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
   larger fixed chunk 8192.
 
+On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent layers and, past 2,048 keys, the scores
+(`idx_score`), the key choice (`idx_select`, with the CPU path's order and tie-break) and the attention over the chosen rows
+(`attn_sel_hip`). HIP has no host-mapped expert memory, no `nemo_kv_rows` and no 8-bit float expert GEMM yet. So the host
+chooses the experts and rounds the K/V rows, no prompt borrows the expert cache (`--arena` moves no experts there), and MXFP4
+experts run on the int8 GEMM. At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
+`STRATA_MLOCK_EXPERTS=1`), measured on 2026-12-20, before this path and Vulkan's fast mode were merged. The weight budget
+keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
+allocation, and the experts then ran on the CPU (about 70 tok/s).
+
 The results round differently from the default path's and can flip near ties.
 
 | Variable | Default | Effect |
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
-| `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on Vulkan as described above |
+| `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on Vulkan and HIP as described above |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |

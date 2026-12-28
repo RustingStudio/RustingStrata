@@ -12,9 +12,9 @@ pub mod weights;
 
 pub use budget::{
     device_reserve_bytes, room_from_usage, tier_headroom_bytes, wddm_slack_bytes,
-    BudgetCategory, DeviceBudget, DeviceBudgetParts, DeviceLedger, ExpertBudgetReservation,
-    DISCRETE_RESERVE_FLOOR, LARGE_GPU_THRESHOLD, MAX_TIER_HEADROOM, MIN_DEVICE_RESERVE,
-    MIN_TIER_HEADROOM,
+    AllocationReservation, BudgetCategory, DeviceBudget, DeviceBudgetParts, DeviceLedger,
+    ExpertBudgetReservation, ReservationError, ReservationState, DISCRETE_RESERVE_FLOOR,
+    LARGE_GPU_THRESHOLD, MAX_TIER_HEADROOM, MIN_DEVICE_RESERVE, MIN_TIER_HEADROOM,
 };
 pub use contiguous::{pool_slots, retry_frac, FreeOffsets, RETRY_STEP};
 pub use segmented::{SegmentPlan, DEFAULT_SEGMENT};
@@ -71,8 +71,10 @@ impl StorageStrategy {
 /// What a caller asks an expert cache / arena to reclaim to satisfy a memory request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReclamationTarget {
-    /// Reclaim at least `bytes` of VRAM (e.g. KV growth, `vram_reserve`, dense streaming promotion).
+    /// Request `bytes` of VRAM. The caller rechecks available headroom after reclamation.
     Bytes(usize),
+    /// Require a fully resident device cache and reject any request that needs to shrink it.
+    BytesWithFullResidency(usize),
     /// Shrink trailing pools so no occupied slot extends past `limit` (`ExpertCache::fit_below`).
     BelowAddress(u64),
 }

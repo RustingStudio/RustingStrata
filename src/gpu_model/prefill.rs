@@ -269,6 +269,10 @@ impl Scratch {
         if j < STAGE_GROUPS { (&self.staging, j * self.sec) } else { (&self.slab, self.stage_off + (j - STAGE_GROUPS) * self.sec) }
     }
 
+    pub(super) fn clear_hc_output(&self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        gpu.memset(&self.slab.view(4 * self.lay.mo, 4 * (self.lay.emb - self.lay.mo))?)
+    }
+
     pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
 
     pub fn bytes_for(m: &Model, chunk: usize) -> usize {
@@ -302,12 +306,22 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        self.ensure_expert_caches_available()?;
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(!tokens.is_empty() && tokens.len() <= self.ctx.saturating_sub(self.pos),
+                "streamed dense prefill requires a nonempty prompt that fits the remaining context");
+        }
+        self.stream_operation(|model| model.prefill_inner(tokens))
+    }
+
+    fn prefill_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
-            let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
+            let (logits, reused) = self.prefill_cached_with_inner(tokens, 0, tokens.len() - 1, &mut |_| Ok(()))?;
             if reused > 0 {
                 crate::say!(
                     "warm start: reused {reused}/{} prompt tokens from cache (TTFT {:.1} ms)",
@@ -317,10 +331,13 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
-        let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        let r = self.prefill_with_inner(tokens, &mut |_| Ok(()));
         let done = self.pf_end().and_then(|rest| if rest { self.adapt_experts() } else { Ok(()) });
         let r = r?;
-        if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
+        if let Err(e) = done {
+            if self.stream.is_some() || self.ensure_expert_caches_available().is_err() { return Err(e); }
+            crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has");
+        }
         if fresh {
             self.ext_draft_sync_prompt(tokens)?;
         } else if self.tail().ext_draft.is_some() {
@@ -333,7 +350,17 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        self.ensure_expert_caches_available()?;
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(!tokens.is_empty() && tokens.len() <= self.ctx.saturating_sub(self.pos),
+                "streamed dense prefill requires a nonempty prompt that fits the remaining context");
+        }
+        self.stream_operation(|model| model.prefill_with_inner(tokens, between))
+    }
+
+    fn prefill_with_inner(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        let short = |s: &mut Self| { let r = s.step_all_inner(tokens); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
@@ -598,6 +625,14 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        self.check_stream_ready()?;
+        let r = self.stream_operation(|model| model.prefill_cached_body(tokens, sys, keep, between));
+        if r.is_err() { let _ = self.pf_end(); }
+        r
+    }
+
+    fn prefill_cached_with_inner(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+        -> anyhow::Result<(Vec<f32>, usize)> {
         let r = self.prefill_cached_body(tokens, sys, keep, between);
         if r.is_err() { let _ = self.pf_end(); }
         r
@@ -605,6 +640,7 @@ impl GpuModel<'_> {
 
     fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        self.ensure_expert_caches_available()?;
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.drafts_back()?;
         self.reset_shortlist();
@@ -612,14 +648,14 @@ impl GpuModel<'_> {
         let reused = self.cache_begin(tokens, keep)?;
         crate::term::reused(reused);
         if sys > reused {
-            self.prefill_with(&tokens[reused..sys], between)?;
+            self.prefill_with_inner(&tokens[reused..sys], between)?;
             self.stash(&tokens[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
             // Save at existing chunk boundaries, without copying the growing KV cache.
             let mut last = from;
-            self.prefill_with(&tokens[from..keep], &mut |g| {
+            self.prefill_with_inner(&tokens[from..keep], &mut |g| {
                 if g.pos >= last + 4096 && g.pos < keep {
                     g.save_branch(&tokens[..g.pos])?;
                     last = g.pos;
@@ -632,7 +668,7 @@ impl GpuModel<'_> {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        let logits = self.prefill_with(&tokens[keep..], between)?;
+        let logits = self.prefill_with_inner(&tokens[keep..], between)?;
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
@@ -712,6 +748,7 @@ impl GpuModel<'_> {
 
     fn prefill_slots_run(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+        self.ensure_expert_caches_available()?;
         use crate::backend::ATT_SPLITS;
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
         anyhow::ensure!((1..=cap).contains(&jobs.len()), "prefill_slots: {} prompts, {cap} at most", jobs.len());
@@ -771,7 +808,7 @@ impl GpuModel<'_> {
         Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
     }
 
-    fn step_all(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+    fn step_all_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
         // Hyper-connection / mHC models: TMAX tokens per forward (prompts too short for the chunked GEMM prefill).
         if self.m.cfg.hc_n > 0 || self.m.cfg.mhc_streams > 0 {
@@ -807,6 +844,7 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     pub(super) fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
@@ -900,7 +938,7 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-        let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
+        let early_enabled = self.stream.is_none() && rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
@@ -942,6 +980,7 @@ impl GpuModel<'_> {
             })?;
             Ok(marks)
         };
+        self.prefetch_first_stream_layer(self.first)?;
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
@@ -962,6 +1001,7 @@ impl GpuModel<'_> {
                 (Vec::new(), Vec::new())
             };
             if il < c.n_layer {
+                self.begin_stream_layer(il)?;
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
                         for r in 0..t {
@@ -1333,7 +1373,6 @@ impl GpuModel<'_> {
                     for &e in &ids { off[e as usize + 1] += 1; }
                     for e in 0..c.n_expert { off[e + 1] += off[e]; }
                     let lx = cache.layer(il).unwrap();
-                    let wa = cache.mat_addrs(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
                     let probe_cpu = cpu_enabled && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
@@ -1436,7 +1475,7 @@ impl GpuModel<'_> {
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
                     let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
-                        .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, wa.map(|(w, st)| w + (s as usize * st) as u64))) }).collect();
+                        .filter_map(|e| cache.expert_mat_addrs(il, e).map(|addrs| (e, addrs))).collect();
                     let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
                     let mut chunks = vec![Vec::new(); ns];
                     let mut acc = 0;
@@ -1623,6 +1662,7 @@ impl GpuModel<'_> {
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
             if il < c.n_layer {
+                self.finish_stream_layer(il)?;
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                         g.dflash_capture(&pf.slab, dff, &df.dfg, &df.dfm, ne, c.hc_n, t, idx, df.cfg.target_layer_ids.len())?;
@@ -1746,6 +1786,8 @@ impl GpuModel<'_> {
     /// every row is stored before attention reads it, and a row reads up to its own position). `all`: an answer for
     /// every row; else only for the rows that ask for logits (a prompt's last row), in row order.
     fn batch_rows(&mut self, rows: &[(usize, u32, bool)], all: bool) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        self.ensure_expert_caches_available()?;
+        anyhow::ensure!(self.stream.is_none(), "step_batch is not supported with dense layer streaming");
         let t = rows.len();
         // ponytail: the attention-only branch below has no dense rotation; no such file exists yet (Bonsai has GDN).
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");
@@ -1876,6 +1918,7 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+    use crate::gpu_model::Parked;
 
     #[test]
     fn gather_counts_chunks_once_even_with_many_layers() {
@@ -1883,7 +1926,6 @@ mod tests {
         for layers in [0, 0, 10, 4, 0] { stats.record(layers); }
         assert_eq!((stats.gathered, stats.chunks), (2, 5));
     }
-
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -2587,6 +2629,7 @@ mod tests {
         let host_off = stub_cvec_host(2, 64, 1.0, false);
         let host_other = stub_cvec_host(2, 64, 2.0, true);
 
+
         {
             let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
             gm.short = 1;
@@ -2716,5 +2759,100 @@ mod tests {
         gm.set_cvec_enabled(false).unwrap();
         let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
         assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
+    }
+
+
+
+    #[test]
+    fn prompt_cache_distinguishes_same_shape_adapter_weights() {
+        let path = write_tiny_mtp_gguf("pc_lora", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let fingerprint = |a: f32, b: f32| {
+            let mut m = Model::load(&gg).unwrap();
+            let entry = crate::model::LoraEntry {
+                rank: 1, in_dim: 64, out_dim: 64, n_expert: 1,
+                a: vec![vec![a; 64]], b: vec![vec![b; 64]],
+            };
+            m.loras.push(crate::model::Lora {
+                scale: 1.0, alpha: 1.0, entries: [("blk.0.attn_q.weight".into(), entry)].into(),
+            });
+            let gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 0).unwrap();
+            gm.prompt_cache_fingerprint()
+        };
+        let fp = fingerprint(1.0, 1.0);
+        assert_eq!(fp, fingerprint(1.0, 1.0));
+        assert_ne!(fp, fingerprint(2.0, 1.0));
+        assert_ne!(fp, fingerprint(1.0, 2.0));
+    }
+
+    /// K/V format collision: two models with the same row widths but different K/V mode identifiers must have
+    /// different fingerprints. A width match alone is not format compatibility.
+    #[test]
+    fn prompt_cache_kv_format_collision_is_rejected() {
+        let path = write_tiny_mtp_gguf("pc_kv_collide", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+        let fp_default = gm.prompt_cache_fingerprint();
+        // Simulate a different K/V mode (e.g. q4 vs turbo4) by changing kv_kind directly.
+        gm.kv_kind = ("q4".to_string(), "turbo4".to_string());
+        let fp_changed = gm.prompt_cache_fingerprint();
+        assert_ne!(fp_default, fp_changed, "K/V mode change must alter the fingerprint");
+    }
+
+    /// sys flag preservation: a parked state with sys=true must survive save/load round-trip.
+    #[test]
+    fn prompt_cache_sys_flag_survives_save_load() {
+        let path = write_tiny_mtp_gguf("pc_sys_flag", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_sys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sys.stratapc");
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            gm.prefill(&[1, 2, 3]).unwrap();
+            gm.save_state().unwrap();
+            // save_state clears saved_ids; set it so snapshot_saved can capture the state.
+            gm.saved_ids = vec![1, 2, 3];
+            let pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+            gm.insert_parked(Parked { sys: true, ..pk });
+            assert!(gm.parked.iter().any(|p| p.sys), "sys flag must be set before save");
+            gm.save_prompt_cache().unwrap();
+        }
+        {
+            let mut gm2 = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm2.short = 1;
+            gm2.cache_ram = 8 << 20;
+            gm2.load_prompt_cache(&file).unwrap();
+            assert!(gm2.parked.iter().any(|p| p.sys), "sys flag must survive save/load round-trip");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1 format rejection: a v1 cache file must be rejected with a clear error and left untouched.
+    #[test]
+    fn prompt_cache_old_files_are_rejected_without_overwriting() {
+        let path = write_tiny_mtp_gguf("pc_v1_reject", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_v1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("v1.stratapc");
+        for ver in [1u32, 2] {
+            let bytes: Vec<u8> = b"STRATAPC".iter().copied().chain(ver.to_le_bytes()).collect();
+            std::fs::write(&file, &bytes).unwrap();
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm.cache_ram = 8 << 20;
+            let err = gm.load_prompt_cache(&file).unwrap_err().to_string();
+            assert!(err.contains(&format!("version {ver}")), "{err}");
+            assert!(gm.prompt_cache_path.is_none());
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

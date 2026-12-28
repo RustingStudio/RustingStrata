@@ -6,6 +6,7 @@
 // (rpw of them; kernels.cu's rows per warp), so a workgroup covers 8 * rpw rows.
 layout(local_size_x = 256) in;
 #include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 #define SHARED_TABLES
 #include "deq.glsl"
 #extension GL_EXT_integer_dot_product : require
@@ -83,7 +84,15 @@ void main() {
         nm = min(s_nm, MAX_NM);
     }
     load_tables();
-    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride + gl_WorkGroupID.z * p.w2);
+    uint64_t wbase;
+    if ((p.stride & (uint64_t(1) << 63)) != 0ul) {
+        uint64_t sb = U64(uint64_t(p.w)).v[e];
+        if (sb == 0ul) return;
+        wbase = sb + (p.stride & ~(uint64_t(1) << 63));
+    } else {
+        wbase = uint64_t(p.w) + uint64_t(e) * p.stride;
+    }
+    U8 w = U8(wbase + gl_WorkGroupID.z * p.w2);
     F32 y = F32(uint64_t(p.y) + gl_WorkGroupID.z * p.y2);
     F32 xd = F32(uint64_t(p.xq) + p.ntok * p.cols);
     uint t = k / p.xg, nsb = p.cols >> 8, r0 = gl_WorkGroupID.x * 8 * p.rpw, r1 = min(p.rows, r0 + 8 * p.rpw);

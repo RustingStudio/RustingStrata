@@ -1214,6 +1214,11 @@ impl Gpu {
         Self::mmq(ty) || (self.dp4a_gemm && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
     }
 
+    /// Whether a GEMM of `ty` with `cols` columns reads its input quantized to int8.
+    fn int8_x(&self, ty: GgmlType, cols: usize) -> bool {
+        ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128)
+    }
+
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
@@ -1233,7 +1238,7 @@ impl Gpu {
         let n0 = self.nb.load(Relaxed);
         let odd = n0 < BESIDE && n0 % 2 == 1;
         let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed) };
-        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128);
+        let int8 = self.int8_x(ty, cols);
         let mut q8 = self.q8.lock().unwrap();
         let mut gate = moe_gate.then(|| self.moe_gate_q8.lock().unwrap());
         let q8 = if let Some(gate) = gate.as_deref_mut() {
@@ -2010,17 +2015,29 @@ impl Backend for Gpu {
 
     fn copy_beside_overlaps(&self) -> bool { true }
 
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+    }
+
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.copy.join(&self.stream)?;
         self.copy_independent(f)
     }
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        self.in_copy.store(true, Relaxed);
+        struct Off<'a>(&'a AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, Relaxed); }
+        }
+        let prev = self.in_copy.swap(true, Relaxed);
+        let _off = Off(&self.in_copy, prev);
         let r = f();
-        self.in_copy.store(false, Relaxed);
         *self.copy_ev.lock().unwrap() = Some(self.copy.record_event(None)?);
         r
+    }
+
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        self.wait_mark(&self.copy, main_mark)
     }
 
     fn copy_join(&self) -> anyhow::Result<()> {
@@ -2200,6 +2217,12 @@ impl Backend for Gpu {
     }
 
     fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) }
+
+    // `gemvn` quantizes in shared memory. A GEMM's quantized input is the one buffer that grows (`q8_x`).
+    fn rows_ready(&self, ty: GgmlType, cols: usize, n: usize) -> bool {
+        if n <= 4 { return n > 0 && Self::gemv_cols("gemv", ty, cols).is_ok(); }
+        cols.is_multiple_of(64) && (!self.int8_x(ty, cols) || self.q8.lock().unwrap().0.len() >= n * (cols + cols / 8 + cols / 4))
+    }
 
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
         let mut q8 = self.q8.lock().unwrap();
@@ -3019,7 +3042,9 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn moe_indirect_supported(&self) -> bool { true }
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_stream_partial_cache_supported(&self) -> bool { true }
 
     fn has_lora_rows(&self) -> bool { true }
     fn lora_rows(&self, a: u64, b: u64, rank: usize, n: usize, ne: usize, nexp: usize, x: u64, xq: u64, rows: usize,

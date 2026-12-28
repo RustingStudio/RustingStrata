@@ -201,6 +201,11 @@ impl<'a> Cur<'a> {
 }
 
 impl Gguf {
+    /// Total byte length of memory-mapped/backed GGUF files (diagnostic estimate).
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.files.iter().map(|(map, _)| map.0.len()).sum()
+    }
+
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
     /// opened from the same directory.
     pub fn open(path: &Path) -> anyhow::Result<Gguf> {
@@ -770,19 +775,19 @@ fn convert_st_tensor<'a>(st: &StTensor<'a>, name: &str, dst_ty: u32) -> anyhow::
     })
 }
 
-fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+pub(crate) fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn push_gguf_kv(buf: &mut Vec<u8>, n: &mut u64, k: &str, ty: u32, payload: &[u8]) {
+pub(crate) fn push_gguf_kv(buf: &mut Vec<u8>, n: &mut u64, k: &str, ty: u32, payload: &[u8]) {
     push_gguf_str(buf, k);
     buf.extend_from_slice(&ty.to_le_bytes());
     buf.extend_from_slice(payload);
     *n += 1;
 }
 
-fn write_gguf_file(out_gguf: &Path, kvs: &[u8], nkv: u64, prepared: &[(String, Vec<u64>, u32, std::borrow::Cow<'_, [u8]>)]) -> anyhow::Result<()> {
+pub(crate) fn write_gguf_file(out_gguf: &Path, kvs: &[u8], nkv: u64, prepared: &[(String, Vec<u64>, u32, std::borrow::Cow<'_, [u8]>)]) -> anyhow::Result<()> {
     use std::io::{BufWriter, Write};
     let mut tensor_infos = Vec::new();
     let mut cur_off = 0usize;
@@ -1137,8 +1142,12 @@ fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u6
 
 /// FNV-1a, 64-bit: a stable hash (the std hasher is not stable across versions).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_iter(bytes.iter().copied())
+}
+
+pub(crate) fn fnv1a64_iter(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
+    for b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x100000001b3);
     }

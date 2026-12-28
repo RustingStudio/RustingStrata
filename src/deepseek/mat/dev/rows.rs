@@ -1,0 +1,202 @@
+//! Rows kept on a GPU (K/V, indexer keys) and the memory they grow into.
+
+use super::*;
+use crate::backend::Buf;
+
+impl Dev {
+    /// The address of rows (`rb` bytes each) that stay on the first GPU under `key`: the rows from `new` on (and
+    /// any not yet uploaded) go up, the ones before are taken as unchanged since the last call.
+    pub(super) fn rows_on_card(&mut self, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
+        self.rows_on(0, key, new, data, rb)
+    }
+    /// `rows_on_card` on GPU `d` (a `key` stays on one GPU).
+    pub(super) fn rows_on(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
+        let n = data.len() / rb;
+        let from = self.rows_room(d, key, new, n, rb)?;
+        let be = &self.parts[d].be;
+        let (b, f) = self.kv.get_mut(&key)?;
+        if from < n { be.htod(&data[from * rb..], b, from * rb).ok()?; }
+        *f = n;
+        Some(b.addr())
+    }
+    /// The buffer under `key` on GPU `d` for `n` rows of `per` bytes: kept when it holds them, else allocated anew.
+    /// Returns the first row to upload: `new`, or an earlier one not yet up, or 0 for a new buffer. The rows from
+    /// there on count as stale until the caller's copy is through. None too for rows in an address range that lacks
+    /// the memory: `rows_ensure` binds it.
+    pub(super) fn rows_room(&mut self, d: usize, key: usize, new: usize, n: usize, per: usize) -> Option<usize> {
+        let from = match self.kv.get(&key) {
+            Some((b, f)) if b.len() >= n * per => (*f).min(new),
+            _ if self.ranges.contains_key(&key) => return None,
+            _ => {
+                // Room for a quarter more rows (at least 4096): doubling overshot --ctx by up to 2x and ran a long
+                // prompt out of VRAM. Short of VRAM, give back expert slots first.
+                self.kv.remove(&key);
+                let bytes = per * (n + n / 4).max(4096);
+                let b = match self.parts.get(d)?.be.alloc(bytes) {
+                    Ok(b) => b,
+                    Err(_) => { self.release(d, bytes); self.parts[d].be.alloc(bytes).ok()? }
+                };
+                self.kv.insert(key, (b, 0));
+                0
+            }
+        };
+        self.kv.get_mut(&key)?.1 = from;
+        Some(from)
+    }
+    /// `release` for experts whose slots go back to the arena and not to the driver, so the budget stays: what the
+    /// cache can hold is what the arena has free (`expert_fits`).
+    fn evict_to_arena(&mut self, bytes: usize) -> usize {
+        let budget = self.parts[0].budget;
+        let freed = self.release(0, bytes);
+        self.parts[0].budget = budget;
+        freed
+    }
+    /// Memory for `rows` and `scr` bytes of the part's scratch, before a prompt chunk or a decode step uses them,
+    /// after Basalt's `ensure_positions`: each has an address range as long as the context of `ctx` tokens, and what
+    /// is missing before its last row is bound in one piece, rounded up to the driver's granule
+    /// (`Backend::bind_granule`), so nothing held moves. Where the card lacks the room, the least used experts
+    /// leave the cache: as many as it takes, then all it can spare.
+    /// While a prompt borrows the cache none leaves, its plan holds their addresses. An error when the room is not
+    /// there (the driver itself would report none): nothing stays bound that was not before, and the cache takes
+    /// its room back. Ok(false), and nothing done, on a device without memory in portions.
+    pub fn rows_ensure(&mut self, rows: &[RowsAt], ctx: usize, scr: usize) -> anyhow::Result<bool> {
+        if self.parts.is_empty() { return Ok(false); }
+        for &(key, per, host, _) in rows {
+            if self.ranges.contains_key(&key) { continue; }
+            let step = self.parts[0].be.bind_granule();
+            let Some(r) = self.parts[0].be.portions((ctx * per).next_multiple_of(step.max(1)), step, host)? else { return Ok(false) };
+            self.kv.insert(key, (Buf::new(r.addr(), 0, r.clone()), 0));
+            self.ranges.insert(key, r);
+        }
+        anyhow::ensure!(rows.iter().all(|r| r.3 * r.1 <= self.ranges[&r.0].len()), "the context of {ctx} tokens is full");
+        let had: Vec<usize> = rows.iter().map(|r| self.ranges[&r.0].bound()).collect();
+        let scr = if self.parts[0].scr.lock().unwrap().len() < scr { scr } else { 0 };
+        let (need, budget) = (self.rows_growth(rows) + scr, self.parts[0].budget);
+        let done = (|| {
+            if need > 0 { self.make_room(need, rows, scr)?; }
+            for r in rows { self.ranges[&r.0].bind_to(r.3 * r.1)?; }
+            if scr > 0 {
+                // The calls that use the scratch read their results back before they return: it is idle here.
+                let b = self.parts[0].be.alloc(scr)?;
+                *self.parts[0].scr.lock().unwrap() = b;
+            }
+            Ok(true)
+        })();
+        if done.is_err() {
+            for (r, &had) in rows.iter().zip(&had) { let _ = self.ranges[&r.0].unbind_from(had); }
+            self.parts[0].budget = budget;
+            if !self.lending { self.tier_grow(); }
+        }
+        for (key, ..) in rows {
+            let r = &self.ranges[key];
+            let x = self.kv.get_mut(key).unwrap();
+            if x.0.len() != r.bound() { x.0 = Buf::new(r.addr(), r.bound(), r.clone()); }
+        }
+        done
+    }
+    /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch take (`rows_ensure`).
+    fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize) -> anyhow::Result<()> {
+        let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
+        let (mut room, had) = (self.room_for(need), self.exs.len());
+        if room < need && !self.lending {
+            for all in [false, true] {
+                let want = if all { usize::MAX } else { need - room };
+                if let Some(t) = tier() {
+                    let over = t.lock().unwrap_or_else(|e| e.into_inner()).over_by(want);
+                    if over > 0 { self.evict_to_arena(over); }
+                    self.compact();
+                    self.tier_give_back(want);
+                } else {
+                    self.release(0, want);
+                    let _ = self.parts[0].be.sync_freed();
+                }
+                room = self.room_for(need);
+                if room >= need { break; }
+            }
+        }
+        if room < need {
+            // What `n` tokens take grows with `n`: the first count without room, by bisection.
+            let takes = |n: usize| self.rows_growth(&rows.iter().map(|r| (r.0, r.1, r.2, r.3.min(n))).collect::<Vec<_>>()) + scr;
+            let (mut fits, mut over) = (0, n);
+            while over - fits > 1 { let m = fits.midpoint(over); if takes(m) <= room { fits = m } else { over = m } }
+            return Err(NoRoom { fits, tokens: n, need, room }.into());
+        }
+        if self.exs.len() < had {
+            crate::say!("warning: the context of {n} tokens takes room from the expert cache, which now holds {} expert matrices in VRAM", self.exs.len());
+        }
+        Ok(())
+    }
+    /// The bytes the card has for `need` more: this process's count, which sees a free at once, and the kernel
+    /// driver's, which sees it a moment later and is waited for where only it lacks them (as `SlotArena::grow`).
+    pub(super) fn room_for(&self, need: usize) -> usize {
+        let (own, t) = (self.room_left(), std::time::Instant::now());
+        loop {
+            let room = self.parts[0].be.free_now().map_or(own, |f| own.min(f.saturating_sub(self.room_kept())));
+            if room >= need || own < need || t.elapsed() > crate::backend::FREE_SETTLE { return room; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    /// The VRAM the address ranges of `rows` take on (`rows_ensure`).
+    pub fn rows_growth(&self, rows: &[RowsAt]) -> usize {
+        rows.iter().filter(|r| !r.2).map(|&(key, per, _, n)| {
+            let (step, bound) = self.ranges.get(&key).map_or_else(|| (self.parts[0].be.bind_granule().max(1), 0), |r| (r.portion(), r.bound()));
+            (n * per).next_multiple_of(step).saturating_sub(bound)
+        }).sum()
+    }
+    /// Whether a buffer under one of `rows` is short of its rows.
+    pub fn rows_short(&self, rows: &[RowsAt]) -> bool { rows.iter().any(|&(key, per, _, n)| self.rows_cap(key, per) < n) }
+    /// Buffers for `rows` on a device without memory in portions (`rows_room`); a new one holds no row yet. Between
+    /// two tokens: it may take slots from the expert cache.
+    pub fn rows_renew(&mut self, rows: &[RowsAt]) -> Option<()> {
+        for &(key, per, host, n) in rows {
+            if host && self.rows_cap(key, per) < n && !self.ranges.contains_key(&key)
+                && let Ok(Some((b, _))) = self.parts.first()?.be.alloc_host_mapped(per * (n + n / 4).max(4096)) {
+                self.kv.insert(key, (b, 0));
+            }
+            self.rows_room(0, key, usize::MAX, n, per)?;
+        }
+        Some(())
+    }
+    /// The f16 copies of K and V rows (`hd` f32 values a row, already on the f16 grid, so the copy is exact) that stay
+    /// on the first GPU, K under `key` and V under `v_key`. The rows from `new` on (and any not yet uploaded) go up,
+    /// the ones before are taken as unchanged since the last call. Returns the addresses of the K and the V rows.
+    pub(super) fn kv_rows_f16(&mut self, key: usize, new: usize, k: &[f32], v: &[f32], hd: usize) -> Option<(u64, u64)> {
+        if hd == 0 || v.len() != k.len() || k.len() % hd != 0 { return None; }
+        let n = k.len() / hd;
+        Some((self.rows_up(key, new, n, n, k, hd, true)?, self.rows_up(v_key(key), new, n, n, v, hd, true)?))
+    }
+    /// Room for `n` rows of `w` values of `x` under `key` (as f16 or f32), with those from `new` on, and any not yet
+    /// up, uploaded as far as row `to`. Returns the rows' address.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rows_up(&mut self, key: usize, new: usize, to: usize, n: usize, x: &[f32], w: usize, f16: bool) -> Option<u64> {
+        let per = if f16 { 2 * w } else { 4 * w };
+        let from = self.rows_room(0, key, new, n, per)?;
+        let be = &self.parts[0].be;
+        let (b, f) = self.kv.get_mut(&key)?;
+        if from < to {
+            let x = x.get(from * w..to * w)?;
+            if f16 {
+                let half: Vec<u16> = x.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+                be.htod(bytes_of(&half), b, from * per).ok()?;
+            } else { be.htod(bytes_of(x), b, from * per).ok()?; }
+        }
+        *f = to;
+        Some(b.addr())
+    }
+    /// Forget the rows kept on the card under `keys` (`rows_on`, `kv_rows_f16`) and free their VRAM: their owner was
+    /// reset or dropped.
+    pub fn forget_rows(&mut self, keys: &[usize]) {
+        for k in keys { self.kv.remove(k); self.ranges.remove(k); }
+    }
+    /// The card address of the buffer under `key`; None without one.
+    pub fn rows_addr(&self, key: usize) -> Option<u64> { self.kv.get(&key).map(|x| x.0.addr()) }
+    /// The rows of `per` bytes the buffer under `key` has room for; 0 without one.
+    pub fn rows_cap(&self, key: usize, per: usize) -> usize { self.kv.get(&key).map_or(0, |x| x.0.len() / per.max(1)) }
+    /// Count at most `n` rows as up under each of `keys`: their owner dropped the rows past them (a checkpoint
+    /// restored), and what it writes there next comes up from its host copy.
+    pub fn rows_cut(&mut self, keys: &[usize], n: usize) {
+        for k in keys { if let Some(x) = self.kv.get_mut(k) { x.1 = x.1.min(n); } }
+    }
+    /// The rows that are up under `key` (`rows_on`, `kv_rows_f16`, `idx_attn_card`); 0 without a buffer.
+    pub fn rows_held(&self, key: usize) -> usize { self.kv.get(&key).map_or(0, |x| x.1) }
+}

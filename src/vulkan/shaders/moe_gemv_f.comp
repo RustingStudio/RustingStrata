@@ -5,6 +5,7 @@
 // y + k * rows. Lane l covers elements [8l, 8l + 8) of every super-block.
 layout(local_size_x = 32) in;
 #include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 #include "deq.glsl"
 
 layout(push_constant) uniform P { U8 w; I32 ids; F32 x; F32 y; uint64_t stride; uint64_t w2; uint64_t y2; uint xs; uint rows; uint cols; uint xg; } p;
@@ -13,7 +14,15 @@ void main() {
     uint k = gl_WorkGroupID.y, row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
     int e = p.ids.v[k];
     if (e < 0) return;
-    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride + gl_WorkGroupID.z * p.w2);
+    uint64_t wbase;
+    if ((p.stride & (uint64_t(1) << 63)) != 0ul) {
+        uint64_t sb = U64(uint64_t(p.w)).v[e];
+        if (sb == 0ul) return;
+        wbase = sb + (p.stride & ~(uint64_t(1) << 63));
+    } else {
+        wbase = uint64_t(p.w) + uint64_t(e) * p.stride;
+    }
+    U8 w = U8(wbase + gl_WorkGroupID.z * p.w2);
     F32 y = F32(uint64_t(p.y) + gl_WorkGroupID.z * p.y2);
     uint xo = k / p.xg * p.xs;
     float acc = 0.0, v[8];
