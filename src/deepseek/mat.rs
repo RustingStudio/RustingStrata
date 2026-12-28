@@ -2971,7 +2971,10 @@ pub(crate) mod dev {
             Some((b, Self::as_tensors(sides, ptrs)))
         }
         fn as_tensors(sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
-            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect()
+            // A resident matrix's address is the uploaded copy, and `Backend::upload` converts F16 to F32 there: the
+            // dispatch type must be `upload_type`, or the kernel reads the F32 buffer as quantized bytes. Staged
+            // matrices keep their file type: their buffer holds the raw bytes copied up as-is.
+            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(if m.gpu == Some(dev::STAGED) { m.ty } else { crate::backend::upload_type(m.ty) }, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect()
         }
         /// The device addresses of the matrices of `sides`, in order. The staged ones are copied into one buffer (the
         /// first value; the caller keeps it until the results are read): one allocation for the chunk, because an
