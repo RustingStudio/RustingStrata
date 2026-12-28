@@ -3643,7 +3643,11 @@ impl Vk {
         let (w2, y2) = pair.unwrap_or((0, 0));
         if ty.float_x() {
             let z = if pair.is_some() { 2 } else { 1 };
-            return self.run("moe_gemv_f", &ws, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
+            let mut vec_spec = [1; 6];
+            vec_spec[..ws.len()].copy_from_slice(&ws);
+            // Every activation row must start at a 16-byte boundary. Omit VEC_X for the scalar pipeline.
+            let spec = if x % 16 == 0 && x_stride % 4 == 0 { &vec_spec[..] } else { &ws[..] };
+            return self.run("moe_gemv_f", spec, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
                 &(x_stride as u32), &(rows as u32), &nc, &(xg as u32)]);
         }
         let xq = if xq != 0 { xq } else {
@@ -3744,6 +3748,89 @@ fn evicted_vram_in(fdinfos: impl Iterator<Item = String>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Vulkan hardware"]
+    fn moe_gemv_f_vec4_matches_scalar() -> anyhow::Result<()> {
+        let vk = Vk::new(0)?;
+        let gpu = &vk as &dyn Backend;
+        let cols = if vk.0.llama == 0 { 384 } else { 512 };
+        let rows = 7;
+        let ids = [2i32, -1, 0, 1];
+        let routes = ids.len();
+        let ids_buf = gpu.zeros::<i32>(routes)?;
+        gpu.put(&ids, &ids_buf, 0)?;
+        let y = gpu.zeros::<f32>(2 * routes * rows)?;
+        let sentinel = vec![99.0f32; 2 * routes * rows];
+
+        for (ty, fixture, indirect, xg, scalar_offset, scalar_stride) in [
+            (GgmlType::F32, &include_bytes!("../../tests/fixtures/F32.raw")[..], false, 2, 0, cols + 1),
+            (GgmlType::BF16, &include_bytes!("../../tests/fixtures/BF16.raw")[..], true, 1, 1, cols + 4),
+            (GgmlType::TQK6, &include_bytes!("../../tests/fixtures/TQK6.raw")[..], true, 2, 0, cols + 1),
+        ] {
+            let row_bytes = ty.row_bytes(cols as u64);
+            let matrix_bytes = rows * row_bytes;
+            let weight_offset = 32;
+            let slot_bytes = (weight_offset + 2 * matrix_bytes).next_multiple_of(32);
+            let mut weights = vec![0u8; 3 * slot_bytes];
+            let bb = ty.block_bytes();
+            for (slot, bytes) in weights.chunks_exact_mut(slot_bytes).enumerate() {
+                for (r, row) in bytes[weight_offset..weight_offset + 2 * matrix_bytes].chunks_exact_mut(row_bytes).enumerate() {
+                    for (b, block) in row.chunks_exact_mut(bb).enumerate() {
+                        let start = (slot * 3 + r + b) * bb % fixture.len();
+                        block.copy_from_slice(&fixture[start..start + bb]);
+                    }
+                }
+            }
+            let w = gpu.zeros::<u8>(weights.len())?;
+            gpu.put(&weights, &w, 0)?;
+            let table = gpu.zeros::<u64>(3)?;
+            let (w_addr, stride, slots) = if indirect {
+                gpu.put(&[w.addr() + (2 * slot_bytes) as u64, 0, w.addr()], &table, 0)?;
+                (table.addr(), crate::backend::INDIRECT_STRIDE_FLAG | weight_offset, [Some(2), None, Some(0)])
+            } else {
+                (w.addr() + weight_offset as u64, slot_bytes, [Some(0), Some(1), Some(2)])
+            };
+            let pair = Some((matrix_bytes as i64, (4 * routes * rows) as i64));
+            let input_rows = routes / xg;
+            let activations: Vec<f32> = (0..input_rows * cols).map(|i| (i % 29) as f32 / 16.0 - 0.875).collect();
+            let x = gpu.zeros::<f32>(1 + input_rows * (cols + 4))?;
+            let run = |offset, xs, vec_x| -> anyhow::Result<Vec<u32>> {
+                for (t, input) in activations.chunks_exact(cols).enumerate() {
+                    gpu.put(input, &x, offset + t * xs)?;
+                }
+                gpu.put(&sentinel, &y, 0)?;
+                vk.moe_gemv(ty, rows, cols, w_addr, stride, ids_buf.addr(), routes, x.addr() + 4 * offset as u64,
+                    xs, xg, y.addr(), pair, 0)?;
+                let mut spec = vk.wspec(ty).to_vec();
+                if vec_x { spec.push(1); }
+                assert!(vk.0.st().pipes.contains_key(&("moe_gemv_f", spec)));
+                gpu.get(&y, 0, sentinel.len())
+            };
+            let scalar = run(scalar_offset, scalar_stride, false)?;
+            let vector = run(0, cols + 4, true)?;
+            assert_eq!(scalar, vector, "{ty:?} indirect={indirect} xg={xg}");
+
+            let mut dequant = vec![0.0; cols];
+            for (z, output) in vector.chunks_exact(routes * rows).enumerate() {
+                for (k, (&id, out)) in ids.iter().zip(output.chunks_exact(rows)).enumerate() {
+                    let Some(slot) = usize::try_from(id).ok().and_then(|id| slots[id]) else {
+                        assert!(out.iter().all(|&v| v == 99.0f32.to_bits()), "{ty:?} skipped route {k}");
+                        continue;
+                    };
+                    let input = &activations[k / xg * cols..][..cols];
+                    let base = slot * slot_bytes + weight_offset + z * matrix_bytes;
+                    for (r, &got) in out.iter().enumerate() {
+                        crate::quant::dequant_row(ty, &weights[base + r * row_bytes..][..row_bytes], &mut dequant);
+                        let want: f32 = dequant.iter().zip(input).map(|(&w, &x)| w * x).sum();
+                        assert!((f32::from_bits(got) - want).abs() < 2e-4 * want.abs().max(1.0),
+                            "{ty:?} matrix {z}, route {k}, row {r}: {} vs {want}", f32::from_bits(got));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires Vulkan hardware"]
