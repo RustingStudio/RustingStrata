@@ -619,7 +619,8 @@ impl Gpu {
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
         let gather_wmma = wm && arch.starts_with("gfx12") && std::env::var("STRATA_QSA_GATHER_WMMA").is_ok_and(|v| v == "1");
-        let dp4a = dp4a_arch(&arch) && std::env::var_os("STRATA_NO_DP4A").is_none();
+        let dp4a = dp4a_arch(&arch) && std::env::var("STRATA_HIP_RDNA2").as_deref() == Ok("1")
+            && std::env::var_os("STRATA_NO_DP4A").is_none();
         let q8 = alloc_raw(&hip, None, 1)?;
         let q6r = alloc_raw(&hip, None, 1)?;
         let q8_gate = alloc_raw(&hip, None, 1)?;
@@ -1277,7 +1278,7 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
 }
@@ -1306,6 +1307,11 @@ impl Gpu {
         anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
         if wmma && self.kv_k_mode <= 1 && self.kv_v_mode <= 1 {
             launch!(self, "attn_prefill_gather_wmma", cfg((t as u32, nkv as u32), 128, 0),
+                    q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+            return Ok(());
+        }
+        if self.dp4a && self.kv_k_mode <= 1 && self.kv_v_mode <= 1 && hd == 256 && nh == 8 * nkv {
+            launch!(self, "attn_prefill_gather_w32", cfg((t as u32, nkv as u32), 32, 0),
                     q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
             return Ok(());
         }
@@ -1788,7 +1794,7 @@ impl Backend for Gpu {
         let (cols, need) = (hc * n, nt * (hc * n + hc * n / 8 + hc * n / 4));
         let mut q8 = self.q8.lock().unwrap();
         q8.1 = None;
-        if !self.wmma_gemm() || !cols.is_multiple_of(128) || !n.is_multiple_of(512) || nt == 0 { return Ok(false); }
+        if !(self.wmma_gemm() || self.dp4a) || !cols.is_multiple_of(128) || !n.is_multiple_of(512) || nt == 0 { return Ok(false); }
         if q8.0.len() < need {
             if self.capturing() { return Ok(false); }
             self.check_floor(need)?;
@@ -3150,7 +3156,7 @@ mod tests {
         let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
         // (heads, KV heads, positions before the chunk, output gate): the first chunk at G 12, the kernel's smallest
         // and largest query groups, and a later chunk (step 40, so dense rows count step + qi + 1) with the q gate.
-        for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (8, 4, 40, true), (32, 2, 40, true)] {
+        for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (8, 4, 40, true), (32, 2, 40, true), (16, 2, 40, true)] {
             gather_case(&gpu, nh, nkv, step0, gated, false, 1.0, &[]);
         }
     }
