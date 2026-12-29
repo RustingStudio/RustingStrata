@@ -415,8 +415,10 @@ flags work with the Qwen-family models only.
   CPU fallback warnings. A smaller `--ctx` or `--chunk` can also leave more space for state and scratch.
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
-- Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
-  drafts.
+- Drafts pay most when the experts are in VRAM. With experts on the CPU it depends on the model and the card.
+  Qwen4-35B-A3B UD-Q2_K_XL with 8 to 10% of its experts in VRAM (GTX 1660 SUPER, 1.8.8) decoded 15% faster with
+  `--mtp 1` than without drafts, 7% faster with `--mtp 2` and 3% slower with `--mtp 3`. Qwen3.8-Flash-Next IQ2_XS on a
+  12 GB card, with CPU experts on most tokens, decoded slower with `--mtp 1`.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit
   bias runs without drafts.
 - `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It
@@ -672,7 +674,8 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
-  by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  by the same model layout, `--ctx`, `--kv`, device split and drafts on or off; an incompatible or unreadable
+  existing file is left untouched.
   Snapshot version 3 checks the GGUF headers and sizes, adapter weights and KV layout. Use a new path
   for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model.
