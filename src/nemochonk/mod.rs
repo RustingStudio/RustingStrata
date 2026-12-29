@@ -9,6 +9,7 @@ pub mod chat;
 mod dev;
 mod drafting;
 pub mod forward;
+pub mod lora;
 mod route;
 mod ways;
 

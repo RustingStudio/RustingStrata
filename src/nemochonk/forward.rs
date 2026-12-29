@@ -243,6 +243,8 @@ pub struct NemoModel<'a> {
     ways: std::sync::Mutex<Pace>,
     /// For tests: the hidden rows of the chunks of a `prefill_all`.
     all: Option<Vec<Vec<f32>>>,
+    /// The adapters of `--lora` on the model's matrices.
+    _lora: Option<crate::deepseek::mat::lora::Attached>,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -375,11 +377,17 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
     ty.gpu(backend) || ty == crate::quant::GgmlType::F16 && !expert
 }
 
+static ON_HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// For tests: every `n`th matrix outside the routed experts of the models loaded from now on gets no copy in VRAM, as on a card that is
+/// full; 0: none.
+#[doc(hidden)]
+pub fn leave_on_host(n: usize) { ON_HOST.store(n, std::sync::atomic::Ordering::Relaxed); }
+
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
 /// A weight type without kernels on the open backend (for example, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
 /// bytes go to `packs`.
-fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
+fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs<'a>>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
     let src = m.data;
     let t0 = std::time::Instant::now();
@@ -400,19 +408,22 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Resul
             "{name} is {}, which has no {backend} kernels (STRATA_DS_GPU=0 runs the model on the CPU)", m.ty.name());
     }
     if !name.contains("_exps") {
-        m.gpu = crate::deepseek::mat::dev::get().and_then(|d| {
+        let every = ON_HOST.load(std::sync::atomic::Ordering::Relaxed);
+        let full = every > 0 && packs.borrow().dense.len() % every == 0;
+        m.gpu = crate::deepseek::mat::dev::get().filter(|_| !full).and_then(|d| {
             let mut d = d.lock().unwrap();
             if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
         });
+        packs.borrow_mut().dense.push((name.to_string(), m));
     }
     Ok(m)
 }
 
-/// The MXFP8 repacks of a model's load and their sizes (`load`).
+/// The MXFP8 repacks of a model's load and their sizes, and its matrices outside the routed experts by name (`load`).
 #[derive(Default)]
-struct Packs { boxes: Vec<Box<[u8]>>, bf16: usize, fp8: usize, rounded: usize, secs: f64 }
+struct Packs<'a> { boxes: Vec<Box<[u8]>>, bf16: usize, fp8: usize, rounded: usize, secs: f64, dense: Vec<(String, Mat<'a>)> }
 
-impl Packs {
+impl Packs<'_> {
     /// One line on what the repack saved: always when it rounded weights, else with `STRATA_VERBOSE=1`.
     fn report(&self, of: &str) {
         if self.boxes.is_empty() { return; }
@@ -851,6 +862,7 @@ impl<'a> NemoModel<'a> {
         let cfg = NemoConfig::from_gguf(g)?;
         // `Mat::load` puts a matrix in VRAM when the GPU path is open (STRATA_DS_GPU=1); the routed experts stay mapped.
         let packs = std::cell::RefCell::new(Packs::default());
+        let loras = super::lora::Loras::read()?;
         let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
         let v = |il: usize, n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
         let asked = chunk_asked();
@@ -862,7 +874,7 @@ impl<'a> NemoModel<'a> {
                 let n = g.bytes(t).len();
                 // Rounded to MXFP8 (`repack_fp8`), a matrix takes 33 bytes for 64.
                 if t.ty == 30 && std::env::var_os("STRATA_NEMO_NOFP8").is_none() && fp8_rounds(g, &t.name) { n / 64 * 33 } else { n }
-            }).sum();
+            }).sum::<usize>() + loras.bytes();
             let give = asked.reserved(borrows, cfg.n_ctx).saturating_sub(asked.sizes(true).1);
             d.lock().unwrap().reserve_give(plain, give * crate::deepseek::mat::CHUNK_TOKEN);
         }
@@ -902,6 +914,8 @@ impl<'a> NemoModel<'a> {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
         let out_w = load(g, "output.weight", &packs)?;
+        // Before the expert cache takes the room that is left.
+        let lora = loras.attach(&packs.borrow().dense)?;
         let why = Self::no_route(&cfg, &layers);
         let route_off = why.is_some();
         if fast() && let Some(why) = why { crate::detail!("nemochonk: the host chooses the experts of a decode token, {why}"); }
@@ -1000,6 +1014,7 @@ impl<'a> NemoModel<'a> {
             pins: pins.into_iter().collect(),
             ways: Default::default(),
             all: None,
+            _lora: lora,
             _repacked: packs.boxes,
             homed,
             _homes: homes,
@@ -2279,7 +2294,7 @@ impl<'a> NemoModel<'a> {
             let p = &d.parts[0];
             let Some((owned, ts)) = d.tensors(p, &[&all[..]]) else { return false };
             let run = || -> Option<()> {
-                for i in 0..4 { p.be.gemm_dense(&ts[i], nt, c.cur.addr(), n, addr(i), widths[i], 0).ok()?; }
+                p.be.adapters_after(&mut || (0..4).try_for_each(|i| p.be.gemm_dense(&ts[i], nt, c.cur.addr(), n, addr(i), widths[i], 0))).ok()?;
                 if sel_on {
                     // The indexer query reads the layer-normed block input (in `c.upd` until the output lands there).
                     p.be.vit_norm(c.cur.addr(), c.upd.addr(), dkv.qw.addr(), dkv.qb.addr(), nt, n, cfg.norm_eps).ok()?;

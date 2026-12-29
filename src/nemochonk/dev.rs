@@ -475,18 +475,18 @@ impl NemoDev {
         let AttnDims { nh, hd, id, .. } = dims;
         self.mixer_io(d, il, nt, read, eps, &|| {
             let (cur, b) = (Self::a(&self.cur), &*p.be);
-            let mv = |i: usize, x: u64, xs: usize, y: &Buf, ys: usize| if nt == 1 { b.gemv(&ts[i], x, Self::a(y)).ok() } else { b.gemvn(&ts[i], x, xs, Self::a(y), ys, nt).ok() };
-            step_beside(d, beside, 0, || mv(3, cur, self.n, &self.ik, id))?;
-            step_beside(d, beside, 1, || {
+            let mv = |i: usize, x: u64, xs: usize, y: &Buf, ys: usize| if nt == 1 { b.gemv(&ts[i], x, Self::a(y)) } else { b.gemvn(&ts[i], x, xs, Self::a(y), ys, nt) };
+            step_beside(d, beside, 0, || mv(3, cur, self.n, &self.ik, id).ok())?;
+            step_beside(d, beside, 1, || b.adapters_after(&mut || {
                 mv(0, cur, self.n, &self.q, nh * hd)?;
                 mv(1, cur, self.n, &self.k, hd)?;
                 mv(2, cur, self.n, &self.v, hd)
-            })?;
+            }).ok())?;
             for t in 0..nt {
                 b.nemo_kv(Self::row(&self.k, t, hd), Self::row(&self.v, t, hd), Self::row(&self.ik, t, id), Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic), pos + t, hd, id, norm_eps).ok()?;
                 b.nemo_attn(Self::row(&self.q, t, nh * hd), Self::a(&kv.kc), Self::a(&kv.vc), Self::row(&self.att, t, nh * hd), pos + t + 1, hd, nh, 1.0 / (hd as f32).sqrt()).ok()?;
             }
-            mv(4, Self::a(&self.att), nh * hd, &self.upd, self.n)
+            mv(4, Self::a(&self.att), nh * hd, &self.upd, self.n).ok()
         })?;
         drop(owned);
         Some(())
