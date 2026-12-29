@@ -1728,10 +1728,21 @@ pub(crate) mod dev {
         }
         fn tensors_on(p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<GpuTensor>)> {
             let (b, ptrs) = Self::weights_on(p, sides)?;
-            Some((b, Self::as_tensors(sides, ptrs)))
+            Some((b, Self::as_tensors(&p.ts, sides, ptrs)))
         }
-        fn as_tensors(sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
-            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect()
+        fn as_tensors(resident: &[GpuTensor], sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
+            // stage_weights_on validated the part and index. The device copy can have a
+            // different type (notably F16 uploaded as F32). Staging copies raw GGUF bytes.
+            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| {
+                let id = m.gpu.expect("stage_weights_on requires device weights");
+                if id == STAGED {
+                    GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)
+                } else {
+                    let t = &resident[(id & ((1 << SHIFT) - 1)) as usize];
+                    debug_assert_eq!(t.ptr, a);
+                    t.clone()
+                }
+            }).collect()
         }
         /// The device addresses of the matrices of `sides`, in order. The staged ones are copied into one buffer (the
         /// first value; the caller keeps it until the results are read): one allocation for the chunk, because an
@@ -1881,7 +1892,7 @@ pub(crate) mod dev {
                 let mut slots = p.slots.lock().unwrap();
                 if slots.len() < bytes { *slots = p.be.alloc(bytes).ok()?; }
                 let ptrs = Self::stage_weights_on(p, &sides, &slots, 0)?;
-                (slots.clone(), Self::as_tensors(&sides, ptrs))
+                (slots.clone(), Self::as_tensors(&p.ts, &sides, ptrs))
             } else {
                 Self::tensors_on(p, &sides)?
             };

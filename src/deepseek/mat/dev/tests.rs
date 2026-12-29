@@ -1280,3 +1280,38 @@ fn rows_count_as_written_only_once_their_attention_has_its_scratch() {
     drop(d);
     tier_set(None);
 }
+
+#[test]
+fn batched_views_keep_uploaded_and_staged_formats_on_secondary_device() {
+    let a = Mat { data: &[0; 8], ty: GgmlType::F16, rows: 1, cols: 4, cpu: false, gpu: Some(1 << SHIFT), scale: 0.5 };
+    let b = Mat { gpu: Some(STAGED), ..a };
+    let uploaded = GpuTensor::new(GgmlType::F32, 1, 4, Buf::new(64, 16, ())).with_scale(a.scale);
+    let views = Dev::as_tensors(&[uploaded], &[&[a, b]], vec![64, 128]);
+    assert_eq!((views[0].ty, views[0].ptr, views[0].scale), (GgmlType::F32, 64, 0.5));
+    assert_eq!((views[1].ty, views[1].ptr, views[1].scale), (GgmlType::F16, 128, 0.5));
+}
+
+#[test]
+#[ignore = "requires a GPU, set STRATA_TEST_BACKENDS to select a backend"]
+fn uploaded_f16_batch_projects_the_first_column() -> anyhow::Result<()> {
+    let kinds = std::env::var("STRATA_TEST_BACKENDS").unwrap_or_else(|_| "vulkan".into());
+    let (rows, cols) = (64, 256);
+    let bytes: Vec<u8> = (0..rows * cols).flat_map(|i| {
+        half::f16::from_f32((i / cols) as f32 / 64.0).to_le_bytes()
+    }).collect();
+    let m = Mat { data: &bytes, ty: GgmlType::F16, rows, cols, cpu: false, gpu: Some(0), scale: 1.0 };
+    for kind in kinds.split(',') {
+        let be = crate::backend::open(Some(kind), 0)?;
+        let resident = be.upload(&Tensor { ty: m.ty, rows, cols, data: m.data, scale: m.scale })?;
+        let ptr = resident.ptr;
+        let views = Dev::as_tensors(&[resident], &[&[m]], vec![ptr]);
+        let mut input = vec![0f32; cols];
+        input[0] = 1.0;
+        let (x, y) = (be.alloc(cols * 4)?, be.alloc(rows * 4)?);
+        be.put(&input, &x, 0)?;
+        be.gemv(&views[0], x.addr(), y.addr())?;
+        let out = be.get::<f32>(&y, 0, rows)?;
+        for (r, value) in out.into_iter().enumerate() { assert_eq!(value, r as f32 / 64.0, "{kind} row {r}"); }
+    }
+    Ok(())
+}
