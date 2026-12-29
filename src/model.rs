@@ -10,7 +10,7 @@ use crate::cpu_moe::{self, Q8K};
 mod delta_avx2;
 use crate::mellum::cpu as mellum;
 use rayon::prelude::*;
-use crate::weights::{Tensor, Weights};
+use crate::weights::{LoraTarget, Tensor, Weights};
 use anyhow::Context;
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,7 +43,9 @@ pub struct Model<'a> {
     /// Mellum-specific local SWA NeoX + global YaRN RoPE profiles.
     mellum_rope: Option<mellum::MellumRope>,
     fast_matvec: bool,
-    /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
+    /// The model runs on a GPU (`load_for_gpu`), whose products add the adapters that stay `beside_on_gpu`.
+    gpu_deltas: bool,
+    /// LoRA deltas added at run time instead of baked, keyed by the base tensor's data address: all of them on the fast CPU path.
     lora_rt: HashMap<usize, Vec<RtLora>>,
     #[cfg(feature = "cvec")]
     cvec: Option<crate::cvec::CvecHost>,
@@ -52,7 +54,30 @@ pub struct Model<'a> {
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
-struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
+struct RtLora { name: String, mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
+
+/// The run-time adapters of one matrix joined (`Model::run_time_factors`); `at`: the address of its weights.
+pub(crate) struct RunTimeFactors { pub name: String, pub at: usize, pub rows: usize, pub cols: usize, pub factors: std::sync::Arc<crate::backend::Factors> }
+
+/// The dense matrices whose products on a GPU all go through `Backend::gemv`, `gemvq`, `gemvq2` or `gemm_dense` with x itself at hand,
+/// so that an adapter can stay beside them. The others (hyper-connections, per-layer embeddings) are baked.
+const GPU_TARGETS: [&str; 17] = ["attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv", "attn_gate", "ssm_out", "ssm_beta", "ssm_alpha",
+    "ffn_gate", "ffn_up", "ffn_down", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_inp", "ffn_gate_inp_shexp"];
+
+/// The matrices of `targets` whose adapters stay beside them on a GPU: those it can add to, as long as the factors take less VRAM than the
+/// F32 copy a baked matrix is. One that is F32 already loses nothing by baking, and saves the launches.
+fn beside_on_gpu(w: &Weights, targets: &[LoraTarget]) -> anyhow::Result<std::collections::HashSet<String>> {
+    use crate::{backend::{Factors, upload_type}, quant::GgmlType::F32};
+    let mut ranks = HashMap::<&str, usize>::new();
+    for t in targets { *ranks.entry(&t.name).or_default() += t.rank; }
+    let mut out = std::collections::HashSet::new();
+    for (name, rank) in ranks {
+        let known = name == "output.weight" || name.strip_prefix("blk.").and_then(|n| n.split_once('.')).and_then(|(_, n)| n.strip_suffix(".weight")).is_some_and(|n| GPU_TARGETS.contains(&n));
+        let t = w.get(name)?;
+        if known && upload_type(t.ty) != F32 && Factors::bytes(rank, t.rows, t.cols) < 4 * t.rows * t.cols { out.insert(name.to_string()); }
+    }
+    Ok(out)
+}
 
 #[inline]
 pub(crate) fn rope_cs_slice<'a>(
@@ -598,6 +623,13 @@ impl<'a> Model<'a> {
     }
 
     pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
+        Self::load_mode(g, aux, loras, fast_matvec, false)
+    }
+
+    /// `load_with_aux` for a `GpuModel`: adapters on dense matrices stay beside them where that takes less than an F32 copy (`beside_on_gpu`).
+    pub fn load_for_gpu(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> { Self::load_mode(g, aux, loras, false, true) }
+
+    fn load_mode(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool, gpu_deltas: bool) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
@@ -834,6 +866,7 @@ impl<'a> Model<'a> {
             rope_default,
             mellum_rope,
             fast_matvec,
+            gpu_deltas,
             lora_rt: HashMap::new(),
             #[cfg(feature = "cvec")]
             cvec: None,
@@ -860,12 +893,15 @@ impl<'a> Model<'a> {
         self.loras = loras;
         // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
         // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
-        // to the quantized product instead; the reference path and the GPU upload keep the baked tensors. `output.weight` is never
-        // baked here, to avoid multi-GB F32 vocab copies: the CPU adds its delta at run time, `GpuModel::load_part` takes it from `loras`.
+        // to the quantized product instead, and so it is on a GPU, where the copies took the room of experts and four times
+        // the reads (issue #305). The reference path keeps the baked tensors, a GPU those that are not `beside_on_gpu`.
+        // `output.weight` is never baked here, to avoid multi-GB F32 vocab copies: its delta is added at run time on the CPU,
+        // and `GpuModel::load_part` takes it from `loras` where the products add no adapters.
         let mut targets = self.w.lora_targets(&self.loras)?;
         if !self.fast_matvec {
+            let beside = if self.adapters_beside() { beside_on_gpu(&self.w, &targets)? } else { Default::default() };
             let baked: Vec<_>;
-            (targets, baked) = targets.into_iter().partition(|t| t.name == "output.weight");
+            (targets, baked) = targets.into_iter().partition(|t| t.name == "output.weight" || beside.contains(&t.name));
             self.w.bake_lora(&baked)?;
         }
         // The virtual blocks of a looped model name the same weights again: once is enough.
@@ -873,10 +909,54 @@ impl<'a> Model<'a> {
         for t in targets {
             let at = self.w.get(&t.name)?.data.as_ptr() as usize;
             if !seen.insert((at, t.a.as_ptr())) { continue; }
-            self.lora_rt.entry(at).or_default().push(RtLora { mult: t.mult, rank: t.rank, a: t.a.to_vec(), b: t.b });
+            self.lora_rt.entry(at).or_default().push(RtLora { name: t.name, mult: t.mult, rank: t.rank, a: t.a.to_vec(), b: t.b });
         }
         if self.fast_matvec && !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }
         Ok(())
+    }
+
+    /// Whether the products of a `GpuModel` add the adapters themselves, that of `output.weight` too (`Backend::adapter_steps`). Otherwise
+    /// they are baked, and `GpuModel::load_part` sees to `output.weight`.
+    pub(crate) fn adapters_beside(&self) -> bool { self.gpu_deltas && self.cfg.hadamard.is_none() }
+
+    /// The adapters added at run time joined by matrix, those of a block behind each other.
+    pub(crate) fn run_time_factors(&self) -> anyhow::Result<Vec<RunTimeFactors>> {
+        use crate::backend::Factors;
+        let mut all: Vec<_> = self.lora_rt.iter().collect();
+        all.sort_by(|a, b| a.1[0].name.cmp(&b.1[0].name));
+        let mut out: Vec<RunTimeFactors> = vec![];
+        for (&at, ls) in all {
+            let (rows, cols, name) = (ls[0].b.len() / ls[0].rank, ls[0].a.len() / ls[0].rank, ls[0].name.clone());
+            // A block has at most this many; matrices cut from one share A.
+            let near: Vec<_> = out.iter().rev().take(GPU_TARGETS.len()).map(|f| f.factors.clone()).collect();
+            let factors = Factors::join(rows, &ls.iter().map(|l| (l.rank, &l.a[..], &l.b[..], l.mult)).collect::<Vec<_>>(), &near).with_context(|| format!("lora: {name}"))?;
+            out.push(RunTimeFactors { name, at, rows, cols, factors: std::sync::Arc::new(factors) });
+        }
+        Ok(out)
+    }
+
+    /// For tests: F32 copies in the place of all quantized matrices but those `keep` names, the run-time adapters beside them as they were.
+    #[cfg(test)]
+    pub(crate) fn on_f32(&mut self, keep: impl Fn(&str) -> bool) {
+        let names: std::collections::BTreeSet<String> = self.w.g.tensors.keys().chain(self.w.built.keys()).cloned().collect();
+        let mut moved = HashMap::new();
+        for name in names {
+            let t = self.w.get(&name).unwrap();
+            if keep(&name) || t.ty == crate::quant::GgmlType::F32 { continue; }
+            let at = self.w.put_f32(&name).data.as_ptr() as usize;
+            moved.insert(name, at);
+        }
+        self.lora_rt = std::mem::take(&mut self.lora_rt).into_iter().map(|(at, ls)| (moved.get(&ls[0].name).copied().unwrap_or(at), ls)).collect();
+    }
+    /// The matrices whose adapters are added at run time.
+    #[cfg(test)]
+    pub(crate) fn run_time_names(&self) -> Vec<String> { let mut v: Vec<_> = self.lora_rt.values().map(|l| l[0].name.clone()).collect(); v.sort(); v }
+
+    /// The bytes the run-time adapters of the matrices `of` names take on a GPU, about.
+    pub(crate) fn run_time_bytes(&self, of: impl Fn(&str) -> bool) -> usize {
+        self.lora_rt.values().filter(|ls| of(&ls[0].name)).map(|ls| {
+            crate::backend::Factors::bytes(ls.iter().map(|l| l.rank).sum(), ls[0].b.len() / ls[0].rank, ls[0].a.len() / ls[0].rank)
+        }).sum()
     }
 
     /// Adds the run-time LoRA deltas of `t` (`lora_rt`) for input `x` (the input `t` reads) to `y`. The same sums as

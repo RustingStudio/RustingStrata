@@ -466,6 +466,19 @@ impl<'a> Weights<'a> {
         Ok(vec![(name.to_string(), vec![0..t.rows])])
     }
 
+    /// For tests: an F32 copy in the place of the matrix `name`.
+    #[cfg(test)]
+    pub(crate) fn put_f32(&mut self, name: &str) -> Tensor<'a> {
+        let t = self.get(name).unwrap();
+        let bytes: Box<[u8]> = t.to_f32().iter().flat_map(|f| f.to_le_bytes()).collect();
+        // As in `bake_lora`; a test never clears it.
+        let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        let t = Tensor { ty: GgmlType::F32, data, scale: 1.0, ..t };
+        self.built.insert(name.to_string(), t);
+        self.baked.insert(name.to_string(), bytes);
+        t
+    }
+
     /// What `loras` add to the dense matrices, by the matrix the forward reads (`read_as`). Says which targets it leaves out.
     pub(crate) fn lora_targets<'l>(&self, loras: &'l [crate::model::Lora]) -> anyhow::Result<Vec<LoraTarget<'l>>> {
         let mut out = vec![];
@@ -482,6 +495,7 @@ impl<'a> Weights<'a> {
                     continue;
                 }
                 let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / entry.rank as f32 } else { lora.scale };
+                if mult == 0.0 { continue; }
                 for (name, rows) in self.read_as(name)? {
                     let b = rows.iter().flat_map(|r| &entry.b[0][r.start * entry.rank..r.end * entry.rank]).copied().collect();
                     out.push(LoraTarget { name, mult, rank: entry.rank, a: &entry.a[0], b });

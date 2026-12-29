@@ -126,6 +126,7 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
 use crate::gpu_arena::weights as arena;
+mod adapters;
 mod dense_stream;
 mod dense_stream_runtime;
 mod host_share;
@@ -739,7 +740,7 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
     let c = &m.cfg;
     if c.n_vocab <= 65536 || !gpu.supports_gemv_rows() { return Ok(None); }
     let Some(out) = output else { return Ok(None); };
-    if out.ty.float_x() { return Ok(None); }
+    if out.ty.float_x() || out.adapter.is_some() { return Ok(None); }
     let Ok(crate::gguf::Value::Arr(arr)) = m.w.g.get("tokenizer.ggml.tokens") else { return Ok(None); };
     if arr.len() != c.n_vocab { return Ok(None); }
 
@@ -1472,13 +1473,16 @@ fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, h
         } else {
             add_weight(&mut total, m.w.get("output_norm.weight"));
         }
-        if let Some(baked) = output_lora_baked_bytes(m, has_lora_rows) {
+        if m.adapters_beside() {
+            add_weight(&mut total, m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")));
+        } else if let Some(baked) = output_lora_baked_bytes(m, has_lora_rows) {
             total = total.saturating_add(baked);
         } else {
             add_weight(&mut total, m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")));
             total = total.saturating_add(output_lora_runtime_bytes(m, has_lora_rows, max_lora_rows));
         }
     }
+    if m.adapters_beside() { total += m.run_time_bytes(|name| in_part(name) || last && name == "output.weight"); }
     total
 }
 
@@ -1658,8 +1662,11 @@ impl<'a> GpuModel<'a> {
         // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);
+        // Prompts run in chunks of 4096 where the chunk follows the room.
+        let loras = adapters::Adapters::upload(m, &*gpu, range.clone(), last, if auto.is_some() { chunk.max(4096) } else { chunk }.min(ctx))?;
         let up_use = |name: &str, usage: crate::backend::WeightUse| -> anyhow::Result<GpuTensor> {
-            arena.upload_with_use(&*gpu, &m.w.get(name)?, usage)
+            let t = m.w.get(name)?;
+            loras.beside(&t, arena.upload_with_use(&*gpu, &t, usage)?)
         };
         let up = |name: &str| -> anyhow::Result<GpuTensor> { up_use(name, crate::backend::WeightUse::Other) };
         let up_mat = |name: &str| -> anyhow::Result<GpuTensor> { up_use(name, crate::backend::WeightUse::Matrix) };
@@ -1704,7 +1711,8 @@ impl<'a> GpuModel<'a> {
                     return Ok(cached.clone());
                 }
             }
-            let gt = arena.upload_with_use(&*gpu, &m.w.layer(il, s)?, usage)?;
+            let t = m.w.layer(il, s)?;
+            let gt = loras.beside(&t, arena.upload_with_use(&*gpu, &t, usage)?)?;
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1969,8 +1977,9 @@ impl<'a> GpuModel<'a> {
         } else { None };
         let mut output_lora: Vec<LoraDown> = Vec::new();
         let output = if last {
+            // One way only: beside the matrix like every other adapter (`Adapters`), or, where the backend has no such step (Metal), below.
             let mut out_adapters = Vec::new();
-            if let Ok(base) = m.w.get("output.weight") {
+            if !m.adapters_beside() && let Ok(base) = m.w.get("output.weight") {
                 for l in &m.loras {
                     if let Some(e) = l.entries.get("output.weight")
                         && e.n_expert == 1 && base.cols == e.in_dim && base.rows == e.out_dim
@@ -2371,7 +2380,7 @@ impl<'a> GpuModel<'a> {
         // `apply_lora_gpu_down`, no graphs, no chunked prefill) stays where the backend has no `lora_rows` (Vulkan) or
         // the experts read rotated inputs.
         let has_exp_lora = m.loras.iter().flat_map(|l| l.entries.keys()).any(|n| n.ends_with(".ffn_down_exps.weight"));
-        let lora_host = !m.loras.is_empty() && (!gpu.has_lora_rows() || c.hadamard.is_some());
+        let lora_host = has_exp_lora && !gpu.has_lora_rows() || !m.loras.is_empty() && c.hadamard.is_some();
         let mut lora_down: HashMap<usize, Vec<LoraDown>> = HashMap::new();
         let mut lora_tmp = None;
         if has_exp_lora && !lora_host {
@@ -2804,6 +2813,7 @@ impl<'a> GpuModel<'a> {
                 mb(per), mb(ca.token_bytes(k)), ca.total_experts() / c.n_expert.max(1),
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
+        loras.all_used(c.n_layer)?;
         let mtp = mtp_head;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -7295,6 +7305,7 @@ impl<'a> GpuModel<'a> {
                             self.mv(down, p("ge"), down.cols, p("ye"), ne, nt)?;
                         } else {
                             let q = sw(down.ty, "ge", "ue", down.cols, nt, "ffq")?;
+                            if q != 0 && down.adapter.is_some() { g.swiglu(p("ge"), p("ue"), nt * down.cols)?; }  // its step reads x itself
                             g.gemvq(down, p("ge"), down.cols, q, p("ye"), ne, nt)?;
                         }
                     }
@@ -7434,6 +7445,8 @@ impl<'a> GpuModel<'a> {
                             dq = swd()?;
                         }
                     }
+                    // The step of the down's adapter reads x itself, which a quantized SwiGLU leaves out.
+                    if sq != 0 && shared.as_ref().is_some_and(|s| s.down.adapter.is_some()) { g.swiglu(p("shg"), p("shu"), nt * c.n_ff_shexp)?; }
                     if sh_gemm {
                         let s = shared.as_ref().unwrap();
                         g.gemm_dense(&s.down, nt, p("shg"), c.n_ff_shexp, p("shy"), ne, 0)?;

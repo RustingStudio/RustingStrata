@@ -77,7 +77,7 @@ fn products_add_the_adapter() {
     let _gpu = common::gpu_lock();
     for (name, g) in backends() {
         let g = &*g;
-        assert!(g.adapter_steps().is_some(), "{name}");
+        assert!(g.adapter_steps().is_some() && rusting_strata::backend::adds_adapters(Some(name)), "{name}");
         // 448 columns are too few for the int8 GEMM's blocks: the f16 kernel takes such a matrix, or hipBLAS.
         // MXFP8 also in NemoChonk's fast mode: a backend may have GEMVs of its own for it, and these add the adapter too.
         for (ty, cols, fast) in [(GgmlType::F32, 512, false), (GgmlType::BF16, 512, false), (GgmlType::Q8_0, 512, false), (GgmlType::Q8_0, 448, false), (GgmlType::MXFP8, 512, false), (GgmlType::MXFP8, 512, true)] {

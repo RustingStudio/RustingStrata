@@ -17,7 +17,7 @@ rustingstrata serve --model MODEL.gguf --lora ADAPTER.gguf:0.8 --ctx 32768
 |---|---|---|
 | `--lora PATH[:SCALE]` | scale 1.0 | The adapter and its strength. Repeatable; adapters add up. |
 
-- It works on the CPU and the GPU (CUDA and Vulkan), in `generate`, `chat`, `serve`, `bench`, `perplexity` and `score`.
+- It works on the CPU and the GPU (CUDA, Vulkan, HIP and Metal), in `generate`, `chat`, `serve`, `bench`, `perplexity` and `score`.
   `calibrate` accepts the flag and ignores it.
 - Windows paths with a drive letter (`C:\adapters\a.gguf`) work with and without a scale.
 - Only the Qwen-family models take adapters: `qwen3`, `qwen3moe`, `qwen3next`, `qwen35`, `qwen35moe`, `qwen4exp`.
@@ -49,10 +49,13 @@ slice for that tensor is applied to every expert.
 
 - With `--fast-cpu` an adapter costs almost nothing: 8.7 tok/s against 8.5 without it (Ternary Bonsai 2B, rank-1
   adapter on 48 tensors, i5-8365U).
-- On CUDA the per-expert `ffn_down_exps` part runs on the GPU, so prefill and decode keep their normal paths. On
-  Vulkan, and on files with rotated experts, an adapter makes prefill run token by token and decode slower. MTP
-  drafts still work.
-- Without `--fast-cpu`, targets such as `attn_output`, `ssm_out`, `ple_value` and `ffn_down_shexp` are held as F32 in
-  host RAM and count toward `--max-ram`. The load prints the tensor count and the MB, and stops with an error when
-  they do not fit. An adapter for every projection of a dense 27B model takes about 100 GB.
-- Output is not compared against llama.cpp with the same adapter.
+- With `--gpu` on CUDA, Vulkan and HIP an adapter is added at run time, y = W x + m B (A x), and the matrix keeps its
+  quantization. The factors take VRAM as F32, B with the rank rounded up to 64. The load prints their size.
+- A target is held as an F32 copy instead where that takes less than its factors, where it is F32 already, and where the GPU
+  has no run-time step: the hyper-connections (`hc_*`), `ple_value`, and every target of a file with rotated inputs. So are
+  all targets but `output.weight` on Metal, and on the CPU without `--fast-cpu`. The copies are made in host RAM and count
+  toward `--max-ram`. The load prints the tensor count and the MB, and stops with an error when they do not fit. On the CPU
+  an adapter for every projection of a dense 27B model takes about 100 GB.
+- On CUDA the per-expert `ffn_down_exps` part runs on the GPU, so prefill and decode keep their normal paths. On Vulkan and
+  HIP an adapter with that part, and on files with rotated experts any adapter, makes prefill run token by token and decode
+  slower. MTP drafts still work.

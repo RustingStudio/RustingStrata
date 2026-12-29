@@ -144,6 +144,10 @@ pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend
     }
 }
 
+/// Whether the backend `open` takes for `kind` adds LoRA adapters beside the matrices (`Backend::adapter_steps`), which a model has to know
+/// before one is open. Metal has no such step.
+pub fn adds_adapters(kind: Option<&str>) -> bool { !(kind == Some("metal") || kind.is_none() && cfg!(target_os = "macos")) }
+
 /// Which usable Vulkan device each GPU index opens, so that an index is the same card on both backends. `cuda` is the
 /// identifier of every CUDA device in CUDA's order (`None`: the driver gives none), `vk` the one of every usable
 /// Vulkan device in the order Vulkan alone would count them. Index i is the position in `vk` of CUDA device i's
