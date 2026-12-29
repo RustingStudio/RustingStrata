@@ -126,6 +126,9 @@ pub struct Gpu {
     /// for f16 or q8 caches, hd 256, groups of up to 16; any other shape keeps `attn_prefill_gather`.
     gather_wmma: bool,
     dp4a: bool,
+    /// Dense prompt GEMMs of MXFP8 matrices on the E4M3 matrix cores (gfx12, only with `STRATA_HIP_FP8_GEMM=1`): x is
+    /// rounded to E4M3, so the results differ from the f16 products', which are the BF16 matrix's to the bit.
+    fp8_gemm: bool,
     /// `argmax_rows` partials.
     am: Buf,
     /// Scratch of the multi-block QSA selection (`qsa_sel_*` in kernels.cu): `QSEL_ROW` ints for each of `QSEL_ROWS`
@@ -587,7 +590,10 @@ impl Gpu {
         for name in kernel_names(hip_wmma && wmma_arch(&arch)) {
             let c = std::ffi::CString::new(name.clone())?;
             let mut f: ffi::Func = std::ptr::null_mut();
-            hip.check(unsafe { (hip.function)(&mut f, module, c.as_ptr()) }, &format!("hipModuleGetFunction({name})"))?;
+            let found = hip.check(unsafe { (hip.function)(&mut f, module, c.as_ptr()) }, &format!("hipModuleGetFunction({name})"));
+            // A compiler without the 8-bit float builtins leaves these out.
+            if found.is_err() && name.starts_with("gemmf8") { continue; }
+            found?;
             // The kernels ask for up to 49 KiB of dynamic shared memory, more than HIP allows by default. The ceiling
             // is the device's opt-in minus what the kernel already uses statically, which the runtime only checks
             // here, so an over-ask is halved instead of failing the backend.
@@ -625,6 +631,7 @@ impl Gpu {
         let gather_wmma = wm && arch.starts_with("gfx12") && std::env::var("STRATA_QSA_GATHER_WMMA").is_ok_and(|v| v == "1");
         let dp4a = dp4a_arch(&arch) && std::env::var("STRATA_HIP_RDNA2").as_deref() == Ok("1")
             && std::env::var_os("STRATA_NO_DP4A").is_none();
+        let fp8_gemm = wm && fns.contains_key("gemmf8_mxfp8") && std::env::var("STRATA_HIP_FP8_GEMM").is_ok_and(|v| v == "1");
         let q8 = alloc_raw(&hip, None, 1)?;
         let q6r = alloc_raw(&hip, None, 1)?;
         let q8_gate = alloc_raw(&hip, None, 1)?;
@@ -633,7 +640,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, dp4a, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, dp4a, fp8_gemm, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -821,7 +828,8 @@ impl Gpu {
 
     fn gemv_cfg(&self, ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
         if Self::float_ty(ty) {
-            let wpb = if rows >= 4096 { 8 } else { 1 };
+            // MXFP8 of 3072 x 4096, read from VRAM: 31 us at one warp a block, 24 at eight.
+            let wpb = if rows >= if ty == GgmlType::MXFP8 { 2048 } else { 4096 } { 8 } else { 1 };
             return (cfg((rows.div_ceil(wpb) as u32, k as u32), 32 * wpb as u32, 0), 1);
         }
         let (rpw, wpb) = (self.rpw(rows, cols, k), Self::gemv_block(k) as usize / 32);
@@ -941,6 +949,27 @@ impl Gpu {
         let reuse = same && q8.1 == key;
         let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
         let int8 = self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
+        if self.fp8_gemm && ty == GgmlType::MXFP8 && tiles == 0 {
+            // The rows share the int8 path's scratch under a key of their own (the top bit), so either path's call drops
+            // the other's rows.
+            let key = Some([x, x_stride as u64, n_x as u64, cols as u64 | 1 << 63]);
+            let (reuse, need) = (same && q8.1 == key, n_x * (cols + 4));
+            if reuse || q8.0.len() >= need || !self.capturing() {
+                if !reuse {
+                    q8.1 = None;
+                    if q8.0.len() < need {
+                        self.check_floor(need)?;
+                        q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
+                    }
+                    launch!(self, "quant_f8x", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, self.ptr(&q8.0), n_x as i32, cols as i32);
+                    q8.1 = key;
+                }
+                let xq = self.ptr(&q8.0);
+                launch!(self, if sm { "gemmf8s_mxfp8" } else { "gemmf8_mxfp8" }, cfg(grid, 256, 0),
+                        wd, nd as i32, xq, xq + (n_x * cols) as u64, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+                return Ok(());
+            }
+        }
         if !int8 {
             if !same { q8.1 = None; }
             launch!(self, &kname(if sm { "gemms" } else { "gemm" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
@@ -1281,6 +1310,9 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 fn kernel_names(wmma: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     v.extend(["rms_norm_rope_pairs", "minicpm5_sigmoid_mul"].map(String::from));
+    // MXFP8 is not among CUDA's types.
+    v.extend(["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm", "gemmf8", "gemmf8s"].map(|p| kname(p, GgmlType::MXFP8)));
+    v.extend(["gemv_mxfp8_p", "gemvn_mxfp8_p", "moe_gemv_mxfp8_p", "quant_f8x"].map(String::from));
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
@@ -2571,6 +2603,7 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rayon::prelude::*;
 
     #[test]
     fn copy_queue_enabled_for_early_staging_or_streaming() {
@@ -2800,6 +2833,140 @@ mod tests {
             // f32 products summed over 64 terms: a few ulps either way, and f16 inputs quantize harder, so compare by
             // relative error against the magnitude of the row's terms.
             assert!(worst < 1e-2 * cols as f32, "rows {rows}: max |diff| = {worst} at {at} (got {}, want {})", got[at], want[at]);
+        }
+    }
+
+    /// MXFP8 bytes with E8M0 scales 2^-15 to 2^-11 and every E4M3 code but the NaNs.
+    fn random_mxfp8(rows: usize, cols: usize, seed: u32) -> Vec<u8> {
+        let mut s = seed.wrapping_mul(2654435761) | 1;
+        let mut rnd = move || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s >> 8 };
+        (0..rows * cols / 32 * 33).map(|i| if i % 33 == 0 { 112 + (rnd() % 5) as u8 } else { (rnd() % 127) as u8 | ((rnd() & 1) as u8) << 7 }).collect()
+    }
+
+    /// `gemmf8_mxfp8` and `gemmf8s_mxfp8` (`STRATA_HIP_FP8_GEMM=1`, forced here) against a host product with x rounded to
+    /// the nearest E4M3 (ties to the even code) under a power of two a row: both tile regimes, partial tiles, strides, the
+    /// three activations and a `SAME_X` call. The distance to the f16 route is what the rounding of x costs.
+    #[test]
+    fn mxfp8_gemm_on_e4m3_x_matches_host() {
+        let Ok(mut g) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        if !g.wmma_gemm() || !g.fns.contains_key("gemmf8_mxfp8") { eprintln!("skipping: no E4M3 matrix cores"); return }
+        let codes: Vec<f64> = (0..127u8).map(|q| { let (e, m) = (q >> 3, (q & 7) as f64); if e == 0 { m / 512.0 } else { (1.0 + m / 8.0) * 2f64.powi(e as i32 - 7) } }).collect();
+        let round = |v: f64| {
+            let i = codes.partition_point(|&c| c < v.abs()).clamp(1, 126);
+            let (lo, hi) = (v.abs() - codes[i - 1], codes[i] - v.abs());
+            let q = if lo < hi || lo == hi && (i - 1) % 2 == 0 { codes[i - 1] } else { codes[i] };
+            q.copysign(v)
+        };
+        for (i, (rows, cols, n)) in [(136usize, 384usize, 300usize), (72, 3072, 33), (24, 3072, 20), (3072, 768, 130), (9216, 320, 129), (512, 3072, 257)].into_iter().enumerate() {
+            let w = random_mxfp8(rows, cols, 5 + i as u32);
+            let mut wf = vec![0f32; rows * cols];
+            crate::quant::dequant_row(GgmlType::MXFP8, &w, &mut wf);
+            let (xs, ys) = (cols + 4, rows + 8);
+            let mut st = 99 + i as u32;
+            let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+            // Rows of different sizes, values over about 20 octaves (into E4M3's subnormals and below), one row of zeros.
+            let x: Vec<f32> = (0..n * xs).map(|k| if k / xs == 1 { 0.0 } else { let a = rnd(); let b = rnd(); a * (b * 28.0 - 6.0 + (k / xs % 7) as f32).exp2().min(300.0) }).collect();
+            let xr: Vec<f64> = x.chunks(xs).flat_map(|r| {
+                let m = r[..cols].iter().fold(0f32, |m, v| m.max(v.abs())) as f64;
+                let k = if m > 0.0 { 7 - m.log2().floor() as i32 } else { 0 };
+                r[..cols].iter().map(|&v| round(v as f64 * 2f64.powi(k)) * 2f64.powi(-k)).collect::<Vec<_>>()
+            }).collect();
+            let want: Vec<f64> = xr.par_chunks(cols).flat_map_iter(|r| wf.chunks(cols).map(|w| w.iter().zip(r).map(|(a, b)| *a as f64 * b).sum::<f64>()).collect::<Vec<_>>()).collect();
+            let up = |b: &[u8]| { let d = g.alloc(b.len()).unwrap(); g.htod(b, &d, 0).unwrap(); d };
+            let t = GpuTensor::new(GgmlType::MXFP8, rows, cols, up(&w)).with_scale(0.5);
+            let gx = g.alloc(4 * x.len()).unwrap();
+            let gy = g.alloc(4 * n * ys).unwrap();
+            g.fp8_gemm = true;
+            let b: &dyn Backend = &g;
+            b.put(&x, &gx, 0).unwrap();
+            let y0: Vec<f32> = (0..n * ys).map(|k| (k % 17) as f32 * 0.25 - 2.0).collect();
+            let run = |act: i32| -> Vec<f32> {
+                b.put(&y0, &gy, 0).unwrap();
+                b.gemm_dense(&t, n, gx.addr(), xs, gy.addr(), ys, act).unwrap();
+                b.sync().unwrap();
+                b.get(&gy, 0, n * ys).unwrap()
+            };
+            let dist = |got: &[f32], f: &dyn Fn(f64, f64) -> f64| {
+                let (mut num, mut den) = (0f64, 0f64);
+                for r in 0..n { for c in 0..ys {
+                    let (v, o) = (got[r * ys + c] as f64, y0[r * ys + c] as f64);
+                    if c >= rows { assert_eq!(v, o, "a value past the rows was written"); continue; }
+                    let t = f(want[r * rows + c] * 0.5, o);
+                    (num, den) = (num + (v - t).powi(2), den + t.powi(2));
+                } }
+                (num / den).sqrt()
+            };
+            let stored = run(0);
+            let e = [dist(&stored, &|p, _| p), dist(&run(1), &|p, o| p * o / (1.0 + (-o).exp())), dist(&run(2), &|p, o| p + o)];
+            assert_eq!(stored, run(SAME_X), "{rows} x {cols}, {n}: SAME_X");
+            g.fp8_gemm = false;
+            let b: &dyn Backend = &g;
+            b.gemm_dense(&t, n, gx.addr(), xs, gy.addr(), ys, 0).unwrap();
+            b.sync().unwrap();
+            let exact: Vec<f32> = b.get(&gy, 0, n * ys).unwrap();
+            eprintln!("E4M3 x, {rows} x {cols}, {n} positions: rel err {:.1e} / {:.1e} / {:.1e} (store, SwiGLU, add); f16 x is {:.1e} off", e[0], e[1], e[2], dist(&exact, &|p, _| p));
+            assert!(e.iter().all(|&e| e < 1e-6), "{rows} x {cols}, {n}: {e:?}");
+        }
+    }
+
+    /// Time of one-token GEMVs (and `gemvn` of 2 to 4) and of prompt GEMMs of NemoChonk's dense shapes: BF16, Q8_0 and MXFP8.
+    #[test]
+    #[ignore]
+    fn bench_mxfp8_dense() {
+        let Ok(mut g) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        g.margin.store(3 << 30, std::sync::atomic::Ordering::Relaxed);
+        let time = |g: &Gpu, f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            while t.elapsed().as_millis() < 100 { for _ in 0..4 { f(); } g.sync().unwrap(); }
+            let (t, mut n) = (std::time::Instant::now(), 0);
+            while t.elapsed().as_millis() < 200 { for _ in 0..20 { f(); } n += 20; g.sync().unwrap(); }
+            t.elapsed().as_secs_f64() / n as f64
+        };
+        // One piece of random blocks repeated: the kernels' time does not depend on the values.
+        let load = |g: &Gpu, ty: GgmlType, rows: usize, cols: usize| {
+            let part = 8.min(rows);
+            let bytes: Vec<u8> = match ty {
+                GgmlType::MXFP8 => random_mxfp8(part, cols, 3),
+                GgmlType::BF16 => (0..part * cols).flat_map(|i| half::bf16::from_f32((i * 37 % 101) as f32 / 50.0 - 1.0).to_le_bytes()).collect(),
+                _ => (0..part * ty.row_bytes(cols as u64)).map(|i| if i % 34 == 1 { 0x20 } else { (i * 37 % 101) as u8 }).collect(),
+            };
+            let b = g.alloc(bytes.len() / part * rows).unwrap();
+            for r in (0..rows).step_by(1024 * part) { g.htod(&bytes.repeat(1024.min((rows - r) / part)), &b, bytes.len() / part * r).unwrap(); }
+            GpuTensor::new(ty, rows, cols, b)
+        };
+        eprintln!("{:<8} {:>6} x {:<5} {:>9} {:>8}   gemvn of 2 / 3 / 4 inputs", "GEMV", "rows", "cols", "us", "GB/s");
+        for (rows, cols) in [(9216, 3072), (4096, 3072), (3072, 4096), (12288, 3072), (262144, 3072), (3072, 6144), (3072, 768), (768, 3072), (512, 3072), (72, 3072), (24, 3072)] {
+            for ty in [GgmlType::BF16, GgmlType::Q8_0, GgmlType::MXFP8] {
+                // Copies of 400 MB in all, one after the other: each launch then reads VRAM, as a decode step does. The same
+                // matrix again would come from the card's 64 MB cache.
+                let all = load(&g, ty, rows * (400_000_000 / (ty.row_bytes(cols as u64) * rows)).max(1), cols);
+                let next = std::cell::Cell::new(0);
+                let w = || {
+                    let i = next.replace((next.get() + 1) % (all.rows / rows));
+                    let mut w = all.clone();
+                    w.rows = rows;
+                    w.ptr += (i * w.bytes()) as u64;
+                    w
+                };
+                let (x, y) = (g.alloc(16 * cols).unwrap(), g.alloc(16 * rows).unwrap());
+                (&g as &dyn Backend).put(&vec![0.5f32; 4 * cols], &x, 0).unwrap();
+                let t = time(&g, &|| g.gemv(&w(), x.addr(), y.addr()).unwrap());
+                let n: Vec<String> = (2..=4).map(|nt| format!("{:.2}", 1e6 * time(&g, &|| g.gemvn(&w(), x.addr(), cols, y.addr(), rows, nt).unwrap()))).collect();
+                eprintln!("{:<8} {rows:>6} x {cols:<5} {:>9.2} {:>8.1}   {}", ty.name(), 1e6 * t, w().bytes() as f64 / t / 1e9, n.join(" / "));
+            }
+        }
+        eprintln!("GEMM of 2048 positions, ms: BF16 / Q8_0 (int8 x) / MXFP8 / MXFP8 on E4M3 x");
+        for (rows, cols) in [(9216, 3072), (4096, 3072), (3072, 4096), (3072, 768), (768, 3072), (72, 3072)] {
+            let n = 2048;
+            let (x, y) = (g.alloc(4 * n * cols).unwrap(), g.alloc(4 * n * rows).unwrap());
+            (&g as &dyn Backend).put(&vec![0.5f32; n * cols], &x, 0).unwrap();
+            let mut t = vec![];
+            for (ty, f8) in [(GgmlType::BF16, false), (GgmlType::Q8_0, false), (GgmlType::MXFP8, false), (GgmlType::MXFP8, true)] {
+                let w = load(&g, ty, rows, cols);
+                g.fp8_gemm = f8 && g.fns.contains_key("gemmf8_mxfp8");
+                t.push(format!("{:.3}", 1e3 * time(&g, &|| g.gemm_dense(&w, n, x.addr(), cols, y.addr(), rows, 0).unwrap())));
+            }
+            eprintln!("{rows:>6} x {cols:<5} {}", t.join(" / "));
         }
     }
 

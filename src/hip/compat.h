@@ -225,6 +225,18 @@ __device__ __forceinline__ strata_i8 strata_i8_zero() {
     for (int i = 0; i < 8; i++) z[i] = 0;
     return z;
 }
+
+// ---- E4M3 matrix cores (gfx12 only): D[16x16] += A[16x16] * B^T[16x16], E4M3 operands, f32 accumulator ----
+// The fragments and D are those of the int8 form. A code 0x7F or 0xFF is a NaN here.
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12)
+#define STRATA_WMMA_FP8 1
+__device__ __forceinline__ strata_f8 strata_wmma_fp8(strata_ik a, strata_ik b, strata_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+#endif
+#endif
+#ifndef STRATA_WMMA_FP8
+#define STRATA_WMMA_FP8 0
 #endif
 
 }  // namespace strata_hip
