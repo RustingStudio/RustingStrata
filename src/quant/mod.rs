@@ -778,6 +778,34 @@ pub fn bf16_blocks_to_mxfp8(bf16: &[u8], out: &mut [u8]) -> bool {
     true
 }
 
+/// The blocks of `bf16_blocks_to_mxfp8` with every value rounded to the nearest E4M3 code (ties to even) under the block's
+/// smallest power-of-two scale that keeps its largest magnitude within 448: `_encode_mxfp8_block_rows` of papillon's
+/// tools/convert_nemochonk_mxfp8.py, Basalt's `mxfp8_own`. An all-zero block has scale byte 0, and what rounds to zero is
+/// +0. False at the first block with a NaN or an infinity, with `out` then partly written.
+pub fn bf16_blocks_to_mxfp8_rounded(bf16: &[u8], out: &mut [u8]) -> bool {
+    debug_assert_eq!(bf16.len() / 64 * 33, out.len());
+    for (src, dst) in bf16.chunks_exact(64).zip(out.chunks_exact_mut(33)) {
+        let mut v = [0u32; 32];
+        for (x, b) in v.iter_mut().zip(src.chunks_exact(2)) { *x = (u16::from_le_bytes([b[0], b[1]]) as u32) << 16; }
+        let amax = v.iter().fold(0, |m, x| m.max(x & 0x7FFF_FFFF));
+        let exp = (amax >> 23) as i32;
+        if exp == 255 { return false; }
+        // 448 is 1.75 * 2^8.
+        let k = if exp == 0 { -127 } else { (exp - 135 + (amax & 0x7F_FFFF > 0x60_0000) as i32).clamp(-127, 127) };
+        dst[0] = (k + 127) as u8;
+        let inv = if k == 127 { f32::from_bits(0x0040_0000) } else { f32::from_bits(((127 - k) as u32) << 23) };
+        for (q, &x) in dst[1..].iter_mut().zip(&v) {
+            let a = f32::from_bits(x & 0x7FFF_FFFF) * inv;
+            // A normal code is the float's exponent and top 3 mantissa bits, a subnormal one counts steps of 2^-9.
+            let bits = a.to_bits().min(0x43E0_0000);
+            let normal = bits.wrapping_sub(0x3BF8_0001).wrapping_add(bits >> 20 & 1) >> 20;
+            let code = if bits < 0x3C80_0000 { (a * 512.0).round_ties_even() as u32 } else { normal } as u8;
+            *q = code | if code != 0 { (x >> 24) as u8 & 0x80 } else { 0 };
+        }
+    }
+    true
+}
+
 /// NVFP4: 64 values as four sub-blocks of 16, each with a UE4M3 scale `d[s]`, then 32 bytes of E2M1 codes.
 fn nvfp4(b: &[u8], y: &mut [f32]) {
     unpack_nvfp4(b, |i, code, scale, offset| y[i] = affine_value(code, scale, offset));

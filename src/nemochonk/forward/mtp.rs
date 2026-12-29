@@ -81,17 +81,20 @@ impl<'a> NemoModel<'a> {
                 up_sh: m("ffn_up_shexp")?, down_sh: m("ffn_down_shexp")?,
             })),
         };
+        let eh_proj = m("nextn.eh_proj")?;
+        let packs = packs.into_inner();
+        packs.report("nemochonk MTP head");
         let min_ctx = std::env::var("STRATA_NEMO_MTP_MIN_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let min_p = std::env::var("STRATA_NEMO_MTP_MIN_P").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
         let head = Head {
             layer,
-            eh_proj: m("nextn.eh_proj")?,
+            eh_proj,
             enorm: v("nextn.enorm.weight")?,
             hnorm: v("nextn.hnorm.weight")?,
             shared_norm: v("nextn.shared_head_norm.weight")?,
             kv: Kv::default(), done: 0, hs: vec![], snap: None, undo: None, drafts: (0, 0),
             min_ctx, min_p,
-            _repacked: packs.into_inner().boxes,
+            _repacked: packs.boxes,
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
         self.mtp = Some(head);
