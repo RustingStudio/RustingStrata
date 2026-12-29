@@ -1793,9 +1793,15 @@ impl<'a> Model<'a> {
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
+        let flash_enabled = mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled();
+        // Flash attention consumes physical slots in chronological logical order.
+        let physical_cells = if flash_enabled && window > 0 {
+            cells.iter().map(|&t| swa::ring_slot(t, window)).collect::<Vec<_>>()
+        } else { Vec::new() };
+        let flash_cells = if flash_enabled && window > 0 { &physical_cells[..] } else { cells };
         if flash_attention::try_attention(
-            mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled(),
-            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks, red,
+            flash_enabled,
+            &q, &mut out, kc, vc, nh, nkv, hd, scale, flash_cells, c.attn_sinks, red,
         ) {
             // Handled by blocked CPU Flash Attention (Mellum default or STRATA_CPU_FLASH_ATTN=1).
         } else if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
