@@ -48,7 +48,7 @@ REGISTRY = [
                      "rounded to f16 on the other, so the two GEMMs multiply different numbers.",
         "measured": "3.17e-3 .. 4.08e-3 relative L2 per-op (docs/V100-results.md:303-310)",
         "arm": "STRATA_MMQ= forces the f16 GEMM on Vulkan and isolates this entry",
-        "follow_up": "M3-T5 (Vulkan parity gap, docs/ROADMAP.md:351)",
+        "follow_up": "M3-T5 (Vulkan parity gap)",
     },
     {
         "id": "f16-round-vs-trunc",

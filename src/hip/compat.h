@@ -4,7 +4,7 @@
 // headers give it for free (warp intrinsics, packed-byte helpers, the f16 SIMD ops) from HIP.
 //
 // The portable intrinsic implementations are adapted from Strata's include/strata/hip_compat/intrinsics.hpp
-// (MIT, (c) 2025 Niko1221); see THANKS.md. They assume the wave32 model the kernels are written for (lane =
+// (MIT, (c) 2025 Niko1221). They assume the wave32 model the kernels are written for (lane =
 // threadIdx.x & 31), which is the default wavefront size on RDNA (gfx10+) — the same assumption the CUDA source
 // makes about a warp.
 // Prepended to a concatenated source string, so a plain include guard: `#pragma once` would warn in a main file.

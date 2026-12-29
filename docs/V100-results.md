@@ -41,7 +41,7 @@ Measured with `llama-server` (`/completion`, `cache_prompt: false`, temp 0):
 - Before the fix, any chunked prefill on Vulkan ended with
   `Xid 13 SKEDCHECK18_L1_CONFIG_TOO_SMALL` and a lost device.
 - sm_80 `mma` and `cp.async` do not exist on sm_70: the CUDA backend requires
-  the port described in `docs/ROADMAP.md`.
+  a port for sm_70.
 
 ## 2026-11-07 — M0-T4 shared-memory preflight validation (Vulkan, V100)
 

@@ -190,7 +190,6 @@ high utilization; it trips only near the floor or on detected spill, pagefile gr
 - [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
   AMD notes, the HIP backend.
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
-- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
 
 ## Development
 

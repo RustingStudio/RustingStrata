@@ -484,7 +484,7 @@ masked route. This is a numerical tolerance check, not a claim of bitwise parity
 
 The compatibility shim `src/hip/compat.h` follows the structure and several implementations of
 `include/strata/hip_compat/intrinsics.hpp` from the Strata project (MIT, (c) 2025 Niko1221,
-https://github.com/Niko1221/Strata). See [THANKS.md](../THANKS.md).
+https://github.com/Niko1221/Strata).
 
 `attn_prefill_gather_wmma` in `src/cuda/kernels.cu` follows the design of hipfire's
 `indexed_attention_gathered_wmma_f16_gfx1201` (Apache-2.0, https://github.com/warpfront/hipfire).
