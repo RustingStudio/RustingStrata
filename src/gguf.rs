@@ -408,6 +408,17 @@ impl Gguf {
         (&m.1, (*o as u64) + t.offset)
     }
 
+    /// Whether `move_out` can move `t`: outside Linux not from the anonymous memory of `--arena`, which it cannot give back.
+    pub fn can_move_out(&self, t: &TensorInfo) -> bool { cfg!(target_os = "linux") || !matches!(self.files[t.file].0.0, Bytes::Anon(_)) }
+
+    /// The RAM that must stay free while `move_out` moves `t`: 6 GB, or 2 GB where `--arena` holds the file in anonymous
+    /// memory, whose pages each move gives back. That file was read with 6 GB to spare, so no tensor of a file that just
+    /// fits would pass the larger one. With `--watchdog` at least 1 GB more than the free RAM at which that ends the process.
+    pub fn move_spare(&self, t: &TensorInfo) -> usize {
+        let spare = if cfg!(target_os = "linux") && matches!(self.files[t.file].0.0, Bytes::Anon(_)) { 2 << 30 } else { 6 << 30 };
+        if crate::memory::ram_guards_enabled() { spare.max((crate::memory::watchdog_floor_mb() as usize + 1024) << 20) } else { spare }
+    }
+
     /// Copy the bytes of `t` to `dst`, where its reader keeps them from now on, and give back the RAM the file held
     /// for them: the page cache of a mapped file, or the anonymous pages of `--arena`, which become a mapping of the
     /// file again (Linux; elsewhere an anonymous tensor is an error). `bytes` still returns the same bytes after it.

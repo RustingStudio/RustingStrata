@@ -2111,6 +2111,8 @@ impl Backend for Vk {
         self.buf_as(bytes, &HOST[..1], true).map(Some)
     }
 
+    fn in_host_mapped(&self, data: &[u8]) -> bool { self.0.st().home_of(data).is_some() }
+
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();

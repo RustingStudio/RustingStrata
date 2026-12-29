@@ -329,6 +329,17 @@ pub struct ExpertCache {
     last_resize: ResizeTelemetry,
 }
 
+/// Whether every routed expert of the MoE layers in `layers` lies in host memory `gpu` copies from in place
+/// (`Backend::in_host_mapped`).
+pub(crate) fn experts_in_place(m: &dyn ExpertSource, gpu: &dyn Backend, layers: impl Iterator<Item = usize>) -> bool {
+    let mut any = false;
+    for il in layers.filter(|&il| m.is_moe(il)) {
+        any = true;
+        if !(0..m.n_expert()).all(|e| m.expert(il, e).is_ok_and(|ts| ts.iter().all(|t| gpu.in_host_mapped(t.data)))) { return false; }
+    }
+    any
+}
+
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
 /// `~/.cache`.
 pub fn cache_dir() -> PathBuf {

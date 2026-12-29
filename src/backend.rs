@@ -363,6 +363,9 @@ pub trait Backend: Send {
     /// place, without the staging buffer: a home for experts outside VRAM (`--arena`). Not zeroed. Its bytes must not
     /// change while a copy from it may be queued. Ok(None): the backend has no such memory (the default) or no room.
     fn alloc_host_mapped(&self, _bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> { Ok(None) }
+    /// Whether all of `data` lies in `alloc_host_mapped` memory of this device, so that `htod` and `htod_side_many`
+    /// copy it in place.
+    fn in_host_mapped(&self, _data: &[u8]) -> bool { false }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: &Buf, _vc: &Buf, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }

@@ -126,6 +126,8 @@ pub(crate) fn make_qwen3moe_sized(path: &Path, layers: usize, n_expert: usize) {
     for l in 0..layers {
         add_t(&format!("blk.{l}.attn_norm.weight"), &[n], 0.0);
         add_t(&format!("blk.{l}.ffn_norm.weight"), &[n], 0.0);
+        add_t(&format!("blk.{l}.attn_q_norm.weight"), &[n], 0.0);
+        add_t(&format!("blk.{l}.attn_k_norm.weight"), &[n], 0.0);
         add_t(&format!("blk.{l}.attn_q.weight"), &[n, n], 0.01);
         add_t(&format!("blk.{l}.attn_k.weight"), &[n, n], 0.01);
         add_t(&format!("blk.{l}.attn_v.weight"), &[n, n], 0.01);
@@ -137,7 +139,7 @@ pub(crate) fn make_qwen3moe_sized(path: &Path, layers: usize, n_expert: usize) {
         add_t(&format!("blk.{l}.ffn_norm_dense.weight"), &[n, n], 0.01);
         add_t(&format!("blk.{l}.ffn_down_exps.weight"), &[n, n, n_expert as u64], 0.01);
     }
-    let n_tensors = 3 + 11 * layers as u64;
+    let n_tensors = 3 + 13 * layers as u64;
     let mut gg = Vec::new();
     gg.extend(b"GGUF");
     gg.extend(3u32.to_le_bytes());
