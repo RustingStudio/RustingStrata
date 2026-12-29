@@ -8,6 +8,7 @@
 pub mod chat;
 mod dev;
 pub mod forward;
+pub mod lora;
 mod route;
 mod ways;
 

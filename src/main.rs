@@ -1120,7 +1120,8 @@ impl Engine {
     /// the prefill chunk into a size; 0 for the architectures without a measurement. Only when `--vram-margin` was
     /// given: without it the budget is the fraction's, as before the floor, but for NemoChonk's prompt path on Vulkan and HIP,
     /// whose chunk scratch grows with `--chunk` past what the fraction leaves free. Called where the architecture is
-    /// known, before its forward opens the GPUs; so it also hands NemoChonk its `--chunk`.
+    /// known, before its forward opens the GPUs; so it also hands NemoChonk its `--chunk`
+    /// and `--lora`.
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
@@ -1132,7 +1133,10 @@ impl Engine {
         // NemoChonk's rows on the card grow with the tokens a session holds, not with the trained context (1M tokens,
         // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
         let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
-        if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk)); }
+        if arch == rusting_strata::nemochonk::ARCH {
+            rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk));
+            rusting_strata::nemochonk::lora::set_loras(self.lora_specs());
+        }
         let hip = self.backend.as_deref() == Some("hip");
         let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, rusting_strata::nemochonk::forward::lends(hip, g.moe.arena));
         if !self.margin_given() {
@@ -1694,7 +1698,7 @@ impl Engine {
     fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
-        if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
+        if !self.lora.is_empty() && arch != rusting_strata::nemochonk::ARCH { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         #[cfg(feature = "cvec")]
         if !matches!(arch, "gemma4" | "glm5-next" | "deepseek41" | rusting_strata::hy4::ARCH)
             && (!self.control_vector.is_empty() || !self.control_vector_scaled.is_empty())
