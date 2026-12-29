@@ -66,7 +66,8 @@ pub enum PleRows {
 pub struct MoeOptions {
     pub arena: bool,
     /// The model moves its routed experts to memory of the GPU driver at load (`Backend::alloc_host_mapped`), straight
-    /// from the file: `--arena` then reads nothing else into RAM, and the file stays mapped.
+    /// from the file, or holds them in place (`Backend::copies_from_file`): `--arena` then reads nothing else into RAM, and
+    /// the file stays mapped.
     pub arena_moves: bool,
     pub pin: bool,
     pub prefill_cpu: bool,

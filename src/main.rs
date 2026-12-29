@@ -98,7 +98,8 @@ struct Engine {
     #[arg(long)]
     fast_cpu: bool,
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
-    /// NemoChonk on Vulkan: the experts alone, as many as fit, in RAM the GPU copies from directly.
+    /// NemoChonk on Vulkan, and Qwen4 and the other MoE models of the main engine on HIP: the experts alone, as many as fit, in RAM the GPU
+    /// copies from directly.
     #[arg(long)]
     arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
@@ -870,12 +871,21 @@ impl Engine {
         self.open_model_with_defer(path, false)
     }
 
-    /// Whether `--arena` moves the experts of the model at `path` from the file to host memory the GPU copies from
-    /// (`nemochonk::forward::expert_homes`): NemoChonk on a card whose backend has such memory.
+    /// Whether `--arena` leaves the file of the model at `path` mapped, because the model takes care of its experts: NemoChonk moves them to
+    /// host memory the GPU copies from (`nemochonk::forward::expert_homes`) on a card whose backend has such memory, and on HIP the MoE models
+    /// of the main engine hold them in the file (`weights::HeldPages`).
     fn arena_moves(&self, path: &Path) -> bool {
-        if !self.arena || std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") || Gguf::arch(path).as_deref() != Some(rusting_strata::nemochonk::ARCH) { return false; }
-        let kind = self.backend.clone().or_else(|| std::env::var("STRATA_DS_BACKEND").ok());
-        self.device.first().and_then(|&d| backend::open(kind.as_deref(), d).ok()).is_some_and(|b| matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_))))
+        if !self.arena { return false; }
+        let nemo = Gguf::arch(path).as_deref() == Some(rusting_strata::nemochonk::ARCH);
+        let kind = if nemo {
+            if std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return false; }
+            self.backend.clone().or_else(|| std::env::var("STRATA_DS_BACKEND").ok())
+        } else {
+            if !self.gpu || self.backend.as_deref() != Some("hip") || !Gguf::head(path).is_ok_and(|g| rusting_strata::config::is_main_moe(&g)) { return false; }
+            self.backend.clone()
+        };
+        self.device.first().and_then(|&d| backend::open(kind.as_deref(), d).ok())
+            .is_some_and(|b| if nemo { matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_))) } else { b.copies_from_file() })
     }
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
