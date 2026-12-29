@@ -730,12 +730,12 @@ impl GpuModel<'_> {
             self.restore_state()?;
             hit
         } else if ckn > stashed {
-            // As the stash below: the state the slot holds (a history this prompt does not continue, unless it is a
-            // kept reply on the stash) is parked for its own conversation, then the checkpoint's state is taken back.
+            // The state the slot holds is parked for its own conversation (a kept reply too: the stash it sits on is
+            // past this checkpoint and goes below), then the checkpoint's state is taken back.
             // Parking may drop the oldest checkpoints to fit `cache_ram`: the chosen one may have moved or gone, so
             // it is found again by its position, owner and tokens; without it the prompt goes on from the stash, or
             // starts over.
-            if !self.reply_on_stash() { self.park()?; }
+            self.park_conversation()?;
             match self.checkpoints.iter().position(|c| !c.sys && c.owner == own && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
                 Some(i) => { self.restore_checkpoint(i)?; ckn }
                 None if stashed > 0 => { self.unstash()?; stashed }
@@ -2717,6 +2717,25 @@ mod tests {
         assert_eq!(on[..6], off[..6], "the alternating turns are served the same with checkpoints on: {on:?}");
         assert_eq!(on[6], 4, "the last turn resumes from the checkpoint at 4 of its own conversation");
         assert_eq!(left, [4]);
+    }
+
+    /// A kept reply, then a prompt that branches off inside the history and resumes from a checkpoint: the reply's
+    /// state is parked first, so the conversation can return to it.
+    #[test]
+    fn a_checkpoint_resume_parks_the_kept_reply() {
+        let path = write_tiny_mtp_gguf("pc_ck_reply", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+        (gm.short, gm.cache_ram, gm.ck_max, gm.ck_step) = (1, 8 << 20, 8, 1);
+        gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7], 2, 6).unwrap();
+        gm.prefill(&[13]).unwrap();
+        gm.save_reply_state(0).unwrap();
+        (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (vec![1, 2, 3, 4, 5, 6, 7, 13], gm.owner, true);
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 19, 20], 2, 5).unwrap();
+        assert_eq!(reused, 4, "the branch resumes from the checkpoint at 4");
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7, 13, 14, 15], 2, 9).unwrap();
+        assert_eq!(reused, 8, "back on the first conversation: the kept reply's state");
     }
 
     #[test]
