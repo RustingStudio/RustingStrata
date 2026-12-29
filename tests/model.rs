@@ -229,7 +229,9 @@ fn qwen4exp_batched_prefill_matches_steps() {
     for (il, (one, batch)) in a.layers.iter().zip(&b.layers).enumerate() {
         let equal = match (one, batch) {
             (Recurrent { conv, s }, Recurrent { conv: bc, s: bs }) => same_bits(conv, bc) && same_bits(s, bs),
-            (Attn { k, v, ik }, Attn { k: bk, v: bv, ik: bik }) => same_kv(k, bk) && same_kv(v, bv) && same_bits(ik, bik),
+            (Attn { k, v, ik, window }, Attn { k: bk, v: bv, ik: bik, window: bw }) => {
+                window == bw && same_kv(k, bk) && same_kv(v, bv) && same_bits(ik, bik)
+            }
             _ => false,
         };
         assert!(equal, "prefill state differs at layer {il}");
