@@ -90,15 +90,32 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
 
 /// The calls of a reply, one `name[ARGS]{json}` body each (the text after each `[TOOL_CALLS]` token): (name,
 /// arguments) each. None when a body has no `[ARGS]`, names a tool outside `tools` (all names allowed when empty), or
-/// its arguments are not a JSON object; only the first call when `parallel` is false.
+/// its arguments are not a JSON object (closing braces too many after it are dropped); only the first call when
+/// `parallel` is false.
 pub fn parse_calls(bodies: &[String], tools: &[Json], parallel: bool) -> Option<Vec<(String, String)>> {
     let known = |n: &str| tools.is_empty() || tools.iter().any(|t| t.get("function").get("name").as_str() == Some(n));
     let calls: Option<Vec<_>> = bodies.iter().take(if parallel { usize::MAX } else { 1 }).map(|b| {
         let (name, args) = b.split_once(ARGS)?;
         let (name, args) = (name.trim(), args.trim());
-        (known(name) && serde_json::from_str::<serde_json::Value>(args).is_ok_and(|v| v.is_object())).then(|| (name.to_string(), args.to_string()))
+        let mut json = serde_json::Deserializer::from_str(args).into_iter::<serde_json::Value>();
+        let object = json.next()?.ok()?.is_object();
+        let (args, rest) = args.split_at(json.byte_offset());
+        (known(name) && object && rest.chars().all(|c| c == '}' || c.is_whitespace())).then(|| (name.to_string(), args.to_string()))
     }).collect();
     calls.filter(|c| !c.is_empty())
+}
+
+/// The calls of a reply to `q` and its `finish_reason`; `stop`: the reply ended by itself or at a stop string, not at
+/// the token limit. As the main engine's server: when the reply broke off inside its last call, the calls before it
+/// stand and the rest is dropped, and at the token limit it still finishes with "length".
+fn reply_calls(bodies: &[String], q: &crate::serve::ChatRequest, stop: bool) -> (Option<Vec<(String, String)>>, &'static str) {
+    let parse = |b: &[String]| if q.tool_calls && !q.tools.is_empty() { parse_calls(b, &q.tools, q.parallel_tool_calls) } else { None };
+    let broke_off = |b: &String| b.split_once(ARGS).is_none_or(|(_, a)| serde_json::from_str::<serde_json::Value>(a).is_err_and(|e| e.is_eof()));
+    let all = parse(bodies);
+    let whole = all.is_some();
+    let calls = all.or_else(|| bodies.split_last().filter(|(last, _)| broke_off(last)).and_then(|(_, before)| parse(before)));
+    let finish = if calls.is_some() && (whole || stop) { "tool_calls" } else if stop { "stop" } else { "length" };
+    (calls, finish)
 }
 
 /// A message's text as the template sees it: its text parts joined without a separator, else its content.
@@ -554,7 +571,6 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         let mut alive = std::time::Instant::now();
-        let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
         let d0 = m.drafts();
         let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
@@ -573,12 +589,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             }
         });
         if let Some(e) = full { crate::say!("request: the reply ends at {} tokens of context: {e:#}", m.toks.len()); }
-        let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
+        let (calls, mut done) = reply_calls(&bodies, q, stopped || hold.stopped);
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();
-        if calls.is_none() && !bodies.is_empty() { tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>()); }
+        if calls.is_none() && !bodies.is_empty() {
+            tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>());
+            if hold.stopped { done = "stop"; }
+        }
         tail += hold.rest();
-        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
             calls.iter().enumerate().map(|(k, (f, a))| {
                 let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}});
@@ -810,6 +828,40 @@ mod tests {
         assert_eq!(parse_calls(&b(&["[ARGS]{}"]), &tools, true), None);
         assert_eq!(parse_calls(&b(&["get_weather{}"]), &tools, true), None);
         assert_eq!(parse_calls(&[], &tools, true), None);
+        // closing braces too many are dropped, anything else after the object is not
+        assert_eq!(parse_calls(&b(&["g[ARGS]{}", r#"get_weather[ARGS]{"at": {"city": "Berlin"}}} }"#]), &tools, true),
+            Some(vec![("g".into(), "{}".into()), ("get_weather".into(), r#"{"at": {"city": "Berlin"}}"#.into())]));
+        assert_eq!(parse_calls(&b(&[r#"get_weather[ARGS]{"city": "Berlin"}, "days": 2}"#]), &tools, true), None);
+    }
+
+    /// A reply of two calls cut after each of its tokens: the finished calls stand, the one it broke off in is dropped.
+    #[test]
+    fn cut_reply_keeps_its_finished_calls() {
+        let tok = tekken();
+        let q = |extra: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{}}}}}},{{"type":"function","function":{{"name":"ping","parameters":{{}}}}}}]{extra}}}"#).as_bytes()).unwrap();
+        let ids = tok.encode(r#"[TOOL_CALLS]ping[ARGS]{}[TOOL_CALLS]get_weather[ARGS]{"city": "München"}"#).unwrap();
+        let second = ids.iter().rposition(|&t| Some(t) == tok.token_id(CALLS)).unwrap();
+        // the call bodies as `serve` collects them
+        let bodies = |ids: &[u32]| {
+            let (mut parts, mut b) = (Parts::new(&tok), Vec::<String>::new());
+            for &t in ids { parts.push(&tok, t, &mut |_, s| { if s.is_empty() { b.push(String::new()); } else { *b.last_mut().unwrap() += s; } true }); }
+            b
+        };
+        let ping = ("ping".to_string(), "{}".to_string());
+        for n in second + 1..ids.len() {
+            assert_eq!(reply_calls(&bodies(&ids[..n]), &q(""), false), (Some(vec![ping.clone()]), "length"), "cut after {n} tokens");
+            assert_eq!(reply_calls(&bodies(&ids[..n]), &q(""), true), (Some(vec![ping.clone()]), "tool_calls"));
+        }
+        let both = Some(vec![ping.clone(), ("get_weather".into(), r#"{"city": "München"}"#.into())]);
+        assert_eq!(reply_calls(&bodies(&ids), &q(""), false), (both.clone(), "tool_calls"));
+        assert_eq!(reply_calls(&bodies(&ids), &q(""), true), (both, "tool_calls"));
+        // the one call asked for is whole
+        assert_eq!(reply_calls(&bodies(&ids[..second + 1]), &q(r#","parallel_tool_calls":false"#), false), (Some(vec![ping]), "tool_calls"));
+        // no finished call, or a last call that is malformed rather than cut: the reply is text
+        assert_eq!(reply_calls(&bodies(&ids[second..ids.len() - 1]), &q(""), false), (None, "length"));
+        assert_eq!(reply_calls(&["ping[ARGS]{}".into(), "nope[ARGS]{}".into()], &q(""), true), (None, "stop"));
+        assert_eq!(reply_calls(&bodies(&ids), &q(r#","tool_choice":"none""#), true), (None, "stop"));
+        assert_eq!(reply_calls(&[], &q(""), true), (None, "stop"));
     }
 
     /// `decode`'s forcing without a model: the "model" prefers `script[i]` at step i (logit 10, the rest 0).
