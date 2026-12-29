@@ -1,0 +1,225 @@
+#version 460
+// Lean 8-lane-per-row (4 rows/Wave32, 32 rows/WG) expert GEMV for cols == 1152 IQ4_NL (T=20) & Q2_0 (T=42).
+// Exact 9 x 128 elements (zero idle lanes, zero tail branch), half the weight/scale loads for IQ4_NL,
+// split v.x/v.y accumulation for <= 56 VGPRs (full 16 waves/SIMD occupancy on RDNA2), plus COMPACT indirect support.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(constant_id = 1) const uint T = 20;
+layout(constant_id = 2) const uint MAX_NM = 4;
+layout(constant_id = 3) const uint COMPACT = 0;
+
+layout(push_constant) uniform P {
+    U8 w;
+    I32 ids;
+    U32 xq;
+    F32 y;
+    uint64_t stride;
+    uint64_t masks; // COMPACT != 0: U32 uniq_masks ptr
+    uint64_t y2;
+    uint rows;
+    uint cols;
+    uint xg;
+    uint ntok;
+    uint rpw;
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec2 v[]; };
+
+int iq4_lut(uint nib) {
+    uint64_t t = nib < 8u ? 0xF6EADDCFBFAD9881ul : 0x7159453526190D01ul;
+    return int(uint(t >> (8u * (nib & 7u))) << 24) >> 24;
+}
+uint ld16(U8 w, uint o) { return uint(U16(uint64_t(w)).v[o >> 1]); }
+uint ld32(U8 w, uint o) { return ld16(w, o) | (ld16(w, o + 2u) << 16u); }
+float ldh(U8 w, uint o) { return float(uint16BitsToFloat16(uint16_t(ld16(w, o)))); }
+uvec2 ld8(U8 w, uint o) {
+    uint64_t a = uint64_t(w) + uint64_t(o);
+    uint64_t b4 = a & ~3ul;
+    uint w0 = U32(b4).v[0], w1 = U32(b4 + 4ul).v[0], w2 = U32((a + 7ul) & ~3ul).v[0];
+    return (uint(a) & 2u) != 0u ? uvec2((w0 >> 16u) | (w1 << 16u), (w1 >> 16u) | (w2 << 16u)) : uvec2(w0, w1);
+}
+uint vsub4(uint a, uint c) { return ((a | 0x80808080u) - c) ^ 0x80808080u; }
+
+shared uint s_lut[T == 20 || T == 42 ? 256 : 1];
+shared uint s_xqa[MAX_NM * 144u];
+shared uint s_xqc[MAX_NM * 144u];
+shared float s_xd[MAX_NM * 36u];
+
+float sum8(float x) {
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 1u);
+    return x;
+}
+
+uint unpack_q2_byte(uint b) {
+    return vsub4((b & 3u) | ((b << 6u) & 0x300u) | ((b << 12u) & 0x30000u) | ((b << 18u) & 0x3000000u), 0x01010101u);
+}
+
+void main() {
+    uint k = gl_WorkGroupID.y, lane = LANE;
+    int e = p.ids.v[k];
+    if (e < 0) return;
+
+    uint bmask = 0u;
+    uint nm = 1u;
+    if (COMPACT != 0u) {
+        bmask = U32(p.masks).v[k];
+        nm = min(uint(bitCount(bmask)), MAX_NM);
+    } else if (MAX_NM > 1u) {
+        uint nslots = gl_NumWorkGroups.y;
+        bool hit = lane < nslots && p.ids.v[lane] == e;
+        bmask = subgroupBallot(hit).x;
+        uint earlier = k > 0u ? (bmask & ((1u << k) - 1u)) : 0u;
+        if (earlier != 0u) return;
+        nm = min(uint(bitCount(bmask)), MAX_NM);
+    }
+
+    uint li = gl_LocalInvocationIndex;
+    if (T == 20u) {
+        s_lut[li] = uint(iq4_lut(li & 15u) & 255) | (uint(iq4_lut(li >> 4u) & 255) << 8u);
+    } else if (T == 42u) {
+        s_lut[li] = unpack_q2_byte(li);
+    }
+
+    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride);
+    F32 xd = F32(uint64_t(p.xq) + uint64_t(p.ntok) * 1152ul);
+    U32x2 xq2 = U32x2(uint64_t(p.xq));
+    uint r0 = gl_WorkGroupID.x * 8u * p.rpw, r1 = min(p.rows, r0 + 8u * p.rpw);
+    uint sub8 = lane & 7u, rw = lane >> 3u;
+
+    if (MAX_NM <= 1u || nm <= 1u) {
+        uint slot0 = (COMPACT != 0u) ? uint(findLSB(bmask)) : k;
+        uint t = slot0 / p.xg;
+        if (li < 144u) {
+            uvec2 v = xq2.v[t * 144u + li];
+            s_xqa[li] = v.x;
+            s_xqc[li] = v.y;
+        }
+        if (li < 36u) s_xd[li] = xd.v[t * 36u + li];
+        barrier();
+
+        for (uint row = r0 + WARP * 4u + rw; row < r1; row += 32u) {
+            precise float acc = 0.0;
+            if (T == 20u) {
+                uint ib = sub8 >> 1u, h8 = sub8 & 1u;
+                [[dont_unroll]] for (uint s = 0u; s < 9u; s++) {
+                    uint blk = s * 4u + ib;
+                    uint pb = row * 648u + blk * 18u;
+                    float d = ldh(w, pb);
+                    uvec2 v = ld8(w, pb + 2u + h8 * 8u);
+                    uint ql = blk * 4u + h8, qh = ql + 2u;
+                    uint t0 = s_lut[v.x & 255u], t1 = s_lut[(v.x >> 8u) & 255u], t2 = s_lut[(v.x >> 16u) & 255u], t3 = s_lut[v.x >> 24u];
+                    uint lo0 = (t0 & 0xFFu) | ((t1 & 0xFFu) << 8u) | ((t2 & 0xFFu) << 16u) | ((t3 & 0xFFu) << 24u);
+                    uint lo1 = (t0 >> 8u) | (t1 & 0xFF00u) | ((t2 & 0xFF00u) << 8u) | ((t3 & 0xFF00u) << 16u);
+                    int dot = dotPacked4x8EXT(int(lo0), int(s_xqa[ql])) + dotPacked4x8EXT(int(lo1), int(s_xqa[qh]));
+                    t0 = s_lut[v.y & 255u]; t1 = s_lut[(v.y >> 8u) & 255u]; t2 = s_lut[(v.y >> 16u) & 255u]; t3 = s_lut[v.y >> 24u];
+                    lo0 = (t0 & 0xFFu) | ((t1 & 0xFFu) << 8u) | ((t2 & 0xFFu) << 16u) | ((t3 & 0xFFu) << 24u);
+                    lo1 = (t0 >> 8u) | (t1 & 0xFF00u) | ((t2 & 0xFF00u) << 8u) | ((t3 & 0xFF00u) << 16u);
+                    dot += dotPacked4x8EXT(int(lo0), int(s_xqc[ql])) + dotPacked4x8EXT(int(lo1), int(s_xqc[qh]));
+                    acc = fma(d * s_xd[blk], float(dot), acc);
+                }
+            } else {
+                uint ib = sub8 >> 2u, q4 = sub8 & 3u;
+                [[dont_unroll]] for (uint s = 0u; s < 9u; s++) {
+                    uint blk = s * 2u + ib;
+                    uint pb = row * 324u + blk * 18u;
+                    float d = ldh(w, pb);
+                    uint w32 = ld32(w, pb + 2u + q4 * 4u);
+                    uint q0 = blk * 8u + q4 * 2u;
+                    int dot = dotPacked4x8EXT(int(s_lut[w32 & 255u]), int(s_xqa[q0]))
+                            + dotPacked4x8EXT(int(s_lut[(w32 >> 8u) & 255u]), int(s_xqc[q0]))
+                            + dotPacked4x8EXT(int(s_lut[(w32 >> 16u) & 255u]), int(s_xqa[q0 + 1u]))
+                            + dotPacked4x8EXT(int(s_lut[w32 >> 24u]), int(s_xqc[q0 + 1u]));
+                    acc = fma(d * s_xd[blk * 2u + (q4 >> 1u)], float(dot), acc);
+                }
+            }
+            acc = sum8(acc);
+            if (sub8 == 0u) p.y.v[slot0 * p.rows + row] = acc;
+        }
+    } else {
+        uint slot_reg[MAX_NM], t_reg[MAX_NM];
+        uint rem = bmask;
+        [[unroll]] for (uint u = 0u; u < MAX_NM; u++) {
+            uint idx = rem != 0u ? uint(findLSB(rem)) : 0u;
+            slot_reg[u] = idx;
+            t_reg[u] = idx / p.xg;
+            rem &= rem - 1u;
+        }
+        for (uint u = 0u; u < nm; u++) {
+            uint qb = t_reg[u] * 144u, db = t_reg[u] * 36u;
+            if (li < 144u) {
+                uvec2 v = xq2.v[qb + li];
+                s_xqa[u * 144u + li] = v.x;
+                s_xqc[u * 144u + li] = v.y;
+            }
+            if (li < 36u) s_xd[u * 36u + li] = xd.v[db + li];
+        }
+        barrier();
+
+        for (uint row = r0 + WARP * 4u + rw; row < r1; row += 32u) {
+            precise float acc[MAX_NM];
+            [[unroll]] for (uint u = 0u; u < MAX_NM; u++) acc[u] = 0.0;
+            if (T == 20u) {
+                uint ib = sub8 >> 1u, h8 = sub8 & 1u;
+                [[dont_unroll]] for (uint s = 0u; s < 9u; s++) {
+                    uint blk = s * 4u + ib;
+                    uint pb = row * 648u + blk * 18u;
+                    float d = ldh(w, pb);
+                    uvec2 v = ld8(w, pb + 2u + h8 * 8u);
+                    uint ql = blk * 4u + h8, qh = ql + 2u;
+                    uint t0 = s_lut[v.x & 255u], t1 = s_lut[(v.x >> 8u) & 255u], t2 = s_lut[(v.x >> 16u) & 255u], t3 = s_lut[v.x >> 24u];
+                    uint lo0 = (t0 & 0xFFu) | ((t1 & 0xFFu) << 8u) | ((t2 & 0xFFu) << 16u) | ((t3 & 0xFFu) << 24u);
+                    uint lo1 = (t0 >> 8u) | (t1 & 0xFF00u) | ((t2 & 0xFF00u) << 8u) | ((t3 & 0xFF00u) << 16u);
+                    int d_acc[MAX_NM];
+                    [[unroll]] for (uint u = 0u; u < MAX_NM; u++) {
+                        d_acc[u] = (u < nm) ? (dotPacked4x8EXT(int(lo0), int(s_xqa[u * 144u + ql])) + dotPacked4x8EXT(int(lo1), int(s_xqa[u * 144u + qh]))) : 0;
+                    }
+                    t0 = s_lut[v.y & 255u]; t1 = s_lut[(v.y >> 8u) & 255u]; t2 = s_lut[(v.y >> 16u) & 255u]; t3 = s_lut[v.y >> 24u];
+                    lo0 = (t0 & 0xFFu) | ((t1 & 0xFFu) << 8u) | ((t2 & 0xFFu) << 16u) | ((t3 & 0xFFu) << 24u);
+                    lo1 = (t0 >> 8u) | (t1 & 0xFF00u) | ((t2 & 0xFF00u) << 8u) | ((t3 & 0xFF00u) << 16u);
+                    [[unroll]] for (uint u = 0u; u < MAX_NM; u++) {
+                        if (u < nm) {
+                            int dot = d_acc[u] + dotPacked4x8EXT(int(lo0), int(s_xqc[u * 144u + ql])) + dotPacked4x8EXT(int(lo1), int(s_xqc[u * 144u + qh]));
+                            acc[u] = fma(d * s_xd[u * 36u + blk], float(dot), acc[u]);
+                        }
+                    }
+                }
+            } else {
+                uint ib = sub8 >> 2u, q4 = sub8 & 3u;
+                [[dont_unroll]] for (uint s = 0u; s < 9u; s++) {
+                    uint blk = s * 2u + ib;
+                    uint pb = row * 324u + blk * 18u;
+                    float d = ldh(w, pb);
+                    uint w32 = ld32(w, pb + 2u + q4 * 4u);
+                    uint q0 = blk * 8u + q4 * 2u;
+                    uint d_idx = blk * 2u + (q4 >> 1u);
+                    uint lo0 = s_lut[w32 & 255u];
+                    uint hi0 = s_lut[(w32 >> 8u) & 255u];
+                    uint lo1 = s_lut[(w32 >> 16u) & 255u];
+                    uint hi1 = s_lut[w32 >> 24u];
+                    [[unroll]] for (uint u = 0u; u < MAX_NM; u++) {
+                        if (u < nm) {
+                            uint bq = u * 144u;
+                            int dot = dotPacked4x8EXT(int(lo0), int(s_xqa[bq + q0]))
+                                    + dotPacked4x8EXT(int(hi0), int(s_xqc[bq + q0]))
+                                    + dotPacked4x8EXT(int(lo1), int(s_xqa[bq + q0 + 1u]))
+                                    + dotPacked4x8EXT(int(hi1), int(s_xqc[bq + q0 + 1u]));
+                            acc[u] = fma(d * s_xd[u * 36u + d_idx], float(dot), acc[u]);
+                        }
+                    }
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < MAX_NM; u++) {
+                if (u < nm) {
+                    float a = sum8(acc[u]);
+                    if (sub8 == 0u) p.y.v[slot_reg[u] * p.rows + row] = a;
+                }
+            }
+        }
+    }
+}

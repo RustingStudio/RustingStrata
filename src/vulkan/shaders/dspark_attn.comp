@@ -1,0 +1,438 @@
+#version 460
+// Low-VGPR Wave32/Wave64 Split-K + GQA non-causal attention for DSpark (hd = 128, non-turbo KV).
+// NT_BLK == 3 && G == 3 (the hot bs=3, nh=24, nkv=8 case): grid = [nkv, splits, 1], reads KV ONCE across all
+// 3 tokens x 3 heads = 9 queries (qr cached in 4.5 KB LDS -> ~56 VGPRs, zero spilling), J=2 rows per iter with
+// 4-way packed warp_sum_scatter + ONE single exp2() for all 18 weights + 9 rescale factors.
+// All other shapes (NT_BLK == 1): grid = [nkv * bs, splits, 1], J=4 packed warp_sum_scatter + 1 exp2().
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(constant_id = 1) const uint G = 3u;
+layout(constant_id = 2) const uint NT_BLK = 1u;
+layout(push_constant) uniform P {
+    F32 q;
+    U16 kc;
+    U16 vc;
+    F32 sc;
+    I32 step_full;
+    uint bs;
+    uint nh;
+    uint nkv;
+    uint win;
+    float scale;
+} p;
+
+const uint PAR_G = G <= 4u ? G : 1u;
+const uint SO_LEN = (NT_BLK == 3u && G == 3u) ? 768u : (PAR_G * 256u);
+shared float s_m[PAR_G * 8u];
+shared float s_l[PAR_G * 8u];
+shared vec4  s_o[SO_LEN]; // also holds s_q[9 * 32] during KV scan when NT_BLK == 3 && G == 3
+
+const float LOG2E = 1.4426950408889634;
+const float LN2   = 0.6931471805599453;
+
+float bcast32(float v, uint l) {
+    return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) + l) : subgroupBroadcast(v, l);
+}
+
+float scatter4(float v0, float v1, float v2, float v3, bool hi16, bool hi8) {
+    float a0 = (hi16 ? v2 : v0) + subgroupShuffleXor(hi16 ? v0 : v2, 16u);
+    float a1 = (hi16 ? v3 : v1) + subgroupShuffleXor(hi16 ? v1 : v3, 16u);
+    float r  = (hi8  ? a1 : a0) + subgroupShuffleXor(hi8  ? a0 : a1, 8u);
+    r += subgroupShuffleXor(r, 4u);
+    r += subgroupShuffleXor(r, 2u);
+    r += subgroupShuffleXor(r, 1u);
+    return r;
+}
+
+float scatter2(float v0, float v1, bool hi16) {
+    float r = (hi16 ? v1 : v0) + subgroupShuffleXor(hi16 ? v0 : v1, 16u);
+    r += subgroupShuffleXor(r, 8u);
+    r += subgroupShuffleXor(r, 4u);
+    r += subgroupShuffleXor(r, 2u);
+    r += subgroupShuffleXor(r, 1u);
+    return r;
+}
+
+vec4 ld_kv4_k(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+    if (KV_MODE == 2u) {
+        uint base16 = row * q4_row_stride + q4_head_off;
+        uint b = uint(c.v[base16 + lane]);
+        float16_t d = uint16BitsToHalf(c.v[base16 + q4_sc_off]);
+        const f16vec2 m16 = f16vec2(1032.0hf);
+        f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m16) * d;
+        f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
+        return vec4(vec2(a), vec2(z));
+    }
+    uint off = row * kw + kh * 128u + lane * 4u;
+    uvec2 u = KV_MODE == 0u
+        ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
+        : ldkv4(c, off, 128u, KV_MODE);
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+vec4 ld_kv4_v(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+    if (VKV_MODE == 2u) {
+        uint base16 = row * q4_row_stride + q4_head_off;
+        uint b = uint(c.v[base16 + lane]);
+        float16_t d = uint16BitsToHalf(c.v[base16 + q4_sc_off]);
+        const f16vec2 m16 = f16vec2(1032.0hf);
+        f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m16) * d;
+        f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
+        return vec4(vec2(a), vec2(z));
+    }
+    uint off = row * kw + kh * 128u + lane * 4u;
+    uvec2 u = VKV_MODE == 0u
+        ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
+        : ldkv4(c, off, 128u, VKV_MODE);
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+void main() {
+    uint sy = gl_WorkGroupID.y;
+    uint ns = gl_NumWorkGroups.y;
+    uint w = WARP;
+    uint lane = LANE;
+    uint col = lane * 4u;
+    uint full_pos = uint(p.step_full.v[0]);
+    uint start = (p.win > 0u && full_pos + 1u > p.win) ? (full_pos + 1u - p.win) : 0u;
+    uint total_k = full_pos + 1u - start;
+    uint per_s = max((total_k + ns - 1u) / ns, 8u);
+    uint k0 = sy * per_s;
+    uint k1 = min(total_k, k0 + per_s);
+    float scale2 = p.scale * LOG2E;
+    uint kw = p.nkv * 128u;
+    uint q4_row_stride = p.nkv * 36u;
+    uint q4_sc_off = 32u + (lane >> 3u);
+
+    if (NT_BLK == 3u && G == 3u) {
+        uint kh = gl_WorkGroupID.x;
+        if (k0 >= total_k) {
+            if (w < 3u) {
+                [[unroll]] for (uint g = 0u; g < 3u; g++) {
+                    uint h = kh * 3u + g;
+                    uint out_base = ((w * p.nh + h) * ns + sy) * 130u;
+                    if (lane == 0u) { p.sc.v[out_base] = -3.0e38; p.sc.v[out_base + 1u] = 0.0; }
+                    [[unroll]] for (uint d = 0u; d < 4u; d++) p.sc.v[out_base + 2u + col + d] = 0.0;
+                }
+            }
+            return;
+        }
+        // Cache all 9 query vectors (3 tokens x 3 GQA heads) in LDS s_o[0..288) -> saves 36 VGPRs.
+        for (uint q = w; q < 9u; q += 8u) {
+            uint ti = q / 3u, g = q % 3u;
+            uint qb = (ti * p.nh + kh * 3u + g) * 128u + col;
+            s_o[q * 32u + lane] = vec4(p.q.v[qb], p.q.v[qb + 1u], p.q.v[qb + 2u], p.q.v[qb + 3u]) * scale2;
+        }
+        barrier();
+
+        vec4 acc[9];
+        float m[9];
+        float l[9];
+        [[unroll]] for (uint q = 0u; q < 9u; q++) {
+            acc[q] = vec4(0.0);
+            m[q] = -3.0e38;
+            l[q] = 0.0;
+        }
+        uint q4_head_off = kh * 36u;
+        uint blk_end = k0 + ((k1 - k0) & ~15u);
+        bool hi16 = (lane & 16u) != 0u;
+        bool hi8  = (lane & 8u) != 0u;
+        const uint Q_LANE[9]  = uint[9](0u, 1u, 2u, 3u, 4u, 8u, 9u, 10u, 11u);
+        const uint CS_LANE[9] = uint[9](5u, 6u, 7u, 12u, 13u, 14u, 15u, 21u, 22u);
+
+        for (uint blk = k0; blk < blk_end; blk += 16u) {
+            uint base_blk = blk + w * 2u;
+            vec4 k0v = ld_kv4_k(p.kc, start + base_blk,      kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            vec4 k1v = ld_kv4_k(p.kc, start + base_blk + 1u, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            float d0[9], d1[9];
+            [[unroll]] for (uint q = 0u; q < 9u; q++) {
+                vec4 qv = s_o[q * 32u + lane];
+                d0[q] = dot(qv, k0v);
+                d1[q] = dot(qv, k1v);
+            }
+            float my_s = -3.0e38;
+            float r0 = scatter4(d0[0], d0[5], d1[0], d1[5], hi16, hi8);
+            if (lane == 0u || lane == 8u || lane == 16u || lane == 24u) my_s = r0;
+            float r1 = scatter4(d0[1], d0[6], d1[1], d1[6], hi16, hi8);
+            if (lane == 1u || lane == 9u || lane == 17u || lane == 25u) my_s = r1;
+            float r2 = scatter4(d0[2], d0[7], d1[2], d1[7], hi16, hi8);
+            if (lane == 2u || lane == 10u || lane == 18u || lane == 26u) my_s = r2;
+            float r3 = scatter4(d0[3], d0[8], d1[3], d1[8], hi16, hi8);
+            if (lane == 3u || lane == 11u || lane == 19u || lane == 27u) my_s = r3;
+            float r4 = scatter2(d0[4], d1[4], hi16);
+            if (lane == 4u || lane == 20u) my_s = r4;
+
+            float mx2 = max(my_s, subgroupShuffleXor(my_s, 16u));
+            float m_new[9];
+            [[unroll]] for (uint q = 0u; q < 9u; q++) {
+                m_new[q] = max(m[q], bcast32(mx2, Q_LANE[q]));
+            }
+            float exp_arg = -200.0;
+            [[unroll]] for (uint q = 0u; q < 9u; q++) {
+                if (lane == Q_LANE[q] || lane == Q_LANE[q] + 16u) exp_arg = my_s - m_new[q];
+                if (lane == CS_LANE[q]) exp_arg = (l[q] > 0.0) ? (m[q] - m_new[q]) : -200.0;
+            }
+            float my_e = exp2(exp_arg);
+            [[unroll]] for (uint q = 0u; q < 9u; q++) {
+                if (m_new[q] > m[q]) {
+                    float cs = bcast32(my_e, CS_LANE[q]);
+                    m[q] = m_new[q];
+                    l[q] *= cs;
+                    acc[q] *= cs;
+                }
+            }
+            vec4 v0v = ld_kv4_v(p.vc, start + base_blk,      kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            [[unroll]] for (uint q = 0u; q < 9u; q++) {
+                float e = bcast32(my_e, Q_LANE[q]);
+                l[q] += e;
+                acc[q] = fma(vec4(e), v0v, acc[q]);
+            }
+            vec4 v1v = ld_kv4_v(p.vc, start + base_blk + 1u, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            [[unroll]] for (uint q = 0u; q < 9u; q++) {
+                float e = bcast32(my_e, Q_LANE[q] + 16u);
+                l[q] += e;
+                acc[q] = fma(vec4(e), v1v, acc[q]);
+            }
+        }
+        // Tail < 16 rows
+        for (uint blk = blk_end + w; blk < k1; blk += 8u) {
+            uint kp = start + blk;
+            vec4 kv = ld_kv4_k(p.kc, kp, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            vec4 vv = ld_kv4_v(p.vc, kp, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            [[unroll]] for (uint q = 0u; q < 9u; q++) {
+                float s = dot(s_o[q * 32u + lane], kv);
+                s = W64 ? warp_sum(s) : subgroupAdd(s);
+                if (s > m[q]) {
+                    float cs = l[q] > 0.0 ? exp2(m[q] - s) : 0.0;
+                    m[q] = s;
+                    l[q] = fma(l[q], cs, 1.0);
+                    acc[q] = fma(acc[q], vec4(cs), vv);
+                } else {
+                    float e = exp2(s - m[q]);
+                    l[q] += e;
+                    acc[q] = fma(vec4(e), vv, acc[q]);
+                }
+            }
+        }
+        // Wait for all warps to finish reading s_q before reusing s_o for the 8-warp reduction.
+        barrier();
+        [[unroll]] for (uint ti = 0u; ti < 3u; ti++) {
+            [[unroll]] for (uint g = 0u; g < 3u; g++) {
+                uint q = ti * 3u + g;
+                if (lane == 0u) {
+                    s_m[g * 8u + w] = m[q];
+                    s_l[g * 8u + w] = l[q];
+                }
+                s_o[g * 256u + w * 32u + lane] = acc[q];
+            }
+            barrier();
+            if (w < 3u) {
+                uint g = w;
+                float ma = -3.0e38;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (s_l[g * 8u + j] > 0.0) ma = max(ma, s_m[g * 8u + j]);
+                }
+                float la = 0.0;
+                vec4 oa = vec4(0.0);
+                if (ma > -1.0e37) {
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                        float lj = s_l[g * 8u + j];
+                        if (lj > 0.0) {
+                            float scw = exp2(s_m[g * 8u + j] - ma);
+                            la = fma(lj, scw, la);
+                            oa = fma(s_o[g * 256u + j * 32u + lane], vec4(scw), oa);
+                        }
+                    }
+                }
+                uint h = kh * 3u + g;
+                uint out_base = ((ti * p.nh + h) * ns + sy) * 130u;
+                if (lane == 0u) {
+                    p.sc.v[out_base] = la > 0.0 ? (ma * LN2) : -3.0e38;
+                    p.sc.v[out_base + 1u] = la;
+                }
+                p.sc.v[out_base + 2u + col]      = oa.x;
+                p.sc.v[out_base + 2u + col + 1u] = oa.y;
+                p.sc.v[out_base + 2u + col + 2u] = oa.z;
+                p.sc.v[out_base + 2u + col + 3u] = oa.w;
+            }
+            if (ti < 2u) barrier();
+        }
+        return;
+    }
+
+    // General path (NT_BLK == 1): grid = [nkv * bs, splits, 1].
+    uint kh = gl_WorkGroupID.x / p.bs;
+    uint t  = gl_WorkGroupID.x % p.bs;
+    if (k0 >= total_k) {
+        if (w < G) {
+            uint h = kh * G + w;
+            uint out_base = ((t * p.nh + h) * ns + sy) * 130u;
+            if (lane == 0u) { p.sc.v[out_base] = -3.0e38; p.sc.v[out_base + 1u] = 0.0; }
+            [[unroll]] for (uint d = 0u; d < 4u; d++) p.sc.v[out_base + 2u + col + d] = 0.0;
+        }
+        return;
+    }
+
+    vec4 qr[G];
+    vec4 acc[G];
+    float m[G];
+    float l[G];
+    [[unroll]] for (uint g = 0u; g < G; g++) {
+        uint h = kh * G + g;
+        uint qb = (t * p.nh + h) * 128u + col;
+        qr[g] = vec4(p.q.v[qb], p.q.v[qb + 1u], p.q.v[qb + 2u], p.q.v[qb + 3u]) * scale2;
+        acc[g] = vec4(0.0);
+        m[g] = -3.0e38;
+        l[g] = 0.0;
+    }
+
+    uint q4_head_off = kh * 36u;
+    uint blk_end = k0 + ((k1 - k0) & ~31u);
+
+    if (G <= 4u) {
+        uint my_g = lane & 7u;
+        bool hi16 = (lane & 16u) != 0u;
+        bool hi8  = (lane & 8u) != 0u;
+        for (uint blk = k0; blk < blk_end; blk += 32u) {
+            uint base_blk = blk + w * 4u;
+            float sd[G][4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint kp = start + base_blk + j;
+                vec4 kv = ld_kv4_k(p.kc, kp, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+                [[unroll]] for (uint g = 0u; g < G; g++) {
+                    sd[g][j] = dot(qr[g], kv);
+                }
+            }
+            float my_s = -3.0e38;
+            [[unroll]] for (uint g = 0u; g < G; g++) {
+                float r = scatter4(sd[g][0], sd[g][1], sd[g][2], sd[g][3], hi16, hi8);
+                if (my_g == g) my_s = r;
+            }
+            float mx4 = max(my_s, subgroupShuffleXor(my_s, 16u));
+            mx4 = max(mx4, subgroupShuffleXor(mx4, 8u));
+            float m_new[G];
+            [[unroll]] for (uint g = 0u; g < G; g++) {
+                m_new[g] = max(m[g], bcast32(mx4, g));
+            }
+            float exp_arg = -200.0;
+            [[unroll]] for (uint g = 0u; g < G; g++) {
+                if (my_g == g) exp_arg = my_s - m_new[g];
+                if (lane == 4u + g) exp_arg = (l[g] > 0.0) ? (m[g] - m_new[g]) : -200.0;
+            }
+            float my_e = exp2(exp_arg);
+            [[unroll]] for (uint g = 0u; g < G; g++) {
+                if (m_new[g] > m[g]) {
+                    float cs = bcast32(my_e, 4u + g);
+                    m[g] = m_new[g];
+                    l[g] *= cs;
+                    acc[g] *= cs;
+                }
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint kp = start + base_blk + j;
+                vec4 vv = ld_kv4_v(p.vc, kp, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+                [[unroll]] for (uint g = 0u; g < G; g++) {
+                    float e = bcast32(my_e, j * 8u + g);
+                    l[g] += e;
+                    acc[g] = fma(vec4(e), vv, acc[g]);
+                }
+            }
+        }
+    } else {
+        blk_end = k0;
+    }
+
+    for (uint blk = blk_end + w; blk < k1; blk += 8u) {
+        uint kp = start + blk;
+        vec4 kv = ld_kv4_k(p.kc, kp, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+        vec4 vv = ld_kv4_v(p.vc, kp, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+        [[unroll]] for (uint g = 0u; g < G; g++) {
+            float s = dot(qr[g], kv);
+            s = W64 ? warp_sum(s) : subgroupAdd(s);
+            if (s > m[g]) {
+                float cs = l[g] > 0.0 ? exp2(m[g] - s) : 0.0;
+                m[g] = s;
+                l[g] = fma(l[g], cs, 1.0);
+                acc[g] = fma(acc[g], vec4(cs), vv);
+            } else {
+                float e = exp2(s - m[g]);
+                l[g] += e;
+                acc[g] = fma(vec4(e), vv, acc[g]);
+            }
+        }
+    }
+
+    if (G <= 4u) {
+        [[unroll]] for (uint g = 0u; g < G; g++) {
+            if (lane == 0u) { s_m[g * 8u + w] = m[g]; s_l[g * 8u + w] = l[g]; }
+            s_o[g * 256u + w * 32u + lane] = acc[g];
+        }
+        barrier();
+        if (w < G) {
+            uint g = w;
+            float ma = -3.0e38;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                if (s_l[g * 8u + j] > 0.0) ma = max(ma, s_m[g * 8u + j]);
+            }
+            float la = 0.0;
+            vec4 oa = vec4(0.0);
+            if (ma > -1.0e37) {
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    float lj = s_l[g * 8u + j];
+                    if (lj > 0.0) {
+                        float scw = exp2(s_m[g * 8u + j] - ma);
+                        la = fma(lj, scw, la);
+                        oa = fma(s_o[g * 256u + j * 32u + lane], vec4(scw), oa);
+                    }
+                }
+            }
+            uint h = kh * G + g;
+            uint out_base = ((t * p.nh + h) * ns + sy) * 130u;
+            if (lane == 0u) {
+                p.sc.v[out_base] = la > 0.0 ? (ma * LN2) : -3.0e38;
+                p.sc.v[out_base + 1u] = la;
+            }
+            p.sc.v[out_base + 2u + col]      = oa.x;
+            p.sc.v[out_base + 2u + col + 1u] = oa.y;
+            p.sc.v[out_base + 2u + col + 2u] = oa.z;
+            p.sc.v[out_base + 2u + col + 3u] = oa.w;
+        }
+    } else {
+        [[unroll]] for (uint g = 0u; g < G; g++) {
+            if (lane == 0u) { s_m[w] = m[g]; s_l[w] = l[g]; }
+            s_o[w * 32u + lane] = acc[g];
+            barrier();
+            if (w == 0u) {
+                float ma = -3.0e38;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (s_l[j] > 0.0) ma = max(ma, s_m[j]);
+                }
+                float la = 0.0;
+                vec4 oa = vec4(0.0);
+                if (ma > -1.0e37) {
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                        float lj = s_l[j];
+                        if (lj > 0.0) {
+                            float scw = exp2(s_m[j] - ma);
+                            la = fma(lj, scw, la);
+                            oa = fma(s_o[j * 32u + lane], vec4(scw), oa);
+                        }
+                    }
+                }
+                uint h = kh * G + g;
+                uint out_base = ((t * p.nh + h) * ns + sy) * 130u;
+                if (lane == 0u) {
+                    p.sc.v[out_base] = la > 0.0 ? (ma * LN2) : -3.0e38;
+                    p.sc.v[out_base + 1u] = la;
+                }
+                p.sc.v[out_base + 2u + col]      = oa.x;
+                p.sc.v[out_base + 2u + col + 1u] = oa.y;
+                p.sc.v[out_base + 2u + col + 2u] = oa.z;
+                p.sc.v[out_base + 2u + col + 3u] = oa.w;
+            }
+            barrier();
+        }
+    }
+}
