@@ -171,6 +171,11 @@ impl<'a> Gemma4Model<'a> {
         Ok(model)
     }
 
+    /// Resident inference opens its own backend outside the shared mat engine.
+    pub fn resident_backend(&self) -> Option<&'static str> {
+        self.gpu.as_ref().map(gpu::GpuG4::backend_name)
+    }
+
     /// Layers a token runs through: all, or `STRATA_G4_LAYERS` of them (tests on a card smaller than the model).
     fn n_run(&self) -> usize {
         std::env::var("STRATA_G4_LAYERS").ok().and_then(|v| v.parse().ok()).unwrap_or(self.cfg.n_layer).min(self.cfg.n_layer)

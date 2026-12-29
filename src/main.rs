@@ -4965,6 +4965,10 @@ bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4M
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
 bench_tokenwise!(bench_muse, rusting_strata::muse_glimmer::forward::MuseModel);
 
+fn gemma_bench_backend(resident: Option<&'static str>, shared: impl FnOnce() -> Option<&'static str>) -> &'static str {
+    resident.or_else(shared).unwrap_or("cpu")
+}
+
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.
 fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     // Use the engine's own defaults so the bench measures the same configuration as chat and generate.
@@ -4993,7 +4997,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
-    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let backend = gemma_bench_backend(m.resident_backend(), || rusting_strata::deepseek::mat::dev_info().map(|d| d.0));
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
@@ -9642,6 +9646,14 @@ mod calibrate_cli_tests {
         assert_eq!(calib_backend_name(&s, &measured), "vulkan");
         s.backend = Some("cuda".into());
         assert_eq!(calib_backend_name(&s, &measured), "vulkan");
+    }
+
+    #[test]
+    fn gemma_bench_uses_the_open_backend_for_calibration() {
+        use super::gemma_bench_backend as backend;
+        assert_eq!(backend(Some("hip"), || panic!("resident mode must not open the shared GPU")), "hip");
+        assert_eq!(backend(None, || Some("vulkan")), "vulkan");
+        assert_eq!(backend(None, || None), "cpu");
     }
 
     #[test]

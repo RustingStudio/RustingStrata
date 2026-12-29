@@ -184,6 +184,8 @@ fn up_v(be: &dyn Backend, v: &[f32]) -> Result<Buf> {
 }
 
 impl GpuG4 {
+    pub(super) fn backend_name(&self) -> &'static str { self.be.name() }
+
     /// None unless `STRATA_G4_RESIDENT` is set.
     pub fn open(m: &Gemma4Model, ctx: usize) -> Result<Option<GpuG4>> {
         if std::env::var_os("STRATA_G4_RESIDENT").is_none() { return Ok(None); }
@@ -206,7 +208,9 @@ impl GpuG4 {
         let rot = m.rope_freqs.iter().take_while(|&&f| f == 1.0).count();
         ensure!(m.rope_freqs[rot..].iter().all(|&f| f >= 1e20), "rope_freqs is not 1 up to a pair and huge after it");
         let kind = std::env::var("STRATA_DS_BACKEND").ok();
-        let be = crate::backend::open(kind.as_deref(), 0)?;
+        let devices = std::env::var("STRATA_DS_DEVICES").unwrap_or_else(|_| "0".into());
+        let device = devices.trim().parse::<usize>().map_err(|_| anyhow::anyhow!("resident Gemma 4 needs a single --device, got {devices}"))?;
+        let be = crate::backend::open(kind.as_deref(), device)?;
         // `--vram-margin` when given, else 3 GiB: the K/V cache and scratch are allocated after the weights.
         let margin = match crate::deepseek::mat::dev_margin() { 0 => 3072 << 20, b => b };
         be.set_vram_margin(margin);
