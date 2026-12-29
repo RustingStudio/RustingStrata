@@ -41,6 +41,8 @@ rustingstrata serve --model NEMOCHONK.gguf --gpu --lora ADAPTER.gguf:1.0
 - Several adapters add up. Strength 0 gives the replies of the model without an adapter.
 - The factors stay in VRAM as F32, with the rank rounded up to 64, and the expert cache gets that much less. The load prints the
   size.
+- `tools/convert_nemochonk_lora.py ADAPTER_DIR MODEL.gguf OUT.gguf` converts a PEFT adapter, with the checkpoint's names or those of
+  transformers, rsLoRA included.
 
 ## Adapter format
 
