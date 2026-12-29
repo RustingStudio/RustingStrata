@@ -136,13 +136,13 @@ impl<'a> NemoModel<'a> {
         let il = self.cfg.n_layer;
         let (n, eps) = (self.cfg.n_embd, self.cfg.eps);
         let norm = |ys: &[Vec<f32>], w: &[f32]| -> Vec<Vec<f32>> {
-            ys.iter().map(|y| { let mut o = vec![0f32; n]; rms_norm_w(y, w, eps, &mut o); o }).collect()
+            ys.par_iter().map(|y| { let mut o = vec![0f32; n]; rms_norm_w(y, w, eps, &mut o); o }).collect()
         };
         let mt = self.mtp.as_ref().unwrap();
         let (rows, done) = (mt.hs.len(), mt.done);
         debug_assert!(done + rows <= self.toks.len() + 1);
         // The token of row q is the one at position q + 1.
-        let joined: Vec<Vec<f32>> = mt.hs.iter().enumerate().map(|(i, h)| {
+        let joined: Vec<Vec<f32>> = mt.hs.par_iter().enumerate().map(|(i, h)| {
             let t = self.toks.get(done + i + 1).copied().unwrap_or(next);
             let mut e = vec![0f32; n];
             self.tok_embd.row_into(t as usize, &mut e);
@@ -154,6 +154,17 @@ impl<'a> NemoModel<'a> {
         let xs: Vec<Vec<f32>> = matvec_rows(&mt.eh_proj, &rows_of(&joined)).chunks_exact(n).map(|c| c.to_vec()).collect();
         let curs = norm(&xs, &mt.layer.attn_norm);
         let mut kv = std::mem::take(&mut self.mtp.as_mut().unwrap().kv);
+        if !want && fast() {
+            // Later rows read nothing else of these: the head is one layer. The default path runs the rest too, whose lookups
+            // move the expert cache.
+            let Mixer::Attn { k, v, idx_k, .. } = &self.layer_at(il).mixer else { unreachable!() };
+            let p = proj(&[k, v, idx_k], &rows_of(&curs));
+            self.kv_extend(il, &mut kv, &p[0], &p[1], &p[2], rows);
+            let mt = self.mtp.as_mut().unwrap();
+            (mt.kv, mt.done) = (kv, done + rows);
+            mt.hs.clear();
+            return vec![];
+        }
         let upd = self.attention(il, &curs, done, &mut kv);
         self.mtp.as_mut().unwrap().kv = kv;
         let res: Vec<Vec<f32>> = xs.iter().zip(&upd).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a + b).collect()).collect();
@@ -240,6 +251,73 @@ impl<'a> NemoModel<'a> {
         mt.done += rows;
         mt.hs.clear();
         Some(logits)
+    }
+
+    /// The head's rows for a prompt chunk of `nt` tokens at `p0` whose streams are still in `c`: those pending and the chunk's but
+    /// the last, which waits for its token. Only their K, V and indexer keys, which is all that later rows read of them; they
+    /// come to `kv` through `kvh`, and from there to the card's cache with the next draft. None, with nothing changed, where the
+    /// card does not take it.
+    pub(super) fn head_rows_chunk(&mut self, nd: &super::super::dev::NemoDev, c: &super::super::dev::ChunkDev, p0: usize, nt: usize) -> Option<()> {
+        use crate::deepseek::mat::dev::{self, STAGED};
+        let cfg = self.cfg.clone();
+        let (n, hd, id, na) = (cfg.n_embd, cfg.head_dim, cfg.idx_dim, self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count());
+        let (hb, hp, cap) = self.kvh.as_ref()?;
+        let mt = self.mtp.as_mut()?;
+        let (done, pend) = (mt.done, mt.hs.len());
+        let total = pend + nt - 1;
+        if done + pend != p0 || pend > nt || !(1..=*cap).contains(&total) || c.att.len() / 4 < nt * (2 * n + 2 * hd + id) { return None; }
+        let mut embs = vec![0f32; total * n];
+        embs.par_chunks_exact_mut(n).zip(&self.toks[done + 1..p0 + nt]).for_each(|(e, &t)| self.tok_embd.row_into(t as usize, e));
+        let d = dev::get()?.lock().unwrap();
+        head_dev(mt, &d, &cfg)?;
+        let (h, Mixer::Attn { k, v, idx_k, .. }) = (mt.dev.as_ref()?, &mt.layer.mixer) else { return None };
+        let ms = [mt.eh_proj, *k, *v, *idx_k];
+        if ms.iter().any(|m| d.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+        let (owned, ts) = d.tensors(&d.parts[0], &[&ms[..]])?;
+        let b = &*d.parts[0].be;
+        let slot = na * cap * (2 * hd + id);
+        let mm = |i: usize, rows: usize, x: u64, xs: usize, y: u64| {
+            let w = &ts[i];
+            if rows <= 4 { b.gemvn(w, x, xs, y, w.rows, rows) } else { b.gemm_dense(w, rows, x, xs, y, w.rows, 0) }
+        };
+        // `rows` trunk rows in `c.cur` and embeddings in `c.shared`: rows `at..` of this chunk's share of `kvh`.
+        let run = |rows: usize, at: usize| -> Option<()> {
+            let (joined, x, cur) = (c.att.addr(), c.upd.addr(), c.routed.addr());
+            let ka = joined + (8 * rows * n) as u64;
+            let (va, ia) = (ka + (4 * rows * hd) as u64, ka + (8 * rows * hd) as u64);
+            b.rms_norm(c.shared.addr(), n, h.enorm.addr(), joined, 2 * n, n, rows, cfg.eps).ok()?;
+            b.rms_norm(c.cur.addr(), n, h.hnorm.addr(), joined + 4 * n as u64, 2 * n, n, rows, cfg.eps).ok()?;
+            mm(0, rows, joined, 2 * n, x).ok()?;
+            b.rms_norm(x, n, h.attn_norm.addr(), cur, n, n, rows, cfg.eps).ok()?;
+            for (i, y) in [ka, va, ia].into_iter().enumerate() { mm(i + 1, rows, cur, n, y).ok()?; }
+            let to = |o: usize| hb.addr() + 4 * (slot + o) as u64;
+            // The kernel's rows for the card's cache go to scratch.
+            let sc = c.shared.addr();
+            b.nemo_kv_rows(ka, va, ia, h.k_norm.0.addr(), h.k_norm.1.addr(), sc, sc + (2 * rows * hd) as u64, sc + (4 * rows * hd) as u64, 0, 0,
+                [to(at * hd), to((cap + at) * hd), to(2 * cap * hd + at * id)], rows, hd, id, 0, cfg.norm_eps, 1.0).ok()
+        };
+        if pend > 0 {
+            b.put(&mt.hs.concat(), &c.cur, 0).ok()?;
+            b.put(&embs[..pend * n], &c.shared, 0).ok()?;
+            run(pend, 0)?;
+        }
+        nd.chunk_rows_queue(&d, c, nt, cfg.eps)?;
+        if nt > 1 {
+            b.put(&embs[pend * n..], &c.shared, 0).ok()?;
+            run(nt - 1, pend)?;
+        }
+        crate::deepseek::mat::TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let last = b.get::<f32>(&c.cur, (nt - 1) * n, n).ok()?;
+        drop(owned);
+        // SAFETY: the head's share of `kvh`, which the card wrote before the wait above, and nothing writes until the next chunk.
+        let at = |o: usize, n: usize| unsafe { std::slice::from_raw_parts((*hp as *const f32).add(slot + o), n) };
+        mt.kv.k.extend_from_slice(at(0, total * hd));
+        mt.kv.v.extend_from_slice(at(cap * hd, total * hd));
+        mt.kv.idx.extend_from_slice(at(2 * cap * hd, total * id));
+        mt.done += total;
+        mt.hs = vec![last];
+        count(|r| r.head_rows += total as u64);
+        Some(())
     }
 
     /// Hand the head the trunk rows of the last forward.

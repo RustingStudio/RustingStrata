@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static ADMIT_NS: AtomicU64 = AtomicU64::new(0);
 static WORKER_NS: AtomicU64 = AtomicU64::new(0);
 /// What ran on the device route in this process, for tests: MoE layers, the picks of its tokens and those of them on the CPU, steps
-/// that went on from a combine that had given up waiting for the CPU, drafts of the MTP head.
+/// that went on from a combine that had given up waiting for the CPU, drafts and prompt rows of the MTP head.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct Routed { pub layers: u64, pub picks: u64, pub on_cpu: u64, pub resumed: u64, pub head_drafts: u64 }
-static ROUTED: std::sync::Mutex<Routed> = std::sync::Mutex::new(Routed { layers: 0, picks: 0, on_cpu: 0, resumed: 0, head_drafts: 0 });
+pub struct Routed { pub layers: u64, pub picks: u64, pub on_cpu: u64, pub resumed: u64, pub head_drafts: u64, pub head_rows: u64 }
+static ROUTED: std::sync::Mutex<Routed> = std::sync::Mutex::new(Routed { layers: 0, picks: 0, on_cpu: 0, resumed: 0, head_drafts: 0, head_rows: 0 });
 #[doc(hidden)]
 pub fn routed() -> Routed { *ROUTED.lock().unwrap_or_else(|e| e.into_inner()) }
 pub(in crate::nemochonk) fn count(f: impl FnOnce(&mut Routed)) { f(&mut ROUTED.lock().unwrap_or_else(|e| e.into_inner())) }

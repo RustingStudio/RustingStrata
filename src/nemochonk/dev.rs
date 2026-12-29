@@ -584,9 +584,14 @@ impl NemoDev {
         be(d).nemo_read_rows(c.xs.addr(), f.hc.read(), Self::a(&f.norm), c.cur.addr(), self.n, eps, nt).ok()
     }
 
-    /// The normed trunk row of every token of the chunk (what the head reads), read back.
+    /// The normed trunk row of every token of the chunk (what the head reads) into `c.cur`, queued.
+    pub fn chunk_rows_queue(&self, d: &Dev, c: &ChunkDev, nt: usize, eps: f32) -> Option<()> {
+        be(d).nemo_read_rows(c.xs.addr(), Self::a(&self.head_read), Self::a(&self.out_norm), c.cur.addr(), self.n, eps, nt).ok()
+    }
+
+    /// `chunk_rows_queue`, read back.
     pub fn chunk_rows(&self, d: &Dev, c: &ChunkDev, nt: usize, eps: f32) -> Option<Vec<Vec<f32>>> {
-        be(d).nemo_read_rows(c.xs.addr(), Self::a(&self.head_read), Self::a(&self.out_norm), c.cur.addr(), self.n, eps, nt).ok()?;
+        self.chunk_rows_queue(d, c, nt, eps)?;
         ChunkDev::down(d, &c.cur, self.n, nt)
     }
 
