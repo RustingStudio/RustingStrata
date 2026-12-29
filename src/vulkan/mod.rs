@@ -148,6 +148,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
+    ("nemo_moe_f8_dev", include_bytes!("spv/nemo_moe_f8_dev.spv")),
+    ("nemo_moe_route", include_bytes!("spv/nemo_moe_route.spv")),
+    ("nemo_moe_combine", include_bytes!("spv/nemo_moe_combine.spv")),
+    ("prefetch", include_bytes!("spv/prefetch.spv")),
     ("idx_score_dec", include_bytes!("spv/idx_score_dec.spv")),
     ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
     ("attn_sel_cm", include_bytes!("spv/attn_sel_cm.spv")),
@@ -1431,8 +1435,10 @@ impl Inner {
             st.staged = 0;
             if !e.is_null() { unsafe { e.add(1).write_volatile(0) }; }
             if !e.is_null() && unsafe { e.read_volatile() } != 0 {
+                // The word stays up until the caller has asked (`Backend::stalled`): what it queues before that, after a wait in
+                // the middle of its forward, is skipped too.
+                if self.cr.is_some() && !st.no_cond { (st.stalled, st.need_cond) = (true, true); return Ok(()); }
                 unsafe { e.write_volatile(0) };
-                if self.cr.is_some() && !st.no_cond { st.stalled = true; return Ok(()); }
                 anyhow::ensure!(!self.amd_plain, "moe_combine: the CPU expert worker did not answer in time. This AMD GPU \
                     has no VK_AMD_device_coherent_memory, which the CPU expert path needs; RADV hides it on RDNA4 \
                     (RX 9000) unless you set radv_device_coherent_memory=true in the environment");
@@ -2320,7 +2326,14 @@ impl Backend for Vk {
         r
     }
     fn beside_overlaps(&self) -> bool { self.0.tq.is_some() }
-    fn stalled(&self) -> bool { std::mem::take(&mut self.0.st().stalled) }
+    fn stalled(&self) -> bool {
+        let mut st = self.0.st();
+        if !std::mem::take(&mut st.stalled) { return false; }
+        // SAFETY: the error word is host-mapped for the backend's life, and nothing runs since the wait that saw it raised.
+        unsafe { (st.err.2 as *mut u32).write_volatile(0) };
+        st.need_cond = false;
+        true
+    }
     /// With a transfer queue: the work so far is submitted, the copies of `f` go to the transfer queue after it, and
     /// `f`'s dispatches are submitted without waiting for them; the compute submit after the next `beside` waits for them.
     fn beside_active(&self) -> bool { self.0.tq.is_some() && self.0.st().beside }
@@ -2392,6 +2405,7 @@ impl Backend for Vk {
         crate::backend::SIDE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+    fn copies_in_place(&self, data: &[u8]) -> bool { self.0.st().home_of(data).is_some() }
     /// The compute work queued so far is submitted; the mark is the value it signals on `csem`.
     fn main_mark(&self) -> anyhow::Result<usize> {
         let mut st = self.0.st();
@@ -2560,6 +2574,12 @@ impl Backend for Vk {
         let mut q8 = self.q8_mutex(n, w.cols).lock().unwrap();
         self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
         Ok(())
+    }
+    fn prefetch(&self, addr: u64, bytes: usize, sink: u64) -> anyhow::Result<()> {
+        ensure!(addr % 16 == 0 && sink != 0, "prefetch: unaligned buffer {addr:#x}");
+        let n = bytes / 16;
+        if n == 0 { return Ok(()); }
+        self.run("prefetch", &[], [n.div_ceil(256).min(4096), 1, 1], &[&addr, &sink, &(n as u32)])
     }
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> { self.gemvq(w, x, 0, 0, y, 0, 1) }
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
@@ -2768,6 +2788,39 @@ impl Backend for Vk {
         let args: [&dyn Arg; 11] = [&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &act, &lim];
         self.run(if big { "moe_f8_256" } else { "moe_f8" }, &[], [rows.div_ceil(128), n_tiles, 1], &args)
     }
+    fn nemo_dev_route_ok(&self) -> bool {
+        // Without device-coherent memory the card caches the mailbox, and without conditional rendering a combine that gave up on
+        // the CPU worker has no way back.
+        self.moe_f8_ok() && !self.0.amd_plain && self.0.cr.is_some() && !self.0.st().no_cond
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_route(&self, logits: u64, bias: u64, res: u64, ids: u64, wts: u64, slots: u64, wh: u64, lat: u64, mb: u64, miss: u64,
+                      k: usize, n_expert: usize, nl: usize, h_off: usize, seq: u32, rows: usize, scale: f32) -> anyhow::Result<()> {
+        ensure!(n_expert <= 512 && k > 0 && (1..=2).contains(&rows) && k * rows <= 32, "nemo_moe_route: top {k} of {n_expert} experts, {rows} rows");
+        self.run("nemo_moe_route", &[], [1, 1, 1], &[&logits, &bias, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
+            &(k as u32), &(n_expert as u32), &(nl as u32), &(h_off as u32), &seq, &(rows as u32), &scale])
+    }
+    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
+                             side: u32, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
+        ensure!(self.moe_f8_ok() && cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
+        // The kernel's workgroup is 8 warps of 4 rows each; `split` warps take the same rows and share the column
+        // blocks (summed in shared memory) so that a shape with few rows (a down GEMV) still fills the card.
+        const R: usize = 4;
+        let nb = cols / 32;
+        let mut split = 1usize;
+        // Few rows (an expert's down GEMV) make a grid too small to hide memory latency: split the columns over
+        // warps, as long as there are blocks for them, until the picks have enough warps.
+        while split < 8 && (rows / R) * split * k < 4096 && nb >= 8 * split { split *= 2; }
+        let rows_per_wg = (8 / split) * R;
+        self.run("nemo_moe_f8_dev", &[], [rows.div_ceil(rows_per_wg), k, 1], &[&tab, &ids, &slots, &x, &s, &y,
+            &(rows as u32), &(cols as u32), &side, &(per_slot as u32), &(act as u32), &lim, &(split as u32)])
+    }
+    fn nemo_moe_combine(&self, x: u64, ye: u64, wh: u64, slots: u64, mb: u64, abort: u64, k: usize, nl: usize, y_off: usize, seq: u32, rows: usize, rnorm: u64, eps: f32) -> anyhow::Result<()> {
+        ensure!(k > 0 && k <= 32 && rows > 0 && nl <= 1024, "nemo_moe_combine: top {k}, {rows} rows");
+        let err = self.0.st().err.3;
+        self.run("nemo_moe_combine", &[], [rows, 1, 1], &[&x, &ye, &wh, &slots, &mb, &abort, &err, &(k as u32), &(nl as u32), &(y_off as u32), &seq, &(rows as u32), &rnorm, &eps])?;
+        self.0.skip_rest(&mut self.0.st())
+    }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
     }
@@ -2837,12 +2890,12 @@ impl Backend for Vk {
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
-    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, rec: u64,
+    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, rec: u64, mid: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_ring: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
         ensure!(nt <= 65535, "nemo_gdp_ring: {nt} tokens in one launch");
         self.run("nemo_gdp_gram", &[], [h, nt, 1], &[&mixed, &al, &be, &dtb, &a, &rec, &(h as u32), &(ch as u32), &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
-        self.run("nemo_gdp_ring", &[], [h * dv / 4, 1, 1], &[&mixed, &rec, &gt, &s, &o, &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale])?;
+        self.run("nemo_gdp_ring", &[], [h * dv / 4, 1, 1], &[&mixed, &rec, &gt, &s, &o, &mid, &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &((mid != 0) as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
     fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {

@@ -1,0 +1,96 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+// NemoChonk's router of a decode token on the card and its lookup in the layer's expert table, in
+// one launch, for one or two rows (a token and its MTP draft; one 32-lane warp a row): ink_route's sigmoid top-k (same
+// order, ties and weight normalization), then for each pick its resident flag (`slots`, -1: the CPU runs it) and its weight
+// for the card's sum (`wh`, 0 for the CPU's picks). The picks go into the layer's mailbox too, k ids, k weights and k flags of
+// all rows; the latent of a row with a miss goes there with them, the miss counters count it, and REQ is raised once.
+layout(local_size_x = 64) in;
+#include "common.glsl"
+#include "mailbox.glsl"
+layout(push_constant) uniform P { F32 logits; F32 bias; I32 res; I32 ids; F32 wts; I32 slots; F32 wh; F32 lat; MB mb; U32 miss;
+    uint k; uint n_expert; uint nl; uint h_off; uint seq; uint rows; float exp_scale; } p;
+shared uint sh_miss;
+
+uint f2key(float x) {
+    uint u = floatBitsToUint(x == 0.0 ? 0.0 : x);
+    return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
+}
+
+const uint R = 16;
+void main() {
+    uint inv = gl_LocalInvocationID.x, wid = inv >> 5;
+    uint lane = LANE, base = W64 ? (gl_SubgroupInvocationID & ~31u) : 0u;
+    if (inv == 0u) sh_miss = 0u;
+    barrier();
+    bool use_row = wid < p.rows;
+    if (use_row) {
+        uint row = wid;
+        float p_arr[R], s_arr[R];
+        for (uint r = 0; r < R; r++) {
+            uint i = lane + 32u * r;
+            if (i < p.n_expert) {
+                float pr = sigmoid(p.logits.v[row * p.n_expert + i]);
+                float b = uint64_t(p.bias) != 0ul ? p.bias.v[i] : 0.0;
+                p_arr[r] = pr;
+                s_arr[r] = pr + b;
+            } else {
+                p_arr[r] = 0.0;
+                s_arr[r] = -1.0 / 0.0;
+            }
+        }
+        uint taken = 0u;
+        float sum = 0.0, mine = 0.0;
+        int id = 0;
+        for (uint j = 0; j < p.k; j++) {
+            uint bk = 0u, bi = 0xffffffffu;
+            for (uint r = 0; r < R; r++) {
+                uint i = lane + 32u * r;
+                if (i < p.n_expert && ((taken >> r) & 1u) == 0u) {
+                    uint key = f2key(s_arr[r]);
+                    if (key > bk) { bk = key; bi = i; }
+                }
+            }
+            uint mk = warp_max_uint(bk);
+            bi = warp_min_uint(bk == mk ? bi : 0xffffffffu);
+            uint wlane = bi & 31u, wr = bi >> 5;
+            float wp = 0.0;
+            if (lane == wlane) {
+                taken |= 1u << wr;
+                for (uint r = 0; r < R; r++) if (r == wr) wp = p_arr[r];
+            }
+            wp = subgroupShuffle(wp, base + wlane);
+            if (lane == j) { id = int(bi); mine = wp; }
+            sum += wp;
+        }
+        float scale = fdiv(p.exp_scale, sum + 1e-20);
+        uint kt = p.k * p.rows;
+        bool miss = false;
+        if (lane < p.k) {
+            uint gi = row * p.k + lane;
+            float wt = mine * scale;
+            p.ids.v[gi] = id;
+            p.wts.v[gi] = wt;
+            uint eid = uint(id);
+            int s = p.res.v[eid] > 0 ? 1 : -1;
+            p.slots.v[gi] = s;
+            p.wh.v[gi] = s >= 0 ? wt : 0.0;
+            p.mb.v[32 + gi] = eid;
+            p.mb.v[32 + kt + gi] = floatBitsToUint(wt);
+            p.mb.v[32 + 2 * kt + gi] = uint(s);
+            if (s < 0) { miss = true; atomicAdd(p.miss.v[eid], 1u); }
+        }
+        uint any = warp_max_uint(miss ? 1u : 0u);
+        if (any != 0u) {
+            if (lane == 0u) atomicOr(sh_miss, 1u);
+            for (uint i = lane; i < p.nl; i += 32) p.mb.v[p.h_off + row * p.nl + i] = floatBitsToUint(p.lat.v[row * p.nl + i]);
+        }
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable);
+    barrier();
+    if (inv == 0u) {
+        p.mb.v[1] = p.rows;
+        if (sh_miss != 0u) atomicStore(p.mb.v[0], p.seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    }
+}

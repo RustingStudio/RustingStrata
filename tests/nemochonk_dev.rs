@@ -188,6 +188,7 @@ fn check_gdp(g: &dyn Backend, ring: bool) {
         } } }
         let (qb, alb, beb, gtb) = (common::up(g, &qkv), common::up(g, &al), common::up(g, &be), common::up(g, &gt));
         let (mb, ob, rb) = (g.zeros::<f32>(nt * ch).unwrap(), g.zeros::<f32>(nt * h * dv).unwrap(), g.zeros::<f32>(nt * h * 16).unwrap());
+        let (keeps, mid, mut first) = (ring && nt > 1 && g.name() == "vulkan", g.zeros::<f32>(h * dv * dk).unwrap(), vec![]);
         if nt == 1 && !ring {
             g.conv_silu(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, 4, 0, 1e-6).unwrap();
             g.nemo_gdp(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
@@ -196,7 +197,8 @@ fn check_gdp(g: &dyn Backend, ring: bool) {
             g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
             let scale = 1.0 / (dk as f32).sqrt();
             if ring {
-                g.nemo_gdp_ring(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), rb.addr(), h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
+                // `mid`: the state after the first token, which only Vulkan keeps.
+                g.nemo_gdp_ring(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), rb.addr(), if keeps { mid.addr() } else { 0 }, h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
             } else {
                 g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
             }
@@ -231,10 +233,11 @@ fn check_gdp(g: &dyn Backend, ring: bool) {
             }
             let ms = res.iter().map(|x| x * x).sum::<f32>() / dv as f32;
             for j in 0..dv { want[(t * h + hd) * dv + j] = res[j] / (ms + eps).sqrt() * norm[hd * dv + j]; }
-        } }
+        } if t == 0 { first = hs.clone(); } }
         let (got, gs, gc): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &ob), common::down(g, &sb), common::down(g, &cb));
         assert!(rel(&got, &want) < 1e-4, "chunk of {nt}: output rel err {:e}", rel(&got, &want));
         assert!(rel(&gs, &hs) < 1e-4, "chunk of {nt}: state rel err {:e}", rel(&gs, &hs));
+        if keeps { let got: Vec<f32> = common::down(g, &mid); assert!(rel(&got, &first) < 1e-4, "chunk of {nt}: state after the first token rel err {:e}", rel(&got, &first)); }
         assert!(rel(&gc, &hc) < 1e-6, "chunk of {nt}: conv state rel err {:e}", rel(&gc, &hc));
         for t in 0..nt {
             assert!(got[(t * h + 1) * dv..][..dv].iter().all(|&x| x == 0.0), "chunk of {nt}: token {t}'s zero head gave output");
