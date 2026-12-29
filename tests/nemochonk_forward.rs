@@ -1435,3 +1435,66 @@ fn lora_at_run_time_matches_changed_weights() {
     drop(g);
     eprintln!("lora: compared");
 }
+
+/// `tools/convert_nemochonk_lora.py` on a PEFT adapter with names of both kinds: every target of the model gets the change the adapter makes
+/// in the checkpoint, whose k, v and beta of a recurrent block have their rows by [head][update] where the GGUF has them by [update][head].
+/// rsLoRA, and a target with an alpha and one with a rank of its own.
+#[test]
+fn a_peft_adapter_converts() {
+    let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/convert_nemochonk_lora.py");
+    if !std::process::Command::new("python3").args(["-c", "import numpy"]).output().is_ok_and(|o| o.status.success()) { return eprintln!("skip: no python3 with numpy"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_peft_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, out) = (dir.join("m.gguf"), dir.join("out.gguf"));
+    build(&model);
+    // (module, rank, alpha, its matrices with their rows and, by [head][update], the rows a head has in an update).
+    type Parts = &'static [(&'static str, usize, Option<usize>)];
+    let modules: [(&str, usize, f32, Parts); 4] = [
+        ("model.layers.0.mixer.in_proj_qkv", 2, 6.0, &[("blk.0.attn_q", NH_GDP * DK, None), ("blk.0.attn_k", 3 * NH_GDP * DK, Some(DK)), ("blk.0.attn_v", 3 * NH_GDP * DV, Some(DV))]),
+        // The checkpoint counts the mixer and the FFN of a block as a layer each.
+        ("layers.2.attention.wq", 2, 3.0, &[("blk.1.attn_q", NH * HD, None)]),
+        ("layers.3.shared_experts.w1", 2, 6.0, &[("blk.1.ffn_up_shexp", NFE, None)]),
+        ("layers.4.attention.w_beta", 3, 6.0, &[("blk.2.ssm_beta", 3 * NH_GDP, Some(1))]),
+    ];
+    std::fs::write(dir.join("adapter_config.json"), r#"{"peft_type": "LORA", "r": 2, "lora_alpha": 6, "use_rslora": true, "alpha_pattern": {"attention.wq": 3}, "rank_pattern": {"attention.w_beta": 3}}"#).unwrap();
+    let value = |k: usize, i: usize| ((i * 37 + k * 11 + i / 7) % 101) as f32 / 50.0 - 1.0;
+    let (mut head, mut data, mut want) = (serde_json::Map::new(), Vec::<u8>::new(), HashMap::new());
+    for (k, (module, rank, alpha, parts)) in modules.iter().enumerate() {
+        let rows: usize = parts.iter().map(|p| p.1).sum();
+        let (a, b): (Vec<f32>, Vec<f32>) = ((0..rank * N).map(|i| value(k, i)).collect(), (0..rows * rank).map(|i| value(k + 9, i)).collect());
+        for (n, shape, v) in [("A", [*rank, N], &a), ("B", [rows, *rank], &b)] {
+            let at = data.len();
+            data.extend(v.iter().flat_map(|v| v.to_le_bytes()));
+            head.insert(format!("base_model.model.{module}.lora_{n}.weight"), serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [at, data.len()]}));
+        }
+        let m = alpha / (*rank as f32).sqrt();
+        let change = |row: usize| -> Vec<f32> { (0..N).map(|c| m * (0..*rank).map(|r| b[row * rank + r] * a[r * N + c]).sum::<f32>()).collect() };
+        let mut first = 0;
+        for &(name, rows, each) in *parts {
+            let from = |row: usize| match each { None => row, Some(d) => { let (u, h) = (row / d / NH_GDP, row / d % NH_GDP); (h * 3 + u) * d + row % d } };
+            want.insert(format!("{name}.weight"), (0..rows).flat_map(|r| change(first + from(r))).collect::<Vec<f32>>());
+            first += rows;
+        }
+    }
+    let write = |head: &serde_json::Map<String, serde_json::Value>| {
+        let h = serde_json::Value::from(head.clone()).to_string();
+        std::fs::write(dir.join("adapter_model.safetensors"), [&(h.len() as u64).to_le_bytes(), h.as_bytes(), &data].concat()).unwrap();
+        std::process::Command::new("python3").arg(tool).args([&dir, &model, &out]).output().unwrap()
+    };
+    let o = write(&head);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let l = rusting_strata::model::load_lora(out.to_str().unwrap(), 1.0).unwrap();
+    assert_eq!(l.entries.len(), want.len());
+    for (name, want) in &want {
+        let e = &l.entries[name];
+        for (i, w) in want.iter().enumerate() {
+            let got = l.alpha / e.rank as f32 * (0..e.rank).map(|r| e.b[0][i / N * e.rank + r] * e.a[0][r * N + i % N]).sum::<f32>();
+            assert!((got - w).abs() < 1e-4, "{name}, row {}, column {}: {got}, not {w}", i / N, i % N);
+        }
+    }
+    // A module the model has no place for is an error, not left out.
+    for n in ["A", "B"] { let t = head.remove(&format!("base_model.model.layers.3.shared_experts.w1.lora_{n}.weight")).unwrap(); head.insert(format!("base_model.model.layers.3.shared_experts.w9.lora_{n}.weight"), t); }
+    let o = write(&head);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("shared_experts.w9"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
