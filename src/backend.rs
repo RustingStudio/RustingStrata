@@ -459,6 +459,11 @@ pub trait Backend: Send {
         self.htod_side_many(copies)?;
         self.side_mark()
     }
+    /// `stage_many` with nothing to wait for: the caller knows that no queued work reads or writes the destinations. Returns
+    /// a mark for `stage_done`. None, and nothing queued, where the copies would have to be ordered by the queues.
+    fn stage_now(&self, _copies: &[(&[u8], u64)]) -> anyhow::Result<Option<usize>> { Ok(None) }
+    /// Whether the copies of `stage_now`'s `mark` are done; does not wait.
+    fn stage_done(&self, _mark: usize) -> anyhow::Result<bool> { Ok(true) }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
@@ -751,6 +756,10 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
     }
+    /// Copy `n` words from device memory into a `host_mailbox` as a kernel on the main queue (addresses on 16 bytes): unlike a
+    /// readback it does not wait behind the copies of `stage_many`. `flag` = (address in a mailbox, value) is written once
+    /// the words are visible to the host, so the host can poll for it.
+    fn nemo_copy(&self, _src: u64, _dst: u64, _n: usize, _flag: Option<(u64, u32)>) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_copy not implemented", self.name()) }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
@@ -835,6 +844,53 @@ pub trait Backend: Send {
     fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: moe_f8 not implemented", self.name())
     }
+    /// NemoChonk's routed experts of one decode token on E4M3 activations (`quant_f8`'s rows and scales): `ne` experts
+    /// whose `rows` x `cols` MXFP4 matrices sit at the device addresses in `tab` (ups, then downs, `u64` each). `x`: the
+    /// quantized rows (hi then lo, `2 * cols` bytes a row), slot j's row when `per_slot`, else row 0, with its scale at
+    /// `s`; act 1 writes the clamped squared ReLU (`lim`) as halves into `y` (`ne` x `rows`), else floats.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_1_f8(&self, _rows: usize, _cols: usize, _tab: u64, _ne: usize, _x: u64, _s: u64, _y: u64, _act: bool, _per_slot: bool, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_experts_1_f8 not implemented", self.name())
+    }
+    /// Whether NemoChonk's decode token with the experts chosen on the card runs here (`nemo_moe_route`,
+    /// `nemo_experts_1_f8_dev`, `nemo_moe_combine`).
+    fn nemo_dev_route_ok(&self) -> bool { false }
+    /// `ink_route` for one or two rows, and in the same launch the lookup of the picks in the layer's expert table: `ids`, `wts` (k each) index
+    /// `tab` (2 u64 addresses an expert: up, down) and `res` (resident flag a expert); the results go to `slots` (the
+    /// flag, -1 for the CPU) and `wh` (the weight of card experts, else 0) and into the layer's mailbox `mb` (with the
+    /// latent, `nl` floats at `h_off`, when any expert missed, then REQ raised with `seq`). Each missed expert counts in
+    /// `miss` (n_expert counters).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_route(&self, _logits: u64, _bias: u64, _tab: u64, _res: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _lat: u64,
+                      _mb: u64, _miss: u64, _k: usize, _n_expert: usize, _nl: usize, _h_off: usize, _y_off: usize, _seq: u32, _rows: usize,
+                      _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_route not implemented", self.name())
+    }
+    /// NemoChonk's routed experts of a decode token with the picks on the device: k picks (workgroup y), the expert id
+    /// at `ids[j]`, its address from the layer's table `tab[2 * id + side]` (side 0 in the up table, 1 the down one),
+    /// skipped when `slots[j] < 0` (CPU). Otherwise as `nemo_experts_1_f8`: `x`/`s` the E4M3 rows and scales, y
+    /// `k` rows of `rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_1_f8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64,
+                             _side: u32, _act: bool, _per_slot: bool, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_experts_1_f8_dev not implemented", self.name())
+    }
+    /// NemoChonk's MoE combine of a decode token with the picks on the device: `x` = sum_j `wh[j]` * `ye[j]` plus the
+    /// CPU worker's sum from `mb` (`y_off` words on) when a pick has `slots[j] < 0`; waits for the worker's DONE
+    /// (`seq`) only then, raising the error word when the worker aborted (`abort` word).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_combine(&self, _x: u64, _ye: u64, _wh: u64, _slots: u64, _mb: u64, _abort: u64, _k: usize, _nl: usize, _y_off: usize, _seq: u32, _rows: usize, _rnorm: u64, _latout: u64, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_combine not implemented", self.name())
+    }
+    /// `nemo_experts_1_f8_dev` on int8 activations, for the backends where the int8 GEMV is the faster one: one side of k
+    /// picks, `tab`, `ids` and `slots` as there, pick j on x row j / `xg` (up: `xg` the picks of a token row; down: 1).
+    /// `x`: floats, rows `xs` values apart; with `xq` int8 rows in `quant_xq`'s layout, which a call with `act` writes.
+    /// `act` None: y gets floats, `k` rows of `rows`. Some(lim): the clamped squared ReLU of them as int8 rows in that
+    /// layout (k * rows bytes, then k * rows / 32 float scales), the x of the down side. Ok(false), nothing queued: not here or not for this
+    /// shape, the caller takes `quant_f8` and `nemo_experts_1_f8_dev` for both sides.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_1_q8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _xg: usize, _x: u64, _xs: usize, _xq: bool,
+                             _y: u64, _side: u32, _act: Option<f32>) -> anyhow::Result<bool> { Ok(false) }
     /// `attn_sel` for a few queries (decode), the key lists split in chunks of `chunk` keys that run side by side and are
     /// merged after (Basalt's decode attention): `part` is scratch of `nt * nh * ns.div_ceil(chunk) * (hd + 2)` floats. Errors (nothing queued)
     /// where the backend lacks it for the shape; `attn_sel` then does it unsplit.

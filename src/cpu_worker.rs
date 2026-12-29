@@ -493,7 +493,7 @@ fn wait_timeout() -> Duration {
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
 /// check, so a request the GPU never sends costs no core (#141).
-fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
+pub(crate) fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
 
 fn first_sibling(cpu: usize) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
@@ -501,7 +501,7 @@ fn first_sibling(cpu: usize) -> Option<usize> {
 }
 
 /// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
-fn pin_cores(n: usize) -> Option<Vec<usize>> {
+pub(crate) fn pin_cores(n: usize) -> Option<Vec<usize>> {
     if !cfg!(target_os = "linux") { return None; }
     let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
         .filter(|&c| first_sibling(c) == Some(c)).collect();
@@ -520,7 +520,7 @@ fn set_affinity(cpus: &[usize]) {
     let _ = cpus;
 }
 
-fn pin_to(cpu: usize) { set_affinity(&[cpu]); }
+pub(crate) fn pin_to(cpu: usize) { set_affinity(&[cpu]); }
 
 /// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.
 fn pin_host() {

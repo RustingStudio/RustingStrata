@@ -184,6 +184,19 @@ impl Dev {
         }
         Some(())
     }
+    /// Rows `from..to` of the K, V (f16) and indexer key (f32) caches the prompt path keeps on the card, as host f32 rows:
+    /// what decode tokens that ran their attention there left for a host forward or a restore.
+    #[allow(clippy::type_complexity)]
+    pub fn kv_rows_back(&self, ikey: usize, kvkey: usize, from: usize, to: usize, hd: usize, id: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let ((ib, fi), (kb, fk), (vb, _)) = (self.kv.get(&ikey)?, self.kv.get(&kvkey)?, self.kv.get(&v_key(kvkey))?);
+        if to > *fi || to > *fk || from > to { return None; }
+        let (be, n) = (&self.parts.first()?.be, to - from);
+        let f = |x: Vec<u16>| x.into_iter().map(|h| half::f16::from_bits(h).to_f32()).collect::<Vec<f32>>();
+        trip();
+        let k = f(be.get::<u16>(kb, from * hd, n * hd).ok()?);
+        let v = f(be.get::<u16>(vb, from * hd, n * hd).ok()?);
+        Some((k, v, be.get::<f32>(ib, from * id, n * id).ok()?))
+    }
     /// The f16 copies of K and V rows (`hd` f32 values a row, already on the f16 grid, so the copy is exact) that stay
     /// on the first GPU, K under `key` and V under `v_key`. The rows from `new` on (and any not yet uploaded) go up,
     /// the ones before are taken as unchanged since the last call. Returns the addresses of the K and the V rows.

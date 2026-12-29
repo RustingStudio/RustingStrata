@@ -202,6 +202,9 @@ pub(crate) mod dev {
         now: u64,
         cur: usize,
         lookups: u64,
+        /// Bumped whenever the resident expert set (or a view of it) changes: a device table keyed to it knows when
+        /// it has to be rebuilt (`Nemochonk`'s `DevRoute`).
+        pub res_gen: u64,
         /// Local patch (multi-GPU): the stacked expert tensor (base address, bytes) of the expert being looked up.
         group: Option<(usize, usize)>,
         /// Scratch of `nemo_gdp_chunk`, `nemo_moe_chunk_in` and `nemo_attn_chunk` (grows to the largest chunk).
@@ -224,6 +227,14 @@ pub(crate) mod dev {
         gdn: std::collections::HashMap<usize, Buf>,
         /// Use counts of expert matrices that missed, keyed like `ex` and halved with the slots' counts (see `admit`).
         seen: std::collections::HashMap<usize, f32>,
+        /// Device-route cache policy after Basalt's Mistral5 tier (`ExpertTier`): lookups per expert matrix (capped
+        /// at 15; every lookup counts, hits too) with the tick of the last lookup, miss counts that earn a slot at 2
+        /// (then start over), and the token count driving their halving (lookup counts 256, miss counts 128 tokens).
+        looks: KeyMap<(u16, u64)>,
+        miss_n: KeyMap<u16>,
+        dev_tick: u64,
+        dev_tok0: u64,
+        dev_tokens: u64,
         /// Entries that are views of slots someone else owns (`pin`): never evicted or released here.
         pinned: std::collections::HashSet<usize>,
         /// Expert slots lent to a prompt (`lend`): (tensor id, file address, the slot, last use, uses) each, put back
@@ -239,6 +250,17 @@ pub(crate) mod dev {
         pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
         #[cfg(test)]
         arena_override: Option<bool>,
+    }
+    /// A planned copy of `Dev::admit_basalt_delayed`: from the expert's host memory at `src`, which the card copies
+    /// from in place (`Backend::copies_in_place`), into the slot at `dst` (`len` bytes), replacing the matrix whose key is `old` (its expert's layer is the one whose reads must finish first).
+    #[derive(Clone, Copy)]
+    pub struct DeferredCopy { pub src: usize, pub dst: u64, pub len: usize, pub old: usize }
+    impl DeferredCopy {
+        /// The expert's bytes and the slot's address, as `Backend::stage_many` takes them.
+        pub fn bytes(&self) -> (&[u8], u64) {
+            // SAFETY: a matrix of the model that planned the copy, in host memory it keeps while it lives (`expert_homes`).
+            (unsafe { std::slice::from_raw_parts(self.src as *const u8, self.len) }, self.dst)
+        }
     }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
@@ -409,6 +431,28 @@ pub(crate) mod dev {
     struct Victims {
         heaps: std::collections::HashMap<(u32, usize, usize), std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>>>,
     }
+    /// Victim search of the tier admission (`Dev::admit_basalt_mode`): for each matrix shape the resident matrices
+    /// whose last lookup is not newer than the token's start, sorted by (lookups, lookup tick, position), with a
+    /// cursor over the ones already taken. Built once per lookup tick for the whole batch of one token, so the
+    /// search does not rescan the resident list for every candidate.
+    #[derive(Default)]
+    pub struct TierVictims { shapes: Vec<((u32, usize, usize), TierList)>, tick: u64, len: usize, built: bool }
+    /// Positions of one shape sorted by `(lookups << 96) | (tick << 32) | position`, taken from the front.
+    #[derive(Default)]
+    struct TierList { rows: Vec<u128>, at: usize }
+    /// Multiply-only hasher for the `usize` keys of the tier policy's lookup maps (the victim index looks up every
+    /// resident matrix once a token; SipHash made that scan the largest part of the admission).
+    #[derive(Default)]
+    struct KeyHasher(u64);
+    impl std::hash::Hasher for KeyHasher {
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes { self.0 = (self.0 ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
+        }
+        fn write_usize(&mut self, v: usize) { self.0 = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
+        fn write_u64(&mut self, v: u64) { self.write_usize(v as usize); }
+        fn finish(&self) -> u64 { self.0 ^ (self.0 >> 32) }
+    }
+    type KeyMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherDefault<KeyHasher>>;
     impl Victims {
         fn oldest(&mut self, shape: (u32, usize, usize), slots: &[(u32, usize, u64, f32)],
                   cutoff: u64, matches: impl Fn(u32, usize) -> bool) -> Option<usize> {
@@ -511,6 +555,7 @@ pub(crate) mod dev {
             return false;
         }
         d.placed_lru = None;
+        d.res_gen += 1;
         let physical = std::mem::replace(&mut d.exs, saved.slots);
         d.ex = d.exs.iter().enumerate().map(|(i, s)| (s.1, i)).collect();
         d.now = saved.now;
@@ -1156,6 +1201,7 @@ pub(crate) mod dev {
                 p.ts[at] = GpuTensor::new(ty, rows, cols, b).with_scale(scale);
                 moved += n;
             }
+            if moved > 0 { self.res_gen += 1; }
             moved
         }
         /// Lend the VRAM slots of the expert matrices `ms` (those that have one, on the first GPU) to a prompt, which
@@ -1181,7 +1227,7 @@ pub(crate) mod dev {
                 self.parts[0].bytes -= m.len();
                 self.lent.push((i, k, t, now, uses));
             }
-            if !out.is_empty() { self.placed_lru = None; }
+            if !out.is_empty() { self.res_gen += 1; self.placed_lru = None; }
             out
         }
         /// Put the lent slots back (`lend`): each expert matrix is copied in again from host memory, into a free slot, with its last use and use count. Then `fill` (file address,
@@ -1241,7 +1287,7 @@ pub(crate) mod dev {
                 done += m.len();
             }
             let _ = self.parts[0].be.sync();
-            if done > 0 { self.placed_lru = None; }
+            if done > 0 { self.res_gen += 1; self.placed_lru = None; }
             done
         }
         /// `room_left` from the free bytes and heap usage at open and the heap usage now: `free` already lacks the usage
@@ -1328,11 +1374,13 @@ pub(crate) mod dev {
         }
         /// Drop the lent slots without copying them back (their model goes away).
         pub fn forget_lent(&mut self) {
+            if !self.lent.is_empty() { self.res_gen += 1; }
             self.lent.clear();
             self.lending = false;
             self.tier_grow();
         }
-        /// Free the least recently used expert slots of GPU `d` until `bytes` are freed or none is left, for state
+        /// Free the least recently used expert slots of GPU `d` (on the device route the least looked up, as its
+        /// admission picks victims) until `bytes` are freed or none is left, for state
         /// that is allocated after the cache filled. The budget falls by the same amount, so the cache does not take
         /// the room back. Returns the bytes freed.
         pub fn release(&mut self, d: usize, bytes: usize) -> usize {
@@ -1342,14 +1390,18 @@ pub(crate) mod dev {
             // pinned slot stays: that slot keeps it alive, so dropping it would free nothing.
             let chunks: Vec<(u64, usize)> = self.parts[d].arena.iter().map(|(b, _)| (b.addr(), b.len())).collect();
             let in_chunk = |ptr: u64| chunks.iter().copied().find(|&(a, n)| a <= ptr && ptr < a + n as u64);
-            let mut blocks: std::collections::HashMap<(u64, usize), (u64, Vec<usize>)> = chunks.iter().map(|&c| (c, (0, vec![]))).collect();
+            // The device route counts its lookups in `looks` and leaves the slots' last use alone: there the order
+            // is `tier_victims`', fewest lookups first, then the one looked up longest ago.
+            let route = self.dev_tick > 0;
+            let mut blocks: std::collections::HashMap<(u64, usize), ((u16, u64, u64), Vec<usize>)> = chunks.iter().map(|&c| (c, ((0, 0, 0), vec![]))).collect();
             let mut held = std::collections::HashSet::new();
             for e in self.exs.iter().filter(|e| gpu_of(e.0) == d) {
                 let t = self.tensor(e.0);
                 let block = in_chunk(t.ptr).unwrap_or((t.ptr, t.bytes()));
                 if self.pinned.contains(&e.1) { held.insert(block); continue; }
+                let (lk, stamp) = if route { self.looks_of(e.1) } else { (0, 0) };
                 let b = blocks.entry(block).or_default();
-                b.0 = b.0.max(e.2);
+                b.0 = b.0.max((lk, stamp, e.2));
                 b.1.push(e.1);
             }
             blocks.retain(|k, _| !held.contains(k));
@@ -1374,6 +1426,7 @@ pub(crate) mod dev {
             let p = &mut self.parts[d];
             p.bytes -= freed;
             p.budget = p.budget.saturating_sub(freed);
+            if freed > 0 { self.res_gen += 1; }
             freed
         }
         /// VRAM copy of one routed expert: uploaded on first use while under a GPU's STRATA_DS_GPU_EXPERTS share (GB), then the
@@ -1523,6 +1576,7 @@ pub(crate) mod dev {
                 self.ex.insert(k, self.exs.len());
                 self.exs.push((i, k, now, 1.0));
                 self.placed_touch(self.exs.len() - 1, true);
+                self.res_gen += 1;
                 return Some(i);
             }
             if !evict || self.parts.iter().all(|p| p.budget == 0) || data.len() > STAGE || std::env::var_os("STRATA_DS_NOEVICT").is_some() { return None; }
@@ -1552,6 +1606,7 @@ pub(crate) mod dev {
             self.ex.insert(k, p);
             self.placed_touch(p, false);
             self.exs[p] = (i, k, now, 1.0);
+            self.res_gen += 1;
             Some(i)
         }
         fn refill(&mut self, i: u32, data: &[u8], scale: f32) -> bool {
@@ -1561,6 +1616,7 @@ pub(crate) mod dev {
                 return false;
             }
             self.pending.remove(&i);
+            self.res_gen += 1;
             true
         }
         fn copy_slot(part: &mut Part, id: u32, data: &[u8], scale: f32) -> bool {
@@ -1578,6 +1634,136 @@ pub(crate) mod dev {
         /// The victim's slots were not touched in the last 96 lookups and the caller has synchronised the queue, so no
         /// kernel still reads them. Returns the index of the candidate that now is resident.
         pub fn admit(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]]) -> Option<usize> {
+            self.admit_tracked(cands).map(|x| x.0)
+        }
+        /// Count one token's device-side picks (all of them, hits and misses; each pick's up and down matrix) and
+        /// advance the token count: the lookup counts halve every 256 tokens and the miss counts every 128, as
+        /// Basalt's Mistral5 tier does. Marks the tick the token started at, so this token's picks are not victims.
+        pub fn note_device_picks(&mut self, picks: &[usize], tokens: u64) {
+            let t0 = self.dev_tokens;
+            self.dev_tokens = t0 + tokens;
+            if t0 / 256 != self.dev_tokens / 256 { for v in self.looks.values_mut() { v.0 >>= 1; } }
+            if t0 / 128 != self.dev_tokens / 128 { for v in self.miss_n.values_mut() { *v >>= 1; } }
+            self.dev_tok0 = self.dev_tick;
+            for &ptr in picks {
+                if ptr == 0 { continue; }
+                self.dev_tick += 1;
+                let e = self.looks.entry(ptr).or_insert((0, self.dev_tick));
+                if e.0 < 15 { e.0 += 1; }
+                e.1 = self.dev_tick;
+            }
+        }
+        /// One CPU miss of the expert whose up matrix is at `ptr`: true when its miss count reaches the threshold (2,
+        /// after which the count starts over), the condition that earns a VRAM slot.
+        pub fn miss_earns_slot(&mut self, ptr: usize) -> bool {
+            let c = self.miss_n.entry(ptr).or_insert(0);
+            *c += 1;
+            if *c >= 2 { *c = 0; true } else { false }
+        }
+        fn looks_of(&self, key: usize) -> (u16, u64) { self.looks.get(&key).copied().unwrap_or((0, 0)) }
+        /// Basalt's Mistral5 admission for the device route: of the candidates whose miss count earned a slot
+        /// (`earn`), the one with the most lookups takes the slot of the same matrix shape whose expert has the fewest
+        /// lookups (the one looked up longest ago on ties, and not picked in this token), when the candidate has at
+        /// least two more lookups than that victim (a victim with no lookups yet warms at once). Returns the candidate index and the evicted keys, as `admit_tracked`.
+        pub fn admit_basalt(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]], earn: &[bool], victims: &mut TierVictims) -> Option<(usize, Vec<usize>)> {
+            self.admit_basalt_mode(cands, earn, false, victims).map(|(i, e, _)| (i, e))
+        }
+        /// `admit_basalt` with the expert copies planned instead of queued: the caller schedules each copy in the next
+        /// token behind its victim owner's layer event and patches the tables one token later (Basalt's window
+        /// schedule). A matrix the card cannot copy in place (`homed`) is not admitted.
+        pub fn admit_basalt_delayed(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]], earn: &[bool],
+            victims: &mut TierVictims) -> Option<(usize, Vec<usize>, Vec<DeferredCopy>)> {
+            self.admit_basalt_mode(cands, earn, true, victims)
+        }
+        /// Fill `out` with the tier policy's victim lists for the current lookup tick. `note_device_picks` has already
+        /// counted this token's picks, so the matrices picked now are out by their newer lookup tick.
+        fn tier_victims(&self, out: &mut TierVictims) {
+            out.shapes.clear();
+            out.tick = self.dev_tok0;
+            out.len = self.exs.len();
+            out.built = true;
+            let pinned = !self.pinned.is_empty();
+            for (p, e) in self.exs.iter().enumerate() {
+                if pinned && self.pinned.contains(&e.1) { continue; }
+                let (lk, stamp) = self.looks_of(e.1);
+                if stamp > out.tick { continue; }
+                let t = self.tensor(e.0);
+                let shape = (t.ty as u32, t.rows, t.cols);
+                let key = ((lk as u128) << 96) | ((stamp as u128) << 32) | p as u128;
+                let i = match out.shapes.iter().position(|(s, _)| *s == shape) {
+                    Some(i) => i,
+                    None => { out.shapes.push((shape, TierList::default())); out.shapes.len() - 1 }
+                };
+                out.shapes[i].1.rows.push(key);
+            }
+            for (_, l) in &mut out.shapes { l.rows.sort_unstable(); l.at = 0; }
+        }
+        fn admit_basalt_mode(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]], earn: &[bool], delayed: bool,
+            victims: &mut TierVictims) -> Option<(usize, Vec<usize>, Vec<DeferredCopy>)> {
+            self.reclaim();
+            if !victims.built || victims.tick != self.dev_tok0 || victims.len != self.exs.len() { self.tier_victims(victims); }
+            let mut order: Vec<usize> = (0..cands.len()).filter(|&i| earn[i]).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(self.looks_of(cands[i][0].0.as_ptr() as usize).0));
+            for i in order {
+                let cand_looks = self.looks_of(cands[i][0].0.as_ptr() as usize).0;
+                let mut chosen: Vec<(usize, &[u8], f32)> = vec![];
+                let mut ok = true;
+                // The best victim of each matrix is the head of its shape's list; take the slots (advance the
+                // cursors) only when the whole candidate fits.
+                let mut take: Vec<((u32, usize, usize), usize)> = vec![];
+                for &(data, ty, rows, cols, scale) in cands[i].iter() {
+                    if self.ex.contains_key(&(data.as_ptr() as usize)) { continue; }
+                    let shape = (ty as u32, rows, cols);
+                    let bound = cand_looks.saturating_sub(2);
+                    let extra = take.iter().find(|(s, _)| *s == shape).map_or(0, |(_, n)| *n);
+                    let Some(l) = victims.shapes.iter().find(|(s, _)| *s == shape).map(|(_, l)| l) else { ok = false; break; };
+                    let Some(&entry) = l.rows.get(l.at + extra) else { ok = false; break; };
+                    let (lk, p) = ((entry >> 96) as u16, (entry as u32) as usize);
+                    let id = self.exs[p].0;
+                    if lk > bound || data.len() > self.tensor(id).bytes() { ok = false; break; }
+                    match take.iter_mut().find(|(s, _)| *s == shape) {
+                        Some((_, n)) => *n += 1,
+                        None => take.push((shape, 1)),
+                    }
+                    chosen.push((p, data, scale));
+                }
+                if !ok || chosen.is_empty() { continue; }
+                if delayed && chosen.iter().any(|&(_, data, _)| !self.homed(data)) { continue; }
+                for (shape, n) in take { if let Some((_, l)) = victims.shapes.iter_mut().find(|(s, _)| *s == shape) { l.at += n; } }
+                let now = self.now;
+                let mut evicted = vec![];
+                let mut copies = vec![];
+                let mut failed = false;
+                for (p, data, scale) in chosen {
+                    let (id, old, _, _) = self.exs[p];
+                    let (ptr, bytes) = { let t = self.tensor(id); (t.ptr, t.bytes()) };
+                    if data.len() > bytes { failed = true; break; }
+                    if delayed {
+                        copies.push(DeferredCopy { src: data.as_ptr() as usize, dst: ptr, len: data.len(), old });
+                    } else if self.parts[gpu_of(id)].be.htod(data, &Buf::new(ptr, data.len(), ()), 0).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    self.parts[gpu_of(id)].ts[(id & (1 << SHIFT) - 1) as usize].scale = scale;
+                    self.ex.remove(&old);
+                    let k = data.as_ptr() as usize;
+                    self.ex.insert(k, p);
+                    self.exs[p] = (id, k, now, 0.0);
+                    self.placed_lru = None;
+                    evicted.push(old);
+                    self.res_gen += 1;
+                }
+                if failed || evicted.is_empty() { victims.built = false; continue; }
+                return Some((i, evicted, copies));
+            }
+            None
+        }
+        /// Whether the first GPU copies `data` from host memory in place (`Backend::copies_in_place`: `--arena`, or registered
+        /// pages with `STRATA_MLOCK_EXPERTS=1`).
+        pub(crate) fn homed(&self, data: &[u8]) -> bool { self.parts.first().is_some_and(|p| p.be.copies_in_place(data)) }
+        /// `admit`, also returning the file or arena addresses of the experts whose slots it overwrote (a device table
+        /// of the resident experts patches those entries).
+        pub fn admit_tracked(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]]) -> Option<(usize, Vec<usize>)> {
             self.reclaim();
             let mut best: Option<(usize, f32)> = None;
             for (i, c) in cands.iter().enumerate() {
@@ -1608,10 +1794,11 @@ pub(crate) mod dev {
                 gpu = Some(d);
                 plan.push((p, data));
             }
+            let mut evicted = vec![];
             for (p, data) in plan {
                 let (id, old, _, c) = self.exs[p];
-                let (be, t) = (&self.parts[gpu_of(id)].be, self.tensor(id));
-                if data.len() > t.bytes() || be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() { return None; }
+                let (ptr, bytes) = { let t = self.tensor(id); (t.ptr, t.bytes()) };
+                if data.len() > bytes || self.parts[gpu_of(id)].be.htod(data, &Buf::new(ptr, data.len(), ()), 0).is_err() { return None; }
                 let scale = cands[i].iter().find(|m| std::ptr::eq(m.0, data)).unwrap().4;
                 self.parts[gpu_of(id)].ts[(id & (1 << SHIFT) - 1) as usize].scale = scale;
                 self.ex.remove(&old);
@@ -1620,8 +1807,10 @@ pub(crate) mod dev {
                 self.ex.insert(k, p);
                 self.placed_lru = None;
                 self.exs[p] = (id, k, now, self.seen.remove(&k).unwrap_or(count));
+                evicted.push(old);
             }
-            Some(i)
+            self.res_gen += 1;
+            Some((i, evicted))
         }
         /// Refill the expert cache from use counts: every expert of the model as its two matrices `(data, type, rows, cols,
         /// scale)` and how often a decode token is expected to use it. The most used ones that are not in VRAM take the
@@ -1660,7 +1849,7 @@ pub(crate) mod dev {
                     let (id, _, _, _) = self.exs[slots[j]];
                     // A failed copy leaves the slot's bytes unknown: no expert may be found there.
                     self.ex.remove(&key(&was[j]));
-                    if !self.refill(id, new[j].0, new[j].4) { self.exs[slots[j]] = (id, 0, 0, 0.0); return done; }
+                    if !self.refill(id, new[j].0, new[j].4) { self.exs[slots[j]] = (id, 0, 0, 0.0); self.res_gen += 1; return done; }
                     self.ex.insert(key(&new[j]), slots[j]);
                     self.exs[slots[j]] = (id, key(&new[j]), self.now, n * STEADY);
                 }
@@ -1685,6 +1874,7 @@ pub(crate) mod dev {
             self.exs.push((i, k, self.now, 0.0));
             self.placed_lru = None;
             self.pinned.insert(k);
+            self.res_gen += 1;
         }
         /// Drop the `pin` of the matrix at `data`.
         pub fn unpin(&mut self, data: &[u8]) {
@@ -1695,6 +1885,7 @@ pub(crate) mod dev {
             let (i, ..) = self.exs.swap_remove(p);
             if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
             { let Part { ts, free_ts, .. } = &mut self.parts[gpu_of(i)]; give_ts(ts, free_ts, (i & (1 << SHIFT) - 1) as usize) }
+            self.res_gen += 1;
         }
         pub fn gemv(&self, i: u32, x: &[f32], y: &mut [f32], staged: Option<(&[u8], GgmlType, usize, usize, f32)>) {
             let p = &self.parts[if i == STAGED { 0 } else { gpu_of(i) }];
@@ -2774,6 +2965,20 @@ pub(crate) mod dev {
             p.be.dtod(c, 0, &g.conv, 0, g.conv.len()).ok()?;
             p.be.dtod(s, 0, &g.state, 0, g.state.len()).ok()
         }
+        /// Room for a copy of `g`'s conv state and state (`nemo_gdp_keep`).
+        pub fn nemo_gdp_room(&self, g: &NemoGdp) -> Option<(Buf, Buf)> {
+            Some((self.small_f32(&vec![0f32; g.conv.len() / 4])?, self.small_f32(&vec![0f32; g.state.len() / 4])?))
+        }
+        /// Copy the state of `g` into `to`, or with `back` from there (queued): what a step whose CPU experts never came is
+        /// run again from.
+        pub fn nemo_gdp_keep(&self, g: &NemoGdp, to: &(Buf, Buf), back: bool) -> Option<()> {
+            let p = self.parts.first()?;
+            for (a, b) in [(&g.conv, &to.0), (&g.state, &to.1)] {
+                let (from, into) = if back { (b, a) } else { (a, b) };
+                p.be.dtod(from, 0, into, 0, a.len()).ok()?;
+            }
+            Some(())
+        }
         /// `nt` tokens (1, or 2 with room in `g.work`) through a NemoChonk recurrent layer in one round trip:
         /// `nemo_gdp_dev` on the host rows `x`, read back.
         #[allow(clippy::too_many_arguments)]
@@ -2801,7 +3006,13 @@ pub(crate) mod dev {
             let ch = h * (dk + r * (dk + dv));
             // work: (x's place), qkv, conv out, alpha, beta, gate, read, (y's place), each `nt` rows.
             let sizes = [n_in, ch, ch, h, r * h, h * dv, h * dv];
-            if nt * sizes.iter().sum::<usize>() > g.work.len() / 4 { return None; }
+            let used = nt * sizes.iter().sum::<usize>();
+            if used > g.work.len() / 4 { return None; }
+            // With the device route, on the route and off it alike, the prompt chunk's kernels, a token at a time: `nemo_gdp` runs one workgroup a head and leaves most of the card
+            // idle, the scan spreads the state's rows over h * dv / 4 waves (papillon). Its per-head records lie at the
+            // end of `g.work`, past the rows of y (`nemo_gdp_step`), where the caller left room for them.
+            let scan = std::env::var_os("STRATA_NEMO_DEVROUTE").is_some() && matches!(p.be.name(), "vulkan" | "hip") && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3 && used + nt * o.rows + 16 * h <= g.work.len() / 4;
+            let rec = g.work.addr() + 4 * (g.work.len() / 4).saturating_sub(16 * h) as u64;
             let at = |i: usize| g.work.addr() + 4 * (nt * sizes[..i].iter().sum::<usize>()) as u64;
             let (qkv, mixed, al, be, gt, rd) = (at(1), at(2), at(3), at(4), at(5), at(6));
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
@@ -2809,8 +3020,14 @@ pub(crate) mod dev {
             for (t, (y, ys)) in ts.iter().zip(outs) { mv(t, x, n_in, y, ys).ok()?; }
             for t in 0..nt {
                 let row = |a: u64, n: usize| a + 4 * (t * n) as u64;
-                p.be.conv_silu(row(qkv, ch), g.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 4, 0, conv_eps).ok()?;
-                p.be.nemo_gdp(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), row(rd, h * dv), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                if scan {
+                    p.be.nemo_conv_chunk(row(qkv, ch), g.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 1, h * (1 + r)).ok()?;
+                    p.be.nemo_conv_state(row(qkv, ch), g.conv.addr(), ch, 1).ok()?;
+                    p.be.nemo_gdp_ring(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), row(rd, h * dv), rec, h, dk, dv, r, 1, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                } else {
+                    p.be.conv_silu(row(qkv, ch), g.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 4, 0, conv_eps).ok()?;
+                    p.be.nemo_gdp(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), row(rd, h * dv), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                }
                 if snap && t == 0 {
                     let (c, s) = g.snap.as_ref()?;
                     p.be.dtod(&g.conv, 0, c, 0, g.conv.len()).ok()?;
@@ -2982,6 +3199,8 @@ pub(crate) mod dev {
         /// Grow the scratch of `sections` to `bytes` now. A model that fills VRAM with weights calls it before they
         /// load, or the first prompt chunk finds no room left.
         pub fn reserve_scratch(&self, bytes: usize) { if let Some(p) = self.parts.first() { sections(p, &[bytes]); } }
+        /// The bytes of the first GPU's scratch.
+        pub fn scratch_len(&self) -> usize { self.parts.first().map_or(0, |p| p.scr.lock().unwrap().len()) }
         /// `sections` on the first GPU.
         pub(crate) fn scratch(&self, bytes: &[usize]) -> Option<(Buf, Vec<usize>)> { sections(self.parts.first()?, bytes) }
         /// down x (silu(gate x) * up x) for the `nt` rows of `x`, in one round trip. `verify`: as in `rows_sets`. None

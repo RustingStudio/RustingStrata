@@ -264,6 +264,9 @@ impl<'a> NemoModel<'a> {
         crate::deepseek::mat::rows_cut(&self.card_keys(), p);
         if self.kv_dev { self.dev_rows = p; return; }
         let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
+        // Rows the device route left on the card: those up to `p` count, unless the host has them all.
+        self.card_rows = self.card_rows.min(p);
+        if self.kv.iter().enumerate().all(|(il, kv)| self.cfg.recurrent(il) || kv.k.len() >= p * hd) { self.kv_card = false; }
         for kv in &mut self.kv {
             kv.k.truncate(p * hd);
             kv.v.truncate(p * hd);

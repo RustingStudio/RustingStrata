@@ -526,6 +526,18 @@ moves no experts there. The process then runs with `GPU_MAX_HW_QUEUES=2`, unless
 keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
 allocation, and the experts then ran on the CPU (about 70 tok/s).
 
+#### Experts chosen on the card
+
+With `STRATA_NEMO_DEVROUTE=1` a decode step, one token or a token and its MTP draft, is queued on the card at once: router,
+experts in VRAM and all other layers. The host waits once, for the logits. A pool of CPU threads runs the experts that are not
+in VRAM. It needs HIP on one gfx12 card, MXFP4 experts and every other matrix in VRAM; otherwise the host chooses the
+experts as before. A context past 2,048 keys needs `STRATA_NEMO_FAST=1` as well.
+
+Between steps, experts that missed twice replace the least used ones. With `STRATA_MLOCK_EXPERTS=1` their copies
+run beside the next step. Otherwise that step waits for them. `--fixed-experts` keeps the placement. If the CPU threads do not
+answer the card for about half a second in one layer, or the step takes over 2 seconds and still waits for them, it runs again
+the old way; after three times the model stays there.
+
 The results round differently from the default path's and can flip near ties.
 
 | Variable | Default | Effect |
@@ -537,6 +549,8 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
 | `STRATA_FIXED_EXPERTS` | unset | Same as `--fixed-experts`: the experts in VRAM stay as they are after the first prompt (the warm-up in `serve`), so a repeated prompt gives the same text |
+| `STRATA_NEMO_DEVROUTE` | unset | `1` chooses a decode token's experts on the card (HIP, gfx12), see [below](#experts-chosen-on-the-card) |
+| `STRATA_NEMO_NODENSE_DEV` | unset | `1` runs the dense FFN layers of a decode token from a readback, with `STRATA_NEMO_DEVROUTE` where the host chooses the experts |
 | `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |

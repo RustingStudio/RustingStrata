@@ -168,6 +168,33 @@ fn preflight_of_the_reference_model() {
     g.preflight(&types, true).unwrap();
 }
 
+/// NemoChonk's combine takes the CPU worker's sum once its flag has the step's number. Without an answer it gives up long before the
+/// driver resets the card, the combines queued behind it at once, and the host is told; the next step runs as ever.
+#[test]
+fn nemo_combine_gives_up_on_a_worker_that_does_not_answer() {
+    for (bk, g) in common::backends() { if g.nemo_dev_route_ok() { combine_gives_up(bk, &*g); } }
+}
+fn combine_gives_up(bk: &str, g: &dyn rusting_strata::backend::Backend) {
+    let (ye, wh, slots, abort) = (common::up(g, &[1f32, 2.0, 3.0, 4.0]), common::up(g, &[2f32]), common::up(g, &[-1i32]), common::up(g, &[0u32]));
+    let x = common::up(g, &[0f32; 4]);
+    let (mb, host) = g.host_mailbox(64).unwrap();
+    let word = |i: usize, v: u32| unsafe { host.add(i).write_volatile(v) };
+    for i in 0..4 { word(32 + i, (10.0 * (i + 1) as f32).to_bits()); }
+    let combine = |seq: u32| g.nemo_moe_combine(x.addr(), ye.addr(), wh.addr(), slots.addr(), mb.addr(), abort.addr(), 1, 4, 32, seq, 1, 0, 0, 0.0).unwrap();
+    for (seq, answer) in [(7, true), (8, false), (9, true)] {
+        word(16, if answer { seq } else { seq - 1 });
+        g.put(&[0f32; 4], &x, 0).unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..if answer { 1 } else { 8 } { combine(seq); }
+        let (done, took) = (g.sync(), t.elapsed());
+        eprintln!("{bk}: step {seq}, answered {answer}: {took:?}");
+        // Without conditional rendering the wait itself is the error.
+        assert_eq!(done.is_err() || g.stalled(), !answer, "{bk}: step {seq}");
+        assert!(took.as_millis() < 1500, "{bk}: step {seq} took {took:?}");
+        assert_eq!(common::down::<f32>(g, &x), if answer { [12.0, 24.0, 36.0, 48.0] } else { [0.0; 4] }, "{bk}: step {seq}");
+    }
+}
+
 /// The committed SPIR-V is what `tools/gen_spirv.sh` makes from the shaders now.
 #[test]
 fn spirv_is_fresh() {

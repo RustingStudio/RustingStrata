@@ -1184,7 +1184,9 @@ fn a_prompt_gets_the_arenas_last_portions_and_they_come_back_as_far_as_the_card_
     assert_eq!(d.parts[0].bytes, 4 * unit);
     d.lent_free();
     assert_eq!(d.tier_free(), 4 * unit);
+    let gen0 = d.res_gen;
     assert_eq!(d.compact(), 2 * unit, "experts 7 and 5 move into the holes at 1 and 3 MiB");
+    assert_ne!(d.res_gen, gen0, "the route's tables are rebuilt after a move");
     // The driver does not get what a buffer needs by itself, and the buffer does not go into the arena.
     assert!(big_alloc(&*d.parts[0].be, room0 + unit).is_err());
     // The four experts that stay end at 4 MiB: the portions from 4.5 MiB on go, and the driver has their room.
