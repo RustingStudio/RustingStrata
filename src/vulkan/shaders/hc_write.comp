@@ -78,6 +78,12 @@ void main() {
     }
     if (i >= p.n) return;
     float o = p.out_.v[t * p.n + i];
-    for (uint c = 0; c < p.hc; c++) p.r.v[(t * p.hc + c) * p.n + i] += o * (2.0 * sigmoid(fdiv(p.inj.v[t * p.hc + c], float(p.hc))));
+    // Match hc_write_norm on drivers that contract multiply-adds differently across shaders.
+    for (uint c = 0; c < p.hc; c++) {
+        uint idx = (t * p.hc + c) * p.n + i;
+        float gc = 2.0 * sigmoid(fdiv(p.inj.v[t * p.hc + c], float(p.hc)));
+        precise float updated = fma(o, gc, p.r.v[idx]);
+        p.r.v[idx] = updated;
+    }
     if (p.clear != 0) p.out_.v[t * p.n + i] = 0.0;
 }
