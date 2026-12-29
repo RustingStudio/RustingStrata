@@ -239,10 +239,10 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     let mut logits = m.prefill(&ids);
     let (mut out, mut shown) = (vec![], 0);
     // STRATA_GLM_FORCE=<file of comma-separated token ids>: teacher-force those tokens (compare top-5 per step with a reference run).
-    let forced: Vec<u32> = std::env::var("STRATA_GLM_FORCE").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+    let forced: Vec<u32> = std::env::var("STRATA_GLM_FORCE").or_else(|_| std::env::var("STRATA_FORCE")).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
     for i in 0..n {
         let mut next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
-        if std::env::var_os("STRATA_GLM_TOP5").is_some() {
+        if std::env::var_os("STRATA_GLM_TOP5").or_else(|| std::env::var_os("STRATA_TOP5")).is_some() {
             let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
             let mut idx: Vec<usize> = (0..logits.len()).collect();

@@ -214,7 +214,7 @@ impl<'a> GigaChat4Model<'a> {
         let margin = crate::deepseek::mat::dev_margin();
         crate::deepseek::mat::dev_set_margin(&[if crate::backend::margin_floor() { margin + own } else { margin.max(own) }]);
         let nextn = |n: &str| format!("blk.{}.nextn.{n}", cfg.n_layer);
-        let dump = std::env::var_os("STRATA_DS_TRACE").is_some() || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let dump = std::env::var_os("STRATA_DS_TRACE").is_some() || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let with_mtp = super::MTP.load(std::sync::atomic::Ordering::Relaxed) && !dump && g.tensors.contains_key(&nextn("eh_proj.weight"));
         let mut layers = Vec::with_capacity(cfg.n_layer + 1);
         for il in 0..cfg.n_layer + with_mtp as usize {
@@ -313,7 +313,7 @@ impl<'a> GigaChat4Model<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
+        if let Ok(dir) = std::env::var("STRATA_DS_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -610,7 +610,7 @@ impl<'a> GigaChat4Model<'a> {
                 let ne = cfg.n_expert;
                 // The shared expert rides with the routed ones on the GPU (weight 1) when both have the same clamp; a
                 // tensor dump keeps it apart.
-                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() || crate::deepseek::mat::dev_info().is_none() || lim != lim_sh;
+                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some() || crate::deepseek::mat::dev_info().is_none() || lim != lim_sh;
                 // [router logits], then [shared gate], [shared up] when apart; each [t][rows]
                 let y = if apart { rows(&[*gate_inp, *gate_sh, *up_sh], &xs) } else { rows(&[*gate_inp], &xs) };
                 if nt == 1 { self.tr("ffn_moe_logits", il as i32, &y[0]); }
@@ -831,7 +831,7 @@ impl<'a> GigaChat4Model<'a> {
     /// `STRATA_DS_CHUNK` tokens (default 1024, or 1 with a tensor dump).
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         let Some((&last, head)) = toks.split_last() else { return vec![] };
-        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 1024 });
         for c in head.chunks(chunk.max(1)) { self.forward(c, false); crate::term::prefilled(c.len()); }
         self.step(last)

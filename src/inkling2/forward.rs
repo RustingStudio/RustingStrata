@@ -595,7 +595,7 @@ impl<'a> Inkling2Model<'a> {
             ds_streak: 2,
             cfg,
         };
-        if !m.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
+        if !m.trace && std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_none() {
             m.device = device::Device::new(&m).map(Box::new);
             m.no_device = m.device.is_none();
         }
@@ -701,7 +701,7 @@ impl<'a> Inkling2Model<'a> {
     }
 
     fn tr(&self, name: &str, il: usize, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
+        if let Ok(dir) = std::env::var("STRATA_DS_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/{name}-{il}.f32")).unwrap().write_all(&bytes).unwrap();
@@ -1565,7 +1565,7 @@ impl<'a> Inkling2Model<'a> {
     pub fn prefill_embds(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
         if seq.is_empty() { return vec![]; }
         assert!(self.toks.len() + seq.len() <= self.max_ctx, "context is limited to {} tokens", self.max_ctx);
-        let dump_or_trace = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let dump_or_trace = self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let env_chunk: Option<usize> = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok());
         let cap_ds = self.dspark.is_some();
         if !dump_or_trace && env_chunk != Some(0) {

@@ -413,7 +413,7 @@ impl Device {
     /// shape the kernels do not take, a tensor trace, no room, or `STRATA_DS_DEVICE=0`.
     pub(super) fn new(m: &Inkling2Model) -> Option<Self> {
         let (c, pos) = (&m.cfg, m.toks.len());
-        let off = std::env::var("STRATA_DS_DEVICE").is_ok_and(|v| v == "0") || m.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let off = std::env::var("STRATA_DS_DEVICE").is_ok_and(|v| v == "0") || m.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let decline = |why: &str| crate::detail!("inkling2: device path declined ({why}); the tokens run as prompt chunks do");
         if off { return None; }
         if c.n_conv > 8 { decline(&format!("n_conv {}", c.n_conv)); return None; }

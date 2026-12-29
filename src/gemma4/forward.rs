@@ -208,7 +208,7 @@ impl<'a> Gemma4Model<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_G4_DUMP") {
+        if let Ok(dir) = std::env::var("STRATA_G4_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -537,7 +537,7 @@ impl<'a> Gemma4Model<'a> {
             self.toks.extend(head.iter().map(|c| c.0));
             return match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) };
         }
-        let chunk = if self.gpu.is_some() || self.trace || std::env::var_os("STRATA_G4_DUMP").is_some() { 1 } else { chunk.max(1) };
+        let chunk = if self.gpu.is_some() || self.trace || std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some() { 1 } else { chunk.max(1) };
         for c in head.chunks(chunk) {
             if c.len() == 1 {
                 match c[0] { (id, Some(e)) => self.step_embed_opt(id, e, false), (id, None) => self.step_opt(id, false) };

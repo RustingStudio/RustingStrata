@@ -381,7 +381,7 @@ impl GpuG4 {
         ensure!(pos < self.ctx, "resident decode: position {pos} is past the {} reserved for the K/V cache", self.ctx);
         // Once, before the retry loop: a retried token must not shift the cache twice.
         self.compact_swa(pos, 1, m.cfg.window)?;
-        let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
+        let dump = std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let mut last = None;
         let logits = loop {
             let seq = self.worker.as_mut().map_or(0, |w| w.begin());
@@ -430,7 +430,7 @@ impl GpuG4 {
         let step = a(&self.step);
         let step_row = a(&self.step_row);
         // test aid: STRATA_G4_DUMP writes the host forward's trace points from the card, one sync each
-        let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
+        let dump = std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let tr = |name: &str, il: usize, b: &Buf, n: usize| -> Result<()> {
             if dump { be.sync()?; m.tr(name, il as i32, &be.get::<f32>(b, 0, n)?); }
             Ok(())

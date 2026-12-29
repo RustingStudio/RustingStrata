@@ -900,7 +900,7 @@ impl<'a> NemoModel<'a> {
 
     /// Dump or print `v`, token-major (`llama.cpp` layout), when tracing is on.
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
+        if let Ok(dir) = std::env::var("STRATA_DS_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -913,7 +913,7 @@ impl<'a> NemoModel<'a> {
         }
     }
 
-    fn dumping(&self) -> bool { self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() }
+    fn dumping(&self) -> bool { self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some() }
 
     /// A block's input: the streams weighted by `w`, then RMS-normed with `norm`.
     fn read(&self, xs: &[Vec<f32>], w: &[f32], norm: &[f32]) -> Vec<Vec<f32>> {
