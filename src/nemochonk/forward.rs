@@ -1277,6 +1277,8 @@ impl<'a> NemoModel<'a> {
         self.reseed_due = false;
         self.prompt_end = (self.toks.len() + toks.len()).max(self.prompt_total);
         if self.toks.len() + toks.len() >= self.prompt_total { self.prompt_total = 0; }
+        // Room that other programs gave back since the last prompt goes to the experts again.
+        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_regrow(); }
         // A server's next piece of the same prompt keeps the size found for the one before.
         if self.chunk_found.1 == self.prompt_end { limit = limit.min(self.chunk_found.0); }
         while done < toks.len() {

@@ -1152,6 +1152,11 @@ pub(crate) mod dev {
         fn tier_grow(&mut self) {
             if let (Some(t), Some(p)) = (tier(), self.parts.first()) { t.lock().unwrap_or_else(|e| e.into_inner()).grow(&*p.be, DECODE_ROOM); }
         }
+        /// `tier_grow` where the card has the room now, without a wait for memory that other programs still hold; nothing while a
+        /// prompt borrows, whose buffers take that room.
+        pub fn tier_regrow(&mut self) {
+            if tier().is_some() && !self.lending && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(); }
+        }
         /// A free slot of `n` bytes in the arena, the lowest.
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
         /// Give the lent slots' VRAM back to the arena (`lend`); `restore` takes slots for them again.
