@@ -17,7 +17,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | <a name="recursive-flint"></a>Recursive Flint | `flint` | same | sampling | |
 | [SparkV1.1 50M Chat](#sparkv11-50m-chat) | `spark11` | CPU, CUDA | sampling | Chat, text only |
 | [SparkV1-10M-A7M](#sparkv1-10m-a7m) | `kazet` | CPU only | sampling | Chat, text only |
-| [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
+| [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | sampling | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
 | [Hy4.1-flash](#hy41-flash) | `hy_v4_flash` | CUDA or Vulkan | greedy only | text, pass the first shard |
@@ -224,7 +224,8 @@ rustingstrata chat --model <file>.gguf
 ```
 
 - `--kv`, `--chunk`, `--parallel` and `--cache-ram` have no effect.
-- Decoding is greedy.
+- Decoding samples with `--temp`, top-k/top-p, penalties and `--seed` (greedy by default, or at the GGUF's own
+  `general.sampling.*` values when it sets them).
 - Image input needs `--mmproj`. See [VISION.md](VISION.md).
 
 Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply tokens, warm page cache: prefill
