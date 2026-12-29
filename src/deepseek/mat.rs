@@ -31,6 +31,11 @@ pub(crate) mod dev {
     pub const STAGED: u32 = u32::MAX;
     /// Queries a piece of `Dev::idx_attn` that come from the host: its scratch grows with them.
     pub const PIECE: usize = 2048;
+    /// `Dev::idx_attn` splits the keys of at most this many queries (`Backend::attn_sel_split`).
+    const SPLIT_ROWS: usize = 4;
+    /// Keys a block of the split attention. RX 9070 XT on HIP, 2048 keys: one query 13 us in chunks of 64 or 128, 18 of
+    /// 256; two queries 18, 14 and 18.
+    const SPLIT_CHUNK: usize = 128;
     /// A slot of `swiglu_chunk`'s streamed experts: three of them, so one uploads while one computes.
     pub(crate) const SLOT: usize = 64 << 20;
     /// Floats in each of the two activation scratch buffers of a GPU.
@@ -81,6 +86,10 @@ pub(crate) mod dev {
         let nk = keys.max(1);
         let block = ((32usize << 20) / nk).max(1).min(nt);
         [4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk].iter().map(|s| s.next_multiple_of(16)).sum()
+    }
+    /// The scratch of the partial outputs of `Dev::idx_attn`'s split attention; 0 for more queries than it splits.
+    fn split_room(nt: usize, nh: usize, hd: usize, top: usize) -> usize {
+        if nt <= SPLIT_ROWS { 4 * nt * nh * top.div_ceil(SPLIT_CHUNK) * (hd + 2) } else { 0 }
     }
     pub(crate) struct Part {
         // Logical slot in Dev::parts. May differ from the physical --device index.
@@ -846,6 +855,8 @@ pub(crate) mod dev {
     mod rows;
     #[cfg(test)]
     mod tests;
+    #[cfg(test)]
+    pub(crate) use tests::test_dev;
     #[cfg(test)]
     pub(in crate::deepseek) use tests::stub_gpus;
     impl Dev {

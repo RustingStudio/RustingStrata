@@ -4743,34 +4743,28 @@ extern "C" __global__ void attn_sel_hip(const float* q, const u16* kc, const u16
     for (int r = 0; r < nd; r++) o[c + 32 * r] = l > 0.0f ? acc[r] / l : 0.0f;
 }
 
-// Indexer key selection (`nemo_select` on HIP, after idx_score): block = row r of 1024 threads, the query at
+// Indexer key selection (`nemo_select` on HIP, after its scores): block = row r of 1024 threads, the query at
 // position base + r, which sees keys 0 ..= base + r. With at most `top` of them all are kept; else the `top` highest
 // scores in f32::total_cmp order, ties to the lower position. The kept positions go ascending to idx[r * top ..]; the
-// scores become their order-preserving keys in place (`idx_key`). A radix select over four 8-bit digits of the key finds
-// the cutoff key T and how many of the keys equal to T are kept (the first ones by position); a pass in position order
-// then compacts.
+// scores become their order-preserving keys in place (`idx_key`). A radix select over digits of 11, 11 and 10 bits of the
+// key finds the cutoff key T and how many of the keys equal to T are kept (the first ones by position); a pass in
+// position order then compacts. A thread takes 4 keys at a time, so a round covers 4096: one query over a long context
+// is this one block, and its time is the rounds' memory latency and barriers.
 __device__ __forceinline__ unsigned idx_key(float x) {
     unsigned u = __float_as_uint(x);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
-// Exclusive prefix of `flag` over the block in thread order; `total` gets the block's sum. wsum: 32 ints of shared memory.
-__device__ __forceinline__ int idx_scan(int flag, int* wsum, int& total) {
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    unsigned m = __ballot_sync(0xffffffffu, flag);
-    int ex = __popc(m & ((1u << lane) - 1u));
-    if (lane == 0) wsum[w] = __popc(m);
-    __syncthreads();
-    int before = 0, all = 0;
-    for (int i = 0; i < nw; i++) { int v = wsum[i]; if (i < w) before += v; all += v; }
-    __syncthreads();
-    total = all;
-    return before + ex;
+__device__ int block_scan(int v, int* tot);
+// The keys j .. j + 3 of a row of n; those past its end are 0, the lowest key, at positions after all others, so the
+// top keys of a longer row never include them.
+__device__ __forceinline__ void idx_load4(const unsigned* s, unsigned j, unsigned n, unsigned* u) {
+    if (j + 4 <= n) { u[0] = s[j]; u[1] = s[j + 1]; u[2] = s[j + 2]; u[3] = s[j + 3]; }
+    else for (unsigned i = 0; i < 4; i++) u[i] = j + i < n ? s[j + i] : 0u;
 }
-extern "C" __global__ void idx_select(unsigned* score, unsigned* idx, unsigned base, unsigned sst, unsigned top) {
-    __shared__ unsigned hist[256];
+extern "C" __global__ void __launch_bounds__(1024) idx_select(unsigned* score, unsigned* idx, unsigned base, unsigned sst, unsigned top) {
+    __shared__ unsigned hist[2048];
     __shared__ unsigned sh_digit;
     __shared__ int sh_k;
-    __shared__ int wsum[32];
     const unsigned r = blockIdx.x, tid = threadIdx.x, nthr = blockDim.x;
     const unsigned n = base + r + 1;
     unsigned* s = score + (size_t)r * sst;
@@ -4779,42 +4773,54 @@ extern "C" __global__ void idx_select(unsigned* score, unsigned* idx, unsigned b
         for (unsigned j = tid; j < n; j += nthr) out[j] = j;
         return;
     }
-    for (unsigned j = tid; j < n; j += nthr) s[j] = idx_key(__uint_as_float(s[j]));
-    unsigned prefix = 0;
-    int k = (int)top;
-    for (int pass = 0; pass < 4; pass++) {
-        const int shift = 24 - 8 * pass;
-        const unsigned mask = pass == 0 ? 0u : (0xffffffffu << (32 - 8 * pass));
-        for (unsigned i = tid; i < 256; i += nthr) hist[i] = 0;
+    unsigned prefix = 0, u[4];
+    int k = (int)top, tot;
+    for (int pass = 0; pass < 3; pass++) {
+        const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const unsigned digit = pass == 2 ? 1023u : 2047u, mask = pass == 0 ? 0u : pass == 1 ? ~0u << 21 : ~0u << 10;
+        for (unsigned i = tid; i < 2048; i += nthr) hist[i] = 0;
         __syncthreads();
-        for (unsigned j = tid; j < n; j += nthr) {
-            unsigned key = s[j];
-            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        for (unsigned j = 4 * tid; j < n; j += 4 * nthr) {
+            idx_load4(s, j, n, u);
+#pragma unroll
+            for (unsigned i = 0; i < 4; i++) {
+                if (j + i >= n) break;
+                if (pass == 0) { u[i] = idx_key(__uint_as_float(u[i])); s[j + i] = u[i]; }
+                if ((u[i] & mask) == prefix) atomicAdd(&hist[(u[i] >> shift) & digit], 1u);
+            }
         }
         __syncthreads();
-        if (tid == 0) {
-            int acc = 0, d = 255;
-            while (d > 0 && acc + (int)hist[d] < k) { acc += (int)hist[d]; d--; }
-            sh_digit = (unsigned)d;
-            sh_k = k - acc;
+        // The highest bin whose count, with the bins above it, reaches k: two bins a thread, from the top.
+        const int b = 2047 - 2 * (int)tid, hi = (int)hist[b], lo = (int)hist[b - 1], e = block_scan(hi + lo, &tot);
+        if (e < k && e + hi + lo >= k) {  // true for one thread
+            const bool first = e + hi >= k;
+            sh_digit = (unsigned)(first ? b : b - 1);
+            sh_k = k - (first ? e : e + hi);
         }
         __syncthreads();
         prefix |= sh_digit << shift;
         k = sh_k;
+        __syncthreads();
     }
-    // prefix is the cutoff key; k of the keys equal to it are kept.
-    int run_eq = 0, run_out = 0;
-    for (unsigned j0 = 0; j0 < n; j0 += nthr) {
-        const unsigned j = j0 + tid;
-        const unsigned key = j < n ? s[j] : 0u;
-        const int gt = j < n && key > prefix, eq = j < n && key == prefix;
-        int t_eq, t_keep;
-        const int eq_ex = idx_scan(eq, wsum, t_eq);
-        const int keep = gt || (eq && run_eq + eq_ex < k);
-        const int ke = idx_scan(keep, wsum, t_keep);
-        if (keep) out[run_out + ke] = j;
-        run_eq += t_eq;
-        run_out += t_keep;
+    // prefix is the cutoff key; the first k of the keys equal to it are kept. A key's place is the kept keys before it:
+    // those above the cutoff, counted in the low half of the scan, and the equal ones, in the high half, up to k.
+    int run_gt = 0, run_eq = 0;
+    for (unsigned j0 = 0; j0 < n; j0 += 4 * nthr) {
+        const unsigned j = j0 + 4 * tid;
+        int c = 0;
+        u[0] = u[1] = u[2] = u[3] = 0u;
+        if (j < n) idx_load4(s, j, n, u);
+#pragma unroll
+        for (unsigned i = 0; i < 4; i++) c += (u[i] > prefix ? 1 : 0) + (j + i < n && u[i] == prefix ? 1 << 16 : 0);
+        const int ex = block_scan(c, &tot);
+        int gt = run_gt + (ex & 0xffff), eq = run_eq + (ex >> 16);
+#pragma unroll
+        for (unsigned i = 0; i < 4; i++) {
+            if (u[i] > prefix) { out[gt + min(eq, k)] = j + i; gt++; }
+            else if (j + i < n && u[i] == prefix) { if (eq < k) out[gt + eq] = j + i; eq++; }
+        }
+        run_gt += tot & 0xffff;
+        run_eq += tot >> 16;
     }
 }
 #endif
@@ -10343,6 +10349,130 @@ extern "C" __global__ void nemo_kv_rows(const float* k, const float* v, const fl
     if (l < ih) wo[t * ih + l] = wi[t * ih + l] * ws;
 }
 
+// The indexer's scores of a few queries (decode): out[t][j] = sum_h max(q[t][h] . k[j], 0) w[t][h] for NemoChonk's 4
+// heads of 128, as `idx_score` gives them but for the order of the sums. idx_score_dec.comp's layout, which is Basalt's
+// decode scorer (idx_scores_decode_kernel, sdsa.cu): block (128 keys, query t), 8 lanes a key, so a key's row is read
+// whole, 128 contiguous bytes a load of theirs, the heads' query parts in registers, the 8 partial dots added by
+// shuffles. A group of 8 lanes takes 4 keys and issues all its loads before the products.
+extern "C" __global__ void nemo_score_dec(const float* __restrict__ q, const float* __restrict__ w, const float* __restrict__ k, float* __restrict__ out, int nk) {
+    const int tid = threadIdx.x, g = tid >> 3, sub = tid & 7, t = blockIdx.y, j0 = blockIdx.x * 128 + g;
+    const float4* q4 = (const float4*)(q + (size_t)t * 512);
+    const float4* k4 = (const float4*)k;
+    float4 qr[16], kr[16];
+#pragma unroll
+    for (int i = 0; i < 16; i++) qr[i] = q4[(i >> 2) * 32 + 8 * (i & 3) + sub];
+#pragma unroll
+    for (int i = 0; i < 16; i++) kr[i] = k4[(size_t)min(j0 + 32 * (i >> 2), nk - 1) * 32 + 8 * (i & 3) + sub];
+    const float* wt = w + 4 * t;
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+        float s = 0.0f;  // +0 first, so a sum of zeros is +0 for either sign of the weights
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            float d = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float4 a = qr[h * 4 + i], b = kr[r * 4 + i];
+                d = fmaf(a.x, b.x, d); d = fmaf(a.y, b.y, d); d = fmaf(a.z, b.z, d); d = fmaf(a.w, b.w, d);
+            }
+            d += xor_lanes<1>(d); d += xor_lanes<2>(d); d += xor_lanes<4>(d);
+            s = fmaf(fmaxf(d, 0.0f), wt[h], s);
+        }
+        int j = j0 + 32 * r;
+        if (sub == 0 && j < nk) out[(size_t)t * nk + j] = s;
+    }
+}
+
+// `attn_sel` for a few queries (decode) at NemoChonk's shape, 16 query heads of 256 on one K/V head, on the WMMA matrix
+// cores (gfx11/12): block (query t, chunk c) takes the keys c * chunk .. + chunk - 1 of the query's list, so one query
+// spreads over the card (Basalt's decode split, attend_kernel and merge_kernel of sdsa.cu; attn_sel_cm.comp with SPLIT
+// in the Vulkan backend). It writes its unnormalized output, running max and sum to `part` as `attn_merge` reads them,
+// [t][head][c][256 | max | sum]; a chunk past the list leaves 0, -inf and 0. 8 waves, 32 keys at a time, their K and V rows
+// in shared memory. Q K^T: wave w takes the 16 keys of half w & 1 over the dims 64 (w >> 1) .. + 63 with its Q in
+// registers, and the four partial scores of a key are added in a fixed order. Softmax: wave w keeps the max and sum of
+// heads 2w and 2w + 1. P V: wave w takes the output dims 32w .. + 31. Q (scaled) and P are rounded to f16, the sums are f32.
+extern "C" __global__ void __launch_bounds__(256) attn_sel_split_wmma(const float* q, const u16* kc, const u16* vc, const unsigned* idx, const int* cnt,
+                                                                      float* part, int ns, float scale, int chunk) {
+#if GEMM_WMMA
+    constexpr int HD = 256, NH = 16, HS = HD + 8;
+    __shared__ uint4 kst[32 * HS / 8], vst[32 * HS / 8];  // [32][HS] halves, a row padded by 8 against bank conflicts
+    __shared__ float ss[4 * NH * 33];                     // partial scores [dim quarter][head][key]
+    __shared__ uint4 pst[NH * 5];                         // P [head][40] in halves
+    __shared__ float al[NH];                              // rescale of the step
+    const float ninf = __int_as_float(0xff800000);
+    const int t = blockIdx.x, c = blockIdx.y, nc = gridDim.y, tid = threadIdx.x, w = tid >> 5, l = tid & 31, l16 = l & 15;
+    const int w0 = STRATA_WMMA_K0(l), kt = w & 1, dq = w >> 1;
+    const int n = cnt[t], b0 = min(n, c * chunk), b1 = min(n, b0 + chunk);
+    const unsigned* sel = idx + (size_t)t * ns;
+    const u16 *ks = (const u16*)kst, *vs = (const u16*)vst;
+    u16* ps = (u16*)pst;
+    strata_hip::strata_hk qa[4];
+    const float* qr = q + ((size_t)t * NH + l16) * HD + 64 * dq + w0;
+#pragma unroll
+    for (int s = 0; s < 4; s++)
+#pragma unroll
+        for (int e = 0; e < STRATA_WMMA_K; e++) qa[s][e] = (_Float16)(qr[16 * s + e] * scale);
+    strata_hip::strata_f8 acc[2];
+#pragma unroll
+    for (int i = 0; i < 8; i++) { acc[0][i] = 0.0f; acc[1][i] = 0.0f; }
+    float rm[2] = {ninf, ninf}, rl[2] = {0.0f, 0.0f};
+    for (int j0 = b0; j0 < b1; j0 += 32) {
+        uint4 kv[4], vv[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            // Past the list the rows repeat its last key: their weight is 0.
+            size_t a = (size_t)sel[min(j0 + w + 8 * i, b1 - 1)] * (HD / 8) + l;
+            kv[i] = ((const uint4*)kc)[a]; vv[i] = ((const uint4*)vc)[a];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; i++) { int a = (w + 8 * i) * (HS / 8) + l; kst[a] = kv[i]; vst[a] = vv[i]; }
+        __syncthreads();
+        {
+            strata_hip::strata_f8 d;
+#pragma unroll
+            for (int i = 0; i < 8; i++) d[i] = 0.0f;
+            const u16* kb = ks + (kt * 16 + l16) * HS + 64 * dq + w0;
+#pragma unroll
+            for (int s = 0; s < 4; s++) d = strata_hip::strata_wmma(qa[s], strata_hip::strata_ld_wmma(kb + 16 * s), d);
+#pragma unroll
+            for (int i = 0; i < 8; i++) ss[(dq * NH + STRATA_WMMA_ROW(l, i)) * 33 + kt * 16 + l16] = d[i];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int h = 2 * w + i;
+            const bool ok = j0 + l < b1;
+            float s = ok ? (ss[h * 33 + l] + ss[(NH + h) * 33 + l]) + (ss[(2 * NH + h) * 33 + l] + ss[(3 * NH + h) * 33 + l]) : ninf;
+            float mn = fmaxf(rm[i], warp_max(s)), a = expf(rm[i] - mn), p = ok ? expf(s - mn) : 0.0f;
+            rl[i] = fmaf(rl[i], a, warp_sum(p));
+            rm[i] = mn;
+            ps[h * 40 + l] = f2h(p);
+            if (l == 0) al[h] = a;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) { float a = al[STRATA_WMMA_ROW(l, i)]; acc[0][i] *= a; acc[1][i] *= a; }
+#pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 16) {
+            strata_hip::strata_hk pa = strata_hip::strata_ld_wmma(ps + l16 * 40 + k0 + w0);
+            const u16* vb = vs + (k0 + w0) * HS + 32 * w + l16;
+#pragma unroll
+            for (int m = 0; m < 2; m++) acc[m] = strata_hip::strata_wmma(pa, strata_hip::strata_ld_wmma_t(vb + 16 * m, HS), acc[m]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        float* o = part + (((size_t)t * NH + STRATA_WMMA_ROW(l, i)) * nc + c) * (HD + 2) + 32 * w + l16;
+        o[0] = acc[0][i]; o[16] = acc[1][i];
+    }
+    if (l < 2) {
+        float* o = part + (((size_t)t * NH + 2 * w + l) * nc + c) * (HD + 2) + HD;
+        o[0] = rm[l]; o[1] = rl[l];
+    }
+#endif
+}
+
 // The three streams of a prompt chunk start as the token's embedding: row blockIdx.x of e [t][n] into x [t][3][n].
 extern "C" __global__ void nemo_spread(const float4* e, float4* x, int n) {
     n /= 4;
@@ -10350,9 +10480,9 @@ extern "C" __global__ void nemo_spread(const float4* e, float4* x, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) { const float4 v = e[i]; x[i] = v; x[n + i] = v; x[2 * n + i] = v; }
 }
 
-// `attn_sel` for a prompt chunk at NemoChonk's shape, 16 query heads of 256 on one K/V head, on the WMMA matrix cores
-// (gfx11/12): block = query over its whole list (attn_sel_cm.comp without SPLIT in the Vulkan backend, after Basalt's prompt
-// attention, sdsa_attend.cuh). Q (scaled) and P are rounded to f16, the sums are f32. A step's K and V rows are loaded one step ahead and their numbers two, so no step waits
+// `attn_sel` for a prompt chunk at the shape of `attn_sel_split_wmma`: block = query over its whole list, the same
+// arithmetic, normalized and written in place (attn_sel_cm.comp without SPLIT in the Vulkan backend, after Basalt's prompt
+// attention, sdsa_attend.cuh). A step's K and V rows are loaded one step ahead and their numbers two, so no step waits
 // for its own; past the list they repeat its last key. A query without keys writes zeros.
 extern "C" __global__ void __launch_bounds__(256) attn_sel_wmma(const float* q, const uint4* kc, const uint4* vc, const unsigned* idx, const int* cnt,
                                                                 float* out, int ns, float scale) {

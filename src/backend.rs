@@ -835,6 +835,13 @@ pub trait Backend: Send {
     fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: moe_f8 not implemented", self.name())
     }
+    /// `attn_sel` for a few queries (decode), the key lists split in chunks of `chunk` keys that run side by side and are
+    /// merged after (Basalt's decode attention): `part` is scratch of `nt * nh * ns.div_ceil(chunk) * (hd + 2)` floats. Errors (nothing queued)
+    /// where the backend lacks it for the shape; `attn_sel` then does it unsplit.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_sel_split(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _part: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32, _chunk: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: split attention over key lists not implemented", self.name())
+    }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).

@@ -378,6 +378,85 @@ fn nemo_kv_rows_match_host() {
     }
 }
 
+/// `nemo_select` for a decode token, and one with its draft (HIP scores them with `nemo_score_dec`), picks the keys the
+/// host picks, with scores of both signs and past one block's keys.
+#[test]
+fn few_queries_pick_as_host() {
+    for (bk, gpu) in common::backends() {
+        let g: &dyn Backend = &*gpu;
+        let mut s = 61;
+        for (nk, nt) in [(2049usize, 1usize), (2101, 1), (5000, 2), (8192, 1), (70001, 1), (70001, 2)] {
+            let (q, w) = (rand(nt * 4 * 128, &mut s, 1.0), rand(nt * 4, &mut s, 0.1));
+            let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (sb, ib) = (g.zeros::<u32>(nt * nk).unwrap(), g.zeros::<u32>(nt * 2048).unwrap());
+            g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), nt, nk, 1.0).unwrap();
+            let all: Vec<u32> = common::down(g, &ib);
+            for t in 0..nt {
+                let n = nk - nt + t + 1;
+                let score = |j: usize| (0..4).map(|h| (0..128).map(|i| q[(t * 4 + h) * 128 + i] as f64 * k[j * 128 + i] as f64).sum::<f64>().max(0.0) * w[t * 4 + h] as f64).sum::<f64>();
+                let mut want: Vec<(f64, u32)> = (0..n).map(|j| (score(j), j as u32)).collect();
+                want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let (edge, count) = (want[n.min(2048) - 1].0, n.min(2048));
+                let got = &all[t * 2048..][..count];
+                assert!(got.windows(2).all(|p| p[0] < p[1]), "{bk}: {nk} keys, query {t}: positions not ascending");
+                // Only keys at the border may differ from the f64 pick.
+                let set: std::collections::HashSet<u32> = want[..count].iter().map(|x| x.1).collect();
+                let off: Vec<_> = got.iter().filter(|j| !set.contains(j)).collect();
+                for &&j in &off { assert!((j as usize) < n && (score(j as usize) - edge).abs() < 1e-5, "{bk}: {nk} keys, query {t}: key {j} is not among the best"); }
+                eprintln!("{bk}: {nk} keys, query {t}: {} of {count} picks differ at the border", off.len());
+            }
+        }
+    }
+}
+
+/// The decode split (`attn_sel_split`): chunks of 32, 64 and 128 keys, a chunk border inside a list, chunks past a list's
+/// end (one key: all chunks but the first empty, weight 0), and full lists of 2048 keys for one and two queries, against
+/// the host and the unsplit kernel.
+#[test]
+fn attn_sel_split_matches_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+        let g: &dyn Backend = &*gpu;
+        let (nh, hd) = (16usize, 256usize);
+        for (nkv, ns, cnt) in [(90usize, 100usize, vec![40i32, 17, 1, 100]), (5000, 2048, vec![2048]), (5000, 2048, vec![2047, 2048]), (5000, 2048, vec![1025, 31])] {
+            let nt = cnt.len();
+            let mut s = 97;
+            let (q, kc, vc) = (rand(nt * nh * hd, &mut s, 1.0), rand(nkv * hd, &mut s, 3.0), rand(nkv * hd, &mut s, 1.0));
+            let (kc, vc): (Vec<f32>, Vec<f32>) = (kc.iter().map(|&x| r16(x)).collect(), vc.iter().map(|&x| r16(x)).collect());
+            let bits = |v: &[f32]| v.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
+            let idx: Vec<u32> = (0..nt * ns).map(|i| ((i * 37 + i / ns * 11) % nkv) as u32).collect();
+            let (qb, kb, vb, ib, cb) = (common::up(g, &q), common::up(g, &bits(&kc)), common::up(g, &bits(&vc)), common::up(g, &idx), common::up(g, &cnt));
+            let scale = 1.0 / (hd as f32).sqrt();
+            let whole = g.zeros::<f32>(nt * nh * hd).unwrap();
+            g.attn_sel(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), whole.addr(), nt, nh, 1, hd, ns, scale).unwrap();
+            let whole: Vec<f32> = common::down(g, &whole);
+            for chunk in [32usize, 64, 128] {
+                // Both start poisoned: every partial the merge reads has to be written.
+                let (ob, part) = (common::up(g, &vec![f32::NAN; nt * nh * hd]), common::up(g, &vec![f32::NAN; nt * nh * ns.div_ceil(chunk) * (hd + 2)]));
+                if let Err(e) = g.attn_sel_split(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), ob.addr(), part.addr(), nt, nh, 1, hd, ns, scale, chunk) {
+                    eprintln!("SKIP: {e}");
+                    continue;
+                }
+                let got: Vec<f32> = common::down(g, &ob);
+                for t in 0..nt {
+                    let keys = &idx[t * ns..t * ns + cnt[t] as usize];
+                    let mut want = vec![0f32; nh * hd];
+                    for h in 0..nh {
+                        let qh = &q[(t * nh + h) * hd..][..hd];
+                        let p: Vec<f32> = keys.iter().map(|&j| dot(qh, &kc[j as usize * hd..][..hd]) * scale).collect();
+                        let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                        let z: f32 = p.iter().map(|x| (x - mx).exp()).sum();
+                        for (x, &j) in p.iter().zip(keys) { for e in 0..hd { want[h * hd + e] += (x - mx).exp() / z * vc[j as usize * hd + e]; } }
+                    }
+                    let (o, w) = (&got[t * nh * hd..(t + 1) * nh * hd], &whole[t * nh * hd..(t + 1) * nh * hd]);
+                    eprintln!("{bk}: chunk {chunk}, {} keys: {:.2e} to the host, {:.2e} to the unsplit kernel", keys.len(), rel(o, &want), rel(o, w));
+                    assert!(rel(o, &want) < 2e-3 && rel(o, w) < 2e-3, "{bk}: attn_sel_split chunk {chunk} query {t}: rel err {:e} to the host, {:e} unsplit", rel(o, &want), rel(o, w));
+                }
+            }
+        }
+    }
+}
+
 /// `conv_seq` over more channels than one launch can cover in a token (65535 workgroups of 256): with 5592325
 /// channels a launch takes 2 tokens, so 7 tokens go in runs of 2, 2, 2 and 1, each run reading the state the run
 /// before left. Against the host conv and SiLU, and the state (the last 3 inputs) after it.
@@ -525,7 +604,8 @@ fn nemo_select_matches_reference() {
         let g = &*gpu;
         // (case, keys nk, queries nt)
         for (case, nk, nt) in [("random", 65536 + 37, 3), ("random", 2050, 4), ("random", 1027, 3), ("random", 3075, 4),
-                               ("tied", 8193, 4), ("ulps", 65536 + 5, 2), ("zero threshold", 20000, 2)] {
+                               ("tied", 8193, 4), ("ulps", 65536 + 5, 2), ("zero threshold", 20000, 2),
+                               ("random", 65536, 1), ("random", 2049, 1), ("random", 2048, 1), ("tied", 8192, 1), ("ulps", 65536 + 5, 1), ("zero threshold", 20000, 1)] {
             let mut seed = 7 + nk as u64;
             let (mut q, mut w, mut k) = (rand(nt * 512, &mut seed, 1.0), rand(nt * 4, &mut seed, 1.0), rand(nk * 128, &mut seed, 1.0));
             match case {
@@ -731,3 +811,51 @@ fn prompt_attention_times() {
     }
 }
 
+/// Times on the card, not a check: NemoChonk's decode attention past 2048 keys, one query and two (a token and its
+/// draft), over 4096 to 65536 keys. Each line is the mean of 200 launches queued back to back, so it has no submit or
+/// readback in it. `cargo test --release --test nemochonk_dev -- --ignored --nocapture decode_attention_times`.
+#[test]
+#[ignore = "timing only"]
+fn decode_attention_times() {
+    let (nh, hd, ih, id, top) = (16usize, 256usize, 4usize, 128usize, 2048usize);
+    for (bk, gpu) in common::backends_except(&["cuda"]) {
+        let g: &dyn Backend = &*gpu;
+        // None when the backend lacks the kernel for the shape.
+        let time = |f: &dyn Fn() -> anyhow::Result<()>| -> Option<f64> {
+            for _ in 0..50 { f().ok()?; }
+            g.sync().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..200 { f().unwrap(); }
+            g.sync().unwrap();
+            Some(t.elapsed().as_secs_f64() * 1e6 / 200.0)
+        };
+        for nt in [1usize, 2] {
+            for nk in [4096usize, 8192, 32768, 65536] {
+                let mut s = 5;
+                let bits = |v: Vec<f32>| v.into_iter().map(|x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
+                let (iq, w, ik) = (rand(nt * ih * id, &mut s, 1.0), rand(nt * ih, &mut s, 1.0), rand(nk * id, &mut s, 1.0));
+                let (iq, w, ik) = (common::up(g, &iq), common::up(g, &w), common::up(g, &ik));
+                let (q, k, v) = (rand(nt * nh * hd, &mut s, 1.0), bits(rand(nk * hd, &mut s, 1.0)), bits(rand(nk * hd, &mut s, 1.0)));
+                let (q, k, v) = (common::up(g, &q), common::up(g, &k), common::up(g, &v));
+                let (sc, ids, cnt) = (g.zeros::<f32>(nt * nk).unwrap(), g.zeros::<u32>(nt * top).unwrap(), common::up(g, &vec![top as i32; nt]));
+                let (out, part) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * top.div_ceil(32) * (hd + 2)).unwrap());
+                let scale = 1.0 / (hd as f32).sqrt();
+                let select = || g.nemo_select(iq.addr(), w.addr(), ik.addr(), sc.addr(), ids.addr(), nt, nk, 1.0);
+                let split = |chunk: usize| g.attn_sel_split(q.addr(), k.addr(), v.addr(), ids.addr(), cnt.addr(), out.addr(), part.addr(), nt, nh, 1, hd, top, scale, chunk);
+                let show = |name: &str, t: Option<f64>| eprintln!("{bk} nt {nt} nk {nk:>5} {name:<18} {}", t.map_or("-".into(), |t| format!("{t:7.1} us")));
+                show("idx_score", time(&|| g.idx_score(iq.addr(), w.addr(), ik.addr(), sc.addr(), nt, nk, ih, id)));
+                show("nemo_select", time(&select));
+                show("attn_sel", time(&|| g.attn_sel(q.addr(), k.addr(), v.addr(), ids.addr(), cnt.addr(), out.addr(), nt, nh, 1, hd, top, scale)));
+                for chunk in [64usize, 128, 256] { show(&format!("attn_sel_split {chunk}"), time(&|| split(chunk))); }
+                let (nw, wo) = (common::up(g, &vec![1f32; id]), g.zeros::<f32>(nt * ih).unwrap());
+                // The tokens' own rows are the last of the caches; what they come from are rows there too.
+                let (at, own) = (nk - nt, g.zeros::<f32>(nt * hd).unwrap());
+                let rows = || g.nemo_kv_rows(own.addr(), own.addr(), own.addr(), nw.addr(), nw.addr(), k.addr() + (2 * at * hd) as u64, v.addr() + (2 * at * hd) as u64,
+                    ik.addr() + (4 * at * id) as u64, w.addr(), wo.addr(), [0; 3], nt, hd, id, ih, 1e-5, 1.0);
+                show("nemo_kv_rows", time(&rows));
+                show("rows, score, attn", time(&|| { rows()?; g.idx_score(iq.addr(), w.addr(), ik.addr(), sc.addr(), nt, nk, ih, id)?; g.attn_sel(q.addr(), k.addr(), v.addr(), ids.addr(), cnt.addr(), out.addr(), nt, nh, 1, hd, top, scale) }));
+                show("rows, select, split", time(&|| { rows()?; select()?; split(128) }));
+            }
+        }
+    }
+}

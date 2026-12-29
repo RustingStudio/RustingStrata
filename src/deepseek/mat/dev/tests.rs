@@ -1416,3 +1416,13 @@ fn uploaded_f16_batch_projects_the_first_column() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A `Dev` for the tests on a real GPU, the f32 matrices `ms` (rows, columns, values) in its memory: matrix i has the id i.
+pub(crate) fn test_dev(be: Box<dyn Backend>, ms: &[(usize, usize, &[f32])]) -> Dev {
+    let ts = ms.iter().map(|&(r, c, x)| {
+        let b = be.alloc(4 * x.len()).unwrap();
+        be.htod(bytes_of(x), &b, 0).unwrap();
+        GpuTensor::new(GgmlType::F32, r, c, b)
+    }).collect();
+    Dev { parts: vec![Part { ts, ..test_part(be, 0) }], ..Default::default() }
+}

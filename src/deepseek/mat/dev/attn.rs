@@ -138,6 +138,7 @@ impl Dev {
     /// The scratch `idx_attn` takes for a decode step of `nt` tokens over at most `keys` keys, its queries and output in it.
     pub fn attn_scratch(nt: usize, keys: usize, nh: usize, hd: usize, ih: usize, top: usize) -> usize {
         idx_room(nt, keys, ih, top) + 2 * (4 * nt * nh * hd).next_multiple_of(16) + (4 * nt * ih * 128).next_multiple_of(16)
+            + split_room(nt, nh, hd, top).next_multiple_of(16)
     }
     /// Lightning-indexer scores (`Backend::idx_score`) of `nt` queries over the keys `ik` (f32 rows of `hd`, kept
     /// on the card under `key` as in `rows_on_card`): [t][key].
@@ -215,7 +216,10 @@ impl Dev {
         // queries only when they come from there.
         let qo = if matches!(q, Rows::Host(_)) { 4 * piece * row } else { 0 };
         let iqb = if let Keys::Host { iq, .. } = &keys { 4 * iq.len() } else { 0 };
-        let (b, o) = sections(p, &[iqb, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo])?;
+        // A decode token's attention goes in chunks of keys side by side (`Backend::attn_sel_split`, Basalt's decode
+        // split): one query as one block leaves most of the card idle.
+        let pb = split_room(nt, nh, hd, top);
+        let (b, o) = sections(p, &[iqb, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo, pb])?;
         let a = |i: usize| b.addr() + o[i] as u64;
         let iqa = match &keys {
             Keys::Host { iq, w, .. } => {
@@ -249,7 +253,9 @@ impl Dev {
                 Rows::Dev { addr, .. } => (addr + (4 * t0 * row) as u64, out_at + (4 * t0 * row) as u64),
             };
             let (ia, ca, scale) = (a(2) + (4 * t0 * top) as u64, a(3) + (4 * t0) as u64, 1.0 / (hd as f32).sqrt());
-            p.be.attn_sel(qa, ka, va, ia, ca, oa, m, nh, 1, hd, top, scale).ok()?;
+            if pb == 0 || p.be.attn_sel_split(qa, ka, va, ia, ca, oa, a(7), m, nh, 1, hd, top, scale, SPLIT_CHUNK).is_err() {
+                p.be.attn_sel(qa, ka, va, ia, ca, oa, m, nh, 1, hd, top, scale).ok()?;
+            }
             if let Rows::Host(_) = q {
                 trip();
                 out.extend(p.be.get::<f32>(&b, o[6] / 4, m * row).ok()?);

@@ -5,9 +5,11 @@
 //! logits and latent come back before its mixer has run, so the CPU experts start beside the mixer.
 //! The attention runs here for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps
 //! every key, so it needs no selection. Past that an attention layer reads its input back and runs from the host's caches
-//! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
+//! (`mixer_in`, `mixer_out`), or stays on the card over the caches the prompt path keeps there (`mix_attn_card`: the
+//! indexer scores every key, picks the top ones and the attention runs over them, all queued); the recurrent layers stay
+//! on the device.
 use crate::backend::{Backend, Buf, GpuTensor, HostSignal, SignalWaiter};
-use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
+use crate::deepseek::mat::{Mat, dev::{Dev, KvSrc, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Rows of the device K/V and indexer caches of an attention layer.
@@ -40,6 +42,9 @@ pub(super) struct NemoDev {
     pub k: Buf,
     pub v: Buf,
     pub ik: Buf,
+    /// The indexer's queries [ih][id] and raw weights [ih] of each token (`mix_attn_card`).
+    pub iq: Buf,
+    pub iw: Buf,
     pub att: Buf,
     pub logits: Buf,
     pub head_read: Buf,
@@ -79,7 +84,7 @@ impl Ahead {
 
 /// Dimensions the attention ops need.
 #[derive(Clone, Copy)]
-pub(super) struct AttnDims { pub nh: usize, pub hd: usize, pub id: usize }
+pub(super) struct AttnDims { pub nh: usize, pub hd: usize, pub id: usize, pub ih: usize, pub top: usize }
 
 fn be(d: &Dev) -> &dyn crate::backend::Backend { &*d.parts[0].be }
 
@@ -223,6 +228,46 @@ impl NemoDev {
     fn ffn_read(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
         let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
         for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), f.hc.read(), Self::a(&f.norm), Self::row(&self.fin, 2 * t, n), n, eps).ok()?; }
+        Some(())
+    }
+
+    /// Attention layer `il` on the tokens at `pos..pos + nt` past the indexer's `top_k` keys, queued, over the caches the
+    /// prompt path keeps on the card under `keys` (indexer keys, K/V; `Dev::idx_attn_card`), after papillon's of one
+    /// token: q, k, v, the indexer key, query and weights from the block inputs, the tokens' rows into the caches there,
+    /// the indexer's scores over all keys up to each token's own, the pick of the top `dims.top` and the attention over
+    /// them, the output projection. `ms`: q, k, v, o, idx_k, idx_q, idx_w. `host`: the host's cache rows (K, V, indexer
+    /// keys), read only for rows the card lacks. None when a matrix is not in VRAM or a kernel refuses; the streams are
+    /// as they were then.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)] // its caller, the decode route with the experts chosen on the card, follows
+    pub fn mix_attn_card(&self, d: &mut Dev, il: usize, ms: [&Mat; 7], keys: (usize, usize), host: (&[f32], &[f32], &[f32]), norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, eps: f32) -> Option<()> {
+        let [q, k, v, o, idx_k, idx_q, idx_w] = ms;
+        if nt == 0 || nt > ROWS || !resident(d, &ms) { return None; }
+        let (l, n, kv) = (&self.layers[il], self.n, self.layers[il].kv.as_ref()?);
+        let AttnDims { nh, hd, id, ih, top } = dims;
+        let (cur, upd) = (Self::a(&self.cur), Self::a(&self.upd));
+        let mv = |b: &dyn crate::backend::Backend, m: &crate::backend::GpuTensor, x: u64, xs: usize, y: u64, ys: usize|
+            if nt == 1 { b.gemv(m, x, y).ok() } else { b.gemvn(m, x, xs, y, ys, nt).ok() };
+        {
+            let p = &d.parts[0];
+            let (owned, ts) = d.tensors(p, &[&[*q, *k, *v, *idx_k, *idx_q, *idx_w][..]])?;
+            let b = &*p.be;
+            for t in 0..nt { b.nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?; }
+            for (t, (y, ys)) in ts[..4].iter().zip([(&self.q, nh * hd), (&self.k, hd), (&self.v, hd), (&self.ik, id)]) { mv(b, t, cur, n, Self::a(y), ys)?; }
+            // The indexer query reads the layer-normed block input (in `upd` until the output lands there).
+            b.vit_norm(cur, upd, Self::a(&kv.qw), Self::a(&kv.qb), nt, n, norm_eps).ok()?;
+            mv(b, &ts[4], upd, n, Self::a(&self.iq), ih * id)?;
+            mv(b, &ts[5], cur, n, Self::a(&self.iw), ih)?;
+            drop(owned);
+        }
+        let src = KvSrc { k_at: Self::a(&self.k), v_at: Self::a(&self.v), ik_at: Self::a(&self.ik), iq_at: Self::a(&self.iq), w_at: Self::a(&self.iw),
+            nw: Self::a(&kv.nw), nb: Self::a(&kv.nb), eps: norm_eps, wscale: 1.0 / ((id * ih) as f32).sqrt(), k: host.0, v: host.1, ik: host.2, host: None };
+        d.idx_attn_card(keys.0, keys.1, pos, nt, &src, Self::a(&self.q), Self::a(&self.att), nh, hd, ih, id, top)?;
+        let p = &d.parts[0];
+        let (owned, ts) = d.tensors(p, &[&[*o][..]])?;
+        mv(&*p.be, &ts[0], Self::a(&self.att), nh * hd, upd, n)?;
+        drop(owned);
+        for t in 0..nt { p.be.nemo_write(Self::row(&self.xs, t, 3 * n), l.attn_hc.mix(), l.attn_hc.write(), Self::row(&self.upd, t, n), n).ok()?; }
         Some(())
     }
 
@@ -382,5 +427,128 @@ impl NemoDev {
     pub fn chunk_ffn_out(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize) -> Option<()> {
         let f = self.layers[il].ffn.as_ref()?;
         be(d).nemo_write_rows(c.xs.addr(), f.hc.mix(), f.hc.write(), c.upd.addr(), self.n, nt).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::GgmlType;
+
+    fn rand(n: usize, seed: &mut u64, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| { *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (((*seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 2.0 * scale }).collect()
+    }
+    fn r16(x: f32) -> f32 { half::f16::from_f32(x).to_f32() }
+    fn matvec(m: &[f32], x: &[f32]) -> Vec<f32> { m.chunks_exact(x.len()).map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum()).collect() }
+    fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+        let mut y = vec![0f32; x.len()];
+        crate::ops::layer_norm(x, w, b, eps, &mut y);
+        y
+    }
+
+    /// `mix_attn_card` on HIP against the same layer on the host: one token and two (a token and its draft), just past the
+    /// indexer's top 2048 keys and at 4200, where it drops half of them. The first call finds no row on the card and
+    /// brings the host's up; the ones after it get no host rows and read what the calls before left there, their own
+    /// rows included.
+    #[test]
+    fn mix_attn_card_matches_host() { mix_attn_card_on_hip(false); }
+
+    /// The time of `mix_attn_card` past 8192 and 65536 keys, not a check: what the host spends to queue a layer, and the
+    /// layer with the card's work (200 queued back to back). Its projections are smaller than the model's (512 wide, f32).
+    #[test]
+    #[ignore = "timing only"]
+    fn mix_attn_card_times() { mix_attn_card_on_hip(true); }
+
+    fn mix_attn_card_on_hip(times: bool) {
+        let (n, nh, hd, id, ih, top) = (512usize, 16usize, 256usize, 128usize, 4usize, 2048usize);
+        let (eps, norm_eps) = (1e-6f32, 1e-5f32);
+        let mut s = 3;
+        // q, k, v, o, idx_k, idx_q, idx_w: rows x columns.
+        let shapes = [(nh * hd, n), (hd, n), (hd, n), (n, nh * hd), (id, n), (ih * id, n), (ih, n)];
+        let ms: Vec<Vec<f32>> = shapes.iter().map(|&(r, c)| rand(r * c, &mut s, 3.0 / (c as f32).sqrt())).collect();
+        let gpu = match crate::backend::open(Some("hip"), 0) { Ok(b) => b, Err(e) => return eprintln!("SKIP: no HIP device ({e:#})") };
+        let mats: Vec<(usize, usize, &[f32])> = shapes.iter().zip(&ms).map(|(&(r, c), m)| (r, c, &m[..])).collect();
+        let mut d = crate::deepseek::mat::dev::test_dev(gpu, &mats);
+        // SAFETY: the f32 values as bytes, for `Mat`'s view.
+        let bytes = |m: &[f32]| unsafe { std::slice::from_raw_parts(m.as_ptr().cast::<u8>(), 4 * m.len()) };
+        let views: Vec<Mat> = mats.iter().enumerate().map(|(i, &(rows, cols, m))| Mat { data: bytes(m), ty: GgmlType::F32, rows, cols, cpu: false, gpu: Some(i as u32), scale: 1.0 }).collect();
+        let (norm, read, write, mix) = (rand(n, &mut s, 1.5), rand(3, &mut s, 1.0), rand(3, &mut s, 1.0), rand(9, &mut s, 1.0));
+        let (nw, nb, qw, qb) = (rand(id, &mut s, 1.0), rand(id, &mut s, 0.3), rand(n, &mut s, 1.0), rand(n, &mut s, 0.3));
+        let dims = AttnDims { nh, hd, id, ih, top };
+        let nd = {
+            let d = &d;
+            let z = |n: usize| zeros(d, n * ROWS).unwrap();
+            let kv = DevKv { kc: z(1), vc: z(1), ic: z(1), nw: upload(d, &nw).unwrap(), nb: upload(d, &nb).unwrap(), qw: upload(d, &qw).unwrap(), qb: upload(d, &qb).unwrap() };
+            let l = DevLayer { attn_norm: upload(d, &norm).unwrap(), attn_hc: hc_buf(d, &read, &write, &mix).unwrap(), ffn: None, kv: Some(kv) };
+            NemoDev { n, xs: z(3 * n), cur: z(n), fin: z(2 * n), upd: z(n), q: z(nh * hd), k: z(hd), v: z(hd), ik: z(id), iq: z(ih * id), iw: z(ih), att: z(nh * hd),
+                logits: z(1), head_read: z(3), out_norm: z(n), ahead: None, layers: vec![l] }
+        };
+        for (case, start) in (if times { [8192usize, 65536] } else { [2047, 4200] }).into_iter().enumerate() {
+            let keys = (10 + 2 * case, 11 + 2 * case);
+            // The host's cache, its values on the f16 grid.
+            let mut hk: Vec<f32> = rand(start * hd, &mut s, 2.0).into_iter().map(r16).collect();
+            let mut hv: Vec<f32> = rand(start * hd, &mut s, 1.0).into_iter().map(r16).collect();
+            let mut hi: Vec<f32> = rand(start * id, &mut s, 1.0).into_iter().map(r16).collect();
+            let mut pos = start;
+            if times {
+                be(&d).put(&rand(ROWS * 3 * n, &mut s, 2.0), &nd.xs, 0).unwrap();
+                for nt in [1usize, 1, 2, 2] {
+                    let t = std::time::Instant::now();
+                    for _ in 0..200 {
+                        nd.mix_attn_card(&mut d, 0, [&views[0], &views[1], &views[2], &views[3], &views[4], &views[5], &views[6]], keys, (&hk, &hv, &hi), norm_eps, dims, pos, nt, eps).unwrap();
+                    }
+                    let queued = t.elapsed();
+                    be(&d).sync().unwrap();
+                    eprintln!("mix_attn_card, {nt} token(s) after {pos} keys: queued in {:.1} us, done in {:.1} us a layer", queued.as_secs_f64() * 5e3, t.elapsed().as_secs_f64() * 5e3);
+                }
+                continue;
+            }
+            for (call, nt) in [2usize, 1, 2, 1].into_iter().enumerate() {
+                let xs = rand(nt * 3 * n, &mut s, 2.0);
+                be(&d).put(&xs, &nd.xs, 0).unwrap();
+                let host = if call == 0 { (&hk[..], &hv[..], &hi[..]) } else { (&[][..], &[][..], &[][..]) };
+                nd.mix_attn_card(&mut d, 0, [&views[0], &views[1], &views[2], &views[3], &views[4], &views[5], &views[6]], keys, host, norm_eps, dims, pos, nt, eps).expect("the layer stays on the card");
+                let got = be(&d).get::<f32>(&nd.xs, 0, nt * 3 * n).unwrap();
+                let curs: Vec<Vec<f32>> = xs.chunks_exact(3 * n).map(|x| {
+                    let y: Vec<f32> = (0..n).map(|e| (0..3).map(|i| read[i] * x[i * n + e]).sum()).collect();
+                    let inv = 1.0 / (y.iter().map(|v| v * v).sum::<f32>() / n as f32 + eps).sqrt();
+                    y.iter().zip(&norm).map(|(v, w)| v * inv * w).collect()
+                }).collect();
+                for c in &curs {
+                    hk.extend(matvec(&ms[1], c).into_iter().map(r16));
+                    hv.extend(matvec(&ms[2], c).into_iter().map(r16));
+                    hi.extend(layer_norm(&matvec(&ms[4], c), &nw, &nb, norm_eps).into_iter().map(r16));
+                }
+                for (t, c) in curs.iter().enumerate() {
+                    let (q, iw) = (matvec(&ms[0], c), matvec(&ms[6], c));
+                    let iq = matvec(&ms[5], &layer_norm(c, &qw, &qb, norm_eps));
+                    let mut order: Vec<(f32, usize)> = hi[..(pos + t + 1) * id].chunks_exact(id).enumerate().map(|(j, k)| {
+                        ((0..ih).map(|h| iq[h * id..][..id].iter().zip(k).map(|(a, b)| a * b).sum::<f32>().max(0.0) * iw[h]).sum::<f32>(), j)
+                    }).collect();
+                    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    order.truncate(top);
+                    let mut att = vec![0f32; nh * hd];
+                    for (h, o) in att.chunks_exact_mut(hd).enumerate() {
+                        let p: Vec<f32> = order.iter().map(|x| q[h * hd..][..hd].iter().zip(&hk[x.1 * hd..]).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt()).collect();
+                        let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                        let z: f32 = p.iter().map(|x| (x - mx).exp()).sum();
+                        for (p, x) in p.iter().zip(&order) { for (o, v) in o.iter_mut().zip(&hv[x.1 * hd..]) { *o += (p - mx).exp() / z * v; } }
+                    }
+                    let (u, x, g) = (matvec(&ms[3], &att), &xs[t * 3 * n..][..3 * n], &got[t * 3 * n..][..3 * n]);
+                    // What the attention put into the streams, not the streams, which are larger.
+                    let (mut err, mut all) = (0f64, 0f64);
+                    for o in 0..3 { for e in 0..n {
+                        let kept = (0..3).map(|i| mix[o * 3 + i] * x[i * n + e]).sum::<f32>();
+                        err += ((g[o * n + e] - kept - write[o] * u[e]) as f64).powi(2);
+                        all += ((write[o] * u[e]) as f64).powi(2);
+                    } }
+                    let rel = (err / all).sqrt();
+                    eprintln!("position {}, token {t} of {nt}: {rel:.2e}", pos + t);
+                    assert!(rel < 3e-3, "position {}, token {t} of {nt}: rel err {rel:e}", pos + t);
+                }
+                pos += nt;
+                assert_eq!((d.rows_held(keys.0), d.rows_held(keys.1)), (pos, pos));
+            }
+        }
     }
 }

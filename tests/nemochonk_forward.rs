@@ -772,6 +772,52 @@ fn no_room_for_a_draft_leaves_the_model_and_its_head() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// On HIP decode tokens past the indexer's top-k and prompt chunks share the rows on the card: the logits against a run whose
+/// attention stays on the host throughout.
+#[test]
+fn hip_decode_and_chunks_share_the_rows_on_the_card() {
+    let _env = fresh();
+    if backend_name() != "hip" { return eprintln!("SKIP: needs NEMO_TEST_BACKEND=hip"); }
+    if !backend_open() { return; }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_hip_decode_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_hip_decode.gguf");
+    build(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "hip");
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    let (prompt, cont) = (toks(2300, 5), toks(60, 9));
+    let mut run = |card: bool| {
+        m.reset();
+        m.prefill(&prompt).unwrap();
+        let mut out: Vec<Vec<f32>> = (0..5).map(|t| m.step(40 + 5 * t).unwrap()).collect();
+        let held = |m: &NemoModel| m.card_rows_at().iter().map(|r| r.2).collect::<Vec<_>>();
+        if card { let h = held(&m); assert!(!h.is_empty() && h.iter().all(|&n| n == 2305), "after decode the card holds {h:?} rows"); }
+        out.push(m.prefill(&cont).unwrap());
+        if card { let h = held(&m); assert!(h.iter().all(|&n| n == 2365), "after the next chunk the card holds {h:?} rows"); }
+        out.push(m.step(11).unwrap());
+        out
+    };
+    let got = run(true);
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::set_var("STRATA_NEMO_NOGPUATT", "1") };
+    let host = run(false);
+    unsafe { for v in ["STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOADMIT", "STRATA_NEMO_FAST"] { std::env::remove_var(v) } }
+    for (i, (a, b)) in got.iter().zip(&host).enumerate() {
+        let d = apart(a, b);
+        eprintln!("step {i}: {d:.5} of the logit range apart");
+        assert!(d <= 0.002, "step {i}: {d} of the logit range apart");
+    }
+    drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A model whose dense BF16 matrices are on an FP8 grid, repacked as MXFP8 and kept as BF16 (`STRATA_NEMO_NOFP8=1`): the
 /// logits of a prompt chunk and of decode tokens. Then a model off the grid with `STRATA_NEMO_FP8` 1 and 2 against one
 /// whose matrices were rounded in the file and run as BF16. In a child process, whose `STRATA_VERBOSE` lines show the repacks.

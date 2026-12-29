@@ -132,7 +132,7 @@ pub struct Gpu {
     /// Kernels that only exist on the matrix cores, fixed at creation with the source they were compiled from:
     /// `mla_attn_wmma` (WMMA compiled in, `STRATA_MLA_SIMT` unset) and `idx_score_wmma` (also `STRATA_IDX_WMMA=1`).
     mla_wmma: bool,
-    /// WMMA compiled in, for the kernels without a switch of their own (`attn_sel_wmma`).
+    /// WMMA compiled in, for the kernels without a switch of their own (`attn_sel_split_wmma`).
     wmma: bool,
     idx_wmma: bool,
     /// `attn_prefill_gather_wmma` (gfx12 WMMA compiled in, only with `STRATA_QSA_GATHER_WMMA=1`: its output is not bit-identical to the fp32 gather): the QSA gather on the matrix cores
@@ -1440,7 +1440,7 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
-              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_kv_rows", "attn_sel_wmma", "nemo_spread", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm",
+              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_kv_rows", "nemo_score_dec", "attn_sel_split_wmma", "attn_sel_wmma", "nemo_spread", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm",
               "quant_f8"].map(String::from));
     v
 }
@@ -2603,12 +2603,30 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    /// NemoChonk's key selection: `idx_score` (without `scale`, a positive factor that keeps the order), then
-    /// `idx_select` of kernels.cu, one block of 1024 threads a query, which turns the scores in `scratch` into sortable
-    /// keys as CUDA's `nemo_scores` writes them.
+    /// NemoChonk's shape on the matrix cores (`attn_sel_split_wmma`, its chunks as blocks), then `attn_merge` over the
+    /// chunks: its `step` (read, then moot with `ns1` = `ns`) points at the key lists.
+    fn attn_sel_split(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, part: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32, chunk: usize) -> anyhow::Result<()> {
+        let nc = ns.div_ceil(chunk.max(1));
+        anyhow::ensure!(self.wmma && nkv == 1 && nh == 16 && hd == 256 && chunk > 0 && chunk % 32 == 0 && (1..=256).contains(&nc) && self.kv_v_mode < 4,
+            "attn_sel_split: unsupported shape nh={nh} nkv={nkv} hd={hd} chunk={chunk}");
+        if nt == 0 { return Ok(()); }
+        launch!(self, "attn_sel_split_wmma", cfg((nt as u32, nc as u32), 256, 0), q, kc, vc, idx, cnt, part, ns as i32, scale, chunk as i32);
+        launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                part, 0u64, out, hd as i32, nc as i32, idx, nc as i32, i32::MIN, 0u64, 0u64);
+        Ok(())
+    }
+
+    /// NemoChonk's key selection: `nemo_score_dec` for a few queries (decode), else `idx_score` (without `scale`, a
+    /// positive factor that keeps the order), then `idx_select` of kernels.cu, one block of 1024 threads a query, which
+    /// turns the scores in `scratch` into sortable keys as CUDA's `nemo_scores` writes them.
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!((1..=65535).contains(&nt) && nt <= nk && nk <= i32::MAX as usize && nt * nk < 1 << 32 && scale > 0.0, "nemo_select: {nt} queries over {nk} keys, scale {scale}");
-        self.idx_score(q, w, k, scratch, nt, nk, 4, 128)?;
+        // A few queries: `idx_score`'s tile of 64 would compute 60 or more rows for nothing.
+        if nt <= 4 {
+            launch!(self, "nemo_score_dec", cfg((nk.div_ceil(128) as u32, nt as u32), 256, 0), q, w, k, scratch, nk as i32);
+        } else {
+            self.idx_score(q, w, k, scratch, nt, nk, 4, 128)?;
+        }
         launch!(self, "idx_select", cfg((nt as u32, 1), 1024, 0), scratch, ids, (nk - nt) as u32, nk as u32, 2048u32);
         Ok(())
     }
