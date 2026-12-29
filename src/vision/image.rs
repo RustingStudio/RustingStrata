@@ -2,7 +2,7 @@
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, ImageDecoder, RgbImage};
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
@@ -182,6 +182,21 @@ pub fn load_image(src: &str) -> anyhow::Result<Rgb> {
         return decode_bytes(&fetch_url(src)?);
     }
     decode_path(Path::new(src))
+}
+
+/// `load_image` as mistral-common does it: turned as its EXIF orientation says (most phones store portrait photos lying on
+/// their side), and with transparent areas over white instead of the colour stored below them.
+pub fn load_image_on_white(src: &str) -> anyhow::Result<Rgb> { decode_on_white(&load_bytes(src)?) }
+
+fn decode_on_white(bytes: &[u8]) -> anyhow::Result<Rgb> {
+    let mut img = image::load_from_memory(bytes).context("decode image")?;
+    // Metadata that cannot be read is no reason to refuse the picture.
+    let turn = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok().and_then(|r| r.into_decoder().ok()?.orientation().ok());
+    if let Some(turn) = turn { img.apply_orientation(turn); }
+    if !img.color().has_alpha() { return Ok(to_rgb(img)); }
+    let img = img.to_rgba8();
+    let over = |p: &image::Rgba<u8>, c: usize| ((p[c] as u32 * p[3] as u32 + 255 * (255 - p[3] as u32) + 127) / 255) as u8;
+    Ok(RgbImage::from_fn(img.width(), img.height(), |x, y| { let p = img.get_pixel(x, y); image::Rgb([0, 1, 2].map(|c| over(p, c))) }))
 }
 
 fn data_payload(rest: &str) -> anyhow::Result<&str> {
@@ -557,6 +572,33 @@ pub fn resize_bilinear_f32(src: &[f32], n_embd: usize, sw: usize, sh: usize, dw:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same picture stored in each of the eight EXIF orientations gives the same pixels.
+    #[test]
+    fn exif_orientation_is_applied() {
+        use image::ImageEncoder;
+        let (w, h) = (5, 3);
+        let want = Rgb::from_fn(w, h, |x, y| image::Rgb([40 * x as u8, 80 * y as u8, 7]));
+        for k in 1..=8u8 {
+            // Where the picture's pixel (x, y) is stored.
+            let at = |x, y| match k { 1 => (x, y), 2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y), 5 => (y, x), 6 => (y, w - 1 - x), 7 => (h - 1 - y, w - 1 - x), _ => (h - 1 - y, x) };
+            let mut stored = if k < 5 { Rgb::new(w, h) } else { Rgb::new(h, w) };
+            for (x, y, p) in want.enumerate_pixels() { let (sx, sy) = at(x, y); stored.put_pixel(sx, sy, *p); }
+            // A TIFF header and one entry: tag 0x112, one u16.
+            let exif = [b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".as_slice(), &[k, 0, 0, 0, 0, 0, 0, 0]].concat();
+            let (mut png, mut jpeg) = (vec![], vec![]);
+            let mut e = image::codecs::png::PngEncoder::new(&mut png);
+            e.set_exif_metadata(exif.clone()).unwrap();
+            e.write_image(&stored, stored.width(), stored.height(), image::ExtendedColorType::Rgb8).unwrap();
+            assert_eq!(decode_on_white(&png).unwrap(), want, "PNG, orientation {k}");
+            let mut e = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+            e.set_exif_metadata(exif).unwrap();
+            e.write_image(&stored, stored.width(), stored.height(), image::ExtendedColorType::Rgb8).unwrap();
+            assert_eq!(decode_on_white(&jpeg).unwrap().dimensions(), (w, h), "JPEG, orientation {k}");
+            // The other models get the pixels as they are stored.
+            assert_eq!(decode_bytes(&png).unwrap(), stored);
+        }
+    }
 
     #[test]
     fn smart_resize_matches_llama() {

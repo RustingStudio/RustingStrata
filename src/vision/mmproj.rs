@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// The projector graph named by `clip.projector_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, DeepSeek41V, MuseGlimmer }
+pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, DeepSeek41V, MuseGlimmer, Pixtral }
 
 impl ProjectorKind {
     pub fn from_name(s: &str) -> Option<Self> {
@@ -21,6 +21,7 @@ impl ProjectorKind {
             "inkling2v" => Self::Inkling2V,
             "deepseek41v" => Self::DeepSeek41V,
             "muse-glimmer-1.5" | "muse-glimmer" => Self::MuseGlimmer,
+            "pixtral" => Self::Pixtral,
             _ => return None,
         })
     }
@@ -84,12 +85,17 @@ impl ClipConfig {
         let n_head_kv = opt_u("clip.vision.attention.head_count_kv").unwrap_or(n_head);
         let n_layer = u("clip.vision.block_count")?;
         let n_ff = u("clip.vision.feed_forward_length")?;
-        let image_size = u("clip.vision.image_size")?;
+        let mut image_size = u("clip.vision.image_size")?;
         let mut patch_size = u("clip.vision.patch_size")?;
         let mut n_merge = match kind {
             ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
             ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv | ProjectorKind::DeepSeek41V => opt_u("clip.vision.projector.scale_factor").unwrap_or(3),
+            ProjectorKind::Pixtral => opt_u("clip.vision.spatial_merge_size").unwrap_or(1),
         };
+        if kind == ProjectorKind::Pixtral {
+            anyhow::ensure!(opt_u("clip.vision.preproc_image_size").is_some(), "only the pixtral projector of NemoChonk Nano (clip.vision.preproc_image_size) is implemented");
+            image_size = u("clip.vision.preproc_image_size")?;
+        }
         if kind == ProjectorKind::Gemma4Uv {
             // The unified variant folds the 3x3 merge into a larger conv patch and has no separate merge.
             patch_size *= n_merge;
@@ -117,6 +123,7 @@ impl ClipConfig {
             ProjectorKind::Glm4V => (true, MergeKind::PatchConv, 10_000.0),
             ProjectorKind::DeepSeek41V => (true, MergeKind::Unfold, 10_000.0),
             ProjectorKind::MuseGlimmer => (false, MergeKind::None, 10_000.0),
+            ProjectorKind::Pixtral => (true, MergeKind::Unfold, g.get("clip.rope.freq_base").ok().and_then(|v| v.as_f32()).unwrap_or(10_000.0)),
         };
         let patch_area = patch_size * patch_size * n_merge * n_merge;
         let (min_tok, max_tok) = match kind {
@@ -124,6 +131,8 @@ impl ClipConfig {
             ProjectorKind::Inkling2V => (1, 4096),
             ProjectorKind::DeepSeek41V => (1, 1024),
             ProjectorKind::MuseGlimmer => (1, 1024),
+            // The size the model was made for: a square with the longest edge the file gives.
+            ProjectorKind::Pixtral => (0, image_size.div_ceil(patch_size * n_merge).pow(2)),
             _ => (8, 4096),
         };
         // STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS set the image token budget, over the file's own limits.

@@ -18,6 +18,8 @@ use std::sync::Mutex;
 
 #[path = "deepseek.rs"]
 mod deepseek;
+#[path = "pixtral.rs"]
+mod pixtral;
 
 fn dbg() -> bool { std::env::var_os("STRATA_VISION_DEBUG").is_some() }
 
@@ -36,6 +38,7 @@ impl VisionProjector {
     pub fn preprocess(&self, img: &Rgb) -> anyhow::Result<PreprocessedImage> {
         let c = &self.model.cfg;
         if c.kind == ProjectorKind::DeepSeek41V { return deepseek::preprocess(c, img); }
+        if c.kind == ProjectorKind::Pixtral { return pixtral::preprocess(c, img); }
         if c.kind == ProjectorKind::MuseGlimmer {
             let patch_hw = c.patch_size * c.n_merge;
             let patch_area = patch_hw * patch_hw;
@@ -88,6 +91,10 @@ impl VisionProjector {
             let (w, h) = deepseek::size(c, width, height)?;
             // A flat sequence including the learned start, newline and end embeddings.
             return Ok((deepseek::tokens(w, h, align), 1));
+        }
+        if c.kind == ProjectorKind::Pixtral {
+            let (w, h) = pixtral::size(c, width, height)?;
+            return Ok((pixtral::tokens(w / align, h / align), 1));
         }
         if c.kind == ProjectorKind::MuseGlimmer {
             let patch_area = align * align;
@@ -142,6 +149,7 @@ impl VisionProjector {
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
             ProjectorKind::Inkling2V => encode_inkling2v(self, img),
             ProjectorKind::DeepSeek41V => deepseek::encode(self, img),
+            ProjectorKind::Pixtral => pixtral::encode(self, img),
             ProjectorKind::MuseGlimmer => encode_muse_glimmer(self, img),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
         }
@@ -1322,6 +1330,9 @@ pub fn encode_image(projector: &VisionProjector, img: &Rgb) -> anyhow::Result<(V
     let pre = projector.preprocess(img).context("preprocess image")?;
     let (nx, ny) = if projector.cfg().kind == ProjectorKind::DeepSeek41V {
         (deepseek::tokens(pre.width, pre.height, projector.cfg().merge_align()), 1)
+    } else if projector.cfg().kind == ProjectorKind::Pixtral {
+        let cell = projector.cfg().merge_align();
+        (pixtral::tokens(pre.width / cell, pre.height / cell), 1)
     } else {
         projector.count_tokens(pre.width, pre.height)?
     };

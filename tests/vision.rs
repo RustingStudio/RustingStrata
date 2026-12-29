@@ -518,7 +518,7 @@ fn inkling2v_red_image_predicts_red() {
     assert!(text.to_ascii_lowercase().contains("red"), "generated {text:?}");
 }
 
-/// A projector next to the model that this build cannot load (another model's, here `pixtral`) is skipped,
+/// A projector next to the model that this build cannot load (another model's) is skipped,
 /// so a text-only run does not fail on it.
 #[test]
 fn find_sibling_skips_unknown_projector() {
@@ -529,7 +529,7 @@ fn find_sibling_skips_unknown_projector() {
     b.extend(3u32.to_le_bytes());
     b.extend(0u64.to_le_bytes());
     b.extend(3u64.to_le_bytes());
-    for (k, v) in [("general.architecture", "clip"), ("general.type", "mmproj"), ("clip.projector_type", "pixtral")] {
+    for (k, v) in [("general.architecture", "clip"), ("general.type", "mmproj"), ("clip.projector_type", "no-such-projector")] {
         s(&mut b, k);
         b.extend(8u32.to_le_bytes());
         s(&mut b, v);
