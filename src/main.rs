@@ -21,6 +21,12 @@ mod stream_cli;
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
 struct Cli {
+    /// Arm the RAM watchdog and working-set governor (opt-in SSD-wear protection; default off). When armed, the
+    /// watchdog hard-exits (code 3) if available RAM collapses toward the STRATA_RAM_FLOOR_MB floor (default
+    /// 2048 MiB) before pagefile spill can wear the SSD; the governor sheds clean file pages under pressure.
+    /// Library embedding: call `rusting_strata::memory::enable_ram_guards()` instead.
+    #[arg(long, global = true)]
+    watchdog: bool,
     /// Without a command, strata serves the chat page on 127.0.0.1:8080 on the GPU (else the CPU) and opens it in
     /// the browser.
     #[command(subcommand)]
@@ -1218,6 +1224,15 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        // RAM guards (watchdog + working-set governor): opt-in via --watchdog
+        // (or memory::enable_ram_guards() for library embedding); no-op unless
+        // enabled. When enabled, armed at runner entry — before fill, prefill
+        // and decode, independent of bounded mode, projection registration,
+        // window state or the bounded latch (the watchdog is the last-resort
+        // disk guard; see memory::arm_ram_guards). Spawn is once-per-process;
+        // generate-class commands also arm at run() entry so models that never
+        // reach a runner (own-arch/Spark CPU paths) are covered too.
+        rusting_strata::memory::arm_ram_guards();
         let use_gpu = check_runner_admission(&m.cfg, self.gpu, self.cpu_fallback)?;
         self.validate_streaming_cli()?;
         if self.resident_layers.is_none() && let Some(cap) = self.ram_cap() {
@@ -3002,16 +3017,23 @@ fn preset_flag(a: &clap::Arg, key: &str, vals: &[String]) -> Option<Vec<std::ffi
 /// `name = value` lines with the names of the flags (`ctx = 32768`, `kv = "q8"`, `fixed_experts = true`,
 /// `device = [0, 1]`) and `#` comments. A key that is a flag of another command is skipped, so one preset serves
 /// `serve`, `chat` and `calibrate`; a key that is no flag at all is an error.
+/// Index of the subcommand token in argv (after argv0 and any global flags such as `--watchdog`), if present.
+fn subcommand_at(s: &[String]) -> Option<usize> {
+    let root = <Cli as clap::CommandFactory>::command();
+    s.iter().enumerate().skip(1).find(|(_, a)| root.find_subcommand(*a).is_some()).map(|(i, _)| i)
+}
+
 fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::OsString>> {
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let Some(i) = s.iter().position(|a| a == "--preset" || a.starts_with("--preset=")) else { return Ok(args) };
     let path = PathBuf::from(match s[i].strip_prefix("--preset=") { Some(p) => p, None => s.get(i + 1).context("--preset needs a file")? });
     let root = <Cli as clap::CommandFactory>::command();
-    let sub = s.get(1).and_then(|n| root.find_subcommand(n))
+    let at = subcommand_at(&s)
         .with_context(|| format!("--preset goes after a command, as in `rustingstrata serve --preset {}`", path.display()))?;
-    let given = given_flags(sub, &s[2..]);
+    let sub = root.find_subcommand(&s[at]).expect("subcommand_at found a subcommand");
+    let given = given_flags(sub, &s[at + 1..]);
     let text = std::fs::read_to_string(&path).with_context(|| format!("--preset {}", path.display()))?;
-    let (mut out, mut set) = (args[..2].to_vec(), vec![]);
+    let (mut out, mut set) = (args[..=at].to_vec(), vec![]);
     for (n, k, vals) in parse_preset(&text).with_context(|| path.display().to_string())? {
         let key = k.replace('_', "-");
         anyhow::ensure!(key != "router", "{}:{n}: `router` cannot go in a preset: give --router on the command line", path.display());
@@ -3023,7 +3045,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
         out.extend(preset_flag(&a, &key, &vals).with_context(|| format!("{}:{n}: `{k}` is true or false", path.display()))?);
         set.push(key);
     }
-    out.extend_from_slice(&args[2..]);
+    out.extend_from_slice(&args[at + 1..]);
     let _ = PRESET.set((path, set));
     Ok(out)
 }
@@ -3032,7 +3054,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
 /// each model section's engine, parsed from the command line, the section and those flags (in that order of precedence).
 fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi::OsString>, Option<RouterFile>)> {
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    if s.get(1).map(String::as_str) != Some("serve") { return Ok((args, None)) }
+    let Some(sub_at) = subcommand_at(&s).filter(|&i| s[i] == "serve") else { return Ok((args, None)) };
     let Some(i) = s.iter().position(|a| a == "--router" || a.starts_with("--router=")) else { return Ok((args, None)) };
     let path = PathBuf::from(match s[i].strip_prefix("--router=") { Some(p) => p, None => s.get(i + 1).context("--router needs a file")? });
     anyhow::ensure!(!s.iter().any(|a| a == "--preset" || a.starts_with("--preset=")), "--router holds the flags of every model above its first section: give it without --preset");
@@ -3042,7 +3064,7 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
     let root = <Cli as clap::CommandFactory>::command();
     let serve = root.find_subcommand("serve").expect("serve is a command");
     let engine_flags = <Engine as clap::Args>::augment_args(clap::Command::new("engine"));
-    let given = given_flags(serve, &s[2..]);
+    let given = given_flags(serve, &s[sub_at + 1..]);
     let at = |n: usize| format!("{}:{n}", path.display());
     // Above the first section: flags of serve, for the server and every model.
     let mut star: Vec<(clap::Id, Vec<std::ffi::OsString>)> = vec![];
@@ -3053,9 +3075,9 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         let a = find_flag(serve, &key).with_context(|| format!("{}: `{k}` is not a flag of serve", at(*n)))?;
         star.push((a.get_id().clone(), preset_flag(&a, &key, vals).with_context(|| format!("{}: `{k}` is true or false", at(*n)))?));
     }
-    let mut out = args[..2].to_vec();
+    let mut out = args[..=sub_at].to_vec();
     out.extend(star.iter().filter(|(id, _)| !shadowed(id, &given)).flat_map(|x| x.1.iter().cloned()));
-    out.extend_from_slice(&args[2..]);
+    out.extend_from_slice(&args[sub_at + 1..]);
     let mut entries = vec![];
     for (line, alias, lines) in &sections {
         let (mut model, mut own) = (None, Vec::<(clap::Id, Vec<std::ffi::OsString>)>::new());
@@ -3077,10 +3099,10 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         }
         let model = model.with_context(|| format!("{}: [{alias}] needs `model = PATH` or a Hugging Face `owner/repo/file.gguf`", at(*line)))?;
         let own_ids: Vec<clap::Id> = own.iter().map(|o| o.0.clone()).collect();
-        let mut argv = args[..2].to_vec();
+        let mut argv = args[..=sub_at].to_vec();
         argv.extend(star.iter().filter(|(id, _)| !shadowed(id, &given) && !shadowed(id, &own_ids)).flat_map(|x| x.1.iter().cloned()));
         argv.extend(own.iter().filter(|(id, _)| !shadowed(id, &given)).flat_map(|x| x.1.iter().cloned()));
-        argv.extend_from_slice(&args[2..]);
+        argv.extend_from_slice(&args[sub_at + 1..]);
         let m = cli_command().try_get_matches_from(&argv).map_err(|e| anyhow::anyhow!("{}: [{alias}]: {e}", at(*line)))?;
         let ctx_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine));
         let device_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine));
@@ -3228,7 +3250,14 @@ fn start() -> anyhow::Result<()> {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var("STRATA_PLE", p) };
     }
-    let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit());
+    // Opt-in RAM guards (default off): enable before run() on every path,
+    // including the no-subcommand default-serve fallback below (which
+    // re-parses from scratch and would lose the original argv flag).
+    if cli.watchdog {
+        rusting_strata::memory::enable_ram_guards();
+    }
+    let Some(cmd) = cli.cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
         let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
         engine.cpu_fallback = true;
@@ -3250,6 +3279,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     if std::arch::is_x86_feature_detected!("avx2") {
         say!("warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with \
                    RUSTFLAGS=\"-C target-cpu=native\" (or x86-64-v3), or use a release binary.");
+    }
+    // Arm the RAM guards (watchdog + working-set governor) for every
+    // generate-class command, all architectures — opt-in via --watchdog
+    // (enable_ram_guards() for library embedding), once-per-process and a
+    // no-op unless enabled: models that never reach Engine::runner
+    // (own-arch/Spark CPU paths) still get spill protection when armed.
+    // Info/tokenize/stats/update/check/interface/calibrate do not arm.
+    if matches!(&cmd, Cmd::RpcWorker { .. } | Cmd::Score { .. } | Cmd::Generate { .. } | Cmd::Perplexity { .. } | Cmd::Bench { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }) {
+        rusting_strata::memory::arm_ram_guards();
     }
     match cmd {
         Cmd::Stats => {
@@ -6155,6 +6193,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         stop
     }} }
+    memory::mark_decode_started();
     'outer: while out.len() < n {
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
