@@ -523,7 +523,7 @@ impl DeviceLedger {
     /// - `expected_free = free_at_open.saturating_sub(allocated_bytes)`
     /// - If `free_now < expected_free`, the difference is external memory pressure (another process,
     ///   driver overhead, or UMA host RAM consumption).
-    /// - `available_bytes` is lowered by `external_pressure_bytes`, never counting our own allocations twice.
+    /// - Discrete cards keep the opening limit. Shared heaps can grow as host pages are reclaimed.
     pub fn reconcile(&mut self, free_now: usize) {
         self.reconcile_pending(free_now, 0);
     }
@@ -538,7 +538,13 @@ impl DeviceLedger {
             .saturating_sub(pending);
         let expected_free = self.free_at_open.saturating_sub(allocated);
         self.external_pressure_bytes = expected_free.saturating_sub(free_now);
-        self.budget.available_bytes = self.free_at_open.saturating_sub(self.external_pressure_bytes);
+        // On UMA the opening sample may include reclaimable host pages. Count only live
+        // allocations beside current free space. Pending buffers still come out of that space.
+        self.budget.available_bytes = if self.uma {
+            allocated.saturating_add(free_now).min(self.total_vram_bytes)
+        } else {
+            self.free_at_open.saturating_sub(self.external_pressure_bytes)
+        };
         self.recompute_uncommitted();
     }
 
@@ -900,6 +906,24 @@ mod tests {
         let target = DeviceBudget::target_expert_bytes(528 << 20, 8 << 20, 24 << 20, 64 << 20, explicit_margin);
         assert_eq!(target, 304 << 20);
         assert_eq!(DeviceBudget::reclaim_for_growth(128 << 20, 64 << 20, explicit_margin, 64 << 20), 384 << 20);
+    }
+
+    #[test]
+    fn shared_heap_can_recover_room_without_counting_pending_buffers_twice() {
+        let mib = 1usize << 20;
+        for uma in [false, true] {
+            let mut l = DeviceLedger::new(2048 * mib, 1200 * mib, 100 * mib, uma, StorageStrategy::Contiguous);
+            l.set_category(BudgetCategory::ResidentDense, 600 * mib);
+            l.set_category(BudgetCategory::PrefillScratch, 200 * mib);
+            l.reconcile_pending(1000 * mib, 200 * mib);
+            assert_eq!(l.budget.available_bytes, if uma { 1600 } else { 1200 } * mib);
+            assert_eq!(l.budget.uncommitted_bytes, if uma { 700 } else { 300 } * mib);
+            l.reconcile_pending(usize::MAX, 200 * mib);
+            assert_eq!(l.budget.available_bytes, if uma { 2048 } else { 1200 } * mib);
+            l.reconcile_pending(400 * mib, 200 * mib);
+            assert_eq!(l.budget.uncommitted_bytes, 100 * mib);
+            assert!(l.budget.check_invariants());
+        }
     }
 
     #[test]
