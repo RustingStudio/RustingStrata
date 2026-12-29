@@ -142,6 +142,9 @@ impl<'a> Tensor<'a> {
     }
 }
 
+/// An adapter on one matrix the forward reads: y += mult * B (A x), A [rank][cols] and B [rows][rank].
+pub(crate) struct LoraTarget<'l> { pub name: String, pub mult: f32, pub rank: usize, pub a: &'l [f32], pub b: Vec<f32> }
+
 pub struct Weights<'a> {
     pub g: &'a Gguf,
     pub aux_g: Option<&'a Gguf>,
@@ -152,7 +155,10 @@ pub struct Weights<'a> {
     /// Heap storage the baked tensors in `built` point into. Kept beside `built` so a reload frees it instead of
     /// leaking the F32 copy; `built` is cleared before `baked` so no tensor outlives its bytes.
     baked: HashMap<String, Box<[u8]>>,
-    pub lora_baked: std::collections::HashSet<String>,
+    /// The LoRA-baked tensors in `built`, each with what was there before.
+    pub lora_baked: HashMap<String, Option<Tensor<'a>>>,
+    /// The stored matrices the loader cuts up for the forward, which reads the parts only: the parts of each, with their rows in it.
+    pub(crate) parts: HashMap<String, Vec<(String, Vec<std::ops::Range<usize>>)>>,
     /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
     /// after the tensors that point into it, and `clear_baked` does not touch it.
     repacked: Vec<Box<[u8]>>,
@@ -175,7 +181,8 @@ impl<'a> Weights<'a> {
             phys_layer: c.phys_layer.clone(),
             built: HashMap::new(),
             baked: HashMap::new(),
-            lora_baked: std::collections::HashSet::new(),
+            lora_baked: HashMap::new(),
+            parts: HashMap::new(),
             repacked: Vec::new(),
             homes: Default::default(),
         };
@@ -192,6 +199,7 @@ impl<'a> Weights<'a> {
                 let split_at = channels * rb;
                 w.built.insert(format!("blk.{il}.attn_qkv.weight"), Tensor { rows: channels, data: &qkvg.data[..split_at], ..qkvg });
                 w.built.insert(format!("blk.{il}.attn_gate.weight"), Tensor { rows: c.ssm_d_inner, data: &qkvg.data[split_at..], ..qkvg });
+                w.cut(il, "attn_qkv_gate", [("attn_qkv", vec![0..channels]), ("attn_gate", vec![channels..qkvg.rows])]);
             }
             if let Ok(ba) = w.layer(il, "ssm_beta_alpha.weight") {
                 let (nv, rb) = (c.ssm_dt_rank, ba.row_bytes());
@@ -200,6 +208,7 @@ impl<'a> Weights<'a> {
                 let half = Tensor { rows: nv, ..ba };
                 w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: &ba.data[..split_at], ..half });
                 w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: &ba.data[split_at..], ..half });
+                w.cut(il, "ssm_beta_alpha", [("ssm_beta", vec![0..nv]), ("ssm_alpha", vec![nv..2 * nv])]);
             }
             let Ok(ba) = w.layer(il, "ssm_ba.weight") else { continue };
             let (nk, nv, rb) = (c.ssm_n_group, c.ssm_dt_rank, ba.row_bytes());
@@ -215,6 +224,8 @@ impl<'a> Weights<'a> {
             let half = Tensor { rows: ba.rows / 2, ..ba };
             w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
             w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
+            let every = |from: usize| (0..nk).map(|g| 2 * r * g + from..2 * r * g + from + r).collect();
+            w.cut(il, "ssm_ba", [("ssm_beta", every(0)), ("ssm_alpha", every(r))]);
         }
         // Qwen4 (qwen4exp) converters merge the hyper-connection down and inject matmuls: hc_rank hc_down rows, then
         // hc_n hc_inject rows (llama.cpp src/models/qwen4exp.cpp `create_merged`). The nextn block has them too.
@@ -233,6 +244,7 @@ impl<'a> Weights<'a> {
                 let split_at = c.hc_rank * di.row_bytes();
                 w.built.insert(format!("blk.{il}.hc_{m}_down.weight"), Tensor { rows: c.hc_rank, data: &di.data[..split_at], ..di });
                 w.built.insert(format!("blk.{il}.hc_{m}_inject.weight"), Tensor { rows: c.hc_n, data: &di.data[split_at..], ..di });
+                w.cut(il, &format!("hc_{m}_down_inject"), [(&format!("hc_{m}_down"), vec![0..c.hc_rank]), (&format!("hc_{m}_inject"), vec![c.hc_rank..di.rows])]);
             }
         }
         // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).
@@ -303,6 +315,13 @@ impl<'a> Weights<'a> {
             }
         }
         Ok(w)
+    }
+
+    /// Note that the forward reads block `il`'s matrix `whole` as `parts` (each with its rows in it), which `new_with_aux` put in `built`. The
+    /// virtual blocks of a looped model have names of their own for the parts of the block they repeat.
+    fn cut(&mut self, il: usize, whole: &str, parts: [(&str, Vec<std::ops::Range<usize>>); 2]) {
+        let stored = self.phys_layer.get(il).copied().unwrap_or(il);
+        self.parts.entry(format!("blk.{stored}.{whole}.weight")).or_default().extend(parts.map(|(p, rows)| (format!("blk.{il}.{p}.weight"), rows)));
     }
 
     /// `name` with the architecture's alias for a canonical suffix tried second.
@@ -406,7 +425,7 @@ impl<'a> Weights<'a> {
         names.dedup();
         let mut total = 0;
         for name in names {
-            if name == "token_embd.weight" || self.lora_baked.contains(&name) { continue; }
+            if name == "token_embd.weight" || self.lora_baked.contains_key(&name) { continue; }
             let Ok(t) = self.get(&name) else { continue };
             if t.ty != GgmlType::PTQ1_0 || t.data.len() % 28 != 0 { continue; }
             let mut bytes = vec![0u8; t.data.len() / 28 * 34].into_boxed_slice();
@@ -424,38 +443,35 @@ impl<'a> Weights<'a> {
 
     /// Refuse files containing quant types this engine does not implement, except in the MTP (nextn) layers, blocks
     /// `n_layer` on: false if one of those has such a type, so that the model loads without MTP.
-    /// Drop the LoRA-baked overrides and the heap copies they point into; synthesized `ssm_*` tensors stay.
+    /// Drop the LoRA-baked overrides and the heap copies they point into, and put back what `built` held in their place.
     pub fn clear_baked(&mut self) {
-        for name in std::mem::take(&mut self.lora_baked) {
-            self.built.remove(&name);
-            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
-                && let Ok(orig) = self.get(&name)
-            {
-                self.split_qkv_gate(prefix, orig);
-            }
+        for (name, before) in std::mem::take(&mut self.lora_baked) {
+            match before { Some(t) => self.built.insert(name, t), None => self.built.remove(&name) };
         }
         self.baked.clear();
     }
 
-    /// Re-slice a fused `blk.{il}.attn_qkv_gate.weight` view into `attn_qkv` and `attn_gate` (preserving their row split).
-    fn split_qkv_gate(&mut self, prefix: &str, qkvg: Tensor<'a>) {
-        let qkv_name = format!("{prefix}.attn_qkv.weight");
-        let gate_name = format!("{prefix}.attn_gate.weight");
-        let (Some(qkv), Some(gate)) = (self.built.get(&qkv_name), self.built.get(&gate_name)) else { return };
-        let (qkv_rows, gate_rows) = (qkv.rows, gate.rows);
-        if qkvg.rows != qkv_rows + gate_rows { return; }
-        let split_at = qkv_rows * qkvg.row_bytes();
-        self.built.insert(qkv_name, Tensor { rows: qkv_rows, data: &qkvg.data[..split_at], ..qkvg });
-        self.built.insert(gate_name, Tensor { rows: gate_rows, data: &qkvg.data[split_at..], ..qkvg });
+    /// The matrices the forward reads for the stored matrix `name`, each with its rows in it, in order: the parts where the loader cut it up
+    /// (`parts`), else itself, under the name the forward asks for (`aliases`). An adapter goes on these. An error when something reads a part that `parts` does not know: the adapter would
+    /// not reach it.
+    pub(crate) fn read_as(&self, name: &str) -> anyhow::Result<Vec<(String, Vec<std::ops::Range<usize>>)>> {
+        if let Some(p) = self.parts.get(name) { return Ok(p.clone()); }
+        let asked = self.aliases.iter().find_map(|&(c, a)| Some(format!("{}{c}", name.strip_suffix(a)?))).filter(|n| !self.g.tensors.contains_key(n));
+        let name = asked.as_deref().unwrap_or(name);
+        let t = self.get(name)?;
+        let span = |t: &Tensor| t.data.as_ptr_range();
+        if let Some((part, _)) = self.built.iter().find(|(n, b)| *n != name && span(b).start < span(&t).end && span(&t).start < span(b).end) {
+            anyhow::bail!("lora: {name} cannot be adapted: the model reads {part}, which is a part of it, on its own");
+        }
+        Ok(vec![(name.to_string(), vec![0..t.rows])])
     }
 
-    pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
-        let mut todo = vec![];
+    /// What `loras` add to the dense matrices, by the matrix the forward reads (`read_as`). Says which targets it leaves out.
+    pub(crate) fn lora_targets<'l>(&self, loras: &'l [crate::model::Lora]) -> anyhow::Result<Vec<LoraTarget<'l>>> {
+        let mut out = vec![];
         for lora in loras {
             for (name, entry) in &lora.entries {
-                // `output.weight` is deferred from baking and handled at runtime by both `GpuModel::load_part`
-                // (GPU runtime `lora_rows`, or RAM-checked F32 fallback) and CPU `Model::apply_lora` (`lora_rt`).
-                if name.ends_with("ffn_down_exps.weight") || name == "output.weight" { continue; }
+                if name.ends_with("ffn_down_exps.weight") { continue; }
                 if entry.n_expert != 1 {
                     crate::say!("lora: target {name} has {} experts, expected 1; skipping", entry.n_expert);
                     continue;
@@ -465,12 +481,21 @@ impl<'a> Weights<'a> {
                     crate::say!("lora: target {name} is {}x{}, adapter is {}x{}; skipping", base.rows, base.cols, entry.out_dim, entry.in_dim);
                     continue;
                 }
-                todo.push((lora, name, entry));
+                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / entry.rank as f32 } else { lora.scale };
+                for (name, rows) in self.read_as(name)? {
+                    let b = rows.iter().flat_map(|r| &entry.b[0][r.start * entry.rank..r.end * entry.rank]).copied().collect();
+                    out.push(LoraTarget { name, mult, rank: entry.rank, a: &entry.a[0], b });
+                }
             }
         }
+        Ok(out)
+    }
+
+    /// Put W + m B A in the place of each target, as F32.
+    pub(crate) fn bake_lora(&mut self, todo: &[LoraTarget]) -> anyhow::Result<()> {
         // Each target becomes an F32 copy: a dense model with every projection targeted needs 4 bytes a weight
         // (about 100 GB for 27B), which swapped for minutes with no message (issue #142). Refuse that up front.
-        let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
+        let mut names: Vec<&String> = todo.iter().map(|t| &t.name).collect();
         names.sort();
         names.dedup();
         let need: u64 = names.iter().fold(0u64, |acc, n| {
@@ -483,31 +508,23 @@ impl<'a> Weights<'a> {
                 names.len(), need >> 20, avail >> 20);
         }
         if !names.is_empty() { crate::say!("lora: applying to {} tensors ({} MB as F32)", names.len(), need >> 20); }
-        for (lora, name, entry) in todo {
+        for LoraTarget { name, mult, rank, a, b } in todo {
             let base = self.get(name)?;
             let mut w = base.to_f32();
-            let (a, b) = (&entry.a[0], &entry.b[0]);
-            let (rank, in_dim) = (entry.rank, entry.in_dim);
-            let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
             // Row o of W += sum over r of (m * B[o][r]) * row r of A: contiguous rows, one output row per task.
-            w.par_chunks_mut(in_dim).enumerate().for_each(|(o, row)| {
-                for r in 0..rank {
+            w.par_chunks_mut(base.cols).enumerate().for_each(|(o, row)| {
+                for r in 0..*rank {
                     let c = mult * b[o * rank + r];
-                    for (wv, av) in row.iter_mut().zip(&a[r * in_dim..(r + 1) * in_dim]) { *wv += c * av; }
+                    for (wv, av) in row.iter_mut().zip(&a[r * base.cols..(r + 1) * base.cols]) { *wv += c * av; }
                 }
             });
-            self.built.remove(name);
-            self.baked.remove(name);
             let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
-            // `bytes` lives in `self.baked` until `clear_baked`, which removes the tensor below first.
+            // `bytes` lives in `self.baked` until `clear_baked`, which takes the tensor out of `built` first.
             let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
-            let t = Tensor { ty: crate::quant::GgmlType::F32, cols: base.cols, rows: base.rows, data, scale: 1.0 };
+            let before = self.built.insert(name.clone(), Tensor { ty: crate::quant::GgmlType::F32, data, scale: 1.0, ..base });
+            // A second adapter on the matrix starts from the first one's copy, which goes now.
+            self.lora_baked.entry(name.clone()).or_insert(before);
             self.baked.insert(name.clone(), bytes);
-            self.built.insert(name.clone(), t);
-            self.lora_baked.insert(name.clone());
-            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight") {
-                self.split_qkv_gate(prefix, t);
-            }
         }
         Ok(())
     }

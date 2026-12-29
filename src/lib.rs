@@ -65,3 +65,5 @@ pub mod kv_runtime;
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
 #[cfg(test)]
 mod testutil;
+#[cfg(test)]
+mod testutil_lora;

@@ -1462,6 +1462,10 @@ fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, h
     // `get` rather than the file's bytes: a repacked or LoRA-baked tensor is uploaded in its new size.
     let mut total: usize = m.w.g.tensors.values().filter(|t| in_part(&t.name))
         .filter_map(|t| m.w.get(&t.name).ok()).map(|t| t.data.len()).sum();
+    // What baking added to the parts of a matrix the file stores as one: the file has no tensor of their name.
+    for (n, before) in m.w.lora_baked.iter().filter(|(n, _)| in_part(n) && !m.w.g.tensors.contains_key(*n)) {
+        total += m.w.built[n].data.len().saturating_sub(before.map_or(0, |t| t.data.len()));
+    }
     if last {
         if c.hc_n > 0 {
             for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("output_hc_{s}.weight"))); }

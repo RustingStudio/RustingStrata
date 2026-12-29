@@ -860,47 +860,22 @@ impl<'a> Model<'a> {
         self.loras = loras;
         // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
         // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
-        // to the quantized product instead; `output.weight` also stays unbaked to avoid multi-GB F32 vocab copies.
+        // to the quantized product instead; the reference path and the GPU upload keep the baked tensors. `output.weight` is never
+        // baked here, to avoid multi-GB F32 vocab copies: the CPU adds its delta at run time, `GpuModel::load_part` takes it from `loras`.
+        let mut targets = self.w.lora_targets(&self.loras)?;
         if !self.fast_matvec {
-            self.w.bake_lora(&self.loras)?;
-            for lora in &self.loras {
-                let Some(e) = lora.entries.get("output.weight") else { continue };
-                let Ok(base) = self.w.get("output.weight") else { crate::say!("lora: target output.weight not found, skipping"); continue };
-                if e.n_expert != 1 || base.cols != e.in_dim || base.rows != e.out_dim {
-                    crate::say!("lora: target output.weight is {}x{}, adapter is {}x{} with {} experts; skipping", base.rows, base.cols, e.out_dim, e.in_dim, e.n_expert);
-                    continue;
-                }
-                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
-                self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
-                    .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
-            }
-            return Ok(());
+            let baked: Vec<_>;
+            (targets, baked) = targets.into_iter().partition(|t| t.name == "output.weight");
+            self.w.bake_lora(&baked)?;
         }
-        for lora in &self.loras {
-            for (name, e) in &lora.entries {
-                if name.ends_with("ffn_down_exps.weight") { continue; }
-                let Ok(base) = self.w.get(name) else { crate::say!("lora: target {name} not found, skipping"); continue };
-                if e.n_expert != 1 || base.cols != e.in_dim || base.rows != e.out_dim {
-                    crate::say!("lora: target {name} is {}x{}, adapter is {}x{} with {} experts; skipping", base.rows, base.cols, e.out_dim, e.in_dim, e.n_expert);
-                    continue;
-                }
-                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
-                if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
-                    && let (Ok(qkv), Ok(gate)) = (self.w.get(&format!("{prefix}.attn_qkv.weight")), self.w.get(&format!("{prefix}.attn_gate.weight")))
-                    && qkv.rows + gate.rows == e.out_dim
-                {
-                    let split = qkv.rows * e.rank;
-                    self.lora_rt.entry(qkv.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][..split].to_vec() });
-                    self.lora_rt.entry(gate.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][split..].to_vec() });
-                } else {
-                    self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
-                }
-            }
+        // The virtual blocks of a looped model name the same weights again: once is enough.
+        let mut seen = std::collections::HashSet::new();
+        for t in targets {
+            let at = self.w.get(&t.name)?.data.as_ptr() as usize;
+            if !seen.insert((at, t.a.as_ptr())) { continue; }
+            self.lora_rt.entry(at).or_default().push(RtLora { mult: t.mult, rank: t.rank, a: t.a.to_vec(), b: t.b });
         }
-        if !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }
+        if self.fast_matvec && !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }
         Ok(())
     }
 
@@ -2917,7 +2892,7 @@ mod tests {
             let plain = Model::load_with_matvec(&g, None, &[], fast_matvec).unwrap();
             let m = Model::load_with_matvec(&g, None, &spec, fast_matvec).unwrap();
 
-            assert!(!m.w.lora_baked.contains("output.weight"), "fast_matvec={fast_matvec}: output.weight must not be baked");
+            assert!(!m.w.lora_baked.contains_key("output.weight"), "fast_matvec={fast_matvec}: output.weight must not be baked");
             let out_ptr = m.w.get("output.weight").unwrap().data.as_ptr() as usize;
             let rt_entries = m.lora_rt.get(&out_ptr).expect("output.weight must be registered in lora_rt");
             assert_eq!(rt_entries.len(), 1, "fast_matvec={fast_matvec}: expected one runtime LoRA entry for output.weight");
@@ -2952,6 +2927,51 @@ mod tests {
         drop(g);
         std::fs::remove_file(&adapter).ok();
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Every dense matrix of a file changes the logits when a LoRA names it, and as the same change made in the file does, baked and on the
+    /// fast path. The forward reads some of them only in parts (`attn_qkv_gate`, `ssm_beta_alpha`, `ssm_ba`, `hc_*_down_inject`).
+    #[test]
+    fn an_adapter_reaches_every_dense_matrix() {
+        use crate::testutil_lora::{dense_targets, make_hybrid, write_lora};
+        let dir = std::env::temp_dir().join(format!("strata_lora_reach_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base, changed, lora) = (dir.join("base.gguf"), dir.join("changed.gguf"), dir.join("lora.gguf"));
+        let run = |m: &Model| { let mut st = State::new(&m.cfg); [3u32, 9, 40, 9].map(|t| m.step(&mut st, t)).concat() };
+        let far = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        let mut bad = vec![];
+        for hc in [false, true] {
+            make_hybrid(&base, hc, false, &HashMap::new());
+            let g = Gguf::open(&base).unwrap();
+            let names = dense_targets(&g);
+            assert_eq!(names.len(), if hc { 41 } else { 27 }, "{names:?}");
+            let plain = [false, true].map(|fast| run(&Model::load_with_matvec(&g, None, &[], fast).unwrap()));
+            for name in &names {
+                let add = write_lora(&lora, &g, std::slice::from_ref(name), 3, 0.5);
+                make_hybrid(&changed, hc, false, &add);
+                let gc = Gguf::open(&changed).unwrap();
+                for fast in [false, true] {
+                    let want = run(&Model::load_with_matvec(&gc, None, &[], fast).unwrap());
+                    let mut m = Model::load_with_matvec(&g, None, &[(lora.to_str().unwrap().to_string(), 1.0)], fast).unwrap();
+                    let (off, moved) = (far(&run(&m), &want), far(&want, &plain[fast as usize]));
+                    if !(moved > 1e-3 && off < 0.01 * moved) { bad.push(format!("{name}, fast {fast}: {off:.1e} off, the change moves the logits by {moved:.1e}")); }
+                    m.apply_lora(&[]).unwrap();
+                    assert_eq!(run(&m), plain[fast as usize], "{name}, fast {fast}: something stays when the adapter goes");
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        // A part the loader does not list would be missed in silence: that stops the load.
+        let g = Gguf::open(&base).unwrap();
+        let name = "blk.0.ssm_beta_alpha.weight";
+        write_lora(&lora, &g, &[name.to_string()], 3, 0.5);
+        for fast in [false, true] {
+            let mut m = Model::load_with_matvec(&g, None, &[], fast).unwrap();
+            m.w.parts.remove(name);
+            let e = m.apply_lora(&[(lora.to_str().unwrap().to_string(), 1.0)]).unwrap_err().to_string();
+            assert!(e.contains(name) && e.contains("blk.0.ssm_"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
