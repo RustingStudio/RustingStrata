@@ -460,6 +460,7 @@ fn process_read_counters() -> Option<(u64, u64)> {
     windows_controls::process_io_counters().map(|c| (c.read_bytes, c.read_ops))
 }
 
+#[cfg(any(windows, test))]
 fn process_read_bytes() -> Option<u64> {
     process_read_counters().map(|(b, _)| b)
 }
@@ -480,6 +481,7 @@ fn wd_thrash_trip(trims_in_window: u64, avail_max_in_window: u64, shed_in_window
 /// Minimum sheddable clean excess (WS minus measured private commit) for an
 /// emergency/escalation soft quota surge to be worth its refault cost: below
 /// this the WS is mostly un-trimmable anon pages and a surge only thrashes.
+#[cfg(any(windows, test))]
 const HARD_CLEAN_EXCESS_MIN: usize = 512 << 20;
 
 /// Governor quota step for one tick (wave 3): under avail pressure step by
@@ -487,6 +489,7 @@ const HARD_CLEAN_EXCESS_MIN: usize = 512 << 20;
 /// excess (capped) instead of a flat 256 MiB that fault-in (>=768 MiB/s)
 /// outruns, forcing periodic full dumps. Without pressure keep the gentle
 /// 256 MiB step.
+#[cfg(any(windows, test))]
 fn quota_step(excess: usize, under_pressure: bool) -> usize {
     if !under_pressure { return 256 << 20; }
     (excess / 2).clamp(256 << 20, 1usize << 30)
@@ -500,6 +503,7 @@ fn quota_step(excess: usize, under_pressure: bool) -> usize {
 /// immediately refault, disk thrash with avail hovering above the floor)
 /// is broken by waiting, not by shedding harder. Released early only when
 /// avail recovers above the engagement band (see the tick gate).
+#[cfg(any(windows, test))]
 fn trim_cooldown(step_bytes: usize, ineffective_streak: u32) -> std::time::Duration {
     let base = 2u64;
     let secs = base + (step_bytes as u64 >> 30) + 2 * ineffective_streak as u64;
@@ -512,6 +516,7 @@ fn trim_cooldown(step_bytes: usize, ineffective_streak: u32) -> std::time::Durat
 /// avail (floored at 2 GiB). At/below floor+margin the room collapses to 0
 /// (target = measured private commit): maximum shedding exactly when avail
 /// approaches the saturation zone.
+#[cfg(any(windows, test))]
 fn gov_file_room(avail: Option<u64>, floor_bytes: u64) -> u64 {
     const LEGACY_ROOM: u64 = 5 << 30;
     const MIN_ROOM: u64 = 2 << 30;
@@ -530,6 +535,7 @@ fn gov_file_room(avail: Option<u64>, floor_bytes: u64) -> u64 {
 /// `untrimmable` (trimming measured private commit would spill it — worse
 /// than the pressure it relieves). Inert at healthy avail (>= floor+4 GiB)
 /// and when avail is unmeasurable.
+#[cfg(any(windows, test))]
 fn sustainable_target_cap(target: u64, ws_now: u64, avail: Option<u64>, floor: u64, untrimmable: u64) -> u64 {
     let Some(a) = avail else { return target; };
     if a >= floor.saturating_add(4u64 << 30) { return target; }
@@ -539,13 +545,17 @@ fn sustainable_target_cap(target: u64, ws_now: u64, avail: Option<u64>, floor: u
     target.min(cap)
 }
 
+#[cfg(any(windows, test))]
 const ANON_SAFE_CLEAN_ROOM: u64 = 512 << 20;
+#[cfg(any(windows, test))]
 const ANON_THRASH_REBOUND_LIMIT: u64 = 4;
 
+#[cfg(any(windows, test))]
 fn anon_safe_target(target: u64, private_commit: u64, clean_room: u64) -> u64 {
     target.max(private_commit.saturating_add(clean_room))
 }
 
+#[cfg(any(windows, test))]
 fn anon_safe_shed_ok(ws: u64, private_commit: u64, clean_room: u64, rebounds: u64) -> bool {
     rebounds < ANON_THRASH_REBOUND_LIMIT
         && ws > private_commit.saturating_add(clean_room).saturating_add(HARD_CLEAN_EXCESS_MIN as u64)
@@ -559,6 +569,7 @@ fn anon_safe_shed_ok(ws: u64, private_commit: u64, clean_room: u64, rebounds: u6
 /// sustainable cap then bounds growth into measured headroom (reported via
 /// the `degraded` flag); finally the anon-safe floor holds the target at
 /// private + 512 MiB. Returns `(target, degraded)` in bytes.
+#[cfg(any(windows, test))]
 fn gov_target(ws: u64, private: u64, avail: Option<u64>, floor: u64, env_cap_mb: u64) -> (u64, bool) {
     let mut target = private.saturating_add(gov_file_room(avail, floor));
     if env_cap_mb > 0 {
