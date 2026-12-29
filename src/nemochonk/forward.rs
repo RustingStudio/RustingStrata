@@ -7,6 +7,7 @@
 //! are f32 values rounded to f16, like llama.cpp's f16 cache.
 use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
 use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
+use crate::deepseek::host_pins::HostPins;
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::hy4::forward::{sigmoid, silu};
@@ -144,6 +145,8 @@ pub struct NemoModel<'a> {
     uses: std::sync::Mutex<(Vec<f32>, f32)>,
     /// The prompt that was read still borrows the expert cache: `reseed_experts` runs when the loan ends.
     reseed_due: bool,
+    /// The experts' mapped pages registered with the device (`pin_experts`): the trunk's and the head's.
+    pins: Vec<HostPins<'a>>,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -646,7 +649,7 @@ impl<'a> NemoModel<'a> {
             crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
                 packs.boxes.len(), packs.bf16 as f64 / 1e9, packs.fp8 as f64 / 1e9, t0.elapsed().as_secs_f64());
         }
-        Ok(NemoModel {
+        let mut m = NemoModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w,
@@ -683,10 +686,29 @@ impl<'a> NemoModel<'a> {
             all_logits: false,
             uses: Default::default(),
             reseed_due: false,
+            pins: vec![],
             _repacked: packs.boxes,
             homed,
             _homes: homes,
-        })
+        };
+        m.pin_experts(g);
+        Ok(m)
+    }
+
+    /// `STRATA_MLOCK_EXPERTS` with the model in RAM, on a GPU: page-lock the expert tensors of `g` with the device, so a
+    /// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`). Stops at the first refusal or
+    /// error (one warning line); the rest stage through the ring.
+    fn pin_experts(&mut self, g: &'a Gguf) {
+        if !(crate::weights::mlock_experts_on() && crate::weights::fits_ram()) { return; }
+        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        // A backend whose registration may copy the pages into RAM is left alone (`pin_cold_only`: CUDA on every card,
+        // since its GeForce fallback remaps the pages).
+        if d.lock().unwrap().parts.first().is_none_or(|p| p.be.pin_cold_only()) { return; }
+        let t0 = std::time::Instant::now();
+        let (pins, r) = HostPins::register(&g.expert_tensors());
+        if let Err(e) = r { crate::say!("warning: registering the expert pages stopped ({e:#}); the rest stage through the ring"); }
+        if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
+        self.pins.push(pins);
     }
 
     /// The routed-expert tensors `--arena` moved to host memory the GPU copies from.

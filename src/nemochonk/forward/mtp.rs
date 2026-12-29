@@ -95,6 +95,7 @@ impl<'a> NemoModel<'a> {
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
         self.mtp = Some(head);
+        self.pin_experts(g);
         Ok(())
     }
 
