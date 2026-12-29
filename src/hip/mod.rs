@@ -2643,6 +2643,8 @@ impl Backend for Gpu {
                            scale: f32, gq_min: i32, nt: usize, page_size: usize, xq: u64, sel: u64,
                            sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         if ![64, 128, 256, 512].contains(&hd) { anyhow::bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "paged decode attention: turbo KV (mode >= 4) is not supported yet");
+        anyhow::ensure!(!crate::cuda::llama_numerics(), "paged KV: --llama-numerics is not supported");
         let xq = if crate::cuda::llama_numerics() { 0 } else { xq };
         let group = nh / nkv;
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();

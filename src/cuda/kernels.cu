@@ -7092,6 +7092,7 @@ __device__ __forceinline__ int kv_row_bytes(int m, int hd) {
         case 2: case 4: case 6: return 2 * (hd * 9 / 32);
         case 3: return 2 * (hd * 3 / 16);
         case 5: return 2 * (3 * hd / 16 + (hd + 127) / 128);
+        case 7: return 2 * (hd * 11 / 32);
         default: return 2 * hd;
     }
 }
@@ -7944,7 +7945,9 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
         if (mode == 0) return hd;
         if (mode == 1) return (hd + hd / 16) / 2;
         if (mode == 3) return 3 * hd / 16;
-        return (hd / 2 + hd / 16) / 2;  // modes 2 and the turbos: packed codes + scales
+        if (mode == 5) return 3 * hd / 16 + (hd + 127) / 128;  // turbo3
+        if (mode == 7) return 11 * hd / 32;                    // q5
+        return (hd / 2 + hd / 16) / 2;  // modes 2, 4, 6: packed codes + scales
     };
     auto krow = [&](int pos) -> const u16* {
         if constexpr (PAGED) {

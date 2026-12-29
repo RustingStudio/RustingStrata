@@ -237,7 +237,8 @@ impl KvRuntime {
         if !jobs.is_empty() { self.pool.stream_in(gpu, pl, &jobs)?; }
         // GPU-side wait: this layer's attention (dispatched after this) sees the copies when it runs, and the host
         // proceeds to the next layer's dispatches meanwhile ‒ no CPU stall between the stream-in and the attention.
-        gpu.copy_join()?;
+        // With no jobs queued, leave any unrelated copy queue work alone.
+        if !jobs.is_empty() { gpu.copy_join()?; }
         let mut table: Vec<i32> = Vec::with_capacity(n_pages);
         for p in 0..n_pages {
             table.push(if self.stream.is_resident(p) { self.stream.slot_of(p) } else if ring_of[p] >= 0 { -1 - ring_of[p] } else { i32::MIN });

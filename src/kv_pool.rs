@@ -126,6 +126,8 @@ pub struct KvPool {
     ring_v: Vec<Buf>,
     /// The pinned host store: per layer, K pages then V pages, in page order.
     host: Vec<u8>,
+    /// Whether `host` is still registered with the backend (`pin_host_rw` above succeeded).
+    host_pinned: bool,
 }
 
 impl KvPool {
@@ -165,10 +167,23 @@ impl KvPool {
         // Best-effort pin the host store so the stream-in copies are DMAs from it (not a host copy through the ring). A
         // failure is not fatal ‒ the copies still work, just through the ring ‒ but the user should know the stream-ins
         // are not pinned DMAs (e.g. a `ulimit -l` memory-lock limit prevented it).
-        if let Err(e) = gpu.pin_host(&host) {
+        let mut host_pinned = true;
+        if let Err(e) = gpu.pin_host_rw(&host) {
             crate::say!("kv_pool: the host store is not pinned ({e:#}); the paged KV stream-ins copy through the ring, slower");
+            host_pinned = false;
         }
-        Ok(KvPool { layout, pool_k, pool_v, ring_k, ring_v, host })
+        Ok(KvPool { layout, pool_k, pool_v, ring_k, ring_v, host, host_pinned })
+    }
+
+    /// Unpin the host store after the caller drained the backend queues. Calling it without a drain could unpin
+    /// memory an in-flight DMA still reads or writes.
+    pub fn is_pinned(&self) -> bool { self.host_pinned }
+
+    pub fn unpin(&mut self, gpu: &dyn Backend) {
+        if self.host_pinned {
+            gpu.unpin_host(&self.host);
+            self.host_pinned = false;
+        }
     }
 
     /// `layer`'s K pool buffer (the VRAM-resident pool tensor); the paged kernels read it by address in Phase 2c/3.
@@ -203,7 +218,9 @@ impl KvPool {
                 // address+len view at the ring-slot page; htod_side reads only .addr()/.len(), and KvPool keeps the
                 // ring memory alive (see the doc above).
                 let dst = Buf::new(op.dst_off, op.bytes, ());
-                gpu.htod_side(&host[op.src_off as usize..op.src_off as usize + op.bytes], &dst, 0)?;
+                // `htod` follows the current copy/beside context (copy queue when active, side stream otherwise),
+                // whereas `htod_side` always uses the compute stream and races the paged attention elsewhere.
+                gpu.htod(&host[op.src_off as usize..op.src_off as usize + op.bytes], &dst, 0)?;
             }
             Ok(())
         })

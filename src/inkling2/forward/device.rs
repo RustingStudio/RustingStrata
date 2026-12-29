@@ -351,6 +351,7 @@ fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<cr
     if !crate::kv_stream::enabled() { return None; }
     // The paged kernels implement modes 0..3 (f16/q8/q4/q2); turbo modes and q5 are not paged.
     if crate::cuda::kv_k_mode() >= 4 || crate::cuda::kv_v_mode() >= 4 { return None; }
+    if crate::cuda::llama_numerics() { return None; }
     let kw = c.n_head_kv * c.head_dim;
     let (k_row, v_row) = (be.kv_words(kw, c.head_dim) * 2, be.kv_words_v(kw, c.head_dim) * 2);
     let n_layers = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
@@ -359,7 +360,7 @@ fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<cr
     let n_pages = max_ctx.div_ceil(page_size);
     let mib = std::env::var("STRATA_KV_RESIDENT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let resident = if mib > 0 { mib * (1 << 20) } else { be.mem_info().map_or(0, |m| m.0) / 4 };
-    let n_slots = crate::kv_stream::KvStream::slots_for(resident, n_layers * (k_row + v_row));
+    let n_slots = crate::kv_stream::KvStream::slots_for(resident, n_layers * (k_row + v_row)).min(n_pages.max(1));
     if n_slots == 0 { return None; }
     // The ring slots hold the attended non-resident pages a ubatch streams; prefill and decode both attend every
     // page 0 .. n_kv on Inkling 2, so size the ring to the non-resident page span (it is only two shared banks, not
@@ -699,7 +700,7 @@ impl Device {
                 }?;
                 (kvrt, ptables)
             };
-            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false, kvrt, ptables })
+            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], verify_graph_keys: Vec::new(), synced: 0, ahead: false, kvrt, ptables })
         })();
         made.inspect_err(|e| crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do")).ok()
     }

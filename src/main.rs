@@ -1283,8 +1283,9 @@ impl Engine {
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
-        set_kv_stream_env(self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0 || self.kv_stream_mtp, self.kv_resident_mib, self.kv_resident_mib_decode, self.kv_stream_mtp);  // a budget or the head flag also turns the paged path on; read by the paged KV path
-        set_kv_stream_env(self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0, self.kv_resident_mib, self.kv_resident_mib_decode);  // a budget also turns the paged path on; read by the paged KV path
+        if self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0 || self.kv_stream_mtp {
+            set_kv_stream_env(true, self.kv_resident_mib, self.kv_resident_mib_decode, self.kv_stream_mtp);  // omitted flags leave STRATA_KV_STREAM* from the environment intact
+        }
         let bk = self.open_runner_backends(use_gpu)?;
         let default_kv = if bk.is_some() { "f16" } else { "f32" };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);

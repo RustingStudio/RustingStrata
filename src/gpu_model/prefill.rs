@@ -1291,7 +1291,8 @@ impl GpuModel<'_> {
                         // first. Its table is fresh: the placement-only table (the written pages' current slots,
                         // uploaded here); the layer's attention reads the full table re-uploaded after its
                         // selection streams (below).
-                        let place = self.kvrt.as_ref().unwrap().placement_table(self.pos + t);
+                        let pos_end = if il >= c.n_layer { self.mtp.as_ref().map_or(self.pos, |h| h.pos) + t } else { self.pos + t };
+                        let place = self.kvrt.as_ref().unwrap().placement_table(pos_end);
                         self.gpu.put(&place, &self.ptables[pl], 0)?;
                         g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
                     } else {

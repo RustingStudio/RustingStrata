@@ -3027,6 +3027,8 @@ impl Backend for Gpu {
                            qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32,
                            gq_min: i32, nt: usize, page_size: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         anyhow::ensure!([64, 128, 256, 512].contains(&hd), "attention head_dim {hd} unsupported (64, 128, 256 or 512)");
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "paged decode attention: turbo KV (mode >= 4) is not supported yet");
+        anyhow::ensure!(!llama_numerics(), "paged KV: --llama-numerics is not supported");
         let xq = if llama_numerics() { 0 } else { xq };
         let group = nh / nkv;  // query heads per KV head, served by one block
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
@@ -3054,11 +3056,12 @@ impl Backend for Gpu {
                             qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32,
                             page_size: usize, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
-        // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
-        let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
-        let smem = attn_prefill_smem_bk(hd, bk) as u32;
+        let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, false);
+        let stat = self.f(&format!("attn_prefill_paged_{hd}")).shared_size_bytes().unwrap_or(0).max(0) as usize;
+        anyhow::ensure!(stat + smem <= self.max_smem as usize,
+                        "attn_prefill_paged_{hd}: {stat} B static + {smem} B dynamic shared memory, {} B allowed on this device", self.max_smem);
         let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
-        launch!(self, &format!("attn_prefill_paged_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+        launch!(self, &format!("attn_prefill_paged_{hd}"), cfg((t.div_ceil(bq) as u32, nh as u32), threads, smem as u32),
             q, pool_k, pool_v, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32,
             ts, ring_k, ring_v, page_table, page_size as i32);
         Ok(())
