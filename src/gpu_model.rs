@@ -4899,9 +4899,12 @@ impl<'a> GpuModel<'a> {
         let model_dir = dir.join(format!("{:016x}", self.prompt_cache_fingerprint()));
         match Store::with_disk(&model_dir) {
             Ok(store) => self.parked = store,
+            // The store is already open elsewhere (or has a stale writer lock). This is informational,
+            // not a failure: fall back to RAM prompt cache for this model.
             Err(e) if e.to_string().contains("already open or has a stale writer lock") => {
-                crate::say!("warning: {e}; using RAM prompt cache only for this model");
+                crate::say!("prompt store is already open or has a stale writer lock; using RAM prompt cache only for this model ({e})");
             }
+            // Any other open failure is a real failure: propagate it so it is logged as warning or error.
             Err(e) => return Err(e),
         }
         Ok(())

@@ -361,6 +361,8 @@ impl Store {
         s.sys |= kept;
         let tier = Tier::from_snapshot(&s);
         // A shadowed state is removed: release what it alone referenced, then register the new one.
+        // The replacement is committed to disk before the old entry's disk descriptor is dropped, so
+        // a failed disk write cannot destroy the entry being replaced.
         let mut carried = Carry::default();
         let shadow_indices: Vec<usize> = self.entries.iter().enumerate().filter(|(_, old)| old.layout.same_shape(&layout, old.ids.len(), s.ids.len())
             && old.owner == s.owner && old.cvec == s.cvec && (old.ids == s.ids || (!old.sys && s.ids.starts_with(&old.ids))))
@@ -369,7 +371,6 @@ impl Store {
             && old.owner == s.owner && old.cvec == s.cvec && (old.ids == s.ids || (!old.sys && s.ids.starts_with(&old.ids)))).collect();
         for i in shadow_indices.into_iter().rev() { self.pinned_shift_after_removal(i); }
         for e in &shadowed {
-            self.release_entry(e)?;
             if e.ids == s.ids && e.owner == s.owner && e.cvec == s.cvec {
                 carried = Carry {
                     observations: e.stats.observations.saturating_add(1),
@@ -380,15 +381,31 @@ impl Store {
                 };
             }
         }
+        // Register and persist the new entry first. Shadowed entries are released only afterwards,
+        // and their disk descriptors are removed only when the replacement commits.
         let mut entry = self.register(&layout, &s, tier, carried.observations)?;
         entry.stats.hits = carried.hits;
         entry.stats.tokens_reused = carried.tokens_reused;
         entry.stats.estimated_prefill_ms_saved = carried.estimated_prefill_ms_saved;
         entry.stats.last_access = carried.last_access;
+        let disk_committed = entry.disk_id.is_some();
         self.score_entry(&mut entry);
         self.pinned_insert_at(0);
         self.entries.insert(0, entry);
         self.tick();
+        if self.disk.is_some() {
+            if disk_committed {
+                for e in &shadowed { self.release_entry(e)?; }
+            } else {
+                // The replacement did not commit: free host RAM but keep the old on-disk descriptors
+                // and their objects alive so the replaced entry survives a restart. Do not journal
+                // decrements and do not remove descriptors; the replaced entry's objects stay
+                // referenced on disk.
+                for e in &shadowed { self.release_entry_keep_disk(e)?; }
+            }
+        } else {
+            for e in &shadowed { self.release_entry(e)?; }
+        }
         if self.disk.is_some() && self.disk_budget_bytes > 0 {
             let _ = self.evict_disk_to(self.disk_budget_bytes);
         }
@@ -819,6 +836,18 @@ impl Store {
         Ok(())
     }
 
+    /// Release a shadowed entry's host-RAM references without touching its on-disk descriptor or
+    /// journaling object decrements. Used by `insert` when the replacement fails to commit: the old
+    /// descriptor stays on disk and its objects remain referenced, so the entry survives a restart.
+    fn release_entry_keep_disk(&mut self, e: &Entry) -> anyhow::Result<()> {
+        if e.resident {
+            for &id in &e.blocks { release_blob(&mut self.blocks, id, &mut self.bytes); }
+            release_blob(&mut self.tails, e.tail, &mut self.bytes);
+            release_blob(&mut self.ckpts, e.ckpt, &mut self.bytes);
+        }
+        Ok(())
+    }
+
     /// Drop this entry's host-RAM references while preserving its immutable disk descriptor and object refs.
     fn demote_entry(&mut self, e: &mut Entry) {
         if !e.resident { return; }
@@ -1178,6 +1207,55 @@ mod tests {
         }
         let st = Store::with_disk(&dir).unwrap();
         assert!(st.is_empty(), "cleared entry descriptors must not reappear after restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A replacement entry whose disk write fails must not delete the old entry's disk descriptor;
+    /// after a restart the old entry survives and the failed replacement is lost.
+    #[test]
+    fn failed_write_keeps_old_entry_across_restart() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-failed-write-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let a = snap(1, &ids(17), &[5u8; 17]);
+        let b = snap(1, &ids(18), &[6u8; 18]); // continues A, same owner → shadows A
+
+        {
+            let mut st = Store::with_disk(&dir).unwrap();
+            st.insert(a.clone()).unwrap();
+            let a_disk_id = st.get(0).unwrap().disk_id.expect("entry A must be persisted to disk");
+
+            // Make the entries directory read-only so the entry-descriptor write fails (block/tail/ckpt
+            // writes go to other directories and still succeed).
+            let entries_dir = dir.join("entries");
+            {
+                let mut p = std::fs::metadata(&entries_dir).unwrap().permissions();
+                p.set_readonly(true);
+                std::fs::set_permissions(&entries_dir, p).unwrap();
+            }
+
+            // B shadows A (a continuation, same owner) but its disk write fails → B stays RAM-only.
+            st.insert(b.clone()).unwrap();
+
+            // A's disk descriptor file must still exist: not deleted ahead of B's (failed) commit.
+            assert!(dir.join("entries").join(format!("{:016x}", a_disk_id)).exists(),
+                "old disk descriptor must survive a failed replacement write");
+
+            // Restore writability before the store is dropped and reopened.
+            {
+                let mut p = std::fs::metadata(&entries_dir).unwrap().permissions();
+                p.set_readonly(false);
+                let _ = std::fs::set_permissions(&entries_dir, p);
+            }
+            drop(st);
+        }
+
+        // Restart: A (old entry) must survive; B (failed write) must be lost.
+        let st = Store::with_disk(&dir).unwrap();
+        assert!(st.iter().any(|e| e.owner == 1 && e.ids == ids(17)),
+            "old entry must survive a failed replacement across restart");
+        assert!(!st.iter().any(|e| e.ids == ids(18)),
+            "failed replacement must not persist across restart");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
