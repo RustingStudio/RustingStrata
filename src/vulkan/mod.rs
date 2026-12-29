@@ -161,6 +161,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("quant_f8", include_bytes!("spv/quant_f8.spv")),
     ("moe_f8", include_bytes!("spv/moe_f8.spv")),
     ("moe_f8_256", include_bytes!("spv/moe_f8_256.spv")),
+    ("moe_f8_col", include_bytes!("spv/moe_f8_col.spv")),
+    ("moe_f8_256_col", include_bytes!("spv/moe_f8_256_col.spv")),
+    ("nemo_down_col", include_bytes!("spv/nemo_down_col.spv")),
     ("gemm_h_bf16", include_bytes!("spv/gemm_h_bf16.spv")),
     ("gemm_h_mxfp8", include_bytes!("spv/gemm_h_mxfp8.spv")),
 ];
@@ -2004,6 +2007,15 @@ fn vk_qsa_gather_min(value: Option<&str>, has: bool) -> Option<usize> {
     has.then(|| value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)).flatten()
 }
 
+/// Warps that share the column blocks of four rows in `nemo_moe_f8_dev` and `nemo_down_col` (the order of their sums, so one
+/// rule for both): few rows (an expert's down GEMV) make a grid too small to hide memory latency, so the columns are split
+/// over warps, as long as there are blocks for them, until the picks have enough warps.
+fn down_split(rows: usize, cols: usize, k: usize) -> usize {
+    let mut split = 1;
+    while split < 8 && (rows / 4) * split * k < 4096 && cols / 32 >= 8 * split { split *= 2; }
+    split
+}
+
 /// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
 fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
 
@@ -2793,6 +2805,20 @@ impl Backend for Vk {
         // the CPU worker has no way back.
         self.moe_f8_ok() && !self.0.amd_plain && self.0.cr.is_some() && !self.0.st().no_cond
     }
+    fn moe_f8_cols_ok(&self) -> bool {
+        self.moe_f8_ok() && spv_smem::shared_bytes("moe_f8_256_col", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
+    }
+    fn moe_f8_cols(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, xrow: u64, y: u64, ys: usize) -> anyhow::Result<()> {
+        ensure!(self.moe_f8_cols_ok() && cols % 64 == 0 && xs % 16 == 0 && xs >= 2 * cols && rows % 128 == 0 && ys % 8 == 0 && n_tiles <= 65535, "moe_f8_cols: {rows} x {cols}, {n_tiles} tiles");
+        if n_tiles == 0 { return Ok(()); }
+        self.run(if big { "moe_f8_256_col" } else { "moe_f8_col" }, &[], [rows / 128, n_tiles, 1],
+            &[&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &0u32, &0f32])
+    }
+    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
+        ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535, "nemo_down_cols: {rows} x {cols}, {k} picks");
+        let split = down_split(rows, cols, k);
+        self.run("nemo_down_col", &[], [rows.div_ceil(8 / split * 4), k, 1], &[&tab, &ids, &slots, &x, &s, &y, &(rows as u32), &(cols as u32), &(split as u32)])
+    }
     #[allow(clippy::too_many_arguments)]
     fn nemo_moe_route(&self, logits: u64, bias: u64, res: u64, ids: u64, wts: u64, slots: u64, wh: u64, lat: u64, mb: u64, miss: u64,
                       k: usize, n_expert: usize, nl: usize, h_off: usize, seq: u32, rows: usize, scale: f32) -> anyhow::Result<()> {
@@ -2802,15 +2828,11 @@ impl Backend for Vk {
     }
     fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
                              side: u32, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
-        ensure!(self.moe_f8_ok() && cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
+        ensure!(cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
         // The kernel's workgroup is 8 warps of 4 rows each; `split` warps take the same rows and share the column
         // blocks (summed in shared memory) so that a shape with few rows (a down GEMV) still fills the card.
         const R: usize = 4;
-        let nb = cols / 32;
-        let mut split = 1usize;
-        // Few rows (an expert's down GEMV) make a grid too small to hide memory latency: split the columns over
-        // warps, as long as there are blocks for them, until the picks have enough warps.
-        while split < 8 && (rows / R) * split * k < 4096 && nb >= 8 * split { split *= 2; }
+        let split = down_split(rows, cols, k);
         let rows_per_wg = (8 / split) * R;
         self.run("nemo_moe_f8_dev", &[], [rows.div_ceil(rows_per_wg), k, 1], &[&tab, &ids, &slots, &x, &s, &y,
             &(rows as u32), &(cols as u32), &side, &(per_slot as u32), &(act as u32), &lim, &(split as u32)])

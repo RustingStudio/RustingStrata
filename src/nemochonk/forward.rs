@@ -366,8 +366,9 @@ fn note_no_transfer_queue() {
 /// the routed experts move there, tensor by tensor from the first layer on, at most `cap` bytes and as long as 6 GB of
 /// RAM stay free. Staged experts and expert cache fills then skip the staging buffer, and the CPU experts read the same
 /// copy. The tensors after that stay where the file is (mapped, or in RAM when `--arena` read all of it). The returned
-/// buffers own the memory the `Mat`s of `layers` point into.
-fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backend::Buf> {
+/// buffers own the memory the `Mat`s of `layers` point into. With `cols`, once all of them moved, the down experts are stored by
+/// column (`down_by_column`).
+fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>) -> Vec<crate::backend::Buf> {
     const SPARE: usize = 6 << 30;
     let Some(d) = crate::deepseek::mat::dev::get() else { return vec![] };
     let d = d.lock().unwrap();
@@ -375,6 +376,7 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backen
     let t0 = std::time::Instant::now();
     let offered = matches!(p.be.alloc_host_mapped(1 << 20), Ok(Some(_)));
     let (mut homes, mut bytes, mut all, mut full) = (vec![], 0usize, 0usize, false);
+    let mut downs: Vec<(&mut Mat, *mut u8)> = vec![];
     for (il, l) in layers.iter_mut().enumerate() {
         let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut l.ffn else { continue };
         for (name, m) in [("ffn_up_exps", up_exps), ("ffn_down_exps", down_exps)] {
@@ -395,6 +397,7 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backen
             m.data = unsafe { std::slice::from_raw_parts(at, n) };
             bytes += n;
             homes.push(b);
+            if name == "ffn_down_exps" { downs.push((m, at)); }
         }
     }
     if p.be.name() == "vulkan" {
@@ -404,8 +407,29 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backen
                 or driver memory (on AMD the GTT size, `ttm.pages_limit`) would hold them", (all - bytes) >> 20);
         }
     }
+    if !full && d.parts.len() == 1 && p.be.moe_f8_cols_ok() && let Some(ne) = cols { down_by_column(downs, ne); }
     homes
 }
+
+/// The down experts stored by column in their host memory (`GgmlType::MXFP4Cols`), each in place: after the squared ReLU 85 to
+/// 91 % of the activation is zero, and neither the CPU worker nor the card reads the columns of a zero while decoding. All of
+/// them or none. `at` is where a matrix lies.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn down_by_column(downs: Vec<(&mut Mat, *mut u8)>, ne: usize) {
+    use crate::{cpu_moe::mxfp4_cols, quant::GgmlType};
+    if downs.is_empty() || downs.iter().any(|(m, _)| m.ty != GgmlType::MXFP4 || m.scale != 1.0 || m.rows % ne != 0 || !mxfp4_cols::takes(m.rows / ne, m.cols)) { return; }
+    for (m, at) in downs {
+        let (len, one) = (m.data.len(), m.data.len() / ne);
+        m.data = &[];
+        // SAFETY: `len` bytes of the matrix's own allocation (`expert_homes`), which nothing reads yet: its only slice went
+        // the line above, and nothing was copied to the card.
+        unsafe { std::slice::from_raw_parts_mut(at, len) }.par_chunks_mut(one).for_each_init(Vec::new, |buf, e| mxfp4_cols::to_cols(e, m.cols, buf));
+        m.data = unsafe { std::slice::from_raw_parts(at, len) };
+        m.ty = GgmlType::MXFP4Cols;
+    }
+}
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+fn down_by_column(_downs: Vec<(&mut Mat, *mut u8)>, _ne: usize) {}
 
 static HITS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 /// The staged experts of on-card prompt chunks (`moe_chunk_dev`): streamed through the slots, run on the CPU.
@@ -639,7 +663,11 @@ impl<'a> NemoModel<'a> {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
         let out_w = load(g, "output.weight", &packs)?;
-        let homes = if arena > 0 { expert_homes(g, &mut layers, arena) } else { vec![] };
+        let why = Self::no_route(&cfg, &layers);
+        let route_off = why.is_some();
+        if fast() && let Some(why) = why { crate::detail!("nemochonk: the host chooses the experts of a decode token, {why}"); }
+        let cols = (fast() && !route_off).then_some(cfg.n_expert);
+        let homes = if arena > 0 { expert_homes(g, &mut layers, arena, cols) } else { vec![] };
         // On the card's prompt path the expert cache's slots go in an arena (`Dev::tier_open`): the attention's rows take room
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
         let moe: Vec<_> = layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((up_exps, down_exps)), _ => None }).collect();
@@ -666,9 +694,6 @@ impl<'a> NemoModel<'a> {
                 crate::say!("prefill chunk: dynamic, up to {max} tokens as far as the card has room; with --arena a prompt borrows it from the expert cache");
             }
         }
-        let why = Self::no_route(&cfg, &layers);
-        let route_off = why.is_some();
-        if fast() && let Some(why) = why { crate::detail!("nemochonk: the host chooses the experts of a decode token, {why}"); }
         let packs = packs.into_inner();
         if !packs.boxes.is_empty() {
             crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
@@ -2723,9 +2748,11 @@ impl<'a> NemoModel<'a> {
                 let t_join = std::time::Instant::now();
                 let (gsum, cpu_out) = rayon::join(|| {
                     let t = std::time::Instant::now();
-                    // Where the card can choose the experts, a single token whose experts the host chose takes the prompt chunks'
-                    // kernels on 8-bit floats (`relu2_core`), which round like the route's.
-                    let f8 = nt == 1 && fast() && self.route_f8;
+                    // The prompt chunks' kernels on 8-bit floats (`relu2_core`): where the card can choose the experts, for a single token
+                    // whose experts the host chose, since they round like the route's, and for any number of tokens where the downs lie
+                    // by column, which only these take.
+                    let cols = downs.first().is_some_and(|m| m.ty == crate::quant::GgmlType::MXFP4Cols);
+                    let f8 = cols || nt == 1 && fast() && self.route_f8;
                     let r = if g.is_empty() { Some(vec![0f32; nt * nl]) }
                         else if f8 { crate::deepseek::mat::relu2_stream(&ups, &downs, &pairs, &vec![0; ups.len()], lat, cfg.n_used, RELU_CLAMP) }
                         else { crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, cfg.n_used, RELU_CLAMP) };

@@ -865,6 +865,21 @@ pub trait Backend: Send {
     fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: moe_f8 not implemented", self.name())
     }
+    /// Whether `moe_f8_cols` and `nemo_down_cols` run.
+    fn moe_f8_cols_ok(&self) -> bool { false }
+    /// `moe_f8` without the activation for weights stored by column (`GgmlType::MXFP4Cols`), `rows` a multiple of 128: the
+    /// same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_f8_cols(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_f8_cols not implemented", self.name())
+    }
+    /// The down side (`side` 1, an x row a pick, no activation) of `nemo_experts_1_f8_dev` for weights stored by column
+    /// (`GgmlType::MXFP4Cols`), at most 4096 columns: the columns of a zero in x are not read: the
+    /// same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_down_cols not implemented", self.name())
+    }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).

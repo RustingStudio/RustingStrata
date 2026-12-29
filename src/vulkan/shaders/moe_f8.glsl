@@ -32,6 +32,12 @@ const uint BM = TB, BN = 128, PS = 20;  // PS: a tile row in words, 64 bytes of 
 const uint NX = 2;                       // E4M3 parts of x
 shared uint xa[NX * BM * PS], wb[BN * PS];
 shared float rsc[BM], wsc[BN];
+#ifdef WCOL
+// The weights by column (`cpu_moe::mxfp4_cols`): a weight tile of this shader is a tile of theirs. An invocation takes four
+// columns of eight rows and turns them, so that the cooperative matrix reads its rows as from the weights by row.
+shared int wem[BN];
+const uint CTILE = 2176;
+#endif
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<floate5m2_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -46,6 +52,13 @@ uint e5m2x4(uint u, f16vec2 sv, bool lo) {
     uint r02 = packFloat2x16(unpackFloat2x16(x02) * sv), r13 = packFloat2x16(unpackFloat2x16(x13) * sv);
     return ((r02 >> 8) & 0x00FF00FFu) | (r13 & 0xFF00FF00u) | ((lo ? u << 4 : u) & 0x80808080u);
 }
+#ifdef WCOL
+uint e5m2x4b(uint u, f16vec2 s02, f16vec2 s13, bool lo) {
+    uint x02 = (lo ? u << 9 : u << 5) & 0x0E000E00u, x13 = (lo ? u << 1 : u >> 3) & 0x0E000E00u;
+    uint r02 = packFloat2x16(unpackFloat2x16(x02) * s02), r13 = packFloat2x16(unpackFloat2x16(x13) * s13);
+    return ((r02 >> 8) & 0x00FF00FFu) | (r13 & 0xFF00FF00u) | ((lo ? u << 4 : u) & 0x80808080u);
+}
+#endif
 // The same through float conversion, for any d (codes in the low nibbles).
 uint e5m2x4_slow(uint u, int d) {
     vec4 v;
@@ -55,6 +68,17 @@ uint e5m2x4_slow(uint u, int d) {
     }
     return pack32(floate5m2BitsToUintEXT(fe5m2vec4(v)));
 }
+
+#ifdef WCOL
+uint e5m2x4b_slow(uint u, ivec4 d) {
+    vec4 v;
+    for (uint j = 0; j < 4; j++) {
+        uint c = (u >> (8 * j)) & 15u;
+        v[j] = ldexp(float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)[c & 7u], d[j] + 1) * ((c & 8u) != 0u ? -1.0 : 1.0);
+    }
+    return pack32(floate5m2BitsToUintEXT(fe5m2vec4(v)));
+}
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x, w = WARP, n0 = gl_WorkGroupID.x * BN, cols = p.nk * 64;
@@ -69,6 +93,23 @@ void main() {
     uint wo = (n0 + wr) * rowb;
     U8 w8 = U8(wt);
     U32 w32 = U32(wt);
+#ifdef WCOL
+    uint64_t wtile = wt + uint64_t(gl_WorkGroupID.x) * (2 * p.nk) * CTILE;
+    uint ei = tid & 31, eg = (tid & 255) >> 5, ci = tid & 15, cq = (tid & 255) >> 4;
+    // The rows' largest scale exponents: 32 invocations hold the 128 rows, 8 sets of them share the column groups.
+    if (wdec) {
+        ivec4 m = ivec4(0);
+        for (uint g = eg; g < 2 * p.nk; g += 64) {
+            uint v[8];
+            [[unroll]] for (uint i = 0; i < 8; i++) v[i] = g + 8 * i < 2 * p.nk ? U32(wtile + uint64_t(g + 8 * i) * CTILE + 4 * ei).v[0] : 0u;
+            [[unroll]] for (uint i = 0; i < 8; i++) m = max(m, ivec4((uvec4(v[i]) >> uvec4(0, 8, 16, 24)) & 0xFFu));
+        }
+        [[unroll]] for (uint i = 0; i < 4; i++) wb[eg * 128 + 4 * ei + i] = uint(m[i]);
+    }
+    barrier();
+    if (tid < 128) { uint m = 0; [[unroll]] for (uint i = 0; i < 8; i++) m = max(m, wb[i * 128 + tid]); wem[tid] = int(m); wsc[tid] = ldexp(1.0, int(m) - 128); }
+    barrier();
+#else
     // The row's largest scale exponent, over the 2 invocations of the row (adjacent lanes); 8 loads in flight at a
     // time (the scan is latency bound otherwise).
     int emax = 0;
@@ -79,6 +120,7 @@ void main() {
     }
     emax = max(emax, subgroupShuffleXor(emax, 1));
     if (wdec && wbk == 0) wsc[wr] = ldexp(1.0, emax - 128);
+#endif
     // X: invocation (xr, xh) copies 32 bytes (half a step) of tile row xr, of each part.
     uint xr = tid >> 1, xh = tid & 1;
     bool xok = xr < cnt;
@@ -89,19 +131,32 @@ void main() {
     ACC c[2][4];
     [[unroll]] for (uint i = 0; i < 2; i++) [[unroll]] for (uint j = 0; j < 4; j++) c[i][j] = ACC(0.0);
     uvec4 xv[NX][2];
+#ifdef WCOL
+    uint ww[6];
+#else
     uint ww[5], bo;
-    // Step kb's raw bytes into registers.
-    #define LOAD(kb) { \
-        [[unroll]] for (uint g = 0; g < NX; g++) { \
-            if (xok) { UV4 xp = UV4(xb + g * cols + (kb) * 64); xv[g][0] = xp.v[0]; xv[g][1] = xp.v[1]; } else { xv[g][0] = uvec4(0); xv[g][1] = uvec4(0); } } \
-        if (wdec) { bo = wo + ((kb) * 2 + wbk) * 17; \
-        [[unroll]] for (uint i = 0; i < 5; i++) ww[i] = wok ? w32.v[bo / 4 + i] : 0u; } }
-    // Registers into the buffer: x bytes 32 xh .. of row xr; the block's 32 codes decoded, at byte 32 wbk of row wr.
-    #define STORE() { \
-        [[unroll]] for (uint g = 0; g < NX; g++) { \
-            uint xo = (g * BM + xr) * PS + 8 * xh; \
-            xa[xo] = xv[g][0].x; xa[xo + 1] = xv[g][0].y; xa[xo + 2] = xv[g][0].z; xa[xo + 3] = xv[g][0].w; \
-            xa[xo + 4] = xv[g][1].x; xa[xo + 5] = xv[g][1].y; xa[xo + 6] = xv[g][1].z; xa[xo + 7] = xv[g][1].w; } \
+#endif
+#ifdef WCOL
+    #define LOADW(kb) if (wdec) { uint64_t tg = wtile + uint64_t((kb) * 2 + (cq >> 3)) * CTILE; \
+        [[unroll]] for (uint i = 0; i < 4; i++) ww[i] = U32(tg + 128 + 64 * (4 * (cq & 7) + i) + 4 * ci).v[0]; \
+        ww[4] = U32(tg + 4 * ci).v[0]; ww[5] = U32(tg + 64 + 4 * ci).v[0]; }
+    #define STOREW() if (wdec) [[unroll]] for (uint hl = 0; hl < 2; hl++) { \
+        uint r0 = 64 * hl + 4 * ci; \
+        ivec4 d = ivec4((uvec4(ww[4 + hl]) >> uvec4(0, 8, 16, 24)) & 0xFFu) - ivec4(wem[r0], wem[r0 + 1], wem[r0 + 2], wem[r0 + 3]); \
+        uint q[4], o = r0 * PS + cq; \
+        if (all(greaterThanEqual(d, ivec4(-16)))) { \
+            uvec4 h = uvec4(d + 30) << 10; \
+            f16vec2 s02 = unpackFloat2x16(h.x | (h.z << 16)), s13 = unpackFloat2x16(h.y | (h.w << 16)); \
+            [[unroll]] for (uint i = 0; i < 4; i++) q[i] = e5m2x4b(ww[i], s02, s13, hl == 0); \
+        } else { [[unroll]] for (uint i = 0; i < 4; i++) q[i] = e5m2x4b_slow((hl == 0 ? ww[i] : ww[i] >> 4) & 0x0F0F0F0Fu, d); } \
+        const uint E = 0x00FF00FFu; \
+        uint a = (q[0] & E) | ((q[1] & E) << 8), b = ((q[0] >> 8) & E) | (q[1] & ~E), c2 = (q[2] & E) | ((q[3] & E) << 8), e2 = ((q[2] >> 8) & E) | (q[3] & ~E); \
+        wb[o] = (a & 0xFFFFu) | (c2 << 16); wb[o + PS] = (b & 0xFFFFu) | (e2 << 16); \
+        wb[o + 2 * PS] = (a >> 16) | (c2 & 0xFFFF0000u); wb[o + 3 * PS] = (b >> 16) | (e2 & 0xFFFF0000u); }
+#else
+    #define LOADW(kb) if (wdec) { bo = wo + ((kb) * 2 + wbk) * 17; \
+        [[unroll]] for (uint i = 0; i < 5; i++) ww[i] = wok ? w32.v[bo / 4 + i] : 0u; }
+    #define STOREW() \
         if (wdec) { uint sh = 8 * (bo & 3); \
         int d = int((ww[0] >> sh) & 0xFFu) - emax; \
         uint q[4]; \
@@ -109,7 +164,20 @@ void main() {
         else { [[unroll]] for (uint i = 0; i < 4; i++) q[i] = (ww[i] >> (sh + 8)) | (ww[i + 1] << (24 - sh)); } \
         uint o = wr * PS + 8 * wbk; \
         if (d >= -16) { f16vec2 sv = f16vec2(ldexp(1.0, 15 + d)); [[unroll]] for (uint i = 0; i < 4; i++) { wb[o + i] = e5m2x4(q[i], sv, true); wb[o + 4 + i] = e5m2x4(q[i], sv, false); } } \
-        else { [[unroll]] for (uint i = 0; i < 4; i++) { wb[o + i] = e5m2x4_slow(q[i] & 0x0F0F0F0Fu, d); wb[o + 4 + i] = e5m2x4_slow((q[i] >> 4) & 0x0F0F0F0Fu, d); } } } }
+        else { [[unroll]] for (uint i = 0; i < 4; i++) { wb[o + i] = e5m2x4_slow(q[i] & 0x0F0F0F0Fu, d); wb[o + 4 + i] = e5m2x4_slow((q[i] >> 4) & 0x0F0F0F0Fu, d); } } }
+#endif
+    // Step kb's raw bytes into registers.
+    #define LOAD(kb) { \
+        [[unroll]] for (uint g = 0; g < NX; g++) { \
+            if (xok) { UV4 xp = UV4(xb + g * cols + (kb) * 64); xv[g][0] = xp.v[0]; xv[g][1] = xp.v[1]; } else { xv[g][0] = uvec4(0); xv[g][1] = uvec4(0); } } \
+        LOADW(kb) }
+    // Registers into the buffer: x bytes 32 xh .. of row xr; the block's 32 codes decoded, at byte 32 wbk of row wr.
+    #define STORE() { \
+        [[unroll]] for (uint g = 0; g < NX; g++) { \
+            uint xo = (g * BM + xr) * PS + 8 * xh; \
+            xa[xo] = xv[g][0].x; xa[xo + 1] = xv[g][0].y; xa[xo + 2] = xv[g][0].z; xa[xo + 3] = xv[g][0].w; \
+            xa[xo + 4] = xv[g][1].x; xa[xo + 5] = xv[g][1].y; xa[xo + 6] = xv[g][1].z; xa[xo + 7] = xv[g][1].w; } \
+        STOREW() }
     LOAD(0u);
     for (uint kb = 0; kb < p.nk; kb++) {
         STORE();

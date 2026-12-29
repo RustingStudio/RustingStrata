@@ -32,8 +32,9 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
 /// A small model whose routed experts are MXFP4 (`nemo_experts_1_f8`'s weight type).
 fn build_mxfp4(path: &std::path::Path) { build(path, 7, NE, NUSED, LAT, NFE, false) }
 
-/// MXFP4 experts with the real NemoChonk shapes: latent 768, expert width 1024, 12 experts, 10 picks.
-fn build_wide(path: &std::path::Path) { build(path, 7, 12, 10, 768, 1024, false) }
+/// MXFP4 experts with the real NemoChonk shapes: latent 768, expert width 1024, 12 experts, 10 picks, with an MTP head or not. Only
+/// these are stored by column.
+fn build_wide(path: &std::path::Path, mtp: bool) { build(path, 7, 12, 10, 768, 1024, mtp) }
 
 /// MXFP4 bytes of `vals`: per 32-value block the E8M0 exponent `e`, then 16 bytes with codes j (low) and j + 16 (high)
 /// of the E2M1 grid times 2^(e - 127).
@@ -311,7 +312,7 @@ fn mxfp4_experts_match_tiles() {
 fn mxfp4_devroute_wide_shapes() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("NEMO_TEST_WIDE").is_none() {
-        for mode in ["all", "tight"] { child("mxfp4_devroute_wide_shapes", "NEMO_TEST_WIDE", mode, "wide shapes"); }
+        for mode in ["all", "tight", "columns"] { child("mxfp4_devroute_wide_shapes", "NEMO_TEST_WIDE", mode, "wide shapes"); }
         return;
     }
     if !route_ok() { return; }
@@ -325,7 +326,7 @@ fn mxfp4_devroute_wide_shapes() {
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_wide_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_wide.gguf");
-    build_wide(&path);
+    build_wide(&path, false);
     let tight = mode != "all";
     // The tight runs use the host-visible arena (`--arena`), so the decode admission copies experts from their arena
     // homes (`dtod`) instead of through the staging ring.
@@ -335,7 +336,11 @@ fn mxfp4_devroute_wide_shapes() {
     let (plain, exps) = sizes(&g);
     // SAFETY: before the GPU path opens.
     if tight { unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) } }
+    // In fast mode the load stores the down experts in the arena by column.
+    // SAFETY: as above.
+    if mode == "tight" { unsafe { std::env::remove_var("STRATA_NEMO_FAST") } }
     let mut m = NemoModel::new(&g).unwrap();
+    unsafe { std::env::set_var("STRATA_NEMO_FAST", "1") };
     if tight {
         let n = m.arena_tensors();
         eprintln!("wide shapes: arena holds {n} expert matrices");
@@ -361,6 +366,9 @@ fn mxfp4_devroute_wide_shapes() {
         if tight { mode.as_str() } else { "all resident" });
     assert!(layers > 0 && all > 0, "wide shapes: {layers} layers, {cpu} of {all} picks on the CPU");
     if tight { assert!(cpu > 0 && cpu < all, "wide shapes: {layers} layers, {cpu} of {all} picks on the CPU"); }
+    let by_col = rusting_strata::deepseek::mat::BY_COL.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    eprintln!("wide shapes ({mode}): runs by column {by_col:?}");
+    assert_eq!(by_col[1] > 0 && by_col[2] > 0, mode == "columns" && cfg!(all(target_arch = "x86_64", target_feature = "avx2")));
     // An expert of the CPU worker rounds differently from the tiles, which moves these logits by up to 0.6 % at this prompt.
     for (i, (a, b)) in dev.iter().zip(&tiles).enumerate() {
         let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
@@ -369,6 +377,55 @@ fn mxfp4_devroute_wide_shapes() {
         assert!(diff <= 0.01 * range, "wide shapes token {i}: the device route and tiles differ by {diff} (range {range})");
     }
     unsafe { std::env::set_var("STRATA_NEMO_NOADMIT", "1"); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The few tokens of a follow-up question, and a token with its MTP draft: with the down experts
+/// stored by column those in VRAM run on the card, as by row, and with the same logits.
+#[test]
+fn a_few_tokens_run_the_experts_by_column_on_the_card() {
+    const NAME: &str = "a_few_tokens_run_the_experts_by_column_on_the_card";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("NEMO_TEST_FEW").is_none() { return child(NAME, "NEMO_TEST_FEW", "1", "a few tokens"); }
+    if !route_ok() { return; }
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0"), ("STRATA_FIXED_EXPERTS", "1")] { std::env::set_var(k, v); } }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_few_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_few.gguf");
+    build_wide(&path, true);
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let by_col = || rusting_strata::deepseek::mat::BY_COL.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    let run = |columns: bool| {
+        rusting_strata::deepseek::mat::dev_free();
+        // In fast mode the load stores the down experts in the arena by column.
+        // SAFETY: as above.
+        if !columns { unsafe { std::env::remove_var("STRATA_NEMO_FAST") } }
+        let mut m = NemoModel::new(&g).unwrap();
+        unsafe { std::env::set_var("STRATA_NEMO_FAST", "1") };
+        m.attach_mtp(&g).unwrap();
+        m.prefill(&toks(300, 5)).unwrap();
+        let before = by_col();
+        let mut out: Vec<Vec<f32>> = [2, 5, 30, 47].iter().map(|&n| m.prefill(&toks(n, n)).unwrap()).collect();
+        m.draft(9);
+        let (a, b) = m.verify(9, 16).unwrap();
+        m.accept();
+        out.extend([a, b]);
+        let after = by_col();
+        (out, std::array::from_fn::<u64, 4, _>(|i| after[i] - before[i]))
+    };
+    let ((want, rows), (got, cols)) = (run(false), run(true));
+    let far: Vec<f32> = got.iter().zip(&want).map(|(a, b)| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
+    }).collect();
+    eprintln!("a few tokens: runs by column {cols:?}, by row {rows:?}; the logits differ by {far:.5?} of the range");
+    assert_eq!(rows, [0; 4]);
+    if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+        // Three MoE layers a call, all experts in VRAM: no expert of the trunk on the CPU.
+        assert!(cols[0] >= 15 && cols[3] == 0, "{cols:?}");
+    }
+    assert!(far.iter().all(|&d| d <= 0.01), "{far:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -381,7 +438,7 @@ fn a_slow_cpu_worker_delays_a_step_and_changes_nothing() {
     const NAME: &str = "a_slow_cpu_worker_delays_a_step_and_changes_nothing";
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mode) = std::env::var("NEMO_TEST_SLOW") else {
-        for mode in ["fixed", "moving"] { child(NAME, "NEMO_TEST_SLOW", mode, "a slow worker"); }
+        for mode in ["fixed", "moving", "columns"] { child(NAME, "NEMO_TEST_SLOW", mode, "a slow worker"); }
         return;
     };
     if !route_ok() { return; }
@@ -392,7 +449,7 @@ fn a_slow_cpu_worker_delays_a_step_and_changes_nothing() {
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_slow_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_slow.gguf");
-    build_mxfp4(&path);
+    if mode == "columns" { build_wide(&path, false) } else { build_mxfp4(&path) }
     let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
     let (plain, exps) = sizes(&g);
     // SAFETY: before the GPU path opens.

@@ -40,6 +40,8 @@ mod kprefill;
 mod avx_vnni;
 pub(crate) mod partial_q8k;
 pub(crate) mod q8o;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(crate) mod mxfp4_cols;
 
 pub use kquant_fma::KQuantAccumPolicy;
 

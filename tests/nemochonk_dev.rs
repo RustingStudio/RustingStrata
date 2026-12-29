@@ -727,6 +727,58 @@ fn host_mapped_copy_is_there_once_its_signal_is_up() {
     }
 }
 
+/// Down experts stored by column give the bits of the same weights by row, for a decode token's picks and a prompt chunk's tiles.
+#[test]
+fn down_experts_by_column_match_rows() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    if !g.moe_f8_cols_ok() { return eprintln!("SKIP: no 8-bit float cooperative matrices"); }
+    let (rows, cols, bank) = (768usize, 4096usize, 5usize);
+    let (rb, groups) = (cols / 32 * 17, cols / 32);
+    let mut s = 5u64;
+    let mut next = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
+    let by_row: Vec<u8> = (0..bank * rows * rb).map(|i| if i % 17 == 0 { 105 + (next() % 20) as u8 } else { next() as u8 }).collect();
+    // The layout of `cpu_moe::mxfp4_cols`: tiles of 128 rows x 32 columns, 128 exponents, then 64 bytes a column.
+    let mut by_col = vec![0u8; by_row.len()];
+    for (e, (src, out)) in by_row.chunks(rows * rb).zip(by_col.chunks_mut(rows * rb)).enumerate() {
+        assert!(e < bank);
+        for r in 0..rows { for c in 0..groups {
+            let (b, o, q) = (&src[r * rb + c * 17..][..17], (r / 128 * groups + c) * 2176, r % 128);
+            out[o + q] = b[0];
+            for i in 0..32 { out[o + 128 + 64 * i + q % 64] |= (if i < 16 { b[1 + i] & 15 } else { b[i - 15] >> 4 }) << (4 * (q / 64)); }
+        } }
+    }
+    let (br, bc) = (common::up(g, &by_row), common::up(g, &by_col));
+    let at = |b: &rusting_strata::backend::Buf, e: usize| b.addr() + (e * rows * rb) as u64;
+    // Activations after the squared ReLU, most of them zero; 256 rows, as the largest tile takes.
+    let n = 256;
+    let x: Vec<f32> = (0..n * cols).map(|_| if next() % 100 < 12 { (next() % 1000 + 60) as f32 / 1000.0 } else { 0.0 }).collect();
+    let (x, q, sc) = (common::up(g, &x), g.alloc(2 * n * cols).unwrap(), g.alloc(4 * n).unwrap());
+    g.quant_f8(x.addr(), cols, false, 0, cols, n, q.addr(), 2 * cols, sc.addr()).unwrap();
+    let (yr, yc) = (g.zeros::<f32>(2 * n * rows).unwrap(), g.zeros::<f32>(2 * n * rows).unwrap());
+    let same = |len: usize, what: &str| {
+        let (a, b): (Vec<f32>, Vec<f32>) = (g.get(&yr, 0, len).unwrap(), g.get(&yc, 0, len).unwrap());
+        assert!(a.iter().any(|v| *v != 0.0) && a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: the values differ");
+    };
+    for k in [1usize, 4, 10, 20] {
+        let ids = common::up(g, &(0..k).map(|j| (j * 3 % bank) as i32).collect::<Vec<_>>());
+        let slots = common::up(g, &vec![1i32; k]);
+        let tab = |b| common::up(g, &(0..bank).flat_map(|e| [0u64, at(b, e)]).collect::<Vec<_>>());
+        let (tr, tc) = (tab(&br), tab(&bc));
+        g.nemo_experts_1_f8_dev(rows, cols, tr.addr(), ids.addr(), slots.addr(), k, q.addr(), sc.addr(), yr.addr(), 1, false, true, 0.0).unwrap();
+        g.nemo_down_cols(rows, cols, tc.addr(), ids.addr(), slots.addr(), k, q.addr(), sc.addr(), yc.addr()).unwrap();
+        same(k * rows, &format!("{k} picks"));
+    }
+    for big in [false, true] {
+        let t = if big { 256 } else { 128 };
+        let tiles = |b| common::up(g, &(0..n / t).flat_map(|i| [at(b, i + 1), (i * t) as u64 | (t as u64) << 32]).collect::<Vec<_>>());
+        let (tr, tc) = (tiles(&br), tiles(&bc));
+        g.moe_f8(tr.addr(), n / t, big, rows, cols, q.addr(), 2 * cols, sc.addr(), 0, yr.addr(), rows, None).unwrap();
+        g.moe_f8_cols(tc.addr(), n / t, big, rows, cols, q.addr(), 2 * cols, sc.addr(), 0, yc.addr(), rows).unwrap();
+        same(n * rows, &format!("tiles of {t} rows"));
+    }
+}
+
 /// The MXFP8 GEMV of fast mode (`gemv_f8`) against f64, one and two rows, a tall and a flat matrix, blocks at every offset in a
 /// word, among them zeros, both signs and the largest scale steps of a file.
 #[test]

@@ -125,6 +125,8 @@ pub(super) struct DevRoute {
     upq: Buf,
     upqs: Buf,
     ye: Buf,
+    /// Per MoE layer, whether its down experts lie by column (`GgmlType::MXFP4Cols`); an MTP head's lie by row.
+    by_col: Vec<bool>,
     /// Per pick of a step of two rows the row its latent comes from (k times 0, k times 1), for `quant_f8`.
     xrow: Buf,
     /// Where `prefetch` would write (it never does).
@@ -164,7 +166,7 @@ impl DevRoute {
         // The buffers and the kernels take the first layer's shapes for every layer.
         let ur = layers[0].1.rows;
         layers.iter().all(|(_, up, dn)| {
-            up.rows == ur && up.ty == GgmlType::MXFP4 && dn.ty == GgmlType::MXFP4 && up.cols == nl && dn.rows / ne == nl
+            up.rows == ur && up.ty == GgmlType::MXFP4 && matches!(dn.ty, GgmlType::MXFP4 | GgmlType::MXFP4Cols) && up.cols == nl && dn.rows / ne == nl
                 && up.rows / ne == dn.cols && up.rows % ne == 0 && dn.rows % ne == 0
                 && (up.rows / ne) % 64 == 0 && up.rows / ne % 8 == 0 && up.scale == 1.0 && dn.scale == 1.0
         })
@@ -239,7 +241,7 @@ impl DevRoute {
             }
         })).ok()?;
         let mut r = DevRoute { moe, k, ne, nl, ur, tabs, tab_layer, tab_res, mbox, mbox_host: host_ptr, layout,
-            logits, ids, wts, slots, wh, lat, qx, qxs, up, upq, upqs, ye, xrow, sink, miss, miss_host, miss_host_ptr,
+            logits, ids, wts, slots, wh, lat, qx, qxs, up, upq, upqs, ye, by_col: layers.iter().map(|x| x.2.ty == GgmlType::MXFP4Cols).collect(), xrow, sink, miss, miss_host, miss_host_ptr,
             exps, up_groups, down_groups, expert_of, tx: Some(tx), stop, thread: Some(thread), seq: 0, rows: 0, head: layers.iter().position(|x| x.0 == cfg.n_layer), synced_gen: u64::MAX, pending: std::sync::Mutex::new(None), busy_ns, victims: TierVictims::default() };
         // The first tables: every resident expert of every MoE layer at the model's current state.
         for m in 0..r.moe.len() {
@@ -332,6 +334,10 @@ impl DevRoute {
                     1 => be.nemo_experts_1_f8_dev(ur, nl, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k,
                         self.qx.addr(), self.qxs.addr(), self.up.addr(), 0, true, two, lim),
                     2 => be.quant_f8(self.up.addr(), ur, true, 0, ur, k, self.upq.addr(), 2 * ur, self.upqs.addr()),
+                    _ if self.by_col[m] => {
+                        crate::deepseek::mat::BY_COL[1].fetch_add(1, Ordering::Relaxed);
+                        be.nemo_down_cols(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k, self.upq.addr(), self.upqs.addr(), self.ye.addr())
+                    }
                     _ => be.nemo_experts_1_f8_dev(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k,
                         self.upq.addr(), self.upqs.addr(), self.ye.addr(), 1, false, true, lim),
                 }.ok()
@@ -581,6 +587,9 @@ struct WorkerScratch {
     up: Vec<f32>,
     yq: Vec<crate::cpu_moe::Q8K>,
     y: Vec<f32>,
+    /// Per pick, the columns its down rows read (downs by column).
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    act: Vec<crate::cpu_moe::mxfp4_cols::Active>,
     sum_rows: Vec<f32>,
     zero: crate::cpu_moe::Q8K,
     left: [std::sync::atomic::AtomicUsize; MAX_PICKS],
@@ -597,6 +606,8 @@ impl WorkerScratch {
         WorkerScratch {
             route: Vec::new(), words: Vec::new(), latents: Vec::new(), xq_rows: Vec::new(),
             up: Vec::new(), yq: Vec::new(), y: Vec::new(), sum_rows: Vec::new(),
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            act: std::iter::repeat_with(Default::default).take(MAX_PICKS).collect(),
             zero: crate::cpu_moe::quantize_q8k_block(&[0.0; 256]),
             left: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             ready: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
@@ -738,8 +749,10 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
     debug_assert!(np <= MAX_PICKS);
     let ex = &exps[m];
     let dot = crate::cpu_moe::int_dot(ex[ids[0]].0.ty).expect("nemochonk: no CPU dot for the expert type");
-    let ddot = crate::cpu_moe::int_dot(ex[ids[0]].1.ty).expect("nemochonk: no CPU dot for the expert type");
     let (hu0, hd0) = (ex[ids[0]].0, ex[ids[0]].1);
+    // Down experts by column run in tiles of 128 rows that skip the columns the squared ReLU left zero: the same bits.
+    let by_col = hd0.ty == GgmlType::MXFP4Cols;
+    let ddot = crate::cpu_moe::int_dot(if by_col { hu0.ty } else { hd0.ty }).expect("nemochonk: no CPU dot for the expert type");
     let (ur, nl) = (hu0.rows, hd0.rows);
     let (rbu, rbd) = (hu0.len / hu0.rows, hd0.len / hd0.rows);
     let (nlbl, urbl) = (nl.div_ceil(256), ur.div_ceil(256));
@@ -779,7 +792,7 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
         pos_of[p] = pos;
         g_row[pos] = rows[p];
     }
-    let (cu, cd) = (64usize, 32usize);
+    let (cu, cd) = (64usize, if by_col { 128 } else { 32usize });
     let (ga, da) = (ur.div_ceil(cu), nl.div_ceil(cd));
     sc.up.resize(np * ur, 0.0);
     sc.yq.resize(np * urbl, sc.zero.clone());
@@ -791,6 +804,9 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
     }
     sc.done_down.store(0, Release);
     let (upp, yqp, yp, xqp) = (sc.up.as_mut_ptr() as usize, sc.yq.as_mut_ptr() as usize, sc.y.as_mut_ptr() as usize, sc.xq_rows.as_ptr() as usize);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let actp = sc.act.as_mut_ptr() as usize;
+    if by_col { crate::deepseek::mat::BY_COL[2].fetch_add(ue_cnt as u64, Relaxed); }
     let (left, ready, down_next, done_down) = (&sc.left, &sc.ready, &sc.down_next, &sc.done_down);
     let next_up = std::sync::atomic::AtomicUsize::new(0);
     let total_down = ue_cnt * da;
@@ -823,6 +839,12 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
                             let b = &row[(j * 256).min(ur)..(j * 256 + 256).min(ur)];
                             unsafe { *(yqp as *mut crate::cpu_moe::Q8K).add(pp * urbl + j) = crate::cpu_moe::quantize_q8k_block(b) };
                         }
+                        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                        if by_col {
+                            // SAFETY: only this thread has the expert's rows and lists until `ready`.
+                            let yq = unsafe { std::slice::from_raw_parts((yqp as *const crate::cpu_moe::Q8K).add(pp * urbl), urbl) };
+                            unsafe { (*(actp as *mut crate::cpu_moe::mxfp4_cols::Active).add(pp)).of(yq, ur) };
+                        }
                     }
                     ready[u].store(true, Release);
                 }
@@ -841,6 +863,13 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
                         for pp in start[u]..start[u] + cnt[u] {
                             let yq_p = unsafe { std::slice::from_raw_parts((yqp as *const crate::cpu_moe::Q8K).add(pp * urbl), urbl) };
                             let out = unsafe { (yp as *mut f32).add(pp * nl) };
+                            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                            if by_col {
+                                // SAFETY: the lists are written before `ready`; each tile's rows belong to one thread.
+                                let (act, o) = unsafe { (&*(actp as *const crate::cpu_moe::mxfp4_cols::Active).add(pp), std::slice::from_raw_parts_mut(out.add(r0), r1 - r0)) };
+                                crate::cpu_moe::mxfp4_cols::rows128(&data[r0 * rbd..r1 * rbd], yq_p, act, o);
+                                continue;
+                            }
                             for r in r0..r1 {
                                 let v = ddot(&data[r * rbd..(r + 1) * rbd], yq_p) * hd.scale;
                                 unsafe { *out.add(r) = v };
