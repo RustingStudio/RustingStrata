@@ -151,6 +151,7 @@ pub struct Gpu {
     copy_ev: std::sync::Mutex<Option<CudaEvent>>,
     /// Launches so far in the current `batch` (usize::MAX outside one).
     nb: AtomicUsize,
+    adapters: crate::backend::AdapterSteps,
     fns: HashMap<String, CudaFunction>,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
@@ -1273,7 +1274,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), adapters: Default::default(), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -2007,6 +2008,7 @@ impl Backend for Gpu {
             copy_ev: Default::default(),
             stream: self.stream.clone(),
             nb: AtomicUsize::new(usize::MAX),
+            adapters: Default::default(),
             fns: self.fns.clone(),
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
@@ -2235,12 +2237,14 @@ impl Backend for Gpu {
     // Every op batched on CUDA is one launch, so alternating launches never splits an op over the two streams. Copies
     // do not count: they all go to the side stream.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        self.side.join(&self.stream)?;
-        self.nb.store(0, Relaxed);
-        let r = f();
-        self.nb.store(usize::MAX, Relaxed);
-        self.stream.join(&self.side)?;
-        r
+        self.adapters.held(self, &mut || {
+            self.side.join(&self.stream)?;
+            self.nb.store(0, Relaxed);
+            let r = f();
+            self.nb.store(usize::MAX, Relaxed);
+            self.stream.join(&self.side)?;
+            r
+        })
     }
 
     fn beside_overlaps(&self) -> bool { true }
@@ -2463,7 +2467,9 @@ impl Backend for Gpu {
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale, None)
+        if act & 3 == 1 && w.adapter.is_some() { return self.adapters.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
+        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale, None)?;
+        self.adapters.after(self, w, x, x_stride, y, y_stride, n)
     }
 
     fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) }
@@ -2488,7 +2494,7 @@ impl Backend for Gpu {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (c, rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
-        Ok(())
+        self.adapters.after(self, w, x, w.cols, y, w.rows, 1)
     }
 
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
@@ -2496,12 +2502,13 @@ impl Backend for Gpu {
     }
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
+        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)?;
+        self.adapters.after(self, w, x, x_stride, y, y_stride, nt)
     }
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
-        if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        if a.adapter.is_some() || b.adapter.is_some() || nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
@@ -2517,7 +2524,9 @@ impl Backend for Gpu {
         }
         // The launch is sized for the larger matrix.
         let ((a, ya), (b, yb)) = if a.rows >= b.rows { ((a, ya), (b, yb)) } else { ((b, yb), (a, ya)) };
-        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2)
+        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2)?;
+        self.adapters.after(self, a, x, x_stride, ya, a.rows, nt)?;
+        self.adapters.after(self, b, x, x_stride, yb, b.rows, nt)
     }
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
@@ -2556,7 +2565,7 @@ impl Backend for Gpu {
 
     /// `y[t * n_rows + i] = W[ids[i]] x[t]`: gemvn's launch over the rows named by `ids` (i32), four inputs a launch.
     fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
-        if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
+        if Self::float_ty(w.ty) || w.adapter.is_some() { bail!("gemv_rows: float weights or an adapter unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
@@ -3570,6 +3579,17 @@ impl Backend for Gpu {
     fn moe_indirect_supported(&self) -> bool { true }
     fn moe_mailbox_optional(&self) -> bool { true }
     fn moe_stream_partial_cache_supported(&self) -> bool { true }
+
+    fn adapter_steps(&self) -> Option<&crate::backend::AdapterSteps> { Some(&self.adapters) }
+    fn adapter_add(&self, b: &GpuTensor, _rank: usize, z: u64, live: u64, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
+        // `lora_b` writes its rows of y without a gap: one launch, or one a row.
+        let (launches, rows) = if nt == 1 || ys == b.rows { (1, nt) } else { (nt, 1) };
+        for t in 0..launches {
+            launch!(self, "lora_b", cfg((rows as u32, b.rows.div_ceil(256) as u32), 256, 0), b.ptr, b.cols as i32, b.rows as i32, 1i32, 0u64, live, 0u64, b.scale,
+                z + 4 * (t * b.cols) as u64, 1i32, y + 4 * (t * ys) as u64);
+        }
+        Ok(())
+    }
 
     fn has_lora_rows(&self) -> bool { true }
     fn lora_rows(&self, a: u64, b: u64, rank: usize, n: usize, ne: usize, nexp: usize, x: u64, xq: u64, rows: usize,

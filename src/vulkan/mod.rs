@@ -147,6 +147,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("add_scale", spv!("add_scale.spv")),
     ("swiglu_clamp", spv!("swiglu_clamp.spv")),
     ("relu_sqr", spv!("relu_sqr.spv")),
+    ("lora_add", spv!("lora_add.spv")),
     ("nemo_gdp", spv!("nemo_gdp.spv")),
     ("nemo_conv_chunk", spv!("nemo_conv_chunk.spv")),
     ("nemo_gdp_scan", spv!("nemo_gdp_scan.spv")),
@@ -261,8 +262,8 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>);
+/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the steps of the products with adapters.
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, crate::backend::AdapterSteps);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -1131,6 +1132,7 @@ impl Vk {
             Buf::new(0, 0, ()),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
@@ -2195,6 +2197,7 @@ impl Backend for Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         Ok(Box::new(v))
@@ -2451,31 +2454,33 @@ impl Backend for Vk {
 
     /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        struct BatchGuard<'a> { inner: &'a Inner, prev: bool, active: bool }
-        impl Drop for BatchGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    let mut st = self.inner.st();
-                    st.batch = self.prev;
-                    if !self.prev { st.batch_xq_used = false; }
+        self.6.held(self, &mut || {
+            struct BatchGuard<'a> { inner: &'a Inner, prev: bool, active: bool }
+            impl Drop for BatchGuard<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let mut st = self.inner.st();
+                        st.batch = self.prev;
+                        if !self.prev { st.batch_xq_used = false; }
+                    }
                 }
             }
-        }
-        let prev = {
+            let prev = {
+                let mut st = self.0.st();
+                let prev = std::mem::replace(&mut st.batch, true);
+                if !prev { st.batch_xq_used = false; }
+                prev
+            };
+            let mut guard = BatchGuard { inner: &self.0, prev, active: true };
+            let r = f();
             let mut st = self.0.st();
-            let prev = std::mem::replace(&mut st.batch, true);
-            if !prev { st.batch_xq_used = false; }
-            prev
-        };
-        let mut guard = BatchGuard { inner: &self.0, prev, active: true };
-        let r = f();
-        let mut st = self.0.st();
-        st.batch = prev;
-        st.batch_xq_used = false;
-        guard.active = false;
-        let cb = self.0.cb(&mut st)?;
-        self.0.barrier(cb, false);
-        r
+            st.batch = prev;
+            st.batch_xq_used = false;
+            guard.active = false;
+            let cb = self.0.cb(&mut st)?;
+            self.0.barrier(cb, false);
+            r
+        })
     }
     fn beside_overlaps(&self) -> bool { self.0.tq.is_some() }
     fn stalled(&self) -> bool {
@@ -2696,6 +2701,11 @@ impl Backend for Vk {
         Ok(())
     }
 
+    fn adapter_steps(&self) -> Option<&crate::backend::AdapterSteps> { Some(&self.6) }
+    fn adapter_add(&self, b: &GpuTensor, rank: usize, z: u64, _live: u64, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("lora_add", &[], [b.rows.div_ceil(256), nt, 1], &[&b.ptr, &z, &y, &(rank.div_ceil(4) as u32), &((b.cols / 4) as u32), &(ys as u32), &(b.rows as u32), &b.scale])
+    }
+
     fn moe_mailbox_optional(&self) -> bool { true }
     fn moe_explicit_handoff(&self) -> bool { self.0.explicit_handoff }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
@@ -2719,8 +2729,11 @@ impl Backend for Vk {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        if act == 0 && self.gemm_h(w, n, x, x_stride, y, y_stride)? { return Ok(()); }
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+        if act & 3 == 1 && w.adapter.is_some() { return self.6.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
+        if act != 0 || !self.gemm_h(w, n, x, x_stride, y, y_stride)? {
+            self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)?;
+        }
+        self.6.after(self, w, x, x_stride, y, y_stride, n)
     }
     fn int8_gemm(&self, ty: GgmlType) -> bool { Vk::mmq(self, ty) }
 
@@ -2748,7 +2761,8 @@ impl Backend for Vk {
             // workgroup, to spread over more of the GPU.
             let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
             let spec = [&spec[..], &[32 * wpb as u32, r as u32]].concat();
-            return self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+            self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale])?;
+            return self.6.after(self, w, x, x_stride, y, y_stride, nt);
         }
         if w.ty.float_x() {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
@@ -2756,7 +2770,8 @@ impl Backend for Vk {
             spec.push(32 * wpb as u32);
             // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
             if x % 16 == 0 && x_stride % 4 == 0 { spec.push(1); }
-            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+            self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale])?;
+            return self.6.after(self, w, x, x_stride, y, y_stride, nt);
         }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
@@ -2765,7 +2780,8 @@ impl Backend for Vk {
         };
         let split = self.gemv_split(w.rows, w.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
+        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])?;
+        self.6.after(self, w, x, x_stride, y, y_stride, nt)
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
@@ -2782,10 +2798,13 @@ impl Backend for Vk {
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
-            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &0.0f32])
+            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &0.0f32])?;
+        self.6.after(self, a, x, x_stride, ya, a.rows, nt)?;
+        self.6.after(self, b, x, x_stride, yb, b.rows, nt)
     }
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
-        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || sc == 0.0 || !(1..=crate::cpu_worker::TMAX).contains(&nt) {
+        // The step of an adapter comes before the activation, so it needs the callers' two launches.
+        if a.adapter.is_some() || b.adapter.is_some() || a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || sc == 0.0 || !(1..=crate::cpu_worker::TMAX).contains(&nt) {
             return Ok(false);
         }
         let Ok(nc) = gemv_cols(self.0.llama, a.ty, a.cols) else { return Ok(false); };
@@ -2806,7 +2825,7 @@ impl Backend for Vk {
         self.gemv_rows_n(w, x, w.cols, 0, ids, n_rows, y, 1)
     }
     fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
-        ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
+        ensure!(!w.ty.float_x() && w.adapter.is_none(), "gemv_rows: float weights or an adapter unsupported");
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         let xq = if xq != 0 { xq } else {
@@ -3862,7 +3881,7 @@ impl Backend for Vk {
         self.run("hc_mix_q", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &xq, &(n as u32), &(hc as u32)])
     }
     fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
-        if self.0.llama != 0 || up.ty != GgmlType::Q8_0 || up.rows != hc * n
+        if up.adapter.is_some() || self.0.llama != 0 || up.ty != GgmlType::Q8_0 || up.rows != hc * n
             || up.cols == 0 || up.cols > 1024 || up.cols % 256 != 0
             || n % 32 != 0 || hc == 0 || hc > 16 || nt == 0
         {
