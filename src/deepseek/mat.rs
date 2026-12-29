@@ -85,7 +85,7 @@ pub(crate) mod dev {
     pub(crate) struct Part {
         // Logical slot in Dev::parts. May differ from the physical --device index.
         index: usize,
-        pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
+        pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, pub(crate) y: Buf, stage: Buf, bytes: usize,
         pub(crate) budget: usize, room: usize, device: usize, hits: u64, fills: u64,
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
         /// a decode token).
