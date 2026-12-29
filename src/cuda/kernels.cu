@@ -3338,7 +3338,6 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
     }
 }
 
-#if !STRATA_HIP
 // Nano's four index heads share each 128-wide key. One warp scores a
 // query/key pair. Only the causal prefix is consumed by nemo_select.
 extern "C" __global__ void nemo_scores(const float* q, const float* w, const float* k,
@@ -3415,9 +3414,8 @@ extern "C" __global__ void nemo_select(const unsigned* scores, unsigned* ids, in
         }
     }
 }
-#endif
 
-// HIP runs this for decode's sparse attention over its f32 caches; there, scoring and picking go through idx_score/idx_select.
+// HIP runs these for NemoChonk's selection attention over its f32 caches.
 extern "C" __global__ void nemo_attend(const float* q, const float* k, const float* v,
     const unsigned* ids, float* out, int p0, int nh, float scale) {
     int t = blockIdx.y, at = (t*nh + blockIdx.x)*256, i = threadIdx.x;

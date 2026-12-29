@@ -1283,7 +1283,7 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
-              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_attend", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
+              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_scores", "nemo_select", "nemo_attend", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
 }
 
@@ -2335,11 +2335,17 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    /// NemoChonk's key selection: `idx_score` (without `scale`, a positive factor that keeps the order), then
-    /// `idx_select` of kernels.cu, one block of 1024 threads a query, which turns the scores in `scratch` into sortable
-    /// keys as CUDA's `nemo_scores` writes them.
+    /// NemoChonk's key selection. Decode's single query would waste 63 of the `idx_score` tile's 64 query rows (`idx_score_dec`
+    /// needs `nh % 8 == 0`, and Nano has four index heads), so it scores with `nemo_scores`, one warp per query/key pair, and
+    /// picks with `nemo_select`, as CUDA and Vulkan do. A prompt's batched queries fill the tile: `idx_score` (without `scale`, a
+    /// positive factor that keeps the order) into `idx_select`, one block of 1024 threads a query.
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!((1..=65535).contains(&nt) && nt <= nk && nk <= i32::MAX as usize && nt * nk < 1 << 32 && scale > 0.0, "nemo_select: {nt} queries over {nk} keys, scale {scale}");
+        if nt == 1 {
+            launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+            launch!(self, "nemo_select", cfg((nt as u32, 1), 256, 0), scratch, ids, nt as i32, nk as i32);
+            return Ok(());
+        }
         self.idx_score(q, w, k, scratch, nt, nk, 4, 128)?;
         launch!(self, "idx_select", cfg((nt as u32, 1), 1024, 0), scratch, ids, (nk - nt) as u32, nk as u32, 2048u32);
         Ok(())
