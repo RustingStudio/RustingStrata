@@ -2016,12 +2016,12 @@ impl Vk {
             st.batch_q8_1.record(st.batch, st.rec.is_some(), st.shared, out, key);
             Ok(())
         } else {
-            self.0.st().batch_q8_1.clear();
             self.quant_xq(x, xs, cols, nt, out)
         }
     }
 
     fn invalidate_batch_q8_1_overlap(&self, dst_addr: u64, dst_bytes: u64) {
+        if !self.6 { return; }
         self.0.st().batch_q8_1.invalidate_if_overlaps(dst_addr, dst_bytes);
     }
 
@@ -7890,15 +7890,24 @@ fn mellum_vulkan_batch_q8_1_reuse_and_invalidation() -> anyhow::Result<()> {
     })?;
     assert_eq!(q8_count() - c0, 2, "different cols must miss");
 
+    let xq_generic = gpu.zeros::<u8>(COLS * 9 / 8)?;
+    gpu.quant_xq(x_buf.addr(), COLS, COLS, 1, xq_generic.addr())?;
+    gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_ref.addr(), ROWS, 1)?;
+    gpu.gemvq(&w_q4_0, x_buf.addr(), COLS, xq_generic.addr(), yk_ref.addr(), ROWS, 1)?;
+    gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
     let c0 = q8_count();
     gpu.batch(&mut || {
         gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
-        gpu.gemvq(&w_q4_0, x_buf.addr(), COLS, 0, yk_got.addr(), ROWS, 1)?;
+        gpu.quant_xq(x_buf.addr(), COLS, COLS, 1, xq_generic.addr())?;
+        gpu.gemvq(&w_q4_0, x_buf.addr(), COLS, xq_generic.addr(), yk_got.addr(), ROWS, 1)?;
         gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
     })?;
     assert_eq!(q8_count() - c0, 2, "generic quant_xq format write must invalidate Q8_1 scratch");
+    assert_eq!(bits(&gpu.get::<f32>(&yq_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yq_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yk_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yk_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
 
-    // 4. Batch error cleans up batch flag and reuse state.
+    // 4. Batch error and nested batch clean up/restore batch flag and reuse state.
     let c0 = q8_count();
     let err = gpu.batch(&mut || {
         gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
@@ -7909,6 +7918,18 @@ fn mellum_vulkan_batch_q8_1_reuse_and_invalidation() -> anyhow::Result<()> {
     assert_eq!(q8_count() - c0, 1);
     gpu.batch(&mut || gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1))?;
     assert_eq!(q8_count() - c0, 2, "subsequent batch must not reuse state from failed batch");
+
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.batch(&mut || {
+            gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+        })?;
+        assert!(vk.0.st().batch && vk.0.st().batch_q8_1 == BatchQ8_1State::default());
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert!(!vk.0.st().batch && vk.0.st().batch_q8_1 == BatchQ8_1State::default());
+    assert_eq!(q8_count() - c0, 3, "nested batch entry and exit must clear reuse state");
 
     // 5. Source overwrite (non-GEMV op and in-place GEMV output) and scratch overwrite invalidate reuse.
     gpu.put(&x_data[..COLS], &x_mut, 0)?;
@@ -7941,7 +7962,7 @@ fn mellum_vulkan_batch_q8_1_reuse_and_invalidation() -> anyhow::Result<()> {
     gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
     let c0 = q8_count();
     gpu.batch(&mut || {
-        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        vk.quant_projection(GgmlType::Q2K, x_buf.addr(), COLS, COLS, 1)?;
         gpu.gemvq(&w_f32, x_buf.addr(), COLS, 0, vk.1.addr(), ROWS, 1)?;
         gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
     })?;
