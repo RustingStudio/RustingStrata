@@ -948,6 +948,7 @@ pub(crate) mod dev {
     }
     /// Whether device address `a` lies in the expert arena.
     fn in_tier(a: u64) -> bool { tier().is_some_and(|t| t.lock().unwrap_or_else(|e| e.into_inner()).holds(a)) }
+    mod adapters;
     mod attn;
     mod gdn;
     mod rows;
@@ -2092,7 +2093,7 @@ pub(crate) mod dev {
             p.be.put(x, &p.x, 0).unwrap();
             if let Some((d, ty, rows, cols, scale)) = staged {
                 p.be.htod(d, &p.stage, 0).unwrap();
-                let w = GpuTensor::new(ty, rows, cols, Buf::new(p.stage.addr(), d.len(), ())).with_scale(scale);
+                let w = GpuTensor::new(ty, rows, cols, Buf::new(p.stage.addr(), d.len(), ())).with_scale(scale).with_adapter(super::lora::on_gpu(d, 0));
                 p.be.gemv(&w, p.x.addr(), p.y.addr()).unwrap();
             } else {
                 p.be.gemv(self.tensor(i), p.x.addr(), p.y.addr()).unwrap();
@@ -2163,7 +2164,11 @@ pub(crate) mod dev {
         }
         fn tensors_on(p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<GpuTensor>)> {
             let (b, ptrs) = Self::weights_on(p, sides)?;
-            Some((b, Self::as_tensors(&p.ts, sides, ptrs)))
+            Some((b, Self::with_adapters(p, sides, ptrs)))
+        }
+        /// `as_tensors` on `p`, with the adapters of the matrices, the staged ones' too.
+        fn with_adapters(p: &Part, sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
+            Self::as_tensors(&p.ts, sides, ptrs).into_iter().zip(sides.iter().flat_map(|s| s.iter())).map(|(t, m)| t.with_adapter(super::lora::on_gpu(m.data, p.index))).collect()
         }
         fn as_tensors(resident: &[GpuTensor], sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
             // stage_weights_on validated the part and index. The device copy can have a
@@ -2207,9 +2212,8 @@ pub(crate) mod dev {
             sizes.extend(ms.iter().map(|m| 4 * m.rows * n));
             let (buf, off) = sections(p, &sizes)?;
             p.be.put(&xs.concat(), &buf, 0).ok()?;
-            for (m, &at) in ms.iter().zip(&off[1..]) {
-                p.be.gemm_dense(self.tensor(m.gpu?), n, buf.addr(), cols, buf.addr() + at as u64, m.rows, 0).ok()?;
-            }
+            let ts: Vec<&GpuTensor> = ms.iter().map(|m| Some(self.tensor(m.gpu?))).collect::<Option<_>>()?;
+            p.be.adapters_after(&mut || ts.iter().zip(&off[1..]).try_for_each(|(w, &at)| p.be.gemm_dense(w, n, buf.addr(), cols, buf.addr() + at as u64, w.rows, 0))).ok()?;
             trip();
             ms.iter().zip(&off[1..]).map(|(m, &at)| p.be.get(&buf, at / 4, n * m.rows).ok()).collect()
         }
@@ -2327,7 +2331,7 @@ pub(crate) mod dev {
                 let mut slots = p.slots.lock().unwrap();
                 if slots.len() < bytes { *slots = p.be.alloc(bytes).ok()?; }
                 let ptrs = Self::stage_weights_on(p, &sides, &slots, 0)?;
-                (slots.clone(), Self::as_tensors(&p.ts, &sides, ptrs))
+                (slots.clone(), Self::with_adapters(p, &sides, ptrs))
             } else {
                 Self::tensors_on(p, &sides)?
             };
@@ -2352,7 +2356,7 @@ pub(crate) mod dev {
         }
         /// `Backend::moe_gemv` over matrices of one shape wherever they sit: y + j * rows = W_j x[j / xg] (rows `xs`
         /// apart) for each W_j of `ws`, in one launch in place of one a matrix. The ids go to the last `IDS` words of
-        /// `p.y`. None (the caller runs its loop) off CUDA, on mixed shapes, scaled weights or offsets past i32.
+        /// `p.y`. None (the caller runs its loop) off CUDA, on mixed shapes, scaled weights, adapters or offsets past i32.
         /// ponytail: CUDA only; the Vulkan moe_gemv's id * stride may not be 64-bit, check before enabling it there.
         fn gemv_many(&self, p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
             Self::gemv_many_on(p, ws, x, xs, xg, y)
@@ -2378,7 +2382,7 @@ pub(crate) mod dev {
         }
         pub(crate) fn gemv_many_on(p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
             let w0 = ws.first()?;
-            if p.be.name() != "cuda" || ws.len() > IDS || ws.iter().any(|w| w.ty != w0.ty || w.rows != w0.rows || w.cols != w0.cols || w.scale != 1.0) { return None; }
+            if p.be.name() != "cuda" || ws.len() > IDS || ws.iter().any(|w| w.ty != w0.ty || w.rows != w0.rows || w.cols != w0.cols || w.scale != 1.0 || w.adapter.is_some()) { return None; }
             let (base, g, ids) = expert_offsets(&ws.iter().map(|w| w.ptr).collect::<Vec<_>>())?;
             let at = p.y.len() / 4 - IDS;
             p.be.put(&ids, &p.y, at).ok()?;
@@ -2410,7 +2414,7 @@ pub(crate) mod dev {
             let w = if i == STAGED {
                 let b = p.be.alloc(m.data.len()).ok()?;
                 p.be.htod(m.data, &b, 0).ok()?;
-                owned.push(GpuTensor::new(m.ty, m.rows, m.cols, b).with_scale(m.scale));
+                owned.push(GpuTensor::new(m.ty, m.rows, m.cols, b).with_scale(m.scale).with_adapter(super::lora::on_gpu(m.data, d)));
                 &owned[0]
             } else { self.tensor(i) };
             // Reuse the scratch pair when the chunk fits; otherwise allocate a GEMM-sized pair for this call.
@@ -3244,7 +3248,8 @@ pub(crate) mod dev {
                 f()
             }).ok();
             if beside.is_some() { step(0, &|| Ok(()))?; }
-            if scan || beside.is_some() { step(1, &six)?; } else { six().ok()?; }
+            // A `batch` holds the adapters' steps back until its end by itself.
+            if scan || beside.is_some() { step(1, &six)?; } else { p.be.adapters_after(&mut || six()).ok()?; }
             if scan && p.be.nemo_gdp_token_ok(dk, dv, r) {
                 let snaps = if snap { let (c, s) = g.snap.as_ref()?; (c.addr(), s.addr()) } else { (0, 0) };
                 let at = g.from.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -3313,9 +3318,9 @@ pub(crate) mod dev {
             p.be.put(x, sc.as_ref()?, 0).ok()?;
             // (matrix, output address, output row stride)
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
-            for (i, (y, st)) in outs.iter().enumerate() {
-                if nt <= 4 { p.be.gemvn(&ts[i], xa, n_in, *y, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, xa, n_in, *y, *st, 0).ok()?; }
-            }
+            p.be.adapters_after(&mut || outs.iter().zip(&ts).try_for_each(|((y, st), w)| {
+                if nt <= 4 { p.be.gemvn(w, xa, n_in, *y, *st, nt) } else { p.be.gemm_dense(w, nt, xa, n_in, *y, *st, 0) }
+            })).ok()?;
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).expect("nemochonk: advance convolution state");
             p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).expect("nemochonk: recurrent scan");
@@ -3396,15 +3401,11 @@ pub(crate) mod dev {
             for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
             let [qkv, mixed, al, be, gt, rd, rec] = at;
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
-            for (i, (yo, st)) in outs.iter().enumerate() {
-                if nt <= 4 {
-                    p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt).ok()?;
-                } else {
-                    // All six projections read the same normalized input.
-                    let flags = if i == 0 { 0 } else { crate::backend::SAME_X };
-                    p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, flags).ok()?;
-                }
-            }
+            p.be.adapters_after(&mut || outs.iter().zip(&ts).enumerate().try_for_each(|(i, ((yo, st), w))| {
+                // All six projections read the same normalized input.
+                let flags = if i == 0 { 0 } else { crate::backend::SAME_X };
+                if nt <= 4 { p.be.gemvn(w, x, n_in, *yo, *st, nt) } else { p.be.gemm_dense(w, nt, x, n_in, *yo, *st, flags) }
+            })).ok()?;
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
             // conv_state was the last reader of qkv. Reuse it for the blocked scan.
@@ -3542,7 +3543,7 @@ pub(crate) mod dev {
                     STAGED => {
                         let b = p.be.alloc(m.data.len()).ok()?;
                         p.be.htod(m.data, &b, 0).ok()?;
-                        owned.push(GpuTensor::new(m.ty, m.rows, m.cols, b).with_scale(m.scale));
+                        owned.push(GpuTensor::new(m.ty, m.rows, m.cols, b).with_scale(m.scale).with_adapter(super::lora::on_gpu(m.data, d)));
                         owned.last().unwrap()
                     }
                     t => self.tensor(t),
@@ -3563,6 +3564,8 @@ pub(crate) mod dev {
         }
     }
 }
+pub mod lora;
+
 /// Matvecs of several matrices on one activation (xs = 0) or on consecutive slices x[i*xs..] (xs > 0); outputs concatenated.
 /// One GPU round trip when the matrices share a GPU (staged experts included). Otherwise each runs on its own, as
 /// `Mat::matvec`.
@@ -3578,7 +3581,7 @@ pub fn matvec_many(ms: &[Mat], x: &[f32], xs: usize) -> Vec<f32> {
         let mut other: Vec<(usize, Mat)> = Vec::new();
         let (mut off, mut int_total) = (0, 0);
         for &m in ms {
-            if m.gpu.is_none() && m.cols == x.len() && (m.cpu || m.rows >= 512) && m.cols % m.ty.block_elems() == 0
+            if m.gpu.is_none() && !lora::on(&m) && m.cols == x.len() && (m.cpu || m.rows >= 512) && m.cols % m.ty.block_elems() == 0
                 && let Some(dot) = crate::cpu_moe::int_dot(m.ty)
             {
                 let rb = m.ty.row_bytes(m.cols as u64);
@@ -3626,7 +3629,7 @@ pub fn matvec_many_cpu_shared<'a>(ms: &[Mat<'a>], x: &[f32]) -> Option<Vec<f32>>
     let mut starts = Vec::with_capacity(ms.len());
     let mut off = 0;
     for m in ms {
-        if m.gpu.is_some() || m.cols != cols || (!m.cpu && m.rows < 512) || cols % m.ty.block_elems() != 0 {
+        if m.gpu.is_some() || lora::on(m) || m.cols != cols || (!m.cpu && m.rows < 512) || cols % m.ty.block_elems() != 0 {
             return None;
         }
         let dot = crate::cpu_moe::int_dot(m.ty)?;
@@ -3656,7 +3659,7 @@ pub fn matvec_many_cpu<'a>(ms: &[Mat<'a>], xs: &[&[f32]]) -> Option<Vec<f32>> {
     let mut starts = Vec::with_capacity(ms.len());
     let mut off = 0;
     for (m, x) in ms.iter().zip(xs) {
-        if m.gpu.is_some() || m.cols != x.len() || (!m.cpu && m.rows < 512) || m.cols % m.ty.block_elems() != 0 {
+        if m.gpu.is_some() || lora::on(m) || m.cols != x.len() || (!m.cpu && m.rows < 512) || m.cols % m.ty.block_elems() != 0 {
             return None;
         }
         let dot = crate::cpu_moe::int_dot(m.ty)?;
@@ -3740,7 +3743,7 @@ pub(super) fn matvec_rows_queued(sets: &[&[&[f32]]], jobs: &[(Mat, usize)]) -> V
 fn matvec_rows_refused(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     if m.ty == GgmlType::MXFP4 && m.gpu.is_none() && m.int_dot().is_some()
-        && let Some(y) = crate::cpu_moe::mxfp4::rows(m.data, m.rows, m.cols, m.scale, xs) { return y; }
+        && let Some(mut y) = crate::cpu_moe::mxfp4::rows(m.data, m.rows, m.cols, m.scale, xs) { lora::add(m, xs.iter().copied(), &mut y); return y; }
     let (n, mut y) = (xs.len(), vec![0f32; xs.len() * m.rows]);
     // On the CPU each weight row is read once for all the activations: the dots of `matvec`, in another order.
     if let Some(dot) = m.int_dot().filter(|_| n > 1 && (m.gpu.is_none() || dev::get().is_none()) && xs.iter().all(|x| x.len() == m.cols)) {
@@ -3786,6 +3789,7 @@ fn matvec_rows_refused(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
         y.par_chunks_mut(m.rows).enumerate().for_each(|(t, y)| {
             for (r, v) in y.iter_mut().enumerate() { *v = by_row[r * n + t]; }
         });
+        lora::add(m, xs.iter().copied(), &mut y);
         return y;
     }
     for (i, x) in xs.iter().enumerate() {
@@ -4185,6 +4189,12 @@ impl<'a> Mat<'a> {
         if let (Some(i), Some(d)) = (self.gpu, dev::get()) {
             return d.lock().unwrap().gemv(i, x, y, (i == dev::STAGED).then_some((self.data, self.ty, self.rows, self.cols, self.scale)));
         }
+        self.matvec_host(x, y);
+        lora::add(self, [x], y);
+    }
+
+    /// `matvec` on the CPU, without an adapter.
+    fn matvec_host(&self, x: &[f32], y: &mut [f32]) {
         let rb = self.ty.row_bytes(self.cols as u64);
         let sc = self.scale;
         if let Some(dot) = self.int_dot() {
