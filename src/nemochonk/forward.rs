@@ -81,9 +81,39 @@ pub struct Checkpoint {
     head: Option<mtp::HeadAt>,
 }
 
+/// Token ids from here on are rows of images, which no vocabulary has.
+pub const IMAGE: u32 = 1 << 31;
+
+/// The pseudo token ids of the `n` rows of the image whose source hashes to `hash`. They follow from the image alone, so
+/// whatever compares token ids (the prefix kept across requests, checkpoints) tells images apart.
+pub fn image_ids(hash: u64, n: usize) -> std::ops::Range<u32> {
+    // Below the top by more rows than an image has.
+    let first = IMAGE | ((hash ^ hash >> 32) as u32 % (IMAGE - (1 << 20)));
+    first..first + n as u32
+}
+
+/// What goes into the model for a token: a row of the embedding table, or for a pseudo token of an image a row of the encoder's output.
+struct Embd<'a> {
+    table: Mat<'a>,
+    /// The encoded images of the conversation, by the first of their pseudo token ids (`image_ids`).
+    images: std::collections::BTreeMap<u32, std::sync::Arc<Vec<Vec<f32>>>>,
+}
+
+impl Embd<'_> {
+    fn row_into(&self, t: usize, out: &mut [f32]) {
+        if t < IMAGE as usize { return self.table.row_into(t, out); }
+        let (first, rows) = self.images.range(..=t as u32).next_back().expect("nemochonk: an image row without its image");
+        out.copy_from_slice(&rows[t - *first as usize]);
+    }
+}
+
 pub struct NemoModel<'a> {
     pub cfg: NemoConfig,
-    tok_embd: Mat<'a>,
+    tok_embd: Embd<'a>,
+    /// What `give_up` freed: the bytes, and of a cache without portions the expert matrices, the last used first
+    /// (`Dev::unrelease`).
+    #[allow(clippy::type_complexity)]
+    away: Option<(usize, Vec<(u64, (usize, usize, crate::quant::GgmlType, usize, usize, f32))>)>,
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
     head_read: Vec<f32>,
@@ -650,7 +680,8 @@ impl<'a> NemoModel<'a> {
                 packs.boxes.len(), packs.bf16 as f64 / 1e9, packs.fp8 as f64 / 1e9, t0.elapsed().as_secs_f64());
         }
         let mut m = NemoModel {
-            tok_embd: Mat::load_host(g, "token_embd.weight")?,
+            tok_embd: Embd { table: Mat::load_host(g, "token_embd.weight")?, images: Default::default() },
+            away: None,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w,
             head_read: vec_f32(g, "hc_head_read.weight")?,
@@ -1147,6 +1178,11 @@ impl<'a> NemoModel<'a> {
         let rel = |a: &[f32], b: &[f32]| { let (n, d) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2))); (n / d.max(1e-30)).sqrt() };
         eprintln!("CHECK gdp chunk of {} layer {il}: out {:.2e} state {:.2e} conv {:.2e}", curs.len(), rel(&got.concat(), &want.concat()), rel(&s1, &rec.state), rel(&c1, &rec.conv));
         got
+    }
+
+    /// The images the prompts from here on hold (`image_ids` gives their tokens), in place of the ones before.
+    pub fn set_images(&mut self, images: impl IntoIterator<Item = (u64, std::sync::Arc<Vec<Vec<f32>>>)>) {
+        self.tok_embd.images = images.into_iter().map(|(hash, rows)| (image_ids(hash, 1).start, rows)).collect();
     }
 
     /// An error when the card has no room for the token's rows (`ensure_positions`); the model is as before it.
@@ -2954,6 +2990,64 @@ impl<'a> NemoModel<'a> {
         crate::detail!("nemochonk: the expert cache takes back its slots after the prompt: {:.2} GiB copied in, {:.0} ms", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f64() * 1e3);
         drop(d);
         if std::mem::take(&mut self.reseed_due) { self.reseed_experts(); }
+    }
+
+    /// Leave `bytes` of the card to something beside the model for a while (the image encoder): the least recently used
+    /// experts go until the room is there. `take_back` ends that; no prompt or token may run before.
+    pub fn make_way(&mut self, bytes: usize) {
+        self.lend_end();
+        let Some(room) = crate::deepseek::mat::dev::opened().map(|d| d.lock().unwrap().room_left()) else { return };
+        if room < bytes { self.give_up(bytes - room); }
+    }
+
+    /// The matrices of the routed experts with a slot on the card: last use, and what `Dev::restore` takes.
+    fn matrices_on_card(&self, d: &crate::deepseek::mat::dev::Dev) -> Vec<(u64, (usize, usize, crate::quant::GgmlType, usize, usize, f32))> {
+        let ne = self.cfg.n_expert;
+        self.layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some([up_exps, down_exps]), _ => None }).flatten()
+            .flat_map(|m| (0..ne).map(move |e| m.expert_host(e, ne)))
+            .filter_map(|m| Some((d.slot_of(m.data)?.0, (m.data.as_ptr() as usize, m.data.len(), m.ty, m.rows, m.cols, m.scale)))).collect()
+    }
+
+    /// Which expert matrices are on the card, by address, for tests.
+    #[doc(hidden)]
+    pub fn experts_on_card(&self) -> std::collections::BTreeSet<usize> {
+        crate::deepseek::mat::dev::opened().map_or_else(Default::default, |d| self.matrices_on_card(&d.lock().unwrap()).iter().map(|x| x.1.0).collect())
+    }
+
+    /// Free at least `bytes` of the expert cache on the card, as a prompt borrows it (`Lend`), until `take_back`.
+    #[doc(hidden)]
+    pub fn give_up(&mut self, bytes: usize) {
+        let Some(dv) = crate::deepseek::mat::dev::opened() else { return };
+        let mut d = dv.lock().unwrap();
+        if d.parts.len() != 1 { return; }
+        let mut old = self.matrices_on_card(&d);
+        // SAFETY: matrices of this model, whose file stays mapped while it lives.
+        let data = |x: &(usize, usize, crate::quant::GgmlType, usize, usize, f32)| unsafe { std::slice::from_raw_parts(x.0 as *const u8, x.1) };
+        old.sort_unstable_by_key(|x| x.0);
+        let edge = d.tier_portion();
+        self.away = Some(if edge > 0 {
+            // The arena's end goes back to the driver in whole portions.
+            let want = (bytes + edge).saturating_sub(d.tier_free());
+            let mut sum = 0;
+            let lend: Vec<&[u8]> = old.iter().map(|x| data(&x.1)).take_while(|m| { let more = sum < want; sum += m.len(); more }).collect();
+            d.lend(&lend);
+            d.lent_free();
+            d.compact();
+            (d.tier_give_back(usize::MAX), vec![])
+        } else {
+            // A buffer a matrix, or a few chunks of them: they are freed, and the budget with them until `take_back`.
+            let freed = d.release(0, bytes);
+            (freed, old.iter().rev().filter(|x| !d.resident(data(&x.1))).copied().collect())
+        });
+    }
+
+    /// The experts `make_way` moved out come back.
+    pub fn take_back(&mut self) {
+        let Some(dv) = crate::deepseek::mat::dev::opened() else { return };
+        let Some((freed, gone)) = self.away.take() else { return };
+        let mut d = dv.lock().unwrap();
+        // SAFETY: the matrices are this model's, whose file stays mapped while it lives.
+        unsafe { if d.tier_portion() > 0 { d.restore(&[]); } else { d.unrelease(freed, &gone); } }
     }
 
     /// The latent sums of a MoE layer: normed, projected back up, and the shared expert's rows added.

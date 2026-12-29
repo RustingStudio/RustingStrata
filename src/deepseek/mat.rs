@@ -1333,6 +1333,29 @@ pub(crate) mod dev {
             p.budget = p.budget.saturating_sub(freed);
             freed
         }
+        /// The end of a `release` that was for a while: the first GPU gets `bytes` of its budget back, and the expert matrices
+        /// `gone` (last use, then file address, bytes, type, rows, cols, scale; most wanted first) come back in, where they still fit.
+        /// Returns the bytes copied in.
+        /// SAFETY: as `restore`: the file addresses must still be mapped.
+        #[allow(clippy::type_complexity)]
+        pub unsafe fn unrelease(&mut self, bytes: usize, gone: &[(u64, (usize, usize, GgmlType, usize, usize, f32))]) -> usize {
+            let Some(p) = self.parts.first_mut() else { return 0 };
+            p.budget += bytes;
+            let mut done = 0;
+            for &(at, (k, n, ty, rows, cols, scale)) in gone {
+                if self.ex.contains_key(&k) { continue; }
+                if !self.expert_fits(0, n) { break; }
+                // SAFETY: the caller keeps the file mapped (above).
+                let data = unsafe { std::slice::from_raw_parts(k as *const u8, n) };
+                let Some(id) = self.upload_expert(0, data, ty, rows, cols, scale) else { break };
+                self.ex.insert(k, self.exs.len());
+                self.exs.push((id, k, at, 0.0));
+                done += n;
+            }
+            let _ = self.parts[0].be.sync();
+            if done > 0 { self.placed_lru = None; }
+            done
+        }
         /// VRAM copy of one routed expert: uploaded on first use while under a GPU's STRATA_DS_GPU_EXPERTS share (GB), then the
         /// least recently used slot of the same shape is overwritten. Slots touched in the last 96 lookups are kept (the
         /// matrices of one layer's experts are in flight together). No slot to take: STAGED (copied up per use).
