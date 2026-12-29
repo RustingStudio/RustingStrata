@@ -168,6 +168,7 @@ fn driver_context_lost(error: &anyhow::Error) -> bool {
 
 impl GpuModel<'_> {
     pub(super) fn check_stream_ready(&self) -> anyhow::Result<()> {
+        self.check_reload()?;
         match self.stream.as_ref().map(|s| s.health) {
             Some(StreamHealth::ResetRequired) => {
                 bail!("streamed dense sequence state is invalid; reset the sequence before continuing")
@@ -439,6 +440,7 @@ impl GpuModel<'_> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.check_reload()?;
         if self.stream.as_ref().is_some_and(|s| s.health == StreamHealth::ReloadRequired) {
             bail!("streamed dense GPU recovery failed or the context is unusable; reload the model or restart the process");
         }

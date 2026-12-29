@@ -1129,6 +1129,8 @@ impl ExpertCache {
         }
     }
     pub fn mapped(&self) -> bool { self.mapped }
+    #[cfg(test)]
+    pub(crate) fn set_mapped(&mut self, on: bool) { self.mapped = on; }
     pub fn mapped_bytes(&self) -> usize {
         if self.mapped { self.layers.iter().flatten().map(|l| l.mats.iter().map(|m| m.bytes).sum::<usize>()).sum::<usize>() * self.n_expert } else { 0 }
     }

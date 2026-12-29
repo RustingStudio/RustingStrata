@@ -202,6 +202,9 @@ pub struct Gpu {
     graphs: std::sync::Mutex<HashMap<u64, Graph>>,
     /// A graph found no device memory: new shapes run uncaptured until a graph is dropped.
     graphs_full: AtomicBool,
+    /// `Backend::graph_counts`.
+    #[cfg(test)]
+    graph_n: [std::sync::atomic::AtomicU64; 2],
     /// Set while `graph` is recording `f` on the stream.
     capturing: AtomicBool,
     blas: std::sync::OnceLock<Option<blas::DenseBlas>>,
@@ -544,7 +547,7 @@ struct Tune {
 }
 
 /// Graphs kept by `Gpu::graph`.
-const GRAPHS_MAX: usize = 32;
+pub(crate) const GRAPHS_MAX: usize = 32;
 
 impl Tune {
     /// The shipped values: `GEMM_BK = 64`, no minimum-block hint, the byte-for-byte `QI` load widths.
@@ -1273,7 +1276,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), #[cfg(test)] graph_n: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1991,6 +1994,7 @@ fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
 }
 
 impl Backend for Gpu {
+    fn card_id(&self) -> Option<[u8; 16]> { device_uuids().get(self.ctx.ordinal()).copied().flatten() }
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
@@ -2034,6 +2038,8 @@ impl Backend for Gpu {
             tk_out: Default::default(),
             graphs: Default::default(),
             graphs_full: Default::default(),
+            #[cfg(test)]
+            graph_n: Default::default(),
             capturing: Default::default(),
             blas: Default::default(),
             ring,
@@ -2300,14 +2306,26 @@ impl Backend for Gpu {
         Ok(self.stream.join(&self.side)?)
     }
 
+    #[cfg(test)]
+    fn graph_counts(&self) -> [u64; 3] {
+        [self.graphs.lock().unwrap().len() as u64, self.graph_n[0].load(Relaxed), self.graph_n[1].load(Relaxed)]
+    }
     /// CUDA graph captured from the stream. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if let Some(g) = self.graphs.lock().unwrap().get(&key) { return Ok(g.0.launch()?); }
+        if let Some(g) = self.graphs.lock().unwrap().get(&key) {
+            #[cfg(test)]
+            self.graph_n[0].fetch_add(1, Relaxed);
+            return Ok(g.0.launch()?);
+        }
         // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
         // runs uncaptured (16 slots otherwise ran the device out of memory).
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
         if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX
-            || self.graphs_full.load(Relaxed) { return f(); }
+            || self.graphs_full.load(Relaxed) {
+            #[cfg(test)]
+            if self.graphs.lock().unwrap().len() >= GRAPHS_MAX { self.graph_n[1].fetch_add(1, Relaxed); }
+            return f();
+        }
         let before = self.lazy_bufs();
         let Ok(spare) = self.stream.alloc_zeros(1) else { return f() };  // no memory for a graph either
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
