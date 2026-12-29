@@ -1,31 +1,118 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 1) const uint NB_SPEC = 255u;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
 layout(push_constant) uniform P { F32 blocks; F32 cur; F32 q; F32 o; uint nb; uint n; uint nt; } p;
 
 // Inkling 2's depth mix over nt tokens: workgroup (q_idx, tok). blocks has shape [nb][nt][n], cur [nt][n], o [nq][nt][n].
+shared float s_red[8 * 10];
+
 float state(uint s, uint tok, uint i) {
     return s < p.nb ? p.blocks.v[(s * p.nt + tok) * p.n + i] : p.cur.v[tok * p.n + i];
 }
 void main() {
     uint qid = gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
-    uint qo = qid * p.n, oo = (qid * p.nt + tok) * p.n;
-    float sc[5], lg[5], mx = -3.0e38, z = 0.0;
-    for (uint s = 0; s <= p.nb; s++) {
-        float ss = 0.0, d = 0.0;
-        for (uint i = gl_LocalInvocationID.x; i < p.n; i += 256) {
-            float x = state(s, tok, i);
-            ss += x * x;
-            d += x * p.q.v[qo + i];
+    uint tid = gl_LocalInvocationID.x;
+    uint w = WARP, lane = LANE;
+    float inv_n = fdiv(1.0, float(p.n));
+    float inv_sqn = fdiv(1.0, sqrt_(float(p.n)));
+
+    bool aligned4 = ((p.n & 3u) == 0u)
+        && (((uint(uint64_t(p.blocks)) | uint(uint64_t(p.cur)) | uint(uint64_t(p.q)) | uint(uint64_t(p.o))) & 15u) == 0u);
+
+    if (NB_SPEC <= 4u && aligned4) {
+        const uint NS = (NB_SPEC <= 4u) ? (NB_SPEC + 1u) : 1u;
+        uint n4 = p.n >> 2u;
+        uint qo4 = qid * n4, oo4 = (qid * p.nt + tok) * n4;
+        F32x4 qb4 = F32x4(uint64_t(p.q));
+        F32x4 bb4 = F32x4(uint64_t(p.blocks));
+        F32x4 cb4 = F32x4(uint64_t(p.cur));
+        F32x4 ob4 = F32x4(uint64_t(p.o));
+        float ss[NS], dd[NS];
+        [[unroll]] for (uint s = 0u; s < NS; s++) { ss[s] = 0.0; dd[s] = 0.0; }
+        for (uint i = tid; i < n4; i += 256u) {
+            vec4 qv = qb4.v[qo4 + i];
+            [[unroll]] for (uint s = 0u; s < NS; s++) {
+                vec4 xv = (s < NB_SPEC) ? bb4.v[(s * p.nt + tok) * n4 + i] : cb4.v[tok * n4 + i];
+                ss[s] += dot(xv, xv);
+                dd[s] += dot(xv, qv);
+            }
         }
-        sc[s] = fdiv(1.0, sqrt_(fdiv(block_sum(ss), float(p.n)) + 1e-6));
-        lg[s] = fdiv(block_sum(d) * sc[s], sqrt_(float(p.n)));
+        [[unroll]] for (uint s = 0u; s < NS; s++) {
+            float sv = W64 ? warp_sum(ss[s]) : subgroupAdd(ss[s]);
+            float dv = W64 ? warp_sum(dd[s]) : subgroupAdd(dd[s]);
+            if (lane == 0u) {
+                s_red[w * 10u + s] = sv;
+                s_red[w * 10u + 5u + s] = dv;
+            }
+        }
+        barrier();
+        float sc[NS], lg[NS];
+        float mx = -3.0e38, z = 0.0;
+        [[unroll]] for (uint s = 0u; s < NS; s++) {
+            float sv = 0.0, dv = 0.0;
+            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                sv += s_red[k * 10u + s];
+                dv += s_red[k * 10u + 5u + s];
+            }
+            sc[s] = fdiv(1.0, sqrt_(sv * inv_n + 1e-6));
+            lg[s] = dv * sc[s] * inv_sqn;
+            mx = max(mx, lg[s]);
+        }
+        [[unroll]] for (uint s = 0u; s < NS; s++) { lg[s] = expf_(lg[s] - mx); z += lg[s]; }
+        float inv_z = fdiv(1.0, z);
+        [[unroll]] for (uint s = 0u; s < NS; s++) { lg[s] = lg[s] * inv_z * sc[s]; }
+        for (uint i = tid; i < n4; i += 256u) {
+            vec4 o = vec4(0.0);
+            [[unroll]] for (uint s = 0u; s < NS; s++) {
+                vec4 xv = (s < NB_SPEC) ? bb4.v[(s * p.nt + tok) * n4 + i] : cb4.v[tok * n4 + i];
+                o = fma(vec4(lg[s]), xv, o);
+            }
+            ob4.v[oo4 + i] = o;
+        }
+        return;
+    }
+
+    uint qo = qid * p.n, oo = (qid * p.nt + tok) * p.n;
+    float ss[5] = float[5](0.0, 0.0, 0.0, 0.0, 0.0);
+    float dd[5] = float[5](0.0, 0.0, 0.0, 0.0, 0.0);
+    for (uint i = tid; i < p.n; i += 256u) {
+        float qv = p.q.v[qo + i];
+        for (uint s = 0u; s <= p.nb; s++) {
+            float x = state(s, tok, i);
+            ss[s] = fma(x, x, ss[s]);
+            dd[s] = fma(x, qv, dd[s]);
+        }
+    }
+    for (uint s = 0u; s <= p.nb; s++) {
+        float sv = warp_sum(ss[s]);
+        float dv = warp_sum(dd[s]);
+        if (lane == 0u) {
+            s_red[w * 10u + s] = sv;
+            s_red[w * 10u + 5u + s] = dv;
+        }
+    }
+    barrier();
+    float sc[5], lg[5], mx = -3.0e38, z = 0.0;
+    for (uint s = 0u; s <= p.nb; s++) {
+        float sv = 0.0, dv = 0.0;
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            sv += s_red[k * 10u + s];
+            dv += s_red[k * 10u + 5u + s];
+        }
+        sc[s] = fdiv(1.0, sqrt_(sv * inv_n + 1e-6));
+        lg[s] = dv * sc[s] * inv_sqn;
         mx = max(mx, lg[s]);
     }
-    for (uint s = 0; s <= p.nb; s++) { lg[s] = expf_(lg[s] - mx); z += lg[s]; }
-    for (uint i = gl_LocalInvocationID.x; i < p.n; i += 256) {
+    for (uint s = 0u; s <= p.nb; s++) { lg[s] = expf_(lg[s] - mx); z += lg[s]; }
+    float inv_z = fdiv(1.0, z);
+    for (uint s = 0u; s <= p.nb; s++) { lg[s] = lg[s] * inv_z * sc[s]; }
+    for (uint i = tid; i < p.n; i += 256u) {
         float o = 0.0;
-        for (uint s = 0; s <= p.nb; s++) o += fdiv(lg[s], z) * sc[s] * state(s, tok, i);
+        for (uint s = 0u; s <= p.nb; s++) o = fma(lg[s], state(s, tok, i), o);
         p.o.v[oo + i] = o;
     }
 }

@@ -1,0 +1,87 @@
+#version 460
+layout(local_size_x = 64) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+
+// Single-dispatch fused short causal convolution over `nt` tokens (`nc <= 8`):
+// 64 threads/WG gives 4x more workgroups on 40+ CU GPUs (36 WGs for n=2304, 16 WGs for n=1024).
+layout(push_constant) uniform P {
+    F32 cur; F32 wts; F32 w; F32 taps; F32 hist; F32 conv_log; F32 o; F32 add_res;
+    uint n; uint nc; uint per; uint nt; uint ne;
+} p;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.n) return;
+
+    float h[8], cw[8];
+    uint hm = p.nc - 1u;
+    if (p.nc == 4u) {
+        h[0] = p.hist.v[c];
+        h[1] = p.hist.v[p.n + c];
+        h[2] = p.hist.v[2u * p.n + c];
+        vec4 wv = F32x4(uint64_t(p.w)).v[c];
+        cw[0] = wv.x; cw[1] = wv.y; cw[2] = wv.z; cw[3] = wv.w;
+    } else {
+        for (uint k = 0u; k < hm; k++) h[k] = p.hist.v[k * p.n + c];
+        for (uint k = 0u; k < p.nc; k++) cw[k] = p.w.v[c * p.nc + k];
+    }
+
+    bool has_taps = uint64_t(p.taps) != 0ul;
+    bool has_log = uint64_t(p.conv_log) != 0ul;
+    bool has_add = uint64_t(p.add_res) != 0ul;
+    float inv_denom = fdiv(1.0, sqrt_(float((has_taps ? 2u * p.nc : p.nc) + 1u)));
+    uint nheads = has_taps ? (p.n / p.per) : 1u;
+    uint hc = has_taps ? (c / p.per) : 0u;
+
+    for (uint t = 0u; t < p.nt; t++) {
+        float xt;
+        if (p.ne == 0u) {
+            xt = p.cur.v[t * p.n + c];
+        } else if (p.ne == 8u) {
+            uint db = t * 8u * p.n + c, wb = t * 8u;
+            xt = 0.0;
+            [[unroll]] for (uint e = 0u; e < 8u; e++) xt = fma(p.wts.v[wb + e], p.cur.v[db + e * p.n], xt);
+        } else {
+            xt = 0.0;
+            uint db = t * p.ne * p.n + c, wb = t * p.ne;
+            for (uint e = 0u; e < p.ne; e++) xt = fma(p.wts.v[wb + e], p.cur.v[db + e * p.n], xt);
+        }
+        if (has_log) p.conv_log.v[t * p.n + c] = xt;
+
+        float acc = 0.0;
+        if (p.nc == 4u) {
+            acc = fma(h[0], cw[0], fma(h[1], cw[1], fma(h[2], cw[2], xt * cw[3])));
+            if (has_taps) {
+                uint tp_base = (t * nheads + hc) * 4u;
+                vec4 tv = F32x4(uint64_t(p.taps)).v[tp_base >> 2u];
+                acc = fma(xt, tv.x, fma(h[2], tv.y, fma(h[1], tv.z, fma(h[0], tv.w, acc))));
+            }
+            float y = (xt + acc) * inv_denom;
+            if (has_add) y += p.add_res.v[t * p.n + c];
+            p.o.v[t * p.n + c] = y;
+            h[0] = h[1]; h[1] = h[2]; h[2] = xt;
+        } else {
+            for (uint k = 0u; k < hm; k++) acc = fma(h[k], cw[k], acc);
+            acc = fma(xt, cw[hm], acc);
+            if (has_taps) {
+                uint tp_base = (t * nheads + hc) * p.nc;
+                acc = fma(xt, p.taps.v[tp_base], acc);
+                for (uint lag = 1u; lag < p.nc; lag++) acc = fma(h[hm - lag], p.taps.v[tp_base + lag], acc);
+            }
+            float y = (xt + acc) * inv_denom;
+            if (has_add) y += p.add_res.v[t * p.n + c];
+            p.o.v[t * p.n + c] = y;
+            for (uint k = 0u; k + 1u < hm; k++) h[k] = h[k + 1u];
+            if (hm > 0u) h[hm - 1u] = xt;
+        }
+    }
+
+    if (p.nc == 4u) {
+        p.hist.v[c] = h[0];
+        p.hist.v[p.n + c] = h[1];
+        p.hist.v[2u * p.n + c] = h[2];
+    } else {
+        for (uint k = 0u; k < hm; k++) p.hist.v[k * p.n + c] = h[k];
+    }
+}

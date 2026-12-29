@@ -1,0 +1,70 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+
+// Fuse 4 target layer hidden states ([4][nt][n]) for `keep` tokens across `n_layer` DSpark layers + 1 committed context row:
+// Workgroup (t, row):
+// - row < n_layer: writes RMSNorm(sum_k fuse_sm[row, k] * feats[k, t]) to out_layers[row, t] AND quantizes to xq_layers[row].
+// - row == n_layer: writes RMSNorm(...) to ctx_cache[pos0 + t].
+layout(push_constant) uniform P {
+    F32 feats;
+    F32 fuse_sm;
+    F32 norms;
+    F32 out_layers;
+    U32 xq_layers;
+    F32 ctx_cache;
+    uint nt;
+    uint keep;
+    uint n;
+    uint n_layer;
+    uint pos0;
+    uint xq_layer_stride;
+    float eps;
+} p;
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (t >= p.keep || row > p.n_layer) return;
+
+    float w0 = p.fuse_sm.v[row * 4u + 0u];
+    float w1 = p.fuse_sm.v[row * 4u + 1u];
+    float w2 = p.fuse_sm.v[row * 4u + 2u];
+    float w3 = p.fuse_sm.v[row * 4u + 3u];
+
+    uint f0 = (0u * p.nt + t) * p.n;
+    uint f1 = (1u * p.nt + t) * p.n;
+    uint f2 = (2u * p.nt + t) * p.n;
+    uint f3 = (3u * p.nt + t) * p.n;
+
+    F32 dst = row < p.n_layer
+        ? F32(uint64_t(p.out_layers) + uint64_t((row * p.keep + t) * p.n) * 4ul)
+        : F32(uint64_t(p.ctx_cache) + uint64_t(p.pos0 + t) * uint64_t(p.n) * 4ul);
+
+    float ss = 0.0;
+    for (uint i = tid; i < p.n; i += 256u) {
+        float v = w0 * p.feats.v[f0 + i]
+                + w1 * p.feats.v[f1 + i]
+                + w2 * p.feats.v[f2 + i]
+                + w3 * p.feats.v[f3 + i];
+        dst.v[i] = v;
+        ss += v * v;
+    }
+    float sc = fdiv(1.0, sqrt_(fdiv(block_sum(ss), float(p.n)) + p.eps));
+    memoryBarrierBuffer();
+    barrier();
+
+    F32 norm_w = F32(uint64_t(p.norms) + uint64_t(row * p.n) * 4ul);
+    if (row < p.n_layer && uint64_t(p.xq_layers) != 0ul) {
+        uint64_t xq_base = uint64_t(p.xq_layers) + uint64_t(row) * uint64_t(p.xq_layer_stride);
+        quant_x(dst, 0u, p.n, norm_w, sc, F32(0ul),
+                U32(xq_base), t * (p.n / 4u),
+                F32(xq_base + uint64_t(p.keep * p.n)), t * (p.n / 32u),
+                dst, 0u);
+    } else {
+        for (uint i = tid; i < p.n; i += 256u) {
+            dst.v[i] = dst.v[i] * sc * norm_w.v[i];
+        }
+    }
+}

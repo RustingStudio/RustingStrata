@@ -15,3 +15,4 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 #define ksigns_iq2xs Tab32(TAB + 33792ul).v
 #define kvalues_iq4nl TabI(TAB + 34304ul).v
 #define tq_lut TabF(TAB + 34368ul).v
+#define iq1s_packed Tab32(TAB + 50752ul).v

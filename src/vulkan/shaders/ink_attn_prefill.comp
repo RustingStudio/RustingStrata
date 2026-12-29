@@ -2,7 +2,7 @@
 layout(local_size_x = 128) in;
 #include "common.glsl"
 layout(push_constant) uniform P {
-    F32 q; F32 r; F32 sink; F32 gate; U16 kc; U16 vc; U16 kc_new; U16 vc_new; F32 bias; F32 outp;
+    F32 q; F32 r; F32 sink; F32 gate; U16 kc; U16 vc; U16 kc_new; U16 vc_new; F32 bias; F32 outp; I32 pos_ptr;
     uint pos; uint nt; uint nh; uint nkv; uint nr; uint ext; uint ring; uint win;
 } p;
 layout(constant_id = 1) const uint PER = 4;  // head_dim / 32
@@ -18,7 +18,8 @@ void main() {
     if (t >= p.nt) return;
     uint HD = 32u * PER;
     uint kh = h / (p.nh / p.nkv), kw = p.nkv * HD;
-    uint q_pos = p.pos + t;
+    uint base_pos = uint64_t(p.pos_ptr) != 0ul ? uint(p.pos_ptr.v[0]) : p.pos;
+    uint q_pos = base_pos + t;
     uint start = p.win > 0u && q_pos + 1u > p.win ? q_pos + 1u - p.win : 0u;
     float scale = fdiv(1.0, sqrt_(float(HD)));
     float q[PER], acc[PER];
@@ -39,10 +40,10 @@ void main() {
     // Virtual sink has logit 0 and value 0 -> m = 0, l = 1.
     float m = 0.0, l = 1.0;
     for (uint kp = start; kp <= q_pos; kp++) {
-        bool use_new = uint64_t(p.kc_new) != 0 && kp >= p.pos;
+        bool use_new = uint64_t(p.kc_new) != 0 && kp >= base_pos;
         U16 kbuf = use_new ? p.kc_new : p.kc;
         U16 vbuf = use_new ? p.vc_new : p.vc;
-        uint row = use_new ? (kp - p.pos) : (p.win > 0u ? (kp % p.ring) : kp);
+        uint row = use_new ? (kp - base_pos) : (p.win > 0u ? (kp % p.ring) : kp);
         uint kbase = row * kw + kh * HD;
         float s = 0.0;
         [[unroll]] for (uint j = 0; j < PER; j++) s += q[j] * ldkv_k(kbuf, kbase + kidx(j, lane), HD);
