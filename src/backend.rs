@@ -1636,6 +1636,10 @@ pub trait Backend: Send {
     /// The steps of the products with adapters (`GpuTensor::adapter`): `gemv`, `gemvn`, `gemvq`, `gemvq2` and `gemm_dense` add them,
     /// from x itself, also where `xq` is given; what else fuses a product with more refuses such a matrix. None: no adapters here.
     fn adapter_steps(&self) -> Option<&AdapterSteps> { None }
+    /// The products of `f` in order, the steps of their adapters together behind them: nothing in `f` may read a product's output.
+    fn adapters_after(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        match self.adapter_steps() { Some(s) => s.held(self, f), None => f() }
+    }
     /// y[t] += B z[t] for t < nt (1 to `TMAX`), B [rows][cols] in F32 with only its first `rank` columns in use, the rows of z `b.cols` floats
     /// apart. `live`: nt zeros on the device.
     #[allow(clippy::too_many_arguments)]

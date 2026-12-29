@@ -135,7 +135,7 @@ impl Adapter {
 struct Step { f: Arc<Adapter>, x: u64, xs: usize, y: u64, ys: usize, nt: usize }
 
 /// The steps of a backend's products with adapters. A product outside a group is followed by its step at once; in a group (`held`:
-/// `Backend::batch`, whose launches have no order among them) they come together behind it, every A x first, once where matrices share A
+/// `Backend::batch`, whose launches have no order among them, and `Backend::adapters_after`) they come together behind it, every A x first, once where matrices share A
 /// and x, then every B. `z`: the places for A x of more rows, by rank, so that those of one rank never write the padding of another.
 #[derive(Default)]
 pub struct AdapterSteps { held: AtomicUsize, todo: Mutex<Vec<Step>>, z: Mutex<HashMap<usize, Buf>>, gated: Mutex<Vec<(u64, u64, usize)>>, up: Mutex<Option<Buf>> }

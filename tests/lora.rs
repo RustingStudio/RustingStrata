@@ -144,7 +144,7 @@ fn products_add_the_adapter() {
     }
 }
 
-/// In a batch the steps come behind all the products: two matrices share A and x, and the A of the first also
+/// In a batch and in `adapters_after` the steps come behind all the products: two matrices share A and x, and the A of the first also
 /// has another input, which needs its own A x. A recorded graph replays them.
 #[test]
 fn grouped_products_add_their_adapters() {
@@ -166,6 +166,8 @@ fn grouped_products_add_their_adapters() {
                 match how {
                     0 => f().unwrap(),
                     1 => g.batch(&mut f).unwrap(),
+                    2 => g.adapters_after(&mut f).unwrap(),
+                    3 => g.adapters_after(&mut || g.batch(&mut f)).unwrap(),
                     _ => {
                         for _ in 0..2 {
                             for y in &ys { g.put(&vec![0f32; y.len() / 4], y, 0).unwrap(); }
@@ -178,7 +180,7 @@ fn grouped_products_add_their_adapters() {
                 ys.iter().map(|y| down::<f32>(g, y)).collect()
             };
             let want = run(&plain, 0);
-            for how in 0..if nt <= 4 { 3 } else { 2 } {
+            for how in 0..if nt <= 4 { 5 } else { 4 } {
                 let got = run(&c.w, how);
                 for (j, &(i, _, x)) in jobs.iter().enumerate() {
                     check(&format!("{name}, {nt} rows, way {how}, product {j}"), 1.0, &c.f[i], rows[i], x, cols, cols, &got[j], &want[j], rows[i]);
