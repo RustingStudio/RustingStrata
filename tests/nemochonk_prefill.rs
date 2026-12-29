@@ -138,15 +138,22 @@ fn relu2_stream_streams_staged_experts_on_the_transfer_queue() {
 
 /// The model's expert type and the common quantizations, including IQ2_XXS: 64 experts (768 x 512 here), 8 resident,
 /// 1000 tokens of 4.
-/// Their grouped int8 GEMM (`gemmi_16`) needs 40 KB of shared memory: under a smaller `STRATA_VK_SMEM_LIMIT` the
-/// chunk must be refused (the experts then run on the CPU), not computed wrong.
+/// Their grouped int8 GEMM (`gemmi_16`) needs 40 KB of shared memory, less where `gemmi_rt` runs: under a smaller
+/// `STRATA_VK_SMEM_LIMIT` the chunk must be refused (the experts then run on the CPU), not computed wrong. Between the
+/// two it may be refused as well.
 #[test]
 fn relu2_stream_runs_quantized_experts() {
     if !open() { return; }
-    let small = backend_name() == "vulkan" && std::env::var("STRATA_VK_SMEM_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|l| l < 40960);
+    let vulkan = backend_name() == "vulkan";
+    let limit = std::env::var("STRATA_VK_SMEM_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|_| vulkan).unwrap_or(u32::MAX);
+    let gemmi_r = vulkan && rusting_strata::vulkan::Vk::new(0).unwrap().gemmi_r();
     for ty in [GgmlType::MXFP4, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4K, GgmlType::IQ2XXS] {
         let got = relu2_try(ty, (512, 768), 64, 8, 1000, 4, |t, j| (t * 5 + j * 17) % 64);
-        if small { assert!(got.is_none(), "relu2_stream {} ran with a shared-memory limit gemmi_16 does not fit", ty.name()); continue; }
+        let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
+        let spec = [0, id, (ty.block_bytes() * 256 / ty.block_elems()) as u32, 0, 0];
+        let need = if gemmi_r { rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_rt", &spec, 0).unwrap() } else { 40960 };
+        if limit < need { assert!(got.is_none(), "relu2_stream {} ran with {limit} bytes of shared memory, its GEMM needs {need}", ty.name()); continue; }
+        if limit < 40960 && got.is_none() { continue; }
         let rel = got.expect("relu2_stream refused the chunk");
         assert!(rel < 2e-2, "relu2_stream {} rel err {rel:e}", ty.name());
     }

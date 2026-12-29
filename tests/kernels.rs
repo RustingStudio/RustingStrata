@@ -1841,6 +1841,64 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
     data
 }
 
+/// The int8 prompt GEMM of a dense matrix and of an expert tile list (on Vulkan where `gemmi_r` runs, tiles of 128 positions x 128 rows)
+/// gives the same bits as the same positions in calls of at most 32, which take the kernel for few workgroups (`gemmi_s_16`): every int8
+/// type, partial tiles of positions and rows, a K step count that is not a multiple of a super-block's, strides past the row, x rows picked
+/// by a list, the products with silu and the sums into y.
+#[test]
+fn int8_gemm_tiles_match_short_calls_bit_for_bit() {
+    for (bk, _) in common::backends() {
+        if bk != "vulkan" { continue; }
+        let vk = common::vk_new().unwrap();
+        let gpu: &dyn rusting_strata::backend::Backend = &vk;
+        for (i, ty) in all_types().into_iter().enumerate() {
+            if !ty.gpu(bk) || !gpu.mmq(ty) { continue; }
+            for (rows, cols, m) in [(1000, 512, 1001), (4160, 1280, 300)] {
+                let data = random_tensor(ty, rows, cols, 11 + i as u32);
+                let t = Tensor { ty, cols, rows, data: &data, scale: 0.5 };
+                let (xs_, ys) = (cols + 4, rows + 4);
+                let w = gpu.upload(&t).unwrap();
+                let xv = xs(m * xs_);
+                let (x, y0) = (up(gpu, &xv), xs(m * ys));
+                let bad = |got: &[f32], want: &[f32]| got.iter().zip(want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                let short = |x: &rusting_strata::backend::Buf, y: &rusting_strata::backend::Buf, act: i32| for c in (0..m).step_by(32) {
+                    gpu.gemm_dense(&w, 32.min(m - c), x.addr() + (4 * c * xs_) as u64, xs_, y.addr() + (4 * c * ys) as u64, ys, act).unwrap();
+                };
+                let (y, yr) = (up(gpu, &y0), up(gpu, &y0));
+                gpu.gemm_dense(&w, m, x.addr(), xs_, y.addr(), ys, 0).unwrap();
+                short(&x, &yr, 0);
+                let want = down::<f32>(gpu, &yr);
+                assert!(want.iter().all(|v| v.is_finite()) && want[..rows].iter().any(|v| *v != 0.0), "{}: reference", ty.name());
+                assert_eq!(bad(&down::<f32>(gpu, &y), &want), 0, "{bk} {} {rows} x {cols}, {m} positions, dense", ty.name());
+                // Tiles of 128, 33, 32, 1 and 100 positions, and the rest in full ones; position i reads x row (7 i) % m.
+                let xrow: Vec<i32> = (0..m).map(|i| (i * 7 % m) as i32).collect();
+                let (mut tiles, mut at) = (vec![], 0u64);
+                for c in [128u64, 33, 32, 1, 100].into_iter().chain(std::iter::repeat(128)) {
+                    let c = c.min(m as u64 - at);
+                    if c == 0 { break; }
+                    tiles.extend([w.ptr, at | c << 32]);
+                    at += c;
+                }
+                let picked: Vec<f32> = xrow.iter().flat_map(|&r| xv[r as usize * xs_..][..xs_].to_vec()).collect();
+                let (dtl, dr, xp) = (up(gpu, &tiles), up(gpu, &xrow), up(gpu, &picked));
+                let u = gpu.upload(&Tensor { ty, cols, rows, data: &data, scale: 1.0 }).unwrap();  // `gemm` applies no weight scale
+                for act in 0..3 {
+                    let (y, yr) = (up(gpu, &y0), up(gpu, &y0));
+                    gpu.gemm(ty, rows, cols, dtl.addr(), tiles.len() / 2, x.addr(), xs_, m, dr.addr(), y.addr(), ys, act).unwrap();
+                    for c in (0..m).step_by(32) {
+                        gpu.gemm_dense(&u, 32.min(m - c), xp.addr() + (4 * c * xs_) as u64, xs_, yr.addr() + (4 * c * ys) as u64, ys, act).unwrap();
+                    }
+                    assert_eq!(bad(&down::<f32>(gpu, &y), &down::<f32>(gpu, &yr)), 0, "{bk} {} {rows} x {cols}, {m} positions, tile list, act {act}", ty.name());
+                }
+            }
+            eprintln!("{bk} {}: same bits", ty.name());
+        }
+        let ran: Vec<_> = vk.kernels().into_iter().filter(|k| k.starts_with("gemmi")).collect();
+        eprintln!("{bk}: the int8 GEMMs ran as {}", ran.join(", "));
+        if vk.gemmi_r() { assert!(ran.contains(&"gemmi_r") && ran.contains(&"gemmi_rt"), "gemmi_r did not run"); }
+    }
+}
+
 /// A dense prompt GEMM of a BF16 or MXFP8 matrix over at least 256 positions (on Vulkan with cooperative matrices
 /// `gemm_h`, tiles of 256 positions x 128 rows) gives the same bits as the same positions in calls of at most 128
 /// (gemm_f and gemm_fs): partial tiles of positions and rows, 255 to 257 positions, K steps of 64 that are not a

@@ -48,6 +48,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
     ("gemmi_dp", include_bytes!("spv/gemmi_dp.spv")),
     ("gemmi_mm", include_bytes!("spv/gemmi_mm.spv")),
+    ("gemmi_r", include_bytes!("spv/gemmi_r.spv")),
+    ("gemmi_rt", include_bytes!("spv/gemmi_rt.spv")),
+    ("coop_layout", include_bytes!("spv/coop_layout.spv")),
     ("gemm_f_mm", include_bytes!("spv/gemm_f_mm.spv")),
     ("gemmi_s", include_bytes!("spv/gemmi_s.spv")),
     ("gemm_red", include_bytes!("spv/gemm_red.spv")),
@@ -367,6 +370,8 @@ struct State {
     cond: Option<vk::CommandBuffer>,
     /// Conditional rendering failed the self-test in `Vk::new`: not used.
     no_cond: bool,
+    /// The driver lays cooperative matrices out as `gemmi_r` reads them (`Vk::layout_test`).
+    gemmi_r: bool,
     /// Set by `skip_rest` when a non-fast-path MoE combine (`mb != 0`) uses conditional rendering.
     need_cond: bool,
     /// A MoE combine gave up waiting for the CPU worker since the last `stalled` (see `Backend::stalled`).
@@ -934,7 +939,7 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
+        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
@@ -979,6 +984,9 @@ impl Vk {
         let t = iq_tables().0;
         v.2 = v.alloc(t.len())?;
         v.htod(&t, &v.2, 0)?;
+        // A driver that refuses the test keeps gemmi_16.
+        let gemmi_r = v.0.coop_i8 == 16 && v.layout_test().unwrap_or(false);
+        v.0.st().gemmi_r = gemmi_r;
         if v.0.cr.is_some() && !v.cond_test()? {
             v.0.st().no_cond = true;
             crate::say!("note: Vulkan conditional rendering failed its self-test; a CPU expert worker that is slow on \
@@ -996,6 +1004,26 @@ impl Vk {
             s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.coop_f8), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
         if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
+    }
+
+    /// Whether the large int8 prompt GEMMs run as `gemmi_r` (tile lists as `gemmi_rt`) on this device, not as `gemmi_16`.
+    pub fn gemmi_r(&self) -> bool { self.0.st().gemmi_r }
+
+    /// The kernels that have a pipeline on this device, sorted: those launched so far, and those `preflight` made.
+    pub fn kernels(&self) -> Vec<&'static str> {
+        let mut k: Vec<_> = self.0.st().pipes.keys().map(|p| p.0).collect();
+        k.sort_unstable();
+        k.dedup();
+        k
+    }
+
+    /// Whether the elements of 16 x 16 cooperative matrices are where `gemmi_r` expects them (the driver decides that).
+    fn layout_test(&self) -> anyhow::Result<bool> {
+        let (b, p) = self.buf(4, HOST)?;
+        unsafe { p.cast::<u32>().write_volatile(0) };
+        self.run("coop_layout", &[], [1, 1, 1], &[&b.addr()])?;
+        self.sync()?;
+        Ok(unsafe { p.cast::<u32>().read_volatile() } == 1)
     }
 
     /// Whether conditional rendering skips dispatches after a nonzero error word and runs them after a zero one.
@@ -1733,6 +1761,12 @@ impl Vk {
             return Ok(());
         }
         let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &y, &(nd as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+        // A dense matrix or an expert tile list where gemmi_r can run: gemmi_16's bits, tiles of 128 positions x 128 rows.
+        if !sm && (tiles != 0 || xrow == 0) && self.0.st().gemmi_r {
+            self.run(if tiles != 0 { "gemmi_rt" } else { "gemmi_r" }, &spec, [rows.div_ceil(128), grid[1], 1], &args)?;
+            if tiles != 0 { self.run("gemmi_s_16", &spec, grid, &args)?; }
+            return Ok(());
+        }
         let (gk, gks) = match self.0.coop_i8 { 32 => ("gemmi", "gemmi_s"), 16 => ("gemmi_16", "gemmi_s_16"), _ => ("gemmi_dp", "gemmi_dp") };
         let kernel = if self.0.coop_i8 == 0 { if self.0.mm { "gemmi_mm" } else { "gemmi_dp" } } else if sm { gks } else { gk };
         if kernel == "gemmi_dp" {
