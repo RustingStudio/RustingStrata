@@ -53,3 +53,8 @@ pub(crate) const QSA_MSL: &str = concat!(
     "\n",
     include_str!("shaders/qsa.metal")
 );
+pub(crate) const NEMO_MSL: &str = concat!(
+    include_str!("shaders/common.metal"),
+    "\n",
+    include_str!("shaders/nemo.metal")
+);

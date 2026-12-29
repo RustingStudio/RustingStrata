@@ -125,29 +125,32 @@ mod tests {
     use super::*;
     use crate::expert_cache::tests::StubPin;
 
-    const PAGE: usize = 4096;
+    fn page_size() -> usize { crate::gguf::sys_page_size() }
     /// Zeroed memory and the offset of its first whole page.
     fn mem(pages: usize) -> (Vec<u8>, usize) {
-        let v = vec![0u8; (pages + 2) * PAGE];
-        let at = v.as_ptr().align_offset(PAGE);
+        let page = page_size();
+        let v = vec![0u8; (pages + 2) * page];
+        let at = v.as_ptr().align_offset(page);
         (v, at)
     }
 
     #[test]
     fn tensors_that_share_a_page_become_one_range() {
+        let page = page_size();
         let (v, at) = mem(8);
         let t = |off: usize, n: usize| &v[at + off..at + off + n];
         let base = t(0, 1).as_ptr() as usize;
         // The first two share page 1; the third starts where their pages end; the fourth is empty.
-        let ts = [t(PAGE + 100, PAGE), t(10, PAGE + 50), t(3 * PAGE, PAGE), t(6 * PAGE, 0)];
-        assert_eq!(ranges(&ts, false), [(base, 3 * PAGE), (base + 3 * PAGE, PAGE)]);
-        assert_eq!(ranges(&ts, true), [(base + PAGE + 100, PAGE), (base + 10, PAGE + 50), (base + 3 * PAGE, PAGE)]);
+        let ts = [t(page + 100, page), t(10, page + 50), t(3 * page, page), t(6 * page, 0)];
+        assert_eq!(ranges(&ts, false), [(base, 3 * page), (base + 3 * page, page)]);
+        assert_eq!(ranges(&ts, true), [(base + page + 100, page), (base + 10, page + 50), (base + 3 * page, page)]);
     }
 
     #[test]
     fn pages_stay_registered_until_the_last_holder_goes() {
+        let page = page_size();
         let (v, at) = mem(4);
-        let (whole, part) = (&v[at..at + 3 * PAGE], &v[at + PAGE..at + 2 * PAGE]);
+        let (whole, part) = (&v[at..at + 3 * page], &v[at + page..at + 2 * page]);
         let be = StubPin::new(|_| Ok(true), vec![]);
         let mut t = PinTable::default();
         let (a, _) = t.pin(&be, &[whole]);
@@ -163,16 +166,17 @@ mod tests {
     /// The range handed to the backend covers the whole last page, past the end of the tensor's allocation.
     #[test]
     fn a_tensor_that_ends_within_a_page_registers_the_whole_page() {
-        let layout = std::alloc::Layout::from_size_align(PAGE + 100, PAGE).unwrap();
+        let page = page_size();
+        let layout = std::alloc::Layout::from_size_align(page + 100, page).unwrap();
         // SAFETY: a non-zero size; freed below with the same layout, after the last use of `tensor`.
         let p = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!p.is_null());
-        let tensor = unsafe { std::slice::from_raw_parts(p, PAGE + 100) };
+        let tensor = unsafe { std::slice::from_raw_parts(p, page + 100) };
         let be = StubPin::new(|_| Ok(true), vec![]);
         let mut t = PinTable::default();
         let (held, r) = t.pin(&be, &[tensor]);
         assert!(r.is_ok());
-        assert_eq!(*be.pinned.lock().unwrap(), [(p as usize, 2 * PAGE)]);
+        assert_eq!(*be.pinned.lock().unwrap(), [(p as usize, 2 * page)]);
         t.release(&be, held);
         assert_eq!(be.left_pinned(), 0, "released as the same range");
         unsafe { std::alloc::dealloc(p, layout) };
@@ -180,8 +184,9 @@ mod tests {
 
     #[test]
     fn a_refusal_partway_keeps_and_releases_what_was_registered() {
+        let page = page_size();
         let (v, at) = mem(6);
-        let ts = [&v[at..at + PAGE], &v[at + 2 * PAGE..at + 3 * PAGE], &v[at + 4 * PAGE..at + 5 * PAGE]];
+        let ts = [&v[at..at + page], &v[at + 2 * page..at + 3 * page], &v[at + 4 * page..at + 5 * page]];
         let second = ts[1].as_ptr() as usize;
         for err in [false, true] {
             let be = StubPin::new(move |p| if p != second { Ok(true) } else if err { Err(anyhow::anyhow!("out of resources")) } else { Ok(false) }, vec![]);
@@ -198,7 +203,7 @@ mod tests {
     fn a_backend_without_registration_is_no_error() {
         let (v, at) = mem(1);
         let be = StubPin::new(|_| Ok(false), vec![]);
-        let (held, r) = PinTable::default().pin(&be, &[&v[at..at + PAGE]]);
+        let (held, r) = PinTable::default().pin(&be, &[&v[at..at + page_size()]]);
         assert!(r.is_ok() && held.is_empty());
     }
 
@@ -207,7 +212,7 @@ mod tests {
     #[test]
     fn a_holder_from_a_closed_device_releases_nothing() {
         let (v, at) = mem(2);
-        let ts = [&v[at..at + PAGE]];
+        let ts = [&v[at..at + page_size()]];
         let (old, new) = (StubPin::new(|_| Ok(true), vec![]), StubPin::new(|_| Ok(true), vec![]));
         let (a, _) = PinTable::default().pin(&old, &ts);
         let mut t = PinTable::default();

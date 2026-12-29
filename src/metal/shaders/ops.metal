@@ -741,3 +741,126 @@ kernel void lora_b_op(
     }
     ((device float*)p.y_ptr)[uint64_t(d) * uint64_t(p.ne) + o] += p.mult * s;
 }
+
+struct GegluArgs {
+    uint64_t g_ptr;
+    uint64_t u_ptr;
+    uint32_t gs;
+    uint32_t us;
+    uint32_t n;
+    uint32_t rows;
+};
+
+kernel void geglu_op(constant GegluArgs& a [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= a.n || gid.y >= a.rows) return;
+    device float* g = (device float*)a.g_ptr;
+    const device float* u = (const device float*)a.u_ptr;
+    uint64_t gi = uint64_t(gid.y) * uint64_t(a.gs) + gid.x;
+    uint64_t ui = uint64_t(gid.y) * uint64_t(a.us) + gid.x;
+    float x = g[gi];
+    float z = clamp(0.7978845608028654f * x * (1.0f + 0.044715f * x * x), -20.0f, 20.0f);
+    g[gi] = 0.5f * x * (1.0f + precise::tanh(z)) * u[ui];
+}
+
+struct ReluSqrArgs {
+    uint64_t x_ptr;
+    uint32_t n;
+    float lim;
+};
+
+kernel void relu_sqr_op(constant ReluSqrArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    device float* x = (device float*)a.x_ptr;
+    float v = x[i];
+    if (a.lim > 0.0f) v = a.lim * precise::tanh(clamp(v / a.lim, -20.0f, 20.0f));
+    v = max(v, 0.0f);
+    x[i] = v * v;
+}
+
+struct CvecArgs {
+    uint64_t r_ptr;
+    uint64_t dir_ptr;
+    uint64_t s_ptr;
+    uint64_t on_ptr;
+    int32_t mode;
+    int32_t layer;
+    uint32_t n;
+    uint32_t hc;
+    int32_t on_stride;
+    uint32_t _pad;
+};
+
+kernel void cvec_apply_op(
+    constant CvecArgs& a [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    float s = ((const device float*)a.s_ptr)[a.layer];
+    uint c = tgid.x;
+    uint t = tgid.y;
+    if (((const device int*)a.on_ptr)[int64_t(t) * int64_t(a.on_stride)] == 0 || s == 0.0f) return;
+    device float* r = (device float*)a.r_ptr + (uint64_t(t) * uint64_t(a.hc) + c) * uint64_t(a.n);
+    const device float* v = (const device float*)a.dir_ptr + uint64_t(a.layer) * uint64_t(a.n);
+    if (a.mode == 0) {
+        threadgroup float sm[4];
+        float dot_val = 0.0f;
+        for (uint d = tid; d < a.n; d += 128u) {
+            dot_val = fma(r[d], v[d], dot_val);
+        }
+        float proj = l2_block_sum_128(dot_val, tid, sm) * s;
+        for (uint d = tid; d < a.n; d += 128u) {
+            r[d] = fma(-proj, v[d], r[d]);
+        }
+    } else {
+        for (uint d = tid; d < a.n; d += 128u) {
+            r[d] += v[d];
+        }
+    }
+}
+
+struct GatherMulArgs {
+    uint64_t w_ptr;
+    uint64_t ids_ptr;
+    uint64_t tab_ptr;
+    uint32_t k;
+    uint32_t _pad;
+};
+
+kernel void gather_mul_op(constant GatherMulArgs& a [[buffer(0)]], uint j [[thread_position_in_grid]]) {
+    if (j >= a.k) return;
+    int id = ((const device int*)a.ids_ptr)[j];
+    ((device float*)a.w_ptr)[j] *= ((const device float*)a.tab_ptr)[id];
+}
+
+struct WsumArgs {
+    uint64_t y_ptr;
+    uint64_t ye_ptr;
+    uint64_t w_ptr;
+    uint32_t k;
+    uint32_t n;
+};
+
+kernel void wsum_op(constant WsumArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    const device float* ye = (const device float*)a.ye_ptr;
+    const device float* w = (const device float*)a.w_ptr;
+    float acc = 0.0f;
+    for (uint j = 0u; j < a.k; ++j) {
+        acc += w[j] * ye[uint64_t(j) * uint64_t(a.n) + i];
+    }
+    ((device float*)a.y_ptr)[i] = acc;
+}
+
+struct AddScaleArgs {
+    uint64_t x_ptr;
+    uint64_t y_ptr;
+    uint32_t n;
+    float s;
+};
+
+kernel void add_scale_op(constant AddScaleArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    device float* x = (device float*)a.x_ptr;
+    const device float* y = (const device float*)a.y_ptr;
+    x[i] = (x[i] + y[i]) * a.s;
+}

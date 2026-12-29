@@ -3,6 +3,9 @@
 #![cfg(target_os = "macos")]
 
 mod common;
+#[path = "../src/testutil.rs"]
+#[allow(dead_code)]
+mod testutil;
 use common::{down, up};
 use rusting_strata::backend::{att_gqa_min, Backend, ATT_SPLITS};
 use rusting_strata::metal::Metal;
@@ -252,4 +255,51 @@ fn metal_kv_rows_matches_single_slot() {
         assert!(err < 1e-5, "metal kv_rows ({km}/{vm}) output mismatch: {err:.2e}");
     }
 
+}
+
+#[test]
+fn metal_kv_host_all_parallel_2_matches_single_slot() {
+    let _gpu = common::gpu_lock();
+    let Some(m_dev) = open_metal("f16", "f16") else { return };
+    assert!(m_dev.is_uma(), "Metal must report is_uma() == true");
+    let _h = common::EnvVar::set(&_gpu, "STRATA_KV_HOST", "all");
+
+    let dir = std::env::temp_dir().join(format!("strata_metal_kv_host_p2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_dense.gguf");
+    testutil::make_qwen3(&path, 0);
+    let g = rusting_strata::gguf::Gguf::open(&path).unwrap();
+    let model = rusting_strata::model::Model::load(&g).unwrap();
+
+    let mut gm = rusting_strata::gpu_model::GpuModel::load_slots(&model, Box::new(m_dev), 64, 0, 0, 2).unwrap();
+
+    let p0 = [1u32, 3, 5, 2];
+    let p1 = [4u32, 2, 6, 7];
+
+    // Single-slot references in slot 0.
+    let mut ref0 = Vec::new();
+    gm.use_slot(0);
+    gm.reset().unwrap();
+    for &t in &p0 { ref0.push(gm.step(t).unwrap()); }
+
+    let mut ref1 = Vec::new();
+    gm.use_slot(0);
+    gm.reset().unwrap();
+    for &t in &p1 { ref1.push(gm.step(t).unwrap()); }
+
+    // Parallel 2 slots via step_rows.
+    gm.use_slot(0);
+    gm.reset().unwrap();
+    gm.use_slot(1);
+    gm.reset().unwrap();
+    for step in 0..p0.len() {
+        let out = gm.step_rows(&[(0, p0[step], true), (1, p1[step], true)]).unwrap();
+        let e0 = rel_l2(&out[0].1, &ref0[step]);
+        let e1 = rel_l2(&out[1].1, &ref1[step]);
+        eprintln!("metal kv-host=all p=2 step {step}: slot0 rel_l2={e0:.2e}, slot1 rel_l2={e1:.2e}");
+        assert!(e0 < 1e-5, "slot 0 step {step} mismatch: {e0:.2e}");
+        assert!(e1 < 1e-5, "slot 1 step {step} mismatch: {e1:.2e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

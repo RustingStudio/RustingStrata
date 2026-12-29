@@ -223,6 +223,7 @@ impl Metal {
             "deltanet" => { self.pipelines.ensure_library_opts("deltanet", shaders::DELTANET_MSL, false)?; }
             "moe" => { self.pipelines.ensure_library_opts("moe", shaders::MOE_MSL, false)?; }
             "qsa" => { self.pipelines.ensure_library_opts("qsa", shaders::QSA_MSL, false)?; }
+            "nemo" => { self.pipelines.ensure_library_opts("nemo", shaders::NEMO_MSL, false)?; }
             _ => anyhow::bail!("metal: unknown builtin shader library '{lib_name}'"),
         }
         Ok(())
@@ -375,7 +376,7 @@ impl Metal {
         }
         let ty_id = Self::quant_ty_id(a.ty)?;
         let cols = a.cols;
-        let align_req = a.ty.block_elems().max(32);
+        let align_req = if a.ty.float_x() { 8 } else { a.ty.block_elems().max(32) };
         ensure!(cols % align_req == 0, "metal: gemv {} cols {cols} must be a multiple of {align_req}", a.ty.name());
 
         arg_struct!(struct GemvArgs {
@@ -1041,6 +1042,10 @@ impl Drop for Metal {
 impl Backend for Metal {
     fn name(&self) -> &'static str {
         "metal"
+    }
+
+    fn is_uma(&self) -> bool {
+        true
     }
 
     fn device(&self) -> String {
@@ -2023,6 +2028,245 @@ impl Backend for Metal {
         arg_struct!(struct VecSwigluArgs { a_ptr: u64, b_ptr: u64, n: u32, _pad: u32 });
         let args = VecSwigluArgs { a_ptr: g, b_ptr: u, n: to_u32(n, "swiglu n")?, _pad: 0 };
         self.dispatch_builtin("ops", "vec_swiglu", &[], args.as_bytes(), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
+    }
+
+    fn geglu(&self, g: u64, gs: usize, u: u64, us: usize, n: usize, rows: usize) -> anyhow::Result<()> {
+        if n == 0 || rows == 0 { return Ok(()); }
+        arg_struct!(struct GegluArgs { g_ptr: u64, u_ptr: u64, gs: u32, us: u32, n: u32, rows: u32 });
+        let args = GegluArgs {
+            g_ptr: g,
+            u_ptr: u,
+            gs: to_u32(gs, "geglu gs")?,
+            us: to_u32(us, "geglu us")?,
+            n: to_u32(n, "geglu n")?,
+            rows: to_u32(rows, "geglu rows")?,
+        };
+        self.dispatch_builtin("ops", "geglu_op", &[], args.as_bytes(), [n.div_ceil(256), rows, 1], [256, 1, 1], 0)
+    }
+
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        if n == 0 { return Ok(()); }
+        arg_struct!(struct ReluSqrArgs { x_ptr: u64, n: u32, lim: f32 });
+        let args = ReluSqrArgs { x_ptr: x, n: to_u32(n, "relu_sqr n")?, lim };
+        self.dispatch_builtin("ops", "relu_sqr_op", &[], args.as_bytes(), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
+    }
+
+    fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        self.nemo_read_rows(x, w, norm, o, n, eps, 1)
+    }
+
+    fn nemo_read_rows(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
+        if n == 0 || rows == 0 { return Ok(()); }
+        arg_struct!(struct NemoReadArgs { x_ptr: u64, w_ptr: u64, norm_ptr: u64, o_ptr: u64, n: u32, eps: f32 });
+        let args = NemoReadArgs { x_ptr: x, w_ptr: w, norm_ptr: norm, o_ptr: o, n: to_u32(n, "nemo_read n")?, eps };
+        self.dispatch_builtin("nemo", "nemo_read_op", &[], args.as_bytes(), [rows, 1, 1], [256, 1, 1], 0)
+    }
+
+    fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
+        self.nemo_write_rows(x, mix, wr, u, n, 1)
+    }
+
+    fn nemo_write_rows(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, rows: usize) -> anyhow::Result<()> {
+        if n == 0 || rows == 0 { return Ok(()); }
+        arg_struct!(struct NemoWriteArgs { x_ptr: u64, mix_ptr: u64, wr_ptr: u64, u_ptr: u64, n: u32, _pad: u32 });
+        let args = NemoWriteArgs { x_ptr: x, mix_ptr: mix, wr_ptr: wr, u_ptr: u, n: to_u32(n, "nemo_write n")?, _pad: 0 };
+        self.dispatch_builtin("nemo", "nemo_write_op", &[], args.as_bytes(), [n.div_ceil(256), rows, 1], [256, 1, 1], 0)
+    }
+
+    fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256 && id > 0, "metal: nemo_kv id={id} must be in 1..=256");
+        arg_struct!(struct NemoKvArgs {
+            k_ptr: u64, v_ptr: u64, ik_ptr: u64, nw_ptr: u64, nb_ptr: u64,
+            kc_ptr: u64, vc_ptr: u64, ic_ptr: u64,
+            pos: u32, hd: u32, id: u32, eps: f32,
+        });
+        let args = NemoKvArgs {
+            k_ptr: k, v_ptr: v, ik_ptr: ik, nw_ptr: nw, nb_ptr: nb,
+            kc_ptr: kc, vc_ptr: vc, ic_ptr: ic,
+            pos: to_u32(pos, "nemo_kv pos")?, hd: to_u32(hd, "nemo_kv hd")?, id: to_u32(id, "nemo_kv id")?, eps,
+        };
+        self.dispatch_builtin("nemo", "nemo_kv_op", &[], args.as_bytes(), [1, 1, 1], [256, 1, 1], 0)
+    }
+
+    fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        if n == 0 || nh == 0 { return Ok(()); }
+        self.nemo_attn_chunk(q, kc, vc, o, n - 1, 1, nh, hd, scale)
+    }
+
+    fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        if nt == 0 || nh == 0 { return Ok(()); }
+        anyhow::ensure!(hd <= 256, "metal: nemo_attn_chunk hd={hd} > 256");
+        arg_struct!(struct NemoAttnArgs {
+            q_ptr: u64, kc_ptr: u64, vc_ptr: u64, o_ptr: u64,
+            p0: u32, nh: u32, hd: u32, scale: f32,
+        });
+        let args = NemoAttnArgs {
+            q_ptr: q, kc_ptr: kc, vc_ptr: vc, o_ptr: o,
+            p0: to_u32(p0, "nemo_attn p0")?, nh: to_u32(nh, "nemo_attn nh")?, hd: to_u32(hd, "nemo_attn hd")?, scale,
+        };
+        self.dispatch_builtin("nemo", "nemo_attn_op", &[], args.as_bytes(), [nh, nt, 1], [256, 1, 1], 0)
+    }
+
+    fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        if h == 0 { return Ok(()); }
+        anyhow::ensure!(dk <= 128 && dv <= 64 && r <= 3, "metal: nemo_gdp unsupported shape h={h} dk={dk} dv={dv} r={r}");
+        arg_struct!(struct NemoGdpArgs {
+            mixed_ptr: u64, al_ptr: u64, be_ptr: u64, gt_ptr: u64, dtb_ptr: u64, a_ptr: u64, norm_ptr: u64, state_ptr: u64, o_ptr: u64,
+            h: u32, dk: u32, dv: u32, r: u32, scale: f32, eps: f32, dmin: f32, has_min: i32,
+        });
+        let args = NemoGdpArgs {
+            mixed_ptr: mixed, al_ptr: al, be_ptr: be, gt_ptr: gt, dtb_ptr: dtb, a_ptr: a, norm_ptr: norm, state_ptr: s, o_ptr: o,
+            h: to_u32(h, "nemo_gdp h")?, dk: to_u32(dk, "nemo_gdp dk")?, dv: to_u32(dv, "nemo_gdp dv")?, r: to_u32(r, "nemo_gdp r")?,
+            scale, eps, dmin: dmin.unwrap_or(0.0), has_min: i32::from(dmin.is_some()),
+        };
+        self.dispatch_builtin("nemo", "nemo_gdp_op", &[], args.as_bytes(), [h, 1, 1], [64, 1, 1], 0)
+    }
+
+    fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        if ch == 0 || nt == 0 { return Ok(()); }
+        arg_struct!(struct NemoConvChunkArgs { qkv_ptr: u64, st_ptr: u64, w_ptr: u64, y_ptr: u64, ch: u32, nt: u32, nn: u32, mode: u32 });
+        let args = NemoConvChunkArgs {
+            qkv_ptr: qkv, st_ptr: st, w_ptr: w, y_ptr: y,
+            ch: to_u32(ch, "nemo_conv_chunk ch")?, nt: to_u32(nt, "nemo_conv_chunk nt")?, nn: to_u32(nn, "nemo_conv_chunk nn")?, mode: 0,
+        };
+        self.dispatch_builtin("nemo", "nemo_conv_chunk_op", &[], args.as_bytes(), [ch.div_ceil(128), nt, 1], [128, 1, 1], 0)
+    }
+
+    fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
+        if ch == 0 || nt == 0 { return Ok(()); }
+        arg_struct!(struct NemoConvChunkArgs { qkv_ptr: u64, st_ptr: u64, w_ptr: u64, y_ptr: u64, ch: u32, nt: u32, nn: u32, mode: u32 });
+        let args = NemoConvChunkArgs {
+            qkv_ptr: qkv, st_ptr: st, w_ptr: 0, y_ptr: 0,
+            ch: to_u32(ch, "nemo_conv_state ch")?, nt: to_u32(nt, "nemo_conv_state nt")?, nn: 0, mode: 1,
+        };
+        self.dispatch_builtin("nemo", "nemo_conv_chunk_op", &[], args.as_bytes(), [ch.div_ceil(128), 1, 1], [128, 1, 1], 0)
+    }
+
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        if h == 0 || nt == 0 { return Ok(()); }
+        anyhow::ensure!(dk == 128 && r == 3 && dv <= 64 && (h * dv) % 4 == 0, "metal: nemo_gdp_scan unsupported shape h={h} dk={dk} dv={dv} r={r}");
+        arg_struct!(struct NemoGdpScanArgs {
+            mixed_ptr: u64, al_ptr: u64, be_ptr: u64, gt_ptr: u64, dtb_ptr: u64, a_ptr: u64, state_ptr: u64, o_ptr: u64,
+            h: u32, dv: u32, nt: u32, ch: u32, scale: f32, dmin: f32, has_min: i32, _pad: u32,
+        });
+        let args = NemoGdpScanArgs {
+            mixed_ptr: mixed, al_ptr: al, be_ptr: be, gt_ptr: gt, dtb_ptr: dtb, a_ptr: a, state_ptr: s, o_ptr: o,
+            h: to_u32(h, "nemo_gdp_scan h")?, dv: to_u32(dv, "nemo_gdp_scan dv")?, nt: to_u32(nt, "nemo_gdp_scan nt")?, ch: to_u32(ch, "nemo_gdp_scan ch")?,
+            scale, dmin: dmin.unwrap_or(0.0), has_min: i32::from(dmin.is_some()), _pad: 0,
+        };
+        self.dispatch_builtin("nemo", "nemo_gdp_scan_op", &[], args.as_bytes(), [(h * dv).div_ceil(4), 1, 1], [32, 1, 1], 0)?;
+        self.scheduler.barrier_next(&self.graph_state);
+        arg_struct!(struct NemoGdpNormArgs { o_ptr: u64, norm_ptr: u64, h: u32, dv: u32, eps: f32, _pad: u32 });
+        let nargs = NemoGdpNormArgs { o_ptr: o, norm_ptr: norm, h: to_u32(h, "nemo_gdp_norm h")?, dv: to_u32(dv, "nemo_gdp_norm dv")?, eps, _pad: 0 };
+        self.dispatch_builtin("nemo", "nemo_gdp_norm_op", &[], nargs.as_bytes(), [h, nt, 1], [64, 1, 1], 0)
+    }
+
+    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, nt, ch, scale, eps, dmin)
+    }
+
+    fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        if nt == 0 || nk == 0 { return Ok(()); }
+        arg_struct!(struct IdxScoreArgs { q_ptr: u64, w_ptr: u64, k_ptr: u64, out_ptr: u64, nt: u32, nk: u32, nh: u32, hd: u32 });
+        let args = IdxScoreArgs {
+            q_ptr: q, w_ptr: w, k_ptr: k, out_ptr: out,
+            nt: to_u32(nt, "idx_score nt")?, nk: to_u32(nk, "idx_score nk")?, nh: to_u32(nh, "idx_score nh")?, hd: to_u32(hd, "idx_score hd")?,
+        };
+        self.dispatch_builtin("nemo", "idx_score_op", &[], args.as_bytes(), [nk.div_ceil(16), nt.div_ceil(16), 1], [16, 16, 1], 0)
+    }
+
+    fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
+        if nt == 0 || nh == 0 { return Ok(()); }
+        let per = nh / nkv.max(1);
+        anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "metal: attn_sel unsupported shape nh={nh} nkv={nkv} hd={hd}");
+        arg_struct!(struct AttnSelArgs {
+            q_ptr: u64, kc_ptr: u64, vc_ptr: u64, idx_ptr: u64, cnt_ptr: u64, out_ptr: u64,
+            nh: u32, nkv: u32, hd: u32, ns: u32, scale: f32, _pad: u32,
+        });
+        let args = AttnSelArgs {
+            q_ptr: q, kc_ptr: kc, vc_ptr: vc, idx_ptr: idx, cnt_ptr: cnt, out_ptr: out,
+            nh: to_u32(nh, "attn_sel nh")?, nkv: to_u32(nkv, "attn_sel nkv")?, hd: to_u32(hd, "attn_sel hd")?, ns: to_u32(ns, "attn_sel ns")?,
+            scale, _pad: 0,
+        };
+        self.dispatch_builtin("nemo", "attn_sel_op", &[], args.as_bytes(), [nt, nkv, 1], [per * 32, 1, 1], 0)
+    }
+
+    fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        if nt == 0 || nk == 0 { return Ok(()); }
+        arg_struct!(struct NemoScoresArgs { q_ptr: u64, w_ptr: u64, k_ptr: u64, scores_ptr: u64, nt: u32, nk: u32, scale: f32, _pad: u32 });
+        let sargs = NemoScoresArgs {
+            q_ptr: q, w_ptr: w, k_ptr: k, scores_ptr: scratch,
+            nt: to_u32(nt, "nemo_select nt")?, nk: to_u32(nk, "nemo_select nk")?, scale, _pad: 0,
+        };
+        self.dispatch_builtin("nemo", "nemo_scores_op", &[], sargs.as_bytes(), [nk.div_ceil(8), nt, 1], [256, 1, 1], 0)?;
+        self.scheduler.barrier_next(&self.graph_state);
+        arg_struct!(struct NemoSelectArgs { scores_ptr: u64, ids_ptr: u64, nt: u32, nk: u32 });
+        let sel_args = NemoSelectArgs { scores_ptr: scratch, ids_ptr: ids, nt: to_u32(nt, "nemo_select nt")?, nk: to_u32(nk, "nemo_select nk")? };
+        self.dispatch_builtin("nemo", "nemo_select_op", &[], sel_args.as_bytes(), [nt, 1, 1], [256, 1, 1], 0)
+    }
+
+    fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        if nt == 0 || nh == 0 { return Ok(()); }
+        arg_struct!(struct NemoAttendArgs { q_ptr: u64, k_ptr: u64, v_ptr: u64, ids_ptr: u64, out_ptr: u64, p0: u32, nh: u32, scale: f32, _pad: u32 });
+        let args = NemoAttendArgs {
+            q_ptr: q, k_ptr: k, v_ptr: v, ids_ptr: ids, out_ptr: out,
+            p0: to_u32(p0, "nemo_attend p0")?, nh: to_u32(nh, "nemo_attend nh")?, scale, _pad: 0,
+        };
+        self.dispatch_builtin("nemo", "nemo_attend_op", &[], args.as_bytes(), [nh, nt, 1], [256, 1, 1], 0)
+    }
+
+    #[cfg(feature = "cvec")]
+    fn cvec_apply(&self, r: u64, dir: u64, s: u64, on: u64, mode: i32, layer: i32, n: usize, hc: usize, nt: usize, on_stride: i32) -> anyhow::Result<()> {
+        if n == 0 || hc == 0 || nt == 0 { return Ok(()); }
+        arg_struct!(struct CvecArgs {
+            r_ptr: u64,
+            dir_ptr: u64,
+            s_ptr: u64,
+            on_ptr: u64,
+            mode: i32,
+            layer: i32,
+            n: u32,
+            hc: u32,
+            on_stride: i32,
+            _pad: u32,
+        });
+        let args = CvecArgs {
+            r_ptr: r,
+            dir_ptr: dir,
+            s_ptr: s,
+            on_ptr: on,
+            mode,
+            layer,
+            n: to_u32(n, "cvec_apply n")?,
+            hc: to_u32(hc, "cvec_apply hc")?,
+            on_stride,
+            _pad: 0,
+        };
+        self.dispatch_builtin("ops", "cvec_apply_op", &[], args.as_bytes(), [hc, nt, 1], [128, 1, 1], 0)
+    }
+
+    fn gather_mul(&self, w: u64, ids: u64, table: u64, k: usize) -> anyhow::Result<()> {
+        if k == 0 { return Ok(()); }
+        arg_struct!(struct GatherMulArgs { w_ptr: u64, ids_ptr: u64, tab_ptr: u64, k: u32, _pad: u32 });
+        let args = GatherMulArgs { w_ptr: w, ids_ptr: ids, tab_ptr: table, k: to_u32(k, "gather_mul k")?, _pad: 0 };
+        self.dispatch_builtin("ops", "gather_mul_op", &[], args.as_bytes(), [k.div_ceil(256), 1, 1], [256, 1, 1], 0)
+    }
+
+    fn wsum(&self, y: u64, ye: u64, w: u64, k: usize, n: usize) -> anyhow::Result<()> {
+        if n == 0 { return Ok(()); }
+        arg_struct!(struct WsumArgs { y_ptr: u64, ye_ptr: u64, w_ptr: u64, k: u32, n: u32 });
+        let args = WsumArgs { y_ptr: y, ye_ptr: ye, w_ptr: w, k: to_u32(k, "wsum k")?, n: to_u32(n, "wsum n")? };
+        self.dispatch_builtin("ops", "wsum_op", &[], args.as_bytes(), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
+    }
+
+    fn add_scale(&self, x: u64, y: u64, n: usize, s: f32) -> anyhow::Result<()> {
+        if n == 0 { return Ok(()); }
+        arg_struct!(struct AddScaleArgs { x_ptr: u64, y_ptr: u64, n: u32, s: f32 });
+        let args = AddScaleArgs { x_ptr: x, y_ptr: y, n: to_u32(n, "add_scale n")?, s };
+        self.dispatch_builtin("ops", "add_scale_op", &[], args.as_bytes(), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {

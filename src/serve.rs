@@ -2129,7 +2129,12 @@ mod progress_tests {
         assert!(r.is_err());
         assert!(!chunks.is_empty());
         assert!(chunks.iter().all(|c| counts(c).2 < Some(100)), "a failed prompt must not report all of it read: {chunks:?}");
-        assert_eq!(chunks.last().map(counts), Some((Some(100), Some(40), Some(60))), "{chunks:?}");
+        // `term::PREFILLED` is process-wide, so parallel unit tests may advance it during the sleep above.
+        let last = chunks.last().map(counts);
+        assert!(
+            matches!(last, Some((Some(100), Some(40), Some(p))) if (60..100).contains(&p)),
+            "{chunks:?}"
+        );
     }
 
     #[test]

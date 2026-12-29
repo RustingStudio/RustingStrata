@@ -4425,6 +4425,22 @@ mod neon {
         std::arch::is_aarch64_feature_detected!("dotprod")
     }
 
+    // Inline `sdot` wrapper for Rust 1.95 MSRV (std::arch::aarch64::vdotq_s32 stabilized later).
+    #[inline]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn sdot_s32(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        unsafe {
+            std::arch::asm!(
+                "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                acc = inout(vreg) acc,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(pure, nomem, nostack),
+            );
+        }
+        acc
+    }
+
     #[target_feature(enable = "dotprod")]
     unsafe fn dotn_q8_0<const N: usize>(row: &[u8], xqs: [&[Q8K]; N]) -> [f32; N] {
         let mut out = [0.0f32; N];
@@ -4440,7 +4456,7 @@ mod neon {
                 let yp = unsafe { y.qs.as_ptr().add(o) };
                 let y0 = unsafe { vld1q_s8(yp) };
                 let y1 = unsafe { vld1q_s8(yp.add(16)) };
-                let acc = vdotq_s32(vdotq_s32(zero, w0, y0), w1, y1);
+                let acc = unsafe { sdot_s32(sdot_s32(zero, w0, y0), w1, y1) };
                 out[k] += db * y.d * vaddvq_s32(acc) as f32;
             }
         }
@@ -4466,7 +4482,7 @@ mod neon {
                 let yp = unsafe { y.qs.as_ptr().add(o) };
                 let y0 = unsafe { vld1q_s8(yp) };
                 let y1 = unsafe { vld1q_s8(yp.add(16)) };
-                let acc = vdotq_s32(vdotq_s32(zero, wl, y0), wh, y1);
+                let acc = unsafe { sdot_s32(sdot_s32(zero, wl, y0), wh, y1) };
                 let s = vaddvq_s32(acc);
                 let bsum = y.bs[bsi] as i32 + y.bs[bsi + 1] as i32;
                 out[k] += y.d * (db * s as f32 + mn * bsum as f32);
@@ -4497,8 +4513,8 @@ mod neon {
                 let s_hi = sm[2 * j + 1].0 as i32;
                 for k in 0..N {
                     let yp = unsafe { xqs[k][bi].qs.as_ptr().add(64 * j) };
-                    let a_lo = vdotq_s32(vdotq_s32(zero, lo0, unsafe { vld1q_s8(yp) }), lo1, unsafe { vld1q_s8(yp.add(16)) });
-                    let a_hi = vdotq_s32(vdotq_s32(zero, hi0, unsafe { vld1q_s8(yp.add(32)) }), hi1, unsafe { vld1q_s8(yp.add(48)) });
+                    let a_lo = unsafe { sdot_s32(sdot_s32(zero, lo0, vld1q_s8(yp)), lo1, vld1q_s8(yp.add(16))) };
+                    let a_hi = unsafe { sdot_s32(sdot_s32(zero, hi0, vld1q_s8(yp.add(32))), hi1, vld1q_s8(yp.add(48))) };
                     sumi[k] += vaddvq_s32(a_lo) * s_lo + vaddvq_s32(a_hi) * s_hi;
                 }
             }
@@ -4538,8 +4554,8 @@ mod neon {
                 let s_hi = sm[2 * j + 1].0 as i32;
                 for k in 0..N {
                     let yp = unsafe { xqs[k][bi].qs.as_ptr().add(64 * j) };
-                    let a_lo = vdotq_s32(vdotq_s32(zero, lo0, unsafe { vld1q_s8(yp) }), lo1, unsafe { vld1q_s8(yp.add(16)) });
-                    let a_hi = vdotq_s32(vdotq_s32(zero, hi0, unsafe { vld1q_s8(yp.add(32)) }), hi1, unsafe { vld1q_s8(yp.add(48)) });
+                    let a_lo = unsafe { sdot_s32(sdot_s32(zero, lo0, vld1q_s8(yp)), lo1, vld1q_s8(yp.add(16))) };
+                    let a_hi = unsafe { sdot_s32(sdot_s32(zero, hi0, vld1q_s8(yp.add(32))), hi1, vld1q_s8(yp.add(48))) };
                     sumi[k] += vaddvq_s32(a_lo) * s_lo + vaddvq_s32(a_hi) * s_hi;
                 }
             }
@@ -4586,7 +4602,7 @@ mod neon {
                     let yp = unsafe { xqs[k][bi].qs.as_ptr().add(128 * n) };
                     let mut s = 0i32;
                     for g in 0..8 {
-                        let acc = vdotq_s32(zero, w[g], unsafe { vld1q_s8(yp.add(16 * g)) });
+                        let acc = unsafe { sdot_s32(zero, w[g], vld1q_s8(yp.add(16 * g))) };
                         s += (sc[g] as i8 as i32) * vaddvq_s32(acc);
                     }
                     sumi[k] += s;
@@ -4618,7 +4634,7 @@ mod neon {
                 for k in 0..N {
                     let y = &xqs[k][bi];
                     let yp = unsafe { y.qs.as_ptr().add(32 * ib) };
-                    let acc = vdotq_s32(vdotq_s32(zero, wl, unsafe { vld1q_s8(yp) }), wh, unsafe { vld1q_s8(yp.add(16)) });
+                    let acc = unsafe { sdot_s32(sdot_s32(zero, wl, vld1q_s8(yp)), wh, vld1q_s8(yp.add(16))) };
                     out[k] += (db * y.d) * lsf * vaddvq_s32(acc) as f32;
                 }
             }
@@ -4642,7 +4658,7 @@ mod neon {
             for k in 0..N {
                 let y = &xqs[k][bi];
                 let yp = unsafe { y.qs.as_ptr().add(o) };
-                let acc = vdotq_s32(vdotq_s32(zero, wl, unsafe { vld1q_s8(yp) }), wh, unsafe { vld1q_s8(yp.add(16)) });
+                let acc = unsafe { sdot_s32(sdot_s32(zero, wl, vld1q_s8(yp)), wh, vld1q_s8(yp.add(16))) };
                 out[k] += db * y.d * vaddvq_s32(acc) as f32;
             }
         }
