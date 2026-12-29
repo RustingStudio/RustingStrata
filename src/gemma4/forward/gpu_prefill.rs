@@ -120,7 +120,7 @@ impl GpuG4 {
         let step = a(&pf.step);
         let step_rel = a(&pf.step_rel);
         let step_kv = a(&pf.step_kv);
-        let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
+        let dump = std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let tr = |name: &str, il: usize, b: &Buf, w: usize| -> Result<()> {
             if dump { be.sync()?; m.tr(name, il as i32, &be.get::<f32>(b, 0, t * w)?); }
             Ok(())
@@ -205,7 +205,7 @@ impl GpuG4 {
         let a = |b: &Buf| b.addr();
         be.rms_norm(a(&pf.x), n, a(&mo.router_w), a(&pf.rt), n, n, t, eps)?;
         be.gemm_dense(&mo.router, t, a(&pf.rt), n, a(&pf.logits_r), ne, 0)?;
-        if std::env::var_os("STRATA_G4_DUMP").is_some() {
+        if std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some() {
             be.sync()?;
             m.tr("ffn_moe_logits", il as i32, &be.get::<f32>(&pf.logits_r, 0, t * ne)?);
         }

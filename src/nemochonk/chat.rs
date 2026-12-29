@@ -243,7 +243,18 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
 /// model ended the reply itself (EOS). Where the card has no room for the next token the reply ends as at the context's
 /// end; the error says what is missing.
-fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
+fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, logits: Vec<f32>, n: usize, piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
+    let mut carry = None;
+    let (out, eos, full) = decode_steps(m, tok, smp, steer, logits, n, piece, &mut carry);
+    // A draft still being checked when the reply ends is not part of it: the model goes back to the token before.
+    let back = if carry.is_some() { m.rollback(None).err() } else { None };
+    (out, eos, full.or(back))
+}
+
+/// `decode`'s loop; `carry` is the draft being checked when it ends (`feed`).
+#[allow(clippy::too_many_arguments)]
+fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool,
+                carry: &mut Option<(u32, Vec<f32>)>) -> (Vec<u32>, bool, Option<anyhow::Error>) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
@@ -261,9 +272,41 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
         let was = parts.part;
         if !parts.push(tok, next, &mut piece) { return (out, false, None); }
         steer.took(next, was, parts.part, smp);
-        if i + 1 < n { match m.step(next) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
+        if i + 1 < n { match feed(m, next, i + 2 < n && m.mtp_ready(), carry) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
     }
     (out, false, None)
+}
+
+/// Feeds the model `next` and returns the logits after it. With `draft` and an MTP head it also drafts the token after
+/// `next` and feeds the model both; `carry` is that draft and the logits after it. The next token fed either is the draft,
+/// which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
+/// no room for `next`; without room for the draft beside it, `next` goes in alone.
+fn feed(m: &mut NemoModel, next: u32, draft: bool, carry: &mut Option<(u32, Vec<f32>)>) -> Result<Vec<f32>> {
+    match carry.take() {
+        Some((d, after)) if d == next => { m.accept(); return Ok(after); }
+        Some(_) => return m.rollback(Some(next)),
+        None => {}
+    }
+    if draft && let Some(d) = m.draft(next) && let Ok((now, after)) = m.verify(next, d) {
+        *carry = Some((d, after));
+        return Ok(now);
+    }
+    m.step(next)
+}
+
+/// Greedy decode of up to `n` tokens after `logits` for `bench`, drafting with the head when one is attached (the same
+/// steps as `decode_steps`). Returns the tokens taken; the model ends with no draft pending.
+pub fn decode_greedy(m: &mut NemoModel, logits: Vec<f32>, eos: &[u32], n: usize) -> Result<usize> {
+    let (mut logits, mut carry, mut k) = (logits, None, 0);
+    for i in 0..n {
+        let next = crate::ops::argmax(&logits) as u32;
+        if eos.contains(&next) { break; }
+        k += 1;
+        if i + 1 == n { break; }
+        logits = feed(m, next, i + 2 < n && m.mtp_ready(), &mut carry)?;
+    }
+    if carry.is_some() { m.rollback(None)?; }
+    Ok(k)
 }
 
 fn show(s: &str) -> bool {
@@ -281,11 +324,21 @@ fn read(m: &mut NemoModel, ids: &[u32], total: usize) -> Result<Vec<f32>> {
     })
 }
 
+/// The model, with the MTP head of `mtp` (`--mtp-model`) when given.
+fn open_model<'a>(g: &'a Gguf, mtp: Option<&'a Gguf>) -> Result<NemoModel<'a>> {
+    let mut m = NemoModel::new(g)?;
+    if let Some(h) = mtp {
+        m.attach_mtp(h)?;
+        crate::say!("nemochonk: MTP head loaded, drafting one token a step");
+    }
+    Ok(m)
+}
+
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
-pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()> {
+pub fn generate<'a>(g: &'a Gguf, prompt: &str, n: usize, mut smp: Sampler, mtp: Option<&'a Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = NemoModel::new(g)?;
+    let mut m = open_model(g, mtp)?;
     let max_ctx = m.cfg.n_ctx;
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
@@ -295,15 +348,17 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
     let (out, _, full) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
     println!();
+    let (n, ok) = m.drafts();
+    if n > 0 { crate::say!("MTP drafts accepted {ok}/{n} ({:.1}%)", 100.0 * ok as f64 / n as f64); }
     full.map_or(Ok(()), Err)
 }
 
 /// `rustingstrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
 /// turn to the cache. Reasoning prints dimmed in brackets; `budget` caps it.
-pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize) -> Result<()> {
+pub fn chat<'a>(g: &'a Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize, mtp: Option<&'a Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = NemoModel::new(g)?;
+    let mut m = open_model(g, mtp)?;
     let max_ctx = m.cfg.n_ctx;
     let mut rng = smp.rng;
     let stdin = std::io::stdin();
@@ -449,10 +504,10 @@ const CKPT_MIN_PIECE: usize = 64;
 /// cannot be cut back, so the prompt is read on from the model's state when it starts with every token fed so far,
 /// else in fast mode from the newest checkpoint it starts with (`Ckpts`; a client need not send `reasoning_content`
 /// back), else from the start.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool) -> Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mtp: Option<&'a Gguf>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
-    let mut m = NemoModel::new(g)?;
+    let mut m = open_model(g, mtp)?;
     crate::serve::warm_up(tok, |ids| { if let Err(e) = m.prefill(ids) { crate::say!("warm-up: {e:#}"); } m.reset(); })?;
     m.hold_experts();
     let max_ctx = m.cfg.n_ctx;
@@ -501,6 +556,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut alive = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
+        let d0 = m.drafts();
         let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
             Part::Think => {
                 reasoning += s;
@@ -530,7 +586,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 c
             }).collect()
         };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done,
+                                       drafts: crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::Mtp, false), d0, m.drafts()) };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {

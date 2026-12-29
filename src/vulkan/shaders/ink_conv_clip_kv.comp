@@ -1,0 +1,81 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+
+// Fused Inkling 2 K/V causal short conv (nc == 4) + head clip/RMSNorm + KV cache store (hd == 128).
+// Grid: [nkv, 1, 1], local_size_x = 128: workgroup `row` owns KV head `row` (128 channels = 128 threads),
+// processing all `nt` tokens sequentially in registers so intermediate K/V never touches DRAM.
+layout(push_constant) uniform P {
+    F32 cur;      // [nt, kw]
+    F32 w;        // [kw, 4] (F32x4 per channel)
+    F32 taps;     // [nt, nkv, 4] or 0
+    F32 hist;     // [3, kw] (updated in place)
+    F32 conv_log; // [nt, kw] or 0
+    U16 dst;      // KV cache destination (kc_new/vc_new or ds.k/ds.v)
+    I32 pos_ptr;  // device pos pointer (graphed full-attn) or 0
+    uint kw;      // nkv * 128
+    uint nt;
+    float thr;    // > 0 for K clip (qk_clip), 0 for V RMSNorm
+    float eps;
+    uint dst_at0;
+    uint dst_ring;
+    uint which;   // 0 = K, 1 = V
+} p;
+
+shared float tq[128];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint rows = gl_NumWorkGroups.x;
+    uint c = row * 128u + t;
+
+    float h0 = p.hist.v[c];
+    float h1 = p.hist.v[p.kw + c];
+    float h2 = p.hist.v[2u * p.kw + c];
+    vec4 wv = F32x4(uint64_t(p.w)).v[c];
+
+    bool has_taps = uint64_t(p.taps) != 0ul;
+    bool has_log = uint64_t(p.conv_log) != 0ul;
+    float inv_denom = fdiv(1.0, sqrt_(float(has_taps ? 9u : 5u)));
+    uint pos0 = uint64_t(p.pos_ptr) != 0ul ? uint(p.pos_ptr.v[0]) : p.dst_at0;
+    uint dst_at0 = uint64_t(p.pos_ptr) != 0ul ? (pos0 % p.dst_ring) : p.dst_at0;
+    uint mode = p.which == 0u ? KV_MODE : VKV_MODE;
+
+    for (uint tok = 0u; tok < p.nt; tok++) {
+        float xt = p.cur.v[tok * p.kw + c];
+        if (has_log) p.conv_log.v[tok * p.kw + c] = xt;
+        float acc = fma(h0, wv.x, fma(h1, wv.y, fma(h2, wv.z, xt * wv.w)));
+        if (has_taps) {
+            vec4 tv = F32x4(uint64_t(p.taps)).v[tok * rows + row];
+            acc = fma(xt, tv.x, fma(h2, tv.y, fma(h1, tv.z, fma(h0, tv.w, acc))));
+        }
+        float v = (xt + acc) * inv_denom;
+        h0 = h1; h1 = h2; h2 = xt;
+
+        float ss = block_sum(v * v);
+        float f = p.thr > 0.0
+            ? min(fdiv(p.thr, sqrt_(ss) + 1e-6), 1.0)
+            : fdiv(1.0, sqrt_(fdiv(ss, 128.0) + p.eps));
+        v *= f;
+
+        if (mode >= 4u) {
+            tq[t] = v;
+            barrier();
+            if (t < 32u) {
+                vec4 a = vec4(tq[4u * t], tq[4u * t + 1u], tq[4u * t + 2u], tq[4u * t + 3u]);
+                a = tq_wht4(a, t, false);
+                tq[4u * t] = a.x; tq[4u * t + 1u] = a.y; tq[4u * t + 2u] = a.z; tq[4u * t + 3u] = a.w;
+            }
+            barrier();
+        }
+        uint dst_pos = (dst_at0 + tok) % p.dst_ring;
+        uint dat = (dst_pos * rows + row) * 128u + t;
+        kv_put_tq_which(p.dst, dat, 128u, mode >= 4u ? tq[t] : v, sqrt_(ss) * f, true, p.which);
+    }
+
+    p.hist.v[c] = h0;
+    p.hist.v[p.kw + c] = h1;
+    p.hist.v[2u * p.kw + c] = h2;
+}

@@ -525,7 +525,7 @@ impl<'a> Hy4Model<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
+        if let Ok(dir) = std::env::var("STRATA_DS_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -1045,7 +1045,7 @@ impl<'a> Hy4Model<'a> {
         let Some((&last, head)) = toks.split_last() else { return vec![] };
         if let Some(w) = &mut self.warmup { w.start(); }
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
-        if chunk > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
+        if chunk > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_none() {
             for c in head.chunks(chunk) { self.prefill_chunk(c); crate::term::prefilled(c.len()); }
         } else {
             for &t in head { self.step_opt(t, false); }

@@ -2,6 +2,7 @@
 //! QK-norm, NORM RoPE on the local layers only, post-norms, logit scaling and tanh softcap.
 //! Separate CPU/CUDA-matvec forward (mirrors llama.cpp `muse-glimmer.cpp`), ViT-G/14 perception encoder for images
 //! (`muse-glimmer-1.5` projector) and the bundled DFlash2 drafter (`--draft-model`).
+mod dev;
 pub mod dflash;
 pub mod forward;
 
@@ -584,7 +585,7 @@ fn decode_tokens(
     mut piece: impl FnMut(&str) -> bool,
 ) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
-    let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").ok().as_deref() != Some("0");
+    let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").or_else(|_| std::env::var("STRATA_SPEC")).ok().as_deref() != Some("0");
     if lim.is_some() { df = None; }
     let fixed = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
     let max_block = df.as_ref().map_or(2, |d| d.block_size.max(2));

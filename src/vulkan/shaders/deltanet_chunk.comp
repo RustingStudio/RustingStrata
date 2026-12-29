@@ -1,0 +1,108 @@
+#version 460
+// LDS-staged low-VGPR Gated DeltaNet scan for prefill (C = 16 tokens/stage, dk = 128, dv % 16 == 0, nsnap == 0).
+// One workgroup (256 threads = 8 logical warps, L = 16 lanes/row, 2 rows/warp -> 16 dv rows) processes a full sequence
+// for one value head `vh` and 16 state rows `jb..jb+15`. Cooperatively stages 16 tokens of K, Q, V, exp2(g), beta
+// into ~17.1 KB LDS (3 WGs/CU on RDNA2), cutting VGPRs from ~139 to ~32 and eliminating global y re-reads and
+// per-token expf_ from the inner recurrence loop.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    F32 y; F32 S; F32 beta; F32 g; F32 o; F32 dtb; F32 ga;
+    uint nk; uint nv; uint ilv; uint dv; float scale; uint T; uint ych;
+} p;
+
+const float LOG2E = 1.4426950408889634;
+
+// ~17.1 KB LDS total: 3 WGs/CU on RDNA2 (24 waves/CU).
+shared vec4 sk[16u * 32u];     // 8192 B
+shared vec4 sq[16u * 32u];     // 8192 B
+shared float sv[16u * 16u];    // 1024 B
+shared float sdecay[16u];      // 64 B
+shared float sbeta[16u];       // 64 B
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = LANE;
+    uint s = lane & 15u;                    // 0..15: lane within 16-lane state row
+    uint jl = WARP * 2u + (lane >> 4u);     // 0..15: local dv row inside this WG
+    uint vh = gl_WorkGroupID.x;
+    uint kh = p.ilv != 0u ? vh / (p.nv / p.nk) : vh % p.nk;
+    uint jb = gl_WorkGroupID.y * 16u;
+    uint j = jb + jl;
+    if (jb >= p.dv) return;
+
+    bool has_o = uint64_t(p.o) != 0ul;
+    bool has_dtb = uint64_t(p.dtb) != 0ul;
+    float dtb_v = has_dtb ? p.dtb.v[vh] : 0.0;
+    float ga_v = has_dtb ? p.ga.v[vh] : 0.0;
+
+    // Load state row S[vh, j, :] (128 floats = 2 vec4 per lane across 16 lanes).
+    uint row4 = ((vh * p.dv + j) * 128u) >> 2u;
+    vec4 r0 = FV4(uint64_t(p.S)).v[row4 + s];
+    vec4 r1 = FV4(uint64_t(p.S)).v[row4 + 16u + s];
+
+    uint k_off4 = (p.nk * 128u + kh * 128u) >> 2u;
+    uint q_off4 = (kh * 128u) >> 2u;
+    uint v_off = 2u * p.nk * 128u + vh * p.dv + jb;
+    uint ych4 = p.ych >> 2u;
+
+    for (uint t0 = 0u; t0 < p.T; t0 += 16u) {
+        uint n = min(16u, p.T - t0);
+        barrier();
+
+        // Cooperatively stage K, Q, V, exp2(g), beta for n <= 16 tokens.
+        for (uint i = tid; i < n * 32u; i += 256u) {
+            uint u = i >> 5u, c4 = i & 31u;
+            uint yt4 = (t0 + u) * ych4;
+            sk[i] = FV4(uint64_t(p.y)).v[yt4 + k_off4 + c4];
+            if (has_o) sq[i] = FV4(uint64_t(p.y)).v[yt4 + q_off4 + c4];
+        }
+        if (tid < n * 16u) {
+            uint u = tid >> 4u, c = tid & 15u;
+            sv[tid] = p.y.v[(t0 + u) * p.ych + v_off + c];
+        }
+        if (tid < n) {
+            float gv = p.g.v[(t0 + tid) * p.nv + vh];
+            float bv = p.beta.v[(t0 + tid) * p.nv + vh];
+            if (has_dtb) {
+                gv = softplus(gv + dtb_v) * ga_v;
+                bv = sigmoid(bv);
+            }
+            sdecay[tid] = exp2(gv * LOG2E);
+            sbeta[tid] = bv;
+        }
+        barrier();
+
+        for (uint u = 0u; u < n; u++) {
+            uint b = u * 32u;
+            float decay = sdecay[u], bt = sbeta[u], vt = sv[u * 16u + jl];
+            vec4 k0 = sk[b + s];
+            vec4 k1 = sk[b + 16u + s];
+            r0 *= decay;
+            r1 *= decay;
+            float sk_v = dot(r0, k0) + dot(r1, k1);
+            sk_v += subgroupShuffleXor(sk_v, 8u);
+            sk_v += subgroupShuffleXor(sk_v, 4u);
+            sk_v += subgroupShuffleXor(sk_v, 2u);
+            sk_v += subgroupShuffleXor(sk_v, 1u);
+            float d = bt * (vt - sk_v);
+            r0 = fma(vec4(d), k0, r0);
+            r1 = fma(vec4(d), k1, r1);
+            if (has_o) {
+                vec4 q0 = sq[b + s];
+                vec4 q1 = sq[b + 16u + s];
+                float oq = dot(r0, q0) + dot(r1, q1);
+                oq += subgroupShuffleXor(oq, 8u);
+                oq += subgroupShuffleXor(oq, 4u);
+                oq += subgroupShuffleXor(oq, 2u);
+                oq += subgroupShuffleXor(oq, 1u);
+                if (s == 0u) p.o.v[(t0 + u) * p.nv * p.dv + vh * p.dv + j] = oq * p.scale;
+            }
+        }
+    }
+
+    FV4(uint64_t(p.S)).v[row4 + s] = r0;
+    FV4(uint64_t(p.S)).v[row4 + 16u + s] = r1;
+}

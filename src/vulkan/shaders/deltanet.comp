@@ -46,8 +46,9 @@ void main() {
     vec4 nk4[NC], nq4[NC];
     float ng, nb, nvv;
     ld(0, kh, vh, j, s, nk4, nq4, ng, nb, nvv);
+    const float LOG2E = 1.4426950408889634;
     for (uint tok = 0; tok < p.T; tok++) {
-        float kk[4 * NC], qv[4 * NC], decay = expf_(ng), bt = nb, vt = nvv;
+        float kk[4 * NC], qv[4 * NC], decay = exp2(ng * LOG2E), bt = nb, vt = nvv;
         [[unroll]] for (uint e = 0; e < 4 * NC; e++) { kk[e] = nk4[e / 4][e % 4]; qv[e] = nq4[e / 4][e % 4]; }
         if (tok + 1 < p.T) ld(tok + 1, kh, vh, j, s, nk4, nq4, ng, nb, nvv);
         precise float sk = 0.0, oq = 0.0;

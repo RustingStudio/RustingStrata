@@ -171,7 +171,7 @@ Flags apply to `chat`, `generate`, `bench` and `serve` unless noted. A load prin
 came from:
 
 ```
-settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (default), threads 6 (default), cache-ram 4096 MB
+settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (default), threads 6 (default), cache-ram 4096 MB, ctx-checkpoints 0 (step 8192)
 ```
 
 ### Model and device
@@ -209,6 +209,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
+| `--ctx-checkpoints N`, `--checkpoint-min-step N` | 8, 4096 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. NemoChonk on Vulkan: [the experts alone, as many as fit](MODELS.md#vulkan-execution). |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -243,6 +244,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 - On CPU, the default `--kv f32` preserves the legacy F32 history. Explicit `--kv f16` allocates 16-bit
   `half::f16` K/V storage with F32 accumulation and can cause normal rounding differences. GPU-only quantized or
   mixed modes are rejected on CPU, and `f32` is rejected on GPU.
+- On CPU, sliding-window attention layers use ring-buffer storage capped at the configured window;
+  full-attention layers and models using QSA retain their full history.
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
@@ -415,8 +418,10 @@ flags work with the Qwen-family models only.
   CPU fallback warnings. A smaller `--ctx` or `--chunk` can also leave more space for state and scratch.
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
-- Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
-  drafts.
+- Drafts pay most when the experts are in VRAM. With experts on the CPU it depends on the model and the card.
+  Qwen4-35B-A3B UD-Q2_K_XL with 8 to 10% of its experts in VRAM (GTX 1660 SUPER, 1.8.8) decoded 15% faster with
+  `--mtp 1` than without drafts, 7% faster with `--mtp 2` and 3% slower with `--mtp 3`. Qwen3.8-Flash-Next IQ2_XS on a
+  12 GB card, with CPU experts on most tokens, decoded slower with `--mtp 1`.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit
   bias runs without drafts.
 - `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It
@@ -662,9 +667,6 @@ in [MODELS.md](MODELS.md).
 When a request repeats the previous request's messages and adds new ones, only the new part is prefilled. The reply
 reports it as `usage.prompt_tokens_details.cached_tokens`.
 
-- For edits to long text prompts, the single-slot GPU engine keeps up to eight checkpoints within `--cache-ram`.
-  It saves at chunk boundaries roughly every 4096 tokens and reuses the longest matching checkpoint still available.
-  These checkpoints depend on live KV rows. They skip sliding windows, RPC and pipelined prefill.
 - Qwen3.6's template drops the think block of earlier replies, which forces a full prefill on each new user message.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
@@ -672,11 +674,33 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
-  by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  by the same model layout, `--ctx`, `--kv`, device split and drafts on or off; an incompatible or unreadable
+  existing file is left untouched.
   Snapshot version 3 checks the GGUF headers and sizes, adapter weights and KV layout. Use a new path
   for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
+
+### Context checkpoints
+
+A hybrid model (Qwen3.5, Qwen3.6, Qwen4, Qwen3-Next: DeltaNet and attention layers) keeps the text before a
+position in its recurrent state, which cannot be rewound, only restored from where it was saved. A request that
+rewrites or compacts its history so that only its first part remains therefore started over from the system prompt.
+The engine saves the state at chunk boundaries, every `--checkpoint-min-step` tokens (4096) while a prompt is
+prefilled, at most `--ctx-checkpoints` per slot (8), and such a request starts from the last checkpoint inside the
+part it keeps. The answer is the same as without checkpoints. `--ctx-checkpoints 0` turns it off.
+
+- A checkpoint is a copy of the recurrent state in host memory, without K/V rows (they stay in the slot's cache).
+  It lives in `--cache-ram` with the parked conversations, which take precedence: when a parked conversation needs
+  room, the oldest checkpoint goes first. A slot keeps at most `--ctx-checkpoints`; `--cache-ram 0` keeps none.
+  `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
+- The checkpoints of a slot go with the K/V rows they name: when the slot is reset, when a parked conversation is
+  taken back, and when a K/V window starts. Those past the position a request starts from go with it.
+- Under `--parallel`, a request goes to the slot whose state it continues the furthest, a checkpoint included, so a
+  rewritten or compacted request lands on its conversation's slot. Checkpoints are taken at chunk boundaries: a
+  `--checkpoint-min-step` below `--chunk` gives one every chunk.
+- Not with `--rpc`, a K/V window, image prompts, or a model split over two devices under `--parallel 1` (that
+  pipelined prefill takes none). Not saved to disk (`--prompt-cache`, slot files) yet.
 
 ### Slot save and restore
 
@@ -765,6 +789,15 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 - `STRATA_HUGEPAGE=1` made decode slower on a model larger than RAM (about 69-78 against 115 tok/s). Leave it off there.
 
 ## Test and tuning variables
+
+The model-specific name wins if both names are set. Existing scripts can keep using the old names.
+
+| Shared name | Model-specific names | Meaning |
+|---|---|---|
+| `STRATA_DUMP` | `STRATA_DS_DUMP`, `STRATA_GLM_DUMP`, `STRATA_G4_DUMP` | Directory for tensor dumps on models with these hooks. Dumping can change prefill chunking. |
+| `STRATA_FORCE` | `STRATA_GLM_FORCE`, `STRATA_G4_FORCE` | File of comma-separated token IDs for teacher forcing. |
+| `STRATA_TOP5` | `STRATA_GLM_TOP5`, `STRATA_G4_TOP5` | Print the top five log probabilities each step when set, including when set to 0. |
+| `STRATA_SPEC` | `STRATA_MUSE_SPEC`, `STRATA_RAON_SPEC` | Set to 0 to disable drafting in Muse or Raon. |
 
 | Variable | What it does |
 |---|---|

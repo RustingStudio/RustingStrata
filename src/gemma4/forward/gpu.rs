@@ -184,6 +184,8 @@ fn up_v(be: &dyn Backend, v: &[f32]) -> Result<Buf> {
 }
 
 impl GpuG4 {
+    pub(super) fn backend_name(&self) -> &'static str { self.be.name() }
+
     /// None unless `STRATA_G4_RESIDENT` is set.
     pub fn open(m: &Gemma4Model, ctx: usize) -> Result<Option<GpuG4>> {
         if std::env::var_os("STRATA_G4_RESIDENT").is_none() { return Ok(None); }
@@ -206,7 +208,9 @@ impl GpuG4 {
         let rot = m.rope_freqs.iter().take_while(|&&f| f == 1.0).count();
         ensure!(m.rope_freqs[rot..].iter().all(|&f| f >= 1e20), "rope_freqs is not 1 up to a pair and huge after it");
         let kind = std::env::var("STRATA_DS_BACKEND").ok();
-        let be = crate::backend::open(kind.as_deref(), 0)?;
+        let devices = std::env::var("STRATA_DS_DEVICES").unwrap_or_else(|_| "0".into());
+        let device = devices.trim().parse::<usize>().map_err(|_| anyhow::anyhow!("resident Gemma 4 needs a single --device, got {devices}"))?;
+        let be = crate::backend::open(kind.as_deref(), device)?;
         // `--vram-margin` when given, else 3 GiB: the K/V cache and scratch are allocated after the weights.
         let margin = match crate::deepseek::mat::dev_margin() { 0 => 3072 << 20, b => b };
         be.set_vram_margin(margin);
@@ -377,7 +381,7 @@ impl GpuG4 {
         ensure!(pos < self.ctx, "resident decode: position {pos} is past the {} reserved for the K/V cache", self.ctx);
         // Once, before the retry loop: a retried token must not shift the cache twice.
         self.compact_swa(pos, 1, m.cfg.window)?;
-        let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
+        let dump = std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let mut last = None;
         let logits = loop {
             let seq = self.worker.as_mut().map_or(0, |w| w.begin());
@@ -426,7 +430,7 @@ impl GpuG4 {
         let step = a(&self.step);
         let step_row = a(&self.step_row);
         // test aid: STRATA_G4_DUMP writes the host forward's trace points from the card, one sync each
-        let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
+        let dump = std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let tr = |name: &str, il: usize, b: &Buf, n: usize| -> Result<()> {
             if dump { be.sync()?; m.tr(name, il as i32, &be.get::<f32>(b, 0, n)?); }
             Ok(())

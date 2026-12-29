@@ -216,7 +216,7 @@ impl<'a> KolibriModel<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
+        if let Ok(dir) = std::env::var("STRATA_DS_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -369,7 +369,7 @@ impl<'a> KolibriModel<'a> {
             Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, gate_sh, up_sh, down_sh } => {
                 let ne = cfg.n_expert;
                 // The shared expert rides with the routed ones on the GPU (weight 1); a tensor dump keeps it apart.
-                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() || crate::deepseek::mat::dev_info().is_none();
+                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some() || crate::deepseek::mat::dev_info().is_none();
                 let y = if apart { matvec_many(&[*gate_inp, *gate_sh, *up_sh], cur, 0) } else { matvec_many(&[*gate_inp], cur, 0) };
                 let (logits, sh) = y.split_at(ne);
                 self.tr("ffn_moe_logits", il as i32, logits);
@@ -547,7 +547,7 @@ impl<'a> KolibriModel<'a> {
     /// once, so on a machine whose RAM does not hold the experts a larger chunk means less disk traffic per token.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         let Some((&last, head)) = toks.split_last() else { return vec![] };
-        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 1024 });
         for c in head.chunks(chunk.max(1)) { self.forward(c, false); crate::term::prefilled(c.len()); }
         self.step(last)

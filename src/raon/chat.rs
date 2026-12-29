@@ -174,7 +174,7 @@ fn decode(
 ) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
     // A grammar or bias checks each token, so the drafts are off then.
-    let spec_on = lim.is_none() && std::env::var("STRATA_RAON_SPEC").ok().as_deref() != Some("0");
+    let spec_on = lim.is_none() && std::env::var("STRATA_RAON_SPEC").or_else(|_| std::env::var("STRATA_SPEC")).ok().as_deref() != Some("0");
     if lim.is_some() { df = None; }
     let (mut out, mut shown) = (Vec::new(), 0);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {

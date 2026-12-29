@@ -335,12 +335,13 @@ mod tests {
     #[test]
     fn shared_memory_of_every_weight_kernel_and_type() {
         use crate::quant::GgmlType;
-        // The kernels `Vk::preflight` reaches, with the extra constants of gemv_q (NT) and gemv_f (NT, 32 * wpb).
-        let kernels = ["gemm_f", "gemm_f_dp", "gemm_fs", "gemmi", "gemmi_dp", "gemmi_s", "gemmi_16", "gemmi_s_16", "gemv_q", "gemv_f", "moe_gemv_q",
+        // The kernels `Vk::preflight` reaches, with the extra constants of gemv_q (NT), gemv_f (NT, 32 * wpb) and
+        // gemm*_r2 (XM, local_size_x, MIN_CNT, MAX_CNT).
+        let kernels = ["gemm_f", "gemm_f_dp", "gemm_f_r2", "gemm_fs", "gemmi", "gemmi_dp", "gemmi_r2", "gemmi_s", "gemmi_16", "gemmi_s_16", "gemmi_r", "gemmi_rt", "gemv_q", "gemv_f", "moe_gemv_q",
             "moe_gemv_f", "dequant"];
         let mut worst = (0u32, String::new(), Vec::new());
         // Kernels a device without cooperative matrices runs (the V100): `gemm_raw` picks the _dp ones.
-        let v100 = ["gemm_f_dp", "gemmi_dp", "gemv_q", "gemv_f", "moe_gemv_q", "moe_gemv_f", "dequant"];
+        let v100 = ["gemm_f_dp", "gemm_f_r2", "gemmi_dp", "gemmi_r2", "gemv_q", "gemv_f", "moe_gemv_q", "moe_gemv_f", "dequant"];
         let mut worst_v100 = (0u32, String::new(), Vec::new());
         // All ids `from_u32` knows, up to the in-memory MXFP8 (141) and the trellis types (143 to 146).
         let mut seen = vec![];
@@ -355,6 +356,7 @@ mod tests {
                 let extra: &[u32] = match k {
                     "gemv_q" => &[4],  // NT, the most inputs a GEMV takes
                     "gemv_f" => &[4, 256],  // NT, 32 * wpb for a tall matrix
+                    "gemm_f_r2" | "gemmi_r2" => &[64, 256, 0, 128],
                     _ => &[],
                 };
                 vec![(k, [&ws[..], extra].concat())]
@@ -400,6 +402,14 @@ mod tests {
             let bytes = shared_bytes("attn_prefill_gather", &[0, g], 0).unwrap();
             assert!(bytes <= 49152, "attn_prefill_gather with G {g} needs {bytes} bytes (> 49152)");
         }
+        for hd in [64u32, 128, 256] {
+            for mode in [0u32, 1, 2, 3, 4, 7] {
+                let bytes = shared_bytes_split("attn_prefill_tile", &[0, hd], mode, mode).unwrap();
+                assert!(bytes <= 33 << 10, "attn_prefill_tile hd={hd} mode={mode} needs {bytes} bytes (> 33 KB)");
+            }
+        }
+        let dc = shared_bytes("deltanet_chunk", &[], 0).unwrap();
+        assert!(dc <= 20480, "deltanet_chunk needs {dc} bytes (> 20 KB)");
     }
 
     /// The int8-dot tile kernel declares the union of the family's LDS -- sk8 (the q8/q2/q5 dot words; q4's 1024

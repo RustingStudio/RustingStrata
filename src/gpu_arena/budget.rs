@@ -499,12 +499,31 @@ impl DeviceLedger {
         self.host_mapped_bytes = mapped_bytes;
     }
 
+    /// Update one subsystem's contribution to the host pinned and mapped counters without
+    /// overwriting bytes recorded by other subsystems (e.g. host KV alongside dense streaming).
+    pub fn update_host_memory(
+        &mut self,
+        prev_pinned: usize,
+        new_pinned: usize,
+        prev_mapped: usize,
+        new_mapped: usize,
+    ) {
+        self.host_pinned_bytes = self
+            .host_pinned_bytes
+            .saturating_sub(prev_pinned)
+            .saturating_add(new_pinned);
+        self.host_mapped_bytes = self
+            .host_mapped_bytes
+            .saturating_sub(prev_mapped)
+            .saturating_add(new_mapped);
+    }
+
     /// Reconcile the ledger against live backend `free_now` without double-counting our own
     /// committed allocations:
     /// - `expected_free = free_at_open.saturating_sub(allocated_bytes)`
     /// - If `free_now < expected_free`, the difference is external memory pressure (another process,
     ///   driver overhead, or UMA host RAM consumption).
-    /// - `available_bytes` is lowered by `external_pressure_bytes`, never counting our own allocations twice.
+    /// - Discrete cards keep the opening limit. Shared heaps can grow as host pages are reclaimed.
     pub fn reconcile(&mut self, free_now: usize) {
         self.reconcile_pending(free_now, 0);
     }
@@ -519,7 +538,13 @@ impl DeviceLedger {
             .saturating_sub(pending);
         let expected_free = self.free_at_open.saturating_sub(allocated);
         self.external_pressure_bytes = expected_free.saturating_sub(free_now);
-        self.budget.available_bytes = self.free_at_open.saturating_sub(self.external_pressure_bytes);
+        // On UMA the opening sample may include reclaimable host pages. Count only live
+        // allocations beside current free space. Pending buffers still come out of that space.
+        self.budget.available_bytes = if self.uma {
+            allocated.saturating_add(free_now).min(self.total_vram_bytes)
+        } else {
+            self.free_at_open.saturating_sub(self.external_pressure_bytes)
+        };
         self.recompute_uncommitted();
     }
 
@@ -884,6 +909,24 @@ mod tests {
     }
 
     #[test]
+    fn shared_heap_can_recover_room_without_counting_pending_buffers_twice() {
+        let mib = 1usize << 20;
+        for uma in [false, true] {
+            let mut l = DeviceLedger::new(2048 * mib, 1200 * mib, 100 * mib, uma, StorageStrategy::Contiguous);
+            l.set_category(BudgetCategory::ResidentDense, 600 * mib);
+            l.set_category(BudgetCategory::PrefillScratch, 200 * mib);
+            l.reconcile_pending(1000 * mib, 200 * mib);
+            assert_eq!(l.budget.available_bytes, if uma { 1600 } else { 1200 } * mib);
+            assert_eq!(l.budget.uncommitted_bytes, if uma { 700 } else { 300 } * mib);
+            l.reconcile_pending(usize::MAX, 200 * mib);
+            assert_eq!(l.budget.available_bytes, if uma { 2048 } else { 1200 } * mib);
+            l.reconcile_pending(400 * mib, 200 * mib);
+            assert_eq!(l.budget.uncommitted_bytes, 100 * mib);
+            assert!(l.budget.check_invariants());
+        }
+    }
+
+    #[test]
     fn device_ledger_uma_external_pressure_and_replacement_peak() {
         let mut ledger = DeviceLedger::new(2 << 30, 1800 << 20, 256 << 20, true, StorageStrategy::Contiguous);
         assert!(ledger.uma);
@@ -1245,5 +1288,36 @@ mod tests {
         assert_eq!(ledger.external_pressure_bytes, 50 << 20);
         assert_eq!(ledger.budget.kv_cache_bytes, 256 << 20);
         assert_eq!(ledger.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn device_ledger_update_host_memory_composes_with_other_subsystems() {
+        let mut ledger = DeviceLedger::new(8 << 30, 8 << 30, 512 << 20, false, StorageStrategy::Contiguous);
+
+        // Dense streaming (#472) registers pinned + mapped host memory first.
+        ledger.update_host_memory(0, 64 << 20, 0, 128 << 20);
+        assert_eq!(ledger.host_pinned_bytes, 64 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 128 << 20);
+
+        // Host KV adds its mapped allocation without overwriting dense streaming.
+        ledger.update_host_memory(0, 0, 0, 512 << 20);
+        assert_eq!(ledger.host_pinned_bytes, 64 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 640 << 20);
+
+        // Host KV resizes downward; dense streaming's pinned and mapped bytes remain intact.
+        ledger.update_host_memory(0, 0, 512 << 20, 256 << 20);
+        assert_eq!(ledger.host_pinned_bytes, 64 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 384 << 20);
+
+        // Dense streaming updates its pinned/mapped share; host KV's 256 MiB remains intact.
+        ledger.update_host_memory(64 << 20, 32 << 20, 128 << 20, 0);
+        assert_eq!(ledger.host_pinned_bytes, 32 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 256 << 20);
+
+        // Releasing dense streaming leaves only host KV.
+        ledger.update_host_memory(32 << 20, 0, 0, 0);
+        assert_eq!(ledger.host_pinned_bytes, 0);
+        assert_eq!(ledger.host_mapped_bytes, 256 << 20);
+        assert_eq!(ledger.allocated_bytes(), 0);
     }
 }

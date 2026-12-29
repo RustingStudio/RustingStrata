@@ -21,6 +21,12 @@ mod stream_cli;
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
 struct Cli {
+    /// Arm the RAM watchdog and working-set governor (opt-in SSD-wear protection; default off). When armed, the
+    /// watchdog hard-exits (code 3) if available RAM collapses toward the STRATA_RAM_FLOOR_MB floor (default
+    /// 2048 MiB) before pagefile spill can wear the SSD; the governor sheds clean file pages under pressure.
+    /// Library embedding: call `rusting_strata::memory::enable_ram_guards()` instead.
+    #[arg(long, global = true)]
+    watchdog: bool,
     /// Without a command, strata serves the chat page on 127.0.0.1:8080 on the GPU (else the CPU) and opens it in
     /// the browser.
     #[command(subcommand)]
@@ -255,6 +261,15 @@ struct Engine {
     /// that continues one of them takes it back instead of prefilling it again. 0 keeps none.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
+    /// Context checkpoints per slot (GPU, models with recurrent layers): while a prompt is prefilled, its state is
+    /// saved to host memory every `--checkpoint-min-step` tokens at least, so a request that keeps only an earlier
+    /// part of a conversation resumes from there instead of from its system prompt. They live in `--cache-ram`
+    /// with the parked conversation states, which take precedence. 0 keeps none.
+    #[arg(long, default_value_t = rusting_strata::gpu_model::CK_DEFAULT)]
+    ctx_checkpoints: usize,
+    /// Minimum spacing between context checkpoints, in tokens (`--ctx-checkpoints`).
+    #[arg(long, default_value_t = rusting_strata::gpu_model::CK_STEP, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    checkpoint_min_step: usize,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -889,8 +904,12 @@ impl Engine {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
         // A model without an MTP head takes the head file next to it, unless a draft file is given, `--mtp 0`, or `--resident-layers`.
-        if self.gpu && self.resident_layers.is_none() && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
-            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
+        // NemoChonk drafts only when `--mtp` asks for it, on the CPU too.
+        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+        let looks = if arch == rusting_strata::nemochonk::ARCH { self.mtp.is_some_and(|n| n > 0) && !has_nextn_block(&g) }
+            else { self.gpu && self.mtp != Some(0) && !model_has_mtp(&g, false) && !arch.is_empty() && !rusting_strata::config::OWN_ARCHS.contains(&arch) };
+        let given = if arch == rusting_strata::nemochonk::ARCH { self.nemo_head_path() } else { self.aux_model_path() };
+        if looks && self.resident_layers.is_none() && given.is_none()
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -1205,6 +1224,15 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        // RAM guards (watchdog + working-set governor): opt-in via --watchdog
+        // (or memory::enable_ram_guards() for library embedding); no-op unless
+        // enabled. When enabled, armed at runner entry — before fill, prefill
+        // and decode, independent of bounded mode, projection registration,
+        // window state or the bounded latch (the watchdog is the last-resort
+        // disk guard; see memory::arm_ram_guards). Spawn is once-per-process;
+        // generate-class commands also arm at run() entry so models that never
+        // reach a runner (own-arch/Spark CPU paths) are covered too.
+        rusting_strata::memory::arm_ram_guards();
         let use_gpu = check_runner_admission(&m.cfg, self.gpu, self.cpu_fallback)?;
         self.validate_streaming_cli()?;
         if self.resident_layers.is_none() && let Some(cap) = self.ram_cap() {
@@ -1293,10 +1321,11 @@ impl Engine {
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
             };
-            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
+            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB, ctx-checkpoints {} (step {})",
             e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, chunk_cal), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, short_cal),
-            threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
+            threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram,
+            e.ctx_checkpoints, e.checkpoint_min_step);
             if rusting_strata::cpu_moe::avx_vnni_supported() {
                 let vnni_on = std::env::var("STRATA_NO_AVXVNNI").as_deref() != Ok("1");
                 let src = if get("avx_vnni").is_some() { "calibration" } else if !vnni_on { "flag" } else { "default" };
@@ -1433,10 +1462,11 @@ impl Engine {
         self.log_streaming_model(&g, m.cfg.n_layer, stream_cfg);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
+        if self.prompt_cache.is_some() && g.cache_ram == 0 {
+            g.cache_ram = 2048 << 20;
+        }
+        g.set_ctx_checkpoints(self.ctx_checkpoints, self.checkpoint_min_step);
         if let Some(p) = &self.prompt_cache {
-            if g.cache_ram == 0 {
-                g.cache_ram = 2048 << 20;
-            }
             let path = prompt_cache_path(p, model);
             if let Err(e) = g.load_prompt_cache(&path) {
                 say!("warning: could not load prompt cache {}: {e:#}", path.display());
@@ -1539,6 +1569,13 @@ impl Engine {
     fn ple_rows(&self) -> Option<PleRows> {
         self.ple_rows.as_deref().map(|r| match r { "ram" => PleRows::Ram, "disk" => PleRows::Disk, _ => PleRows::Auto })
     }
+    /// The file NemoChonk takes its MTP head from: the `--mtp-model` file (`open_model` sets it to the head next to a
+    /// model without one), else the main file when `--mtp` asks for drafts and the file holds the head.
+    fn nemo_head<'a>(&self, g: &'a Gguf, aux: &'a Option<Gguf>) -> Option<&'a Gguf> {
+        aux.as_ref().or_else(|| (self.mtp.is_some_and(|n| n > 0) && has_nextn_block(g)).then_some(g))
+    }
+    /// The head file to open for NemoChonk: `--mtp-model` only, since `own_warn` says `--draft-model` is ignored.
+    fn nemo_head_path(&self) -> Option<&Path> { self.mtp_model.as_deref() }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -1587,6 +1624,15 @@ impl Engine {
             if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
                 say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
             }
+            return;
+        }
+        // NemoChonk drafts one token a step with the MTP head of `--mtp-model`, or of the main file with `--mtp`.
+        if arch == rusting_strata::nemochonk::ARCH {
+            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if self.mtp_model.is_none() && self.mtp.is_some_and(|n| n > 0) && !has_nextn_block(g) {
+                say!("warning: '{arch}' drafts only with an MTP head: there is none in the file or next to it, so --mtp is ignored");
+            }
+            if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with the MTP head: --draft-model and --spec-type are ignored"); }
             return;
         }
         // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
@@ -2971,16 +3017,23 @@ fn preset_flag(a: &clap::Arg, key: &str, vals: &[String]) -> Option<Vec<std::ffi
 /// `name = value` lines with the names of the flags (`ctx = 32768`, `kv = "q8"`, `fixed_experts = true`,
 /// `device = [0, 1]`) and `#` comments. A key that is a flag of another command is skipped, so one preset serves
 /// `serve`, `chat` and `calibrate`; a key that is no flag at all is an error.
+/// Index of the subcommand token in argv (after argv0 and any global flags such as `--watchdog`), if present.
+fn subcommand_at(s: &[String]) -> Option<usize> {
+    let root = <Cli as clap::CommandFactory>::command();
+    s.iter().enumerate().skip(1).find(|(_, a)| root.find_subcommand(*a).is_some()).map(|(i, _)| i)
+}
+
 fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::OsString>> {
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let Some(i) = s.iter().position(|a| a == "--preset" || a.starts_with("--preset=")) else { return Ok(args) };
     let path = PathBuf::from(match s[i].strip_prefix("--preset=") { Some(p) => p, None => s.get(i + 1).context("--preset needs a file")? });
     let root = <Cli as clap::CommandFactory>::command();
-    let sub = s.get(1).and_then(|n| root.find_subcommand(n))
+    let at = subcommand_at(&s)
         .with_context(|| format!("--preset goes after a command, as in `rustingstrata serve --preset {}`", path.display()))?;
-    let given = given_flags(sub, &s[2..]);
+    let sub = root.find_subcommand(&s[at]).expect("subcommand_at found a subcommand");
+    let given = given_flags(sub, &s[at + 1..]);
     let text = std::fs::read_to_string(&path).with_context(|| format!("--preset {}", path.display()))?;
-    let (mut out, mut set) = (args[..2].to_vec(), vec![]);
+    let (mut out, mut set) = (args[..=at].to_vec(), vec![]);
     for (n, k, vals) in parse_preset(&text).with_context(|| path.display().to_string())? {
         let key = k.replace('_', "-");
         anyhow::ensure!(key != "router", "{}:{n}: `router` cannot go in a preset: give --router on the command line", path.display());
@@ -2992,7 +3045,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
         out.extend(preset_flag(&a, &key, &vals).with_context(|| format!("{}:{n}: `{k}` is true or false", path.display()))?);
         set.push(key);
     }
-    out.extend_from_slice(&args[2..]);
+    out.extend_from_slice(&args[at + 1..]);
     let _ = PRESET.set((path, set));
     Ok(out)
 }
@@ -3001,7 +3054,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
 /// each model section's engine, parsed from the command line, the section and those flags (in that order of precedence).
 fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi::OsString>, Option<RouterFile>)> {
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    if s.get(1).map(String::as_str) != Some("serve") { return Ok((args, None)) }
+    let Some(sub_at) = subcommand_at(&s).filter(|&i| s[i] == "serve") else { return Ok((args, None)) };
     let Some(i) = s.iter().position(|a| a == "--router" || a.starts_with("--router=")) else { return Ok((args, None)) };
     let path = PathBuf::from(match s[i].strip_prefix("--router=") { Some(p) => p, None => s.get(i + 1).context("--router needs a file")? });
     anyhow::ensure!(!s.iter().any(|a| a == "--preset" || a.starts_with("--preset=")), "--router holds the flags of every model above its first section: give it without --preset");
@@ -3011,7 +3064,7 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
     let root = <Cli as clap::CommandFactory>::command();
     let serve = root.find_subcommand("serve").expect("serve is a command");
     let engine_flags = <Engine as clap::Args>::augment_args(clap::Command::new("engine"));
-    let given = given_flags(serve, &s[2..]);
+    let given = given_flags(serve, &s[sub_at + 1..]);
     let at = |n: usize| format!("{}:{n}", path.display());
     // Above the first section: flags of serve, for the server and every model.
     let mut star: Vec<(clap::Id, Vec<std::ffi::OsString>)> = vec![];
@@ -3022,9 +3075,9 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         let a = find_flag(serve, &key).with_context(|| format!("{}: `{k}` is not a flag of serve", at(*n)))?;
         star.push((a.get_id().clone(), preset_flag(&a, &key, vals).with_context(|| format!("{}: `{k}` is true or false", at(*n)))?));
     }
-    let mut out = args[..2].to_vec();
+    let mut out = args[..=sub_at].to_vec();
     out.extend(star.iter().filter(|(id, _)| !shadowed(id, &given)).flat_map(|x| x.1.iter().cloned()));
-    out.extend_from_slice(&args[2..]);
+    out.extend_from_slice(&args[sub_at + 1..]);
     let mut entries = vec![];
     for (line, alias, lines) in &sections {
         let (mut model, mut own) = (None, Vec::<(clap::Id, Vec<std::ffi::OsString>)>::new());
@@ -3046,10 +3099,10 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         }
         let model = model.with_context(|| format!("{}: [{alias}] needs `model = PATH` or a Hugging Face `owner/repo/file.gguf`", at(*line)))?;
         let own_ids: Vec<clap::Id> = own.iter().map(|o| o.0.clone()).collect();
-        let mut argv = args[..2].to_vec();
+        let mut argv = args[..=sub_at].to_vec();
         argv.extend(star.iter().filter(|(id, _)| !shadowed(id, &given) && !shadowed(id, &own_ids)).flat_map(|x| x.1.iter().cloned()));
         argv.extend(own.iter().filter(|(id, _)| !shadowed(id, &given)).flat_map(|x| x.1.iter().cloned()));
-        argv.extend_from_slice(&args[2..]);
+        argv.extend_from_slice(&args[sub_at + 1..]);
         let m = cli_command().try_get_matches_from(&argv).map_err(|e| anyhow::anyhow!("{}: [{alias}]: {e}", at(*line)))?;
         let ctx_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine));
         let device_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine));
@@ -3197,7 +3250,14 @@ fn start() -> anyhow::Result<()> {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var("STRATA_PLE", p) };
     }
-    let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit());
+    // Opt-in RAM guards (default off): enable before run() on every path,
+    // including the no-subcommand default-serve fallback below (which
+    // re-parses from scratch and would lose the original argv flag).
+    if cli.watchdog {
+        rusting_strata::memory::enable_ram_guards();
+    }
+    let Some(cmd) = cli.cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
         let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
         engine.cpu_fallback = true;
@@ -3219,6 +3279,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     if std::arch::is_x86_feature_detected!("avx2") {
         say!("warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with \
                    RUSTFLAGS=\"-C target-cpu=native\" (or x86-64-v3), or use a release binary.");
+    }
+    // Arm the RAM guards (watchdog + working-set governor) for every
+    // generate-class command, all architectures — opt-in via --watchdog
+    // (enable_ram_guards() for library embedding), once-per-process and a
+    // no-op unless enabled: models that never reach Engine::runner
+    // (own-arch/Spark CPU paths) still get spill protection when armed.
+    // Info/tokenize/stats/update/check/interface/calibrate do not arm.
+    if matches!(&cmd, Cmd::RpcWorker { .. } | Cmd::Score { .. } | Cmd::Generate { .. } | Cmd::Perplexity { .. } | Cmd::Bench { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }) {
+        rusting_strata::memory::arm_ram_guards();
     }
     match cmd {
         Cmd::Stats => {
@@ -3442,7 +3511,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler());
+                let aux_g = open_mtp_gguf(engine.nemo_head_path())?;
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), engine.nemo_head(&g, &aux_g));
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -4021,7 +4091,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
+                let aux_g = open_mtp_gguf(engine.nemo_head_path())?;
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, engine.nemo_head(&g, &aux_g));
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -4842,7 +4913,48 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_cascade, rusting_strata::cascade::Cascade);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel);
+/// `strata bench` for NemoChonk: with `--mtp` or `--mtp-model` the decode drafts with the head, and the drafts accepted are printed
+/// after each prompt length.
+fn bench_nemochonk(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
+    use rusting_strata::nemochonk::{chat, forward::NemoModel};
+    rusting_strata::deepseek::chat::gpu_defaults();
+    let tok = Tokenizer::from_gguf(g)?;
+    let aux = open_mtp_gguf(engine.nemo_head_path())?;
+    let mut m = NemoModel::new(g)?;
+    let head = engine.nemo_head(g, &aux);
+    if let Some(h) = head { m.attach_mtp(h)?; }
+    let eos = tok.eos_ids();
+    let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first (page cache cold is load time, not prefill speed).
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?)?; }
+    for &n in pp {
+        let ids = prose(&tok, n)?;
+        let (mut p, mut d) = (Vec::new(), Vec::new());
+        let d0 = m.drafts();
+        for _ in 0..reps {
+            m.reset();
+            let t = Instant::now();
+            let logits = m.prefill(&ids)?;
+            p.push(n as f64 / t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            let k = chat::decode_greedy(&mut m, logits, &eos, tg)?;
+            d.push(k as f64 / t.elapsed().as_secs_f64());
+        }
+        let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
+        let d1 = m.drafts();
+        let acc = if d1.0 > d0.0 { format!(" | drafts accepted {}/{}", d1.1 - d0.1, d1.0 - d0.0) } else { String::new() };
+        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s{acc}", prefill.text(), decode_stat.text());
+        results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
+    }
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let meta = BenchMeta {
+        backend, backend_arg: engine.backend.as_deref(),
+        device: if backend == "cpu" { &[] } else { &engine.device },
+        model, ctx: engine.ctx, chunk: 1, kv: &engine.kv, mtp: usize::from(head.is_some()), tg, reps,
+    };
+    write_bench_json(json_out, &meta, &results, expert.as_ref())
+}
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
     let mut k = 0;
     m.drafts = (0, 0);
@@ -4852,6 +4964,10 @@ bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4M
 }, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
 bench_tokenwise!(bench_muse, rusting_strata::muse_glimmer::forward::MuseModel);
+
+fn gemma_bench_backend(resident: Option<&'static str>, shared: impl FnOnce() -> Option<&'static str>) -> &'static str {
+    resident.or_else(shared).unwrap_or("cpu")
+}
 
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.
 fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
@@ -4881,7 +4997,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
-    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let backend = gemma_bench_backend(m.resident_backend(), || rusting_strata::deepseek::mat::dev_info().map(|d| d.0));
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
@@ -5349,6 +5465,9 @@ fn model_has_mtp(g: &Gguf, aux: bool) -> bool {
     let nextn = g.get(&format!("{arch}.nextn_predict_layers")).ok().and_then(|v| v.as_u64()).unwrap_or(0);
     nextn > 0 || g.meta.keys().any(|k| k.starts_with("dflash.") || k.starts_with("eagle3."))
 }
+
+/// Whether the file itself holds the tensors of an MTP block; `nextn_predict_layers` alone does not say so.
+fn has_nextn_block(g: &Gguf) -> bool { g.tensors.keys().any(|k| k.ends_with(".nextn.eh_proj.weight")) }
 
 /// An MTP head GGUF (`Gguf::is_mtp_head`) next to `model` that fits its architecture and width: `mtp-<model file
 /// name>` first, else the only head in the folder. Several heads and none named for the model: none is taken.
@@ -6078,6 +6197,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         stop
     }} }
+    memory::mark_decode_started();
     'outer: while out.len() < n {
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
@@ -6826,12 +6946,13 @@ impl Serving {
                     if !adm.is_empty() && !(fits(&s.chats[j]) && fits(&adm[0].1)) { break; }
                     let Job::Chat { ids, keep, owner, #[cfg(feature = "cvec")] cvec, .. } = &s.chats[j] else { break };
                     let Some(sl) = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
-                        let (sv, o) = g.slot_saved(i);
+                        // The saved state the prompt extends, or with `--ctx-checkpoints` a checkpoint it continues;
+                        // only states taken under the request's control vector setting.
                         #[cfg(feature = "cvec")]
-                        let cv_ok = !g.has_cvec() || g.slot_saved_cvec(i) == *cvec;
+                        let cvr = *cvec;
                         #[cfg(not(feature = "cvec"))]
-                        let cv_ok = true;
-                        (if o == *owner && cv_ok && ids[..*keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                        let cvr = false;
+                        (g.slot_match(i, ids, *keep, *owner, cvr), std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // Held while the rest are chosen, so that `next_chat` counts it against its key.
                     (s.held[sl], s.who[sl]) = (true, *owner);
@@ -7135,6 +7256,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
+        aux_g = if arch == rusting_strata::nemochonk::ARCH { open_mtp_gguf(engine.nemo_head_path())? } else { None };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
@@ -7145,7 +7267,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, engine.nemo_head(&g, &aux_g))?,
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
@@ -8988,6 +9110,16 @@ mod flag_tests {
         assert_eq!(given.margin_spec(), ["0"]);
     }
 
+    /// NemoChonk ignores `--draft-model`: the file must not be opened as its MTP head, nor hide `--mtp-model`.
+    #[test]
+    fn nemochonk_takes_its_head_from_mtp_model_only() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let head = |args: &[&str]| <T as clap::Parser>::parse_from([&["t"], args].concat()).e.nemo_head_path().map(|p| p.to_path_buf());
+        assert_eq!(head(&["--draft-model", "d.gguf"]), None);
+        assert_eq!(head(&["--draft-model", "d.gguf", "--mtp-model", "h.gguf"]), Some("h.gguf".into()));
+    }
+
     #[test]
     fn load_options_apply_and_validate() {
         #[derive(clap::Parser)]
@@ -9514,6 +9646,14 @@ mod calibrate_cli_tests {
         assert_eq!(calib_backend_name(&s, &measured), "vulkan");
         s.backend = Some("cuda".into());
         assert_eq!(calib_backend_name(&s, &measured), "vulkan");
+    }
+
+    #[test]
+    fn gemma_bench_uses_the_open_backend_for_calibration() {
+        use super::gemma_bench_backend as backend;
+        assert_eq!(backend(Some("hip"), || panic!("resident mode must not open the shared GPU")), "hip");
+        assert_eq!(backend(None, || Some("vulkan")), "vulkan");
+        assert_eq!(backend(None, || None), "cpu");
     }
 
     #[test]

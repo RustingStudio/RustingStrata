@@ -126,14 +126,16 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
 
 mod cpu_kv;
 mod flash_attention;
+mod rollback;
+mod swa;
 pub use cpu_kv::{CpuKvPrecision, KvBuf};
 
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
-    /// k, v: pos x n_head_kv x head_dim; ik: one rotated QSA key per full block
+    /// k, v: ring-buffered for local attention; ik: one rotated QSA key per full block
     /// followed by the running mean contribution of any incomplete block.
-    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32> },
+    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32>, window: usize },
 }
 
 pub struct State {
@@ -147,6 +149,8 @@ pub struct State {
     /// tokens (newest first, -1 for none) for the n-gram hash.
     pub ple_hist: Vec<f32>,
     pub ple_prev: [i64; 2],
+    saved: Option<Box<rollback::StateSnapshot>>,
+    undo: Option<Box<rollback::RollbackJournal>>,
 }
 
 impl State {
@@ -158,8 +162,8 @@ impl State {
     /// CPU state with explicit K/V cache precision (`F16` or `F32`).
     pub fn new_with_kv(c: &ModelConfig, kv_precision: CpuKvPrecision) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
-        let layers = c.layers.iter()
-            .map(|k| match k {
+        let layers = c.layers.iter().enumerate()
+            .map(|(il, k)| match k {
                 LayerKind::Delta => LayerState::Recurrent {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
@@ -168,11 +172,62 @@ impl State {
                     k: KvBuf::new(kv_precision),
                     v: KvBuf::new(kv_precision),
                     ik: Vec::new(),
+                    // QSA can select old cells independently of the sliding-window mask.
+                    window: if c.idx_top_k == 0 && c.swa.get(il).copied().unwrap_or(false) { c.n_swa } else { 0 },
                 },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, rope_pos: [0; 4], kv_precision, ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State {
+            layers,
+            pos: 0,
+            rope_pos: [0; 4],
+            kv_precision,
+            ple_hist: vec![0.0; ple],
+            ple_prev: [-1, -1],
+            saved: None,
+            undo: None,
+        }
+    }
+
+    /// Save the current CPU state into a single checkpoint.
+    pub fn save_state(&mut self) -> anyhow::Result<()> {
+        rollback::save_state(self)
+    }
+
+    /// Restore the state saved by the last `save_state`.
+    pub fn restore_state(&mut self) -> anyhow::Result<()> {
+        rollback::restore_state(self)
+    }
+
+    /// Keep only the first `keep` tokens of the last `verify_with_rollback` starting at `start`.
+    pub fn rollback(&mut self, start: usize, keep: usize) -> anyhow::Result<()> {
+        rollback::rollback(self, start, keep)
+    }
+
+    /// Explicitly accept the current verified state and release the rollback undo journal.
+    pub fn commit_rollback(&mut self) {
+        rollback::commit_rollback(self)
+    }
+
+    /// Logical K/V bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_kv_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.kv_logical_bytes())
+    }
+
+    /// Allocated K/V bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_kv_allocated_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.kv_allocated_bytes())
+    }
+
+    /// Total payload bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_total_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.total_bytes())
+    }
+
+    /// Total payload bytes retained in the single `save_state` checkpoint (0 when unset).
+    pub fn saved_state_bytes(&self) -> usize {
+        self.saved.as_ref().map_or(0, |s| s.payload_bytes())
     }
 
     /// Reset all layer caches and positions while preserving the configured KV precision.
@@ -203,7 +258,7 @@ pub struct Mtp { pub kv: LayerState, pub pos: usize }
 impl Default for Mtp {
     fn default() -> Mtp {
         Mtp {
-            kv: LayerState::Attn { k: KvBuf::new(CpuKvPrecision::F32), v: KvBuf::new(CpuKvPrecision::F32), ik: Vec::new() },
+            kv: LayerState::Attn { k: KvBuf::new(CpuKvPrecision::F32), v: KvBuf::new(CpuKvPrecision::F32), ik: Vec::new(), window: 0 },
             pos: 0,
         }
     }
@@ -347,6 +402,9 @@ impl<'a> Model<'a> {
     /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
     /// `done(n)` after every n tokens fed.
     pub fn prefill(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize)) -> Vec<f32> {
+        if !tokens.is_empty() {
+            rollback::commit_rollback(st);
+        }
         if tokens.len() < 2 || !self.batched_prefill() {
             return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
@@ -399,14 +457,15 @@ impl<'a> Model<'a> {
                 let out = self.deltanet_mix_batch(il, &qkv, &z, &beta, &alpha, conv, s);
                 self.mm(&self.t(il, "ssm_out.weight"), &out, &cpu_moe::q8o::MmCache::new())
             }
-            LayerState::Attn { k, v, ik } => {
+            LayerState::Attn { k, v, ik, window } => {
+                let window = *window;
                 let sel = self.qsa_batch(il, hs, ik, pos, rope, &qh);
                 let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
                 let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
                 let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
                 let mut out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
-                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
+                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, window, &cells, pos + t, rope[t])
                 }).collect();
                 if self.cfg.arch == "minicpm5_moe" {
                     for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
@@ -894,6 +953,17 @@ impl<'a> Model<'a> {
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&self, st: &mut State, token: u32) -> Vec<f32> { self.step_h(st, token).0 }
 
+    /// Run `toks` while recording a bounded per-step undo journal (`O(R)` SWA KV overhead, not `O(W * R)`).
+    /// Ordinary `step`/`prefill` calls do not allocate or record rollback state.
+    pub fn verify_with_rollback(&self, st: &mut State, toks: &[u32]) -> anyhow::Result<Vec<f32>> {
+        rollback::verify_with_rollback(self, st, toks)
+    }
+
+    /// Keep the first `keep` tokens (`1 <= keep <= toks.len()`) of a `verify_with_rollback` starting at `start`.
+    pub fn rollback_tokens(&self, st: &mut State, start: usize, keep: usize, toks: &[u32]) -> anyhow::Result<()> {
+        rollback::rollback_tokens(self, st, start, keep, toks)
+    }
+
     /// Run one token; returns logits and the last hidden state (before output_norm).
     pub fn step_h(&self, st: &mut State, token: u32) -> (Vec<f32>, Vec<f32>) {
         let rope_pos = st.rope_pos;
@@ -906,7 +976,18 @@ impl<'a> Model<'a> {
         self.step_embed_h(st, x, rope_pos, token).0
     }
 
-    pub fn step_embed_h(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
+    /// Run one token without clearing the active rollback journal (internal replay/verify helper).
+    fn step_raw(&self, st: &mut State, token: u32) -> Vec<f32> {
+        let rope_pos = st.rope_pos;
+        self.step_embed_h_raw(st, self.embed(token), rope_pos, token).0
+    }
+
+    pub fn step_embed_h(&self, st: &mut State, x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
+        rollback::commit_rollback(st);
+        self.step_embed_h_raw(st, x, rope_pos, token)
+    }
+
+    fn step_embed_h_raw(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
@@ -941,7 +1022,7 @@ impl<'a> Model<'a> {
             ops::rms_norm(&branch, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
             let attn_out = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s: dstate } => self.deltanet(il, &h, conv, dstate),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, kv_pos, rope_pos),
+                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, kv_pos, rope_pos),
             };
             Self::mhc_merge(&mut r, &attn_out, &post, &mix, s);
             let (branch_f, post_f, mix_f) = self.mhc_route(il, "mhc_ffn", &r, s);
@@ -1039,7 +1120,7 @@ impl<'a> Model<'a> {
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
             let mix = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, st.pos, rope_pos),
+                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, st.pos, rope_pos),
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
@@ -1270,7 +1351,7 @@ impl<'a> Model<'a> {
         ops::reductions::rms_norm_with(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h, norm_prec);
         let mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-            LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
+            LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, pos, rope_pos),
         };
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
         ops::reductions::rms_norm_with(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h, norm_prec);
@@ -1353,8 +1434,8 @@ impl<'a> Model<'a> {
         let proj = self.t(il, "nextn.eh_proj.weight");
         let mut r = self.project_streams(&proj, &e, &hn);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
-        let LayerState::Attn { k, v, ik } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
-        Self::hc_write(&mut r, &self.attention(il, &h, k, v, ik, ms.pos, [ms.pos as i32; 4]), &inj);
+        let LayerState::Attn { k, v, ik, window } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
+        Self::hc_write(&mut r, &self.attention(il, &h, k, v, *window, ik, ms.pos, [ms.pos as i32; 4]), &inj);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
         Self::hc_write(&mut r, &self.moe(il, &h), &inj);
         ms.pos += 1;
@@ -1651,7 +1732,7 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
@@ -1659,7 +1740,7 @@ impl<'a> Model<'a> {
         let qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
-        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
+        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, window, &cells, pos, rope_pos);
         if self.cfg.arch == "minicpm5_moe" {
             for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
         }
@@ -1674,7 +1755,7 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1706,15 +1787,21 @@ impl<'a> Model<'a> {
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(kh, cs); }
             else if use_rope { self.rope(il, kh, pos, rope_pos); }
         }
-        kc.push_f32(&k);
-        vc.push_f32(v);
+        kc.write_row(pos, &k, window);
+        vc.write_row(pos, v, window);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
+        let flash_enabled = mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled();
+        // Flash attention consumes physical slots in chronological logical order.
+        let physical_cells = if flash_enabled && window > 0 {
+            cells.iter().map(|&t| swa::ring_slot(t, window)).collect::<Vec<_>>()
+        } else { Vec::new() };
+        let flash_cells = if flash_enabled && window > 0 { &physical_cells[..] } else { cells };
         if flash_attention::try_attention(
-            mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled(),
-            &q, &mut out, kc, vc, nh, nkv, hd, scale, cells, c.attn_sinks, red,
+            flash_enabled,
+            &q, &mut out, kc, vc, nh, nkv, hd, scale, flash_cells, c.attn_sinks, red,
         ) {
             // Handled by blocked CPU Flash Attention (Mellum default or STRATA_CPU_FLASH_ATTN=1).
         } else if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
@@ -1722,7 +1809,7 @@ impl<'a> Model<'a> {
             out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
                 let start = group * 4 * hd;
                 ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, keys, values, cells.len(), scale,
-                    |i| (cells[i] * nkv + group / 2) * hd, ops::softmax);
+                    |i| (swa::ring_slot(cells[i], window) * nkv + group / 2) * hd, ops::softmax);
             });
         } else {
             let mut sc = vec![0f32; cells.len()];
@@ -1730,12 +1817,12 @@ impl<'a> Model<'a> {
                 let g = i / (nh / nkv);
                 let qh = &q[i * hd..(i + 1) * hd];
                 for (&t, score) in cells.iter().zip(sc.iter_mut()) {
-                    *score = kc.dot_slice((t * nkv + g) * hd, qh) * scale;
+                    *score = kc.dot_slice((swa::ring_slot(t, window) * nkv + g) * hd, qh) * scale;
                 }
                 ops::reductions::softmax_sink_with(&mut sc, sinks.get(i).copied(), red.attn_softmax);
                 let oh = &mut out[i * hd..(i + 1) * hd];
                 for (&t, p) in cells.iter().zip(&sc) {
-                    vc.axpy_slice((t * nkv + g) * hd, *p, oh);
+                    vc.axpy_slice((swa::ring_slot(t, window) * nkv + g) * hd, *p, oh);
                 }
             }
         }
