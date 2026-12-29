@@ -1,0 +1,193 @@
+#version 460
+// RDNA2-tuned int8 dot-product prefill GEMM: XM (16, 32 or 64) positions x 64 weight rows per workgroup,
+// 4 * XM threads (64, 128 or 256), each computing a 4 x 4 output tile (16 accumulators, streaming K 1 word at a time).
+// Keeps VGPRs ~64-80 and LDS <= 15 KB (even with SHARED_TABLES enabled) for 4-7 WGs/CU on RDNA2,
+// uses PXC = 17 + strided-16 row mapping (n = tx + 16*j) for zero LDS bank conflicts and coalesced output stores,
+// and dispatches XM = 16 / 32 / 64 to match small MoE expert tiles without idle warps.
+// Bit-exact with gemmi_dp / gemmi_mm (same int32 dot products and scale_add order).
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 6) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer UV2 { uvec2 v[]; };
+
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; U32 x; I32 xrow; F32 y; uint nd; uint ys; uint rows; uint nk; uint act; float sc; } p;
+layout(constant_id = 5) const uint XM = 64;       // 16, 32 or 64 positions per tile
+layout(constant_id = 7) const uint MIN_CNT = 0;   // tile-list lower bound (exclusive)
+layout(constant_id = 8) const uint MAX_CNT = 128; // tile-list upper bound (inclusive)
+
+const uint KS = T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 ? 32 : 16;
+const uint PXC = 17; // 16 words (64 int8) + 1 pad word for bank-conflict-free LDS access
+
+shared uint xq[XM * PXC];
+shared uint wq[64 * PXC];
+shared float xd[XM * 2];
+shared float xsum[MIN ? (XM * 4) : 1];
+shared float wsc[64 * 4];
+shared float wmn[MIN ? (64 * 4) : 1];
+
+const int I2F_BIAS = 0x4B400000;
+float i2f_small(int bc) { return intBitsToFloat(bc) - 12582912.0; }
+
+void scale_add(inout precise float acc, int bc, float dx, float dw, float sx, float mw) {
+    precise float s = dx * dw;
+    if (MIN) {
+        precise float f = fma(i2f_small(bc), s, -(sx * mw));
+        acc = acc + f;
+    } else {
+        acc = fma(i2f_small(bc), s, acc);
+    }
+}
+
+void ldw_one(U8 wt, uint wr, uint wi, bool wok, uint n0, uint kb, out uvec4 wv, out float d, out float m) {
+    float d1, m1;
+    d = 0.0; m = 0.0; wv = uvec4(0);
+    if (wok) {
+        uint b = (n0 + wr) * rowb(p.nk * 64u) + (kb >> 2u) * SBB;
+        uint sub = (kb & 3u) * 8u + 2u * wi;
+        qw(wt, b, sub, wv.x, wv.y, d, m);
+        qw(wt, b, sub + 1u, wv.z, wv.w, d1, m1);
+    }
+}
+
+void stw_one(uint wr, uint wi, uvec4 wv, float d, float m) {
+    uint o = wr * PXC + wi * 4u;
+    wq[o] = wv.x; wq[o + 1u] = wv.y; wq[o + 2u] = wv.z; wq[o + 3u] = wv.w;
+    wsc[wr * 4u + wi] = d;
+    if (MIN) wmn[wr * 4u + wi] = m;
+}
+
+void ldx_store(uint xr, uint xs, bool xok, uint xo, uint cols, uint kb) {
+    uvec4 v = xok ? UV4(uint64_t(p.x)).v[(xo + kb * 16u) / 4u + xs] : uvec4(0);
+    uint o = xr * PXC + xs * 4u;
+    xq[o] = v.x; xq[o + 1u] = v.y; xq[o + 2u] = v.z; xq[o + 3u] = v.w;
+    if (xs == 0u) {
+        vec2 d = xok ? uintBitsToFloat(UV2(uint64_t(p.x)).v[(xo + cols / 4u) / 2u + kb]) : vec2(0.0);
+        xd[xr * 2u] = d.x; xd[xr * 2u + 1u] = d.y;
+    } else if (MIN && xs == 1u) {
+        vec4 sm = xok ? uintBitsToFloat(UV4(uint64_t(p.x)).v[(xo + cols / 4u + cols / 32u) / 4u + kb]) : vec4(0.0);
+        xsum[xr * 4u] = sm.x; xsum[xr * 4u + 1u] = sm.y; xsum[xr * 4u + 2u] = sm.z; xsum[xr * 4u + 3u] = sm.w;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint cols = p.nk * 64u;
+    uint m0, cnt;
+    U8 wt;
+    if (uint64_t(p.tiles) != 0ul) {
+        uint64_t t = p.tiles.v[2u * gl_WorkGroupID.y + 1u];
+        wt = U8(p.tiles.v[2u * gl_WorkGroupID.y]);
+        m0 = uint(t);
+        cnt = uint(t >> 32u);
+        if (cnt <= MIN_CNT || cnt > MAX_CNT) return;
+    } else {
+        wt = U8(p.wd);
+        m0 = gl_WorkGroupID.y * XM;
+        if (m0 >= p.nd) return;
+        cnt = min(XM, p.nd - m0);
+    }
+
+    load_tables();
+
+    uint tx = tid & 15u;   // weight rows tx, tx + 16, tx + 32, tx + 48 (zero bank conflicts + coalesced stores)
+    uint ty = tid >> 4u;   // positions 4 * ty .. 4 * ty + 3
+    uint xr = tid >> 2u;   // 0 .. XM - 1
+    uint xs = tid & 3u;    // 0 .. 3
+    uint q8_row_words = (cols + cols / 8u + cols / 4u) / 4u;
+
+    for (uint m_off = 0u; m_off < cnt; m_off += XM) {
+        uint sub_cnt = min(XM, cnt - m_off);
+        uint m_base = m0 + m_off;
+        bool xok = xr < sub_cnt;
+        uint xo = xok ? (uint64_t(p.xrow) != 0ul ? uint(p.xrow.v[m_base + xr]) : (m_base + xr)) * q8_row_words : 0u;
+
+        precise float acc[4][4];
+        [[unroll]] for (uint i = 0u; i < 4u; i++)
+            [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = 0.0;
+
+        // Unified clean K-loop across XM = 16 / 32 / 64: keeps VGPRs <= ~100 (10 waves/SIMD)
+        // and LDS 7-15 KB (4-8 WGs/CU) so hardware wave-switching hides global memory latency with zero spills.
+        for (uint kb = 0u; kb < p.nk; kb++) {
+            ldx_store(xr, xs, xok, xo, cols, kb);
+            if (XM == 64u) {
+                uint wr = tid >> 2u, wi = tid & 3u;
+                bool wok = (n0 + wr) < p.rows;
+                uvec4 wv; float wd_s, wm_s;
+                ldw_one(wt, wr, wi, wok, n0, kb, wv, wd_s, wm_s);
+                stw_one(wr, wi, wv, wd_s, wm_s);
+            } else if (XM == 32u) {
+                uint wr = tid >> 1u, wh = tid & 1u;
+                bool wok = (n0 + wr) < p.rows;
+                [[unroll]] for (uint p2 = 0u; p2 < 2u; p2++) {
+                    uint wi = 2u * wh + p2;
+                    uvec4 wv; float wd_s, wm_s;
+                    ldw_one(wt, wr, wi, wok, n0, kb, wv, wd_s, wm_s);
+                    stw_one(wr, wi, wv, wd_s, wm_s);
+                }
+            } else {
+                uint wr = tid;
+                bool wok = (n0 + wr) < p.rows;
+                [[unroll]] for (uint wi = 0u; wi < 4u; wi++) {
+                    uvec4 wv; float wd_s, wm_s;
+                    ldw_one(wt, wr, wi, wok, n0, kb, wv, wd_s, wm_s);
+                    stw_one(wr, wi, wv, wd_s, wm_s);
+                }
+            }
+            barrier();
+
+            if (ty * 4u < sub_cnt) {
+                [[dont_unroll]] for (uint h = 0u; h < 64u / KS; h++) {
+                    float da[4], sa[4], db[4], mb[4];
+                    uint d_idx = (h * KS) / 32u;
+                    uint w_idx = (h * KS) / 16u;
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                        uint r = ty * 4u + i;
+                        da[i] = xd[r * 2u + d_idx];
+                        sa[i] = MIN ? (KS == 32u ? (xsum[r * 4u + 2u * h] + xsum[r * 4u + 2u * h + 1u]) : xsum[r * 4u + h]) : 0.0;
+                    }
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        uint n = tx + 16u * j;
+                        db[j] = wsc[n * 4u + w_idx];
+                        mb[j] = MIN ? wmn[n * 4u + w_idx] : 0.0;
+                    }
+                    int c[4][4];
+                    [[unroll]] for (uint i = 0u; i < 4u; i++)
+                        [[unroll]] for (uint j = 0u; j < 4u; j++) c[i][j] = I2F_BIAS;
+                    [[unroll]] for (uint u = 0u; u < KS / 4u; u++) {
+                        int xw[4], ww[4];
+                        uint kcol = h * (KS / 4u) + u;
+                        [[unroll]] for (uint i = 0u; i < 4u; i++) xw[i] = int(xq[(ty * 4u + i) * PXC + kcol]);
+                        [[unroll]] for (uint j = 0u; j < 4u; j++) ww[j] = int(wq[(tx + 16u * j) * PXC + kcol]);
+                        [[unroll]] for (uint i = 0u; i < 4u; i++)
+                            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                                c[i][j] += dotPacked4x8EXT(xw[i], ww[j]);
+                    }
+                    [[unroll]] for (uint i = 0u; i < 4u; i++)
+                        [[unroll]] for (uint j = 0u; j < 4u; j++)
+                            scale_add(acc[i][j], c[i][j], da[i], db[j], sa[i], mb[j]);
+                }
+            }
+            if (kb + 1u < p.nk) barrier();
+        }
+
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            uint r = ty * 4u + i;
+            if (r >= sub_cnt) continue;
+            uint row_off = (m_base + r) * p.ys + n0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint n = tx + 16u * j;
+                if (n0 + n >= p.rows) continue;
+                uint o = row_off + n;
+                float v = acc[i][j] * p.sc;
+                p.y.v[o] = p.act == 0u ? v : (p.act == 1u ? silu(p.y.v[o]) * v : p.y.v[o] + v);
+            }
+        }
+        if (m_off + XM < cnt) barrier();
+    }
+}
