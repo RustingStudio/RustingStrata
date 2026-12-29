@@ -434,6 +434,10 @@ pub trait Backend: Send {
     /// (`STRATA_MLOCK_EXPERTS`): a `htod` from pages registered meanwhile goes through the staging buffer until then.
     /// None where the backend registers on the loading thread only.
     fn pin_host_bg(&self) -> Option<Box<dyn Fn(&[u8]) -> anyhow::Result<bool> + Send>> { None }
+    /// `bytes` of the driver's own cached host memory, that copies read in place as from registered pages
+    /// (`host_is_pinned`): unlike those the kernel cannot move it, for which the driver would stop the card's queues. The host
+    /// pointer is valid while the `Buf` lives, and the `Buf` must go after the last copy ran. None where the backend has none.
+    fn alloc_pinned(&self, _bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> { Ok(None) }
     /// Copies (host bytes in `alloc_host_mapped` memory, device address) queued as `htod_side` queues one, in as few
     /// commands as they take: the experts a prompt stages for a layer. Their bytes must not change until the copies ran.
     fn htod_side_many(&self, copies: &[(&[u8], u64)]) -> anyhow::Result<()> {
@@ -886,11 +890,27 @@ pub trait Backend: Send {
     /// picks, `tab`, `ids` and `slots` as there, pick j on x row j / `xg` (up: `xg` the picks of a token row; down: 1).
     /// `x`: floats, rows `xs` values apart; with `xq` int8 rows in `quant_xq`'s layout, which a call with `act` writes.
     /// `act` None: y gets floats, `k` rows of `rows`. Some(lim): the clamped squared ReLU of them as int8 rows in that
-    /// layout (k * rows bytes, then k * rows / 32 float scales), the x of the down side. Ok(false), nothing queued: not here or not for this
-    /// shape, the caller takes `quant_f8` and `nemo_experts_1_f8_dev` for both sides.
+    /// layout (k * rows bytes, then k * rows / 32 float scales), the x of the down side. `by_col`: the weights lie by column
+    /// (`GgmlType::MXFP4Cols`; down side with `xq` only). Ok(false), nothing queued: not here or not for this shape, the
+    /// caller takes `quant_f8` and `nemo_experts_1_f8_dev` or `nemo_down_cols` for both sides.
     #[allow(clippy::too_many_arguments)]
     fn nemo_experts_1_q8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _xg: usize, _x: u64, _xs: usize, _xq: bool,
-                             _y: u64, _side: u32, _act: Option<f32>) -> anyhow::Result<bool> { Ok(false) }
+                             _y: u64, _side: u32, _act: Option<f32>, _by_col: bool) -> anyhow::Result<bool> { Ok(false) }
+    /// Whether `moe_f8_cols` and `nemo_down_cols` run.
+    fn moe_f8_cols_ok(&self) -> bool { false }
+    /// `moe_f8` without the activation for weights stored by column (`GgmlType::MXFP4Cols`), `rows` a multiple of 128: the
+    /// same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_f8_cols(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_f8_cols not implemented", self.name())
+    }
+    /// The down side (`side` 1, an x row a pick, no activation) of `nemo_experts_1_f8_dev` for weights stored by column
+    /// (`GgmlType::MXFP4Cols`), at most 4096 columns: the columns of a zero in x are not read: the
+    /// same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_down_cols not implemented", self.name())
+    }
     /// `attn_sel` for a few queries (decode), the key lists split in chunks of `chunk` keys that run side by side and are
     /// merged after (Basalt's decode attention): `part` is scratch of `nt * nh * ns.div_ceil(chunk) * (hd + 2)` floats. Errors (nothing queued)
     /// where the backend lacks it for the shape; `attn_sel` then does it unsplit.

@@ -160,7 +160,10 @@ pub struct NemoModel<'a> {
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
-    /// The host memory of the expert tensors `expert_homes` moved: the same rule.
+    /// The file addresses of the down experts `column_homes` moved, or that are not to be registered from the file.
+    columns: Vec<usize>,
+    arena_tensors: usize,
+    /// The host memory of the expert tensors `expert_homes` and `column_homes` moved: the same rule.
     _homes: Vec<crate::backend::Buf>,
 }
 
@@ -488,18 +491,120 @@ fn even_chunk(left: usize, limit: usize, min: usize) -> usize {
 /// `STRATA_MLOCK_EXPERTS` with the model in RAM, on a GPU: page-lock the expert tensors of `g` with the device, so a
 /// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`). Stops at the first refusal or
 /// error (one warning line); the rest stage through the ring.
-fn pin_experts<'a>(g: &'a Gguf) -> Option<HostPins<'a>> {
+/// `skip`: the tensors that `column_homes` moved, whose file pages nothing reads.
+fn pin_experts<'a>(g: &'a Gguf, skip: &[usize]) -> Option<HostPins<'a>> {
     if !(crate::weights::mlock_experts_on() && crate::weights::fits_ram()) { return None; }
     let d = crate::deepseek::mat::dev::get()?;
     // A backend whose registration may copy the pages into RAM is left alone (`pin_cold_only`: CUDA on every card,
     // since its GeForce fallback remaps the pages).
     if d.lock().unwrap().parts.first().is_none_or(|p| p.be.pin_cold_only()) { return None; }
     let t0 = std::time::Instant::now();
-    let (pins, r) = HostPins::register(&g.expert_tensors());
+    let tensors: Vec<&[u8]> = g.expert_tensors().into_iter().filter(|t| !skip.contains(&(t.as_ptr() as usize))).collect();
+    let (pins, r) = HostPins::register(&tensors);
     if let Err(e) = r { crate::say!("warning: registering the expert pages stopped ({e:#}); the rest stage through the ring"); }
     if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
     Some(pins)
 }
+
+/// The down experts of some layers by column in memory of their own (`column_homes`).
+#[derive(Default)]
+struct Columns {
+    mem: Vec<crate::backend::Buf>,
+    /// The tensors' addresses in the file.
+    moved: Vec<usize>,
+}
+
+/// RAM that stays free beside the down experts by column.
+const COLUMN_SPARE: usize = 8 << 30;
+/// RAM that stays free beside the down experts by row, when they are locked again.
+const ROW_SPARE: usize = 2 << 30;
+
+/// Whether the down experts are to lie by column: fast mode with the device route on HIP, whose card copies them from
+/// registered memory (`STRATA_MLOCK_EXPERTS`), with the kernels for them. The other paths that read them take both layouts.
+/// `STRATA_NEMO_DOWN_ROWS=1` keeps the rows.
+fn wants_columns() -> bool {
+    cfg!(all(target_arch = "x86_64", target_feature = "avx2")) && crate::weights::mlock_experts_on() && crate::weights::fits_ram() && card_prompt()
+        && std::env::var_os("STRATA_NEMO_DEVROUTE").is_some() && std::env::var_os("STRATA_NEMO_DOWN_ROWS").is_none()
+        && crate::deepseek::mat::dev::get().is_some_and(|d| {
+            let d = d.lock().unwrap();
+            d.parts.len() == 1 && d.parts[0].be.name() == "hip" && d.parts[0].be.nemo_dev_route_ok() && d.parts[0].be.moe_f8_cols_ok()
+        })
+}
+
+/// The down experts of `layers` (with their numbers) stored by column (`GgmlType::MXFP4Cols`) in host
+/// memory of the driver, which the card copies from: after the squared ReLU 85 to 91 % of their input is zero, and a reader of columns skips those
+/// (Basalt's layout, by way of papillon's `--arena`). The mapped file cannot take them, so each tensor gives back its file
+/// pages as soon as its copy is made: at most one tensor more RAM than by row. All tensors or none: without the RAM, or
+/// when the driver refuses the memory, they stay as they are in the file. (Registered anonymous memory worked too, but the
+/// kernel moved some of its pages now and then, and the card stood still for up to a second.)
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn column_homes<'a>(g: &'a Gguf, layers: &mut [(usize, &mut Layer<'a>)], ne: usize) -> Columns {
+    use crate::{cpu_moe::mxfp4_cols, quant::GgmlType};
+    let none = Columns::default();
+    if !wants_columns() { return none; }
+    let mut downs: Vec<(&crate::gguf::TensorInfo, &mut Mat<'a>)> = vec![];
+    for (il, l) in layers.iter_mut() {
+        let Some((_, _, Ffn::Moe { up_exps, down_exps: m, .. })) = &mut l.ffn else { continue };
+        if up_exps.ty != GgmlType::MXFP4 || m.ty != GgmlType::MXFP4 || m.scale != 1.0 || m.rows % ne != 0 || !mxfp4_cols::takes(m.rows / ne, m.cols) { return none; }
+        downs.push((&g.tensors[&format!("blk.{il}.ffn_down_exps.weight")], m));
+    }
+    if downs.is_empty() { return none; }
+    let (t0, total) = (std::time::Instant::now(), downs.iter().map(|d| d.1.data.len()).sum::<usize>());
+    // Locked pages do not count as available, and these are to go.
+    for (t, _) in &downs { g.lock_tensor(t, false); }
+    let free = crate::memory::available_ram().unwrap_or(0) as usize;
+    let file: Vec<&'a [u8]> = downs.iter().map(|d| d.1.data).collect();
+    let mut out = Columns::default();
+    let made = (|| -> Result<()> {
+        anyhow::ensure!(free >= total + COLUMN_SPARE, "{} MB of RAM are available for {} MB and {} MB to spare", free >> 20, total >> 20, COLUMN_SPARE >> 20);
+        let mut took = [0f64; 3];
+        for (t, m) in &mut downs {
+            let (len, one) = (m.data.len(), m.data.len() / ne);
+            // Another program may have taken RAM meanwhile.
+            anyhow::ensure!(crate::memory::available_ram().unwrap_or(0) as usize >= len + COLUMN_SPARE, "less than {} MB of RAM are left", (len + COLUMN_SPARE) >> 20);
+            let t1 = std::time::Instant::now();
+            let home = crate::deepseek::mat::dev::get().context("no device")?.lock().unwrap().parts[0].be.alloc_pinned(len)?;
+            let (mem, at) = home.context("the backend has no memory for them")?;
+            took[0] += t1.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            // SAFETY: `len` bytes of a live allocation nothing else uses yet, whose pages the kernel gave zeroed.
+            unsafe { std::slice::from_raw_parts_mut(at, len) }.par_chunks_mut(one).zip(m.data.par_chunks(one)).for_each_init(Vec::new, |buf, (d, s)| { d.copy_from_slice(s); mxfp4_cols::to_cols(d, m.cols, buf); });
+            took[1] += t1.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            out.mem.push(mem);
+            out.moved.push(m.data.as_ptr() as usize);
+            // SAFETY: the same bytes, only read from here on. `mem` goes after every `Mat` of the model (`NemoModel::_homes`),
+            // or below, with the slices put back.
+            (m.data, m.ty) = (unsafe { std::slice::from_raw_parts(at, len) }, GgmlType::MXFP4Cols);
+            g.drop_pages(t);
+            took[2] += t1.elapsed().as_secs_f64();
+        }
+        crate::detail!("down experts by column: {:.1} s for the memory, {:.1} s to copy and turn them, {:.1} s to give back the file's pages", took[0], took[1], took[2]);
+        Ok(())
+    })();
+    match made {
+        Ok(()) => {
+            crate::say!("expert pages: {} MB of down experts stored by column in pinned memory, {:.1} s", total >> 20, t0.elapsed().as_secs_f64());
+            out
+        }
+        Err(e) => {
+            crate::say!("note: the down experts stay stored by row, decode reads the columns of zeros too: {e:#}");
+            for ((_, m), s) in downs.iter_mut().zip(file) { (m.data, m.ty) = (s, GgmlType::MXFP4); }
+            // The copies made so far go first.
+            drop(out);
+            // Another model of this file by column gave its rows' pages back: locked or registered they would come back into RAM
+            // that is not there. Left alone they stay in the page cache, and their copies go through the ring.
+            if crate::memory::available_ram().unwrap_or(0) as usize >= total + ROW_SPARE {
+                for (t, _) in &downs { g.lock_tensor(t, true); }
+                return none;
+            }
+            crate::say!("note: not enough RAM to lock the down experts either; their copies to the card are slower");
+            Columns { mem: vec![], moved: downs.iter().map(|d| d.1.data.as_ptr() as usize).collect() }
+        }
+    }
+}
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+fn column_homes<'a>(_g: &'a Gguf, _layers: &mut [(usize, &mut Layer<'a>)], _ne: usize) -> Columns { Columns::default() }
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 
@@ -625,6 +730,13 @@ impl Drop for NemoModel<'_> {
             drop(lend);
             d.forget_lent();
         }
+        // The memory of the down experts by column goes with the model: no copy may still read it, and the cache must not find
+        // its addresses again.
+        if self.down_by_column() && let Some(d) = crate::deepseek::mat::dev::opened() {
+            let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = d.parts.first() { let _ = p.be.sync(); }
+            for b in &self._homes { d.forget_memory(b.addr() as usize, b.addr() as usize + b.len()); }
+        }
     }
 }
 
@@ -710,12 +822,15 @@ impl<'a> NemoModel<'a> {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
         let out_w = load(g, "output.weight", &packs)?;
-        let homes = if arena > 0 { expert_homes(g, &mut layers, arena) } else { vec![] };
+        let mut homes = if arena > 0 { expert_homes(g, &mut layers, arena) } else { vec![] };
+        let Columns { mem, mut moved } = if homes.is_empty() { column_homes(g, &mut layers.iter_mut().enumerate().collect::<Vec<_>>(), cfg.n_expert) } else { Columns::default() };
+        // An MTP head in the same file follows the trunk (`attach_mtp`), and registers what it keeps.
+        if !moved.is_empty() && let Some(t) = g.tensors.get(&format!("blk.{}.ffn_down_exps.weight", cfg.n_layer)) { moved.push(g.bytes(t).as_ptr() as usize); }
         // On the card's prompt path the expert cache's slots go in an arena (`Dev::tier_open`): the attention's rows take room
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
         let moe: Vec<_> = layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((up_exps, down_exps)), _ => None }).collect();
         // On HIP the mapped file is that memory, once its pages are registered.
-        let pins = pin_experts(g);
+        let pins = pin_experts(g, &moved);
         let dma = lends_here(false) && card_prompt() && crate::deepseek::mat::dev::get().is_some_and(|d| {
             let d = d.lock().unwrap();
             d.parts.len() == 1 && moe.iter().all(|m| d.parts[0].be.host_is_pinned(m.0.data) && d.parts[0].be.host_is_pinned(m.1.data))
@@ -745,7 +860,10 @@ impl<'a> NemoModel<'a> {
         }
         let packs = packs.into_inner();
         packs.report("nemochonk");
+        let arena_tensors = homes.len();
+        homes.extend(mem);
         Ok(NemoModel {
+            arena_tensors,
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w,
@@ -787,6 +905,7 @@ impl<'a> NemoModel<'a> {
             uses: Default::default(),
             reseed_due: false,
             pins: pins.into_iter().collect(),
+            columns: moved,
             _repacked: packs.boxes,
             homed,
             _homes: homes,
@@ -794,7 +913,12 @@ impl<'a> NemoModel<'a> {
     }
 
     /// The routed-expert tensors `--arena` moved to host memory the GPU copies from.
-    pub fn arena_tensors(&self) -> usize { self._homes.len() }
+    pub fn arena_tensors(&self) -> usize { self.arena_tensors }
+
+    /// Whether the down experts lie by column (`column_homes`).
+    pub fn down_by_column(&self) -> bool {
+        self.layers.iter().any(|l| matches!(&l.ffn, Some((_, _, Ffn::Moe { down_exps, .. })) if down_exps.ty == crate::quant::GgmlType::MXFP4Cols))
+    }
 
     pub fn reset(&mut self) {
         self.route_rest();

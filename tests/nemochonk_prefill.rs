@@ -339,6 +339,51 @@ fn f8_gemm_matches_the_host() {
     }
 }
 
+/// `moe_f8_cols` on weights stored by column (tiles of 128 rows x 32 columns, `GgmlType::MXFP4Cols`) gives the bits of `moe_f8`:
+/// NemoChonk's down shape and others, block scales near and up to 27 binades apart, rows mostly zero as the squared ReLU
+/// leaves them, tiles of both sizes with a short last one, with and without `xrow`.
+#[test]
+fn f8_gemm_by_column_gives_the_bits_of_the_rows() {
+    let be = match rusting_strata::backend::open(Some(backend_name()), 0) { Ok(b) => b, Err(e) => return eprintln!("SKIP: {}: {e:#}", backend_name()) };
+    if !be.moe_f8_ok() || !be.moe_f8_cols_ok() { return eprintln!("SKIP: {} has no 8-bit float GEMM by column", backend_name()); }
+    let put = |b: &[u8]| { let d = be.alloc(b.len()).unwrap(); be.htod(b, &d, 0).unwrap(); d };
+    let mut s = 91;
+    let n = 300usize;
+    for (rows, cols) in [(768usize, 4096usize), (128, 64), (256, 512), (384, 1088)] {
+        let x: Vec<f32> = rand(n * cols, &mut s, 1.0).into_iter().map(|v| if v < 0.7 { 0.0 } else { v * v * 9.0 }).collect();
+        let xd = put(&x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let (qd, sd) = (be.alloc(2 * cols * n).unwrap(), be.alloc(4 * n).unwrap());
+        be.quant_f8(xd.addr(), cols, false, 0, cols, n, qd.addr(), 2 * cols, sd.addr()).unwrap();
+        for wide in [false, true] {
+            let (w, _) = weights(GgmlType::MXFP4, rows, cols, &mut s, 0.1, wide);
+            let (rb, ng, mut c) = (cols / 32 * 17, cols / 32, vec![0u8; w.len()]);
+            for r in 0..rows { for g in 0..ng {
+                let (b, o, q) = (&w[r * rb + g * 17..][..17], (r / 128 * ng + g) * 2176, r % 128);
+                c[o + q] = b[0];
+                for i in 0..32 { let v = if i < 16 { b[1 + i] & 15 } else { b[1 + i - 16] >> 4 }; c[o + 128 + 64 * i + q % 64] |= v << (4 * (q / 64)); }
+            } }
+            let (wd, cd) = (put(&w), put(&c));
+            for (big, xrow) in [(false, false), (true, false), (false, true), (true, true)] {
+                let bm = if big { 256 } else { 128 };
+                let run = |w: u64, by_col: bool| -> Vec<u32> {
+                    let tiles: Vec<u8> = (0..n).step_by(bm).flat_map(|a| [w, a as u64 | (bm.min(n - a) as u64) << 32]).flat_map(|t| t.to_le_bytes()).collect();
+                    let (td, ad) = (put(&tiles), put(&(0..n).flat_map(|r| (((r * 11 + 2) % n) as u32).to_le_bytes()).collect::<Vec<u8>>()));
+                    let yd = be.alloc(4 * n * rows).unwrap();
+                    be.memset(&yd).unwrap();
+                    let at = if xrow { ad.addr() } else { 0 };
+                    if by_col { be.moe_f8_cols(td.addr(), tiles.len() / 16, big, rows, cols, qd.addr(), 2 * cols, sd.addr(), at, yd.addr(), rows).unwrap(); }
+                    else { be.moe_f8(td.addr(), tiles.len() / 16, big, rows, cols, qd.addr(), 2 * cols, sd.addr(), at, yd.addr(), rows, None).unwrap(); }
+                    be.get(&yd, 0, n * rows).unwrap()
+                };
+                let (a, b) = (run(wd.addr(), false), run(cd.addr(), true));
+                let d = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+                eprintln!("moe_f8_cols on {}: {rows} x {cols}, big {big}, xrow {xrow}, wide {wide}: {d} of {} values differ", backend_name(), a.len());
+                assert!(d == 0 && a.iter().filter(|&&v| v != 0).count() > a.len() / 2);
+            }
+        }
+    }
+}
+
 /// Timing, by hand: the routed experts of a layer for a chunk of 8192 tokens (512 experts, latent 768, 4096 hidden, 10 a
 /// token, NemoChonk Nano's, unless `NEMO_BENCH` = "hidden,picks" says else) on the 8-bit float GEMM and on the int8 one, ups, squared ReLU
 /// and downs, all weights in VRAM.

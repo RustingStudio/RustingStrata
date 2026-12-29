@@ -1,5 +1,5 @@
 //! The kernels of a NemoChonk decode token whose routed experts are chosen on the card (`Backend::nemo_dev_route_ok`): the
-//! E4M3 rows, the route, the experts, the combine and its mailbox. The experts and the rows are
+//! E4M3 rows, the route, the experts by row and by column, the combine and its mailbox. The experts and the rows are
 //! compared bit for bit with references written from the kernels' definition, lane by lane.
 mod common;
 use common::{down, up};
@@ -119,6 +119,17 @@ fn weights(r: &mut Rng, rows: usize, cols: usize) -> Vec<u8> {
     for b in v.chunks_mut(17) { b[0] = 100 + b[0] % 40; }
     v
 }
+/// The rows of `w` stored by column (`cpu_moe::mxfp4_cols`), from the definition of the layout.
+fn to_cols(w: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let (rb, ng) = (cols / 32 * 17, cols / 32);
+    let mut out = vec![0u8; w.len()];
+    for r in 0..rows { for g in 0..ng {
+        let (b, o, q) = (&w[r * rb + g * 17..][..17], (r / 128 * ng + g) * 2176, r % 128);
+        out[o + q] = b[0];
+        for c in 0..32 { let v = if c < 16 { b[1 + c] & 15 } else { b[1 + c - 16] >> 4 }; out[o + 128 + 64 * c + q % 64] |= v << (4 * (q / 64)); }
+    } }
+    out
+}
 /// An E4M3 row as `quant_f8` leaves it: hi and lo codes, `keep` of 1000 columns not zero; every code turns up, NaNs too.
 fn e4m3_row(r: &mut Rng, cols: usize, keep: u64) -> Vec<u8> {
     let mut v = vec![0u8; 2 * cols];
@@ -235,10 +246,41 @@ fn experts_match_the_reference() {
     }
 }
 
+/// Weights by column give the bits of the same weights by row, whatever part of x is zero.
+#[test]
+fn down_by_column_gives_the_bits_of_the_rows() {
+    for (bk, g) in cards() {
+        if !g.moe_f8_cols_ok() { continue; }
+        let g = &*g;
+        for (rows, cols, k) in [(768usize, 4096usize, 10usize), (768, 4096, 2), (768, 4096, 20), (128, 256, 5), (256, 1024, 7)] {
+            let mut r = Rng(cols as u64 + k as u64);
+            let ws: Vec<Vec<u8>> = (0..k).map(|_| weights(&mut r, rows, cols)).collect();
+            let bufs: Vec<Buf> = ws.iter().map(|w| up(g, &to_cols(w, rows, cols))).collect();
+            let tb = up(g, &bufs.iter().flat_map(|b| [0, b.addr()]).collect::<Vec<u64>>());
+            let ids: Vec<i32> = (0..k as i32).rev().collect();
+            let slots: Vec<i32> = (0..k).map(|j| if j == 1 { -1 } else { 1 }).collect();
+            for keep in [0u64, 2, 120, 500, 1000] {
+                let xs: Vec<Vec<u8>> = (0..k).map(|_| e4m3_row(&mut r, cols, keep)).collect();
+                let sc: Vec<f32> = (0..k).map(|j| 1.0 / (64 + j) as f32).collect();
+                let y = up(g, &vec![7f32; k * rows]);
+                let (ib, sb, xb, scb) = (up(g, &ids), up(g, &slots), up(g, &xs.concat()), up(g, &sc));
+                g.nemo_down_cols(rows, cols, tb.addr(), ib.addr(), sb.addr(), k, xb.addr(), scb.addr(), y.addr()).unwrap();
+                let got: Vec<f32> = down(g, &y);
+                for j in 0..k {
+                    let want = if slots[j] < 0 { vec![7f32; rows] } else { dev_ref(&ws[ids[j] as usize], rows, cols, &xs[j], sc[j], down_split(rows, cols, k)) };
+                    let bad = got[j * rows..][..rows].iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert!(bad == 0, "{bk}: {rows} x {cols}, {k} picks, {keep} of 1000 not zero, pick {j}: {bad} rows differ");
+                }
+            }
+        }
+    }
+}
+
 // ---- the experts on int8 rows ----
 
 /// `nemo_experts_1_q8_dev`: the bits of `moe_gemv` on the same experts at base + stride, with the activation those of
-/// `relu_sqr` and `quant_xq` after it; the host's exact product within what int8 rows lose.
+/// `relu_sqr` and `quant_xq` after it; the weights by column within float order of the rows; the host's exact product
+/// within what int8 rows lose.
 #[test]
 fn int8_experts_match_moe_gemv() {
     for (bk, g) in cards() {
@@ -246,11 +288,12 @@ fn int8_experts_match_moe_gemv() {
         for (nf, nl, picks, toks) in [(4096usize, 768usize, 10usize, 1usize), (4096, 768, 10, 2), (4096, 768, 3, 1), (1024, 256, 4, 2), (256, 128, 4, 1)] {
             let mut r = Rng(nf as u64 + picks as u64 * 7 + toks as u64);
             let (k, ne) = (picks * toks, picks + 3);
-            // Up nf x nl and down nl x nf of an expert, a bank a side.
+            // Up nf x nl and down nl x nf of an expert, a bank a side, the downs by column in a third.
             let (uw, dw): (Vec<_>, Vec<_>) = (0..ne).map(|_| (weights(&mut r, nf, nl), weights(&mut r, nl, nf))).unzip();
             let size = nf * nl / 32 * 17;
-            let (ub, db) = (up(g, &uw.concat()), up(g, &dw.concat()));
-            let tr = up(g, &(0..ne).flat_map(|e| [ub.addr() + (e * size) as u64, db.addr() + (e * size) as u64]).collect::<Vec<u64>>());
+            let (ub, db, cb) = (up(g, &uw.concat()), up(g, &dw.concat()), up(g, &dw.iter().flat_map(|w| to_cols(w, nl, nf)).collect::<Vec<u8>>()));
+            let tab = |d: &Buf| up(g, &(0..ne).flat_map(|e| [ub.addr() + (e * size) as u64, d.addr() + (e * size) as u64]).collect::<Vec<u64>>());
+            let (tr, tc) = (tab(&db), tab(&cb));
             let ids: Vec<i32> = (0..k).map(|j| ((j * 5 + 2) % ne) as i32).collect();
             let slots: Vec<i32> = (0..k).map(|j| if j == 1 { -1 } else { 1 }).collect();
             // moe_gemv skips on the id.
@@ -276,7 +319,7 @@ fn int8_experts_match_moe_gemv() {
             };
             // Up, floats out.
             let (a, b) = (sevens(k * nf), sevens(k * nf));
-            assert!(g.nemo_experts_1_q8_dev(nf, nl, tr.addr(), ib.addr(), sb.addr(), k, picks, x.addr(), nl, false, a.addr(), 0, None).unwrap());
+            assert!(g.nemo_experts_1_q8_dev(nf, nl, tr.addr(), ib.addr(), sb.addr(), k, picks, x.addr(), nl, false, a.addr(), 0, None, false).unwrap());
             g.moe_gemv(MXFP4, nf, nl, ub.addr(), size, gb.addr(), k, x.addr(), nl, picks, b.addr(), None, 0).unwrap();
             assert!(bits(&a) == bits(&b), "{bk}: up, {nf} x {nl}, {k} picks");
             let ua: Vec<f32> = down(g, &a);
@@ -285,7 +328,7 @@ fn int8_experts_match_moe_gemv() {
             // Up with the activation: int8 rows and their scales.
             let lim = 16.0;
             let (q, w) = (g.zeros::<u8>(k * nf / 32 * 36).unwrap(), g.zeros::<u8>(k * nf / 32 * 36).unwrap());
-            assert!(g.nemo_experts_1_q8_dev(nf, nl, tr.addr(), ib.addr(), sb.addr(), k, picks, x.addr(), nl, false, q.addr(), 0, Some(lim)).unwrap());
+            assert!(g.nemo_experts_1_q8_dev(nf, nl, tr.addr(), ib.addr(), sb.addr(), k, picks, x.addr(), nl, false, q.addr(), 0, Some(lim), false).unwrap());
             g.relu_sqr(b.addr(), k * nf, lim).unwrap();
             g.quant_xq(b.addr(), nf, nf, k, w.addr()).unwrap();
             let (qv, wv): (Vec<u8>, Vec<u8>) = (down(g, &q), down(g, &w));
@@ -293,19 +336,37 @@ fn int8_experts_match_moe_gemv() {
                 let s = k * nf + j * nf / 8;
                 assert!(qv[j * nf..][..nf] == wv[j * nf..][..nf] && qv[s..][..nf / 8] == wv[s..][..nf / 8], "{bk}: activation rows of pick {j}");
             }
-            // Down on those rows and on floats.
+            // Down on those rows, on floats, and by column.
             let act: Vec<f32> = down(g, &b);
             let zero = act.iter().filter(|v| **v == 0.0).count() as f64 / act.len() as f64;
-            let (yq, yf, ym) = (sevens(k * nl), sevens(k * nl), sevens(k * nl));
-            assert!(g.nemo_experts_1_q8_dev(nl, nf, tr.addr(), ib.addr(), sb.addr(), k, 1, q.addr(), nf, true, yq.addr(), 1, None).unwrap());
-            assert!(g.nemo_experts_1_q8_dev(nl, nf, tr.addr(), ib.addr(), sb.addr(), k, 1, b.addr(), nf, false, yf.addr(), 1, None).unwrap());
+            let (yq, yf, ym, yc) = (sevens(k * nl), sevens(k * nl), sevens(k * nl), sevens(k * nl));
+            assert!(g.nemo_experts_1_q8_dev(nl, nf, tr.addr(), ib.addr(), sb.addr(), k, 1, q.addr(), nf, true, yq.addr(), 1, None, false).unwrap());
+            assert!(g.nemo_experts_1_q8_dev(nl, nf, tr.addr(), ib.addr(), sb.addr(), k, 1, b.addr(), nf, false, yf.addr(), 1, None, false).unwrap());
             g.moe_gemv(MXFP4, nl, nf, db.addr(), size, gb.addr(), k, b.addr(), nf, 1, ym.addr(), None, 0).unwrap();
             assert!(bits(&yf) == bits(&ym), "{bk}: down on floats, {k} picks");
             assert!(bits(&yq) == bits(&ym), "{bk}: down on int8 rows, {k} picks");
             let yv: Vec<f32> = down(g, &yq);
             let e_dn = err(&dw, nl, nf, &|j| act[j * nf..][..nf].to_vec(), &yv);
-            println!("{bk}: {nf} x {nl}, {k} picks, {:.0} % zeros: relative error up {e_up:.1e}, down {e_dn:.1e}", 100.0 * zero);
-            assert!(e_up < 1e-2 && e_dn < 1e-2);
+            assert!(g.nemo_experts_1_q8_dev(nl, nf, tc.addr(), ib.addr(), sb.addr(), k, 1, q.addr(), nf, true, yc.addr(), 1, None, true).unwrap());
+            let cv: Vec<f32> = down(g, &yc);
+            let top = yv.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let e_col = yv.iter().zip(&cv).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / top;
+            println!("{bk}: {nf} x {nl}, {k} picks, {:.0} % zeros: relative error up {e_up:.1e}, down {e_dn:.1e}; by column at most {e_col:.1e} of the largest off", 100.0 * zero);
+            assert!(e_up < 1e-2 && e_dn < 1e-2 && e_col < 2e-6);
+            // Sparse and empty rows by column.
+            for keep in [0u64, 1, 120, 1000] {
+                let v: Vec<f32> = (0..k * nf).map(|_| if r.next() % 1000 < keep { r.f() } else { 0.0 }).collect();
+                let vb = up(g, &v);
+                g.quant_xq(vb.addr(), nf, nf, k, q.addr()).unwrap();
+                g.nemo_experts_1_q8_dev(nl, nf, tr.addr(), ib.addr(), sb.addr(), k, 1, q.addr(), nf, true, yq.addr(), 1, None, false).unwrap();
+                g.nemo_experts_1_q8_dev(nl, nf, tc.addr(), ib.addr(), sb.addr(), k, 1, q.addr(), nf, true, yc.addr(), 1, None, true).unwrap();
+                let (a, b): (Vec<f32>, Vec<f32>) = (down(g, &yq), down(g, &yc));
+                for j in 0..k {
+                    let (a, b) = (on(nl, &a, j), on(nl, &b, j));
+                    let top = a.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+                    assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 2e-6 * top), "{bk}: by column, {keep} of 1000 not zero, pick {j}");
+                }
+            }
         }
     }
 }

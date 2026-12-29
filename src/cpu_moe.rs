@@ -35,6 +35,8 @@ pub fn avx_vnni_supported() -> bool {
 pub mod kquant_fma;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod mxfp4;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(crate) mod mxfp4_cols;
 mod kprefill;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod avx_vnni;

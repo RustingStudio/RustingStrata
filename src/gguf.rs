@@ -437,6 +437,37 @@ impl Gguf {
         Ok(())
     }
 
+    /// `mlock` (`lock`) or `munlock` the whole pages inside the mapped tensor `t`: a neighbour's bytes share its first and
+    /// last page. False when the lock was refused.
+    pub fn lock_tensor(&self, t: &TensorInfo, lock: bool) -> bool {
+        let b = self.bytes(t);
+        let (a, e) = ((b.as_ptr() as usize).next_multiple_of(4096), (b.as_ptr() as usize + b.len()) & !4095);
+        if e <= a { return true; }
+        if lock { return crate::weights::mlock(a, e - a) == 0; }
+        crate::weights::munlock(a, e - a);
+        true
+    }
+
+    /// Give back the RAM the mapped file holds for `t`, whose reader has a copy: `bytes` still returns the same bytes, from
+    /// the disk. An anonymous file (`--arena`) keeps its RAM.
+    pub fn drop_pages(&self, t: &TensorInfo) {
+        if matches!(self.files[t.file].0.0, Bytes::Anon(_)) { return; }
+        // Reading the whole file ahead would bring the pages back.
+        let mut st = self.preloads.lock().unwrap_or_else(|e| e.into_inner());
+        st.handles.clear();
+        st.deferred_files.clear();
+        st.deferred_log = None;
+        drop(st);
+        #[cfg(target_os = "linux")]
+        {
+            let (b, (path, off)) = (self.bytes(t), self.file_of(t));
+            let (a, e) = ((b.as_ptr() as usize).next_multiple_of(4096), (b.as_ptr() as usize + b.len()) & !4095);
+            // The page cache keeps a page as long as a mapping holds it.
+            if e > a { crate::weights::drop_mapped(a, e - a); }
+            if let Ok(f) = std::fs::File::open(path) { drop_cache(&f, off, b.len()); }
+        }
+    }
+
     /// The mapped byte ranges of the routed-expert tensors: (file index, byte offset, length), page-aligned outward.
     /// `STRATA_MLOCK_EXPERTS` locks these (they are what a prompt streams; the rest of the file — dense weights, the
     /// n-gram table — reads through the page cache). Ranges are merged before they are returned, so overlapping or

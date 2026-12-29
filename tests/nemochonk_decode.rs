@@ -53,8 +53,9 @@ fn mxfp4(vals: &[f32]) -> Vec<u8> {
 
 /// A small NemoChonk with MXFP4 experts and a fifth block after the trunk as its MTP head.
 /// `plain`: the same expert values stored as F32.
-fn build(path: &std::path::Path, ne: usize, nused: usize, lat: usize, nfe: usize, plain: bool) {
-    let mut seed = 7u64;
+fn build(path: &std::path::Path, ne: usize, nused: usize, lat: usize, nfe: usize, plain: bool) { build_seed(path, ne, nused, lat, nfe, plain, 7) }
+
+fn build_seed(path: &std::path::Path, ne: usize, nused: usize, lat: usize, nfe: usize, plain: bool, mut seed: u64) {
     let (mut kv, mut n_kv) = (Vec::new(), 0u64);
     let mut key = |buf: &mut Vec<u8>, k: &str, ty: u32| { write_str(buf, &format!("nemochonk.{k}")); buf.extend_from_slice(&ty.to_le_bytes()); n_kv += 1; };
     let n_block = 5;
@@ -305,6 +306,15 @@ fn child(name: &str, env: &[(&str, &str)], tight: bool, body: impl FnOnce(&Gguf,
     String::new()
 }
 
+/// A model loaded with the route asked for: with `STRATA_MLOCK_EXPERTS=1` on HIP its down experts lie by column then.
+fn open(g: &Gguf) -> NemoModel<'_> {
+    route(true);
+    let m = NemoModel::new(g).unwrap();
+    let cols = std::env::var("STRATA_MLOCK_EXPERTS").as_deref() == Ok("1") && std::env::var("NEMO_TEST_BACKEND").as_deref() == Ok("hip") && std::env::var_os("STRATA_NEMO_DOWN_ROWS").is_none();
+    assert_eq!(m.down_by_column(), cols && cfg!(target_feature = "avx2"));
+    m
+}
+
 /// Switches the route. The split path runs without admission, so that it leaves the cache alone.
 fn route(on: bool) {
     set("STRATA_NEMO_DEVROUTE", on.then_some("1"));
@@ -338,7 +348,7 @@ fn steps(m: &mut NemoModel, on: bool, prompt: usize, n: usize) -> Vec<Step> {
 fn resident_experts_match_the_split_path() {
     child("resident_experts_match_the_split_path", &[], false, |g, p| {
         let want = exact(p, |m| lengths().into_iter().map(|n| steps(m, false, n, 8)).collect::<Vec<_>>());
-        let mut m = NemoModel::new(g).unwrap();
+        let mut m = open(g);
         for (n, want) in lengths().into_iter().zip(&want) {
             let split = steps(&mut m, false, n, 8);
             let p = devroute_picks();
@@ -368,7 +378,7 @@ fn a_tight_cache_is_shared_with_the_cpu_worker() {
             for (n, want) in lengths().into_iter().zip(&want) {
                 // An empty cache for every length: one that has settled admits little.
                 rusting_strata::deepseek::mat::dev_free();
-                let mut m = NemoModel::new(g).unwrap();
+                let mut m = open(g);
                 let (p, c) = (devroute_picks(), devroute_copies());
                 let got = steps(&mut m, true, n, 120);
                 let (q, e) = (devroute_picks(), devroute_copies());
@@ -411,7 +421,7 @@ fn prompts_between_tokens_see_a_settled_cache() {
                 out
             };
             let want = exact(p, |m| lengths().into_iter().map(|n| run(m, false, n)).collect::<Vec<_>>());
-            let mut m = NemoModel::new(g).unwrap();
+            let mut m = open(g);
             for (n, want) in lengths().into_iter().zip(&want) {
                 let before = devroute_layers();
                 let got = run(&mut m, true, n);
@@ -427,7 +437,7 @@ fn prompts_between_tokens_see_a_settled_cache() {
 #[test]
 fn fixed_experts_keep_the_split() {
     child("fixed_experts_keep_the_split", &[("STRATA_FIXED_EXPERTS", "1"), ("STRATA_MLOCK_EXPERTS", "1")], true, |g, _| {
-        let mut m = NemoModel::new(g).unwrap();
+        let mut m = open(g);
         let mut runs = vec![];
         for _ in 0..3 {
             let p = devroute_picks();
@@ -444,6 +454,87 @@ fn fixed_experts_keep_the_split() {
     });
 }
 
+/// The down experts by column against by row, half the experts in VRAM and none admitted, every reader of the columns used:
+/// prompts through the slots, prompts that borrow the cache and a short one whose rare experts run on the CPU bit for bit.
+/// Tokens and drafts to a rounding: `nemo_down_col_q8` adds the same products in another order. The step after a dead worker
+/// takes the host's path, whose card side is another GEMM by column (E4M3 for int8): close.
+#[test]
+fn down_experts_by_column_match_the_rows() {
+    child("down_experts_by_column_match_the_rows", &[("STRATA_MLOCK_EXPERTS", "1"), ("STRATA_NEMO_CPUMIN", "24")], true, |g, _| {
+        use rusting_strata::deepseek::mat::{BY_COL, dev_free};
+        let count = || BY_COL.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let lent = rusting_strata::nemochonk::forward::dev_chunk_lent;
+        let run = |rows: bool| {
+            dev_free();
+            set("STRATA_NEMO_DOWN_ROWS", rows.then_some("1"));
+            let mut m = open(g);
+            m.attach_mtp(g).unwrap();
+            set("STRATA_NEMO_NOADMIT", Some("1"));
+            let mut out = vec![];
+            for (n, lend) in [(300, "4096"), (2300, "4096"), (2300, "512"), (60, "4096")] {
+                set("STRATA_NEMO_LEND_MIN", Some(lend));
+                let before = lent();
+                m.reset();
+                out.push((true, m.prefill(&toks(n, 5)).unwrap()));
+                assert_eq!(lent() > before, lend == "512", "a prompt that borrows the cache");
+                for t in 11..19 { out.push((false, m.step(t).unwrap())); }
+                let mut next = argmax(&out.last().unwrap().1) as u32;
+                for i in 0..6 {
+                    let d = m.draft(next).unwrap();
+                    let (a, b) = m.verify(next, d).unwrap();
+                    let top = argmax(&a) as u32;
+                    out.push((false, a));
+                    if top == d && i % 2 == 0 { m.accept(); next = argmax(&b) as u32; } else { out.push((false, m.rollback(Some(top)).unwrap())); next = argmax(&out.last().unwrap().1) as u32; }
+                }
+            }
+            assert!(m.end_route_worker(true));
+            let host = m.step(7).unwrap();
+            (out, host)
+        };
+        let (a, ha) = run(true);
+        assert_eq!(count(), [0; 4], "rows asked for");
+        let (b, hb) = run(false);
+        let c = count();
+        eprintln!("by column: {} units of prompt chunks, {} decode calls on the card, {} experts of the CPU worker, {} other matrices", c[0], c[1], c[2], c[3]);
+        assert!(c.iter().all(|&n| n > 0), "a path did not run by column: {c:?}");
+        assert_eq!(a.len(), b.len());
+        let mut worst = 0f32;
+        for (i, ((prompt, x), (_, y))) in a.iter().zip(&b).enumerate() {
+            let n = x.iter().zip(y).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let d = apart(x, y);
+            if *prompt { assert_eq!(n, 0, "output {i}, a prompt: {n} of {} logits differ, by {d:e} of the range", x.len()); } else { worst = worst.max(d); }
+        }
+        assert!(worst <= 1e-5, "decode: {worst:e} of the logit range apart");
+        let d = apart(&hb, &ha);
+        eprintln!("by column: the prompts' bits, {} outputs at most {worst:e} of the logit range apart; the host's step {d:.5} of the logit range apart", a.len());
+        assert!(d <= TOL);
+    });
+}
+
+/// Two models in turn on one open device: the memory of the columns goes with a model, and the other one gets the same
+/// addresses for other weights, under which the card's cache must not find what the last one left there.
+#[test]
+fn a_second_model_does_not_find_the_first_ones_experts() {
+    child("a_second_model_does_not_find_the_first_ones_experts", &[("STRATA_MLOCK_EXPERTS", "1")], true, |g, _| {
+        let path = std::env::temp_dir().join(format!("strata_nemochonk_route_{}", std::process::id())).join("other.gguf");
+        build_seed(&path, 32, 4, 256, 512, false, 1234567);
+        let other = Gguf::open(&path).unwrap();
+        let mut later = 0;
+        for i in 0..6 {
+            let mut m = open(if i % 2 == 0 { g } else { &other });
+            m.prefill(&toks(300, 5 + i)).unwrap();
+            let mut named = 0;
+            for t in 0..60 {
+                m.step(([11, 23, 47][t % 3] + 17 * (t as u32 / 30)) % VOCAB as u32).unwrap();
+                named = m.check_route().unwrap_or_else(|e| panic!("model {i}, step {t}: {e:#}"));
+            }
+            eprintln!("model {i}: the tables name {named} experts");
+            if i > 0 { later += named; }
+        }
+        assert!(later > 0, "no expert of a later model came into the cache");
+    });
+}
+
 /// The CPU worker is gone, without a word or with its abort word up: the step gives up, runs again with the host's choice from
 /// the state before it, and the next step has a new worker. After three of them the model stays on the split path.
 #[test]
@@ -451,7 +542,7 @@ fn a_dead_worker_costs_one_step() {
     child("a_dead_worker_costs_one_step", &[("STRATA_MLOCK_EXPERTS", "1")], true, |g, p| {
         let want = exact(p, |m| lengths().into_iter().map(|n| steps(m, false, n, 24)).collect::<Vec<_>>());
         for (n, want) in lengths().into_iter().zip(&want) {
-            let mut m = NemoModel::new(g).unwrap();
+            let mut m = open(g);
             route(true);
             m.reset();
             m.prefill(&toks(n, 5)).unwrap();
@@ -478,7 +569,7 @@ fn a_dead_worker_costs_one_step() {
 fn a_draft_pair_runs_on_the_route() {
     for pin in ["0", "1"] {
         child("a_draft_pair_runs_on_the_route", &[("STRATA_MLOCK_EXPERTS", pin)], true, |g, p| {
-            let mut m = NemoModel::new(g).unwrap();
+            let mut m = open(g);
             m.attach_mtp(g).unwrap();
             let mut runs = vec![];
             for n in lengths() {
@@ -538,7 +629,7 @@ fn a_draft_pair_runs_on_the_route() {
 #[test]
 fn a_restore_drops_the_rows_of_the_route() {
     child("a_restore_drops_the_rows_of_the_route", &[("STRATA_MLOCK_EXPERTS", "1")], false, |g, _| {
-        let mut m = NemoModel::new(g).unwrap();
+        let mut m = open(g);
         for n in lengths() {
             let n = if n == 2000 { 1900 } else { n };
             route(true);

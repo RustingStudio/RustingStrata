@@ -491,6 +491,10 @@ fn madvise(p: usize, n: usize, advice: i32) {
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
 
+/// The pages of p..p + n leave this process's mapping of a file (MADV_DONTNEED); a later read faults them in again.
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_mapped(p: usize, n: usize) { madvise(p, n, 4); }
+
 /// `STRATA_MLOCK_EXPERTS` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
 /// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
 pub fn mlock_experts_asked() -> bool {

@@ -81,6 +81,8 @@ pub struct Gpu {
     /// Host ranges `pin_host` registered (start, end, the device address of start or 0): `htod` copies from them
     /// directly, and `host_ptr` hands kernels the device address.
     pinned: std::sync::RwLock<Vec<(usize, usize, u64, bool)>>,
+    /// The ranges of `alloc_pinned`, shared with their owners.
+    homes: Arc<std::sync::RwLock<Vec<(usize, usize)>>>,
     /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
     beside: std::sync::atomic::AtomicBool,
     /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
@@ -607,7 +609,7 @@ impl Gpu {
         hip.check(unsafe { (hip.module_load)(&mut module, obj.as_ptr().cast()) }, "hipModuleLoadData")?;
         let mut fns = HashMap::new();
         let f8 = hip_wmma && f8_arch(&arch);
-        for name in kernel_names(hip_wmma && wmma_arch(&arch)).into_iter().chain(f8.then_some(["moe_f8", "moe_f8_256"]).into_iter().flatten().map(String::from)) {
+        for name in kernel_names(hip_wmma && wmma_arch(&arch)).into_iter().chain(f8.then_some(["moe_f8", "moe_f8_256", "moe_f8_col", "moe_f8_256_col"]).into_iter().flatten().map(String::from)) {
             let c = std::ffi::CString::new(name.clone())?;
             let mut f: ffi::Func = std::ptr::null_mut();
             let found = hip.check(unsafe { (hip.function)(&mut f, module, c.as_ptr()) }, &format!("hipModuleGetFunction({name})"));
@@ -668,7 +670,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), staging_out: Default::default(), pieces: Default::default(), signals, stage_marks, next_stage: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, wmma: wm, idx_wmma, gather_wmma, dp4a, fp8_gemm, am: am_buf, qsel, moe_err, stalled: Default::default(),
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), homes: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), staging_out: Default::default(), pieces: Default::default(), signals, stage_marks, next_stage: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, wmma: wm, idx_wmma, gather_wmma, dp4a, fp8_gemm, am: am_buf, qsel, moe_err, stalled: Default::default(),
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -779,6 +781,7 @@ impl Gpu {
     /// The end of the registered or driver-made host range that holds s..e.
     fn pinned_end(&self, s: usize, e: usize) -> Option<usize> {
         self.pinned.read().unwrap().iter().find(|p| p.0 <= s && e <= p.1).map(|p| p.1)
+            .or_else(|| self.homes.read().unwrap().iter().find(|h| h.0 <= s && e <= h.1).map(|h| h.1))
     }
 
     /// The copies of `stage_many` from registered pages, queued on `copyq` with a mark after them.
@@ -1212,6 +1215,13 @@ impl Drop for PinnedHost {
     fn drop(&mut self) { unsafe { (self.hip.host_free)(self.p) }; }
 }
 
+/// A `PinnedHost` whose range is in `Gpu::homes`.
+struct PinnedHome { homes: Arc<std::sync::RwLock<Vec<(usize, usize)>>>, at: usize, _mem: PinnedHost }
+
+impl Drop for PinnedHome {
+    fn drop(&mut self) { self.homes.write().unwrap_or_else(|e| e.into_inner()).retain(|h| h.0 != self.at); }
+}
+
 /// Pinned host memory used as a ring for `htod`: a region is free again once the copy that read it has completed.
 struct Staging {
     /// Owns the pinned allocation; dropping it frees the ring.
@@ -1459,11 +1469,11 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_kv_rows", "nemo_score_dec", "attn_sel_split_wmma", "attn_sel_wmma", "nemo_spread", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm",
-              "quant_f8", "nemo_moe_route", "nemo_moe_f8", "nemo_moe_f8_dev", "nemo_moe_q8_dev", "nemo_moe_combine"].map(String::from));
+              "quant_f8", "nemo_moe_route", "nemo_moe_f8", "nemo_moe_f8_dev", "nemo_down_col", "nemo_moe_q8_dev", "nemo_down_col_q8", "nemo_moe_combine"].map(String::from));
     v
 }
 
-/// Warps that share the column blocks of four rows in `nemo_moe_f8_dev`, papillon's rule for the Vulkan
+/// Warps that share the column blocks of four rows in `nemo_moe_f8_dev` and `nemo_down_col`, papillon's rule for the Vulkan
 /// kernels unchanged: the split sets the order of the sums, so another one gives other bits.
 fn down_split(rows: usize, cols: usize, k: usize) -> usize {
     let mut split = 1;
@@ -1655,6 +1665,15 @@ impl Backend for Gpu {
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
         self.pinned_end(a, b).is_some()
+    }
+    fn alloc_pinned(&self, bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> {
+        self.use_dev();
+        let mut p: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_malloc)(&mut p, bytes, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc")?;
+        let at = p as usize;
+        self.homes.write().unwrap().push((at, at + bytes));
+        let owner = PinnedHome { homes: self.homes.clone(), at, _mem: PinnedHost { hip: self.hip.clone(), p } };
+        Ok(Some((Buf::new(at as u64, bytes, owner), p.cast())))
     }
     fn host_ptr(&self, data: &[u8]) -> Option<u64> {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
@@ -2297,6 +2316,14 @@ impl Backend for Gpu {
                 (cols / 64) as i32, lim.is_some() as i32, lim.unwrap_or(0.0));
         Ok(())
     }
+    fn moe_f8_cols(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, xrow: u64, y: u64, ys: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(cols % 64 == 0 && xs % 16 == 0 && xs >= 2 * cols && rows % 128 == 0 && ys % 8 == 0 && n_tiles <= 65535, "moe_f8_cols: {rows} x {cols}, {n_tiles} tiles");
+        if n_tiles == 0 { return Ok(()); }
+        let (name, block) = if big { ("moe_f8_256_col", 512) } else { ("moe_f8_col", 256) };
+        launch!(self, name, cfg(((rows / 128) as u32, n_tiles as u32), block, 0), tiles, x, s, xrow, y, xs as i32, ys as i32, rows as i32,
+                (cols / 64) as i32, 0i32, 0.0f32);
+        Ok(())
+    }
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "relu_sqr", Self::grid(n), x, n as i32, lim);
         Ok(())
@@ -2340,6 +2367,7 @@ impl Backend for Gpu {
 
     /// The kernels are plain arithmetic and gfx11 compiles them, but only gfx1201 has run them.
     fn nemo_dev_route_ok(&self) -> bool { self.arch.starts_with("gfx12") }
+    fn moe_f8_cols_ok(&self) -> bool { self.arch.starts_with("gfx12") && self.moe_f8_ok() && self.fns.contains_key("moe_f8_col") }
 
     fn nemo_experts_1_f8(&self, rows: usize, cols: usize, tab: u64, ne: usize, x: u64, s: u64, y: u64, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
         anyhow::ensure!(cols % 64 == 0 && rows % 8 == 0 && ne > 0 && ne <= 65535, "nemo_experts_1_f8: {rows} x {cols}, {ne} experts");
@@ -2367,11 +2395,24 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535, "nemo_down_cols: {rows} x {cols}, {k} picks");
+        let split = down_split(rows, cols, k);
+        launch!(self, "nemo_down_col", cfg((rows.div_ceil(8 / split * 4) as u32, k as u32), 256, 0), tab, ids, slots, x, s, y,
+                rows as i32, cols as i32, split as i32);
+        Ok(())
+    }
+
     fn nemo_experts_1_q8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, xg: usize, x: u64, xs: usize, xq: bool,
-                             y: u64, side: u32, act: Option<f32>) -> anyhow::Result<bool> {
+                             y: u64, side: u32, act: Option<f32>, by_col: bool) -> anyhow::Result<bool> {
         anyhow::ensure!(cols % 32 == 0 && k > 0 && k <= 65535 && xg > 0 && k % xg == 0 && side <= 1, "nemo_experts_1_q8_dev: {rows} x {cols}, {k} picks, {xg} an x row");
-        // `--llama-numerics` has one scale per 256 values, which the fused rows do not follow.
+        // `--llama-numerics` has one scale per 256 values, which neither the fused rows nor the columns follow.
         if !self.nemo_dev_route_ok() || crate::cuda::llama_numerics() { return Ok(false); }
+        if by_col {
+            if !xq || xg != 1 || side != 1 || act.is_some() || rows % 128 != 0 || cols > 4096 { return Ok(false); }
+            launch!(self, "nemo_down_col_q8", cfg(((rows / 128) as u32, k as u32), 256, 0), tab, ids, slots, x, y, rows as i32, cols as i32);
+            return Ok(true);
+        }
         if act.is_some() && rows % 32 != 0 || !xq && xs % 4 != 0 { return Ok(false); }
         // Blocks of 8 warps, 32 to 128 rows each: whole 32-row groups for the scales of `act`.
         let rpw = self.rpw(rows, cols, k).clamp(4, 16);

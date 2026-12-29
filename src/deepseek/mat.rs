@@ -762,8 +762,10 @@ pub(crate) mod dev {
     /// The calls run one at a time under the `Dev` lock, and each reads its results back before returning.
     fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) } }
     /// Whether `relu2_core` runs experts of these matrices on 8-bit float cooperative matrices (`moe_f8`).
-    fn moe_f8(be: &dyn Backend, up: &Mat, down: &Mat) -> bool {
-        up.ty == GgmlType::MXFP4 && down.ty == GgmlType::MXFP4 && up.cols % 64 == 0 && down.cols % 64 == 0 && up.rows % 8 == 0 && down.rows % 8 == 0
+    /// `down` may lie by column.
+    pub(crate) fn moe_f8(be: &dyn Backend, up: &Mat, down: &Mat) -> bool {
+        let dn = down.ty == GgmlType::MXFP4 || down.ty == GgmlType::MXFP4Cols && down.rows % 128 == 0 && be.moe_f8_cols_ok();
+        up.ty == GgmlType::MXFP4 && dn && up.cols % 64 == 0 && down.cols % 64 == 0 && up.rows % 8 == 0 && down.rows % 8 == 0
             && be.moe_f8_ok()
     }
     pub(crate) fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
@@ -1053,7 +1055,7 @@ pub(crate) mod dev {
             *used += len;
             p.be.htod(data, &view, 0).ok()?;
             p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
-            crate::weights::cold(data);
+            if ty != GgmlType::MXFP4Cols { crate::weights::cold(data); }
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
         /// `upload_to` for a dense matrix, as a slice of GPU `d`'s dense chunk (a new one when it is full). None when
@@ -1372,6 +1374,26 @@ pub(crate) mod dev {
             *self.nemo_scratch.lock().unwrap() = None;
             *p.scr.lock().unwrap() = Buf::new(0, 0, ());
         }
+        /// Forget what the cache holds of the experts at the host addresses `from..to`, whose memory is about to be freed: the
+        /// next model may get the same addresses for other experts. The slots stay, as the first to be taken, under keys no
+        /// matrix can have. The caller has synchronised the queues.
+        pub fn forget_memory(&mut self, from: usize, to: usize) {
+            const GONE: usize = 1 << (usize::BITS - 1);
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            for p in 0..self.exs.len() {
+                let (i, k, ..) = self.exs[p];
+                if k < from || k >= to || self.pinned.contains(&k) { continue; }
+                let gone = GONE | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.ex.remove(&k);
+                self.ex.insert(gone, p);
+                self.exs[p] = (i, gone, 0, 0.0);
+            }
+            self.looks.retain(|&k, _| k < from || k >= to);
+            self.miss_n.retain(|&k, _| k < from || k >= to);
+            self.seen.retain(|&k, _| k < from || k >= to);
+            self.placed_lru = None;
+            self.res_gen += 1;
+        }
         /// Drop the lent slots without copying them back (their model goes away).
         pub fn forget_lent(&mut self) {
             if !self.lent.is_empty() { self.res_gen += 1; }
@@ -1622,7 +1644,8 @@ pub(crate) mod dev {
         fn copy_slot(part: &mut Part, id: u32, data: &[u8], scale: f32) -> bool {
             let t = &mut part.ts[(id & (1 << SHIFT) - 1) as usize];
             if part.be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() { return false; }
-            crate::weights::cold(data);
+            // Weights by column exist only in anonymous memory, whose pages `cold` would empty.
+            if t.ty != GgmlType::MXFP4Cols { crate::weights::cold(data); }
             t.scale = scale;
             part.fills += 1;
             true
@@ -1905,6 +1928,7 @@ pub(crate) mod dev {
         /// job reads x) and writes its rows after job i-1's. Staged experts are uploaded once each into a temporary
         /// buffer, so a layer with both resident and staged experts still batches.
         pub fn batch_mats(&self, ms: &[Mat], x: &[f32], xs: usize) -> Option<Vec<f32>> {
+            if ms.iter().any(|m| m.ty == GgmlType::MXFP4Cols) { return None; }
             let on: Vec<usize> = ms.iter().map(|m| self.part_of(m)).collect::<Option<_>>()?;
             let first = *on.first()?;
             if on.iter().all(|&d| d == first) { return self.batch_on(first, ms, x, xs); }
@@ -2537,6 +2561,8 @@ pub(crate) mod dev {
             let t0 = std::time::Instant::now();
             let d = self.part_of(ups.first()?)?;
             if ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
+            // Weights by column: the prompt's GEMM has a kernel for them.
+            if downs.iter().any(|m| m.ty == GgmlType::MXFP4Cols) { return self.relu2_core(ups, downs, pairs, None, Rows::Host(x), k, lim, None, None); }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
             let (n, nt, np) = (ups.len(), x.len() / ups[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
             let sides = [ups, downs];
@@ -2684,6 +2710,9 @@ pub(crate) mod dev {
             // MXFP4 experts on 8-bit float cooperative matrices (`moe_f8`) where the device has them, the rows as two
             // E4M3 parts (hi + lo); elsewhere the int8 GEMM (`gemm`).
             let f8 = moe_f8(&*p.be, &ups[0], &downs[0]);
+            // Weights by column: only the f8 kernel named after them takes the downs.
+            let by_col = dt == GgmlType::MXFP4Cols;
+            if ut == GgmlType::MXFP4Cols || by_col && !f8 { return None; }
             // Device tables: per unit its up tiles, then its down tiles [weights, first pair | pairs << 32] (pairs counted
             // from the unit's first); per pair its token; per unit and (token, slot) the router weight and the pair in the
             // unit (weight 0: another unit's). With `moe_f8` an expert of at least 512 pairs takes tiles of 256 rows
@@ -2753,8 +2782,12 @@ pub(crate) mod dev {
                     p.be.moe_f8(ia(4 * t0), nb, true, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
                     p.be.moe_f8(ia(4 * (t0 + nb)), nn - nb, false, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
                     p.be.quant_f8(ya(2), nf, true, 0, nf, pn, ya(6), 2 * nf, ya(7)).ok()?;
-                    p.be.moe_f8(ia(4 * (t0 + nn)), nb, true, dr, dc, ya(6), 2 * nf, ya(7), 0, ya(3) + 4 * (p0 * nl) as u64, nl, None).ok()?;
-                    p.be.moe_f8(ia(4 * (t0 + nn + nb)), nn - nb, false, dr, dc, ya(6), 2 * nf, ya(7), 0, ya(3) + 4 * (p0 * nl) as u64, nl, None).ok()?;
+                    for (at, n, big) in [(t0 + nn, nb, true), (t0 + nn + nb, nn - nb, false)] {
+                        let (tiles, y) = (ia(4 * at), ya(3) + 4 * (p0 * nl) as u64);
+                        if by_col { p.be.moe_f8_cols(tiles, n, big, dr, dc, ya(6), 2 * nf, ya(7), 0, y, nl).ok()?; }
+                        else { p.be.moe_f8(tiles, n, big, dr, dc, ya(6), 2 * nf, ya(7), 0, y, nl, None).ok()?; }
+                    }
+                    if by_col { BY_COL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                 } else {
                     p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, 0).ok()?;
                     p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
@@ -3234,6 +3267,7 @@ pub(crate) mod dev {
         /// One upload and one readback for all jobs. None when the batch does not fit the scratch buffers.
         /// ponytail: None too when the weights are on different GPUs; batch per GPU if a multi-GPU prompt waits here.
         pub fn rows_many(&self, jobs: &[(Mat, usize)], x: &[f32]) -> Option<Vec<f32>> {
+            if jobs.iter().any(|j| j.0.ty == GgmlType::MXFP4Cols) { return None; }
             let d = self.part_of(&jobs.first()?.0)?;
             if jobs.iter().any(|j| self.part_of(&j.0) != Some(d)) { return None; }
             let p = &self.parts[d];
@@ -3428,6 +3462,7 @@ pub fn situ_experts_split(gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], beta
 
 /// W x[t] for each row of `xs` (all rows of one matrix). Batches on the GPU when the weight is resident.
 pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
+    if m.ty == GgmlType::MXFP4Cols { return m.by_column(xs); }
     // A host matrix does not take the device lock: its rows run while another thread holds the device.
     if let Some(y) = dev::get().filter(|_| m.gpu.is_some()).and_then(|d| d.lock().unwrap().rows(m, xs)) { return y; }
     matvec_rows_refused(m, xs)
@@ -3536,6 +3571,9 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 /// Expert cache lookups since the last PROF print: [hit, miss].
 /// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Runs over weights by column (`GgmlType::MXFP4Cols`), for tests: units of a prompt chunk on the card, expert calls of a decode
+/// token on the card, experts of its CPU worker, matrices of the other CPU paths.
+pub static BY_COL: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
@@ -3849,9 +3887,19 @@ impl<'a> Mat<'a> {
         }
     }
 
+    /// W x[t] of a matrix stored by column, always from its host copy: the card's GEMV and GEMM do not read it.
+    fn by_column(&self, xs: &[&[f32]]) -> Vec<f32> {
+        BY_COL[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        return crate::cpu_moe::mxfp4_cols::matvec(self.data, self.rows, self.cols, self.scale, xs);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        unreachable!("{} rows by column without AVX2", xs.len());
+    }
+
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(y.len(), self.rows);
+        if self.ty == GgmlType::MXFP4Cols { return y.copy_from_slice(&self.by_column(&[x])); }
         if let (Some(i), Some(d)) = (self.gpu, dev::get()) {
             return d.lock().unwrap().gemv(i, x, y, (i == dev::STAGED).then_some((self.data, self.ty, self.rows, self.cols, self.scale)));
         }

@@ -538,6 +538,11 @@ run beside the next step. Otherwise that step waits for them. `--fixed-experts` 
 answer the card for about half a second in one layer, or the step takes over 2 seconds and still waits for them, it runs again
 the old way; after three times the model stays there.
 
+After the squared ReLU 85 to 91 % of the inputs of an expert's second matrix are zero. On HIP with `STRATA_NEMO_FAST=1` and
+`STRATA_MLOCK_EXPERTS=1` the load stores these matrices by column in pinned memory (22.8 GB), and CPU and card then skip the
+columns of zeros. Each tensor's file pages are given back once it is copied, so RAM use stays the same; the load takes longer. With
+less than 8 GB to spare the matrices stay by row. `STRATA_NEMO_DOWN_ROWS=1` keeps them so.
+
 The results round differently from the default path's and can flip near ties.
 
 | Variable | Default | Effect |
@@ -550,6 +555,7 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
 | `STRATA_FIXED_EXPERTS` | unset | Same as `--fixed-experts`: the experts in VRAM stay as they are after the first prompt (the warm-up in `serve`), so a repeated prompt gives the same text |
 | `STRATA_NEMO_DEVROUTE` | unset | `1` chooses a decode token's experts on the card (HIP, gfx12), see [below](#experts-chosen-on-the-card) |
+| `STRATA_NEMO_DOWN_ROWS` | unset | `1` keeps the experts' second matrices by row with `STRATA_NEMO_DEVROUTE=1` |
 | `STRATA_NEMO_NODENSE_DEV` | unset | `1` runs the dense FFN layers of a decode token from a readback, with `STRATA_NEMO_DEVROUTE` where the host chooses the experts |
 | `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |

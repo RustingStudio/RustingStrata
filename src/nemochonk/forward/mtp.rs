@@ -98,7 +98,15 @@ impl<'a> NemoModel<'a> {
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
         self.mtp = Some(head);
-        self.pins.extend(pin_experts(g));
+        // The head's experts as the trunk's: both layouts run, but only equal shapes exchange slots of the cache.
+        if self.down_by_column() {
+            let il = self.cfg.n_layer;
+            let c = column_homes(g, &mut [(il, &mut self.mtp.as_mut().unwrap().layer)], self.cfg.n_expert);
+            self.columns.retain(|&a| g.tensors.get(&format!("blk.{il}.ffn_down_exps.weight")).is_none_or(|t| g.bytes(t).as_ptr() as usize != a));
+            self.columns.extend(c.moved);
+            self._homes.extend(c.mem);
+        }
+        self.pins.extend(pin_experts(g, &self.columns));
         Ok(())
     }
 
