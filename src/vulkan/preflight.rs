@@ -75,6 +75,9 @@ impl Vk {
                     let _ = self.0.pipeline(&mut st, "deltanet", &self.delta_spec(stride, nc, sgs, strided));
                 }
             }
+            if (self.0.wave64 || self.0.request_sg) && self.0.delta_sg >= 16 {
+                let _ = self.0.pipeline(&mut st, "deltanet_chunk", &[]);
+            }
             // rms_norm: (llama numerics, residual, RoPE, K/V store) as `rms_norm_q` and `rms_norm_rope_kv` pass them.
             for flags in [[0u32, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 1]] {
                 let _ = self.0.pipeline(&mut st, "rms_norm", &[&[self.0.llama][..], &flags].concat());
