@@ -293,7 +293,7 @@ fn session(g: &Gguf, m: &mut NemoModel) -> Vec<Vec<f32>> {
 #[test]
 fn gpu_prompt_path_matches_host() {
     let _env = fresh();
-    // `NEMO_TEST_BACKEND=hip` runs the same comparison on HIP, without the arena modes: only Vulkan lends the expert cache.
+    // `NEMO_TEST_BACKEND=hip` runs the same comparison on HIP, which lends the expert cache with the file's pages registered.
     let bk = backend_name();
     if bk == "cuda" { return eprintln!("SKIP: CUDA has no on-card prompt chunks"); }
     if !backend_open() { return; }
@@ -310,19 +310,27 @@ fn gpu_prompt_path_matches_host() {
     let mode = std::env::var("NEMO_TEST_STAGED").ok();
     // First, in processes of their own: this one's expert cache takes the card's free memory once it is open.
     if mode.is_none() {
-        for mode in ["1", "arena", "unbound"] {
-            if bk != "vulkan" && mode != "1" { continue; }
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).output().unwrap();
+        for mode in if bk == "hip" { &["1", "pinned", "pinned-sync", "unbound"][..] } else { &["1", "arena", "unbound"][..] } {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).env("STRATA_VERBOSE", "1");
+            if bk == "hip" && *mode != "1" { c.env("STRATA_MLOCK_EXPERTS", "1").env("STRATA_NEMO_LEND_MIN", "48").env("STRATA_NEMO_CHECK", "1"); }
+            if *mode == "pinned-sync" { c.env("STRATA_NEMO_LENDSYNC", "1"); }
+            if bk == "hip" && *mode == "unbound" { c.env("STRATA_HIP_PORTIONS", "0"); }
+            let out = c.output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             eprintln!("{err}");
             assert!(out.status.success() && err.contains("staged experts of on-card chunks"), "the run with staged experts ({mode}) failed");
+            // `STRATA_NEMO_CHECK`: no weight the prompt read or the cache took back differs from the file.
+            for l in err.lines().filter(|l| l.starts_with("CHECK slots") || l.starts_with("CHECK lent")) { assert!(l.contains(", 0 ") , "{mode}: {l}"); }
+            if mode.starts_with("pinned") { assert!(err.contains("CHECK slots after the prompt"), "{mode}: no loan was given back"); }
         }
     }
-    // `arena`: the arena, the prompt borrowing the expert cache; `unbound`: the arena on a device that binds no memory in
+    // `arena`: the arena, the prompt borrowing the expert cache; `pinned` (HIP): the same from the registered pages of the file,
+    // `pinned-sync` with nothing running beside the copies; `unbound`: the arena on a device that binds no memory in
     // portions, which lends nothing; `1`: no arena. Without a loan the staged experts go through the slots.
     let (staged, unbound) = (mode.is_some(), mode.as_deref() == Some("unbound"));
-    let (with_arena, lends) = (unbound || mode.as_deref() == Some("arena"), mode.as_deref() == Some("arena"));
+    let pinned = mode.as_deref().is_some_and(|m| m.starts_with("pinned"));
+    let (with_arena, lends) = (bk == "vulkan" && (unbound || mode.as_deref() == Some("arena")), pinned || mode.as_deref() == Some("arena"));
     rusting_strata::vulkan::NO_PORTIONS.store(unbound, std::sync::atomic::Ordering::Relaxed);
     let open = |p: &std::path::Path, arena: bool| Gguf::open_with_moe_options(p,
         rusting_strata::gguf::MoeOptions { arena, ..Default::default() }).unwrap();

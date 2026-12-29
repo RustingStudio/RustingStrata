@@ -513,11 +513,15 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
   larger fixed chunk 8192.
 
-On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent layers and, past 2,048 keys, the scores
+On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent layers, the indexer's scores
 (`idx_score`), the key choice (`idx_select`, with the CPU path's order and tie-break) and the attention over the chosen rows
-(`attn_sel_hip`). HIP has no host-mapped expert memory, no `nemo_kv_rows` and no 8-bit float expert GEMM yet. So the host
-chooses the experts and rounds the K/V rows, no prompt borrows the expert cache (`--arena` moves no experts there), and MXFP4
-experts run on the int8 GEMM. At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
+(`attn_sel_wmma`, Q and the softmax weights rounded to f16; `STRATA_NEMO_ATTN_F32=1`: `attn_sel_hip`, all f32). The router's
+choice and the rounded K/V rows go to host memory while the chunk runs, so the host waits only for the choice.
+MXFP4 experts run on 8-bit float matrix cores on gfx1200 and gfx1201 (`STRATA_NEMO_F8=0`: the int8 GEMM).
+With `STRATA_MLOCK_EXPERTS=1` and the model in RAM, prompt chunks of 5000 tokens or more borrow the expert cache as above, up
+to 16384 tokens a chunk without `--chunk`; the copies read the registered pages of the file, so `--arena` is not needed and
+moves no experts there. The process then runs with `GPU_MAX_HW_QUEUES=2`, unless that is set. On 2026-12-29 an RX 9070 XT on PCIe 3.0 x16 read 8192 tokens at 2136 tok/s and 32768 at 2437
+(unsloth UD-Q8_K_XL, `STRATA_NEMO_FP8=2`, `--vram-margin 500`). At pp 8192 prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
 `STRATA_MLOCK_EXPERTS=1`), measured on 2026-12-20, before this path and Vulkan's fast mode were merged. The weight budget
 keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
 allocation, and the experts then ran on the CPU (about 70 tok/s).
@@ -538,9 +542,14 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
 | `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8; goes before `STRATA_NEMO_FP8` |
 | `STRATA_NEMO_FP8` | unset | Round BF16 matrices off the FP8 grid to MXFP8 at load: `1` those the original checkpoint has FP8 scales for, `2` also the recurrent projections and the output head |
-| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
+| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all. On HIP with `STRATA_MLOCK_EXPERTS=1`, unset: as many as the CPU ends with the copies of the others, by measured times (not with `--fixed-experts`) |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
+| `STRATA_NEMO_F8` | `1` | HIP: `0` runs MXFP4 experts of a prompt chunk on the int8 GEMM |
+| `STRATA_NEMO_NOLEND` | unset | HIP: `1` keeps prompts from borrowing the expert cache |
+| `STRATA_NEMO_LEND_MIN` | `5000` | HIP: the smallest prompt chunk that borrows it; each chunk copies every expert that is not in VRAM |
+| `STRATA_NEMO_ATTN_F32` | unset | HIP: `1` runs the attention of a prompt chunk (48 tokens or more, at any length of context) in f32, about 20 times slower |
+| `STRATA_HIP_PORTIONS` | `1` | `0` keeps HIP from binding VRAM in portions: K/V rows then move as they grow, and no prompt borrows the cache |
 
 Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, `--vram-margin 2048`, 64 tokens generated, mean of two runs:
 a prompt of 512 tokens prefills at 189 tokens/s and decodes at 21; a prompt of 2048 tokens prefills at 186 and decodes

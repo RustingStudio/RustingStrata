@@ -53,18 +53,19 @@ impl Dev {
     }
     /// Memory for `rows` and `scr` bytes of the part's scratch, before a prompt chunk or a decode step uses them,
     /// after Basalt's `ensure_positions`: each has an address range as long as the context of `ctx` tokens, and what
-    /// is missing before its last row is bound in one piece, rounded up to the driver's granule
+    /// is missing before its last row is bound at once (HIP: granule by granule), rounded up to the driver's granule
     /// (`Backend::bind_granule`), so nothing held moves. Where the card lacks the room, the least used experts
-    /// leave the cache: as many as it takes, then all it can spare.
+    /// leave the cache, as many as it takes.
     /// While a prompt borrows the cache none leaves, its plan holds their addresses. An error when the room is not
     /// there (the driver itself would report none): nothing stays bound that was not before, and the cache takes
-    /// its room back. Ok(false), and nothing done, on a device without memory in portions.
+    /// its room back. Ok(false), and nothing done, on a device without memory in portions or without a free address range.
     pub fn rows_ensure(&mut self, rows: &[RowsAt], ctx: usize, scr: usize) -> anyhow::Result<bool> {
         if self.parts.is_empty() { return Ok(false); }
         for &(key, per, host, _) in rows {
             if self.ranges.contains_key(&key) { continue; }
             let step = self.parts[0].be.bind_granule();
-            let Some(r) = self.parts[0].be.portions((ctx * per).next_multiple_of(step.max(1)), step, host)? else { return Ok(false) };
+            let range = self.parts[0].be.portions((ctx * per).next_multiple_of(step.max(1)), step, host).unwrap_or_else(|e| { crate::detail!("K/V rows: no address range: {e:#}"); None });
+            let Some(r) = range else { return Ok(false) };
             self.kv.insert(key, (Buf::new(r.addr(), 0, r.clone()), 0));
             self.ranges.insert(key, r);
         }
@@ -97,23 +98,29 @@ impl Dev {
     /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch take (`rows_ensure`).
     fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize) -> anyhow::Result<()> {
         let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
-        let (mut room, had) = (self.room_for(need), self.exs.len());
-        if room < need && !self.lending {
-            for all in [false, true] {
-                let want = if all { usize::MAX } else { need - room };
-                if let Some(t) = tier() {
+        let (mut short, had) = (self.short_of(need), self.exs.len());
+        if short > 0 && !self.lending {
+            // What is still short after a round, such as what other programs hold of the room that stays free, leaves
+            // in the next. All the rest only where a round freed nothing.
+            let mut all = false;
+            while short > 0 {
+                let want = if all { usize::MAX } else { short };
+                let gone = if let Some(t) = tier() {
                     let over = t.lock().unwrap_or_else(|e| e.into_inner()).over_by(want);
                     if over > 0 { self.evict_to_arena(over); }
                     self.compact();
-                    self.tier_give_back(want);
+                    self.tier_give_back(want)
                 } else {
-                    self.release(0, want);
+                    let n = self.release(0, want);
                     let _ = self.parts[0].be.sync_freed();
-                }
-                room = self.room_for(need);
-                if room >= need { break; }
+                    n
+                };
+                short = self.short_of(need);
+                if all { break; }
+                all = gone == 0;
             }
         }
+        let room = if short > 0 { self.room_for(need) } else { need };
         if room < need {
             // What `n` tokens take grows with `n`: the first count without room, by bisection.
             let takes = |n: usize| self.rows_growth(&rows.iter().map(|r| (r.0, r.1, r.2, r.3.min(n))).collect::<Vec<_>>()) + scr;
@@ -136,6 +143,26 @@ impl Dev {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+    /// What the card lacks for `need` bytes beside what stays free (`room_kept`), by this process's count and by the
+    /// kernel driver's: not capped at `need`, since other programs may hold some of what stays free.
+    pub(super) fn lacks(&self, need: usize) -> (usize, usize) {
+        let (be, want) = (&self.parts[0].be, need + self.room_kept());
+        let own = be.mem_used().map_or_else(|| need.saturating_sub(self.room_left()), |u| (want + u.saturating_sub(self.used0)).saturating_sub(self.free0));
+        (own, be.free_now().map_or(0, |f| want.saturating_sub(f)))
+    }
+    /// What must leave the card for `need` more bytes: what this process's count lacks, and where it lacks nothing what
+    /// the kernel driver's still does after the wait of `room_for`.
+    fn short_of(&self, need: usize) -> usize {
+        let t = std::time::Instant::now();
+        loop {
+            let (own, card) = self.lacks(need);
+            if own > 0 { return own; }
+            if card == 0 || t.elapsed() > crate::backend::FREE_SETTLE { return card; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    /// `room_left`, or less where the kernel driver counts less: other programs' memory and the runtime's own.
+    pub fn room_now(&self) -> usize { self.room_for(usize::MAX) }
     /// The VRAM the address ranges of `rows` take on (`rows_ensure`).
     pub fn rows_growth(&self, rows: &[RowsAt]) -> usize {
         rows.iter().filter(|r| !r.2).map(|&(key, per, _, n)| {

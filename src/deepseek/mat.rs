@@ -1055,7 +1055,7 @@ pub(crate) mod dev {
             if self.pending.contains(&id) || self.pinned.contains(&self.exs[p].1) || gpu_of(id) != 0 { return None; }
             Some((now, self.tensor(id).ptr))
         }
-        /// Give the expert cache of a single Vulkan card its arena (`SlotArena`) for slots of `unit` bytes, when it
+        /// Give the expert cache of a single Vulkan or HIP card its arena (`SlotArena`) for slots of `unit` bytes, when it
         /// has none yet: as large as the cache may get (the requested weight budget less what the budget already
         /// counts; where prompts borrow nothing, the budget that leaves the reserve of their buffers), less what must stay
         /// free for the session's rows. The budget becomes what the arena holds. False
@@ -1063,7 +1063,7 @@ pub(crate) mod dev {
         /// portions, `Backend::portions`); prompts borrow nothing from it then.
         pub fn tier_open(&mut self, unit: usize) -> bool {
             if tier().is_some() { return true; }
-            if self.parts.len() != 1 || self.parts[0].be.name() != "vulkan" || unit == 0 { return false; }
+            if self.parts.len() != 1 || !matches!(self.parts[0].be.name(), "vulkan" | "hip") || unit == 0 { return false; }
             self.reclaim();
             let unit = unit.next_multiple_of(SLOT_ALIGN);
             let keep = self.room_kept();
@@ -1089,7 +1089,33 @@ pub(crate) mod dev {
         pub fn tier_give_back(&mut self, want: usize) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).give_back(want)) }
         /// Bind what the arena gave back again, as far as the card has room beside a decode step's buffers.
         fn tier_grow(&mut self) {
+            if self.lending { return; }
             if let (Some(t), Some(p)) = (tier(), self.parts.first()) { t.lock().unwrap_or_else(|e| e.into_inner()).grow(&*p.be, DECODE_ROOM); }
+        }
+        /// `tier_grow` where the card has the room now, without a wait for memory that other programs still hold.
+        pub fn tier_regrow(&mut self) {
+            if tier().is_some() && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(); }
+        }
+        /// The bytes of the arena that have memory (0 without one).
+        pub fn tier_bound(&self) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).range.bound()) }
+        /// `STRATA_NEMO_CHECK`: the first and last 4 KB of every cached expert on the first GPU against its file bytes;
+        /// (slots, slots that differ).
+        /// SAFETY: the files of the cached experts must still be mapped.
+        pub unsafe fn check_slots(&self) -> (usize, usize) {
+            let (mut n, mut bad) = (0, 0);
+            for &(i, k, ..) in self.exs.iter().filter(|e| gpu_of(e.0) == 0 && e.1 != 0 && e.1 >> (usize::BITS - 1) == 0 && !self.pending.contains(&e.0)) {
+                let t = self.tensor(i);
+                // SAFETY: the caller keeps the file mapped.
+                let m = unsafe { std::slice::from_raw_parts(k as *const u8, t.bytes()) };
+                let len = m.len().min(4096);
+                let same = [0, m.len() - len].iter().all(|&off| {
+                    let mut got = vec![0u8; len];
+                    self.parts[0].be.dtoh(t.buf(), off, &mut got).is_ok() && got[..] == m[off..off + len]
+                });
+                n += 1;
+                bad += !same as usize;
+            }
+            (n, bad)
         }
         /// A free slot of `n` bytes in the arena, the lowest.
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
@@ -1144,6 +1170,7 @@ pub(crate) mod dev {
                 self.parts[0].bytes -= m.len();
                 self.lent.push((i, k, t, now, uses));
             }
+            if !out.is_empty() { self.placed_lru = None; }
             out
         }
         /// Put the lent slots back (`lend`): each expert matrix is copied in again from host memory, into a free slot, with its last use and use count. Then `fill` (file address,
@@ -1203,6 +1230,7 @@ pub(crate) mod dev {
                 done += m.len();
             }
             let _ = self.parts[0].be.sync();
+            if done > 0 { self.placed_lru = None; }
             done
         }
         /// `room_left` from the free bytes and heap usage at open and the heap usage now: `free` already lacks the usage
@@ -1211,7 +1239,11 @@ pub(crate) mod dev {
             crate::gpu_arena::room_from_usage(free, opened_used, used, reserve)
         }
         /// What stays free of the first GPU (`room_left`).
-        pub fn room_kept(&self) -> usize { (650usize << 20).max(margin_of(0)) }
+        /// HIP's allocator hands out all but the margin.
+        pub fn room_kept(&self) -> usize {
+            let floor = if self.parts.first().is_some_and(|p| p.be.name() == "hip") { 256usize } else { 650 };
+            (floor << 20).max(margin_of(0))
+        }
         /// The bytes this process may still take on the first GPU: what was free when it opened, less the heap usage
         /// added since and what stays free: the `--vram-margin`, at least the part of the heap the driver does not
         /// keep resident (measured as the fixed part of the Vulkan reserve, `reserve_vulkan_for`; on an RX 9070 XT

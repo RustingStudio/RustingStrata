@@ -2367,6 +2367,7 @@ impl Backend for Vk {
         let inner = Arc::clone(&self.0);
         Some(Arc::new(move |signal| inner.wait_signal(signal)))
     }
+    fn copies_in_place(&self, data: &[u8]) -> bool { self.0.st().home_of(data).is_some() }
     /// With a transfer queue the copies go there, a `vkCmdCopyBuffer` with all regions of one pair of buffers, after
     /// the compute submit `side_waits` named; else `htod`s in order.
     fn htod_side_many(&self, copies: &[(&[u8], u64)]) -> anyhow::Result<()> {

@@ -6,7 +6,7 @@
 //! The attention runs here for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps
 //! every key, so it needs no selection. Past that an attention layer reads its input back and runs from the host's caches
 //! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
-use crate::backend::{Buf, GpuTensor, HostSignal, SignalWaiter};
+use crate::backend::{Backend, Buf, GpuTensor, HostSignal, SignalWaiter};
 use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -311,13 +311,20 @@ impl NemoDev {
 pub(super) struct ChunkDev { pub cap: usize, pub xs: Buf, pub cur: Buf, pub routed: Buf, pub upd: Buf, pub shared: Buf, pub logits: Buf, pub lat: Buf, pub sums: Buf, pub att: Buf,
                              pub ids: Buf, pub host: Option<(Buf, usize)> }
 
+/// `words` of host memory the card writes and the host reads after a signal: `Backend::alloc_host_mapped`, on HIP the memory
+/// of its mailboxes (there the first is not offered, since `--arena` would move the experts into it).
+pub(super) fn host_words(be: &dyn Backend, words: usize) -> Option<(Buf, *mut u8)> {
+    if be.name() == "hip" { return be.host_mailbox(words).ok().map(|(b, p)| (b, p.cast())); }
+    be.alloc_host_mapped(4 * words).ok().flatten()
+}
+
 impl ChunkDev {
     /// The VRAM `new` takes for `cap` tokens.
     pub fn bytes(n: usize, ne: usize, nl: usize, k: usize, cap: usize) -> usize { 4 * cap * (7 * n + ne + 2 * nl + 2 * k) }
 
     #[allow(clippy::too_many_arguments)]
     pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, k: usize, cap: usize, att: Buf) -> Option<Self> {
-        let host = be(d).alloc_host_mapped(8 * k * cap).ok().flatten().map(|(b, p)| (b, p as usize));
+        let host = host_words(be(d), 2 * k * cap).map(|(b, p)| (b, p as usize));
         Some(ChunkDev { cap, xs: zeros(d, 3 * n * cap)?, cur: zeros(d, n * cap)?, routed: zeros(d, n * cap)?, upd: zeros(d, n * cap)?,
                         shared: zeros(d, n * cap)?, logits: zeros(d, ne * cap)?, lat: zeros(d, nl * cap)?, sums: zeros(d, nl * cap)?,
                         att, ids: zeros(d, 2 * k * cap)?, host })

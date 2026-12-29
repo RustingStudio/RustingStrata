@@ -132,6 +132,8 @@ pub struct NemoModel<'a> {
     id: usize,
     /// The expert slots lent to the prompt that is running and its staging (`lend_begin`); None outside a prompt.
     lend: std::sync::Mutex<Option<Lend>>,
+    /// The CPU's share of a short chunk's experts off the card.
+    split: std::sync::Mutex<super::ways::Split>,
     /// Every routed expert lies in host memory the card copies from (`expert_homes`): a prompt may borrow the cache.
     homed: bool,
     /// The MTP head and its state (`mtp.rs`), once `attach_mtp` has loaded it.
@@ -155,8 +157,8 @@ pub struct NemoModel<'a> {
 }
 
 /// Whether prompt chunks take the path that keeps their streams and attention on the card: fast mode on Vulkan and HIP,
-/// the backends with its kernels. Everywhere else a chunk runs stage by stage, as `forward_inner` has it. Without
-/// host-mapped memory (HIP) the host still chooses the experts and keeps the cache rows (`attention_chunk_dev`).
+/// the backends with its kernels. Everywhere else a chunk runs stage by stage, as `forward_inner` has it. The
+/// experts' choice and the cache rows come to host-mapped memory (`host_words`); without it the host computes both.
 pub(crate) fn card_prompt() -> bool { fast() && crate::deepseek::mat::dev_info().is_some_and(|d| matches!(d.0, "vulkan" | "hip")) }
 
 /// The prompt chunk the user asked for (`--chunk`, `set_chunk`).
@@ -438,6 +440,8 @@ pub fn dev_chunk_staged() -> (u64, u64) {
 static DEV_LENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// MoE layers of on-card chunks whose experts ran from the borrowed expert cache (`Lend`), for the tests.
 pub fn dev_chunk_lent() -> u64 { DEV_LENT.load(std::sync::atomic::Ordering::Relaxed) }
+/// The copies of a prompt's staging (`NemoModel::issue`), ns: queueing them; from start to end (`STRATA_NEMO_LENDSYNC`).
+static ISSUE_NS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static PROJ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TAIL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WO_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -453,6 +457,41 @@ static CORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
 pub fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
+
+/// Whether a prompt can borrow the expert cache (`lend_begin`): on HIP from the experts' registered file pages
+/// (`STRATA_MLOCK_EXPERTS`), elsewhere from the host arena (`arena`, `--arena`). `STRATA_NEMO_NOLEND` turns the first off.
+pub fn lends(hip: bool, arena: bool) -> bool {
+    if !hip { return arena; }
+    fast() && crate::weights::mlock_experts_on() && crate::weights::fits_ram() && std::env::var_os("STRATA_NEMO_NOLEND").is_none()
+}
+/// `lends` on the open device.
+fn lends_here(arena: bool) -> bool { lends(crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "hip"), arena) }
+/// On HIP, prompt chunks of at least this many tokens borrow the expert cache: a chunk then copies every expert off the
+/// card whatever its size, where the slots stream only the chosen ones and the CPU helps (RX 9070 XT: 4000 tokens in 2.76 s,
+/// with the loan in 3.14 s and 0.3 s to take and return it).
+fn lend_min() -> usize { std::env::var("STRATA_NEMO_LEND_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(5000) }
+/// The most tokens of a chunk that borrows on HIP without `--chunk`: its copies cost the same however long it is.
+const LENT_CHUNK: usize = 16384;
+/// The tokens of the next chunk of `left` where each chunk copies all experts off the card: `limit`, but no short last one.
+fn even_chunk(left: usize, limit: usize, min: usize) -> usize {
+    if left >= limit.saturating_add(min) { limit } else { left.div_ceil(left.div_ceil(limit.max(1)).max(1)) }
+}
+
+/// `STRATA_MLOCK_EXPERTS` with the model in RAM, on a GPU: page-lock the expert tensors of `g` with the device, so a
+/// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`). Stops at the first refusal or
+/// error (one warning line); the rest stage through the ring.
+fn pin_experts<'a>(g: &'a Gguf) -> Option<HostPins<'a>> {
+    if !(crate::weights::mlock_experts_on() && crate::weights::fits_ram()) { return None; }
+    let d = crate::deepseek::mat::dev::get()?;
+    // A backend whose registration may copy the pages into RAM is left alone (`pin_cold_only`: CUDA on every card,
+    // since its GeForce fallback remaps the pages).
+    if d.lock().unwrap().parts.first().is_none_or(|p| p.be.pin_cold_only()) { return None; }
+    let t0 = std::time::Instant::now();
+    let (pins, r) = HostPins::register(&g.expert_tensors());
+    if let Err(e) = r { crate::say!("warning: registering the expert pages stopped ({e:#}); the rest stage through the ring"); }
+    if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
+    Some(pins)
+}
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 
@@ -599,6 +638,8 @@ pub(super) struct Lend {
     done: [usize; 2],
     /// Per MoE layer and expert, the tokens routed to it in this prompt.
     uses: Vec<Vec<u32>>,
+    /// The expert matrices in the cache and the bytes its arena had before the loan.
+    was: (usize, usize),
 }
 
 impl<'a> NemoModel<'a> {
@@ -620,7 +661,7 @@ impl<'a> NemoModel<'a> {
                 // Rounded to MXFP8 (`repack_fp8`), a matrix takes 33 bytes for 64.
                 if t.ty == 30 && std::env::var_os("STRATA_NEMO_NOFP8").is_none() && fp8_rounds(g, &t.name) { n / 64 * 33 } else { n }
             }).sum();
-            let give = asked.reserved(g.moe.arena, cfg.n_ctx).saturating_sub(asked.sizes(true).1);
+            let give = asked.reserved(lends_here(g.moe.arena), cfg.n_ctx).saturating_sub(asked.sizes(true).1);
             d.lock().unwrap().reserve_give(plain, give * crate::deepseek::mat::CHUNK_TOKEN);
         }
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -663,8 +704,14 @@ impl<'a> NemoModel<'a> {
         // On the card's prompt path the expert cache's slots go in an arena (`Dev::tier_open`): the attention's rows take room
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
         let moe: Vec<_> = layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((up_exps, down_exps)), _ => None }).collect();
-        let homed = fast() && !moe.is_empty() && homes.len() == 2 * moe.len();
-        if homed && card_prompt() { note_no_transfer_queue(); }
+        // On HIP the mapped file is that memory, once its pages are registered.
+        let pins = pin_experts(g);
+        let dma = lends_here(false) && card_prompt() && crate::deepseek::mat::dev::get().is_some_and(|d| {
+            let d = d.lock().unwrap();
+            d.parts.len() == 1 && moe.iter().all(|m| d.parts[0].be.host_is_pinned(m.0.data) && d.parts[0].be.host_is_pinned(m.1.data))
+        });
+        let homed = dma || fast() && !moe.is_empty() && homes.len() == 2 * moe.len();
+        if homed && !dma && card_prompt() { note_no_transfer_queue(); }
         crate::deepseek::mat::dev::tier_plan(match moe.first() {
             Some((u, d)) if card_prompt() => {
                 let size = |m: &Mat| (m.data.len() / cfg.n_expert).next_multiple_of(256);
@@ -673,7 +720,7 @@ impl<'a> NemoModel<'a> {
             _ => 0,
         }, homed);
         // The reserve was sized for a loan (`--arena`) there is not: the chunk's buffers need room of their own.
-        let owed = asked.reserved(false, cfg.n_ctx).saturating_sub(asked.reserved(g.moe.arena, cfg.n_ctx));
+        let owed = asked.reserved(false, cfg.n_ctx).saturating_sub(asked.reserved(lends_here(g.moe.arena), cfg.n_ctx));
         if card_prompt() && !homed && owed > 0 && let Some(d) = crate::deepseek::mat::dev::get() {
             d.lock().unwrap().reserve_take(owed * crate::deepseek::mat::CHUNK_TOKEN);
         }
@@ -688,7 +735,7 @@ impl<'a> NemoModel<'a> {
         }
         let packs = packs.into_inner();
         packs.report("nemochonk");
-        let mut m = NemoModel {
+        Ok(NemoModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w,
@@ -720,34 +767,17 @@ impl<'a> NemoModel<'a> {
             chk_mid: vec![],
             id: MODELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             lend: Default::default(),
+            split: Default::default(),
             mtp: None,
             rows: vec![],
             all_logits: false,
             uses: Default::default(),
             reseed_due: false,
-            pins: vec![],
+            pins: pins.into_iter().collect(),
             _repacked: packs.boxes,
             homed,
             _homes: homes,
-        };
-        m.pin_experts(g);
-        Ok(m)
-    }
-
-    /// `STRATA_MLOCK_EXPERTS` with the model in RAM, on a GPU: page-lock the expert tensors of `g` with the device, so a
-    /// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`). Stops at the first refusal or
-    /// error (one warning line); the rest stage through the ring.
-    fn pin_experts(&mut self, g: &'a Gguf) {
-        if !(crate::weights::mlock_experts_on() && crate::weights::fits_ram()) { return; }
-        let Some(d) = crate::deepseek::mat::dev::get() else { return };
-        // A backend whose registration may copy the pages into RAM is left alone (`pin_cold_only`: CUDA on every card,
-        // since its GeForce fallback remaps the pages).
-        if d.lock().unwrap().parts.first().is_none_or(|p| p.be.pin_cold_only()) { return; }
-        let t0 = std::time::Instant::now();
-        let (pins, r) = HostPins::register(&g.expert_tensors());
-        if let Err(e) = r { crate::say!("warning: registering the expert pages stopped ({e:#}); the rest stage through the ring"); }
-        if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
-        self.pins.push(pins);
+        })
     }
 
     /// The routed-expert tensors `--arena` moved to host memory the GPU copies from.
@@ -877,7 +907,7 @@ impl<'a> NemoModel<'a> {
     fn chunk_ready(&mut self, nt: usize, p0: usize) -> Result<()> {
         self.lend_plan(nt);
         let lent = self.lend.lock().unwrap().is_some();
-        self.ensure_positions(if self.gpu_attention() && p0 + nt > self.cfg.idx_top_k { p0 + nt } else { 0 }, 0)?;
+        self.ensure_positions(if self.gpu_attention() && self.sel_chunk(nt, p0 + nt) { p0 + nt } else { 0 }, 0)?;
         // The rows found no room beside the loan, which ended: it is planned again with them there.
         if lent && self.lend.lock().unwrap().is_none() { self.lend_plan(nt); }
         Ok(())
@@ -1207,6 +1237,10 @@ impl<'a> NemoModel<'a> {
         self.reseed_due = false;
         self.prompt_end = (self.toks.len() + toks.len()).max(self.prompt_total);
         if self.toks.len() + toks.len() >= self.prompt_total { self.prompt_total = 0; }
+        // Room that other programs gave back since the last prompt goes to the experts again.
+        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_regrow(); }
+        let even = card && self.homed && !matches!(asked, Chunk::Fixed(_)) && lends_here(false);
+        if even && asked == Chunk::Unset { limit = LENT_CHUNK; }
         // A server's next piece of the same prompt keeps the size found for the one before.
         if self.chunk_found.1 == self.prompt_end { limit = limit.min(self.chunk_found.0); }
         while done < toks.len() {
@@ -1217,8 +1251,16 @@ impl<'a> NemoModel<'a> {
                 self.lend_end();
             }
             if card {
-                limit = self.fit_chunk(toks.len() - done, limit, min)?;
-                n = (toks.len() - done).min(limit);
+                let left = toks.len() - done;
+                let size = |limit: usize| if even { even_chunk(left, limit, lend_min()) } else { left.min(limit) };
+                // The chunk that runs is the one that was found to fit: a smaller limit can divide the rest differently.
+                loop {
+                    n = size(limit);
+                    // A chunk too small to copy every expert for streams the chosen ones through the slots.
+                    if even && n < lend_min() && self.lend.lock().unwrap().is_some() { self.lend_end(); }
+                    limit = self.fit_chunk(n, limit, min)?;
+                    if size(limit) == n { break; }
+                }
                 if self.chunk_found != (limit, self.prompt_end) { crate::detail!("nemochonk: prompt chunks of {limit} tokens"); }
             }
             self.chunk_found = (limit, self.prompt_end);
@@ -1507,7 +1549,7 @@ impl<'a> NemoModel<'a> {
             self.cdev = Some(ChunkDev::new(&lock(), cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
             self.kvh = None;
             let na = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
-            self.kvh = lock().parts[0].be.alloc_host_mapped(4 * na * nt * (2 * cfg.head_dim + cfg.idx_dim)).ok().flatten().map(|(b, p)| (b, p as usize, nt));
+            self.kvh = super::dev::host_words(&*lock().parts[0].be, na * nt * (2 * cfg.head_dim + cfg.idx_dim)).map(|(b, p)| (b, p as usize, nt));
         }
         Some(())
     }
@@ -1532,13 +1574,16 @@ impl<'a> NemoModel<'a> {
         let cfg = self.cfg.clone();
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         {
-            let mut xs = vec![0f32; 3 * n * nt];
-            let mut emb = vec![0f32; n];
-            for (t, &tok) in toks.iter().enumerate() {
-                self.tok_embd.row_into(tok as usize, &mut emb);
-                for s in 0..3 { xs[(3 * t + s) * n..(3 * t + s + 1) * n].copy_from_slice(&emb); }
+            let mut es = vec![0f32; n * nt];
+            es.par_chunks_mut(n).zip(toks).for_each(|(e, &tok)| self.tok_embd.row_into(tok as usize, e));
+            let d = lock();
+            let be = &d.parts[0].be;
+            // One copy over the link and three on the card where the backend spreads them, by way of `c.upd`.
+            let spread = be.name() == "hip" && be.put(&es, &c.upd, 0).and_then(|()| be.nemo_spread(c.upd.addr(), c.xs.addr(), n, nt)).is_ok();
+            if !spread {
+                let xs: Vec<f32> = es.chunks_exact(n).flat_map(|e| [e, e, e]).flatten().copied().collect();
+                be.put(&xs, &c.xs, 0).expect("nemochonk: chunk embedding");
             }
-            lock().parts[0].be.put(&xs, &c.xs, 0).expect("nemochonk: chunk embedding");
         }
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         // The attention layers whose cache rows wait in `kvh` (layer, slot).
@@ -1628,6 +1673,9 @@ impl<'a> NemoModel<'a> {
             eprintln!("PROF {nt} at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips [chunk on the card]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
                 crate::deepseek::mat::TRIPS.swap(0, Relaxed));
             let (t, r2) = (&crate::deepseek::mat::RELU2_T, R2_NS.swap(0, Relaxed));
+            eprintln!("  staging copies: queued in {:.0} ms, run in {:.0} ms (STRATA_NEMO_LENDSYNC)",
+                ISSUE_NS[0].swap(0, Relaxed) as f64 / 1e6, ISSUE_NS[1].swap(0, Relaxed) as f64 / 1e6);
+            eprintln!("  CPU experts {:.0} ms, {:?}, staged on the card / CPU so far {:?}", CPU_NS.swap(0, Relaxed) as f64 / 1e6, self.split.lock().unwrap(), dev_chunk_staged());
             eprintln!("  relu2_stream {:.0} ms (host setup {:.0}, queue {:.0}); staged {:.2} GB on the transfer queue",
                 r2 as f64 / 1e6, t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, crate::backend::SIDE_BYTES.swap(0, Relaxed) as f64 / 1e9);
         }
@@ -1664,7 +1712,7 @@ impl<'a> NemoModel<'a> {
         let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
         let (n, nh, hd) = (cfg.n_embd, cfg.n_head, cfg.head_dim);
-        let sel_on = p0 + nt > cfg.idx_top_k;
+        let sel_on = self.sel_chunk(nt, p0 + nt);
         let q_on_card = sel_on && self.gpu_attention();
         let lock = || dev::get().unwrap().lock().unwrap();
         let Some(dkv) = nd.layers[il].kv.as_ref() else { return false };
@@ -1854,8 +1902,21 @@ impl<'a> NemoModel<'a> {
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // Staged experts with at most `STRATA_NEMO_CPUMIN` uses run on the CPU from the latent read back, beside the
             // GPU call, as in `moe_experts_chunk`; their weighted sums go up into `c.lat` and are added to `c.sums`.
-            let cpumin: usize = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
-            let (cpu_exs, exs): (Vec<_>, Vec<_>) = by_e.keys().zip(exs).partition(|(_, x)| cpumin > 0 && x.0.gpu == Some(STAGED) && x.2.len() <= cpumin);
+            // On HIP the copies read the registered pages, and of the staged experts, fewest tokens first, the CPU takes what it
+            // is through with when the others are copied (`Split`); not with `--fixed-experts`, since that follows measured
+            // times and the two round differently.
+            let asked = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse::<usize>().ok());
+            let cpumin = asked.unwrap_or(24);
+            let bytes = (up_exps.data.len() + down_exps.data.len()) / ne;
+            let last = (asked.is_none() && self.homed && !self.fixed && lock().info().0 == "hip").then(|| {
+                let mut uses: Vec<(usize, usize)> = by_e.iter().zip(&exs).filter(|(_, x)| x.0.gpu == Some(STAGED)).map(|((&e, u), _)| (u.len(), e)).collect();
+                uses.sort_unstable();
+                let n: Vec<usize> = uses.iter().map(|x| x.0).collect();
+                let cpu = self.split.lock().unwrap().on_cpu(&n, bytes, 64);
+                if cpu == 0 { (0, 0) } else { uses[cpu - 1] }
+            });
+            let few = |e: usize, n: usize| last.map_or(cpumin > 0 && n <= cpumin, |l| (n, e) <= l);
+            let (cpu_exs, exs): (Vec<_>, Vec<_>) = by_e.keys().zip(exs).partition(|(e, x)| x.0.gpu == Some(STAGED) && few(**e, x.2.len()));
             DEV_STAGED[0].fetch_add(exs.iter().filter(|x| x.1.0.gpu == Some(STAGED)).count() as u64, std::sync::atomic::Ordering::Relaxed);
             DEV_STAGED[1].fetch_add(cpu_exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let ups: Vec<Mat> = exs.iter().map(|x| x.1.0).collect();
@@ -1877,6 +1938,7 @@ impl<'a> NemoModel<'a> {
                     for (&(t, _, w), d) in x.2.iter().zip(dy.chunks_exact(nl)) { for (a, b) in sums[t * nl..(t + 1) * nl].iter_mut().zip(d) { *a += w * b; } }
                 }
                 CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                self.split.lock().unwrap().ran(t.elapsed().as_secs_f64(), (cpu_exs.iter().map(|x| x.1.2.len()).sum::<usize>() * bytes) as f64);
                 sums
             };
             let t_r2 = std::time::Instant::now();
@@ -2030,6 +2092,12 @@ impl<'a> NemoModel<'a> {
                 M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
         }
         logits
+    }
+
+    /// Whether a chunk of `nt` tokens that ends at key `nk` goes by the indexer's key lists: past `idx_top_k` keys, and on HIP
+    /// from the start, where a list of all keys costs less than the readback for the host's attention.
+    fn sel_chunk(&self, nt: usize, nk: usize) -> bool {
+        nk > self.cfg.idx_top_k || nt >= gpu_moe_min() && self.gpu_attention() && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "hip")
     }
 
     /// Whether the attention over more than `idx_top_k` keys runs over the rows on the card (`attention_prompt`): on the
@@ -2785,11 +2853,16 @@ impl<'a> NemoModel<'a> {
         let (host, _) = c.host.as_ref()?;
         let bias = nd.layers[il].ffn.as_ref()?.bias.as_ref()?;
         let k = cfg.n_used;
-        let (ids, wts) = (c.ids.addr(), c.ids.addr() + 4 * (k * c.cap) as u64);
+        // HIP's kernel writes the choice to the host's memory itself: a copy between the two would queue on the copy engine.
+        let hip = d.info().0 == "hip";
+        let ids = if hip { host.addr() } else { c.ids.addr() };
+        let wts = ids + 4 * (k * c.cap) as u64;
         d.nemo_route_chunk_dev(gate_inp, bias.addr(), c.routed.addr(), nt, k, cfg.weights_scale, c.logits.addr(), ids, wts)?;
         let be = &d.parts[0].be;
-        be.dtod(&c.ids, 0, host, 0, 4 * nt * k).ok()?;
-        be.dtod(&c.ids, 4 * k * c.cap, host, 4 * k * c.cap, 4 * nt * k).ok()?;
+        if !hip {
+            be.dtod(&c.ids, 0, host, 0, 4 * nt * k).ok()?;
+            be.dtod(&c.ids, 4 * k * c.cap, host, 4 * k * c.cap, 4 * nt * k).ok()?;
+        }
         be.kick_signal().ok()?
     }
 
@@ -2819,6 +2892,8 @@ impl<'a> NemoModel<'a> {
         let slot = ub + db;
         // The cache's slots live in an arena whose end the prompt borrows; without one (no --arena, an expert without
         // a home in it, another backend, a device without memory in portions) nothing is lent.
+        let hip = d.info().0 == "hip";
+        if hip && nt < lend_min() { return None; }
         if !self.homed || !crate::deepseek::mat::dev::tier_planned() || !d.tier_open(if ub == db { ub } else { slot }) { return None; }
         // Per MoE layer its experts with both matrices in VRAM, most recently used first.
         let res: Vec<Vec<(u64, usize, u64, u64)>> = mats.iter().map(|l| {
@@ -2837,7 +2912,7 @@ impl<'a> NemoModel<'a> {
         // rows on the card grow by to the prompt's end (the rows they hold, such as a follow-up turn's, count in the
         // heap's usage already), and a margin.
         const MARGIN: usize = 256 << 20;
-        let room = d.room_left();
+        let room = if hip { d.room_now() } else { d.room_left() };
         let (tier_free, edge) = (d.tier_free(), d.tier_portion());
         let gdp = 4 * nt * crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else {
@@ -2872,6 +2947,7 @@ impl<'a> NemoModel<'a> {
             (0..ne).filter(move |e| !kept.contains(e)).flat_map(move |e| [l[e].0.data, l[e].1.data])
         }).collect();
         let lend: Vec<&[u8]> = res.iter().zip(&mats).flat_map(|(v, l)| v.iter().skip(keep).flat_map(move |x| [l[x.1].0.data, l[x.1].1.data])).collect();
+        let was = (d.exs.len(), d.tier_bound());
         let lent = d.lend(&lend);
         let lent_bytes: usize = lent.iter().map(|x| x.0).sum();
         // The lent slots go back to the arena and the kept experts move to its start, so the staging takes the
@@ -2885,7 +2961,12 @@ impl<'a> NemoModel<'a> {
             spare.push(b);
             Some(a)
         };
-        let places: Option<Vec<(u64, u64)>> = (0..2 * most).map(|_| Some((place(ub, &d)?, place(db, &d)?))).collect();
+        let places: Option<Vec<(u64, u64)>> = if hip {
+            // All the ups, then all the downs: a run of experts then lies in the staging as it does in the file, and its
+            // copies merge (`Backend::stage_many`).
+            let mut side = |n: usize| (0..2 * most).map(|_| place(n, &d)).collect::<Option<Vec<u64>>>();
+            side(ub).and_then(|u| Some(u.into_iter().zip(side(db)?).collect()))
+        } else { (0..2 * most).map(|_| Some((place(ub, &d)?, place(db, &d)?))).collect() };
         let back = |d: &mut dev::Dev| { unsafe { d.restore(&[]) }; };
         let Some(places) = places else { drop(spare); back(&mut d); return None };
         let end = d.tier_give_back(usize::MAX);
@@ -2907,10 +2988,11 @@ impl<'a> NemoModel<'a> {
         }
         let mut copies = vec![vec![]; mats.len()];
         for (&(m, _, dst, _), mm) in want.iter().zip(&ms) { copies[m].push((mm.as_ptr() as usize, mm.len(), dst)); }
+        if hip { for c in &mut copies { c.sort_unstable_by_key(|x| x.2); } }
         crate::detail!("nemochonk: the prompt borrows {:.2} GiB of the expert cache ({:.2} GiB of kept experts moved to the arena's start): {keep} experts a layer stay in VRAM, the staging holds 2 x {most} ({:.2} GiB), the arena's end leaves {:.2} GiB for the prompt's buffers",
             lent_bytes as f64 / (1u64 << 30) as f64, moved as f64 / (1u64 << 30) as f64, (2 * most * slot) as f64 / (1u64 << 30) as f64, end as f64 / (1u64 << 30) as f64);
         let n = mats.len();
-        Some(Lend { spare, moe, at, copies, copied: vec![0; n], done: [0; 2], uses: vec![vec![0; ne]; n] })
+        Some(Lend { spare, moe, at, copies, copied: vec![0; n], done: [0; 2], uses: vec![vec![0; ne]; n], was })
     }
 
     /// The prompt's hold on the expert cache (`lend_begin`), unless it has one.
@@ -2934,11 +3016,18 @@ impl<'a> NemoModel<'a> {
     /// The copy of MoE layer `m`'s off-card experts into its staging half, on the transfer queue after the last
     /// reader of that half (Basalt's `issue`).
     fn issue(be: &dyn crate::backend::Backend, l: &mut Lend, m: usize) -> anyhow::Result<()> {
-        be.side_waits(l.done[m & 1])?;
-        // SAFETY: slices of the model's experts in `_homes`, which outlive its loan.
+        // `STRATA_NEMO_LENDSYNC`: nothing runs beside the copies. The reference for the ordering, and the copies' time.
+        let sync = std::env::var_os("STRATA_NEMO_LENDSYNC").is_some();
+        if sync { be.sync()?; }
+        let t = std::time::Instant::now();
+        // SAFETY: slices of the model's experts in `_homes` or its mapped file, which outlive its loan.
         let copies: Vec<(&[u8], u64)> = l.copies[m].iter().map(|&(p, n, to)| (unsafe { std::slice::from_raw_parts(p as *const u8, n) }, to)).collect();
-        be.htod_side_many(&copies)?;
-        l.copied[m] = be.side_mark()?;
+        l.copied[m] = be.stage_many(&copies, l.done[m & 1])?;
+        ISSUE_NS[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if sync {
+            be.sync()?;
+            ISSUE_NS[1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -2959,7 +3048,7 @@ impl<'a> NemoModel<'a> {
         let Some(dv) = crate::deepseek::mat::dev::get() else { return };
         let t = std::time::Instant::now();
         let mut d = dv.lock().unwrap();
-        let Lend { spare, moe, uses, .. } = l;
+        let Lend { spare, moe, uses, was, .. } = l;
         let mut order: Vec<(u32, usize, usize)> = vec![];
         for (il, m) in moe.iter().enumerate() {
             let Some(m) = *m else { continue };
@@ -2990,7 +3079,13 @@ impl<'a> NemoModel<'a> {
                 n += unsafe { d.restore(&fill) };
             }
         }
-        crate::detail!("nemochonk: the expert cache takes back its slots after the prompt: {:.2} GiB copied in, {:.0} ms", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f64() * 1e3);
+        crate::detail!("nemochonk: the expert cache takes back its slots after the prompt: {:.2} GiB copied in, {:.0} ms; {} matrices in {:.2} GiB (before it {} in {:.2})",
+            n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f64() * 1e3, d.exs.len(), d.tier_bound() as f64 / (1u64 << 30) as f64, was.0, was.1 as f64 / (1u64 << 30) as f64);
+        if std::env::var_os("STRATA_NEMO_CHECK").is_some() {
+            // SAFETY: as above.
+            let (slots, bad) = unsafe { d.check_slots() };
+            eprintln!("CHECK slots after the prompt: {slots}, {bad} differ from the file");
+        }
         drop(d);
         if std::mem::take(&mut self.reseed_due) { self.reseed_experts(); }
     }
@@ -3016,6 +3111,18 @@ impl<'a> NemoModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_that_copies_all_experts_a_chunk_has_no_short_last_chunk() {
+        let split = |mut left: usize, limit: usize| { let mut v = vec![]; while left > 0 { let n = even_chunk(left, limit, 4096); v.push(n); left -= n; } v };
+        assert_eq!(split(8192, 8192), [8192]);
+        assert_eq!(split(8200, 8192), [4100, 4100]);
+        assert_eq!(split(12288, 8192), [8192, 4096]);
+        assert_eq!(split(20000, 8192), [8192, 5904, 5904]);
+        assert_eq!(split(3000, 8192), [3000]);
+        assert_eq!(split(9000, 2048), [2048, 2048, 1635, 1635, 1634]);
+        assert_eq!(split(5, usize::MAX), [5]);
+    }
 
     #[test]
     fn chunk_sizes_and_reserves_follow_the_option() {

@@ -219,6 +219,15 @@ __device__ __forceinline__ strata_i8 strata_wmma_i8(strata_ik a, strata_ik b, st
 #endif
 }
 
+// ---- 8-bit float matrix cores (gfx12): D[16x16] += A[16x16] * B^T[16x16], A E4M3 bytes, B E5M2 bytes, f32 accumulator ----
+// The fragment map is the int8 one (`strata_ld_wmma_i8` loads both sides).
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_fp8_bf8_w32_gfx12)
+#define STRATA_WMMA_F8 1
+__device__ __forceinline__ strata_f8 strata_wmma_f8(strata_ik a, strata_ik b, strata_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_bf8_w32_gfx12(a, b, c);
+}
+#endif
+
 __device__ __forceinline__ strata_i8 strata_i8_zero() {
     strata_i8 z;
 #pragma unroll

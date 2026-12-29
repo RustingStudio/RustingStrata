@@ -2,6 +2,64 @@
 
 use super::*;
 
+/// After papillon's test of the same name (76feb26b).
+#[test]
+fn what_other_programs_take_of_the_reserve_costs_as_many_experts_and_no_more() {
+    use crate::expert_cache::tests::{vulkan_portions_stub, OTHERS};
+    // A card full with 40 experts of 16 MiB, four a portion, and rows of 256 MiB: nothing is left but what stays free.
+    let (mib, unit, n, ctx) = (1usize << 20, 16usize << 20, 40usize, 1024usize);
+    let data: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; unit]).collect();
+    let full = || {
+        OTHERS.set(0);
+        tier_set(None);
+        tier_plan(0, true);
+        let size = Dev::default().room_kept() + (5 << 29) + n * unit;
+        let mut d = Dev { free0: size, cache_limit: size, ..Default::default() };
+        d.parts.push(test_part(vulkan_portions_stub(size), size));
+        assert!(d.tier_open(unit));
+        for (i, m) in data.iter().enumerate() {
+            assert!(d.upload_expert(0, m, GgmlType::F32, 1, unit / 4, 1.0).is_some());
+            d.ex.insert(m.as_ptr() as usize, i);
+            d.exs.push((i as u32, m.as_ptr() as usize, i as u64, 1.0));
+        }
+        // The room the arena leaves for the session's rows, less the 256 MiB of these.
+        let rest = d.parts[0].be.alloc((5 << 29) - 256 * mib).unwrap();
+        assert!(d.rows_ensure(&[(7, mib, false, 256)], ctx, 0).unwrap());
+        assert_eq!((d.room_left(), d.exs.len()), (0, n));
+        (d, rest)
+    };
+    let grow = |d: &mut Dev, rows: usize| d.rows_ensure(&[(7, mib, false, rows)], ctx, 0);
+    let bound = || tier().unwrap().lock().unwrap().range.bound() / PORTION;
+    // Alone on the card, 4 MiB of rows take one portion.
+    let (mut d, _rest) = full();
+    assert!(grow(&mut d, 260).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 4, 9));
+    // Another program holds 100 MiB of what stays free: they come back too, with the second portion.
+    let (mut d, _rest) = full();
+    OTHERS.set(100 * mib);
+    assert!(grow(&mut d, 260).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 8, 8));
+    // The next rows find 24 MiB there and take one portion for the rest.
+    assert!(grow(&mut d, 284).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 8, 8));
+    assert!(grow(&mut d, 324).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 12, 7));
+    // Seven portions leave for 400 MiB. The arena takes back what the card has beside a decode step's buffers once the
+    // other program is gone, not before, and then no more.
+    let (mut d, _rest) = full();
+    OTHERS.set(400 * mib);
+    assert!(grow(&mut d, 260).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 28, 3));
+    let t = std::time::Instant::now();
+    d.tier_regrow();
+    assert!(bound() == 3 && t.elapsed() < crate::backend::FREE_SETTLE / 2, "no wait for the other program");
+    OTHERS.set(0);
+    for _ in 0..2 { d.tier_regrow(); assert_eq!(bound(), 5); }
+    assert!(d.expert_fits(0, unit));
+    drop(d);
+    tier_set(None);
+}
+
 #[test]
 fn chunks_shrink_to_the_budget_left() {
     let mib = 1 << 20;
@@ -1224,7 +1282,11 @@ fn rows_the_card_has_no_room_for_leave_everything_as_it_was() {
 }
 #[test]
 fn slots_keep_their_bytes_when_the_cards_portions_behind_them_go_and_come_back() {
-    let Ok(be) = crate::backend::open(Some("vulkan"), 0) else { eprintln!("skipping: no Vulkan device"); return };
+    for name in ["vulkan", "hip"] { slots_keep_their_bytes_on(name); }
+}
+
+fn slots_keep_their_bytes_on(name: &str) {
+    let Ok(be) = crate::backend::open(Some(name), 0) else { eprintln!("skipping: no {name} device"); return };
     // Slots of 1.6 MiB, 100 of them: two portions and a short one, a slot across each border.
     let (unit, n) = (1671usize << 10, 100usize);
     let Some(range) = be.portions(n * unit, PORTION, false).unwrap() else { eprintln!("skipping: no memory in portions"); return };
@@ -1249,6 +1311,45 @@ fn slots_keep_their_bytes_when_the_cards_portions_behind_them_go_and_come_back()
     assert_eq!(range.bound(), n * unit);
     for i in 40..n { slots.push(fill(i + 100)); }
     for (i, b) in slots.iter().enumerate() { check(b, if i < 40 { i } else { i + 100 }); }
+    eprintln!("{name}: {n} slots, the last portion gone and back");
+}
+
+/// A prompt's loan on the card itself, 320 MiB of experts in five portions: half of them leave, the rest move to the start,
+/// what is behind goes to the driver and into another buffer, and all come back with their bytes.
+#[test]
+fn a_loan_on_hip_comes_back_whole() {
+    let Ok(be) = crate::backend::open(Some("hip"), 0) else { eprintln!("skipping: no hip device"); return };
+    let (unit, n) = (8usize << 20, 40usize);
+    let (free0, used0) = (be.mem_info().unwrap().0, be.mem_used().unwrap());
+    if free0 < 4 << 30 || be.portions(unit, unit, false).unwrap().is_none() { eprintln!("skipping: no room, or no memory in portions"); return; }
+    let data: Vec<Vec<u8>> = (0..n).map(|e| (0..unit).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 ^ e as u8).collect()).collect();
+    tier_set(None);
+    tier_plan(0, true);
+    let mut d = Dev { free0, used0, cache_limit: n * unit, ..Default::default() };
+    d.parts.push(test_part(be, n * unit));
+    assert!(d.tier_open(unit));
+    assert_eq!(d.tier_bound(), n * unit);
+    for (i, m) in data.iter().enumerate() {
+        assert!(d.upload_expert(0, m, GgmlType::F32, 1, unit / 4, 1.0).is_some());
+        d.ex.insert(m.as_ptr() as usize, i);
+        d.exs.push((i as u32, m.as_ptr() as usize, i as u64, 1.0));
+    }
+    for round in 0..3 {
+        let lent: Vec<&[u8]> = data.iter().skip(round % 2).step_by(2).map(|m| &m[..]).collect();
+        assert_eq!(d.lend(&lent).len(), n / 2);
+        d.lent_free();
+        assert!(d.compact() > 0);
+        assert_eq!(d.tier_give_back(usize::MAX), 2 * PORTION);
+        // SAFETY: `data` outlives the cache.
+        assert_eq!(unsafe { d.check_slots() }, (n / 2, 0), "the kept experts after the move");
+        let other = d.parts[0].be.alloc(2 * PORTION).unwrap();
+        drop(other);
+        // SAFETY: as above.
+        assert_eq!(unsafe { d.restore(&[]) }, n / 2 * unit);
+        assert_eq!((d.exs.len(), d.tier_bound(), unsafe { d.check_slots() }), (n, n * unit, (n, 0)), "round {round}");
+    }
+    drop(d);
+    tier_set(None);
 }
 #[test]
 fn rows_count_as_written_only_once_their_attention_has_its_scratch() {

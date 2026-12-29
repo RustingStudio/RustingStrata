@@ -394,6 +394,8 @@ pub trait Backend: Send {
     fn dump_prof(&self) {}
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
+    /// `sync` without the copies of `stage_many` where they have a queue that `dtoh` does not wait for.
+    fn settle(&self) -> anyhow::Result<()> { self.sync() }
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
     fn sync_freed(&self) -> anyhow::Result<()> { self.sync() }
     /// Time work queued on the main stream. Record a stop after joining any dependent streams.
@@ -449,6 +451,14 @@ pub trait Backend: Send {
     /// Backends whose MoE combines can stall and resume via conditional rendering (Vulkan) require
     /// every routed expert to remain resident in VRAM while layer streaming is active.
     fn moe_stream_partial_cache_supported(&self) -> bool { false }
+    /// `htod_side_many` after the main queue's mark `after`; returns the mark of the copies' end for `main_waits`. Every
+    /// source is memory the device copies from in place (`copies_in_place`). HIP queues them where a readback (`dtoh`,
+    /// `settle`) does not wait for them.
+    fn stage_many(&self, copies: &[(&[u8], u64)], after: usize) -> anyhow::Result<usize> {
+        self.side_waits(after)?;
+        self.htod_side_many(copies)?;
+        self.side_mark()
+    }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
@@ -749,6 +759,8 @@ pub trait Backend: Send {
     /// `nemo_read` on `rows` tokens: token r reads the streams at `x + r * 3n` and writes `o + r * n`.
     #[allow(clippy::too_many_arguments)]
     fn nemo_read_rows(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_rows not implemented", self.name()) }
+    /// `rows` token embeddings of `n` floats at `e` into the three streams of each token, [token][3][n] at `x`.
+    fn nemo_spread(&self, _e: u64, _x: u64, _n: usize, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_spread not implemented", self.name()) }
     /// `nemo_write` on `rows` tokens: token r updates the streams at `x + r * 3n` from `u + r * n`.
     fn nemo_write_rows(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write_rows not implemented", self.name()) }
     /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
@@ -1325,6 +1337,8 @@ pub trait Backend: Send {
 
     /// Whether this range is already registered for direct host-to-device DMA.
     fn host_is_pinned(&self, _data: &[u8]) -> bool { false }
+    /// Whether `stage_many` takes `data`: registered pages, or on Vulkan memory of `alloc_host_mapped`.
+    fn copies_in_place(&self, data: &[u8]) -> bool { self.host_is_pinned(data) }
 
     /// Pins `len` bytes at host address `p` and maps them for kernels; returns the device address of `p` (on Windows it
     /// can differ from `p`), or None when either step fails.

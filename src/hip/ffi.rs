@@ -29,6 +29,8 @@ pub const HOST_MALLOC_NONCOHERENT: u32 = 0x8000_0000;
 pub const HOST_REGISTER_PORTABLE: u32 = 1;
 pub const HOST_REGISTER_READ_ONLY: u32 = 8;
 pub const EVENT_DISABLE_TIMING: u32 = 2;
+/// `hipEventReleaseToSystem`.
+pub const EVENT_RELEASE_TO_SYSTEM: u32 = 0x8000_0000;
 pub const STREAM_NON_BLOCKING: u32 = 1;
 pub const CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 pub const ATTR_MAX_DYNAMIC_SHARED: c_int = 8;
@@ -37,6 +39,38 @@ pub const ATTR_SHARED_PER_BLOCK: c_int = 74;
 pub const ATTR_WARP_SIZE: c_int = 87;
 /// `hipDeviceAttributeMultiprocessorCount`: compute units, or half of them in WGP mode.
 pub const ATTR_MULTIPROCESSOR_COUNT: c_int = 63;
+/// `hipDeviceAttributeVirtualMemoryManagementSupported`.
+pub const ATTR_VMM: c_int = 89;
+/// `hipDeviceAttributeIntegrated`.
+pub const ATTR_INTEGRATED: c_int = 16;
+
+pub type MemHandle = *mut c_void;
+
+/// `hipMemAllocationProp`: VRAM (`hipMemAllocationTypePinned`) of one device, not shared with other processes.
+#[repr(C)]
+pub struct MemProp { ty: c_int, shared: c_int, at: [c_int; 2], win32: *mut c_void, flags: [u8; 8] }
+impl MemProp {
+    pub fn on(device: c_int) -> MemProp { MemProp { ty: 1, shared: 0, at: [1, device], win32: std::ptr::null_mut(), flags: [0; 8] } }
+}
+/// `hipMemAccessDesc`: one device reads and writes.
+#[repr(C)]
+pub struct MemAccess { at: [c_int; 2], flags: c_int }
+impl MemAccess {
+    pub fn rw(device: c_int) -> MemAccess { MemAccess { at: [1, device], flags: 3 } }
+}
+
+/// Virtual memory management (`portions.rs`); a runtime without it still loads.
+pub struct Vmm {
+    pub reserve: unsafe extern "C" fn(*mut *mut c_void, usize, usize, *mut c_void, u64) -> c_int,
+    pub free: unsafe extern "C" fn(*mut c_void, usize) -> c_int,
+    pub create: unsafe extern "C" fn(*mut MemHandle, usize, *const MemProp, u64) -> c_int,
+    pub release: unsafe extern "C" fn(MemHandle) -> c_int,
+    pub map: unsafe extern "C" fn(*mut c_void, usize, usize, MemHandle, u64) -> c_int,
+    pub unmap: unsafe extern "C" fn(*mut c_void, usize) -> c_int,
+    pub set_access: unsafe extern "C" fn(*mut c_void, usize, *const MemAccess, usize) -> c_int,
+    /// `hipDeviceSynchronize`: every queue of the thread's device.
+    pub sync: unsafe extern "C" fn() -> c_int,
+}
 
 /// Room for `hipDeviceProp_t`, which `hipGetDeviceProperties` writes whole. ROCm 7's `hipDeviceProp_tR0600` is 1472
 /// bytes; the size is not exported and changes between versions, so the buffer leaves ample room for a larger one.
@@ -282,6 +316,7 @@ pub struct Hip {
     pub launch: unsafe extern "C" fn(Func, u32, u32, u32, u32, u32, u32, u32, Stream, *mut *mut c_void, *mut *mut c_void) -> c_int,
     pub func_set_attribute: unsafe extern "C" fn(*const c_void, c_int, c_int) -> c_int,
     pub error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    pub vmm: Option<Vmm>,
     _lib: Library,
 }
 
@@ -312,9 +347,18 @@ impl Hip {
         Some(*s)
     }
 
+    unsafe fn bind_vmm(lib: &Library) -> Option<Vmm> {
+        macro_rules! g { ($n:literal) => { unsafe { Self::sym(lib, $n)? } } }
+        Some(Vmm {
+            reserve: g!("hipMemAddressReserve"), free: g!("hipMemAddressFree"), create: g!("hipMemCreate"), release: g!("hipMemRelease"),
+            map: g!("hipMemMap"), unmap: g!("hipMemUnmap"), set_access: g!("hipMemSetAccess"), sync: g!("hipDeviceSynchronize"),
+        })
+    }
+
     unsafe fn bind(lib: Library) -> Option<Hip> {
         macro_rules! g { ($n:literal) => { unsafe { Self::sym(&lib, $n)? } } }
         Some(Hip {
+            vmm: unsafe { Self::bind_vmm(&lib) },
             init: g!("hipInit"),
             device_count: g!("hipGetDeviceCount"),
             set_device: g!("hipSetDevice"),
