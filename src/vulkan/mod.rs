@@ -301,6 +301,9 @@ struct Inner {
     /// gemv_q: a matrix with fewer rows than this many workgroups (rows / 8) splits each row over several subgroups
     /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
+    /// moe_gemv_q: rows-per-warp numerator (`rpw = (moe_rpw_num / cols).clamp(1, 32)`) for multi-token `max_nm > 1`
+    /// dispatches (default 8192; 0 falls back to 1). Cached at init to avoid per-dispatch env lookups.
+    moe_rpw_num: usize,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
     /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
@@ -958,10 +961,11 @@ impl Vk {
         // Vega (wave64) on AMD's proprietary driver produced NaN in grouped decode attention (attn_decode_gqa);
         // RDNA2+ wave32 is clean, so only wave64 off-RADV stays pinned to one-head-per-block unless overridden.
         let gqa1 = rcp_d && wave64 && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
+        let moe_rpw_num = std::env::var("STRATA_VK_MOE_RPW_NUM").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -3139,7 +3143,11 @@ impl Vk {
             _ => 17,
         };
         let spec = [&ws[..], &[max_nm]].concat();
-        let rpw = if max_nm > 1 { 1 } else { (4096 / cols).max(1) };
+        let rpw = if max_nm > 1 {
+            if self.0.moe_rpw_num == 0 { 1 } else { (self.0.moe_rpw_num / cols).clamp(1, 32) }
+        } else {
+            (4096 / cols).max(1)
+        };
         let z = if pair.is_some() { 2 } else { 1 };
         self.run("moe_gemv_q", &spec, [rows.div_ceil(8 * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
             &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
@@ -4217,6 +4225,68 @@ mod tests {
                 if nb > 0 { exp[nb >> 5] |= 1u32 << (nb & 31); }
                 assert_eq!(row, &exp[..], "top=0 block-mask causal tail mismatch pos={pos} r={r}");
             }
+        }
+    }
+
+    #[test]
+    fn vulkan_moe_gemv_q_bit_exact() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let mut s = 0xfeed_face_cafe_babeu64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        // 32 slots across 4 tokens (8 experts/token) with deliberate duplicates (nm=1, 2, 3, 4) and -1 misses.
+        let ids: [i32; 32] = [
+            0, 1, 2, -1, 3, 4, 5, 6,
+            0, 7, 2, 8, -1, 9, 10, 11,
+            0, 1, 12, 13, 14, -1, 15, 3,
+            0, 2, 7, 15, 16, 17, -1, 18,
+        ];
+        let ids_b = vk.alloc(ids.len() * 4).unwrap();
+        vk.htod(unsafe { std::slice::from_raw_parts(ids.as_ptr().cast::<u8>(), ids.len() * 4) }, &ids_b, 0).unwrap();
+
+        let n_exp = 20usize;
+        for &(ty, rows, cols, xg) in &[
+            (GgmlType::IQ3XXS, 256usize, 512usize, 1usize),   // down (nsb == 2 preload + SHARED_TABLES)
+            (GgmlType::Q4K,    256usize, 512usize, 1usize),   // down (nsb == 2 preload + MIN == true)
+            (GgmlType::IQ3XXS, 256usize, 2048usize, 8usize),  // gate/up (nsb == 8 + ballot dedup)
+        ] {
+            let ntok = ids.len() / xg;
+            let row_bytes = (cols / ty.block_elems()) * ty.block_bytes();
+            let stride = rows * row_bytes;
+            let mut w_raw = vec![0u8; n_exp * stride];
+            for blk in w_raw.chunks_exact_mut(ty.block_bytes()) {
+                let d0 = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.05) + 0.005);
+                blk[0..2].copy_from_slice(&d0.to_le_bytes());
+                if ty == GgmlType::Q4K {
+                    let dm = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.02) + 0.001);
+                    blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                }
+                let start = if ty == GgmlType::Q4K { 4 } else { 2 };
+                for b in &mut blk[start..] { *b = (next() >> 56) as u8; }
+            }
+            let w_b = vk.alloc(w_raw.len()).unwrap();
+            vk.htod(&w_raw, &w_b, 0).unwrap();
+            let x_vals: Vec<f32> = (0..ntok * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+            let x_b = vk.alloc(x_vals.len() * 4).unwrap();
+            vk.htod(to_bytes(&x_vals), &x_b, 0).unwrap();
+            let xq_b = vk.alloc(ntok * cols * 9 / 8).unwrap();
+            vk.quant_xq(x_b.addr(), cols, cols, ntok, xq_b.addr()).unwrap();
+
+            let y_ref = vk.alloc(ids.len() * rows * 4).unwrap();
+            let y_got = vk.alloc(ids.len() * rows * 4).unwrap();
+            vk.memset(&y_ref).unwrap();
+            vk.memset(&y_got).unwrap();
+            // Reference: max_dup = 1 (no dedup, single-slot path) vs max_dup = 4 (ballot dedup + preload2 + rpw > 1)
+            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_ref.addr(), None, xq_b.addr(), 1).unwrap();
+            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_got.addr(), None, xq_b.addr(), 4).unwrap();
+            assert_eq!(read_f32(&vk, &y_got, ids.len() * rows), read_f32(&vk, &y_ref, ids.len() * rows),
+                "moe_gemv_q mismatch ty={:?} {}x{} xg={}", ty, rows, cols, xg);
         }
     }
 }
