@@ -59,6 +59,25 @@ pub(super) struct NemoDev {
     pub layers: Vec<DevLayer>,
 }
 
+/// What the MTP head needs on the device beside `NemoDev`'s buffers: its norm weights, the joined input rows (`2 n` floats
+/// each), its residual rows, and host memory for its K, V and indexer rows, `ROWS` of each one after another.
+pub(super) struct HeadDev {
+    pub enorm: Buf,
+    pub hnorm: Buf,
+    pub attn_norm: Buf,
+    pub ffn_norm: Buf,
+    pub pre_norm: Buf,
+    pub routed_norm: Buf,
+    pub shared_norm: Buf,
+    pub bias: Buf,
+    /// The indexer's key and query norms, weight and bias.
+    pub k_norm: (Buf, Buf),
+    pub q_norm: (Buf, Buf),
+    pub joined: Buf,
+    pub res: Buf,
+    pub kvh: (Buf, usize),
+}
+
 /// Host memory the card copies a MoE layer's router logits, latent and shared expert row to, one after another, each
 /// read once the signal queued behind its copy is up.
 pub(super) struct Ahead { buf: Buf, ptr: usize, wait: SignalWaiter }
@@ -202,6 +221,71 @@ impl NemoDev {
         }
         drop(owned);
         Some(())
+    }
+
+    /// The MTP head's input for `embs.len() / n` rows, queued: the normed embeddings and trunk rows `hs` joined, `eh_proj`, the
+    /// attention's projections of the normed result (`q` too, and the indexer's, when `query`). Returns where its K/V rows
+    /// come from; the host's copies go to `kvh`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_in<'k>(&self, d: &Dev, h: &HeadDev, eh: &Mat, ms: [&Mat; 6], embs: &[f32], hs: &[f32], query: bool, dims: AttnDims, eps: f32, norm_eps: f32, kv: (&'k [f32], &'k [f32], &'k [f32])) -> Option<KvSrc<'k>> {
+        let (n, nt, p) = (self.n, embs.len() / self.n, &d.parts[0]);
+        let AttnDims { nh: _, hd, id, ih, .. } = dims;
+        let all = [&[*eh][..], &ms.map(|m| *m)[..]].concat();
+        let (owned, ts) = d.tensors(p, &[&all[..]])?;
+        let b = &*p.be;
+        let (cur, upd, res, joined) = (Self::a(&self.cur), Self::a(&self.upd), Self::a(&h.res), Self::a(&h.joined));
+        b.put(embs, &self.cur, 0).ok()?;
+        b.put(hs, &self.upd, 0).ok()?;
+        together(d, || {
+            b.rms_norm(cur, n, Self::a(&h.enorm), joined, 2 * n, n, nt, eps).ok()?;
+            b.rms_norm(upd, n, Self::a(&h.hnorm), joined + 4 * n as u64, 2 * n, n, nt, eps).ok()
+        })?;
+        Self::mv(d, &ts[0], joined, 2 * n, res, nt)?;
+        b.rms_norm(res, n, Self::a(&h.attn_norm), cur, n, n, nt, eps).ok()?;
+        together(d, || {
+            for (t, out) in ts[1..4].iter().zip([&self.k, &self.v, &self.ik]) { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
+            if !query { return Some(()); }
+            Self::mv(d, &ts[4], cur, n, Self::a(&self.q), nt)?;
+            Self::mv(d, &ts[6], cur, n, Self::a(&self.iw), nt)?;
+            b.vit_norm(cur, upd, Self::a(&h.q_norm.0), Self::a(&h.q_norm.1), nt, n, norm_eps).ok()
+        })?;
+        if query { Self::mv(d, &ts[5], upd, n, Self::a(&self.iq), nt)?; }
+        drop(owned);
+        let at = h.kvh.0.addr();
+        Some(KvSrc { k_at: Self::a(&self.k), v_at: Self::a(&self.v), ik_at: Self::a(&self.ik), iq_at: Self::a(&self.iq), w_at: Self::a(&self.iw),
+            nw: Self::a(&h.k_norm.0), nb: Self::a(&h.k_norm.1), eps: norm_eps, wscale: 1.0 / ((id * ih) as f32).sqrt(), k: kv.0, v: kv.1, ik: kv.2,
+            host: Some([at, at + (4 * ROWS * hd) as u64, at + (8 * ROWS * hd) as u64]) })
+    }
+
+    /// The MTP head's last row of `nt` behind its attention (in `att`), up to its FFN's inputs in `fin`, queued: the router
+    /// reads the normed row before the attention, the experts the normed sum of both.
+    pub fn head_mid(&self, d: &Dev, h: &HeadDev, o: &Mat, nt: usize, eps: f32) -> Option<()> {
+        let (n, p) = (self.n, &d.parts[0]);
+        let (owned, ts) = d.tensors(p, &[&[*o][..]])?;
+        let (b, last) = (&*p.be, Self::row(&h.res, nt - 1, n));
+        b.gemv(&ts[0], Self::row(&self.att, nt - 1, o.cols), Self::a(&self.upd)).ok()?;
+        b.rms_norm(last, n, Self::a(&h.pre_norm), Self::row(&self.fin, 1, n), n, n, 1, eps).ok()?;
+        b.add(last, Self::a(&self.upd), n).ok()?;
+        b.rms_norm(last, n, Self::a(&h.ffn_norm), Self::a(&self.fin), n, n, 1, eps).ok()?;
+        drop(owned);
+        Some(())
+    }
+
+    /// The MTP head's logits of that row, whose routed sum is in `sums`, read back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_out(&self, d: &Dev, h: &HeadDev, lat_up: &Mat, out_w: &Mat, nt: usize, eps: f32) -> Option<Vec<f32>> {
+        let (n, p) = (self.n, &d.parts[0]);
+        let (owned, ts) = d.tensors(p, &[&[*lat_up, *out_w][..]])?;
+        let (b, last) = (&*p.be, Self::row(&h.res, nt - 1, n));
+        b.gemv(&ts[0], Self::a(&self.sums), Self::a(&self.upd)).ok()?;
+        b.add(last, Self::a(&self.upd), n).ok()?;
+        b.add(last, Self::a(&self.shared), n).ok()?;
+        b.rms_norm(last, n, Self::a(&h.shared_norm), Self::a(&self.cur), n, n, 1, eps).ok()?;
+        b.gemv(&ts[1], Self::a(&self.cur), Self::a(&self.logits)).ok()?;
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        let y = b.get::<f32>(&self.logits, 0, out_w.rows).ok();
+        drop(owned);
+        y
     }
 
     /// The rest of a MoE layer for `nt` tokens whose routed sums are in `sums`: normalized, projected up, the shared expert's

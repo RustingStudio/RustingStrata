@@ -284,6 +284,8 @@ fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &m
 fn feed(m: &mut NemoModel, next: u32, draft: bool, carry: &mut Option<(u32, Vec<f32>)>) -> Result<Vec<f32>> {
     match carry.take() {
         Some((d, after)) if d == next => { m.accept(); return Ok(after); }
+        // Where a pair is one submission, `next` goes in with a draft of its own like any other token.
+        Some(_) if m.pairs_on_card() => { m.rollback(None)?; }
         Some(_) => return m.rollback(Some(next)),
         None => {}
     }

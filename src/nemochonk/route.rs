@@ -410,6 +410,10 @@ impl DevRoute {
         p.issued[m] = true;
     }
 
+    /// Whether copies were queued for slots of layer `m`'s experts whose table entries still stand: the layer cannot run
+    /// again before they are settled.
+    pub(super) fn overwritten(&self, m: usize) -> bool { self.pending.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.issued[m]) }
+
     /// Finish the pending admission of the previous token: queue any copies not yet issued, wait for them before the
     /// tables expose them, and write the changed entries. `wait` forces a wait even when every copy was already
     /// issued during the token (the caller outside the token's end readback has not waited for them).

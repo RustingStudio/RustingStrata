@@ -394,8 +394,8 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
   so any sampler and grammar work. On Vulkan and HIP the check runs on the GPU streams (`dev.rs`), and a rejected draft
   goes back to a copy of the recurrent state on the card and feeds one token. `timings` carry `draft_n` and
   `draft_n_accepted`.
-  - A guess the head gives less than `STRATA_NEMO_MTP_MIN_P` (default 0.7) is not checked: a failed check costs most of
-    a step. `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
+  - A guess the head gives less than `STRATA_NEMO_MTP_MIN_P` is not checked, since a failed check costs most of a step
+    (default 0.7). Where the card chooses the experts itself (see [below](#vulkan-fast-mode-decode)) a check costs less, and the default is 0.3. `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
   - `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one at a time as well and prints the logits' relative
     error and argmax of both.
 - After a prompt the expert cache takes the experts the prompt used most, before the first reply token (0.1 to 0.9 s
@@ -520,8 +520,8 @@ allocation, and the experts then ran on the CPU (about 70 tok/s).
 
 #### Vulkan fast mode decode
 
-Where the card can choose a token's experts itself, a token is one submission instead of a round trip a layer. The card routes,
-runs the experts in VRAM and waits only where one is missing; the CPU runs those meanwhile, on as many threads as `--threads`
+Where the card can choose a token's experts itself, a token, or a token and its MTP draft together, is one submission
+instead of a round trip a layer. The card routes, runs the experts in VRAM and waits only where one is missing; the CPU runs those meanwhile, on as many threads as `--threads`
 says, pinned with `--pin`. An answer that takes long, as from a cold drive, delays the token and changes nothing.
 
 - The expert cache then counts every lookup, forgets slowly, and gives the slot of the least used expert to one that was missed

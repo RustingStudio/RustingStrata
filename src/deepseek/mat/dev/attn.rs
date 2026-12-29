@@ -181,6 +181,19 @@ impl Dev {
         if ih == 0 || out == 0 { return None; }
         self.idx_attn(ikey, kvkey, p0, Keys::Card(src), Rows::Dev { addr: q, nt }, out, nh, hd, ih, id, top).map(|_| ())
     }
+    /// Only the K, V and indexer-key rows of `idx_attn_card`: rows no query of which is ever read. None where the card lacks
+    /// rows before `p0` that `src` has not either.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_rows_card(&mut self, ikey: usize, kvkey: usize, p0: usize, nt: usize, src: &KvSrc, hd: usize, id: usize) -> Option<()> {
+        if self.rows_held(ikey).min(self.rows_held(kvkey)) < p0 && (src.ik.len() < p0 * id || src.k.len() < p0 * hd || src.v.len() < p0 * hd) { return None; }
+        let nk = p0 + nt;
+        let ic = self.rows_up(ikey, p0, p0, nk, src.ik, id, false)? + (4 * p0 * id) as u64;
+        let kc = self.rows_up(kvkey, p0, p0, nk, src.k, hd, true)? + (2 * p0 * hd) as u64;
+        let vc = self.rows_up(v_key(kvkey), p0, p0, nk, src.v, hd, true)? + (2 * p0 * hd) as u64;
+        self.parts[0].be.nemo_kv_rows(src.k_at, src.v_at, src.ik_at, src.nw, src.nb, kc, vc, ic, 0, 0, src.host.unwrap_or([0; 3]), nt, hd, id, 0, src.eps, 1.0).ok()?;
+        for key in [ikey, kvkey, v_key(kvkey)] { if let Some(x) = self.kv.get_mut(&key) { x.1 = nk; } }
+        Some(())
+    }
     #[allow(clippy::too_many_arguments)]
     fn idx_attn(&mut self, ikey: usize, kvkey: usize, p0: usize, keys: Keys, q: Rows, out_at: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
         let be = &self.parts.first()?.be;

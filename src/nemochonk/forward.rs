@@ -1449,12 +1449,12 @@ impl<'a> NemoModel<'a> {
         if nt >= gpu_moe_min() && !dump && !self.force_host && self.gdev.is_empty()
             && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() && std::env::var_os("STRATA_NEMO_NOGDP").is_none() { cpu_fallback(REC); }
         let pair = gpu_chunk && mid.is_some();
-        // The experts of a token can be chosen on the card (`forward_route`).
-        let route = gpu_gdp && self.can_route(nt);
-        // Past the indexer's `top_k` keys a single token's attention reads the caches the prompt path keeps on the card;
-        // rows they lack (a prompt of the host path, tokens on the device caches or in a pair) come up from `kv`
-        // (`Dev::idx_attn_card`).
-        let card = gpu_gdp && p0 >= self.cfg.idx_top_k.max(super::dev::CTX) && self.card_decode();
+        // The experts of a token, or of a token and its draft, can be chosen on the card (`forward_route`).
+        let route = (gpu_gdp || pair) && self.can_route(nt);
+        // Past the indexer's `top_k` keys the attention of one token, and of a pair on that route, reads the caches the prompt
+        // path keeps on the card; rows they lack (a prompt of the host path, tokens on the device caches or in another pair)
+        // come up from `kv` (`Dev::idx_attn_card`).
+        let card = (gpu_gdp || route) && p0 + nt > self.cfg.idx_top_k.max(super::dev::CTX) && self.card_decode();
         if (gpu_gdp || pair) && self.ndev.is_some() && (p0 + nt <= super::dev::CTX || card || std::env::var_os("STRATA_NEMO_NODEVLONG").is_none()) {
             self.lend_end();
             // Past `CTX` keys the attention layers run over the card's caches (`card`), or from the host's between two

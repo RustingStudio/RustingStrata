@@ -30,8 +30,10 @@ pub(super) struct Head<'a> {
     pub drafts: (usize, usize),
     /// Trunk tokens seen before drafting starts (`STRATA_NEMO_MTP_MIN_CTX`, default 0).
     min_ctx: usize,
-    /// The least probability of a draft worth checking (`STRATA_NEMO_MTP_MIN_P`, default 0.7).
-    min_p: f32,
+    /// The least probability of a draft worth checking (`STRATA_NEMO_MTP_MIN_P`; `NemoModel::min_p`).
+    min_p: Option<f32>,
+    /// Its buffers for a draft on the card (`head_run_card`).
+    dev: Option<super::super::dev::HeadDev>,
     /// Heap bytes of MXFP8 repacks the head's `Mat`s point into.
     _repacked: Vec<Box<[u8]>>,
 }
@@ -49,6 +51,22 @@ impl Head<'_> {
         (self.done, self.snap, self.undo) = (0, None, None);
         self.hs.clear();
     }
+}
+
+/// The head's norms and buffers on the card, made at the first use.
+fn head_dev(mt: &mut Head, d: &crate::deepseek::mat::dev::Dev, cfg: &NemoConfig) -> Option<()> {
+    use super::super::dev::{HeadDev, ROWS, upload, zeros};
+    if mt.dev.is_some() { return Some(()); }
+    let Mixer::Attn { q_norm, k_norm, .. } = &mt.layer.mixer else { return None };
+    let Some((ffn_norm, _, Ffn::Moe { pre_norm, bias, routed_norm, .. })) = &mt.layer.ffn else { return None };
+    let up = |v: &[f32]| upload(d, v);
+    mt.dev = Some(HeadDev {
+        enorm: up(&mt.enorm)?, hnorm: up(&mt.hnorm)?, attn_norm: up(&mt.layer.attn_norm)?, ffn_norm: up(ffn_norm)?, pre_norm: up(pre_norm)?,
+        routed_norm: up(routed_norm)?, shared_norm: up(&mt.shared_norm)?, bias: up(bias)?, k_norm: (up(&k_norm.0)?, up(&k_norm.1)?), q_norm: (up(&q_norm.0)?, up(&q_norm.1)?),
+        joined: zeros(d, 2 * cfg.n_embd * ROWS)?, res: zeros(d, cfg.n_embd * ROWS)?,
+        kvh: d.parts[0].be.alloc_host_mapped(4 * ROWS * (2 * cfg.head_dim + cfg.idx_dim)).ok()?.map(|(b, p)| (b, p as usize))?,
+    });
+    Some(())
 }
 
 fn empty_hc() -> Hc { Hc { read: vec![], write: vec![], mix: vec![] } }
@@ -82,7 +100,7 @@ impl<'a> NemoModel<'a> {
             })),
         };
         let min_ctx = std::env::var("STRATA_NEMO_MTP_MIN_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let min_p = std::env::var("STRATA_NEMO_MTP_MIN_P").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
+        let min_p = std::env::var("STRATA_NEMO_MTP_MIN_P").ok().and_then(|v| v.parse().ok());
         let head = Head {
             layer,
             eh_proj: m("nextn.eh_proj")?,
@@ -90,7 +108,7 @@ impl<'a> NemoModel<'a> {
             hnorm: v("nextn.hnorm.weight")?,
             shared_norm: v("nextn.shared_head_norm.weight")?,
             kv: Kv::default(), done: 0, hs: vec![], snap: None, undo: None, drafts: (0, 0),
-            min_ctx, min_p,
+            min_ctx, min_p, dev: None,
             _repacked: packs.into_inner().boxes,
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
@@ -112,6 +130,7 @@ impl<'a> NemoModel<'a> {
     /// Run the head over its pending rows with the tokens that follow them (`next` after the last). Logits of the last
     /// row when `want`.
     fn head_run(&mut self, next: u32, want: bool) -> Vec<f32> {
+        if let Some(logits) = self.head_run_card(next, want) { return logits; }
         // The head's experts share the cache with the trunk's: copies a token on the card has planned are done first.
         self.flush_route();
         let il = self.cfg.n_layer;
@@ -151,6 +170,76 @@ impl<'a> NemoModel<'a> {
         let mut logits = vec![0f32; self.out_w.rows];
         self.out_w.matvec(&cur, &mut logits);
         logits
+    }
+
+    /// `head_run` of the few rows a decode step leaves, in one submission with the last row's experts chosen on the card, as the
+    /// trunk's are (`route.rs`); the rows before it, and all without `want`, only bring their K, V and indexer keys, which is
+    /// all that later rows read of them. None, with nothing changed, where the card does not take it.
+    fn head_run_card(&mut self, next: u32, want: bool) -> Option<Vec<f32>> {
+        use super::super::dev::ROWS;
+        use crate::deepseek::mat::dev::{self, STAGED};
+        let il = self.cfg.n_layer;
+        let (rows, done) = { let h = self.mtp.as_ref()?; (h.hs.len(), h.done) };
+        if !(1..=ROWS).contains(&rows) || !self.card_decode() || !self.can_route(1) || self.lend.lock().unwrap().is_some() { return None; }
+        let m = match (want, &self.route) { (true, Some(rt)) => Some(rt.layer_of(il)?), (true, None) => return None, _ => None };
+        // Room for the rows before anything changes; the head never holds more than the trunk.
+        self.ensure_positions(done + rows, rows).ok()?;
+        let embs: Vec<f32> = (0..rows).flat_map(|i| {
+            let mut e = vec![0f32; self.cfg.n_embd];
+            self.tok_embd.row_into(self.toks.get(done + i + 1).copied().unwrap_or(next) as usize, &mut e);
+            e
+        }).collect();
+        let (cfg, dims, keys) = (self.cfg.clone(), self.attn_dims(), (self.card_key(il, 1), self.card_key(il, 0)));
+        let (hd, id) = (cfg.head_dim, cfg.idx_dim);
+        let dv = dev::get()?;
+        let mut d = dv.lock().unwrap();
+        let mt = self.mtp.as_mut()?;
+        head_dev(mt, &d, &cfg)?;
+        let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } = &mt.layer.mixer else { return None };
+        let Some((_, _, Ffn::Moe { gate_inp, lat_down, lat_up, up_sh, down_sh, .. })) = &mt.layer.ffn else { return None };
+        let need = [&mt.eh_proj, q, k, v, o, idx_k, idx_q, idx_w, gate_inp, lat_down, lat_up, up_sh, down_sh, &self.out_w];
+        if need.iter().any(|m| d.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+        let (h, nd) = (mt.dev.as_ref()?, self.ndev.as_ref()?);
+        // From here on a failure is the card's: what is queued has no way back.
+        let src = nd.head_in(&d, h, &mt.eh_proj, [k, v, idx_k, q, idx_q, idx_w], &embs, &mt.hs.concat(), want, dims, cfg.eps, cfg.norm_eps, (&mt.kv.k, &mt.kv.v, &mt.kv.idx))
+            .expect("nemochonk: MTP head input on the card");
+        let logits = if let Some(m) = m {
+            d.idx_attn_card(keys.0, keys.1, done, rows, &src, nd.q.addr(), nd.att.addr(), dims.nh, hd, dims.ih, id, dims.top).expect("nemochonk: MTP head attention on the card");
+            nd.head_mid(&d, h, o, rows, cfg.eps).expect("nemochonk: MTP head FFN input");
+            let rt = self.route.as_mut().unwrap();
+            if rt.overwritten(m) { rt.flush_pending(&mut d).expect("nemochonk: settle pending expert admission"); }
+            rt.sync_tables(&d).expect("nemochonk: expert tables");
+            let seq = rt.begin_step(&d, 1);
+            let (xr, xs) = nd.router_input();
+            rt.route_gemvs(&d, gate_inp, lat_down, xr, xs).expect("nemochonk: MTP head router");
+            rt.route(&d, m, h.bias.addr(), cfg.weights_scale, seq).expect("nemochonk: MTP head expert lookup");
+            rt.experts(&d, m, RELU_CLAMP, |step| nd.moe_shared(&d, None, up_sh, down_sh, 1, step, RELU_CLAMP, cfg.eps)).expect("nemochonk: MTP head experts");
+            rt.issue_pending(&d, m);
+            loop {
+                rt.combine(&d, nd.sums.addr(), m, seq, h.routed_norm.addr(), cfg.eps).expect("nemochonk: MTP head combine");
+                let y = nd.head_out(&d, h, lat_up, &self.out_w, rows, cfg.eps).expect("nemochonk: MTP head output");
+                // The combine gave up waiting for the CPU: it runs again with the answer.
+                if !d.parts[0].be.stalled() { break y; }
+                rt.resume(&mut d);
+            }
+        } else {
+            d.kv_rows_card(keys.0, keys.1, done, rows, &src, hd, id).expect("nemochonk: MTP head rows on the card");
+            // The host's copy is read below.
+            d.parts[0].be.sync().expect("nemochonk: MTP head rows");
+            vec![]
+        };
+        if m.is_some() { count(|r| r.head_drafts += 1); }
+        drop(d);
+        let mapped = |at: usize, n: usize| -> &[f32] {
+            // SAFETY: inside `kvh`, which the card wrote before the wait above, and nothing writes until the next call.
+            unsafe { std::slice::from_raw_parts((h.kvh.1 as *const f32).add(at), n) }
+        };
+        mt.kv.k.extend_from_slice(mapped(0, rows * hd));
+        mt.kv.v.extend_from_slice(mapped(ROWS * hd, rows * hd));
+        mt.kv.idx.extend_from_slice(mapped(2 * ROWS * hd, rows * id));
+        mt.done += rows;
+        mt.hs.clear();
+        Some(logits)
     }
 
     /// Hand the head the trunk rows of the last forward.
@@ -194,6 +283,10 @@ impl<'a> NemoModel<'a> {
         self.mtp.as_mut().unwrap().hs.push(last);
     }
 
+    /// The least probability a guess needs to be checked. A failed check costs most of a step where each layer waits for the
+    /// host, and much less where the pair runs on the card in one go (`pairs_on_card`).
+    fn min_p(&self) -> f32 { self.mtp.as_ref().and_then(|h| h.min_p).unwrap_or(if self.pairs_on_card() { 0.3 } else { 0.7 }) }
+
     /// The head's greedy guess at the token after `next`, which the trunk has not been fed. None without a head, or
     /// when the head gives its guess less than `min_p`: checking a draft that fails costs most of a step.
     pub fn draft(&mut self, next: u32) -> Option<u32> {
@@ -202,8 +295,9 @@ impl<'a> NemoModel<'a> {
         let logits = self.head_run(next, true);
         let best = crate::ops::argmax(&logits);
         // The probability of the guess, by the head's own logits.
-        let p = 1.0 / logits.iter().map(|&x| (x - logits[best]).exp()).sum::<f32>();
-        (p >= self.mtp.as_ref()?.min_p).then_some(best as u32)
+        // What 30 nats below the best adds is lost in the sum's rounding, and most tokens are.
+        let p = 1.0 / logits.iter().filter(|&&x| x > logits[best] - 30.0).map(|&x| (x - logits[best]).exp()).sum::<f32>();
+        (p >= self.min_p()).then_some(best as u32)
     }
 
     /// Feed the trunk `first` and the draft `d` together, remembering the state after `first`. Returns the logits after
