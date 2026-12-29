@@ -1593,7 +1593,7 @@ impl Vk {
         // spills VGPRs on RDNA2 and runs 1.63-1.77x slower than G=4.
         let g_max = if self.0.rcp_d { 1024 } else { 2048 };
         let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= g_max).unwrap();
-        let args: [&dyn Arg; 15] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt];
+        let args: [&dyn Arg; 19] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt, &pt, &rkk, &rvv, &(ps as u32)];
         // gq_min i32::MAX or 0 fixes the regime, so the dispatch that would exit at once is skipped.
         let wide = (nt >= 2) as u32;
         let sp1: [u32; 6] = [0, per, 1, 0, wide, pf];

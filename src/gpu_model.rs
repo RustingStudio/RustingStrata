@@ -1522,7 +1522,6 @@ impl<'a> GpuModel<'a> {
             _ => chunk,
         };
         let (free0_stream, total0_stream) = gpu.mem_info()?;
-        let dense_streaming = stream_spec.is_some();
         let (stream_budget, stream_layout) = match stream_spec {
             Some((plan, cfg)) => {
                 let (budget, layout) = dense_stream::prepare_load(m, &*gpu, ctx, chunk, vram_margin, plan, cfg, host_cap, (free0_stream, total0_stream))?;
@@ -8263,6 +8262,70 @@ mod tests {
     }
 
     #[test]
+    fn kv_usage_counts_paged_pool_and_host_store() {
+        let usage = super::KvUsage {
+            device_bytes: 100 << 20,
+            host_bytes: 32 << 20,
+            stage_bytes: 16 << 20,
+            mtp_bytes: 8 << 20,
+            paged_device_bytes: 256 << 20,
+            paged_host_bytes: 512 << 20,
+        };
+        // Discrete: only device-side KV (contiguous + paged pool) is charged to VRAM; the host store is host RAM.
+        assert_eq!(usage.ledger_kv_bytes(false), (100 + 256) << 20);
+        // UMA: the host-mapped contiguous and paged host stores share the same physical pool.
+        assert_eq!(usage.ledger_kv_bytes(true), (100 + 256 + 32 + 512) << 20);
+        let summary = super::format_kv_summary(usage, 4096, 1, false, 4096);
+        assert!(summary.contains("356 MiB total"), "{summary}");
+        assert!(summary.contains("256 MiB paged pool"), "{summary}");
+        assert!(summary.contains("16 MiB staging"), "{summary}");
+        assert!(summary.contains("host KV 544 MiB total"), "{summary}");
+    }
+
+    #[test]
+    fn paged_pool_staging_and_replacement_peak_in_ledger_under_pressure() {
+        use crate::gpu_arena::{BudgetCategory, DeviceLedger, StorageStrategy};
+        let mut ledger = DeviceLedger::new(
+            2usize << 30,
+            1800usize << 20,
+            256 << 20,
+            false,
+            StorageStrategy::Contiguous,
+        );
+        // Pool (resident slots + ring banks) is charged as KV; staging is its own device category.
+        let usage = super::KvUsage {
+            device_bytes: 64 << 20,
+            stage_bytes: 32 << 20,
+            paged_device_bytes: 256 << 20,
+            paged_host_bytes: 128 << 20,
+            ..Default::default()
+        };
+        ledger.set_category(BudgetCategory::ResidentDense, 864 << 20);
+        ledger.set_category(BudgetCategory::KvCache, usage.ledger_kv_bytes(false));
+        ledger.set_category(BudgetCategory::Staging, usage.stage_bytes);
+        ledger.update_host_memory(0, 0, 0, usage.paged_host_bytes);
+        ledger.reconcile((1800usize << 20) - (864 + 320 + 32) * (1 << 20));
+        assert_eq!(ledger.external_pressure_bytes, 0);
+        assert_eq!(ledger.budget.kv_cache_bytes, 320 << 20);
+        assert_eq!(ledger.budget.staging_bytes, 32 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 128 << 20);
+        assert!(ledger.budget.check_invariants());
+
+        // A paged-pool replacement (old + new live at peak = +256 MiB) under external pressure:
+        // first fails strict accounting, then fits after pressure eases or with the half-margin cushion.
+        ledger.reconcile((1800usize << 20) - (864 + 320 + 32) * (1 << 20) - (200 << 20));
+        assert_eq!(ledger.external_pressure_bytes, 200 << 20);
+        assert_eq!(ledger.check_replacement_peak(256 << 20, false), Err(128 << 20));
+        assert_eq!(ledger.pending_peak_bytes, 0);
+        ledger.check_replacement_peak(256 << 20, true).unwrap();
+        ledger.record_reservation_alloc(128 << 20).unwrap();
+        ledger.commit_reservation(256 << 20).unwrap();
+        ledger.clear_pending_peak();
+        assert_eq!(ledger.budget.kv_cache_bytes, 256 << 20);
+        assert!(ledger.budget.check_invariants());
+    }
+
+    #[test]
     fn kv_summary_reports_aggregate_device_host_staging_and_mtp_bytes() {
         let single = super::format_kv_summary(
             super::KvUsage { device_bytes: 256 << 20, ..Default::default() },
@@ -8373,15 +8436,16 @@ impl KvUsage {
     }
 }
 
-/// Collect unique owned device and host KV allocations across `layers` (starting at global index
-/// `first_layer`), an optional MTP head layer (always device-resident at `il >= n_layer`), and an
-/// optional `kv_stage` VRAM buffer pair.
 /// VRAM the paged KV pool holds: the layers' resident slots plus the two ping-pong ring banks.
 fn paged_pool_bytes(lay: &crate::kv_pool::KvLayout) -> usize {
     let cell = lay.page_size * (lay.k_row + lay.v_row);
     lay.n_layers * lay.n_slots * cell + 2 * lay.n_ring * cell
 }
 
+/// Collect unique owned device and host KV allocations across `layers` (starting at global index
+/// `first_layer`), an optional MTP head layer (always device-resident at `il >= n_layer`), and an
+/// optional `kv_stage` VRAM buffer pair. Paged-stream pool bytes are added by the caller from the
+/// pool layout (`paged_pool_bytes`).
 fn measure_kv_usage<'a>(
     first_layer: usize,
     n_layer: usize,

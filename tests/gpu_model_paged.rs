@@ -145,6 +145,10 @@ fn build_model(dir: &std::path::Path, qsa: bool, mtp: bool) -> std::path::PathBu
 /// (a scattered QSA selection can span many pages, so the QSA run raises it). Returns the greedy tokens (the prompt's
 /// next + `NSTEP` decoded) and the last prompt token's logits.
 fn run(p: &std::path::Path, kv_stream: bool, ring: usize) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+    run_with_stream(p, kv_stream, ring, None)
+}
+
+fn run_with_stream(p: &std::path::Path, kv_stream: bool, ring: usize, dense_resident: Option<usize>) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
     unsafe {
         std::env::set_var("STRATA_KV_K", "q8");
         std::env::set_var("STRATA_KV_V", "q8");
@@ -171,7 +175,11 @@ fn run(p: &std::path::Path, kv_stream: bool, ring: usize) -> anyhow::Result<(Vec
     assert!(ids.len() > PAGE_SIZE, "prompt {} tokens must exceed one page ({PAGE_SIZE})", ids.len());
     assert!(ids.len() + NSTEP + 2 <= CTX, "prompt {} tokens + {NSTEP} steps exceed ctx {CTX}", ids.len());
     let gpu: Box<dyn Backend> = common::paged_backend_new()?;
-    let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?;
+    let mut gm = match dense_resident {
+        Some(n) => GpuModel::load_with_stream_config(&m, gpu, CTX, CHUNK, 64 << 20, 0, n,
+            rusting_strata::gpu_model::WeightStreamConfig::sync(), None)?,
+        None => GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?,
+    };
     assert_eq!(gm.paged_kv(), kv_stream, "the paged pool should be {} with --kv-stream (gate or sizing)", kv_stream);
     let pre = gm.prefill(&ids)?;
     let mut toks = vec![ops::argmax(&pre) as u32];
@@ -400,4 +408,25 @@ fn stream_zero_disables_paging() {
     let gm = GpuModel::load(&m, dev, CTX, CHUNK, 64 << 20, 0).unwrap();
     assert!(!gm.paged_kv(), "STRATA_KV_STREAM=0 must keep the contiguous caches");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+
+/// Eviction/reload parity with dense weight streaming enabled (`--resident-layers`, `--weight-stream sync`): the
+/// paged pool evicts early pages (one resident slot, ring stream-ins) while streamed dense layers are uploaded per
+/// layer through the same backend copy path; the tokens and last prompt logits must match the contiguous run.
+#[test]
+fn gpu_model_paged_kv_matches_contiguous_with_dense_weight_streaming() {
+    let _gpu = common::gpu_lock();
+    if skip_without_paged_backend() { return; }
+    let dir = std::env::temp_dir().join(format!("strata_paged_stream_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = build_model(&dir, false, false);
+    let (toks_c, pre_c) = run_with_stream(&p, false, 8, Some(8)).unwrap();
+    let (toks_p, pre_p) = run_with_stream(&p, true, 8, Some(8)).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let diff = pre_c.iter().zip(&pre_p).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("weight-streaming paged-vs-contiguous max |dlogit| {diff:.6}; tokens {toks_c:?} vs {toks_p:?}");
+    assert!(diff < 1e-4, "paged logits differ with dense weight streaming: {diff}");
+    assert_eq!(toks_c, toks_p, "greedy tokens differ with dense weight streaming");
 }
