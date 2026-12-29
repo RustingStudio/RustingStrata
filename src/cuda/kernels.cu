@@ -4695,6 +4695,22 @@ extern "C" __global__ void nemo_flag(unsigned* flag, unsigned seq) {
     __threadfence_system();
 }
 
+// The greedy guess of a row of n logits and its probability: out[0] = the index of the largest (the first one on ties),
+// out[1] = 1 / sum exp(x - max) as float bits. One block of 1024 threads, so the sum has one order.
+extern "C" __global__ void __launch_bounds__(1024) nemo_draft_pick(const float* x, int n, unsigned* out) {
+    __shared__ float top;
+    float b = __int_as_float(0xff800000); int bi = n;
+    for (int i = threadIdx.x; i < n; i += 1024) if (x[i] > b || bi == n) { b = x[i]; bi = i; }
+    amax_reduce(b, bi, n);
+    if (threadIdx.x == 0) top = b;
+    __syncthreads();
+    const float m = top;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += 1024) s += expf(x[i] - m);
+    s = block_sum(s);
+    if (threadIdx.x == 0) { out[0] = (unsigned)bi; out[1] = __float_as_uint(1.0f / s); }
+}
+
 // attn_sel for a 64 KB shared memory: only the tile of 32 K rows is staged (hd + 1 floats a row, per * 32 + 32 floats of
 // softmax weights); a query head reads its q (one wave per head, so the address is uniform) and the tile's V rows from
 // memory. 4 * (32 * (hd + 1) + per * 32 + 32) bytes: 37 KB at 32 heads of 256. A query without keys writes zeros.

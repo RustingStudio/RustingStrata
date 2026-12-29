@@ -557,6 +557,7 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_DEVROUTE` | unset | `1` chooses a decode token's experts on the card (HIP, gfx12), see [below](#experts-chosen-on-the-card) |
 | `STRATA_NEMO_DOWN_ROWS` | unset | `1` keeps the experts' second matrices by row with `STRATA_NEMO_DEVROUTE=1` |
 | `STRATA_NEMO_NODENSE_DEV` | unset | `1` runs the dense FFN layers of a decode token from a readback, with `STRATA_NEMO_DEVROUTE` where the host chooses the experts |
+| `STRATA_NEMO_MTP_HOST` | unset | `1` runs the MTP head on the host with `STRATA_NEMO_DEVROUTE=1` |
 | `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |

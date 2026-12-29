@@ -523,6 +523,27 @@ fn nemo_relu_sqr_matches_host_with_partial_block() {
     }
 }
 
+/// `nemo_draft_pick`: the first of the largest logits and its softmax probability, on widths around the block's 1024.
+#[test]
+fn nemo_draft_pick_matches_host() {
+    for (bk, gpu) in common::backends_except(&["cuda", "vulkan"]) { // the others pick on the host
+        let g: &dyn Backend = &*gpu;
+        let mut s = 91;
+        for (n, scale) in [(131072usize, 12.0f32), (131072, 0.5), (1000, 5.0), (1025, 5.0), (96, 3.0)] {
+            let mut x = rand(n, &mut s, scale);
+            // The largest twice: the first counts.
+            let (i, j) = (n / 3, n / 2);
+            (x[i], x[j]) = (scale + 3.0, scale + 3.0);
+            let (xb, ob) = (common::up(g, &x), common::up(g, &[7u32; 4]));
+            g.nemo_draft_pick(xb.addr(), n, ob.addr()).unwrap();
+            let got: Vec<u32> = common::down(g, &ob);
+            let p = 1.0 / x.iter().map(|&v| (v - x[i]).exp() as f64).sum::<f64>();
+            eprintln!("{bk}: {n} logits: {} at {:.6}, host {i} at {p:.6}", got[0], f32::from_bits(got[1]));
+            assert!(got[0] == i as u32 && (f32::from_bits(got[1]) as f64 - p).abs() <= 1e-5 * p && got[2..] == [7, 7]);
+        }
+    }
+}
+
 /// Check a chunk straddling the cutoff, a non-aligned prefix and single-token
 /// decode, and a chunk of 20 queries, which Vulkan scores on cooperative matrices where it has them. Integer-valued
 /// projections give exact rankings including ties.

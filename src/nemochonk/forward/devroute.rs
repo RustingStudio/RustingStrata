@@ -12,12 +12,15 @@ static LAYERS: AtomicU64 = AtomicU64::new(0);
 static CPU: AtomicU64 = AtomicU64::new(0);
 static ALL: AtomicU64 = AtomicU64::new(0);
 static STALLS: AtomicU64 = AtomicU64::new(0);
+static DRAFTS: AtomicU64 = AtomicU64::new(0);
 /// The MoE layers that ran on the device route so far in this process.
 pub fn devroute_layers() -> u64 { LAYERS.load(Relaxed) }
 /// The picks of the device route's steps so far in this process: (run by the CPU worker, all).
 pub fn devroute_picks() -> (u64, u64) { (CPU.load(Relaxed), ALL.load(Relaxed)) }
 /// The expert matrices copied for the route's admission so far in this process: (beside a step, between two steps).
 pub fn devroute_copies() -> (u64, u64) { (super::super::route::COPIES[0].load(Relaxed), super::super::route::COPIES[1].load(Relaxed)) }
+/// The MTP head's guesses that came from the device route so far in this process.
+pub fn devroute_drafts() -> u64 { DRAFTS.load(Relaxed) }
 /// The steps of the device route that ran again on the split path so far in this process.
 pub fn devroute_stalls() -> u64 { STALLS.load(Relaxed) }
 
@@ -86,10 +89,15 @@ impl NemoModel<'_> {
         });
         if !all { return false; }
         if self.route.run.is_none() {
-            let moe: Vec<(usize, Mat, Mat)> = self.layers.iter().enumerate().filter_map(|(il, l)| match &l.ffn {
-                Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((il, *up_exps, *down_exps)),
-                _ => None,
-            }).collect();
+            fn experts<'a>(il: usize, l: &Layer<'a>) -> Option<(usize, Mat<'a>, Mat<'a>)> {
+                match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((il, *up_exps, *down_exps)), _ => None }
+            }
+            let mut moe: Vec<(usize, Mat, Mat)> = self.layers.iter().enumerate().filter_map(|(il, l)| experts(il, l)).collect();
+            // The MTP head is the layer after the last (`draft_route`); one with experts of other shapes stays off the route.
+            if let Some(x) = self.mtp.as_ref().and_then(|h| experts(cfg.n_layer, &h.layer)) {
+                moe.push(x);
+                if !DevRoute::can(cfg, &moe) { moe.pop(); }
+            }
             let keep: Option<Vec<_>> = self.gdev.iter().map(|g| match g { Some(g) => d.nemo_gdp_room(g).map(Some), None => Some(None) }).collect();
             // The worker reads the experts by address: `route_drop` ends it before the model's file and homes go.
             match keep.and_then(|k| Some((DevRoute::new(cfg, &moe, &d)?, k))) {
@@ -196,6 +204,100 @@ impl NemoModel<'_> {
                 HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed), rt.busy_ns() as f64 / 1e6);
         }
         Ok(Some(logits))
+    }
+
+    /// The head's guess at the token after `next` with its probability, its pending rows (`Head::hs`) in one step on the device
+    /// route: the join and projection, the attention over the head's cache rows on the card and, for the last row, whose
+    /// guess it is, the experts and the output. The rows before it only leave their cache rows. After papillon's
+    /// `draft_card`. None when the head stays on the host path (`head_run`), which finds its state as it was.
+    /// `STRATA_NEMO_MTP_HOST=1` keeps it there.
+    pub(super) fn draft_route(&mut self, next: u32) -> Option<(u32, f32)> {
+        let t0 = std::time::Instant::now();
+        let (rows, done) = self.mtp.as_ref().map(|h| (h.hs.len(), h.done))?;
+        if rows == 0 || rows > super::super::dev::ROWS || std::env::var_os("STRATA_NEMO_MTP_HOST").is_some() || std::env::var_os("STRATA_NEMO_DEVROUTE").is_none() { return None; }
+        self.open_gdev();
+        self.ndev.as_ref()?.head.as_ref()?;
+        self.lend_end();
+        // The head's attention runs over the prompt path's caches at any length.
+        if !self.route_ready(rows, true) { return None; }
+        let il = self.cfg.n_layer;
+        let m = self.route.run.as_ref()?.layer_of(il)?;
+        self.ensure_rows(self.layer_rows(il, done + rows).to_vec(), done + rows, rows).ok()?;
+        let cfg = self.cfg.clone();
+        let mut rt = self.route.run.take()?;
+        let nd = self.ndev.take();
+        let mut t = [0f64; 2];
+        let got = (|| -> Option<Option<Vec<f32>>> {
+            let nd = nd.as_ref()?;
+            let mt = self.mtp.as_ref()?;
+            let (Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. }, Some((_, _, Ffn::Moe { gate_inp, lat_down, lat_up, up_sh, down_sh, .. }))) = (&mt.layer.mixer, &mt.layer.ffn) else { return None };
+            let mut d = dev::get()?.lock().unwrap();
+            let card = |ms: &[&Mat]| ms.iter().all(|m| d.part_of(m) == Some(0) && m.gpu != Some(STAGED));
+            if !card(&[&mt.eh_proj, q, k, v, o, idx_k, idx_q, idx_w, gate_inp, lat_down, lat_up, &self.out_w]) || !nd.ffn_fits(&d, up_sh, down_sh, 1) { return None; }
+            // The token of row q is the one at position q + 1.
+            let embs: Vec<Vec<f32>> = (0..rows).map(|i| {
+                let mut e = vec![0f32; cfg.n_embd];
+                self.tok_embd.row_into(self.toks.get(done + i + 1).copied().unwrap_or(next) as usize, &mut e);
+                e
+            }).collect();
+            t[0] = t0.elapsed().as_secs_f64() * 1e3;
+            rt.sync_tables(&d)?;
+            let seq = rt.begin_step(&d);
+            rt.set_rows(m, 1);
+            nd.draft_in(&d, &mt.eh_proj, &embs, &mt.hs, cfg.eps)?;
+            nd.draft_route_read(&d, il, rows - 1, cfg.eps)?;
+            let (xr, xs) = nd.route_at();
+            rt.route_gemvs_rows(&d, gate_inp, lat_down, xr, xs, 1)?;
+            rt.lookup_rows(&d, m, 1, nd.layers[il].ffn.as_ref()?.bias.as_ref()?.addr(), cfg.weights_scale, seq)?;
+            nd.mix_attn_card(&mut d, il, [q, k, v, o, idx_k, idx_q, idx_w], (self.card_key(il, 1), self.card_key(il, 0)), (&mt.kv.k, &mt.kv.v, &mt.kv.idx),
+                cfg.norm_eps, self.attn_dims(), done, rows, cfg.eps)?;
+            nd.draft_only(&d, rows - 1)?;
+            nd.ffn_read(&d, il, 1, cfg.eps)?;
+            nd.moe_shared(&d, up_sh, down_sh, 1)?;
+            rt.experts_rows(&d, m, 1, RELU_CLAMP)?;
+            rt.issue_pending(&d, m);
+            rt.combine_rows(&d, nd.sums.addr(), m, 1, seq)?;
+            nd.ffn_moe_tail_card_pre(&d, il, lat_up, 1, cfg.eps)?;
+            let picked = nd.draft_out(&d, &self.out_w, cfg.eps)?;
+            t[1] = t0.elapsed().as_secs_f64() * 1e3;
+            Some(rt.finish_draft(&d, seq, picked.then_some(&nd.head.as_ref()?.pick), &nd.logits, self.out_w.rows).expect("nemochonk: draft on the card"))
+        })();
+        (self.ndev, self.route.run) = (nd, Some(rt));
+        let y = match got {
+            Some(Some(y)) => y,
+            Some(None) => { self.draft_stalled(done); return None; }
+            None => {
+                // The rows a refused step wrote do not count.
+                crate::deepseek::mat::rows_cut(&self.layer_rows(il, 0).map(|r| r.0), done);
+                self.route.run.as_mut()?.end_step();
+                return None;
+            }
+        };
+        let mt = self.mtp.as_mut()?;
+        mt.done += rows;
+        mt.hs.clear();
+        LAYERS.fetch_add(1, Relaxed);
+        DRAFTS.fetch_add(1, Relaxed);
+        let rt = self.route.run.as_mut()?;
+        // Its experts stay out of the admission (`DevRoute::mtp_m`).
+        let (cpu, all) = rt.count_picks();
+        CPU.fetch_add(cpu, Relaxed);
+        ALL.fetch_add(all, Relaxed);
+        rt.end_step();
+        if std::env::var_os("STRATA_DS_PROF").is_some() {
+            eprintln!("PROF draft of {rows} at {done}: {:.2} ms [device route] (ready {:.2}, queued {:.2}), experts in VRAM {} of {all}, CPU worker {:.1} ms so far", t0.elapsed().as_secs_f64() * 1e3, t[0], t[1], all - cpu.min(all), rt.busy_ns() as f64 / 1e6);
+        }
+        Some(if y.len() == 2 { (y[0].to_bits(), y[1]) } else { super::mtp::sure(&y) })
+    }
+
+    /// A draft whose combine gave up on the CPU worker: its rows do not count and the route ends with its worker, as in
+    /// `route_undo`. The trunk was not touched.
+    fn draft_stalled(&mut self, done: usize) {
+        STALLS.fetch_add(1, Relaxed);
+        self.route.stalls += 1;
+        crate::say!("warning: nemochonk: the CPU expert worker did not answer the card in time, the draft runs again with the experts chosen by the host");
+        crate::deepseek::mat::rows_cut(&self.layer_rows(self.cfg.n_layer, 0).map(|r| r.0), done);
+        self.route_drop();
     }
 
     /// Layer `il` of a route step, queued: the router on the streams before the mixer, whose misses the worker computes

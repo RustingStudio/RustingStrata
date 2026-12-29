@@ -141,8 +141,11 @@ pub(super) struct DevRoute {
     mbox: Buf,
     mbox_host: usize,
     layout: Layout,
-    /// Mail slot of each route layer (one slot a layer, in model order).
+    /// Mail slot of each route layer (one slot a layer, the draft block first, then the trunk layers in model order).
     slot_of: Vec<usize>,
+    /// Route layer of the draft block, kept out of the admission: its experts run on the CPU, so the trunk keeps its
+    /// slots (Basalt's tier would give the draft layer a share of its own).
+    mtp_m: Option<usize>,
     /// Rows run per route layer in the current step (0: the layer did not run).
     active: Vec<usize>,
     /// Per-token scratch on the card: router logits, ids, weight bits, slots, weights, latent, quantized latent and
@@ -230,8 +233,13 @@ impl DevRoute {
                 expert_of.insert(up.ptr, (m, e)); expert_of.insert(dn.ptr, (m, e));
             }
         }
-        // Mail slots in model order: the worker answers them in increasing order, which is the order the card raises them.
-        let slot_of: Vec<usize> = (0..nl_count).collect();
+        // Mail slots: the draft block (last route layer, at `cfg.n_layer`) first, then the trunk layers in model
+        // order; the worker answers slots in increasing order, which is the order the card raises them.
+        let mtp_m = layers.iter().position(|(il, ..)| *il == cfg.n_layer);
+        let mut order: Vec<usize> = mtp_m.into_iter().collect();
+        order.extend((0..nl_count).filter(|&m| Some(m) != mtp_m));
+        let mut slot_of = vec![0usize; nl_count];
+        for (o, &m) in order.iter().enumerate() { slot_of[m] = o; }
         let layout = Layout::new(k, nl, nl_count);
         let alloc = |n: usize| be.alloc(n.max(4)).ok();
         let tab_res = (8 * 2 * ne).next_multiple_of(16);
@@ -264,7 +272,7 @@ impl DevRoute {
         let (tx, rx) = mpsc::channel::<u32>();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let busy_ns = std::sync::Arc::new(AtomicU64::new(0));
-        let ex = exps.clone();
+        let ex: Vec<Vec<(HMat, HMat)>> = order.iter().map(|&m| exps[m].clone()).collect();
         let (lay, host_ptr) = (layout, mbox_host as usize);
         let (st, bn) = (stop.clone(), busy_ns.clone());
         // The worker runs in a pool of its own, one thread a physical core (the memory-bound expert work gains
@@ -287,7 +295,7 @@ impl DevRoute {
                 fence(Ordering::SeqCst);
             }
         })).ok()?;
-        let mut r = DevRoute { moe, k, ne, nl, ur, tabs, tab_layer, tab_res, mbox, mbox_host: host_ptr, layout, slot_of, active: vec![0; nl_count], 
+        let mut r = DevRoute { moe, k, ne, nl, ur, tabs, tab_layer, tab_res, mbox, mbox_host: host_ptr, layout, slot_of, mtp_m, active: vec![0; nl_count], 
             logits, ids, wts, slots, wh, lat, qx, qxs, up, upq, upqs, ye, by_col: layers[0].2.ty == GgmlType::MXFP4Cols, xrow, miss, miss_host, miss_host_ptr, reply, delayed,
             exps, up_groups, down_groups, expert_of, tx: Some(tx), stop, thread: Some(thread), seq: 0, synced_gen: u64::MAX, pending: std::sync::Mutex::new(None), busy_ns, victims: TierVictims::default() };
         // The first tables: every resident expert of every MoE layer at the model's current state.
@@ -441,6 +449,30 @@ impl DevRoute {
         Ok(Finish::Stalled)
     }
 
+    /// `finish` for a step that drafted: the head's guess and its probability from `pick` (`nemo_draft_pick`), or, without it, its
+    /// logits at `logits`. None when the worker did not answer in time.
+    pub(super) fn finish_draft(&self, d: &Dev, seq: u32, pick: Option<&Buf>, logits: &Buf, vocab: usize) -> anyhow::Result<Option<Vec<f32>>> {
+        let be = &*d.parts.first().context("no device")?.be;
+        crate::deepseek::mat::TRIPS.fetch_add(1, Ordering::Relaxed);
+        // The guess is two words; `nemo_copy` takes any count, the buffer holds four.
+        let (from, n) = pick.map_or((logits, vocab), |p| (p, 2));
+        if let Some(r) = &self.reply {
+            anyhow::ensure!(n <= MAX_ROWS * r.vocab, "nemochonk: a reply of {n} words");
+            be.nemo_copy(self.miss.addr(), r.at(Reply::MISS), self.miss.len() / 4, None)?;
+            be.nemo_copy(from.addr(), r.at(r.logits), n, Some((r.at(0), seq)))?;
+            self.wait_flag(r, seq);
+            be.settle()?;
+            anyhow::ensure!(unsafe { (r.host as *const u32).read_volatile() } == seq, "nemochonk: the card finished a draft without its results");
+            if be.stalled() { return Ok(None); }
+            fence(Ordering::Acquire);
+            // SAFETY: as in `finish`.
+            return Ok(Some(unsafe { r.floats(r.logits, n) }));
+        }
+        be.dtod(&self.miss, 0, self.miss_host.as_ref().context("no miss counters")?, 0, self.miss.len())?;
+        let y = be.get::<f32>(from, 0, n)?;
+        Ok((!be.stalled()).then_some(y))
+    }
+
     /// Spin until the step's flag is up. After `GIVE_UP` the abort word stops the combines that still wait for a worker, a
     /// second later the wait ends and leaves the verdict to `Backend::settle`.
     fn wait_flag(&self, r: &Reply, seq: u32) {
@@ -553,7 +585,7 @@ impl DevRoute {
             let (lay, k) = (self.layout, self.k);
             let mut ptrs = Vec::with_capacity(l * k * 2);
             for m in 0..l {
-                if self.active[m] == 0 { continue; }
+                if Some(m) == self.mtp_m || self.active[m] == 0 { continue; }
                 let sl = self.slot_index(m);
                 let ids = unsafe { rd_words(self.mbox_host + 4 * (sl * lay.stride + IDS), k * self.active[m]) };
                 for &id in &ids {
@@ -567,7 +599,7 @@ impl DevRoute {
         if busy {
             for m in (0..l).filter(|&m| self.active[m] > 0) {
                 picks += (self.k * self.active[m]) as u64;
-                misses += counts[m * ne..(m + 1) * ne].iter().map(|&c| c as u64).sum::<u64>();
+                if Some(m) != self.mtp_m { misses += counts[m * ne..(m + 1) * ne].iter().map(|&c| c as u64).sum::<u64>(); }
             }
             return (misses, picks, 0);
         }
@@ -582,6 +614,7 @@ impl DevRoute {
         let free_room = d.budget_left() > 0;
         for m in 0..l {
             picks += self.k as u64 * self.active[m] as u64;
+            if Some(m) == self.mtp_m { continue; }
             let base = m * ne;
             let miss_list: Vec<usize> = (0..ne).filter(|&e| counts[base + e] > 0).collect();
             if miss_list.is_empty() { continue; }

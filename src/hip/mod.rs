@@ -1461,7 +1461,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 fn kernel_names(wmma: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     v.extend(["rms_norm_rope_pairs", "minicpm5_sigmoid_mul"].map(String::from));
-    v.extend(["copy_words", "nemo_flag"].map(String::from));
+    v.extend(["copy_words", "nemo_flag", "nemo_draft_pick"].map(String::from));
     // MXFP8 is not among CUDA's types.
     v.extend(["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm", "gemmf8", "gemmf8s"].map(|p| kname(p, GgmlType::MXFP8)));
     v.extend(["gemv_mxfp8_p", "gemvn_mxfp8_p", "moe_gemv_mxfp8_p", "quant_f8x"].map(String::from));
@@ -2334,6 +2334,11 @@ impl Backend for Gpu {
         if n > 0 { self.copy_words(src, dst, 4 * n)?; }
         // A kernel of its own: the stream starts it after every block of the copy.
         if let Some((at, seq)) = flag { launch!(self, "nemo_flag", cfg((1, 1), 1, 0), at, seq); }
+        Ok(())
+    }
+
+    fn nemo_draft_pick(&self, x: u64, n: usize, out: u64) -> anyhow::Result<()> {
+        launch!(self, "nemo_draft_pick", cfg((1, 1), 1024, 0), x, n as i32, out);
         Ok(())
     }
 

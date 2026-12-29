@@ -34,6 +34,10 @@ pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf,
 
 pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Option<DevFfn>, pub kv: Option<DevKv> }
 
+/// What the MTP head needs beside its layer (the one after the trunk's last in `NemoDev::layers`): the norms of the
+/// token's embedding, of the trunk row and of its output, the stream weights 1, 0, 0 and the guess (`Backend::nemo_draft_pick`).
+pub(super) struct DevHead { pub enorm: Buf, pub hnorm: Buf, pub norm: Buf, pub first: Buf, pub pick: Buf }
+
 pub(super) struct NemoDev {
     pub n: usize,
     /// The buffers below hold a row (or three streams, `xs`) for each of up to `ROWS` tokens.
@@ -60,7 +64,10 @@ pub(super) struct NemoDev {
     pub head_read: Buf,
     pub out_norm: Buf,
     pub ahead: Option<Ahead>,
+    /// The trunk's layers, then the MTP head's when there is one. The head has no stream mixing: its row is the first stream,
+    /// and its stream weights read and write only that one (`DevHc::one`).
     pub layers: Vec<DevLayer>,
+    pub head: Option<DevHead>,
 }
 
 /// Host memory the card copies a MoE layer's router logits, latent and shared expert row to, one after another, each
@@ -112,6 +119,8 @@ pub(super) fn hc_buf(d: &Dev, read: &[f32], write: &[f32], mix: &[f32]) -> Optio
 }
 
 impl DevHc {
+    /// Weights of a layer without streams: it reads the first one and adds to it.
+    pub fn one(d: &Dev) -> Option<DevHc> { hc_buf(d, &[1.0, 0.0, 0.0], &[1.0, 0.0, 0.0], &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]) }
     fn read(&self) -> u64 { self.0.addr() }
     fn write(&self) -> u64 { self.0.addr() + 12 }
     fn mix(&self) -> u64 { self.0.addr() + 24 }
@@ -350,6 +359,45 @@ impl NemoDev {
         self.ffn_write(d, il, nt)
     }
 
+    /// The MTP head's rows (`head_run`) into the first streams, queued: for each the embedding of the token after a trunk row
+    /// and that row, normed, joined and projected by `eh`.
+    pub fn draft_in(&self, d: &Dev, eh: &Mat, embs: &[Vec<f32>], hs: &[Vec<f32>], eps: f32) -> Option<()> {
+        if !resident(d, &[eh]) || embs.len() != hs.len() || hs.len() > ROWS { return None; }
+        let (h, b, n) = (self.head.as_ref()?, be(d), self.n);
+        let nt = hs.len();
+        b.put(&[embs.concat(), hs.concat()].concat(), &self.xs, 0).ok()?;
+        b.rms_norm(Self::a(&self.xs), n, Self::a(&h.enorm), Self::a(&self.fin), 2 * n, n, nt, eps).ok()?;
+        b.rms_norm(Self::row(&self.xs, nt, n), n, Self::a(&h.hnorm), Self::row(&self.fin, 1, n), 2 * n, n, nt, eps).ok()?;
+        let (owned, ts) = d.tensors(&d.parts[0], &[&[*eh][..]])?;
+        for t in 0..nt { b.gemv(&ts[0], Self::row(&self.fin, 2 * t, n), Self::row(&self.xs, 3 * t, n)).ok()?; }
+        drop(owned);
+        Some(())
+    }
+
+    /// The router input of the head's row `t`, where `route_at` has the first token's, queued.
+    pub fn draft_route_read(&self, d: &Dev, il: usize, t: usize, eps: f32) -> Option<()> {
+        let (w, norm) = self.layers[il].ffn.as_ref()?.route.as_ref()?;
+        be(d).nemo_read(Self::row(&self.xs, t, 3 * self.n), Self::a(w), Self::a(norm), Self::row(&self.fin, 1, self.n), self.n, eps).ok()
+    }
+
+    /// Row `t` of the head goes on alone as the first one, queued: nothing reads what the FFN makes of the others.
+    pub fn draft_only(&self, d: &Dev, t: usize) -> Option<()> {
+        if t == 0 { return Some(()); }
+        be(d).dtod(&self.xs, 4 * 3 * t * self.n, &self.xs, 0, 4 * self.n).ok()
+    }
+
+    /// The head's logits of its first row, queued: its output norm, the trunk's output projection, and the guess into `pick`.
+    /// False where the backend has no kernel for the guess: the logits stay in `logits`.
+    pub fn draft_out(&self, d: &Dev, out_w: &Mat, eps: f32) -> Option<bool> {
+        if !resident(d, &[out_w]) { return None; }
+        let (h, b) = (self.head.as_ref()?, be(d));
+        b.nemo_read(Self::a(&self.xs), Self::a(&h.first), Self::a(&h.norm), Self::a(&self.cur), self.n, eps).ok()?;
+        let (owned, ts) = d.tensors(&d.parts[0], &[&[*out_w][..]])?;
+        b.gemv(&ts[0], Self::a(&self.cur), Self::a(&self.logits)).ok()?;
+        drop(owned);
+        Some(b.nemo_draft_pick(Self::a(&self.logits), out_w.rows, Self::a(&h.pick)).is_ok())
+    }
+
     /// The three streams of the first token (check runs).
     pub fn streams(&self, d: &Dev) -> Option<Vec<f32>> { be(d).get::<f32>(&self.xs, 0, 3 * self.n).ok() }
 
@@ -546,7 +594,7 @@ mod tests {
             let kv = DevKv { kc: z(1), vc: z(1), ic: z(1), nw: upload(d, &nw).unwrap(), nb: upload(d, &nb).unwrap(), qw: upload(d, &qw).unwrap(), qb: upload(d, &qb).unwrap() };
             let l = DevLayer { attn_norm: upload(d, &norm).unwrap(), attn_hc: hc_buf(d, &read, &write, &mix).unwrap(), ffn: None, kv: Some(kv) };
             NemoDev { n, xs: z(3 * n), cur: z(n), fin: z(2 * n), upd: z(n), hid: z(1), shared: z(1), sums: z(1), normed: z(1), q: z(nh * hd), k: z(hd), v: z(hd), ik: z(id), iq: z(ih * id), iw: z(ih), att: z(nh * hd),
-                logits: z(1), head_read: z(3), out_norm: z(n), ahead: None, layers: vec![l] }
+                logits: z(1), head_read: z(3), out_norm: z(n), ahead: None, layers: vec![l], head: None }
         };
         for (case, start) in (if times { [8192usize, 65536] } else { [2047, 4200] }).into_iter().enumerate() {
             let keys = (10 + 2 * case, 11 + 2 * case);

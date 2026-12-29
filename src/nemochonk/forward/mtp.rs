@@ -14,15 +14,16 @@ use super::*;
 pub(super) struct Head<'a> {
     /// Attention and MoE FFN of the head, with no stream weights (`Hc` empty).
     pub layer: Layer<'a>,
-    eh_proj: Mat<'a>,
+    pub(super) eh_proj: Mat<'a>,
     enorm: Vec<f32>,
     hnorm: Vec<f32>,
     shared_norm: Vec<f32>,
-    kv: Kv,
-    /// Rows in `kv`: the head has run positions `0..done`.
-    done: usize,
+    /// The cache rows on the host: the first ones of the `done`. Drafts on the card leave theirs there only (`head_to_host`).
+    pub(super) kv: Kv,
+    /// Rows of the cache: the head has run positions `0..done`.
+    pub(super) done: usize,
     /// Trunk rows of positions `done..` (the last fed token's is the last).
-    hs: Vec<Vec<f32>>,
+    pub(super) hs: Vec<Vec<f32>>,
     snap: Option<Snap>,
     /// The head before the last `draft`, until the trunk is fed (`head_undo`).
     undo: Option<HeadAt>,
@@ -44,11 +45,29 @@ struct Snap { p: usize, rec: Option<Vec<Rec>> }
 pub(super) struct HeadAt { done: usize, hs: Vec<Vec<f32>> }
 
 impl Head<'_> {
+    /// The head's layer and norms on the card, for `NemoDev`: a layer that reads and writes the first stream only.
+    pub fn dev(&self, d: &crate::deepseek::mat::dev::Dev) -> Option<(super::super::dev::DevLayer, super::super::dev::DevHead)> {
+        use super::super::dev::{self as nd, DevFfn, DevHc, DevHead, DevKv, DevLayer};
+        let up = |v: &[f32]| nd::upload(d, v);
+        let Mixer::Attn { k_norm, q_norm, .. } = &self.layer.mixer else { return None };
+        let Some((norm, _, Ffn::Moe { pre_norm, bias, routed_norm, .. })) = &self.layer.ffn else { return None };
+        // Its cache rows are those of the prompt path at any length (`mix_attn_card`), none of `CTX` here.
+        let kv = DevKv { kc: nd::zeros(d, 1)?, vc: nd::zeros(d, 1)?, ic: nd::zeros(d, 1)?, nw: up(&k_norm.0)?, nb: up(&k_norm.1)?, qw: up(&q_norm.0)?, qb: up(&q_norm.1)? };
+        let ffn = DevFfn { norm: up(norm)?, hc: DevHc::one(d)?, route: Some((up(&[1.0, 0.0, 0.0])?, up(pre_norm)?)), rnorm: Some(up(routed_norm)?), bias: Some(up(bias)?) };
+        Some((DevLayer { attn_norm: up(&self.layer.attn_norm)?, attn_hc: DevHc::one(d)?, ffn: Some(ffn), kv: Some(kv) },
+              DevHead { enorm: up(&self.enorm)?, hnorm: up(&self.hnorm)?, norm: up(&self.shared_norm)?, first: up(&[1.0, 0.0, 0.0])?, pick: nd::zeros(d, 4)? }))
+    }
     pub fn reset(&mut self) {
         self.kv = Kv::default();
         (self.done, self.snap, self.undo) = (0, None, None);
         self.hs.clear();
     }
+}
+
+/// The greedy guess of the head's logits and its probability by them.
+pub(super) fn sure(logits: &[f32]) -> (u32, f32) {
+    let best = crate::ops::argmax(logits);
+    (best as u32, 1.0 / logits.iter().map(|&x| (x - logits[best]).exp()).sum::<f32>())
 }
 
 fn empty_hc() -> Hc { Hc { read: vec![], write: vec![], mix: vec![] } }
@@ -123,6 +142,7 @@ impl<'a> NemoModel<'a> {
     /// Run the head over its pending rows with the tokens that follow them (`next` after the last). Logits of the last
     /// row when `want`.
     fn head_run(&mut self, next: u32, want: bool) -> Vec<f32> {
+        self.head_to_host();
         let il = self.cfg.n_layer;
         let (n, eps) = (self.cfg.n_embd, self.cfg.eps);
         let norm = |ys: &[Vec<f32>], w: &[f32]| -> Vec<Vec<f32>> {
@@ -160,6 +180,18 @@ impl<'a> NemoModel<'a> {
         let mut logits = vec![0f32; self.out_w.rows];
         self.out_w.matvec(&cur, &mut logits);
         logits
+    }
+
+    /// The head's cache rows that drafts on the card left there only come to the host.
+    pub(super) fn head_to_host(&mut self) {
+        let (hd, id, il) = (self.cfg.head_dim, self.cfg.idx_dim, self.cfg.n_layer);
+        let (ikey, kvkey) = (self.card_key(il, 1), self.card_key(il, 0));
+        let Some(mt) = self.mtp.as_mut().filter(|h| h.kv.k.len() < h.done * hd) else { return };
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let (k, v, idx) = d.kv_rows_back(ikey, kvkey, mt.kv.k.len() / hd, mt.done, hd, id).expect("nemochonk: read back the head's K/V rows");
+        mt.kv.k.extend(k);
+        mt.kv.v.extend(v);
+        mt.kv.idx.extend(idx);
     }
 
     /// Hand the head the trunk rows of the last forward.
@@ -208,11 +240,11 @@ impl<'a> NemoModel<'a> {
     pub fn draft(&mut self, next: u32) -> Option<u32> {
         let at = self.head_state()?;
         self.mtp.as_mut()?.undo = Some(at);
-        let logits = self.head_run(next, true);
-        let best = crate::ops::argmax(&logits);
-        // The probability of the guess, by the head's own logits.
-        let p = 1.0 / logits.iter().map(|&x| (x - logits[best]).exp()).sum::<f32>();
-        (p >= self.mtp.as_ref()?.min_p).then_some(best as u32)
+        let (best, p) = match self.draft_route(next) {
+            Some(x) => x,
+            None => sure(&self.head_run(next, true)),
+        };
+        (p >= self.mtp.as_ref()?.min_p).then_some(best)
     }
 
     /// Feed the trunk `first` and the draft `d` together, remembering the state after `first`. Returns the logits after

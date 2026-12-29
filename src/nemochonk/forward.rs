@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 mod devroute;
 mod mtp;
-pub use devroute::{devroute_copies, devroute_layers, devroute_long, devroute_picks, devroute_stalls, picks_at, trace_picks};
+pub use devroute::{devroute_copies, devroute_drafts, devroute_layers, devroute_long, devroute_picks, devroute_stalls, picks_at, trace_picks};
 
 /// Weights of one residual-stream read and write.
 struct Hc {
@@ -1024,8 +1024,13 @@ impl<'a> NemoModel<'a> {
     /// error when the card cannot hold the context: the model is as it was. On a device without memory in portions a
     /// decode step's buffers are renewed here, their rows coming up from the host again; a prompt's are where it uses them.
     fn ensure_positions(&mut self, n: usize, nt: usize) -> Result<()> {
-        use crate::deepseek::mat::dev::{self, Dev};
         let rows = if n > 0 { self.trunk_rows(n) } else { vec![] };
+        self.ensure_rows(rows, n, nt)
+    }
+
+    /// `ensure_positions` for the caches `rows` names, of `n` rows each.
+    fn ensure_rows(&mut self, rows: Vec<crate::deepseek::mat::dev::RowsAt>, n: usize, nt: usize) -> Result<()> {
+        use crate::deepseek::mat::dev::{self, Dev};
         let Some(dv) = dev::get().filter(|_| !rows.is_empty()) else { return Ok(()) };
         let cfg = &self.cfg;
         let (ctx, scr) = (cfg.n_ctx, if nt > 0 { Dev::attn_scratch(nt, cfg.n_ctx.max(n), cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_top_k) } else { 0 });
@@ -1050,6 +1055,7 @@ impl<'a> NemoModel<'a> {
             if !d.rows_short(&rows) { return Ok(()); }
         }
         self.kv_to_host();
+        self.head_to_host();
         dv.lock().unwrap().rows_renew(&rows).with_context(|| format!("the card has no room for a context of {n} tokens; use a smaller --ctx"))
     }
 
@@ -1228,16 +1234,17 @@ impl<'a> NemoModel<'a> {
             };
             layers.push(DevLayer { attn_norm: nd::upload(d, &l.attn_norm)?, attn_hc: nd::hc_buf(d, &l.hc_attn.read, &l.hc_attn.write, &l.hc_attn.mix)?, ffn, kv });
         }
+        let head = match &self.mtp { Some(h) => { let (l, x) = h.dev(d)?; layers.push(l); Some(x) } None => None };
         let nt = if self.mtp.is_some() { nd::ROWS } else { 1 };
         // The widest up matrix that runs in `hid`.
-        let hid = self.layers.iter().map(|l| match &l.ffn { Some((_, _, Ffn::Dense { up, .. } | Ffn::Moe { up_sh: up, .. })) => up.rows, None => 1 }).max().unwrap_or(1);
+        let hid = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).map(|l| match &l.ffn { Some((_, _, Ffn::Dense { up, .. } | Ffn::Moe { up_sh: up, .. })) => up.rows, None => 1 }).max().unwrap_or(1);
         Some(nd::NemoDev {
             n, xs: nd::zeros(d, 3 * n * nt)?, cur: nd::zeros(d, n * nt)?, fin: nd::zeros(d, 2 * n * nt)?, upd: nd::zeros(d, n * nt)?,
             hid: nd::zeros(d, hid * nt)?, shared: nd::zeros(d, n * nt)?, sums: nd::zeros(d, cfg.latent * nt)?, normed: nd::zeros(d, cfg.latent * nt)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, k: nd::zeros(d, cfg.head_dim * nt)?, v: nd::zeros(d, cfg.head_dim * nt)?, ik: nd::zeros(d, cfg.idx_dim * nt)?,
             iq: nd::zeros(d, cfg.idx_heads * cfg.idx_dim * nt)?, iw: nd::zeros(d, cfg.idx_heads * nt)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, logits: nd::zeros(d, cfg.n_vocab * nt)?,
-            head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, ahead: nd::Ahead::new(d, nt * (cfg.n_expert + cfg.latent + n)), layers,
+            head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, ahead: nd::Ahead::new(d, nt * (cfg.n_expert + cfg.latent + n)), layers, head,
         })
     }
 

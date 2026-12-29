@@ -3,7 +3,7 @@
 //! (default vulkan); skipped where the backend lacks the kernels (`Backend::nemo_dev_route_ok`).
 //! Every case runs in a child process: the expert budget and most switches are fixed when the GPU path opens.
 use rusting_strata::gguf::Gguf;
-use rusting_strata::nemochonk::forward::{NemoModel, devroute_copies, devroute_layers, devroute_long, devroute_picks, devroute_stalls, picks_at, trace_picks};
+use rusting_strata::nemochonk::forward::{NemoModel, devroute_copies, devroute_drafts, devroute_layers, devroute_long, devroute_picks, devroute_stalls, picks_at, trace_picks};
 use rusting_strata::ops::argmax;
 use std::io::Write;
 
@@ -619,6 +619,59 @@ fn a_draft_pair_runs_on_the_route() {
                 let want: Vec<Step> = fed.iter().map(|&t| { let l = m.step(t).unwrap(); at(m, l) }).collect();
                 close(&format!("pairs, after {n} tokens"), got, &want);
             });
+        });
+        if std::env::var_os("NEMO_TEST_CHILD").is_some() { return; }
+    }
+}
+
+/// The MTP head's guesses from the card against its host path, on the same tokens: drafts taken, drafts rejected, tokens fed
+/// without a draft, then a stretch on the host after the card's rows and a draft whose CPU worker is gone. On random weights the
+/// logits lie close together, so one guess in eight may fall the other way in another rounding.
+#[test]
+fn drafts_on_the_card_follow_the_host() {
+    for (tight, pin) in [(false, "1"), (true, "1"), (true, "0")] {
+        child("drafts_on_the_card_follow_the_host", &[("STRATA_MLOCK_EXPERTS", pin), ("NEMO_TEST_TIGHT", if tight { "1" } else { "0" })], std::env::var("NEMO_TEST_TIGHT").as_deref() == Ok("1"), |g, _| {
+            // The child goes through this loop's first round, whichever case it was started for.
+            let tight = std::env::var("NEMO_TEST_TIGHT").as_deref() == Ok("1");
+            route(true);
+            let run = |n: usize, host: bool| {
+                set("STRATA_NEMO_MTP_HOST", host.then_some("1"));
+                // A model of its own: three lost workers end the route for good.
+                let mut m = NemoModel::new(g).unwrap();
+                m.attach_mtp(g).unwrap();
+                m.prefill(&toks(n, 5)).unwrap();
+                let (before, stalls, mut lost, mut out) = (devroute_drafts(), devroute_stalls(), 0, vec![]);
+                for i in 0..40u32 {
+                    let (a, b, c) = ((3 + 7 * i) % VOCAB as u32, (50 + 11 * i) % VOCAB as u32, (20 + 13 * i) % VOCAB as u32);
+                    // Three drafts in the middle on the host: it needs the rows the card's drafts left there.
+                    set("STRATA_NEMO_MTP_HOST", (host || (20..23).contains(&i)).then_some("1"));
+                    if !host && i == 30 { assert!(m.end_route_worker(false)); }
+                    out.push(m.draft(a).unwrap());
+                    // A guess whose experts all lie in VRAM does not ask for the worker.
+                    if i == 30 { lost = devroute_stalls() - stalls; }
+                    match i % 4 {
+                        3 => { m.step(a).unwrap(); }
+                        r => {
+                            m.verify(a, b).unwrap();
+                            if r == 1 { m.rollback(Some(c)).unwrap(); } else { m.accept(); }
+                        }
+                    }
+                }
+                assert_eq!(devroute_drafts() - before, if host { 0 } else { 37 - lost }, "drafts on the card");
+                assert!(lost <= (tight && !host) as u64);
+                (out, lost)
+            };
+            let mut lost = 0;
+            for n in lengths() {
+                // The pairs stay on one side of the 2048 keys where the trunk's attention changes caches.
+                let n = if n == 2045 { 1900 } else { n };
+                let ((card, gone), (host, _)) = (run(n, false), run(n, true));
+                lost += gone;
+                let off = card.iter().zip(&host).filter(|(a, b)| a != b).count();
+                eprintln!("after {n} tokens: {off} of {} guesses differ", card.len());
+                assert!(off <= card.len() / 8, "after {n} tokens: {card:?} and on the host {host:?}");
+            }
+            assert_eq!(lost > 0, tight, "drafts that waited for a worker that was gone");
         });
         if std::env::var_os("NEMO_TEST_CHILD").is_some() { return; }
     }

@@ -764,6 +764,9 @@ pub trait Backend: Send {
     /// readback it does not wait behind the copies of `stage_many`. `flag` = (address in a mailbox, value) is written once
     /// the words are visible to the host, so the host can poll for it.
     fn nemo_copy(&self, _src: u64, _dst: u64, _n: usize, _flag: Option<(u64, u32)>) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_copy not implemented", self.name()) }
+    /// The greedy guess of a row of `n` logits and how sure it is: `out` gets the index of the largest (the first one on
+    /// ties) as u32 and its probability, 1 / sum exp(x - max), as f32.
+    fn nemo_draft_pick(&self, _x: u64, _n: usize, _out: u64) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_draft_pick not implemented", self.name()) }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
