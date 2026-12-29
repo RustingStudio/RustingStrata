@@ -723,3 +723,35 @@ fn host_mapped_copy_is_there_once_its_signal_is_up() {
         }
     }
 }
+
+/// The MXFP8 GEMV of fast mode (`gemv_f8`) against f64, one and two rows, a tall and a flat matrix, blocks at every offset in a
+/// word, among them zeros, both signs and the largest scale steps of a file.
+#[test]
+fn mxfp8_gemv_of_fast_mode_matches_f64() {
+    use rusting_strata::quant::{GgmlType, dequant_row};
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    // SAFETY: only `gemv` of this type reads it, which no other test of this file calls.
+    unsafe { std::env::set_var("STRATA_NEMO_FAST", "1") };
+    let mut s = 11u64;
+    for (rows, cols) in [(2056usize, 384usize), (72, 1024), (3, 4096)] {
+        let mut b = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as u8 };
+        let w: Vec<u8> = (0..rows * cols / 32 * 33).map(|i| { let v = b(); if i % 33 == 0 { 100 + v % 24 } else if v & 0x7F == 0x7F { 0 } else { v } }).collect();
+        let t = g.upload(&rusting_strata::weights::Tensor { ty: GgmlType::MXFP8, cols, rows, data: &w, scale: 1.0 }).unwrap();
+        let mut seed = 3;
+        for nt in [1usize, 2] {
+            let x = rand(nt * cols, &mut seed, 2.0);
+            let (xb, yb) = (common::up(g, &x), g.zeros::<f32>(nt * rows).unwrap());
+            g.gemvn(&t, xb.addr(), cols, yb.addr(), rows, nt).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let mut row = vec![0f32; cols];
+            for r in 0..rows {
+                dequant_row(GgmlType::MXFP8, &w[r * cols / 32 * 33..(r + 1) * cols / 32 * 33], &mut row);
+                for t in 0..nt {
+                    let (y, sum) = row.iter().zip(&x[t * cols..]).fold((0f64, 0f64), |(y, a), (w, x)| { let p = *w as f64 * *x as f64; (y + p, a + p.abs()) });
+                    assert!((got[t * rows + r] as f64 - y).abs() <= 1e-6 * sum, "{rows} x {cols}, input {t} of {nt}, row {r}: {} and {y}", got[t * rows + r]);
+                }
+            }
+        }
+    }
+}

@@ -64,6 +64,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2", include_bytes!("spv/gemmi_s2.spv")),
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
+    ("gemv_f8", include_bytes!("spv/gemv_f8.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
@@ -1641,7 +1642,7 @@ impl Vk {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
-                "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
+                "gemv_f" | "gemv_f8" => format!("{label} {}x{}", rd(36), rd(32)),
                 "gemm_f_mm" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     format!("gemm_f_mm{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
@@ -2567,6 +2568,14 @@ impl Backend for Vk {
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, mut spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
+        if w.ty == GgmlType::MXFP8 && crate::nemochonk::forward::fast() {
+            // The sums round differently from gemv_f's, so only in NemoChonk's fast mode (no other model has the type).
+            // Two rows a subgroup and 8 subgroups a workgroup; a few-row matrix (a latency-bound call) one row a
+            // workgroup, to spread over more of the GPU.
+            let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
+            let spec = [&spec[..], &[32 * wpb as u32, r as u32]].concat();
+            return self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+        }
         if w.ty.float_x() {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
