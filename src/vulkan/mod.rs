@@ -866,8 +866,6 @@ impl Vk {
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
                 .iter().any(|k| name_up.contains(k)));
-        let rdna2 = dev_props.vendor_id == 0x1002 && !igpu
-            && ["RX 6", "W6", "GFX103", "NAVI2", "V620"].iter().any(|k| name_up.contains(k));
         // attn_sel_cm.
         let vote = sg_ops.contains(vk::SubgroupFeatureFlags::VOTE);
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
@@ -1026,7 +1024,7 @@ impl Vk {
         let p = unsafe { inner.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
         unsafe { (p as *mut [u32; 3]).write_volatile([0, 0, 0]) };
         st.err = (b, m, p as usize, unsafe { inner.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) });
-        let (ib, im) = inner.buffer(512, DEVICE)?;
+        let (ib, im, _) = inner.buffer(512, DEVICE)?;
         st.moe_ind = (ib, im, unsafe { inner.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(ib)) });
         drop(st);
         let mut v = Vk(
