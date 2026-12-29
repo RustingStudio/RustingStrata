@@ -45,7 +45,7 @@ impl Dev {
     }
     /// `release` for experts whose slots go back to the arena and not to the driver, so the budget stays: what the
     /// cache can hold is what the arena has free (`expert_fits`).
-    fn evict_to_arena(&mut self, bytes: usize) -> usize {
+    pub(super) fn evict_to_arena(&mut self, bytes: usize) -> usize {
         let budget = self.parts[0].budget;
         let freed = self.release(0, bytes);
         self.parts[0].budget = budget;
@@ -103,8 +103,9 @@ impl Dev {
         }
         done
     }
-    /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch take (`rows_ensure`).
-    fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> anyhow::Result<()> {
+    /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch or of a prompt chunk's buffers take
+    /// (`rows_ensure`, `chunk_ensure`).
+    pub(super) fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> anyhow::Result<()> {
         let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
         let (mut short, had) = (self.short_of(need), self.exs.len());
         if short > 0 && !self.lending {
@@ -138,7 +139,8 @@ impl Dev {
             return Err(NoRoom { fits, tokens: n, need, room }.into());
         }
         if self.exs.len() < had {
-            crate::say!("warning: the context of {n} tokens takes room from the expert cache, which now holds {} expert matrices in VRAM", self.exs.len());
+            let what = if n > 0 { format!("the context of {n} tokens") } else { format!("a prompt chunk with {} MiB of buffers", need >> 20) };
+            crate::say!("warning: {what} takes room from the expert cache, which now holds {} expert matrices in VRAM", self.exs.len());
         }
         Ok(())
     }

@@ -1130,6 +1130,25 @@ fn what_other_programs_take_of_the_reserve_costs_as_many_experts_and_no_more() {
     assert_eq!((d.exs.len(), bound()), (n - 8, 8));
     assert!(grow(&mut d, 68).unwrap());
     assert_eq!((d.exs.len(), bound()), (n - 12, 7));
+    // The buffers of a prompt chunk where the placement is settled, two portions of the arena free: one goes for them,
+    // and no expert leaves for what another program holds.
+    let mut d = full();
+    d.forget_rows(&[7]);
+    let held = big_alloc(&*d.parts[0].be, full_rows * mib - DECODE_ROOM).unwrap();
+    d.evict_to_arena(8 * unit);
+    OTHERS.set(100 * mib);
+    assert!(d.chunk_ensure(32 * mib, true, &mut |_| panic!("no expert may leave")));
+    assert_eq!((d.exs.len(), bound()), (n - 8, 10));
+    OTHERS.set(0);
+    assert!(d.chunk_ensure(32 * mib, true, &mut |_| Some(())));
+    assert_eq!((d.exs.len(), bound()), (n - 8, 9));
+    // The card has 320 MiB now. 400 MiB find no room beside a settled placement; else they and a decode step's 256 MiB take six
+    // portions of the experts.
+    assert!(!d.chunk_ensure(400 * mib, true, &mut |_| panic!("no expert may leave")));
+    assert_eq!((d.room_left() / mib, d.exs.len(), bound()), (320, n - 8, 9));
+    assert!(d.chunk_ensure(400 * mib, false, &mut |_| Some(())));
+    assert_eq!((d.room_left() / mib, d.exs.len(), bound()), (704, n - 28, 3));
+    drop(held);
     // Seven portions leave for 400 MiB. The arena takes back what the card has beside a decode step's buffers once the
     // other program is gone, not before, and then no more.
     let mut d = full();
