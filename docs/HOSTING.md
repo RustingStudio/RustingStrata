@@ -283,6 +283,11 @@ journalctl -u strata -f
 
 ## Docker
 
+When a new release is published, the image workflow builds and checks a Linux x86-64-v3 image for GHCR.
+Use the release tag including its `v` prefix. After the image job succeeds you can replace the build step below
+with `docker pull ghcr.io/rustingstudio/rustingstrata:$TAG` and
+`docker tag ghcr.io/rustingstudio/rustingstrata:$TAG rustingstrata`. Older releases have no automatic backfill.
+
 The `Dockerfile` in the repository builds the server image: the binary, NVRTC for the CUDA kernels and the Vulkan
 loader. The GPU driver comes from the host, for NVIDIA cards through the NVIDIA Container Toolkit.
 
