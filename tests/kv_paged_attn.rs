@@ -202,7 +202,7 @@ fn paged_attention_matches_contiguous_f16() {
     // Decode: 2 tokens (the WIDE path) at positions 6 and 7.
     let (nt_d, scale_d) = (2usize, 1.0f32 / (hd as f32).sqrt());
     let q_d: Vec<f32> = (0..nt_d * nh * hd).map(|_| 1.0f32).collect();
-    let step_d = up(g, &[6i32, 7i32]);
+    let step_d = up(g, &[6i32, 0, 7i32, 0]);   // [position, worker seq] per token (`nt_d` = 2)
     let qb_d = up(g, &q_d);
     let part_sz = nt_d * nh * ATT_SPLITS * (hd + 2);
     let (part_c, part_p) = (g.zeros::<f32>(part_sz).unwrap(), g.zeros::<f32>(part_sz).unwrap());
