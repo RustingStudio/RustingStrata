@@ -2067,21 +2067,33 @@ impl<'a> GpuModel<'a> {
             crate::say!("--chunk dynamic: the {} MB left after the margin and the attention buffers hold no arena with a prefill buffer; this load runs a fixed chunk", arena_bytes >> 20);
         }
         let want = prefill::Scratch::slab_bytes(m, pf_max).saturating_sub(pf_slab_rest);
+        let cache_range = range.start..range.end + (mtp && c.eagle3.is_none()) as usize;
+        let arena_fits = arena_bytes > pf_slab_rest + (64 << 20);
+        // `--arena`: with all experts in host memory the GPU copies from, those a prompt's buffer pushes out come back
+        // from there, and no RAM is set aside for them (the host K/V caches have their memory already). Not where the
+        // arena holds every expert at rest, and not under `--fixed-experts`: then the very same experts must come back.
+        let in_place = want > 0 && arena_fits && std::env::var_os("STRATA_FIXED_EXPERTS").is_none()
+            && crate::expert_cache::full_cache_bytes(m)? > arena_bytes - pf_slab_rest && {
+            home_experts(m, &*gpu, cache_range.clone());
+            crate::expert_cache::experts_in_place(m, &*gpu, cache_range.clone())
+        };
         let ram = crate::memory::available_ram().unwrap_or(0) as usize;
         let share = (crate::memory::total_ram().unwrap_or(0) / 4) as usize;
         let evict = want.min(ram.saturating_sub(2 << 30)).min(share);
-        if want > 0 && evict == 0 && arena_bytes > pf_slab_rest + (64 << 20) {
+        let no_ram = want > 0 && evict == 0 && !in_place;
+        if no_ram && arena_fits {
             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
         }
-        if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0) {
+        if arena_fits && !no_ram {
             match { let _strict = crate::backend::strict_margin(); gpu.zeros::<u8>(arena_bytes) } {
-                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
+                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, cache_range.clone(), Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
                     Ok(mut c) => {
                         c.uncap();
-                        if evict > 0 && evict < want {
+                        if !in_place && evict > 0 && evict < want {
                             crate::say!("--chunk dynamic: {} MB of RAM for the experts the prefill buffer pushes out ({} needed; past it a long prompt reads them from the model)", evict >> 20, want >> 20);
                         }
-                        let kept = want > 0 && evict > 0 && c.reserve_evicted(evict);
+                        if in_place { c.set_in_place(); }
+                        let kept = in_place || want > 0 && evict > 0 && c.reserve_evicted(evict);
                         if want > 0 && !kept {
                             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
                         } else {
@@ -2090,7 +2102,8 @@ impl<'a> GpuModel<'a> {
                             }
                             crate::say!("--chunk dynamic: arena {} MB of VRAM (expert pool {} MB; {} MB kept outside it for the attention buffers of a deep pass), {}; VRAM {} MB free",
                                 a.len() >> 20, c.slot_bytes_total() >> 20, held >> 20,
-                                if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
+                                if in_place { "no host cache needed".to_string() }
+                                else if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
                                 else { "no room to grow the buffer, so no host cache".to_string() },
                                 (&*gpu).mem_info()?.0 >> 20);
                             arena_cache = Some(c);

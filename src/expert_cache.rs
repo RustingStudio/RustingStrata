@@ -327,6 +327,8 @@ pub struct ExpertCache {
     metadata_htod_bytes: u64,
     dtod_bytes: u64,
     last_resize: ResizeTelemetry,
+    /// Every expert lies in host memory the device copies from in place (`experts_in_place`, `--arena` on Vulkan).
+    in_place: bool,
 }
 
 /// Whether every routed expert of the MoE layers in `layers` lies in host memory `gpu` copies from in place
@@ -535,7 +537,7 @@ impl ExpertCache {
         }
         let prompt = vec![0.0; counts.len()];
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped, addressing, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes, dtod_bytes: 0, last_resize: ResizeTelemetry::default() };
+            arena: arena.is_some() && !mapped, addressing, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -788,6 +790,9 @@ impl ExpertCache {
         true
     }
 
+    /// Every expert lies in place (`experts_in_place`): `fit_below` keeps no host copy of the experts it pushes out.
+    pub(crate) fn set_in_place(&mut self) { self.in_place = !self.mapped; }
+
     pub(crate) fn has_pinned_evicted(&self) -> bool {
         self.evict.as_ref().is_some_and(|ev| ev.pinned)
     }
@@ -908,10 +913,11 @@ impl ExpertCache {
         }
         let left = self.evict.as_ref().map_or((0, 0), |e| (e.live() >> 20, e.cap() >> 20));
         if out + back > 0 {
-            let fresh = if fresh > 0 { format!(", {fresh} of them read from the model") } else { String::new() };
-            crate::say!("expert slots for the prefill buffer: {out} out ({out_why}) at {:.1} GB/s, {back} back ({back_why}{fresh}) at {:.1} GB/s; {} of {} MB of host copies in use; pools end {} MB {} the slab",
+            let fresh = if fresh > 0 && !self.in_place { format!(", {fresh} of them read from the model") } else { String::new() };
+            let held = if self.in_place { String::new() } else { format!(" {} of {} MB of host copies in use;", left.0, left.1) };
+            crate::say!("expert slots for the prefill buffer: {out} out ({out_why}) at {:.1} GB/s, {back} back ({back_why}{fresh}) at {:.1} GB/s;{held} pools end {} MB {} the slab",
                 rate(out_bytes, out_time), rate(back_bytes, back_time),
-                left.0, left.1, self.pools_end().abs_diff(limit) >> 20, if self.pools_end() > limit { "above" } else { "below" });
+                self.pools_end().abs_diff(limit) >> 20, if self.pools_end() > limit { "above" } else { "below" });
         }
         Ok((self.pools_end(), changed))
     }
@@ -922,7 +928,10 @@ impl ExpertCache {
         (0..self.pools[p].owner.len()).filter(|&s| self.pools[p].owner[s].is_some()).min_by(|&a, &b| score(a).total_cmp(&score(b)))
     }
 
+    /// Park the expert in `slot` of pool `p` in the host cache; false when that has no room. Experts that lie in place
+    /// need no copy: `restore_slot` reads them from there.
     fn evict_put(&mut self, gpu: &dyn Backend, p: usize, il: usize, e: usize, slot: usize) -> anyhow::Result<bool> {
+        if self.in_place && self.evict.is_none() { return Ok(true); }
         let Some(ev) = self.evict.as_mut() else { return Ok(false) };
         let stride = self.pools[p].slot_bytes;
         let Some(off) = ev.room(stride) else { return Ok(false) };
@@ -1765,7 +1774,78 @@ pub(crate) mod tests {
         ExpertCache { pools, specs: vec![], margin: 0, full: (0, 0), layers: ls, n_expert: n, evict: None,
             counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], steady: 1.0, profile: None,
             recorded: false, swaps: 0, mapped: false, arena: true, addressing: ExpertAddressing::Contiguous, poisoned: false,
-            weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default() }
+            weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false }
+    }
+
+    /// What the device holds against the model: every slot has the bytes of the expert its owner names, every table points at
+    /// the slot of its expert and nothing else, and the device's copy of each table is the host's.
+    fn assert_device(c: &ExpertCache, m: &Model, gpu: &dyn Backend, what: &str) {
+        for (p, pool) in c.pools.iter().enumerate() {
+            for (s, owner) in pool.owner.iter().enumerate() {
+                let (il, e) = owner.unwrap();
+                assert_eq!(c.slot(il, e), s as i32, "{what}: table of ({il}, {e})");
+                for (t, mat) in m.expert(il, e).unwrap().iter().zip(&c.layers[il].as_ref().unwrap().mats) {
+                    let mut got = vec![0u8; mat.bytes];
+                    gpu.dtoh(&pool.buf, s * pool.slot_bytes + mat.off, &mut got).unwrap();
+                    assert!(got == t.data, "{what}: pool {p}, slot {s} does not hold expert ({il}, {e})");
+                }
+            }
+        }
+        for lx in c.layers.iter().flatten() { assert_eq!(gpu.get::<i32>(&lx.table_dev, 0, lx.table.len()).unwrap(), lx.table, "{what}: device table"); }
+        assert_eq!(c.resident_count(), c.slots(), "{what}: one table entry a slot");
+    }
+
+    /// A prompt's buffer pushes experts out of the arena of a real device and gives their room back, with decode swaps while it is
+    /// grown and after: after every step each slot holds its expert's bytes. With a host cache, and with the experts in
+    /// `--arena` host memory, where nothing is copied out.
+    #[test]
+    fn fit_below_keeps_every_slot_true_on_the_device() {
+        let Ok(gpu) = crate::vulkan::Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return };
+        let gpu: &dyn Backend = &gpu;
+        if !matches!(gpu.alloc_host_mapped(1 << 20), Ok(Some(_))) { eprintln!("SKIP: no host memory the device copies from in place"); return; }
+        let path = std::env::temp_dir().join(format!("strata-{}-fit-device.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe_sized(&path, 4, 32);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        for in_place in [false, true] {
+            let m = Model::load(&g).unwrap();
+            if in_place { let (moved, all) = m.w.home_experts(gpu, 0..4, usize::MAX); assert_eq!(moved, all); }
+            assert_eq!(experts_in_place(&m, gpu, 0..4), in_place);
+            let stride = slot_layout(&m, 0).unwrap().1;
+            let arena = gpu.zeros::<u8>(80 * stride).unwrap();
+            let mut c = ExpertCache::new_in(&m, gpu, 0, 0, 0..4, Some((&arena, 80 * stride))).unwrap();
+            c.profile = Some(path.with_extension("f32"));  // adapts, whatever STRATA_FIXED_EXPERTS says
+            if in_place { c.set_in_place() } else { assert!(c.keep_evicted(gpu, 64 * stride)) }
+            let what = |s: &str| format!("in place {in_place}, {s}");
+            assert_device(&c, &m, gpu, &what("load"));
+            let (rest, mut rng) = (c.pools_end(), 7u32);
+            let mut route = |c: &mut ExpertCache, round: usize| for il in 0..4 {
+                let ids: Vec<i32> = (0..64).map(|_| { rng = rng.wrapping_mul(1664525).wrapping_add(1013904223); ((rng >> 16) as usize % 12 + 5 * round + 3 * il) as i32 % 32 }).collect();
+                c.record(il, &ids);
+            };
+            let mut swaps = 0;
+            for round in 0..6 {
+                let limit = rest - ((9 + 11 * round) * stride) as u64;
+                c.fit_below(&m, gpu, limit).unwrap();
+                assert!(c.pools_end() <= limit);
+                // The prompt writes the buffer the slots gave up.
+                let at = (c.pools_end() - arena.addr()) as usize;
+                gpu.memset(&Buf::new(arena.addr() + at as u64, arena.len() - at, arena.clone())).unwrap();
+                assert_device(&c, &m, gpu, &what(&format!("round {round}, grown")));
+                route(&mut c, round);
+                c.adapt(&m, gpu, 8).unwrap();
+                assert_device(&c, &m, gpu, &what(&format!("round {round}, a swap while grown")));
+                c.fit_below(&m, gpu, rest).unwrap();
+                assert_eq!(c.slots(), 80);
+                assert_device(&c, &m, gpu, &what(&format!("round {round}, shrunk")));
+                route(&mut c, round + 1);
+                c.adapt(&m, gpu, 8).unwrap();
+                assert_device(&c, &m, gpu, &what(&format!("round {round}, a swap after")));
+                swaps = c.swaps;
+            }
+            assert!(swaps > 0, "no swap ran");
+            eprintln!("fit_below on {}: in place {in_place}, {swaps} swaps, every slot true", gpu.device());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A decode step while the buffer was grown swapped a parked expert in for a resident one, its pool had one host
@@ -1777,36 +1857,38 @@ pub(crate) mod tests {
         let g = crate::gguf::Gguf::open(&path).unwrap();
         let m = Model::load(&g).unwrap();
         let gpu = StubPin::new(|_| Ok(false), vec![]);
-        let mut c = arena_cache(&m, &[0, 1, 2], &[6, 6, 6]);
-        let stride = c.pools[0].slot_bytes;
-        assert!(c.keep_evicted(&gpu, 64 * stride));
-        let rest = c.pools_end();
-        for round in 0..3 {
-            // The buffer covers pool 2 and half of pool 1.
-            let limit = rest - (9 * stride) as u64;
-            let (end, _) = c.fit_below(&m, &gpu, limit).unwrap();
-            assert!(end <= limit && c.slots() == 9, "grow {round}");
-            // A decode swap (`swap`): a parked expert of pool 1 takes slot 0 from a resident one, and `place` uses up
-            // its host copy.
-            let e = (0..8).find(|&e| !c.resident(1, e)).unwrap();
-            let (oil, oe) = c.pools[1].owner[0].unwrap();
-            c.layers[oil].as_mut().unwrap().table[oe] = -1;
-            c.pools[1].owner[0] = Some((1, e));
-            c.layers[1].as_mut().unwrap().table[e] = 0;
-            let ev = c.evict.as_mut().unwrap();
-            if let Some((o, len)) = ev.at.remove(&(1, e)) { ev.give(o, len); }
-            c.fit_below(&m, &gpu, rest).unwrap();
-            for (p, pool) in c.pools.iter().enumerate() {
-                assert_eq!(pool.owner.len(), pool.home, "shrink {round}: pool {p} is back at its load size");
-                assert_eq!(pool.buf.len(), pool.home * stride, "shrink {round}: pool {p} spans its slots");
-                for (s, owner) in pool.owner.iter().enumerate() {
-                    let (il, e) = owner.unwrap();
-                    assert_eq!(c.slot(il, e), s as i32, "shrink {round}: table of ({il}, {e})");
+        // With a host cache for the parked experts, and with all of them in place (`--arena`).
+        for in_place in [false, true] {
+            let mut c = arena_cache(&m, &[0, 1, 2], &[6, 6, 6]);
+            let stride = c.pools[0].slot_bytes;
+            if in_place { c.set_in_place() } else { assert!(c.keep_evicted(&gpu, 64 * stride)) }
+            let rest = c.pools_end();
+            for round in 0..3 {
+                // The buffer covers pool 2 and half of pool 1.
+                let limit = rest - (9 * stride) as u64;
+                let (end, _) = c.fit_below(&m, &gpu, limit).unwrap();
+                assert!(end <= limit && c.slots() == 9, "in place {in_place}, grow {round}");
+                // A decode swap (`swap`): a parked expert of pool 1 takes slot 0 from a resident one, and `place` uses up
+                // its host copy.
+                let e = (0..8).find(|&e| !c.resident(1, e)).unwrap();
+                let (oil, oe) = c.pools[1].owner[0].unwrap();
+                c.layers[oil].as_mut().unwrap().table[oe] = -1;
+                c.pools[1].owner[0] = Some((1, e));
+                c.layers[1].as_mut().unwrap().table[e] = 0;
+                if let Some(ev) = c.evict.as_mut() && let Some((o, len)) = ev.at.remove(&(1, e)) { ev.give(o, len); }
+                c.fit_below(&m, &gpu, rest).unwrap();
+                for (p, pool) in c.pools.iter().enumerate() {
+                    assert_eq!(pool.owner.len(), pool.home, "in place {in_place}, shrink {round}: pool {p} is back at its load size");
+                    assert_eq!(pool.buf.len(), pool.home * stride, "in place {in_place}, shrink {round}: pool {p} spans its slots");
+                    for (s, owner) in pool.owner.iter().enumerate() {
+                        let (il, e) = owner.unwrap();
+                        assert_eq!(c.slot(il, e), s as i32, "in place {in_place}, shrink {round}: table of ({il}, {e})");
+                    }
                 }
+                let resident: usize = (0..3).map(|il| (0..8).filter(|&e| c.resident(il, e)).count()).sum();
+                assert_eq!(resident, 18, "in place {in_place}, shrink {round}: one table entry per slot");
+                assert_eq!(c.evict.as_ref().map_or(0, |ev| ev.live()), 0, "in place {in_place}, shrink {round}: no host copy is left over");
             }
-            let resident: usize = (0..3).map(|il| (0..8).filter(|&e| c.resident(il, e)).count()).sum();
-            assert_eq!(resident, 18, "shrink {round}: one table entry per slot");
-            assert_eq!(c.evict.as_ref().unwrap().live(), 0, "shrink {round}: no host copy is left over");
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -1834,7 +1916,7 @@ pub(crate) mod tests {
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
-            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default() };
+            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push(Some((il, e)));
@@ -1869,7 +1951,7 @@ pub(crate) mod tests {
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
-            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(),
+            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
