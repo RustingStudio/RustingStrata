@@ -1011,11 +1011,7 @@ impl<'a> NemoModel<'a> {
         self.layers.iter().filter_map(|l| match &l.ffn {
             Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some(scr(Some((&up_exps.expert_host(0, ne), &down_exps.expert_host(0, ne), ne, cfg.n_used)))),
             _ => None,
-        }).max().unwrap_or_else(|| scr(None)).max(match &self.mtp {
-            // The head runs after each chunk with its queries and output on the host.
-            Some(_) => crate::deepseek::mat::dev::Dev::attn_scratch(nt.min(MIN_CHUNK), keys, cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_top_k),
-            None => 0,
-        })
+        }).max().unwrap_or_else(|| scr(None))
     }
 
     /// Before a prompt chunk (`nt` 0) or a decode step of `nt` tokens on the card changes anything, after Basalt's
@@ -3117,9 +3113,7 @@ impl<'a> NemoModel<'a> {
         };
         let scr = self.chunk_scratch(&d, nt, self.prompt_end);
         let kv = d.rows_growth(&self.trunk_rows(self.prompt_end));
-        // The MTP head's experts off the card stream through the three slots (`relu2_stream`), beside the loan.
-        let head = if self.mtp.is_some() { 3 * dev::SLOT } else { 0 };
-        let need = rows + gdp + scr + kv + head + MARGIN;
+        let need = rows + gdp + scr + kv + MARGIN;
         let maxr = res.iter().map(|v| v.len()).max().unwrap_or(0);
         let mut nearest = (usize::MAX, 0usize);  // the smallest shortfall, at which number of kept experts
         let plan = (0..=maxr).rev().find_map(|keep| {

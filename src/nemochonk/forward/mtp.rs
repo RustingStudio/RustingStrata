@@ -140,19 +140,20 @@ impl<'a> NemoModel<'a> {
     pub fn drafts(&self) -> (usize, usize) { self.mtp.as_ref().map_or((0, 0), |h| h.drafts) }
 
     /// Run the head over its pending rows with the tokens that follow them (`next` after the last). Logits of the last
-    /// row when `want`.
+    /// row when `want`. Without it the rows only leave their cache rows: the head is one layer, so nothing reads what
+    /// its attention and its experts make of them.
     fn head_run(&mut self, next: u32, want: bool) -> Vec<f32> {
         self.head_to_host();
         let il = self.cfg.n_layer;
         let (n, eps) = (self.cfg.n_embd, self.cfg.eps);
         let norm = |ys: &[Vec<f32>], w: &[f32]| -> Vec<Vec<f32>> {
-            ys.iter().map(|y| { let mut o = vec![0f32; n]; rms_norm_w(y, w, eps, &mut o); o }).collect()
+            ys.par_iter().map(|y| { let mut o = vec![0f32; n]; rms_norm_w(y, w, eps, &mut o); o }).collect()
         };
         let mt = self.mtp.as_ref().unwrap();
         let (rows, done) = (mt.hs.len(), mt.done);
         debug_assert!(done + rows <= self.toks.len() + 1);
         // The token of row q is the one at position q + 1.
-        let joined: Vec<Vec<f32>> = mt.hs.iter().enumerate().map(|(i, h)| {
+        let joined: Vec<Vec<f32>> = mt.hs.par_iter().enumerate().map(|(i, h)| {
             let t = self.toks.get(done + i + 1).copied().unwrap_or(next);
             let mut e = vec![0f32; n];
             self.tok_embd.row_into(t as usize, &mut e);
@@ -164,6 +165,16 @@ impl<'a> NemoModel<'a> {
         let xs: Vec<Vec<f32>> = matvec_rows(&mt.eh_proj, &rows_of(&joined)).chunks_exact(n).map(|c| c.to_vec()).collect();
         let curs = norm(&xs, &mt.layer.attn_norm);
         let mut kv = std::mem::take(&mut self.mtp.as_mut().unwrap().kv);
+        if !want {
+            let Mixer::Attn { k, v, idx_k, .. } = &self.layer_at(il).mixer else { unreachable!() };
+            let p = proj(&[k, v, idx_k], &rows_of(&curs));
+            self.kv_extend(il, &mut kv, &p[0], &p[1], &p[2], rows);
+            let mt = self.mtp.as_mut().unwrap();
+            mt.kv = kv;
+            mt.done += rows;
+            mt.hs.clear();
+            return vec![];
+        }
         let upd = self.attention(il, &curs, done, &mut kv);
         self.mtp.as_mut().unwrap().kv = kv;
         let res: Vec<Vec<f32>> = xs.iter().zip(&upd).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a + b).collect()).collect();
@@ -173,7 +184,6 @@ impl<'a> NemoModel<'a> {
         let mt = self.mtp.as_mut().unwrap();
         mt.done += rows;
         mt.hs.clear();
-        if !want { return vec![]; }
         let last: Vec<f32> = res[rows - 1].iter().zip(&f[rows - 1]).map(|(a, b)| a + b).collect();
         let mut cur = vec![0f32; n];
         rms_norm_w(&last, &mt.shared_norm, eps, &mut cur);
@@ -222,6 +232,7 @@ impl<'a> NemoModel<'a> {
     /// Take the trunk rows of the last forward and run the head over every pending row but the last, whose next token
     /// is not known yet. At most `MIN_CHUNK` rows at a time: a larger prompt chunk leaves no room on the card for them.
     pub(super) fn head_catch_up(&mut self) {
+        let t0 = std::time::Instant::now();
         self.head_take_rows();
         let Some(mt) = &mut self.mtp else { return };
         let Some(last) = mt.hs.pop() else { return };
@@ -232,7 +243,9 @@ impl<'a> NemoModel<'a> {
             self.head_run(0, false);
             hs = rest;
         }
-        self.mtp.as_mut().unwrap().hs.push(last);
+        let mt = self.mtp.as_mut().unwrap();
+        mt.hs.push(last);
+        if std::env::var_os("STRATA_DS_PROF").is_some() { eprintln!("PROF head's cache to {} rows: {:.1} ms", mt.done, t0.elapsed().as_secs_f64() * 1e3); }
     }
 
     /// The head's greedy guess at the token after `next`, which the trunk has not been fed. None without a head, or
