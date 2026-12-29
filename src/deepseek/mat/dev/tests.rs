@@ -1258,6 +1258,36 @@ fn rows_grow_in_place_into_portions_the_least_used_experts_left() {
     drop((d, scr));
     tier_set(None);
 }
+/// The second of two caches gets no address range: neither keeps one, both move as they grow, and what they hold stays.
+#[test]
+fn rows_without_an_address_range_grow_by_moving() {
+    use crate::expert_cache::tests::RANGES;
+    let data: Vec<Vec<u8>> = (1..=2u8).map(|i| vec![i; 1 << 20]).collect();
+    let (mut d, _mem) = portions_dev(1 << 20, 64 << 20, &data);
+    let (per, ctx) = (1024usize, 1usize << 16);
+    let rows = |n: usize| [(7, per, false, n), (8, per, false, n)];
+    let ensure = |d: &mut Dev, n: usize| d.rows_ensure(&rows(n), ctx, 0, &mut |_| panic!("nothing to settle"));
+    RANGES.set(1);
+    assert!(!ensure(&mut d, 100).unwrap());
+    RANGES.set(usize::MAX);
+    assert!(d.ranges.is_empty() && d.rows_short(&rows(100)));
+    for key in [7, 8] {
+        assert_eq!(d.rows_room(0, key, 0, 100, per), Some(0));
+        d.kv.get_mut(&key).unwrap().1 = 100;
+    }
+    // Ranges are to be had again, but would come without the rows that are there.
+    assert!(!ensure(&mut d, 200).unwrap());
+    assert_eq!((d.rows_held(7), d.rows_held(8), d.ranges.len()), (100, 100, 0));
+    // The next conversation has them, and without one for more rows beside these the error stays.
+    d.forget_rows(&[7, 8]);
+    assert!(ensure(&mut d, 100).unwrap());
+    assert_eq!(d.ranges.len(), 2);
+    RANGES.set(0);
+    assert!(d.rows_ensure(&[(7, per, false, 100), (9, per, false, 100)], ctx, 0, &mut |_| Some(())).is_err());
+    RANGES.set(usize::MAX);
+    drop(d);
+    tier_set(None);
+}
 #[test]
 fn rows_the_card_has_no_room_for_leave_everything_as_it_was() {
     let (unit, portion) = (1usize << 20, 3usize << 19);

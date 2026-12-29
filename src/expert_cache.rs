@@ -1336,6 +1336,8 @@ pub(crate) mod tests {
     }
     // What other programs hold of a test thread's card (`StubCard`): the kernel driver counts it, this process does not.
     thread_local! { pub(crate) static OTHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    // The address ranges a test thread's card still hands out.
+    thread_local! { pub(crate) static RANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
     /// A card of `size` bytes that binds memory in portions (`portions_stub`).
     struct StubCard {
         size: usize,
@@ -1586,6 +1588,8 @@ pub(crate) mod tests {
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
         fn bind_granule(&self) -> usize { if self.card.is_some() { 256 << 10 } else { 0 } }
         fn portions(&self, bytes: usize, portion: usize, host: bool) -> anyhow::Result<Option<std::sync::Arc<dyn crate::backend::Portions>>> {
+            anyhow::ensure!(RANGES.get() > 0, "no address range");
+            RANGES.set(RANGES.get() - 1);
             Ok(self.card.as_ref().map(|c| std::sync::Arc::new(StubRange { card: c.clone(), addr: c.place(bytes), len: bytes, portion, host, pieces: Default::default() }) as _))
         }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.card.as_ref().map_or((1 << 30, 2 << 30), |c| (c.size - c.used(), c.size))) }

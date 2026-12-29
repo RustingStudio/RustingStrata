@@ -58,13 +58,22 @@ impl Dev {
     /// settled (`settle`) and the least used experts leave the cache, as many as it takes.
     /// While a prompt borrows the cache none leaves, its plan holds their addresses. An error when the room is not
     /// there (the driver itself would report none): nothing stays bound that was not before, and the cache takes
-    /// its room back. Ok(false), and nothing done, on a device without memory in portions.
+    /// its room back. Ok(false), and nothing done, on a device without memory in portions, or where these rows get no address
+    /// ranges: they then stay without (`moving`), since a range later on would lack what they hold.
     pub fn rows_ensure(&mut self, rows: &[RowsAt], ctx: usize, scr: usize, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> anyhow::Result<bool> {
-        if self.parts.is_empty() { return Ok(false); }
+        if self.parts.is_empty() || rows.iter().any(|r| self.moving.contains(&r.0)) { return Ok(false); }
+        let mut new = vec![];
         for &(key, per, host, _) in rows {
             if self.ranges.contains_key(&key) { continue; }
             let step = self.parts[0].be.bind_granule();
-            let Some(r) = self.parts[0].be.portions((ctx * per).next_multiple_of(step.max(1)), step, host)? else { return Ok(false) };
+            match self.parts[0].be.portions((ctx * per).next_multiple_of(step.max(1)), step, host) {
+                Ok(Some(r)) => new.push((key, r)),
+                Ok(None) => return Ok(false),
+                Err(e) if rows.iter().any(|r| self.ranges.contains_key(&r.0)) => return Err(e),
+                Err(_) => { self.moving.extend(rows.iter().map(|r| r.0)); return Ok(false); }
+            }
+        }
+        for (key, r) in new {
             self.kv.insert(key, (Buf::new(r.addr(), 0, r.clone()), 0));
             self.ranges.insert(key, r);
         }
@@ -211,7 +220,7 @@ impl Dev {
     /// Forget the rows kept on the card under `keys` (`rows_on`, `kv_rows_f16`) and free their VRAM: their owner was
     /// reset or dropped.
     pub fn forget_rows(&mut self, keys: &[usize]) {
-        for k in keys { self.kv.remove(k); self.ranges.remove(k); }
+        for k in keys { self.kv.remove(k); self.ranges.remove(k); self.moving.remove(k); }
     }
     /// The card address of the buffer under `key`; None without one.
     pub fn rows_addr(&self, key: usize) -> Option<u64> { self.kv.get(&key).map(|x| x.0.addr()) }

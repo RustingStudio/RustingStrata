@@ -223,6 +223,8 @@ pub(crate) mod dev {
         kv: std::collections::HashMap<usize, (Buf, usize)>,
         /// The address ranges of rows that grow in place (`rows_ensure`).
         ranges: std::collections::HashMap<usize, std::sync::Arc<dyn crate::backend::Portions>>,
+        /// Rows the backend had no address range for: they move as they grow, until they are forgotten.
+        moving: std::collections::HashSet<usize>,
         /// `gdn_prompt` states on the first GPU: caller key -> [s | conv] (f32).
         gdn: std::collections::HashMap<usize, Buf>,
         /// Use counts of expert matrices that missed, keyed like `ex` and halved with the slots' counts (see `admit`).
