@@ -440,6 +440,12 @@ pub trait Backend: Send {
     }
     /// Whether `data` lies in `alloc_host_mapped` memory, which the card copies from in place (`htod`, `htod_side_many`).
     fn copies_in_place(&self, _data: &[u8]) -> bool { false }
+    /// `htod_side_many` after the main queue's mark `after`; returns the mark of the copies' end for `main_waits`.
+    fn stage_many(&self, copies: &[(&[u8], u64)], after: usize) -> anyhow::Result<usize> {
+        self.side_waits(after)?;
+        self.htod_side_many(copies)?;
+        self.side_mark()
+    }
     /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
     fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
     /// Enable the copy path for asynchronous weight streaming on this model-owned backend.

@@ -594,7 +594,7 @@ fn cpu_experts_beside_the_mixer_keep_every_bit() {
         build_impl(&dir.join("tiny.gguf"), 7, Exps::Mxfp4, 32, 6, LAT, 256, true);
         let run = |order: &str| {
             let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
-                .env("NEMO_TEST_ORDER", order).env("NEMO_TEST_BACKEND", backend_name()).env("NEMO_TEST_DIR", &dir).env_remove("STRATA_DS_PROF").output().unwrap();
+                .env("NEMO_TEST_ORDER", order).env("NEMO_TEST_BACKEND", backend_name()).env("NEMO_TEST_DIR", &dir).env_remove("STRATA_DS_PROF").env_remove("STRATA_NEMO_FAST").output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             eprintln!("{err}");
             assert!(out.status.success(), "the run with the {order} first failed");

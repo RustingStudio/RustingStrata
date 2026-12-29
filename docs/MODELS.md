@@ -479,7 +479,8 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
-  a longer context reads the caches back. Fast mode can still offload sparse attention as above.
+  a longer context reads the caches back. In fast mode it holds for any context: the attention reads the rows the prompt
+  keeps on the card, the recurrent layers use the prompt's kernels, and dense layers stay on the card.
 - The expert cache follows the text: the most used expert that missed takes the slots of a less used one, at most one
   a layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it.
 
@@ -516,6 +517,18 @@ experts run on the int8 GEMM. At pp 8192 on an RX 9070 XT prefill rose from 207 
 `STRATA_MLOCK_EXPERTS=1`), measured on 2026-12-20, before this path and Vulkan's fast mode were merged. The weight budget
 keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
 allocation, and the experts then ran on the CPU (about 70 tok/s).
+
+#### Vulkan fast mode decode
+
+Where the card can choose a token's experts itself, a token is one submission instead of a round trip a layer. The card routes,
+runs the experts in VRAM and waits only where one is missing; the CPU runs those meanwhile, on as many threads as `--threads`
+says, pinned with `--pin`. An answer that takes long, as from a cold drive, delays the token and changes nothing.
+
+- The expert cache then counts every lookup, forgets slowly, and gives the slot of the least used expert to one that was missed
+  twice and is used more. The copies run beside the next token with `--arena` and a transfer queue
+  (`RADV_EXPERIMENTAL=transfer_queue`). The refill after a prompt (`STRATA_NEMO_RESEED`) is off.
+- It needs MXFP4 experts, the dense matrices in VRAM, and a card with 8-bit float cooperative matrices and conditional rendering
+  (RDNA4 on RADV). Elsewhere the host chooses the experts, and `--verbose` says at the start what is missing.
 
 The results round differently from the default path's and can flip near ties.
 
