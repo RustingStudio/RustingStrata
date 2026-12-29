@@ -2182,6 +2182,12 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 #else
 #define GEMMI_WMMA 0
 #endif
+// gfx1200 and gfx1201: gemmi_r_* (below) instead of gemmi_*. `gemmi_r_arch` in src/hip/mod.rs is the same condition.
+#if GEMMI_WMMA && STRATA_WMMA_K == 8
+#define GEMMI_R 1
+#else
+#define GEMMI_R 0
+#endif
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A
 template <int T, int SBB, int BM, bool SM, bool RP = false>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
@@ -2752,15 +2758,170 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
 #define GEMMIS_S 1  // gemmis_q6_k takes gemmi_qs (not measured on the dp4a path)
 #endif
 
-#define DEF_GEMMI(T, NAME, SBB)                                                                                   \
-    extern "C" __global__ void __launch_bounds__(256, 2) gemmi_##NAME(const GemmTile* tiles, const u8* wd, int nd,    \
-            const u8* x, const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {          \
-        gemmi_q<T, SBB, 128, false>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);                   \
-    }                                                                                                             \
-    extern "C" __global__ void __launch_bounds__(256) gemmis_##NAME(const GemmTile* tiles, const u8* wd, int nd,   \
-            const u8* x, const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {          \
-        if constexpr (T == 14 && GEMMIS_S) gemmi_qs<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc); \
-        else gemmi_q<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);               \
+#if GEMMI_R
+// gemmi for gfx12 without weights in shared memory (as Vulkan's gemmi_r): a lane decodes the int8 its WMMA operand needs straight into
+// registers. The lane that holds column n of an accumulator also holds weight row n, so the row's scale is in its registers too. A warp
+// multiplies all 128 positions by 16 weight rows, so a block of 128 x 128 decodes each weight once. The same int32 sums, scaled and added
+// in the same order and with the same roundings as gemmi_q's WMMA body, so the same bits.
+
+// A lane's weights of a K step of 64: 8 int8 for each 16 columns, and the scale and min of each of the N runs with one scale.
+template <int N> struct GemmiRW { strata_hip::strata_ik q[4]; float d[N], m[N]; };
+__device__ __forceinline__ strata_hip::strata_ik ik2(int lo, int hi) { strata_hip::strata_ik v; v[0] = lo; v[1] = hi; return v; }
+// 8 and 16 bytes at a 2-aligned address in one load (amdhsa runs with unaligned access).
+struct __attribute__((packed, aligned(2))) Un2 { u32 x, y; };
+struct __attribute__((packed, aligned(2))) Un4 { u32 x, y, z, w; };
+// Lane half wh of step kb of weight row wr. With N = 2 the two products of a run take its columns 0-7 with 16-23 and 8-15 with 24-31
+// (x alike, see ldx), so a lane reads 16 codes in a row.
+template <int T, int SBB, int N> __device__ __forceinline__ void gemmi_r_ldw(GemmiRW<N>& o, const u8* wr, int wh, int kb) {
+    const u8* b = wr + (size_t)(kb >> 2) * SBB;
+    if constexpr (T == 11) {  // Q3_K: both halves of a step are bit planes of the same bytes
+        const int n = (kb >> 1) & 1;
+        const Un4 s = *(const Un4*)(b + 94);  // the last 2 code bytes, the 12 of the scales, d
+        const u32 s0 = (s.x >> 16) | (s.y << 16), s1 = (s.y >> 16) | (s.z << 16), s2 = (s.z >> 16) | (s.w << 16);
+        const float d = h2f((u16)(s.w >> 16));
+        #pragma unroll
+        for (int g = 0; g < 2; g++) {
+            const int i0 = 16 * g + 8 * wh;
+            const Un2 q = *(const Un2*)(b + 32 + 32 * n + i0), hi = *(const Un2*)(b + i0);
+            #pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int j = 2 * (kb & 1) + h, k = 2 * j + g, is = 8 * n + k;  // QI<11>::get's
+                const u32 sl = ((k & 4 ? s1 : s0) >> (8 * (k & 3) + 4 * n)) & 0xF, sh = (s2 >> (8 * (is & 3) + 2 * (is >> 2))) & 3;
+                o.d[2 * h + g] = d * (float)((int)(sl | (sh << 4)) - 32);
+                o.q[2 * h + g] = ik2(__vsub4(((q.x >> (2 * j)) & 0x03030303u) | (((hi.x >> (4 * n + j)) & 0x01010101u) << 2), 0x04040404u),
+                                     __vsub4(((q.y >> (2 * j)) & 0x03030303u) | (((hi.y >> (4 * n + j)) & 0x01010101u) << 2), 0x04040404u));
+            }
+        }
+    } else if constexpr (T == 14) {  // Q6_K: both halves of a step share the bytes of the high bits
+        const int n = (kb >> 1) & 1, q0 = 2 * (kb & 1);
+        const u8* sc = b + 192 + 8 * n + 2 * q0;
+        const u32 s = ld16(sc) | (ld16(sc + 2) << 16);
+        const float d = ldh(b + 208);
+        #pragma unroll
+        for (int g = 0; g < 2; g++) {
+            const int l = 16 * g + 8 * wh;
+            const Un2 hi = *(const Un2*)(b + 128 + 32 * n + l);
+            #pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const Un2 q = *(const Un2*)(b + 64 * n + 32 * h + l);
+                const int qt = q0 + h, k = 2 * h + g;  // QI<14>::get's qt
+                o.d[k] = d * (float)(signed char)(s >> (8 * k));
+                o.q[k] = ik2(__vsub4(((q.x >> (2 * q0)) & 0x0F0F0F0Fu) | (((hi.x >> (2 * qt)) & 0x03030303u) << 4), 0x20202020u),
+                             __vsub4(((q.y >> (2 * q0)) & 0x0F0F0F0Fu) | (((hi.y >> (2 * qt)) & 0x03030303u) << 4), 0x20202020u));
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int f = 0; f < 4; f++) {
+            int lo, hi; float d, m = 0.f;
+            QI<T>::get(b, (kb & 3) * 8 + (N == 2 ? 4 * (f >> 1) + 2 * wh + (f & 1) : 2 * f + wh), lo, hi, d, m);
+            o.q[f] = ik2(lo, hi); o.d[f * N / 4] = d; o.m[f * N / 4] = m;
+        }
+    }
+}
+template <int T, int SBB>
+__device__ __forceinline__ void gemmi_r(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
+                                        const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
+    constexpr int BM = 128, P = 80, KS = scale32<T>() ? 32 : 16, RUNS = 64 / KS, FR = KS / 16;  // P: as in gemmi_q
+    constexpr bool MIN = QI<T>::MIN;
+    __shared__ __align__(16) signed char xq[2][BM * P];
+    __shared__ __align__(16) float xd[2][2][BM], xsum[2][RUNS][BM];  // by run, then by row
+    const GemmTile tl = tiles ? tiles[blockIdx.y] : GemmTile{wd, (int)blockIdx.y * BM, min(BM, nd - (int)blockIdx.y * BM)};
+    if (tiles && tl.cnt <= 32) return;  // gemmis_*
+    const int tid = threadIdx.x, lane = tid & 31, l16 = lane & 15, wh = lane >> 4, cols = n64 * 64, n = blockIdx.x * BM + 16 * (tid >> 5) + l16;
+    // Rows past the end repeat the last one and are not stored. The cast says that the weights are global: a pointer read from the tile
+    // list has no address space, and its loads would be flat.
+    const u8* wr = (const u8*)(const __attribute__((address_space(1))) u8*)tl.w + (size_t)min(n, rows - 1) * ROWB(cols, SBB);
+    const int xr = tid >> 1, xh = tid & 1, xi = tl.m0 + min(xr, tl.cnt - 1);
+    const u8* xp = x + (size_t)(xrow ? xrow[xi] : xi) * Q8_ROW(cols);
+    // X: a thread's 32 int8 (half of the row's 64) and the row's scales (xh = 0) or sums (xh = 1), loaded during a step's products and
+    // stored after them in the other buffer.
+    uint4 xa, xb, xs;
+    auto ldx = [&](int kb) {
+        xa = *(const uint4*)(xp + kb * 64 + xh * 32); xb = *(const uint4*)(xp + kb * 64 + xh * 32 + 16);
+        xs = *(const uint4*)(xh ? xp + cols + cols / 8 + kb * 16 : xp + cols + (kb & ~1) * 8);  // the scales of two steps
+        if (!xh && (kb & 1)) { xs.x = xs.z; xs.y = xs.w; }
+    };
+    auto stx = [&](int b) {
+        signed char* o = &xq[b][xr * P + xh * 32];
+        *(uint4*)o = KS == 32 ? make_uint4(xa.x, xa.y, xb.x, xb.y) : xa;
+        *(uint4*)(o + 16) = KS == 32 ? make_uint4(xa.z, xa.w, xb.z, xb.w) : xb;
+        if (!xh) { xd[b][0][xr] = __uint_as_float(xs.x); xd[b][1][xr] = __uint_as_float(xs.y); }
+        else if (MIN) {
+            const float v[4] = {__uint_as_float(xs.x), __uint_as_float(xs.y), __uint_as_float(xs.z), __uint_as_float(xs.w)};
+            #pragma unroll
+            for (int h = 0; h < RUNS; h++) xsum[b][h][xr] = KS == 32 ? v[2 * h] + v[2 * h + 1] : v[h];
+        }
+    };
+    float acc[BM / 16][8] = {};  // [i][e]: position 16 i + 8 wh + e
+    GemmiRW<RUNS> w, wn;
+    gemmi_r_ldw<T, SBB>(w, wr, wh, 0);
+    ldx(0);
+    stx(0);
+    for (int kb = 0; kb < n64; kb++) {
+        const int b = kb & 1, nx = min(kb + 1, n64 - 1);
+        __syncthreads();
+        ldx(nx);
+        gemmi_r_ldw<T, SBB>(wn, wr, wh, nx);
+        #pragma unroll
+        for (int i = 0; i < BM / 16; i++) if (16 * i < tl.cnt) {
+            const int r = 16 * i + 8 * wh;
+            #pragma unroll
+            for (int h = 0; h < RUNS; h++) {
+                strata_hip::strata_i8 sum = strata_hip::strata_i8_zero();
+                #pragma unroll
+                for (int g = 0; g < FR; g++)
+                    sum = strata_hip::strata_wmma_i8(strata_hip::strata_ld_wmma_i8(&xq[b][(16 * i + l16) * P + h * KS + 16 * g + 8 * wh]), w.q[h * FR + g], sum);
+                float4 dx[2], sx[2];
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    dx[e] = *(const float4*)&xd[b][h * KS / 32][r + 4 * e];
+                    if (MIN) sx[e] = *(const float4*)&xsum[b][h][r + 4 * e];
+                }
+                #pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    float f = (float)sum[e] * (((const float*)dx)[e] * w.d[h]);
+                    if (MIN) f -= ((const float*)sx)[e] * w.m[h];
+                    acc[i][e] += f;
+                }
+                // Ends a scheduling region. Without it the compiler moves the products of the whole step to its front: 32 results of
+                // 8 registers each, which spill to scratch (a tenth of the speed).
+                if (h & 1) asm volatile("" : "+v"(acc[i][0]), "+v"(acc[i][1]), "+v"(acc[i][2]), "+v"(acc[i][3]),
+                                             "+v"(acc[i][4]), "+v"(acc[i][5]), "+v"(acc[i][6]), "+v"(acc[i][7]) :: "memory");
+            }
+        }
+        stx(b ^ 1);
+        w = wn;
+    }
+    if (n >= rows) return;
+    #pragma unroll
+    for (int i = 0; i < BM / 16; i++)
+        #pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int r = 16 * i + 8 * wh + e;
+            if (r >= tl.cnt) continue;
+            float* yr = y + (size_t)(tl.m0 + r) * y_stride;
+            const float v = acc[i][e] * sc;
+            yr[n] = act == 0 ? v : act == 1 ? silu(yr[n]) * v : yr[n] + v;
+        }
+}
+#define DEF_GEMMI_BIG(T, NAME, SBB)                                                                               \
+    extern "C" __global__ void __launch_bounds__(256) gemmi_r_##NAME(const GemmTile* tiles, const u8* wd, int nd, \
+            const u8* x, const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {         \
+        gemmi_r<T, SBB>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);                                 \
+    }
+#else
+#define DEF_GEMMI_BIG(T, NAME, SBB)                                                                               \
+    extern "C" __global__ void __launch_bounds__(256, 2) gemmi_##NAME(const GemmTile* tiles, const u8* wd, int nd,\
+            const u8* x, const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {         \
+        gemmi_q<T, SBB, 128, false>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);                     \
+    }
+#endif
+#define DEF_GEMMI(T, NAME, SBB) DEF_GEMMI_BIG(T, NAME, SBB)                                                       \
+    extern "C" __global__ void __launch_bounds__(256) gemmis_##NAME(const GemmTile* tiles, const u8* wd, int nd,  \
+            const u8* x, const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {         \
+        if constexpr (T == 14 && GEMMIS_S) gemmi_qs<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);\
+        else gemmi_q<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);                 \
     }
 ITYPES(DEF_GEMMI)
 
@@ -2787,7 +2948,7 @@ extern "C" __global__ void repack_q6k(const u8* w, int rows, int cols, u8* out) 
         if ((e0 & 255) == 0) dout[e0 >> 8] = (u16)ld16(sbp + 208);
     }
 }
-#if GEMMI_WMMA
+#if GEMMI_WMMA && !GEMMI_R  // gemmi_r_q6_k is faster
 extern "C" __global__ void __launch_bounds__(256, 2) gemmi_q6_k_r(const GemmTile* tiles, const u8* wd, int nd, const u8* x,
         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     gemmi_q<14, 210, 128, false, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);

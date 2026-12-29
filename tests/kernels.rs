@@ -1841,16 +1841,16 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
     data
 }
 
-/// The int8 prompt GEMM of a dense matrix and of an expert tile list (on Vulkan where `gemmi_r` runs, tiles of 128 positions x 128 rows)
-/// gives the same bits as the same positions in calls of at most 32, which take the kernel for few workgroups (`gemmi_s_16`): every int8
+/// The int8 prompt GEMM of a dense matrix and of an expert tile list (where `gemmi_r` runs, tiles of 128 positions x 128 rows) gives the
+/// same bits as the same positions in calls of at most 32, which take the kernel for few workgroups (`gemmi_s_16`, `gemmis_*`): every int8
 /// type, partial tiles of positions and rows, a K step count that is not a multiple of a super-block's, strides past the row, x rows picked
 /// by a list, the products with silu and the sums into y.
 #[test]
 fn int8_gemm_tiles_match_short_calls_bit_for_bit() {
     for (bk, _) in common::backends() {
-        if bk != "vulkan" { continue; }
-        let vk = common::vk_new().unwrap();
-        let gpu: &dyn rusting_strata::backend::Backend = &vk;
+        let vk = (bk == "vulkan").then(|| common::vk_new().unwrap());
+        let hip = (bk == "hip").then(|| rusting_strata::hip::Gpu::new(0).unwrap());
+        let gpu: &dyn Backend = match (&vk, &hip) { (Some(g), _) => g, (_, Some(g)) => g, _ => continue };
         for (i, ty) in all_types().into_iter().enumerate() {
             if !ty.gpu(bk) || !gpu.mmq(ty) { continue; }
             for (rows, cols, m) in [(1000, 512, 1001), (4160, 1280, 300)] {
@@ -1893,6 +1893,13 @@ fn int8_gemm_tiles_match_short_calls_bit_for_bit() {
             }
             eprintln!("{bk} {}: same bits", ty.name());
         }
+        if let Some(hip) = &hip {
+            eprintln!("{bk}: gemmi_r ran {:?} times", hip.gemmi_r());
+            if hip.arch().starts_with("gfx120") && std::env::var("STRATA_HIP_WMMA").as_deref() != Ok("0") {
+                assert!(hip.gemmi_r().is_some_and(|n| n > 0), "gemmi_r did not run");
+            }
+        }
+        let Some(vk) = vk else { continue };
         let ran: Vec<_> = vk.kernels().into_iter().filter(|k| k.starts_with("gemmi")).collect();
         eprintln!("{bk}: the int8 GEMMs ran as {}", ran.join(", "));
         if vk.gemmi_r() { assert!(ran.contains(&"gemmi_r") && ran.contains(&"gemmi_rt"), "gemmi_r did not run"); }

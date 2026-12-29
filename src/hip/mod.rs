@@ -125,6 +125,9 @@ pub struct Gpu {
     /// `attn_prefill_gather_wmma` (gfx12 WMMA compiled in, only with `STRATA_QSA_GATHER_WMMA=1`: its output is not bit-identical to the fp32 gather): the QSA gather on the matrix cores
     /// for f16 or q8 caches, hd 256, groups of up to 16; any other shape keeps `attn_prefill_gather`.
     gather_wmma: bool,
+    /// `gemmi_r_*` is compiled in and runs the large int8 prompt GEMMs instead of `gemmi_*` (`gemmi_r_arch`, `STRATA_HIP_WMMA` on).
+    gemmi_r: bool,
+    gemmi_r_runs: std::sync::atomic::AtomicUsize,
     dp4a: bool,
     /// `argmax_rows` partials.
     am: Buf,
@@ -584,7 +587,8 @@ impl Gpu {
         crate::say!("hip: loading kernels for {arch} with hipModuleLoadData (hiprtc {tag})");
         hip.check(unsafe { (hip.module_load)(&mut module, obj.as_ptr().cast()) }, "hipModuleLoadData")?;
         let mut fns = HashMap::new();
-        for name in kernel_names(hip_wmma && wmma_arch(&arch)) {
+        let gemmi_r = hip_wmma && gemmi_r_arch(&arch);
+        for name in kernel_names(hip_wmma && wmma_arch(&arch), gemmi_r) {
             let c = std::ffi::CString::new(name.clone())?;
             let mut f: ffi::Func = std::ptr::null_mut();
             hip.check(unsafe { (hip.function)(&mut f, module, c.as_ptr()) }, &format!("hipModuleGetFunction({name})"))?;
@@ -633,17 +637,17 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, dp4a, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, gemmi_r, gemmi_r_runs: Default::default(), dp4a, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
     }
 
     /// Repack a dense Q6_K weight (rows x cols) into the `gemmi_q6_k_r` layout in a reused device scratch of at most
-    /// 34 MB; 0 when the matrix does not fit or the kernel cannot be used (capturing, not WMMA, cols % 128 != 0).
+    /// 34 MB; 0 when the matrix does not fit or the kernel cannot be used (capturing, not WMMA, cols % 128 != 0) or is slower (`gemmi_r_q6_k`).
     fn q6k_repack(&self, w: u64, rows: usize, cols: usize) -> anyhow::Result<u64> {
         let stride = ((cols + cols / 16 + cols / 128) + 15) & !15;
-        let need = match rows.checked_mul(stride) { Some(n) if n <= 34 << 20 && cols % 128 == 0 && self.wmma_gemm() => n, _ => return Ok(0) };
+        let need = match rows.checked_mul(stride) { Some(n) if n <= 34 << 20 && cols % 128 == 0 && self.wmma_gemm() && !self.gemmi_r => n, _ => return Ok(0) };
         let mut r = self.q6r.lock().unwrap();
         let key = [w, rows as u64, cols as u64, need as u64];
         if r.1 == Some(key) { return Ok(self.ptr(&r.0)) }
@@ -835,6 +839,9 @@ impl Gpu {
         wmma_arch(&self.arch) && std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)
     }
 
+    /// How often `gemmi_r_*` was launched; `None` on a card whose large int8 prompt GEMMs run as `gemmi_*`.
+    pub fn gemmi_r(&self) -> Option<usize> { self.gemmi_r.then(|| self.gemmi_r_runs.load(std::sync::atomic::Ordering::Relaxed)) }
+
     fn mmq_on(&self, ty: GgmlType) -> bool {
         crate::cuda::Gpu::mmq(ty) || (self.dp4a && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
     }
@@ -957,7 +964,10 @@ impl Gpu {
         let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
         let rp = rp_wd != 0 && ty == GgmlType::Q6K;
         let kn = |p: &str| if rp { format!("{p}_q6_k_r") } else { kname(p, ty) };
-        launch!(self, &kn(if sm { "gemmis" } else { "gemmi" }), cfg(grid, 2 * GEMM_BM as u32, 0),
+        // gemmi_r_* takes the place of gemmi_* where the card has it: the same bits, tiles of 128 rows instead of 64.
+        let (big, big_grid) = if self.gemmi_r { ("gemmi_r", (rows.div_ceil(128) as u32, grid.1)) } else { ("gemmi", grid) };
+        if self.gemmi_r && !sm { self.gemmi_r_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        launch!(self, &kn(if sm { "gemmis" } else { big }), cfg(if sm { grid } else { big_grid }, 2 * GEMM_BM as u32, 0),
                 tiles, if rp { rp_wd } else { wd }, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
         // Tile lists: gemmi_* skips the tiles of at most 32 positions, which gemmis_* takes.
         if tiles != 0 {
@@ -1278,11 +1288,12 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// The kernel names to load: `cuda::kernel_names_with(false, true)` has the int8 GEMM (`gemmi_*`/`gemmis_*`), which
 /// this backend runs on the RDNA int8 dot (compat.h's `dp4a`) and load as the TU11x dp4a path does (no `gemmd_*`),
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
-fn kernel_names(wmma: bool) -> Vec<String> {
+fn kernel_names(wmma: bool, gemmi_r: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     v.extend(["rms_norm_rope_pairs", "minicpm5_sigmoid_mul"].map(String::from));
+    if gemmi_r { for n in &mut v { if let Some(ty) = n.strip_prefix("gemmi_") { *n = format!("gemmi_r_{ty}"); } } }
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
-    if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
+    if wmma && !gemmi_r { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
@@ -1298,6 +1309,10 @@ fn wmma_arch(arch: &str) -> bool {
     const ARCHS: [&str; 9] = ["gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201"];
     ARCHS.contains(&arch.split(':').next().unwrap_or(arch))
 }
+
+/// Whether `kernels.cu` compiles `gemmi_r_*` in place of `gemmi_*` for `arch` (its `GEMMI_R`): the WMMA cards whose lanes hold 8 values
+/// of K, gfx1200 and gfx1201. Loading and launching both go by this.
+fn gemmi_r_arch(arch: &str) -> bool { wmma_arch(arch) && arch.starts_with("gfx12") }
 
 impl Gpu {
     /// `attn_prefill_gather`, on the matrix cores when `wmma` and the shape is in `attn_prefill_gather_wmma`'s scope
@@ -2571,6 +2586,21 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `gemmi_r_*` replaces `gemmi_*` on the two gfx12 cards `compat.h` has the matrix cores of; every other card keeps `gemmi_*`.
+    #[test]
+    fn gemmi_r_only_on_gfx12_with_wmma() {
+        for (arch, wmma, want) in [("gfx1200", true, true), ("gfx1201", true, true), ("gfx1201:sramecc-", true, true), ("gfx1100", true, false),
+            ("gfx1151", true, false), ("gfx1152", true, false), ("gfx1030", false, false), ("gfx1033", false, false), ("gfx1010", false, false), ("gfx906", false, false),
+            ("gfx1250", false, false), ("gfx1210", false, false), ("", false, false)] {
+            assert_eq!((wmma_arch(arch), gemmi_r_arch(arch)), (wmma, want), "{arch}");
+            let v = kernel_names(wmma_arch(arch), gemmi_r_arch(arch));
+            for ty in ["q4_k", "iq2_xxs", "q8_0"] {
+                assert_eq!((v.contains(&format!("gemmi_r_{ty}")), v.contains(&format!("gemmi_{ty}"))), (want, !want), "{arch} {ty}");
+                assert!(v.contains(&format!("gemmis_{ty}")), "{arch} {ty}");
+            }
+        }
+    }
 
     #[test]
     fn copy_queue_enabled_for_early_staging_or_streaming() {
