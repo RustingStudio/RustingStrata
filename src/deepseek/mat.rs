@@ -2758,13 +2758,23 @@ pub(crate) mod dev {
             let ch = h * (dk + r * (dk + dv));
             // work: (x's place), qkv, conv out, alpha, beta, gate, read, (y's place), each `nt` rows.
             let sizes = [n_in, ch, ch, h, r * h, h * dv, h * dv];
-            if nt * sizes.iter().sum::<usize>() > g.work.len() / 4 { return None; }
+            let used = nt * sizes.iter().sum::<usize>();
+            // The prompt chunk's kernels at nt = 1: nemo_gdp runs one workgroup per head with a state row per invocation,
+            // uncoalesced, and took ~165 us a layer; the scan spreads the rows over h * dv / 4 waves. Its per-head records
+            // go to the end of `g.work`, where `nemo_gdp_new`'s caller leaves them room.
+            let scan = nt == 1 && !snap && crate::nemochonk::forward::fast() && p.be.name() == "vulkan" && dk == 128 && dv % 4 == 0 && r == 3;
+            if used + if scan { 16 * h } else { 0 } > g.work.len() / 4 { return None; }
             let at = |i: usize| g.work.addr() + 4 * (nt * sizes[..i].iter().sum::<usize>()) as u64;
             let (qkv, mixed, al, be, gt, rd) = (at(1), at(2), at(3), at(4), at(5), at(6));
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             let mv = |t: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| if nt == 1 { p.be.gemv(t, x, y) } else { p.be.gemvn(t, x, xs, y, ys, nt) };
             for (t, (y, ys)) in ts.iter().zip(outs) { mv(t, x, n_in, y, ys).ok()?; }
-            for t in 0..nt {
+            if scan {
+                p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 1, h * (1 + r)).ok()?;
+                p.be.nemo_conv_state(qkv, g.conv.addr(), ch, 1).ok()?;
+                let rec = g.work.addr() + (g.work.len() / 4 - 16 * h) as u64 * 4;
+                p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, h, dk, dv, r, 1, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            } else { for t in 0..nt {
                 let row = |a: u64, n: usize| a + 4 * (t * n) as u64;
                 p.be.conv_silu(row(qkv, ch), g.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 4, 0, conv_eps).ok()?;
                 p.be.nemo_gdp(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), row(rd, h * dv), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
@@ -2773,7 +2783,7 @@ pub(crate) mod dev {
                     p.be.dtod(&g.conv, 0, c, 0, g.conv.len()).ok()?;
                     p.be.dtod(&g.state, 0, s, 0, g.state.len()).ok()?;
                 }
-            }
+            } }
             mv(&ts[6], rd, h * dv, y, o.rows).ok()?;
             drop(owned);
             Some(())

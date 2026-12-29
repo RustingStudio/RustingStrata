@@ -959,9 +959,10 @@ impl<'a> NemoModel<'a> {
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
-        // With an MTP head the layer takes a token and its draft together and keeps the state between them.
+        // With an MTP head the layer takes a token and its draft together and keeps the state between them. The last 16 h
+        // floats: the records of one token's scan (`Dev::nemo_gdp_dev`).
         let pair = self.mtp.is_some();
-        let work = (cfg.n_embd + 2 * ch + h + r * h + 2 * h * dv + cfg.n_embd) * if pair { super::dev::ROWS } else { 1 };
+        let work = (cfg.n_embd + 2 * ch + h + r * h + 2 * h * dv + cfg.n_embd) * if pair { super::dev::ROWS } else { 1 } + 16 * h;
         let mut out = vec![];
         for (il, l) in self.layers.iter().enumerate() {
             let Mixer::Gdp { q, k, v, o, gate, alpha, beta, conv, a, dt_b, norm } = &l.mixer else { out.push(None); continue };
@@ -1009,6 +1010,7 @@ impl<'a> NemoModel<'a> {
         let nt = if self.mtp.is_some() { nd::ROWS } else { 1 };
         Some(nd::NemoDev {
             n, xs: nd::zeros(d, 3 * n * nt)?, cur: nd::zeros(d, n * nt)?, fin: nd::zeros(d, 2 * n * nt)?, upd: nd::zeros(d, n * nt)?,
+            hid: nd::zeros(d, self.layers.iter().map(|l| match &l.ffn { Some((_, _, Ffn::Dense { up, .. })) => up.rows, _ => 1 }).max().unwrap_or(1))?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, k: nd::zeros(d, cfg.head_dim * nt)?, v: nd::zeros(d, cfg.head_dim * nt)?, ik: nd::zeros(d, cfg.idx_dim * nt)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, logits: nd::zeros(d, cfg.n_vocab * nt)?,
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, ahead: nd::Ahead::new(d, nt * (cfg.n_expert + cfg.latent + n)), layers,
@@ -1898,7 +1900,7 @@ impl<'a> NemoModel<'a> {
     fn forward_dev(&mut self, toks: &[u32], want: bool, p0: usize, t0: std::time::Instant) -> Vec<f32> {
         use crate::deepseek::mat::dev;
         // What the host FFN starts from: the block input and the router input, or the signals of a MoE layer's router logits
-        // and latent (up before the mixer has run) and of its shared expert's row.
+        // and latent (up before the mixer has run) and of its shared expert's row. `None`: nothing is left to do.
         enum FfnIn { None, Host(Vec<Vec<f32>>, Vec<Vec<f32>>), Ahead(crate::backend::HostSignal, crate::backend::HostSignal) }
         let cfg = &self.cfg;
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
@@ -1911,6 +1913,8 @@ impl<'a> NemoModel<'a> {
             nd.embed(&lock(), t, &emb).expect("nemochonk: embed");
         }
         let (mut t_mix, mut t_ffn, mut t_rb) = (0f64, 0f64, 0f64);
+        // In fast mode a single token's dense FFN stays on the card on Vulkan; every other one runs from a readback (`dense`).
+        let dense_dev = nt == 1 && fast() && lock().parts[0].be.name() == "vulkan";
         // The conditions of `moe` for its device path of these few tokens.
         let ahead = nd.ahead.as_ref().filter(|_| self.device_moe && nt < gpu_moe_min() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none());
         for il in 0..cfg.n_layer {
@@ -1944,6 +1948,8 @@ impl<'a> NemoModel<'a> {
                 let t_r = std::time::Instant::now();
                 let r = match early {
                     Some((s, up_sh, down_sh)) => FfnIn::Ahead(s, nd.moe_shared_ahead(&d, il, up_sh, down_sh, nt, nt * (cfg.n_expert + cfg.latent), RELU_CLAMP, cfg.eps).expect("nemochonk: shared expert")),
+                    // Both matrices in VRAM: wholly on the card, no readback.
+                    None if dense_dev && let Some((_, _, Ffn::Dense { up, down })) = &l.ffn && nd.ffn_dense(&d, il, up, down, cfg.eps).is_some() => FfnIn::None,
                     None => l.ffn.as_ref().map_or(FfnIn::None, |_| { let (c, r) = nd.ffn_in(&d, il, nt, cfg.eps).expect("nemochonk: FFN input"); FfnIn::Host(c, r) }),
                 };
                 t_rb += t_r.elapsed().as_secs_f64();

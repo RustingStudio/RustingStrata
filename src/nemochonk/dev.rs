@@ -36,6 +36,8 @@ pub(super) struct NemoDev {
     /// For each token the block input of the FFN and the router input, `n` floats each, read back together.
     pub fin: Buf,
     pub upd: Buf,
+    /// Hidden row of a dense FFN on the device (`ffn_dense`).
+    pub hid: Buf,
     pub q: Buf,
     pub k: Buf,
     pub v: Buf,
@@ -237,6 +239,23 @@ impl NemoDev {
         let (mut curs, mut routed) = (vec![], vec![]);
         for (i, r) in rows.into_iter().enumerate() { if i % 2 == 0 { curs.push(r) } else { routed.push(r) } }
         Some((curs, routed))
+    }
+
+    /// Dense FFN of layer `il` for one token wholly on the device, queued: the block input, up, the clamped squared ReLU,
+    /// down, the stream write. None (nothing queued) unless both matrices are in VRAM on the first GPU.
+    pub fn ffn_dense(&self, d: &Dev, il: usize, up: &Mat, down: &Mat, eps: f32) -> Option<()> {
+        if !resident(d, &[up, down]) || 4 * up.rows > self.hid.len() { return None; }
+        let f = self.layers[il].ffn.as_ref()?;
+        let p = &d.parts[0];
+        let (owned, ts) = d.tensors(p, &[&[*up, *down][..]])?;
+        let b = &*p.be;
+        self.ffn_read(d, il, 1, eps)?;
+        b.gemv(&ts[0], Self::a(&self.fin), Self::a(&self.hid)).ok()?;
+        b.relu_sqr(Self::a(&self.hid), up.rows, super::RELU_CLAMP).ok()?;
+        b.gemv(&ts[1], Self::a(&self.hid), Self::a(&self.upd)).ok()?;
+        b.nemo_write(Self::a(&self.xs), f.hc.mix(), f.hc.write(), Self::a(&self.upd), self.n).ok()?;
+        drop(owned);
+        Some(())
     }
 
     /// The FFN's outputs of layer `il` go up and into the streams (queued).
