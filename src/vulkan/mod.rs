@@ -2354,11 +2354,13 @@ impl Backend for Vk {
     }
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
-        let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
+        let (nc, mut spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if w.ty.float_x() {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
-            let spec = [&spec[..], &[32 * wpb as u32]].concat();
+            spec.push(32 * wpb as u32);
+            // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
+            if x % 16 == 0 && x_stride % 4 == 0 { spec.push(1); }
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
         }
         let xq = if xq != 0 { xq } else {
@@ -3178,6 +3180,59 @@ fn evicted_vram_in(fdinfos: impl Iterator<Item = String>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Vulkan hardware"]
+    fn gemv_f_vec4_matches_scalar_for_strided_activations() -> anyhow::Result<()> {
+        let vk = Vk::new(0)?;
+        let gpu = &vk as &dyn Backend;
+        let cols = if vk.0.llama == 0 { 1056 } else { 1280 };
+        let rows = 4097;
+        let ys = rows + 3;
+        let weights: Vec<_> = (0..rows * cols).map(|i| (i % 31) as f32 / 16.0 - 1.0).collect();
+        let w = gpu.zeros::<f32>(weights.len())?;
+        gpu.put(&weights, &w, 0)?;
+        let w = GpuTensor::new(GgmlType::F32, rows, cols, w).with_scale(0.5);
+        let x = gpu.zeros::<f32>(3 * (cols + 4))?;
+        let y = gpu.zeros::<f32>(3 * ys)?;
+        let activations: Vec<_> = (0..3 * cols).map(|i| (i % 29) as f32 / 16.0 - 0.875).collect();
+        let sentinel = vec![99.0f32; 3 * ys];
+        let mut vector = Vec::new();
+        for (offset, xs, nt, vec_x) in [(0, cols + 4, 3, true), (0, cols + 1, 3, false), (1, 0, 1, false)] {
+            for t in 0..nt {
+                gpu.put(&activations[t * cols..(t + 1) * cols], &x, offset + t * xs)?;
+            }
+            gpu.put(&sentinel[..nt * ys], &y, 0)?;
+            let x_addr = x.addr() + 4 * offset as u64;
+            if nt == 1 {
+                vk.gemv(&w, x_addr, y.addr())?;
+            } else {
+                vk.gemvn(&w, x_addr, xs, y.addr(), ys, nt)?;
+            }
+            let mut spec = vk.wspec(GgmlType::F32).to_vec();
+            spec.extend([nt as u32, 256]);
+            if vec_x { spec.push(1); }
+            assert!(vk.0.st().pipes.contains_key(&("gemv_f", spec)));
+
+            let actual = gpu.get::<f32>(&y, 0, nt * ys)?;
+            for t in 0..nt {
+                let x = &activations[t * cols..(t + 1) * cols];
+                let (out, pad) = actual[t * ys..(t + 1) * ys].split_at(rows);
+                assert!(pad.iter().all(|&v| v == 99.0));
+                for row in [0, rows / 2, rows - 1] {
+                    let weight_row = &weights[row * cols..(row + 1) * cols];
+                    let expected: f32 = weight_row.iter().zip(x).map(|(&a, &b)| a * b).sum();
+                    assert_eq!(out[row], expected * w.scale, "token {t}, row {row}");
+                }
+            }
+            if vec_x {
+                vector = actual;
+            } else {
+                assert_eq!(actual, vector[..nt * ys]);
+            }
+        }
+        Ok(())
+    }
 
     /// Two files of one DRM client count once; files without the lines (other drivers, sockets) are skipped.
     #[test]
