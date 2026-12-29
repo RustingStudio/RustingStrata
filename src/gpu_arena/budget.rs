@@ -499,6 +499,25 @@ impl DeviceLedger {
         self.host_mapped_bytes = mapped_bytes;
     }
 
+    /// Update one subsystem's contribution to the host pinned and mapped counters without
+    /// overwriting bytes recorded by other subsystems (e.g. host KV alongside dense streaming).
+    pub fn update_host_memory(
+        &mut self,
+        prev_pinned: usize,
+        new_pinned: usize,
+        prev_mapped: usize,
+        new_mapped: usize,
+    ) {
+        self.host_pinned_bytes = self
+            .host_pinned_bytes
+            .saturating_sub(prev_pinned)
+            .saturating_add(new_pinned);
+        self.host_mapped_bytes = self
+            .host_mapped_bytes
+            .saturating_sub(prev_mapped)
+            .saturating_add(new_mapped);
+    }
+
     /// Reconcile the ledger against live backend `free_now` without double-counting our own
     /// committed allocations:
     /// - `expected_free = free_at_open.saturating_sub(allocated_bytes)`
@@ -1245,5 +1264,36 @@ mod tests {
         assert_eq!(ledger.external_pressure_bytes, 50 << 20);
         assert_eq!(ledger.budget.kv_cache_bytes, 256 << 20);
         assert_eq!(ledger.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn device_ledger_update_host_memory_composes_with_other_subsystems() {
+        let mut ledger = DeviceLedger::new(8 << 30, 8 << 30, 512 << 20, false, StorageStrategy::Contiguous);
+
+        // Dense streaming (#472) registers pinned + mapped host memory first.
+        ledger.update_host_memory(0, 64 << 20, 0, 128 << 20);
+        assert_eq!(ledger.host_pinned_bytes, 64 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 128 << 20);
+
+        // Host KV adds its mapped allocation without overwriting dense streaming.
+        ledger.update_host_memory(0, 0, 0, 512 << 20);
+        assert_eq!(ledger.host_pinned_bytes, 64 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 640 << 20);
+
+        // Host KV resizes downward; dense streaming's pinned and mapped bytes remain intact.
+        ledger.update_host_memory(0, 0, 512 << 20, 256 << 20);
+        assert_eq!(ledger.host_pinned_bytes, 64 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 384 << 20);
+
+        // Dense streaming updates its pinned/mapped share; host KV's 256 MiB remains intact.
+        ledger.update_host_memory(64 << 20, 32 << 20, 128 << 20, 0);
+        assert_eq!(ledger.host_pinned_bytes, 32 << 20);
+        assert_eq!(ledger.host_mapped_bytes, 256 << 20);
+
+        // Releasing dense streaming leaves only host KV.
+        ledger.update_host_memory(32 << 20, 0, 0, 0);
+        assert_eq!(ledger.host_pinned_bytes, 0);
+        assert_eq!(ledger.host_mapped_bytes, 256 << 20);
+        assert_eq!(ledger.allocated_bytes(), 0);
     }
 }

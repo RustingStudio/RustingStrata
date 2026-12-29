@@ -382,6 +382,9 @@ pub trait Backend: Send {
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
     /// This process's device memory in use, as the driver counts it; None when unknown.
     fn mem_used(&self) -> Option<usize> { None }
+    /// Whether this device uses Unified Memory Architecture (host-backed allocations share physical
+    /// memory with device allocations). Discrete GPUs return `false`.
+    fn is_uma(&self) -> bool { false }
     /// Device-local bytes the driver's budget still counts as used although they were freed recently and the device
     /// has been synchronised since.
     fn freed_recent(&self) -> usize { 0 }
