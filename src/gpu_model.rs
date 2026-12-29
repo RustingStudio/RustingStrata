@@ -125,6 +125,15 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
+/// Skip generic `attq` production in `attn_decode_q` only where Mellum's output projection demonstrably does not consume it.
+fn skip_mellum_attq_for(arch: &str, gemv_needs_float_input: bool, o_ty: GgmlType) -> bool {
+    arch == crate::mellum::config::ARCH && (o_ty.float_x() || gemv_needs_float_input)
+}
+
+fn skip_mellum_attq(arch: &str, g: &dyn Backend, o_ty: GgmlType) -> bool {
+    skip_mellum_attq_for(arch, g.gemv_needs_float_input(o_ty), o_ty)
+}
+
 use crate::gpu_arena::weights as arena;
 mod dense_stream;
 mod dense_stream_runtime;
@@ -7245,11 +7254,12 @@ impl<'a> GpuModel<'a> {
                     let out_gemm = vg && (nh * hd) % 64 == 0;
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), &kc[self.cur], &vc[self.cur], if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
+                    let attq = if out_gemm || dense.is_some() || skip_mellum_attq(&c.arch, g.as_ref(), o.ty) { 0 } else { p("attq") };
                     let aq = if host { 0 } else if paged {
                         g.attn_decode_q_paged(p("q"), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
-                            1.0 / (hd as f32).sqrt(), gq, nt, page_size, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)?
+                            1.0 / (hd as f32).sqrt(), gq, nt, page_size, attq, sel, sst, sink_addr, win)?
                     } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
-                                             1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
+                                             1.0 / (hd as f32).sqrt(), gq, nt, attq, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
                     } else if aq != 0 {
@@ -7719,6 +7729,34 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
+
+    #[test]
+    fn skip_mellum_attq_only_for_unused_mellum_o_proj() {
+        use GgmlType::*;
+        // Mellum: skip generic attq only when output projection uses float or Q8_1 input.
+        for ty in [F32, F16, BF16, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
+            let needs_float = crate::vulkan::mellum_q8_1_input(true, ty);
+            assert!(
+                super::skip_mellum_attq_for(crate::mellum::config::ARCH, needs_float, ty),
+                "Mellum o_proj {ty:?} should skip unused generic attq",
+            );
+        }
+        // Mellum ordinary/IQ types that still consume generic attq must keep producing it.
+        for ty in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4NL] {
+            let needs_float = crate::vulkan::mellum_q8_1_input(true, ty);
+            assert!(
+                !super::skip_mellum_attq_for(crate::mellum::config::ARCH, needs_float, ty),
+                "Mellum o_proj {ty:?} still consumes generic attq",
+            );
+        }
+        // Non-Mellum architectures remain unconditionally unchanged.
+        for arch in ["qwen3", "qwen3moe", "llama", "deepseek2"] {
+            for ty in [F32, F16, BF16, Q4_0, Q8_0, Q2K, Q4K, Q5K, Q6K] {
+                assert!(!super::skip_mellum_attq_for(arch, false, ty), "{arch} {ty:?}");
+                assert!(!super::skip_mellum_attq_for(arch, true, ty), "{arch} {ty:?}");
+            }
+        }
+    }
 
     /// A registration thread that the system refuses (on Linux here for its stack) leaves none behind and no error; one that starts is
     /// told to stop and joined on drop.

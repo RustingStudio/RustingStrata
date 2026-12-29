@@ -359,6 +359,79 @@ const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
 /// Bytes of the quantized-x scratch buffer.
 const XQ: usize = 4 << 20;
 
+const BATCH_XQ_FMT_Q8_1: u8 = 1;
+
+/// Key for batch-scoped reuse of the private `Vk.1` (`XQ`) scratch buffer after a `Q8_1` `quant_xq` write.
+/// Valid only inside an active `Vk::batch`, outside graph recording, and without shared Vulkan handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchQ8_1Key {
+    src_x: u64,
+    eff_stride: usize,
+    input_rows: usize,
+    cols: usize,
+    format: u8,
+}
+
+impl BatchQ8_1Key {
+    fn new(src_x: u64, x_stride: usize, input_rows: usize, cols: usize, format: u8) -> Self {
+        Self {
+            src_x,
+            eff_stride: if input_rows <= 1 { 0 } else { x_stride },
+            input_rows,
+            cols,
+            format,
+        }
+    }
+
+    fn src_bytes(self) -> u64 {
+        f32_span_bytes(self.input_rows, self.eff_stride, self.cols)
+    }
+}
+
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 { return false; }
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
+}
+
+fn f32_span_bytes(rows: usize, stride: usize, cols: usize) -> u64 {
+    if rows == 0 || cols == 0 { return 0; }
+    let eff_stride = if rows <= 1 { 0 } else { stride };
+    let elems = (rows - 1).saturating_mul(eff_stride).saturating_add(cols);
+    (elems as u64).saturating_mul(4)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BatchQ8_1State {
+    entry: Option<(u64, BatchQ8_1Key)>,
+}
+
+impl BatchQ8_1State {
+    fn clear(&mut self) { self.entry = None; }
+
+    fn is_hit(&self, in_batch: bool, recording_graph: bool, shared: bool, scratch_addr: u64, key: BatchQ8_1Key) -> bool {
+        in_batch && !recording_graph && !shared && key.format == BATCH_XQ_FMT_Q8_1 && self.entry == Some((scratch_addr, key))
+    }
+
+    fn record(&mut self, in_batch: bool, recording_graph: bool, shared: bool, scratch_addr: u64, key: BatchQ8_1Key) {
+        if in_batch && !recording_graph && !shared && key.format == BATCH_XQ_FMT_Q8_1 {
+            self.entry = Some((scratch_addr, key));
+        } else {
+            self.entry = None;
+        }
+    }
+
+    fn invalidate_if_overlaps(&mut self, dst_addr: u64, dst_bytes: u64) {
+        let Some((scratch_addr, key)) = self.entry else { return; };
+        if ranges_overlap(dst_addr, dst_bytes, key.src_x, key.src_bytes())
+            || ranges_overlap(dst_addr, dst_bytes, scratch_addr, XQ as u64)
+        {
+            self.entry = None;
+        }
+    }
+}
+
 struct Inner {
     timeline: Arc<()>,
     _entry: ash::Entry,
@@ -510,13 +583,20 @@ struct State {
     graphs: HashMap<u64, vk::CommandBuffer>,
     /// The graph being recorded; ops go there instead of `cur`.
     rec: Option<vk::CommandBuffer>,
-    /// Inside `batch`: dispatches get no barrier after them (except `quant_xq`, read by the GEMV after it).
+    /// Inside `batch`: dispatches get no barrier after them (except `quant_xq`, read by the GEMV after it). Repeated
+    /// immutable Q8_1 projections in the same batch may reuse `Vk.1` via `batch_q8_1`.
     batch: bool,
     /// Shared `Vk.1` scratch has been written inside the active `batch`; a later `quant_xq` into `Vk.1` in the same
     /// batch must emit a compute barrier first so earlier in-flight GEMVs finish reading it.
     batch_xq_used: bool,
     #[cfg(test)]
     batch_xq_prebarriers: usize,
+    /// Set once `Vk::share()` clones this handle; disables batch-scoped `Vk.1` reuse conservatively.
+    shared: bool,
+    /// Batch-scoped `Q8_1` scratch state in `Vk.1` (`self.1`), cleared on entry, exit, error, and writes.
+    batch_q8_1: BatchQ8_1State,
+    #[cfg(test)]
+    quant_q8_1_dispatches: usize,
     /// Inside `beside` (with a transfer queue): staged copies go to `tcur` on the transfer queue, after the compute
     /// submit `bwait` (the work before `beside`).
     beside: bool,
@@ -580,6 +660,7 @@ struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, 
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
+        st.batch_q8_1.clear();
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
         if self.host != 0 { st.hosts.remove(&self.host); crate::weights::driver_memory(self.host, 0); }
@@ -1091,7 +1172,7 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, beside: false, tpool, tcur: None,
+        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, shared: false, batch_q8_1: BatchQ8_1State::default(), #[cfg(test)] quant_q8_1_dispatches: 0, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
@@ -1566,6 +1647,7 @@ impl Inner {
     /// Submit and wait for everything queued.
     fn flush(&self, st: &mut State) -> anyhow::Result<()> {
         ensure!(st.rec.is_none(), "a host copy or sync while recording a graph");
+        st.batch_q8_1.clear();
         self.tsubmit(st)?;
         self.submit(st, None, true)
     }
@@ -1739,6 +1821,9 @@ impl Vk {
         for a in args { a.put(&mut pc) }
         assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
         let mut st = self.0.st();
+        if !matches!(name, "gemv_q" | "gemv_f" | "moe_gemv_q" | "moe_gemv_f") {
+            st.batch_q8_1.clear();
+        }
         let p = self.0.pipeline(&mut st, name, spec)?;
         let cb = self.0.cb(&mut st)?;
         let d = &self.0.dev;
@@ -1802,6 +1887,7 @@ impl Vk {
         for a in args { a.put(&mut pc) }
         assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         let p = self.0.pipeline(&mut st, name, spec)?;
         let cb = self.0.cb(&mut st)?;
         let d = &self.0.dev;
@@ -1832,6 +1918,7 @@ impl Vk {
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
         let mut owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes }, host: 0 };
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         st.bufs.insert(addr, (buf, bytes, heap));
         let mut ptr = std::ptr::null_mut();
         if host {
@@ -1914,11 +2001,28 @@ impl Vk {
     fn quant_projection(&self, ty: GgmlType, x: u64, xs: usize, cols: usize, nt: usize) -> anyhow::Result<()> {
         let out = self.1.addr();
         if self.gemv_needs_float_input(ty) {
+            let key = BatchQ8_1Key::new(x, xs, nt, cols, BATCH_XQ_FMT_Q8_1);
+            {
+                let st = self.0.st();
+                if st.batch_q8_1.is_hit(st.batch, st.rec.is_some(), st.shared, out, key) {
+                    return Ok(());
+                }
+            }
             self.run("quant_xq", &[0, 1], [cols.div_ceil(256), nt, 1],
-                &[&x, &out, &0u64, &(xs as u32), &(cols as u32)])
+                &[&x, &out, &0u64, &(xs as u32), &(cols as u32)])?;
+            let mut st = self.0.st();
+            #[cfg(test)]
+            { st.quant_q8_1_dispatches += 1; }
+            st.batch_q8_1.record(st.batch, st.rec.is_some(), st.shared, out, key);
+            Ok(())
         } else {
+            self.0.st().batch_q8_1.clear();
             self.quant_xq(x, xs, cols, nt, out)
         }
+    }
+
+    fn invalidate_batch_q8_1_overlap(&self, dst_addr: u64, dst_bytes: u64) {
+        self.0.st().batch_q8_1.invalidate_if_overlaps(dst_addr, dst_bytes);
     }
 
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {
@@ -2303,6 +2407,11 @@ impl Backend for Vk {
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
     }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
+        {
+            let mut st = self.0.st();
+            st.shared = true;
+            st.batch_q8_1.clear();
+        }
         let v = Vk(
             self.0.clone(),
             self.1.clone(),
@@ -2372,6 +2481,7 @@ impl Backend for Vk {
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         if st.step_pos.is_some_and(|(a, _)| dst.addr() + off as u64 == a) { st.step_pos = None; }
         // A small copy goes inline into the open command buffer, with no staging round trip and no wait: the next
         // submit (a graph replay or a flush) carries it.
@@ -2473,6 +2583,7 @@ impl Backend for Vk {
         ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
         if bytes == 0 { return Ok(()); }
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         let (s, so) = st.find(src.addr() + src_off as u64, bytes)?;
         let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
         let cb = self.0.cb(&mut st)?;
@@ -2489,6 +2600,7 @@ impl Backend for Vk {
         let tail = len % 4;
         {
             let mut st = self.0.st();
+            st.batch_q8_1.clear();
             let (b, o) = st.find(dst.addr(), len)?;
             ensure!(o % 4 == 0, "memset: offset {o} is not 4-byte aligned");
             if len >= 4 {
@@ -2574,11 +2686,13 @@ impl Backend for Vk {
                     let mut st = self.inner.st();
                     st.batch = self.prev;
                     if !self.prev { st.batch_xq_used = false; }
+                    st.batch_q8_1.clear();
                 }
             }
         }
         let prev = {
             let mut st = self.0.st();
+            st.batch_q8_1.clear();
             let prev = std::mem::replace(&mut st.batch, true);
             if !prev { st.batch_xq_used = false; }
             prev
@@ -2587,10 +2701,13 @@ impl Backend for Vk {
         let r = f();
         let mut st = self.0.st();
         st.batch = prev;
-        st.batch_xq_used = false;
+        if !prev { st.batch_xq_used = false; }
+        st.batch_q8_1.clear();
         guard.active = false;
-        let cb = self.0.cb(&mut st)?;
-        self.0.barrier(cb, false);
+        if !prev {
+            let cb = self.0.cb(&mut st)?;
+            self.0.barrier(cb, false);
+        }
         r
     }
     fn beside_overlaps(&self) -> bool { self.0.tq.is_some() }
@@ -2658,6 +2775,7 @@ impl Backend for Vk {
             return Ok(());
         }
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         ensure!(!st.beside, "htod_side_many inside beside");
         let mut runs: Vec<((vk::Buffer, vk::Buffer), Vec<vk::BufferCopy>)> = vec![];
         let mut bytes = 0;
@@ -2777,6 +2895,7 @@ impl Backend for Vk {
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         if let Some(&g) = st.graphs.get(&key) { return self.0.enqueue_cb(&mut st, Some(g)); }
         if std::env::var_os("STRATA_NO_GRAPH").is_some() { drop(st); return f(); }
         let c = unsafe { self.0.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(st.gpool)
@@ -2789,6 +2908,7 @@ impl Backend for Vk {
         let r = f();
         let mut st = self.0.st();
         st.rec = None;
+        st.batch_q8_1.clear();
         self.0.end_cond(&mut st, c);
         unsafe { self.0.dev.end_command_buffer(c) }?;
         if let Err(e) = r { unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) }; return Err(e); }
@@ -2873,6 +2993,7 @@ impl Backend for Vk {
             spec.push(32 * wpb as u32);
             // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
             if x % 16 == 0 && xs % 4 == 0 { spec.push(1); }
+            self.invalidate_batch_q8_1_overlap(y, f32_span_bytes(nt, y_stride.max(w.rows), w.rows));
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(xs as u32), &(y_stride.max(w.rows) as u32), &nc, &(w.rows as u32), &w.scale]);
         }
         let xq = if xq != 0 && !self.gemv_needs_float_input(w.ty) { xq } else {
@@ -2882,6 +3003,7 @@ impl Backend for Vk {
         };
         let split = self.gemv_split(w.rows, w.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.invalidate_batch_q8_1_overlap(y, f32_span_bytes(nt, y_stride.max(w.rows), w.rows));
         self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
@@ -2898,6 +3020,8 @@ impl Backend for Vk {
         };
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.invalidate_batch_q8_1_overlap(ya, f32_span_bytes(nt, a.rows, a.rows));
+        self.invalidate_batch_q8_1_overlap(yb, f32_span_bytes(nt, b.rows, b.rows));
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &0.0f32])
     }
@@ -2914,6 +3038,8 @@ impl Backend for Vk {
         };
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.invalidate_batch_q8_1_overlap(ya, f32_span_bytes(nt, a.rows, a.rows));
+        self.invalidate_batch_q8_1_overlap(yb, f32_span_bytes(nt, b.rows, b.rows));
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &sc])?;
         Ok(true)
@@ -2931,6 +3057,7 @@ impl Backend for Vk {
             self.quant_projection(w.ty, x, x_stride.max(w.cols), w.cols, nt)?;
             self.1.addr()
         };
+        self.invalidate_batch_q8_1_overlap(y, f32_span_bytes(nt, n_rows, n_rows));
         self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
@@ -4175,6 +4302,7 @@ impl Vk {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, input_rows) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
+        let y_bytes = f32_span_bytes(k, rows, rows);
         // The reference indexed GEMV selects MMVQ using the token dimension (src1->ne[2]).
         // Down projections have one distinct activation row per routed expert.
         if float_down || ty.float_x() || self.mellum_q8_float_gemv(ty, cols, tokens) {
@@ -4186,6 +4314,8 @@ impl Vk {
             } else {
                 (ws.to_vec(), 1usize, rows)
             };
+            self.invalidate_batch_q8_1_overlap(y, y_bytes);
+            if pair.is_some() { self.invalidate_batch_q8_1_overlap(y.wrapping_add(y2 as u64), y_bytes); }
             return self.run("moe_gemv_f", &spec, [grid_x, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
                 &(x_stride as u32), &(rows as u32), &nc, &(xg as u32), &(rpw as u32)]);
         }
@@ -4209,6 +4339,8 @@ impl Vk {
             (4096 / cols).max(1)
         };
         let z = if pair.is_some() { 2 } else { 1 };
+        self.invalidate_batch_q8_1_overlap(y, y_bytes);
+        if pair.is_some() { self.invalidate_batch_q8_1_overlap(y.wrapping_add(y2 as u64), y_bytes); }
         self.run("moe_gemv_q", &spec, [rows.div_ceil(8 * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
             &(rows as u32), &nc, &(xg as u32), &(input_rows as u32), &(rpw as u32)])
     }
@@ -7529,5 +7661,352 @@ fn mellum_vulkan_router_parity() -> anyhow::Result<()> {
         }
         assert!(max_ulp <= *ulp_tol && max_abs <= *abs_tol, "{name}: max_ulp={max_ulp} (tol {ulp_tol}), max_abs={max_abs:.3e} (tol {abs_tol:.3e})");
     }
+    Ok(())
+}
+
+#[test]
+fn mellum_vulkan_batch_q8_1_reuse_contract() {
+    const SCRATCH: u64 = 0x1_0000_0000;
+    const SRC_A: u64 = 0x2_0000_0000;
+    const SRC_B: u64 = 0x2_0010_0000;
+    let mut state = BatchQ8_1State::default();
+
+    // Outside batch: never records and never hits.
+    let k1 = BatchQ8_1Key::new(SRC_A, 2304, 1, 2304, BATCH_XQ_FMT_Q8_1);
+    state.record(false, false, false, SCRATCH, k1);
+    assert_eq!(state, BatchQ8_1State::default());
+    assert!(!state.is_hit(false, false, false, SCRATCH, k1));
+
+    // Inside batch: same key hits, and single-row stride normalizes (0 == 2304).
+    state.record(true, false, false, SCRATCH, k1);
+    assert!(state.is_hit(true, false, false, SCRATCH, k1));
+    assert!(state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 0, 1, 2304, BATCH_XQ_FMT_Q8_1)));
+    assert!(state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 4608, 1, 2304, BATCH_XQ_FMT_Q8_1)));
+
+    // Different-key misses: source, input rows, cols, format, scratch address.
+    assert!(!state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_B, 2304, 1, 2304, BATCH_XQ_FMT_Q8_1)));
+    assert!(!state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 2304, 2, 2304, BATCH_XQ_FMT_Q8_1)));
+    assert!(!state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 2304, 1, 2560, BATCH_XQ_FMT_Q8_1)));
+    assert!(!state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 2304, 1, 2304, 0)));
+    assert!(!state.is_hit(true, false, false, SCRATCH + 4096, k1));
+
+    // Logical token vs expert rows: gate/up (k=8, xg=8 -> input_rows=1) must miss against down (k=8, xg=1 -> input_rows=8).
+    let k_expert_down = BatchQ8_1Key::new(SRC_A, 2304, 8, 2304, BATCH_XQ_FMT_Q8_1);
+    assert!(!state.is_hit(true, false, false, SCRATCH, k_expert_down));
+
+    // Graph recording and shared Vulkan handles conservatively disable reuse.
+    assert!(!state.is_hit(true, true, false, SCRATCH, k1));
+    assert!(!state.is_hit(true, false, true, SCRATCH, k1));
+    let mut rec_state = BatchQ8_1State::default();
+    rec_state.record(true, true, false, SCRATCH, k1);
+    assert_eq!(rec_state, BatchQ8_1State::default());
+    rec_state.record(true, false, true, SCRATCH, k1);
+    assert_eq!(rec_state, BatchQ8_1State::default());
+
+    // Multi-row effective stride discriminates packed vs strided layouts.
+    let k_packed = BatchQ8_1Key::new(SRC_A, 2304, 4, 2304, BATCH_XQ_FMT_Q8_1);
+    let k_strided = BatchQ8_1Key::new(SRC_A, 4608, 4, 2304, BATCH_XQ_FMT_Q8_1);
+    state.record(true, false, false, SCRATCH, k_strided);
+    assert!(state.is_hit(true, false, false, SCRATCH, k_strided));
+    assert!(!state.is_hit(true, false, false, SCRATCH, k_packed));
+    assert_eq!(k_strided.src_bytes(), ((3 * 4608 + 2304) * 4) as u64);
+
+    // Output-overlap invalidation: disjoint writes preserve state; source or scratch overlaps clear it.
+    state.invalidate_if_overlaps(SRC_A - 4096, 4096);
+    assert!(state.is_hit(true, false, false, SCRATCH, k_strided));
+    state.invalidate_if_overlaps(SRC_A + k_strided.src_bytes(), 4096);
+    assert!(state.is_hit(true, false, false, SCRATCH, k_strided));
+    state.invalidate_if_overlaps(SCRATCH + XQ as u64, 4096);
+    assert!(state.is_hit(true, false, false, SCRATCH, k_strided));
+
+    // Overlapping last row of strided source clears state.
+    state.invalidate_if_overlaps(SRC_A + k_strided.src_bytes() - 4, 64);
+    assert_eq!(state, BatchQ8_1State::default());
+
+    // Overlapping scratch clears state.
+    state.record(true, false, false, SCRATCH, k1);
+    state.invalidate_if_overlaps(SCRATCH + (XQ as u64) - 16, 32);
+    assert_eq!(state, BatchQ8_1State::default());
+
+    // Batch exit / error clears state.
+    state.record(true, false, false, SCRATCH, k1);
+    state.clear();
+    assert!(!state.is_hit(true, false, false, SCRATCH, k1));
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_batch_q8_1_reuse_and_invalidation() -> anyhow::Result<()> {
+    const COLS: usize = 2304;
+    const COLS2: usize = 2560;
+    const ROWS: usize = 32;
+    const TOP_K: usize = 8;
+
+    let make_q2k = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 256;
+        let row_bytes = blocks * GgmlType::Q2K.block_bytes();
+        let mut out = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let blk = &mut out[r * row_bytes + b * 84..][..84];
+                for s in 0..16 { blk[s] = (((r + b + s + seed) % 7 + 1) | (((r + b * 3 + s + seed) % 5 + 1) << 4)) as u8; }
+                for q in 0..64 { blk[16 + q] = ((r * 13 + b * 7 + q * 5 + seed) & 0xFF) as u8; }
+                let d = half::f16::from_f32((1 + (r + b + seed) % 5) as f32 / 64.0).to_bits().to_le_bytes();
+                let dm = half::f16::from_f32((1 + (r * 3 + b + seed) % 4) as f32 / 128.0).to_bits().to_le_bytes();
+                blk[80..82].copy_from_slice(&d);
+                blk[82..84].copy_from_slice(&dm);
+            }
+        }
+        out
+    };
+    let make_q3k = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 256;
+        let row_bytes = blocks * GgmlType::Q3K.block_bytes();
+        let mut out = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let blk = &mut out[r * row_bytes + b * 110..][..110];
+                for i in 0..32 { blk[i] = ((r * 11 + b * 5 + i + seed) & 0xFF) as u8; }
+                for i in 0..64 { blk[32 + i] = ((r * 7 + b * 13 + i * 3 + seed) & 0xFF) as u8; }
+                for i in 0..12 { blk[96 + i] = ((r * 3 + b + i * 9 + seed) & 0xFF) as u8; }
+                let d = half::f16::from_f32((1 + (r + b * 2 + seed) % 5) as f32 / 64.0).to_bits().to_le_bytes();
+                blk[108..110].copy_from_slice(&d);
+            }
+        }
+        out
+    };
+    let make_q4_0 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 32;
+        let row_bytes = blocks * GgmlType::Q4_0.block_bytes();
+        let mut out = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let blk = &mut out[r * row_bytes + b * 18..][..18];
+                let d = half::f16::from_f32((1 + (r + b + seed) % 5) as f32 / 64.0).to_bits().to_le_bytes();
+                blk[0..2].copy_from_slice(&d);
+                for j in 0..16 { blk[2 + j] = (((j + b + r + seed) & 15) | (((j * 3 + seed) & 15) << 4)) as u8; }
+            }
+        }
+        out
+    };
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+    let mut vk = Vk::new(0)?;
+    vk.set_mellum_projections();
+    if vk.mellum_q8_float_gemv(GgmlType::Q2K, COLS, 1) || vk.mellum_q8_float_gemv(GgmlType::Q3K, COLS, 1) {
+        eprintln!("SKIP: Vulkan device uses float fallback for Mellum Q2K/Q3K at cols={COLS}");
+        return Ok(());
+    }
+    let gpu = &vk as &dyn Backend;
+    let q8_count = || vk.0.st().quant_q8_1_dispatches;
+
+    let upload_tensor = |ty: GgmlType, rows: usize, cols: usize, raw: &[u8]| -> anyhow::Result<GpuTensor> {
+        let b = gpu.zeros::<u8>(raw.len())?;
+        gpu.put(raw, &b, 0)?;
+        Ok(GpuTensor::new(ty, rows, cols, b))
+    };
+    let w_q = upload_tensor(GgmlType::Q2K, ROWS, COLS, &make_q2k(ROWS, COLS, 1))?;
+    let w_k = upload_tensor(GgmlType::Q2K, ROWS, COLS, &make_q2k(ROWS, COLS, 2))?;
+    let w_v = upload_tensor(GgmlType::Q3K, ROWS, COLS, &make_q3k(ROWS, COLS, 3))?;
+    let w_cols2 = upload_tensor(GgmlType::Q2K, ROWS, COLS2, &make_q2k(ROWS, COLS2, 4))?;
+    let w_q4_0 = upload_tensor(GgmlType::Q4_0, ROWS, COLS, &make_q4_0(ROWS, COLS, 5))?;
+    let f32_w_data: Vec<f32> = (0..ROWS * COLS).map(|i| ((i * 17 + 3) % 31) as f32 / 32.0 - 0.5).collect();
+    let f32_w_buf = gpu.zeros::<f32>(f32_w_data.len())?;
+    gpu.put(&f32_w_data, &f32_w_buf, 0)?;
+    let w_f32 = GpuTensor::new(GgmlType::F32, ROWS, COLS, f32_w_buf);
+
+    let x_data: Vec<f32> = (0..TOP_K * COLS2).map(|i| ((i * 13 + 5) % 29) as f32 / 16.0 - 0.875).collect();
+    let x2_data: Vec<f32> = (0..2 * COLS).map(|i| ((i * 19 + 11) % 31) as f32 / 16.0 - 0.9375).collect();
+    let delta_data: Vec<f32> = (0..COLS).map(|i| ((i * 7 + 1) % 17) as f32 / 32.0 - 0.25).collect();
+    let x_buf = gpu.zeros::<f32>(x_data.len())?;
+    let x2_buf = gpu.zeros::<f32>(x2_data.len())?;
+    let x_mut = gpu.zeros::<f32>(COLS)?;
+    let delta_buf = gpu.zeros::<f32>(COLS)?;
+    gpu.put(&x_data, &x_buf, 0)?;
+    gpu.put(&x2_data, &x2_buf, 0)?;
+    gpu.put(&delta_data, &delta_buf, 0)?;
+
+    let (yq_ref, yk_ref, yv_ref, yf_ref) = (gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?);
+    let (yq_got, yk_got, yv_got, yf_got) = (gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?);
+
+    // 1. Same-key Q/K/V reuse inside batch: mv2(Q, K) + mv(V) runs quant_xq(Q8_1) once and matches unbatched bits.
+    let c0 = q8_count();
+    gpu.gemvq2(&w_q, &w_k, x_buf.addr(), COLS, 0, yq_ref.addr(), yk_ref.addr(), 1)?;
+    gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    assert_eq!(q8_count() - c0, 2, "unbatched Q/K/V must quantize twice");
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq2(&w_q, &w_k, x_buf.addr(), COLS, 0, yq_got.addr(), yk_got.addr(), 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 1, "batched immutable Q/K/V must quantize once");
+    assert_eq!(bits(&gpu.get::<f32>(&yq_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yq_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yk_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yk_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // 2. Mixed float (gemv_f) + Q8_1 consumers in the same batch keep reuse intact.
+    gpu.gemvq(&w_f32, x_buf.addr(), COLS, 0, yf_ref.addr(), ROWS, 1)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_f32, x_buf.addr(), COLS, 0, yf_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 1, "intervening float gemv_f with disjoint output must preserve Q8_1 reuse");
+    assert_eq!(bits(&gpu.get::<f32>(&yq_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yq_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yf_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yf_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // 3. Different-key misses: source address, effective stride (nt=2), input_rows, cols, and format (generic Q4_0).
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x2_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "different source address must miss");
+
+    gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_ref.addr(), ROWS, 2)?;
+    gpu.gemvq(&w_v, x_buf.addr(), 2 * COLS, 0, yv_ref.addr(), ROWS, 2)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 2)?;
+        gpu.gemvq(&w_v, x_buf.addr(), 2 * COLS, 0, yv_got.addr(), ROWS, 2)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "different effective stride for nt=2 must miss");
+    assert_eq!(bits(&gpu.get::<f32>(&yq_got, 0, 2 * ROWS)?), bits(&gpu.get::<f32>(&yq_ref, 0, 2 * ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, 2 * ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, 2 * ROWS)?));
+
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 2)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "different input_rows must miss");
+
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_cols2, x_buf.addr(), COLS2, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "different cols must miss");
+
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_q4_0, x_buf.addr(), COLS, 0, yk_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "generic quant_xq format write must invalidate Q8_1 scratch");
+
+    // 4. Batch error cleans up batch flag and reuse state.
+    let c0 = q8_count();
+    let err = gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        anyhow::bail!("injected batch error")
+    });
+    assert!(err.is_err());
+    assert!(!vk.0.st().batch && vk.0.st().batch_q8_1 == BatchQ8_1State::default());
+    assert_eq!(q8_count() - c0, 1);
+    gpu.batch(&mut || gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1))?;
+    assert_eq!(q8_count() - c0, 2, "subsequent batch must not reuse state from failed batch");
+
+    // 5. Source overwrite (non-GEMV op and in-place GEMV output) and scratch overwrite invalidate reuse.
+    gpu.put(&x_data[..COLS], &x_mut, 0)?;
+    gpu.add(x_mut.addr(), delta_buf.addr(), COLS)?;
+    gpu.gemvq(&w_v, x_mut.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    gpu.put(&x_data[..COLS], &x_mut, 0)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_mut.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.add(x_mut.addr(), delta_buf.addr(), COLS)?;
+        gpu.gemvq(&w_v, x_mut.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "intervening source mutation must invalidate Q8_1 reuse");
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // In-place GEMV output aliasing source x_mut.
+    gpu.put(&x_data[..COLS], &x_mut, 0)?;
+    gpu.gemvq(&w_q, x_mut.addr(), COLS, 0, x_mut.addr(), ROWS, 1)?;
+    gpu.gemvq(&w_v, x_mut.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    gpu.put(&x_data[..COLS], &x_mut, 0)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_mut.addr(), COLS, 0, x_mut.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_mut.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "GEMV output overlapping source must invalidate Q8_1 reuse");
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // Float GEMV output overwriting private Vk.1 scratch.
+    gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_f32, x_buf.addr(), COLS, 0, vk.1.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "write overlapping Vk.1 scratch must invalidate Q8_1 reuse");
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // 6. Routed MoE gate/up reuse vs logical token count vs expert rows.
+    let stride_q2k = (ROWS * (COLS / 256) * GgmlType::Q2K.block_bytes()).next_multiple_of(32);
+    let stride_q3k = (ROWS * (COLS / 256) * GgmlType::Q3K.block_bytes()).next_multiple_of(32);
+    let mut mg_raw = vec![0u8; TOP_K * stride_q2k];
+    let mut mu_raw = vec![0u8; TOP_K * stride_q3k];
+    for e in 0..TOP_K {
+        let g = make_q2k(ROWS, COLS, 10 + e);
+        let u = make_q3k(ROWS, COLS, 20 + e);
+        mg_raw[e * stride_q2k..][..g.len()].copy_from_slice(&g);
+        mu_raw[e * stride_q3k..][..u.len()].copy_from_slice(&u);
+    }
+    let mg_buf = gpu.zeros::<u8>(mg_raw.len())?;
+    let mu_buf = gpu.zeros::<u8>(mu_raw.len())?;
+    let ids_buf = gpu.zeros::<i32>(TOP_K)?;
+    gpu.put(&mg_raw, &mg_buf, 0)?;
+    gpu.put(&mu_raw, &mu_buf, 0)?;
+    gpu.put(&(0..TOP_K as i32).collect::<Vec<_>>(), &ids_buf, 0)?;
+    let (ye_g_ref, ye_u_ref, ye_d_ref) = (gpu.zeros::<f32>(TOP_K * ROWS)?, gpu.zeros::<f32>(TOP_K * ROWS)?, gpu.zeros::<f32>(TOP_K * ROWS)?);
+    let (ye_g_got, ye_u_got, ye_d_got) = (gpu.zeros::<f32>(TOP_K * ROWS)?, gpu.zeros::<f32>(TOP_K * ROWS)?, gpu.zeros::<f32>(TOP_K * ROWS)?);
+
+    gpu.moe_gemv(GgmlType::Q2K, ROWS, COLS, mg_buf.addr(), stride_q2k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_g_ref.addr(), None, 0)?;
+    gpu.moe_gemv(GgmlType::Q3K, ROWS, COLS, mu_buf.addr(), stride_q3k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_u_ref.addr(), None, 0)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.moe_gemv(GgmlType::Q2K, ROWS, COLS, mg_buf.addr(), stride_q2k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_g_got.addr(), None, 0)?;
+        gpu.moe_gemv(GgmlType::Q3K, ROWS, COLS, mu_buf.addr(), stride_q3k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_u_got.addr(), None, 0)
+    })?;
+    assert_eq!(q8_count() - c0, 1, "batched routed gate/up (input_rows=1) must quantize once");
+    assert_eq!(bits(&gpu.get::<f32>(&ye_g_got, 0, TOP_K * ROWS)?), bits(&gpu.get::<f32>(&ye_g_ref, 0, TOP_K * ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&ye_u_got, 0, TOP_K * ROWS)?), bits(&gpu.get::<f32>(&ye_u_ref, 0, TOP_K * ROWS)?));
+
+    // Gate (k=8, xg=8 -> input_rows=1, tokens=1) followed by down-style (k=8, xg=1 -> input_rows=8, tokens=1): MUST miss!
+    vk.moe_gemv_nm(GgmlType::Q3K, ROWS, COLS, mu_buf.addr(), stride_q3k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, 1, ye_d_ref.addr(), None, 0, 1, false)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        vk.moe_gemv_nm(GgmlType::Q2K, ROWS, COLS, mg_buf.addr(), stride_q2k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_g_got.addr(), None, 0, 1, false)?;
+        vk.moe_gemv_nm(GgmlType::Q3K, ROWS, COLS, mu_buf.addr(), stride_q3k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, 1, ye_d_got.addr(), None, 0, 1, false)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "expert-row input (input_rows=8, tokens=1) must not reuse token-row Q8_1 (input_rows=1, tokens=1)");
+    assert_eq!(bits(&gpu.get::<f32>(&ye_d_got, 0, TOP_K * ROWS)?), bits(&gpu.get::<f32>(&ye_d_ref, 0, TOP_K * ROWS)?));
+
+    // 7. Graph recording and shared Vulkan handles conservatively disable reuse.
+    if std::env::var_os("STRATA_NO_GRAPH").is_none() {
+        let c0 = q8_count();
+        gpu.graph(0x644_0001, &mut || {
+            gpu.batch(&mut || {
+                gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+                gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+            })
+        })?;
+        assert_eq!(q8_count() - c0, 2, "graph recording must disable batch Q8_1 reuse");
+        gpu.graph_clear()?;
+    }
+    let _shared = gpu.share()?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "shared Vulkan handles must disable batch Q8_1 reuse");
     Ok(())
 }
