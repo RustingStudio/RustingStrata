@@ -122,6 +122,10 @@ pub struct NemoModel<'a> {
     /// The K/V and indexer caches are current on the device (rows `0..dev_rows`) instead of in `kv`.
     kv_dev: bool,
     dev_rows: usize,
+    /// The caches the prompt path keeps on the card (`card_key`) hold rows `0..card_rows`, written by decode tokens past
+    /// the indexer's `top_k` keys (`mix_attn_card`), and `kv` only the rows it has: the rest come back when the host path needs them.
+    kv_card: bool,
+    card_rows: usize,
     /// `STRATA_NEMO_CHECK_DEV`: the token that is running is the host-path reference run.
     force_host: bool,
     /// Streams after each layer of the host reference token (`STRATA_NEMO_CHECK_DEV`).
@@ -676,6 +680,8 @@ impl<'a> NemoModel<'a> {
             chunk_found: (0, 0),
             kv_dev: false,
             dev_rows: 0,
+            kv_card: false,
+            card_rows: 0,
             force_host: false,
             chk: vec![],
             chk_mid: vec![],
@@ -719,6 +725,8 @@ impl<'a> NemoModel<'a> {
         self.on_device = false;
         self.kv_dev = false;
         self.dev_rows = 0;
+        self.kv_card = false;
+        self.card_rows = 0;
         for k in &mut self.kv { *k = Kv::default(); }
         self.toks.clear();
         self.prompt_total = 0;
@@ -748,6 +756,9 @@ impl<'a> NemoModel<'a> {
     pub fn restore(&mut self, c: &Checkpoint) {
         let n = c.toks.len();
         assert!(n <= self.toks.len() && self.toks[..n] == c.toks[..], "nemochonk: a checkpoint of another sequence");
+        // Decode tokens past `top_k` left their rows only in the card's caches: bring them to the host first, so the
+        // cut below leaves `kv` with the checkpoint's rows and nothing reads the dropped ones back later.
+        if self.kv_card { self.kv_to_host(); }
         self.toks.truncate(n);
         self.rec.clone_from(&c.rec);
         self.on_device = false;
@@ -759,11 +770,17 @@ impl<'a> NemoModel<'a> {
         if c.kv_dev { self.dev_rows = n; }
         // The card's caches count rows of the dropped tokens as written: a continuation on the host puts none up, and
         // the next token on the card would read theirs at its positions.
-        crate::deepseek::mat::rows_cut(&self.card_keys(), n);
+        self.cut_card_rows(n);
         // The prompt the loan was planned for ends here.
         (self.prompt_end, self.prompt_total) = (n, 0);
         self.chunk_found.1 = 0;
         if let Some(h) = &c.head { self.head_back(h); }
+    }
+
+    /// The card's caches count at most `n` rows as written: the rows past them were dropped (`restore`).
+    fn cut_card_rows(&mut self, n: usize) {
+        crate::deepseek::mat::rows_cut(&self.card_keys(), n);
+        self.card_rows = self.card_rows.min(n);
     }
 
     /// Where attention layer `il` keeps its rows on the card (`attention_prompt`): K and V (`j` 0) and the indexer
@@ -1012,17 +1029,48 @@ impl<'a> NemoModel<'a> {
             n, xs: nd::zeros(d, 3 * n * nt)?, cur: nd::zeros(d, n * nt)?, fin: nd::zeros(d, 2 * n * nt)?, upd: nd::zeros(d, n * nt)?,
             hid: nd::zeros(d, self.layers.iter().map(|l| match &l.ffn { Some((_, _, Ffn::Dense { up, .. })) => up.rows, _ => 1 }).max().unwrap_or(1))?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, k: nd::zeros(d, cfg.head_dim * nt)?, v: nd::zeros(d, cfg.head_dim * nt)?, ik: nd::zeros(d, cfg.idx_dim * nt)?,
+            iq: nd::zeros(d, cfg.idx_heads * cfg.idx_dim)?, iw: nd::zeros(d, cfg.idx_heads)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, logits: nd::zeros(d, cfg.n_vocab * nt)?,
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, ahead: nd::Ahead::new(d, nt * (cfg.n_expert + cfg.latent + n)), layers,
         })
     }
 
     fn attn_dims(&self) -> super::dev::AttnDims {
-        super::dev::AttnDims { nh: self.cfg.n_head, hd: self.cfg.head_dim, id: self.cfg.idx_dim }
+        super::dev::AttnDims { nh: self.cfg.n_head, hd: self.cfg.head_dim, id: self.cfg.idx_dim, ih: self.cfg.idx_heads, top: self.cfg.idx_top_k }
     }
 
-    /// The host `kv` is current (rows `0..dev_rows` come back from the device).
+    /// Whether the card's indexer attention (`Dev::idx_attn`) takes this model's shape: 4 heads of 128, top-k 2048.
+    fn card_indexer(&self) -> bool { (self.cfg.idx_heads, self.cfg.idx_dim, self.cfg.idx_top_k) == (4, 128, 2048) }
+
+    /// Whether a decode token past the indexer's `top_k` keys runs on the device streams with its attention over the
+    /// caches on the card (`mix_attn_card`): in fast mode on Vulkan with no dump, unless `STRATA_NEMO_NOGPUATT` is set.
+    fn card_decode(&self) -> bool {
+        fast() && !self.dumping() && self.card_indexer() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+            && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan")
+            && self.layers.iter().all(|l| match &l.mixer {
+                Mixer::Attn { idx_q, idx_w, .. } => [idx_q, idx_w].iter().all(|m| m.gpu.is_some() && m.gpu != Some(crate::deepseek::mat::dev::STAGED)),
+                Mixer::Gdp { .. } => true,
+            })
+    }
+
+    /// The host `kv` is current (rows `0..dev_rows` come back from the device, or the rows past its own from the card's
+    /// caches after decode tokens there).
     fn kv_to_host(&mut self) {
+        if self.kv_card {
+            let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+            let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
+            for il in 0..self.layers.len() {
+                if self.cfg.recurrent(il) { continue; }
+                let (ikey, kvkey) = (self.card_key(il, 1), self.card_key(il, 0));
+                let kv = &mut self.kv[il];
+                let have = kv.k.len() / hd;
+                let (k, v, idx) = d.kv_rows_back(ikey, kvkey, have, self.card_rows, hd, id).expect("nemochonk: read back the card's K/V rows");
+                kv.k.extend(k);
+                kv.v.extend(v);
+                kv.idx.extend(idx);
+            }
+            self.kv_card = false;
+        }
         if !self.kv_dev { return; }
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let nd = self.ndev.as_ref().unwrap();
@@ -1037,6 +1085,7 @@ impl<'a> NemoModel<'a> {
     /// The device caches are current: `rows` rows of the host `kv` go up.
     fn kv_to_device(&mut self, rows: usize) {
         if self.kv_dev { return; }
+        self.kv_to_host();
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let nd = self.ndev.as_ref().unwrap();
         for il in 0..self.layers.len() {
@@ -1278,7 +1327,7 @@ impl<'a> NemoModel<'a> {
         let p0 = self.toks.len();
         if std::env::var_os("STRATA_NEMO_CHECK_DEV").is_some() && toks.len() == 1 && want && !self.dumping() && !self.force_host {
             self.open_gdev();
-            if self.ndev.is_some() && p0 < super::dev::CTX {
+            if self.ndev.is_some() && (p0 < super::dev::CTX || self.card_decode()) {
                 self.rec_to_host();
                 self.kv_to_host();
                 let (rec, kv) = (self.rec.clone(), self.kv.clone());
@@ -1336,19 +1385,24 @@ impl<'a> NemoModel<'a> {
         if nt >= gpu_moe_min() && !dump && !self.force_host && self.gdev.is_empty()
             && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() && std::env::var_os("STRATA_NEMO_NOGDP").is_none() { cpu_fallback(REC); }
         let pair = gpu_chunk && mid.is_some();
-        if (gpu_gdp || pair) && self.ndev.is_some() && (p0 + nt <= super::dev::CTX || std::env::var_os("STRATA_NEMO_NODEVLONG").is_none()) {
+        // Past the indexer's `top_k` keys a single token's attention reads the caches the prompt path keeps on the card;
+        // rows they lack (a prompt of the host path, tokens on the device caches or in a pair) come up from `kv`
+        // (`Dev::idx_attn_card`).
+        let card = gpu_gdp && p0 >= self.cfg.idx_top_k.max(super::dev::CTX) && self.card_decode();
+        if (gpu_gdp || pair) && self.ndev.is_some() && (p0 + nt <= super::dev::CTX || card || std::env::var_os("STRATA_NEMO_NODEVLONG").is_none()) {
             self.lend_end();
-            // Past `CTX` keys the attention layers run from the host caches, between two stretches of device layers.
+            // Past `CTX` keys the attention layers run over the card's caches (`card`), or from the host's between two
+            // stretches of device layers.
             let long = p0 + nt > super::dev::CTX;
             if long {
-                self.kv_to_host();
-                // Their rows on the card (`attention_prompt`), before anything changes.
-                if self.gpu_attention() { self.ensure_positions(p0 + nt, nt)?; }
+                if !card || self.kv_dev { self.kv_to_host(); }
+                // The rows on the card (`mix_attn_card`, `attention_prompt`), before anything changes.
+                if card || self.gpu_attention() { self.ensure_positions(p0 + nt, nt)?; }
             }
             self.chunk_found.1 = 0;
             self.rec_to_device();
             if !long { self.kv_to_device(p0); }
-            return Ok(self.forward_dev(toks, want, p0, t0));
+            return Ok(self.forward_dev(toks, want, p0, card, t0));
         }
         // A prompt chunk with every dense matrix in VRAM: the streams and activations stay on the card.
         if gpu_chunk && self.ndev.is_some() && nt >= gpu_moe_min() && card_prompt() && !self.all_logits {
@@ -1897,7 +1951,7 @@ impl<'a> NemoModel<'a> {
 
     /// One token, or a token and its draft, with the streams on the GPU (`dev.rs`): the mixers queue without a readback; each layer's FFN runs on the host
     /// from one readback of its block input and router input.
-    fn forward_dev(&mut self, toks: &[u32], want: bool, p0: usize, t0: std::time::Instant) -> Vec<f32> {
+    fn forward_dev(&mut self, toks: &[u32], want: bool, p0: usize, card: bool, t0: std::time::Instant) -> Vec<f32> {
         use crate::deepseek::mat::dev;
         // What the host FFN starts from: the block input and the router input, or the signals of a MoE layer's router logits
         // and latent (up before the mixer has run) and of its shared expert's row. `None`: nothing is left to do.
@@ -1921,7 +1975,7 @@ impl<'a> NemoModel<'a> {
             let t1 = std::time::Instant::now();
             let l = &self.layers[il];
             let mut early = None;
-            let host_attn = matches!(l.mixer, Mixer::Attn { .. }) && !self.kv_dev;
+            let host_attn = matches!(l.mixer, Mixer::Attn { .. }) && !self.kv_dev && !card;
             if matches!(&l.ffn, Some((_, _, Ffn::Moe { .. }))) { nd.route_read(&lock(), il, nt, cfg.eps).expect("nemochonk: router input"); }
             // The router reads the streams before the mixer: its logits and the latent come back while the mixer runs.
             if let (Some(_), Some((_, _, Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, .. }))) = (ahead, &l.ffn) {
@@ -1936,11 +1990,16 @@ impl<'a> NemoModel<'a> {
             }
             // The device lock is held for the queued ops and the readback only: the host FFN takes it for its own GPU work.
             let fin = {
-                let d = lock();
+                let mut d = lock();
                 match &l.mixer {
                     Mixer::Attn { .. } if host_attn => Some(()),
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
                         nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, nt, nt > 1, (h, dk, dv, r), cfg.eps, cfg.decay_min),
+                    Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } if card => {
+                        let kv = &self.kv[il];
+                        nd.mix_attn_card(&mut d, il, [q, k, v, o, idx_k, idx_q, idx_w], (self.card_key(il, 1), self.card_key(il, 0)), (&kv.k, &kv.v, &kv.idx),
+                            cfg.norm_eps, self.attn_dims(), p0, cfg.eps)
+                    }
                     Mixer::Attn { q, k, v, o, idx_k, .. } =>
                         nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, nt, cfg.eps),
                 }.expect("nemochonk: mixer on the GPU");
@@ -1981,7 +2040,7 @@ impl<'a> NemoModel<'a> {
                 eprintln!("CHECK dev layer {il} ({}): streams rel err {:.2e}", if matches!(l.mixer, Mixer::Gdp { .. }) { "gdp" } else { "attn" }, (num / den.max(1e-30)).sqrt());
             }
         }
-        if self.kv_dev { self.dev_rows = p0 + nt; }
+        if card { (self.kv_card, self.card_rows) = (true, p0 + 1); } else if self.kv_dev { self.dev_rows = p0 + nt; }
         let from = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
         // An MTP head reads the normed trunk row of every token.
         let all = self.mtp.is_some();

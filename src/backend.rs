@@ -1025,6 +1025,13 @@ pub trait Backend: Send {
     /// one key (each sees its own position): with `cnt[t]` 0 its output is undefined (Vulkan's one-K/V-head kernel
     /// writes 0, the general one divides by a zero sum).
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
+    /// `attn_sel` for a few queries (decode), the key lists split in chunks of `chunk` keys that run side by side and are
+    /// merged after (Basalt's decode attention): `part` is scratch of `attn_sel_split_bytes`. Errors (nothing queued)
+    /// where the backend lacks it for the shape; `attn_sel` then does it unsplit.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_sel_split(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _part: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32, _chunk: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: split attention over key lists not implemented", self.name())
+    }
     /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores
     /// up to each query's own position (j <= nk - nt + t) are defined.

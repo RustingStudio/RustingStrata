@@ -4,10 +4,12 @@
 //! with the stream write queued behind it. Where the host can wait for a part of the queue (`Ahead`), a MoE layer's router
 //! logits and latent come back before its mixer has run, so the CPU experts start beside the mixer.
 //! The attention runs here for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps
-//! every key, so it needs no selection. Past that an attention layer reads its input back and runs from the host's caches
+//! every key, so it needs no selection (`mix_attn`). Past that the attention of a single token reads the caches the prompt
+//! path keeps on the card (`mix_attn_card`): the indexer scores every key, picks the top ones and the attention runs over
+//! them, all queued. A pair's, and any without those caches, reads its input back and runs from the host's caches
 //! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
 use crate::backend::{Buf, GpuTensor, HostSignal, SignalWaiter};
-use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
+use crate::deepseek::mat::{Mat, dev::{Dev, KvSrc, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Rows of the device K/V and indexer caches of an attention layer.
@@ -42,6 +44,9 @@ pub(super) struct NemoDev {
     pub k: Buf,
     pub v: Buf,
     pub ik: Buf,
+    /// The indexer's queries [ih][id] and raw weights [ih] (`mix_attn_card`).
+    pub iq: Buf,
+    pub iw: Buf,
     pub att: Buf,
     pub logits: Buf,
     pub head_read: Buf,
@@ -81,7 +86,7 @@ impl Ahead {
 
 /// Dimensions the attention ops need.
 #[derive(Clone, Copy)]
-pub(super) struct AttnDims { pub nh: usize, pub hd: usize, pub id: usize }
+pub(super) struct AttnDims { pub nh: usize, pub hd: usize, pub id: usize, pub ih: usize, pub top: usize }
 
 fn be(d: &Dev) -> &dyn crate::backend::Backend { &*d.parts[0].be }
 
@@ -219,6 +224,42 @@ impl NemoDev {
         })?;
         drop(owned);
         Some(())
+    }
+
+    /// Attention layer `il` at position `pos` past the indexer's `top_k` keys, queued, over the caches the prompt path keeps on the card
+    /// under `keys` (indexer keys, K/V; `Dev::idx_attn_card`): q, k, v, the indexer key, query and weights from the block
+    /// input, the token's cache rows into the caches there, the indexer's scores over all `pos + 1` keys, the pick of
+    /// the top `dims.top` and the attention over them, the output projection. `host`: the host's cache rows (K, V,
+    /// indexer keys), read only for rows the card lacks. None when a matrix is not in VRAM or a kernel refuses before
+    /// anything is queued.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_attn_card(&self, d: &mut Dev, il: usize, ms: [&Mat; 7], keys: (usize, usize), host: (&[f32], &[f32], &[f32]), norm_eps: f32, dims: AttnDims, pos: usize, eps: f32) -> Option<()> {
+        let [q, k, v, o, idx_k, idx_q, idx_w] = ms;
+        if !resident(d, &ms) { return None; }
+        let (l, kv) = (&self.layers[il], self.layers[il].kv.as_ref()?);
+        let AttnDims { nh, hd, id, ih, top } = dims;
+        let (cur, upd, n) = (Self::a(&self.cur), Self::a(&self.upd), self.n);
+        {
+            let p = &d.parts[0];
+            let all = [*q, *k, *v, *idx_k, *idx_q, *idx_w];
+            let (owned, ts) = d.tensors(p, &[&all[..]])?;
+            let b = &*p.be;
+            b.nemo_read(Self::a(&self.xs), l.attn_hc.read(), Self::a(&l.attn_norm), cur, n, eps).ok()?;
+            for (t, out) in ts[..4].iter().zip([&self.q, &self.k, &self.v, &self.ik]) { b.gemv(t, cur, Self::a(out)).ok()?; }
+            // The indexer query reads the layer-normed block input (in `upd` until the output lands there).
+            b.vit_norm(cur, upd, Self::a(&kv.qw), Self::a(&kv.qb), 1, n, norm_eps).ok()?;
+            b.gemv(&ts[4], upd, Self::a(&self.iq)).ok()?;
+            b.gemv(&ts[5], cur, Self::a(&self.iw)).ok()?;
+            drop(owned);
+        }
+        let src = KvSrc { k_at: Self::a(&self.k), v_at: Self::a(&self.v), ik_at: Self::a(&self.ik), iq_at: Self::a(&self.iq), w_at: Self::a(&self.iw),
+            nw: Self::a(&kv.nw), nb: Self::a(&kv.nb), eps: norm_eps, wscale: 1.0 / ((id * ih) as f32).sqrt(), k: host.0, v: host.1, ik: host.2, host: None };
+        d.idx_attn_card(keys.0, keys.1, pos, 1, &src, Self::a(&self.q), Self::a(&self.att), nh, hd, ih, id, top)?;
+        let p = &d.parts[0];
+        let (owned, ts) = d.tensors(p, &[&[*o][..]])?;
+        p.be.gemv(&ts[0], Self::a(&self.att), upd).ok()?;
+        drop(owned);
+        p.be.nemo_write(Self::a(&self.xs), l.attn_hc.mix(), l.attn_hc.write(), upd, n).ok()
     }
 
     /// The FFN's block inputs of layer `il` into their rows of `fin`, queued.

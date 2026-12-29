@@ -1,0 +1,36 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
+// `nemo_scores` for one query (decode) with weights scaled already: s[j] = sum_h relu(q[h] . k[j]) w[h], as the
+// increasing unsigned keys `nemo_select` sorts. `nemo_scores` reads a key's row by the lanes of one subgroup; here, as in Basalt's decode
+// scorer (idx_scores_decode_kernel, sdsa.cu), the rows of a workgroup's keys are read whole: 8 lanes a key, 128
+// contiguous bytes a load of theirs, the 4 heads' query parts in registers, the 8 partial dots added by shuffles.
+// Workgroup: 128 keys, 4 a group of 8 lanes, all its loads issued before the products.
+layout(push_constant) uniform P { F32 q; F32 w; FV4 k; U32 s; uint nk; } p;
+void main() {
+    uint tid = gl_LocalInvocationID.x, g = tid >> 3, sub = tid & 7u;
+    // Lane `sub` takes the float4s sub, sub + 8, sub + 16 and sub + 24 of a row (32 of them).
+    vec4 q4[16];
+    [[unroll]] for (uint h = 0; h < 4; h++)
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            uint f = h * 128 + 4 * (8 * i + sub);
+            q4[h * 4 + i] = vec4(p.q.v[f], p.q.v[f + 1], p.q.v[f + 2], p.q.v[f + 3]);
+        }
+    vec4 w4 = vec4(p.w.v[0], p.w.v[1], p.w.v[2], p.w.v[3]);
+    uint j0 = gl_WorkGroupID.x * 128 + g;
+    vec4 k4[16];
+    [[unroll]] for (uint r = 0; r < 4; r++) {
+        uint j = min(j0 + 32 * r, p.nk - 1);
+        [[unroll]] for (uint i = 0; i < 4; i++) k4[r * 4 + i] = p.k.v[j * 32 + 8 * i + sub];
+    }
+    [[unroll]] for (uint r = 0; r < 4; r++) {
+        vec4 acc = vec4(0.0);
+        [[unroll]] for (uint h = 0; h < 4; h++)
+            [[unroll]] for (uint i = 0; i < 4; i++) acc[h] += dot(q4[h * 4 + i], k4[r * 4 + i]);
+        [[unroll]] for (uint d = 1; d < 8; d <<= 1) acc += subgroupShuffleXor(acc, d);
+        uint j = j0 + 32 * r;
+        uint u = floatBitsToUint(dot(max(acc, vec4(0.0)), w4));
+        if (sub == 0 && j < p.nk) p.s.v[j] = u ^ (u >> 31 != 0 ? 0xffffffffu : 0x80000000u);
+    }
+}

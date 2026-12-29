@@ -291,6 +291,32 @@ fn idx_score_matches_f64() {
     }
 }
 
+/// `nemo_select` for one query with weights scaled already (a decode token: Vulkan scores it with `idx_score_dec`) picks
+/// the keys the host picks, with scores of both signs and past one workgroup's keys.
+#[test]
+fn one_query_picks_match_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let mut s = 61;
+    for nk in [2049usize, 2101, 5000, 70001] {
+        let (q, w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1));
+        assert!(w.iter().any(|&x| x < 0.0) && w.iter().any(|&x| x > 0.0), "weights of one sign");
+        let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
+        let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+        let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
+        g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
+        let got: Vec<u32> = common::down(g, &ib);
+        let score = |j: usize| (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] as f64 * k[j * 128 + i] as f64).sum::<f64>().max(0.0) * w[h] as f64).sum::<f64>();
+        let mut want: Vec<(f64, u32)> = (0..nk).map(|j| (score(j), j as u32)).collect();
+        want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let edge = want[2047].0;
+        assert!(got.windows(2).all(|p| p[0] < p[1]), "{nk} keys: positions not ascending");
+        // Only keys at the border may differ from the f64 pick.
+        let set: std::collections::HashSet<u32> = want[..2048].iter().map(|x| x.1).collect();
+        for &j in got.iter().filter(|j| !set.contains(j)) { assert!((score(j as usize) - edge).abs() < 1e-5, "{nk} keys: key {j} is not among the best"); }
+    }
+}
+
 /// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape) over f16 rows and per-query key lists
 /// of 40, 17, 1, 33, 16, 0 and 100 keys: the cooperative-matrix kernel (f16 Q and softmax weights; the wide f32
 /// kernel where the device refuses it); also 24 and 32 heads (3 and 4 a warp) on the wide f32 kernel.
@@ -326,6 +352,41 @@ fn attn_sel_one_kv_head_matches_host() {
             }
             let o = &got[t * nh * hd..(t + 1) * nh * hd];
             assert!(if keys.is_empty() { o.iter().all(|&x| x == 0.0) } else { rel(o, &want) < tol }, "attn_sel {nh} heads query {t}: rel err {:e}", rel(o, &want));
+        }
+    }
+    // The decode split (`attn_sel_split`): chunks of 32 and 64 keys, a chunk border inside a list, chunks past a
+    // list's end (one key: all chunks but the first empty, weight 0), against the host and the unsplit kernel.
+    let (nh, cnt) = (16usize, vec![40i32, 17, 1, 100]);
+    let nt = cnt.len();
+    let mut s = 97;
+    let (q, kc, vc) = (rand(nt * nh * hd, &mut s, 1.0), rand(nkv * hd, &mut s, 3.0), rand(nkv * hd, &mut s, 1.0));
+    let (kc, vc): (Vec<f32>, Vec<f32>) = (kc.iter().map(|&x| r16(x)).collect(), vc.iter().map(|&x| r16(x)).collect());
+    let bits = |v: &[f32]| v.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
+    let idx: Vec<u32> = (0..nt * ns).map(|i| ((i * 37 + i / ns * 11) % nkv) as u32).collect();
+    let (qb, kb, vb, ib, cb) = (common::up(g, &q), common::up(g, &bits(&kc)), common::up(g, &bits(&vc)), common::up(g, &idx), common::up(g, &cnt));
+    let scale = 1.0 / (hd as f32).sqrt();
+    let whole = g.zeros::<f32>(nt * nh * hd).unwrap();
+    g.attn_sel(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), whole.addr(), nt, nh, 1, hd, ns, scale).unwrap();
+    let whole: Vec<f32> = common::down(g, &whole);
+    for chunk in [32usize, 64] {
+        let (ob, part) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * ns.div_ceil(chunk) * (hd + 2)).unwrap());
+        if g.attn_sel_split(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), ob.addr(), part.addr(), nt, nh, 1, hd, ns, scale, chunk).is_err() {
+            eprintln!("SKIP {bk}: attn_sel_split does not run here");
+            break;
+        }
+        let got: Vec<f32> = common::down(g, &ob);
+        for t in 0..nt {
+            let keys = &idx[t * ns..t * ns + cnt[t] as usize];
+            let mut want = vec![0f32; nh * hd];
+            for h in 0..nh {
+                let qh = &q[(t * nh + h) * hd..][..hd];
+                let p: Vec<f32> = keys.iter().map(|&j| dot(qh, &kc[j as usize * hd..][..hd]) * scale).collect();
+                let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                let z: f32 = p.iter().map(|x| (x - mx).exp()).sum();
+                for (x, &j) in p.iter().zip(keys) { for e in 0..hd { want[h * hd + e] += (x - mx).exp() / z * vc[j as usize * hd + e]; } }
+            }
+            let (o, w) = (&got[t * nh * hd..(t + 1) * nh * hd], &whole[t * nh * hd..(t + 1) * nh * hd]);
+            assert!(rel(o, &want) < 2e-3 && rel(o, w) < 2e-3, "attn_sel_split chunk {chunk} query {t}: rel err {:e} to the host, {:e} unsplit", rel(o, &want), rel(o, w));
         }
     }
     }

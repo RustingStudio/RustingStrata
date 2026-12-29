@@ -256,9 +256,11 @@ impl<'a> NemoModel<'a> {
             Some(rec) => (self.rec, self.on_device) = (rec, false),
             None => self.rec_restore(),
         }
+        // As in `restore`: rows that single tokens left only in the card's caches come to the host before the cut.
+        if self.kv_card { self.kv_to_host(); }
         self.toks.truncate(p);
-        // As in `restore`: what the card counts as written past here is the draft's.
-        crate::deepseek::mat::rows_cut(&self.card_keys(), p);
+        // What the card counts as written past here is the draft's.
+        self.cut_card_rows(p);
         if self.kv_dev { self.dev_rows = p; return; }
         let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
         for kv in &mut self.kv {

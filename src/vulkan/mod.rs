@@ -147,6 +147,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
+    ("idx_score_dec", include_bytes!("spv/idx_score_dec.spv")),
     ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
     ("attn_sel_cm", include_bytes!("spv/attn_sel_cm.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
@@ -2789,7 +2790,11 @@ impl Backend for Vk {
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(nt <= 65535 && nk <= 8 * 65535 && nt <= nk && nt * nk < 1 << 32, "nemo_select: {nt} queries over {nk} keys");
         // A chunk's scores on cooperative matrices round differently from nemo_scores (the caller runs in fast mode only).
-        if nt < 16 || !self.idx_scores_cm(q, Some((w, scale)), k, scratch, 0, nk - nt, nt, nk, 0)? {
+        if nt == 1 && scale == 1.0 && nk.div_ceil(128) <= 65535 {
+            // One query (decode), its weights scaled already: whole rows a load. RX 9070 XT, 65536 keys: 240 us with a
+            // kernel whose lanes each read a row of their own.
+            self.run("idx_score_dec", &[], [nk.div_ceil(128), 1, 1], &[&q, &w, &k, &scratch, &(nk as u32)])?;
+        } else if nt < 16 || !self.idx_scores_cm(q, Some((w, scale)), k, scratch, 0, nk - nt, nt, nk, 0)? {
             self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
         }
         self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
@@ -3167,7 +3172,7 @@ impl Backend for Vk {
             // 4e-4 relative to attn_sel_wide on a real layer). A device or driver that refuses the kernel keeps
             // attn_sel_wide (said once).
             if nh == 16 && hd == 256 && self.0.coop && self.0.vote && !ATTN_CM_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
-                match self.run("attn_sel_cm", &[], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale]) {
+                match self.run("attn_sel_cm", &[], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale, &0u64, &0u32]) {
                     Ok(()) => return Ok(()),
                     Err(e) => if !ATTN_CM_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) { crate::say!("warning: vulkan: attn_sel_cm refused ({e}); attention over key lists in f32"); },
                 }
@@ -3176,6 +3181,17 @@ impl Backend for Vk {
         }
         ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && (1..=8).contains(&per), "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
         self.run("attn_sel", &[0, hd as u32, per as u32, (32 * per) as u32], [nt, nkv, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(nkv as u32), &(ns as u32), &scale])
+    }
+    fn attn_sel_split(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, part: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32, chunk: usize) -> anyhow::Result<()> {
+        // NemoChonk's shape on cooperative matrices only (`attn_sel_cm`, its chunks as workgroups), then attn_merge over
+        // the chunks: its `step` (read, then moot with `ns1` = `ns`) points at the key lists.
+        // Only on AMD: NVIDIA's compiler (driver 620.85.02) did not finish this specialization in minutes.
+        ensure!(self.0.amd_coherent || self.0.amd_plain, "attn_sel_split: not on this device");
+        let nc = ns.div_ceil(chunk.max(1));
+        ensure!(nkv == 1 && nh == 16 && hd == 256 && chunk > 0 && chunk % 32 == 0 && nc <= 256 && nt <= 65535 && self.0.coop && self.0.vote
+            && !ATTN_CM_REFUSED.load(std::sync::atomic::Ordering::Relaxed), "attn_sel_split: unsupported shape nh={nh} nkv={nkv} hd={hd} chunk={chunk}");
+        self.run("attn_sel_cm", &[0, 1], [nt, nc, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale, &part, &(chunk as u32)])?;
+        self.run("attn_merge", &[], [nh, 1, nt], &[&part, &0u64, &out, &idx, &(hd as u32), &(nc as u32), &(nc as u32), &i32::MIN, &0u64, &0u64])
     }
     fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("vit_norm", &[], [rows, 1, 1], &[&x, &out, &w, &b, &(n as u32), &eps])
