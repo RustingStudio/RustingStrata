@@ -4224,3 +4224,71 @@ fn gemma_swa_decode_compact_matches_full_cache() {
         }
     }
 }
+
+/// Experimental `STRATA_VK_F16_ACC=1` (`gemm_f_mm_f16.spv`): explicitly selects the tiled f16vec2-accumulator path,
+/// confirms it differs from the exact FP32 `gemm_f_mm.spv` default, and reports its relative L2 error per type.
+#[test]
+fn gemm_f16_acc_reports_error() {
+    let Some(p) = common::model_path() else { return };
+    if let Ok(sel) = std::env::var("STRATA_TEST_BACKENDS") {
+        if !sel.split(',').any(|s| s.trim().eq_ignore_ascii_case("vulkan")) {
+            eprintln!("SKIP: vulkan (filtered)");
+            return;
+        }
+    }
+    let _gpu = common::gpu_lock();
+    let _no_coop = common::EnvVar::set(&_gpu, "STRATA_VK_NO_COOP", "1");
+    let _mm = common::EnvVar::set(&_gpu, "STRATA_VK_MM", "1");
+    let _dp4 = common::EnvVar::set(&_gpu, "STRATA_VK_DP4", "0");
+    let _f16 = common::EnvVar::set(&_gpu, "STRATA_VK_F16_ACC", "1");
+    let gpu_vk = match common::vk_new() {
+        Ok(g) => g,
+        Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); return; }
+        Err(e) => panic!("{e:#}"),
+    };
+    let _f16_off = common::EnvVar::set(&_gpu, "STRATA_VK_F16_ACC", "0");
+    let gpu_fp32_vk = common::vk_new().unwrap();
+    let gpu: &dyn Backend = &gpu_vk;
+    let gpu_fp32: &dyn Backend = &gpu_fp32_vk;
+    let g = Gguf::open(&p).unwrap();
+    let w = Weights::new(&g).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut tested = 0usize;
+    let mut differed = 0usize;
+    for (name, info) in &g.tensors {
+        let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
+        if info.dims.len() < 2 || info.dims[0] % 256 != 0 || !seen.insert(ty.name()) { continue; }
+        let t = w.get(name).unwrap();
+        let (dt, dt32) = (gpu.upload(&t).unwrap(), gpu_fp32.upload(&t).unwrap());
+        let (rows, n_x, m) = (t.rows.min(100), 50, 170);
+        let x = xs(n_x * t.cols);
+        let xrow: Vec<i32> = (0..m).map(|i| ((i * 7) % n_x) as i32).collect();
+        let tiles: Vec<u64> = [(0u64, 128u64), (128, 16), (144, 26)].iter().flat_map(|&(m0, c)| [dt.ptr, m0 | c << 32]).collect();
+        let tiles32: Vec<u64> = [(0u64, 128u64), (128, 16), (144, 26)].iter().flat_map(|&(m0, c)| [dt32.ptr, m0 | c << 32]).collect();
+        let (dtl, dx, dr) = (up(gpu, &tiles), up(gpu, &x), up(gpu, &xrow));
+        let (dtl32, dx32, dr32) = (up(gpu_fp32, &tiles32), up(gpu_fp32, &x), up(gpu_fp32, &xrow));
+        let (dy, dy32) = (gpu.zeros::<f32>(m * rows).unwrap(), gpu_fp32.zeros::<f32>(m * rows).unwrap());
+        gpu.gemm(t.ty, rows, t.cols, dtl.addr(), 3, dx.addr(), t.cols, n_x, dr.addr(), dy.addr(), rows, 0).unwrap();
+        gpu_fp32.gemm(t.ty, rows, t.cols, dtl32.addr(), 3, dx32.addr(), t.cols, n_x, dr32.addr(), dy32.addr(), rows, 0).unwrap();
+        let (got, got32) = (down::<f32>(gpu, &dy), down::<f32>(gpu_fp32, &dy32));
+        let mut wr = vec![0f32; t.cols];
+        let mut want = vec![0f32; m * rows];
+        for r in 0..rows {
+            t.row(r, &mut wr);
+            for (i, &xr) in xrow.iter().enumerate() {
+                let xv = &x[xr as usize * t.cols..][..t.cols];
+                want[i * rows + r] = wr.iter().zip(xv).map(|(a, b)| f16_in("vulkan", *a) * f16_in("vulkan", *b)).sum();
+            }
+        }
+        let e16 = rel_l2(&got, &want);
+        let e32 = rel_l2(&got32, &want);
+        let diff = got.iter().zip(got32.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        if diff > 0 { differed += 1; }
+        tested += 1;
+        eprintln!("{:8} {name}: f16_acc rel err {e16:.2e} (fp32 default {e32:.2e}, {diff} elems differ)", ty.name());
+        assert!(e32 <= 1e-4, "{} fp32 default ({name}): rel err {e32}", ty.name());
+        assert!(got.iter().all(|v| v.is_finite()), "{} f16_acc ({name}): non-finite output", ty.name());
+        assert!(e16 <= 5e-3, "{} f16_acc ({name}): rel err {e16}", ty.name());
+    }
+    assert!(tested > 0 && differed > 0, "expected f16_acc path to run and differ from FP32 ({tested} tested, {differed} differed)");
+}
