@@ -1,0 +1,14 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 v; U32 o; uint n; uint nh; uint vs; } p;
+
+// V of vit_attn_x16: rows of [nh][128] floats, vs apart, as halves in tiles of 64 keys, a tile transposed: o [n / 64][nh][128][64]
+// (keys past n are 0). Workgroup (x, y): 8 dims of the tile x / 16 of head y.
+void main() {
+    uint i = gl_LocalInvocationID.x, tile = gl_WorkGroupID.x / 16, h = gl_WorkGroupID.y;
+    uint d = 8 * (gl_WorkGroupID.x % 16) + i / 32, k = 2 * (i % 32);
+    uint a = tile * 64 + k, at = h * 128 + d;
+    vec2 v = vec2(a < p.n ? p.v.v[a * p.vs + at] : 0.0, a + 1 < p.n ? p.v.v[(a + 1) * p.vs + at] : 0.0);
+    p.o.v[((tile * p.nh + h) * 128 + d) * 32 + k / 2] = packFloat2x16(f16vec2(v));
+}

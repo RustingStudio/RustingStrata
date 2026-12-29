@@ -20,13 +20,13 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
-pub(crate) const KERNELS: [&str; 105] = [
+pub(crate) const KERNELS: [&str; 110] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
-    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
+    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_rope_tab", "to_f16", "swiglu_f16", "add_norm_f16", "vit_v_tiles", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -779,6 +779,7 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
         .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
         .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
+        .chain(["gemm_x16", "vit_attn_x16"].into_iter().filter(move |_| sm80).map(String::from))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
         .chain(["kv_to_h", "q_to_h", "att_softmax", "att_scale", "blas_scatter", "x_gather_h", "x_gather_hg", "x_to_h", "blas_scatter_d"].map(String::from))
@@ -2876,8 +2877,8 @@ impl Backend for Gpu {
                 q, k, v, out, n as i32, nh as i32, hd as i32, scale);
             return Ok(());
         }
-        // Within the 48 KiB a block gets without an opt-in: hd up to 117.
-        let smem = (64 * hd + 32 * (hd + 1) + 1024) * 4;
+        // Within the 48 KiB a block gets without an opt-in: hd up to 175.
+        let smem = (32 * hd + 32 * (hd + 1) + 1024) * 4;
         anyhow::ensure!(hd > 0 && smem <= 48 << 10, "vit_attn: head dim {hd} not supported");
         launch!(self, "vit_attn", cfg((n.div_ceil(32) as u32, nh as u32), 128, smem as u32),
             q, k, v, out, n as i32, nh as i32, hd as i32, scale);
@@ -2896,6 +2897,50 @@ impl Backend for Gpu {
 
     fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
         launch!(self, "vit_rope", cfg((n as u32, 1), 256, 0), x, nh as i32, hd as i32, m as i32, mx as i32, base);
+        Ok(())
+    }
+
+    fn gemm_x16_ok(&self, w: &GpuTensor) -> bool { self.int8_mma && w.ty == GgmlType::F16 && w.ptr % 16 == 0 && w.cols % 64 == 0 }
+
+    fn gemm_x16(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.gemm_x16_ok(w) && x % 16 == 0 && xs % 8 == 0, "gemm_x16: {} {} x {}, stride {xs}", w.ty.name(), w.rows, w.cols);
+        launch!(self, "gemm_x16", cfg((w.rows.div_ceil(128) as u32, n.div_ceil(128) as u32), 256, 0), w.ptr, x, y, n as i32, xs as i32, ys as i32, w.rows as i32, w.cols as i32, w.scale);
+        Ok(())
+    }
+
+    fn vit_x16_ok(&self, hd: usize) -> bool { hd == 128 && self.int8_mma }
+
+    fn vit_attn_x16(&self, q: u64, k: u64, v: u64, out: u64, half: bool, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.vit_x16_ok(hd), "vit_attn_x16: head dim {hd} or this device");
+        launch!(self, "vit_attn_x16", cfg((n.div_ceil(128) as u32, nh as u32), 256, 0), q, k, v, out, n as i32, nh as i32, scale * std::f32::consts::LOG2_E, half as i32);
+        Ok(())
+    }
+
+    fn add_norm_f16(&self, x: u64, y: u64, w: u64, out: u64, n: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 4096, "add_norm_f16: rows of {n}");
+        launch!(self, "add_norm_f16", cfg((rows as u32, 1), 256, 0), x, y, w, out, n as i32, eps);
+        Ok(())
+    }
+
+    fn vit_v_tiles(&self, v: u64, vs: usize, out: u64, n: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128, "vit_v_tiles: head dim {hd}");
+        launch!(self, "vit_v_tiles", cfg((16 * n.div_ceil(64) as u32, nh as u32), 256, 0), v, vs as i32, out, n as i32, nh as i32);
+        Ok(())
+    }
+
+    fn to_f16(&self, x: u64, out: u64, rest: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "to_f16", Self::grid(n / 2), x, out, rest, (n / 2) as i32);
+        Ok(())
+    }
+
+    fn swiglu_f16(&self, x: u64, out: u64, rest: u64, n: usize, rows: usize, s: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n % 512 == 0 && rows <= 65535, "swiglu_f16: {rows} rows of {n}");
+        launch!(self, "swiglu_f16", cfg(((n / 512) as u32, rows as u32), 256, 0), x, out, rest, n as i32, s);
+        Ok(())
+    }
+
+    fn vit_rope_tab(&self, x: u64, xs: usize, tab: u64, out: u64, n: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        launch!(self, "vit_rope_tab", cfg((n as u32, 1), 256, 0), x, xs as i32, tab, out, nh as i32, hd as i32);
         Ok(())
     }
 
@@ -3756,8 +3801,8 @@ mod tests {
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 620 + extra);
-        assert_eq!(sm70.len(), 545 + extra);
+        assert_eq!(sm80.len(), 627 + extra);
+        assert_eq!(sm70.len(), 550 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
@@ -3775,7 +3820,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 595 + extra);
+        assert_eq!(tu11x.len(), 600 + extra);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

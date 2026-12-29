@@ -20,19 +20,27 @@ use std::sync::Mutex;
 mod deepseek;
 #[path = "pixtral.rs"]
 mod pixtral;
+#[path = "pixtral_gpu.rs"]
+mod pixtral_gpu;
 
 fn dbg() -> bool { std::env::var_os("STRATA_VISION_DEBUG").is_some() }
 
 pub struct VisionProjector {
     pub model: ClipModel,
+    /// Weights kept where the GPU copies them from (`pixtral`).
+    home: Mutex<Option<pixtral_gpu::Home>>,
+    ends: std::sync::OnceLock<pixtral_gpu::Ends>,
 }
 
 impl VisionProjector {
     pub fn open(path: &Path) -> anyhow::Result<VisionProjector> {
-        Ok(VisionProjector { model: ClipModel::open(path)? })
+        Ok(VisionProjector { model: ClipModel::open(path)?, home: Default::default(), ends: Default::default() })
     }
 
     pub fn cfg(&self) -> &ClipConfig { &self.model.cfg }
+
+    /// What the GPU encoder can do ahead of the first image; call it after the text model took the memory it needs.
+    pub fn prepare(&self) { if self.model.cfg.kind == ProjectorKind::Pixtral { pixtral_gpu::prepare(self); } }
 
     /// Smart resize and normalize an RGB image for this projector.
     pub fn preprocess(&self, img: &Rgb) -> anyhow::Result<PreprocessedImage> {
@@ -120,6 +128,9 @@ impl VisionProjector {
         anyhow::ensure!(nx > 0 && ny > 0, "image resized to {w}x{h}, too small for patch {align}");
         Ok((nx, ny))
     }
+
+    /// GPU memory the encoder takes at once for an image of `width` x `height`, where it knows that exactly (`pixtral`).
+    pub fn room(&self, width: usize, height: usize) -> Option<usize> { if self.model.cfg.kind == ProjectorKind::Pixtral && gpu_enabled() { pixtral::room(&self.model.cfg, width, height).ok() } else { None } }
 
     /// Peak GPU VRAM (bytes) needed to encode an image with merged token grid `(nx, ny)`, including headroom for
     /// layer weights and backend scratch.
@@ -1136,6 +1147,9 @@ fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>
     }).ok()
 }
 
+/// Set once `matmul` or `attention` failed on the GPU for another reason than memory.
+static STEPS_OFF: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
 /// The rows of `w` as f32, one after another.
 fn rows_f32(w: &Tensor) -> Vec<f32> {
     let mut f = vec![0f32; w.rows * w.cols];
@@ -1252,8 +1266,7 @@ fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: us
 fn matmul(w: &Tensor, x: &[f32], n: usize, out: &mut [f32]) {
     // The GPU path does not bound-check like the CPU slices do: a mmproj with mismatched shapes must stop here.
     assert!(x.len() == n * w.cols && out.len() == n * w.rows, "vision matmul: shape mismatch");
-    static OFF: AtomicBool = AtomicBool::new(false);
-    let done = on_gpu(&OFF, |b| {
+    let done = on_gpu(&STEPS_OFF[0], |b| {
         let (gw, cols) = upload_weight(b, w)?;
         let xb = if cols == w.cols { put(b, x)? } else {
             let mut p = vec![0f32; n * cols];
@@ -1271,8 +1284,7 @@ fn matmul(w: &Tensor, x: &[f32], n: usize, out: &mut [f32]) {
 fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: usize, scale: f32) -> Vec<f32> {
     let mut out = vec![0f32; n * n_head * d_head];
     assert!(q.len() == out.len() && k.len() == out.len() && v.len() == out.len(), "vision attention: shape mismatch");
-    static OFF: AtomicBool = AtomicBool::new(false);
-    let done = on_gpu(&OFF, |b| {
+    let done = on_gpu(&STEPS_OFF[1], |b| {
         let (qb, kb, vb, ob) = (put(b, q)?, put(b, k)?, put(b, v)?, b.alloc(4 * out.len())?);
         b.vit_attn(qb.addr(), kb.addr(), vb.addr(), ob.addr(), n, n_head, d_head, scale)?;
         get(b, &ob, &mut out)

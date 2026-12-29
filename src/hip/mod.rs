@@ -1282,7 +1282,7 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     v.extend(["rms_norm_rope_pairs", "minicpm5_sigmoid_mul"].map(String::from));
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
-    if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
+    if wmma { v.extend(["gemm_x16", "vit_attn_x16", "repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
@@ -2379,7 +2379,7 @@ impl Backend for Gpu {
     /// Vision encoder attention: the scalar `vit_attn` of `kernels.cu` (32 query rows a block, 4 wave32 waves). CUDA's
     /// tensor-core variant needs m16n8k16, which gfx11/12 do not have, so this is the only one. The head dim is capped at 117 (48 KiB of LDS), as on CUDA.
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
-        let smem = (64 * hd + 32 * (hd + 1) + 1024) * 4;
+        let smem = (32 * hd + 32 * (hd + 1) + 1024) * 4;
         anyhow::ensure!(hd > 0 && smem <= 48 << 10, "vit_attn: head dim {hd} not supported");
         launch!(self, "vit_attn", cfg((n.div_ceil(32) as u32, nh as u32), 128, smem as u32),
             q, k, v, out, n as i32, nh as i32, hd as i32, scale);
@@ -2398,6 +2398,50 @@ impl Backend for Gpu {
 
     fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
         launch!(self, "vit_rope", cfg((n as u32, 1), 256, 0), x, nh as i32, hd as i32, m as i32, mx as i32, base);
+        Ok(())
+    }
+
+    fn gemm_x16_ok(&self, w: &GpuTensor) -> bool { self.wmma_gemm() && w.ty == GgmlType::F16 && w.ptr % 16 == 0 && w.cols % 64 == 0 }
+
+    fn gemm_x16(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.gemm_x16_ok(w) && x % 16 == 0 && xs % 8 == 0, "gemm_x16: {} {} x {}, stride {xs}", w.ty.name(), w.rows, w.cols);
+        launch!(self, "gemm_x16", cfg((w.rows.div_ceil(256) as u32, n.div_ceil(256) as u32), 512, 0), w.ptr, x, y, n as i32, xs as i32, ys as i32, w.rows as i32, w.cols as i32, w.scale);
+        Ok(())
+    }
+
+    fn add_norm_f16(&self, x: u64, y: u64, w: u64, out: u64, n: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 4096, "add_norm_f16: rows of {n}");
+        launch!(self, "add_norm_f16", cfg((rows as u32, 1), 256, 0), x, y, w, out, n as i32, eps);
+        Ok(())
+    }
+
+    fn vit_v_tiles(&self, v: u64, vs: usize, out: u64, n: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128, "vit_v_tiles: head dim {hd}");
+        launch!(self, "vit_v_tiles", cfg((16 * n.div_ceil(64) as u32, nh as u32), 256, 0), v, vs as i32, out, n as i32, nh as i32);
+        Ok(())
+    }
+
+    fn vit_x16_ok(&self, hd: usize) -> bool { hd == 128 && self.wmma_gemm() }
+
+    fn vit_attn_x16(&self, q: u64, k: u64, v: u64, out: u64, half: bool, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.vit_x16_ok(hd), "vit_attn_x16: head dim {hd} or this device");
+        launch!(self, "vit_attn_x16", cfg((n.div_ceil(256) as u32, nh as u32), 512, 0), q, k, v, out, n as i32, nh as i32, scale * std::f32::consts::LOG2_E, half as i32);
+        Ok(())
+    }
+
+    fn to_f16(&self, x: u64, out: u64, rest: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "to_f16", Self::grid(n / 2), x, out, rest, (n / 2) as i32);
+        Ok(())
+    }
+
+    fn swiglu_f16(&self, x: u64, out: u64, rest: u64, n: usize, rows: usize, s: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n % 512 == 0 && rows <= 65535, "swiglu_f16: {rows} rows of {n}");
+        launch!(self, "swiglu_f16", cfg(((n / 512) as u32, rows as u32), 256, 0), x, out, rest, n as i32, s);
+        Ok(())
+    }
+
+    fn vit_rope_tab(&self, x: u64, xs: usize, tab: u64, out: u64, n: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        launch!(self, "vit_rope_tab", cfg((n as u32, 1), 256, 0), x, xs as i32, tab, out, nh as i32, hd as i32);
         Ok(())
     }
 

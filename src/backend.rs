@@ -1044,6 +1044,32 @@ pub trait Backend: Send {
     /// `ops::rope_vision` of Qwen3-VL tokens in 2x2 merge order (`m` the merge size, `mx` merged blocks a row), x
     /// [n][nh][hd]. n <= 65535.
     fn vit_rope(&self, _x: u64, _n: usize, _nh: usize, _hd: usize, _m: usize, _mx: usize, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope not implemented", self.name()) }
+    /// Whether `gemm_x16` takes `w` (an F16 matrix).
+    fn gemm_x16_ok(&self, _w: &GpuTensor) -> bool { false }
+    /// The floats x[0, n) rounded to f16 at `out`, for `gemm_x16`; with `rest` (not 0) also what the rounding leaves of them, times
+    /// 2048, as f16 there, for a second product where f16 is not enough. n even, |x| < 65504.
+    fn to_f16(&self, _x: u64, _out: u64, _rest: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: to_f16 not implemented", self.name()) }
+    /// y[m] = W x[m] for m < n like `gemm_dense` of an F16 matrix, the rows of x f16 too, `xs` halves apart: several products with
+    /// one x, and matrices of thousands of rows, read x many times.
+    fn gemm_x16(&self, _w: &GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize) -> anyhow::Result<()> { anyhow::bail!("{}: gemm_x16 not implemented", self.name()) }
+    /// For `rows` rows of 2n floats side by side, a gate and its input: out = silu(x[0, n)) * x[n, 2n) * s, n values a row, with
+    /// `rest` as `to_f16`. n a multiple of 512.
+    fn swiglu_f16(&self, _x: u64, _out: u64, _rest: u64, _n: usize, _rows: usize, _s: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_f16 not implemented", self.name()) }
+    /// The neighbouring pairs (2i, 2i + 1) of every head of row t of `x` (f32 `[nh][hd]`, rows `xs` apart) turned by that row's
+    /// angles, `tab` f32 `[n][hd / 2][cos, sin]`, into `out` `[n][nh][hd]` as f16: a 2-D RoPE whose angles the host worked out.
+    /// n <= 65535.
+    fn vit_rope_tab(&self, _x: u64, _xs: usize, _tab: u64, _out: u64, _n: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope_tab not implemented", self.name()) }
+    /// For `rows` rows of n side by side: x += y, then out = x / sqrt(mean(x^2) + eps) * w as f16 (the end of one part of a
+    /// block and the norm of the next, for `gemm_x16`). n a multiple of 8, at most 4096.
+    fn add_norm_f16(&self, _x: u64, _y: u64, _w: u64, _out: u64, _n: usize, _rows: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: add_norm_f16 not implemented", self.name()) }
+    /// The V of `vit_attn_x16` from f32 `[nh][hd]`, rows `vs` apart: f16 in tiles of 64 keys, each transposed,
+    /// `[n / 64][nh][hd][64]`, the last one filled up with zeros.
+    fn vit_v_tiles(&self, _v: u64, _vs: usize, _out: u64, _n: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: vit_v_tiles not implemented", self.name()) }
+    /// Whether `vit_attn_x16` takes heads of `hd`.
+    fn vit_x16_ok(&self, _hd: usize) -> bool { false }
+    /// `vit_attn` for thousands of rows: `q` and `k` in f16, `v` as `vit_v_tiles` leaves it; the output is f32, with `half` f16.
+    #[allow(clippy::too_many_arguments)]
+    fn vit_attn_x16(&self, _q: u64, _k: u64, _v: u64, _out: u64, _half: bool, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_attn_x16 not implemented", self.name()) }
     fn vit_attn(&self, _q: u64, _k: u64, _v: u64, _out: u64, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vision attention not implemented", self.name()) }
     /// Whether `ink_slots` and `ink_ffn_sum_mb` exist here.
     fn ink_pool(&self) -> bool { false }

@@ -4708,16 +4708,50 @@ extern "C" __global__ void vit_rope(float* x, int nh, int hd, int m, int mx, flo
     }
 }
 
+// Two floats as f16 at `out`; with `rest` also what that leaves of them, times 2048, as f16 there.
+__device__ __forceinline__ void put_f16(float a, float b, u32* out, u32* rest) {
+    const u16 ha = f2h(a), hb = f2h(b);
+    *out = (u32)ha | (u32)hb << 16;
+    if (rest) *rest = h2pack((a - h2f(ha)) * 2048.0f, (b - h2f(hb)) * 2048.0f);
+}
+
+// The heads of row t = blockIdx.x with their neighbouring pairs (2i, 2i + 1) turned by the angles of that row, as f16:
+// x rows of [nh][hd] floats xs apart, tab [n][hd / 2][cos, sin], out [n][nh][hd].
+extern "C" __global__ void vit_rope_tab(const float* x, int xs, const float* tab, u32* out, int nh, int hd) {
+    const int t = blockIdx.x, ld = nh * hd;
+    const float *xr = x + (size_t)t * xs, *tr = tab + (size_t)t * hd;
+    u32* o = out + (size_t)t * ld / 2;
+    for (int j = 2 * threadIdx.x; j < ld; j += 2 * blockDim.x) {
+        const float a = xr[j], b = xr[j + 1], cs = tr[j % hd], sn = tr[j % hd + 1];
+        put_f16(a * cs - b * sn, a * sn + b * cs, o + j / 2, nullptr);
+    }
+}
+
+// 2n floats as f16; with `rest` also what the rounding leaves, times 2048.
+extern "C" __global__ void to_f16(const float* x, u32* out, u32* rest, int n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t)n) put_f16(x[2 * i], x[2 * i + 1], out + i, rest ? rest + i : nullptr);
+}
+
+// For row blockIdx.y of 2n floats, a gate and its input: out = silu(x[0, n)) * x[n, 2n) * s as f16; with `rest` as to_f16.
+extern "C" __global__ void swiglu_f16(const float* x, u32* out, u32* rest, int n, float s) {
+    const int i = blockIdx.x * 512 + 2 * threadIdx.x;
+    if (i >= n) return;
+    const float* g = x + (size_t)blockIdx.y * 2 * n + i;
+    const size_t at = ((size_t)blockIdx.y * n + i) / 2;
+    put_f16(silu(g[0]) * g[n] * s, silu(g[1]) * g[n + 1] * s, out + at, rest ? rest + at : nullptr);
+}
+
 // Vision encoder attention: each of the n query rows sees all n keys, no mask. q, k, v and out are f32 [n][nh][hd],
 // A block takes 32 query rows of head blockIdx.y (8 a warp) and walks the keys 32 at a time through shared memory,
 // one key a lane, with an online softmax. The 8 rows of a warp share each K and V load; the probabilities go through
 // shared memory, and each lane keeps its own part of the softmax sum until the end. A key row takes hd + 1 floats so
-// the 32 lanes, each on its own key, hit 32 banks. Shared memory: (64 * hd + 32 * (hd + 1) + 1024) floats.
+// the 32 lanes, each on its own key, hit 32 banks; the V rows take the K rows' place, so a head of 128 fits the 48 KiB of
+// a block. Shared memory: (32 * hd + 32 * (hd + 1) + 1024) floats.
 extern "C" __global__ void vit_attn(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
     extern __shared__ float sm[];
     float* qs = sm;
-    float* vs = qs + 32 * hd;
-    float* ks = vs + 32 * hd;
+    float* ks = qs + 32 * hd;
     const int h = blockIdx.y, q0 = blockIdx.x * 32, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     float* ps = ks + 32 * (hd + 1) + w * 256;
     const float* qw = qs + w * 8 * hd;
@@ -4737,10 +4771,7 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
         __syncthreads();
         for (int i = threadIdx.x; i < 32 * hd; i += blockDim.x) {
             const int r = i / hd, d = i - r * hd;
-            const bool in = k0 + r < n;
-            const size_t g = (k0 + r) * ld + h * hd + d;
-            ks[r * (hd + 1) + d] = in ? k[g] : 0.f;
-            vs[i] = in ? v[g] : 0.f;
+            ks[r * (hd + 1) + d] = k0 + r < n ? k[(k0 + r) * ld + h * hd + d] : 0.f;
         }
         __syncthreads();
         const bool valid = k0 + lane < n;
@@ -4765,9 +4796,14 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
             for (int c = 0; c < 4; c++) o[r][c] *= corr;
             ps[r * 32 + lane] = p;
         }
-        __syncwarp();
+        __syncthreads();
+        for (int i = threadIdx.x; i < 32 * hd; i += blockDim.x) {
+            const int r = i / hd, d = i - r * hd;
+            ks[r * (hd + 1) + d] = k0 + r < n ? v[(k0 + r) * ld + h * hd + d] : 0.f;
+        }
+        __syncthreads();
         for (int j = 0; j < 32; j++) {
-            const float* vr = vs + j * hd;
+            const float* vr = ks + j * (hd + 1);
 #pragma unroll
             for (int c = 0; c < 4; c++) {
                 if (lane + 32 * c >= hd) continue;
@@ -10044,6 +10080,375 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_sel_write(const float* sc
     for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
     if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
     for (int i = tid; i < QSEL_PUB; i += blockDim.x) row[i] = 0;
+}
+#endif
+
+// ---- The vision encoder on f16 inputs, for thousands of patches (`gemm_x16`, `vit_v_tiles`, `vit_attn_x16` of the backend) ----
+
+// For row = block of n values (at most 4096): x += y, then out = x / sqrt(mean(x^2) + eps) * w as f16. 256 threads keep the sums.
+extern "C" __global__ void add_norm_f16(float* x, const float* y, const float* w, u16* out, int n, float eps) {
+    const size_t at = (size_t)blockIdx.x * n;
+    float v[16], s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+        const int i = threadIdx.x + 256 * j;
+        v[j] = 0.0f;
+        if (i < n) { v[j] = x[at + i] + y[at + i]; x[at + i] = v[j]; s += v[j] * v[j]; }
+    }
+    const float inv = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+        const int i = threadIdx.x + 256 * j;
+        if (i < n) out[at + i] = f2h(v[j] * inv * w[i]);
+    }
+}
+
+// V of vit_attn_x16: rows of [nh][128] floats, vs apart, as f16 in tiles of 64 keys, a tile transposed: out [n / 64][nh][128][64]
+// (keys past n are 0). Block (x, y): 8 dims of the tile x / 16 of head y.
+extern "C" __global__ void vit_v_tiles(const float* v, int vs, u32* out, int n, int nh) {
+    const int i = threadIdx.x, tile = blockIdx.x / 16, h = blockIdx.y, d = 8 * (blockIdx.x % 16) + i / 32, k = 2 * (i % 32), a = tile * 64 + k;
+    const float* p = v + (size_t)a * vs + h * 128 + d;
+    out[((size_t)(tile * nh + h) * 128 + d) * 32 + k / 2] = h2pack(a < n ? p[0] : 0.0f, a + 1 < n ? p[vs] : 0.0f);
+}
+
+#if STRATA_HIP && GEMM_WMMA
+// The dense GEMM of an f16 matrix on rows of x that are f16 too: y[m] = W x[m] for m < nd, f32 sums, rows of x `xs`
+// halves apart, of y `ys` floats; cols a multiple of 64. Block: 256 positions x 256 matrix rows, wave w 64 x 64 of it, K steps of 32
+// through shared memory, the next one loaded into registers while the products of this one run.
+extern "C" __global__ void __launch_bounds__(512) gemm_x16(const u16* wd, const u16* x, float* y, int nd, int xs, int ys, int rows, int cols, float sc) {
+    constexpr int BM = 256, BN = 256, KS = 32, P = KS + 8;
+    __shared__ __align__(16) u16 xa[BM * P], wb[BN * P];
+    const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, l16 = l & 15, w0 = STRATA_WMMA_K0(l);
+    const int n0 = blockIdx.x * BN, m0 = blockIdx.y * BM, cnt = min(BM, nd - m0), nr = min(BN, rows - n0);
+    // Thread (r, h) stages values 16 h .. 16 h + 15 of a step in row r of x and of W.
+    const int r = tid >> 1, h = 16 * (tid & 1), bm = (w >> 2) * 64, bn = (w & 3) * 64;
+    const u16* xr = x + (size_t)(m0 + min(r, cnt - 1)) * xs + h;
+    const u16* wr = wd + (size_t)(n0 + min(r, nr - 1)) * cols + h;
+    strata_hip::strata_f8 c[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) c[i][j][e] = 0.0f;
+    uint4 xv[2], wv[2];
+    auto load = [&](int k) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) { xv[i] = *(const uint4*)(xr + k + 8 * i); wv[i] = *(const uint4*)(wr + k + 8 * i); }
+    };
+    load(0);
+    for (int k = 0; k < cols; k += KS) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            *(uint4*)(xa + r * P + h + 8 * i) = r < cnt ? xv[i] : make_uint4(0, 0, 0, 0);
+            *(uint4*)(wb + r * P + h + 8 * i) = r < nr ? wv[i] : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        if (k + KS < cols) load(k + KS);
+        if (bm < cnt && bn < nr)
+#pragma unroll
+            for (int kk = 0; kk < KS; kk += 16) {
+                strata_hip::strata_hk b[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) b[j] = strata_hip::strata_ld_wmma(wb + (bn + 16 * j + l16) * P + kk + w0);
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const strata_hip::strata_hk a = strata_hip::strata_ld_wmma(xa + (bm + 16 * i + l16) * P + kk + w0);
+#pragma unroll
+                    for (int j = 0; j < 4; j++) c[i][j] = strata_hip::strata_wmma(a, b[j], c[i][j]);
+                }
+            }
+        __syncthreads();
+    }
+    // A 16 x 16 sum goes through the wave's part of the (now free) staging, then 4 adjacent floats of a row at once.
+    float* f = (float*)xa + w * 256;
+    const int rr = l >> 1, cc = 8 * (l & 1);
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+#pragma unroll
+            for (int e = 0; e < 8; e++) f[STRATA_WMMA_ROW(l, e) * 16 + l16] = c[i][j][e] * sc;
+            __syncwarp();
+            const float4 v0 = *(const float4*)(f + rr * 16 + cc), v1 = *(const float4*)(f + rr * 16 + cc + 4);
+            __syncwarp();
+            const int m = bm + 16 * i + rr, nn = bn + 16 * j + cc;
+            if (m < cnt && nn < nr) {
+                float4* o = (float4*)(y + (size_t)(m0 + m) * ys + n0 + nn);
+                o[0] = v0; o[1] = v1;
+            }
+        }
+}
+
+// Attention of a vision encoder, heads of 128: every query row sees all n keys, no mask; q and k are f16 [n][nh][128], v the
+// tiles of vit_v_tiles, out [n][nh][128], f32 or f16 (`half`). Block (x, h): queries 256 x .. + 255 of head h, 16 a wave, the keys 64 at a time
+// through shared memory with an online softmax in base 2 (`scale` includes log2(e)). The products are transposed, S^T = K Q^T and
+// O^T = V^T P^T: a lane's results are a column, so it has one query throughout and the softmax stays in registers.
+extern "C" __global__ void __launch_bounds__(512) vit_attn_x16(const u16* q, const u16* k, const u16* v, float* out, int n, int nh, float scale, int half) {
+    constexpr int HD = 128, BK = 64, KP = HD + 8, VP = BK + 8, D = HD / 16, T = BK / 16;
+    // K, then V.
+    constexpr int VS = BK * KP;
+    __shared__ __align__(16) u16 ks[VS + HD * VP];
+    const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, l16 = l & 15, w0 = STRATA_WMMA_K0(l), h = blockIdx.y;
+    const int me = blockIdx.x * 256 + 16 * w + l16;
+    const size_t ld = (size_t)nh * HD, hb = (size_t)h * HD;
+    strata_hip::strata_hk qt[D];
+    strata_hip::strata_f8 o[D];
+#pragma unroll
+    for (int d = 0; d < D; d++) {
+        qt[d] = strata_hip::strata_ld_wmma(q + min(me, n - 1) * ld + hb + 16 * d + w0);
+#pragma unroll
+        for (int e = 0; e < 8; e++) o[d][e] = 0.0f;
+    }
+    const float ninf = __int_as_float(0xff800000);
+    float m = ninf, sum = 0.0f;
+    // Staging: a thread has 32 values of row sr of 128: 64 keys, then 64 pairs of dims of V.
+    const int sr = tid >> 2, sc = tid & 3;
+    uint4 nx0, nx1, nx2, nx3;
+    auto load = [&](int b) {
+        const size_t a = sr < BK ? min(b + sr, n - 1) * ld + hb : ((size_t)(b / BK * nh + h) * HD + 2 * (sr - BK)) * BK;
+        const uint4* p = (const uint4*)((sr < BK ? k : v) + a + 32 * sc);
+        nx0 = p[0]; nx1 = p[1]; nx2 = p[2]; nx3 = p[3];
+    };
+    // Where the four go: a row of K, or of V keys 8 (c % 8) .. of dim 2 (sr - BK) + c / 8 for c = 4 sc ..
+    const int to = sr < BK ? sr * KP + 32 * sc : VS + (2 * (sr - BK) + sc / 2) * VP + 32 * (sc & 1);
+    load(0);
+    for (int b = 0; b < n; b += BK) {
+        *(uint4*)(ks + to) = nx0; *(uint4*)(ks + to + 8) = nx1; *(uint4*)(ks + to + 16) = nx2; *(uint4*)(ks + to + 24) = nx3;
+        __syncthreads();
+        if (b + BK < n) load(b + BK);
+        const bool part = b + BK > n;  // keys past the end in this tile
+        strata_hip::strata_f8 s[T];
+        float mx = m;
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            strata_hip::strata_f8 st;
+#pragma unroll
+            for (int e = 0; e < 8; e++) st[e] = 0.0f;
+#pragma unroll
+            for (int d = 0; d < D; d++) st = strata_hip::strata_wmma(strata_hip::strata_ld_wmma(ks + (16 * t + l16) * KP + 16 * d + w0), qt[d], st);
+            if (part)
+#pragma unroll
+                for (int e = 0; e < 8; e++) if (b + 16 * t + STRATA_WMMA_ROW(l, e) >= n) st[e] = ninf;
+#pragma unroll
+            for (int e = 0; e < 8; e++) mx = fmaxf(mx, st[e]);
+            s[t] = st;
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 16));
+        // Key b is in every tile, so mx is finite; a is 0 on the first tile (m = -inf).
+        const float a = __builtin_amdgcn_exp2f((m - mx) * scale), top = -mx * scale;
+        m = mx;
+        sum *= a;
+#pragma unroll
+        for (int d = 0; d < D; d++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) o[d][e] *= a;
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            strata_hip::strata_hk pt;
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                const float pe = __builtin_amdgcn_exp2f(fmaf(s[t][e], scale, top));
+                sum += pe;
+#if STRATA_WMMA_K == 8
+                pt[e] = (_Float16)pe;
+#else
+                // gfx11 takes the 16 keys from every lane and has them in two.
+                pt[STRATA_WMMA_ROW(l, e)] = (_Float16)pe;
+                pt[STRATA_WMMA_ROW(l ^ 16, e)] = (_Float16)__shfl_xor_sync(0xffffffff, pe, 16);
+#endif
+            }
+#pragma unroll
+            for (int d = 0; d < D; d++) o[d] = strata_hip::strata_wmma(strata_hip::strata_ld_wmma(ks + VS + (16 * d + l16) * VP + 16 * t + w0), pt, o[d]);
+        }
+        __syncthreads();
+    }
+    sum += __shfl_xor_sync(0xffffffff, sum, 16);
+    if (me >= n) return;
+    const float inv = 1.0f / sum;
+    if (half) {
+#pragma unroll
+        for (int d = 0; d < D; d++) {
+            u16* at = (u16*)out + me * ld + hb + 16 * d;
+#if STRATA_WMMA_K == 8
+            union { strata_hip::strata_hk h; uint4 u; } r;
+#pragma unroll
+            for (int e = 0; e < 8; e++) r.h[e] = (_Float16)(o[d][e] * inv);
+            *(uint4*)(at + 8 * (l >> 4)) = r.u;
+#else
+#pragma unroll
+            for (int e = 0; e < 8; e++) ((_Float16*)at)[STRATA_WMMA_ROW(l, e)] = (_Float16)(o[d][e] * inv);
+#endif
+        }
+        return;
+    }
+#pragma unroll
+    for (int d = 0; d < D; d++)
+#pragma unroll
+        for (int e = 0; e < 8; e++) out[me * ld + hb + 16 * d + STRATA_WMMA_ROW(l, e)] = o[d][e] * inv;
+}
+#endif
+
+#if !STRATA_HIP && __CUDA_ARCH__ >= 800
+// `gemm_x16` as above on the tensor cores. Block: 128 positions x 128 matrix rows, warp w 32 x 64 of it, K steps of 64.
+extern "C" __global__ void __launch_bounds__(256) gemm_x16(const u16* wd, const u16* x, float* y, int nd, int xs, int ys, int rows, int cols, float sc) {
+    constexpr int B = 128, KS = 64, P = KS + 8, Q = B * KS / 8 / 256;
+    __shared__ __align__(16) u16 xa[B * P], wb[B * P];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+    const int lr = (lane & 7) + ((lane >> 3) & 1) * 8, lc = (lane >> 4) * 8, br = (lane & 7) + (lane >> 4) * 8, bc = ((lane >> 3) & 1) * 8;
+    const int n0 = blockIdx.x * B, m0 = blockIdx.y * B, cnt = min(B, nd - m0), nr = min(B, rows - n0), bm = (w >> 1) * 32, bn = (w & 1) * 64;
+    float c[2][8][4] = {};
+    uint4 xv[Q], wv[Q];
+    // Thread tid stages 8 values each at (row, column) of tid, tid + 256 .. counted along the rows of 64.
+    auto load = [&](int k) {
+#pragma unroll
+        for (int q = 0; q < Q; q++) {
+            const int i = tid + 256 * q, r = i / (KS / 8), h = i % (KS / 8) * 8;
+            xv[q] = r < cnt ? *(const uint4*)(x + (size_t)(m0 + r) * xs + k + h) : make_uint4(0, 0, 0, 0);
+            wv[q] = r < nr ? *(const uint4*)(wd + (size_t)(n0 + r) * cols + k + h) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    load(0);
+    for (int k = 0; k < cols; k += KS) {
+#pragma unroll
+        for (int q = 0; q < Q; q++) {
+            const int i = tid + 256 * q, r = i / (KS / 8), h = i % (KS / 8) * 8;
+            *(uint4*)(xa + r * P + h) = xv[q];
+            *(uint4*)(wb + r * P + h) = wv[q];
+        }
+        __syncthreads();
+        if (k + KS < cols) load(k + KS);
+        if (bm < cnt && bn < nr)
+#pragma unroll
+            for (int kk = 0; kk < KS; kk += 16) {
+                u32 a[2][4];
+#pragma unroll
+                for (int i = 0; i < 2; i++) ldsm4<P, true>(a[i], xa + (bm + 16 * i + lr) * P + kk + lc);
+#pragma unroll
+                for (int j = 0; j < 8; j += 2) {
+                    u32 b[4];
+                    ldsm4<P, false>(b, wb + (bn + 8 * j + br) * P + kk + bc);
+#pragma unroll
+                    for (int i = 0; i < 2; i++) {
+                        mma16816(c[i][j], a[i][0], a[i][1], a[i][2], a[i][3], b[0], b[1]);
+                        mma16816(c[i][j + 1], a[i][0], a[i][1], a[i][2], a[i][3], b[2], b[3]);
+                    }
+                }
+            }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int m = bm + 16 * i + g + 8 * (e >> 1), n = bn + 8 * j + 2 * t4 + (e & 1);
+                if (m < cnt && n < nr) y[(size_t)(m0 + m) * ys + n0 + n] = c[i][j][e] * sc;
+            }
+}
+
+// `vit_attn_x16` as above on the tensor cores. Block (x, h): queries 128 x .. + 127 of head h, 16 a warp; the products are not
+// transposed (S = Q K^T, O = P V), a lane has queries g and g + 8 as in vit_attn_tc_t.
+extern "C" __global__ void __launch_bounds__(256) vit_attn_x16(const u16* q, const u16* k, const u16* v, float* out, int n, int nh, float scale, int half) {
+    constexpr int HD = 128, BQ = 128, BK = 64, KP = HD + 8, VP = BK + 8, VS = BK * KP;
+    __shared__ __align__(16) u16 sm[VS + HD * VP];  // K rows, then V rows (one a dim); at the start the queries
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3, h = blockIdx.y, q0 = blockIdx.x * BQ;
+    const int lr = (lane & 7) + ((lane >> 3) & 1) * 8, lc = (lane >> 4) * 8, br = (lane & 7) + (lane >> 4) * 8, bc = ((lane >> 3) & 1) * 8;
+    const size_t ld = (size_t)nh * HD, hb = (size_t)h * HD;
+    const uint4 zero = make_uint4(0, 0, 0, 0);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int i = tid + 256 * j, r = i / 16, c = i % 16 * 8;
+        *(uint4*)(sm + r * KP + c) = q0 + r < n ? *(const uint4*)(q + (q0 + r) * ld + hb + c) : zero;
+    }
+    __syncthreads();
+    u32 a[HD / 16][4];
+#pragma unroll
+    for (int d = 0; d < HD / 16; d++) ldsm4<KP, true>(a[d], sm + (w * 16 + lr) * KP + d * 16 + lc);
+    float o[HD / 8][4] = {}, m[2] = {__int_as_float(0xff800000), __int_as_float(0xff800000)}, l[2] = {0.f, 0.f};
+    uint4 kn[4], vn[4];
+    auto load = [&](int b) {
+        const u16* vt = v + ((size_t)(b / BK) * nh + h) * HD * BK;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int i = tid + 256 * j;
+            kn[j] = b + i / 16 < n ? *(const uint4*)(k + (b + i / 16) * ld + hb + i % 16 * 8) : zero;
+            vn[j] = ((const uint4*)vt)[i];
+        }
+    };
+    load(0);
+    for (int b0 = 0; b0 < n; b0 += BK) {
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int i = tid + 256 * j;
+            *(uint4*)(sm + i / 16 * KP + i % 16 * 8) = kn[j];
+            *(uint4*)(sm + VS + i / 8 * VP + i % 8 * 8) = vn[j];
+        }
+        __syncthreads();
+        if (b0 + BK < n) load(b0 + BK);
+        float s[BK / 8][4] = {};
+#pragma unroll
+        for (int d = 0; d < HD / 16; d++)
+#pragma unroll
+            for (int nt = 0; nt < BK / 8; nt += 2) {
+                u32 b[4];
+                ldsm4<KP, false>(b, sm + (nt * 8 + br) * KP + d * 16 + bc);
+                mma16816(s[nt], a[d][0], a[d][1], a[d][2], a[d][3], b[0], b[1]);
+                mma16816(s[nt + 1], a[d][0], a[d][1], a[d][2], a[d][3], b[2], b[3]);
+            }
+        float mx[2] = {m[0], m[1]}, c[2];
+        const bool part = b0 + BK > n;  // keys past the end in this tile
+#pragma unroll
+        for (int nt = 0; nt < BK / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                if (part && b0 + nt * 8 + 2 * t4 + (e & 1) >= n) s[nt][e] = __int_as_float(0xff800000);
+                mx[e >> 1] = fmaxf(mx[e >> 1], s[nt][e]);
+            }
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            // Key b0 is in every tile, so mx is finite; c is 0 on the first tile (m = -inf).
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 2));
+            c[r] = exp2f((m[r] - mx[r]) * scale);
+            m[r] = mx[r];
+            l[r] *= c[r];
+        }
+#pragma unroll
+        for (int nt = 0; nt < BK / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) { s[nt][e] = exp2f((s[nt][e] - mx[e >> 1]) * scale); l[e >> 1] += s[nt][e]; }
+#pragma unroll
+        for (int d = 0; d < HD / 8; d++) { o[d][0] *= c[0]; o[d][1] *= c[0]; o[d][2] *= c[1]; o[d][3] *= c[1]; }
+#pragma unroll
+        for (int kb = 0; kb < BK / 16; kb++) {
+            const u32 a0 = h2pack(s[2 * kb][0], s[2 * kb][1]), a1 = h2pack(s[2 * kb][2], s[2 * kb][3]);
+            const u32 a2 = h2pack(s[2 * kb + 1][0], s[2 * kb + 1][1]), a3 = h2pack(s[2 * kb + 1][2], s[2 * kb + 1][3]);
+#pragma unroll
+            for (int d = 0; d < HD / 8; d += 2) {
+                u32 b[4];
+                ldsm4<VP, false>(b, sm + VS + (d * 8 + br) * VP + kb * 16 + bc);
+                mma16816(o[d], a0, a1, a2, a3, b[0], b[1]);
+                mma16816(o[d + 1], a0, a1, a2, a3, b[2], b[3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        l[r] += __shfl_xor_sync(0xffffffff, l[r], 1);
+        l[r] += __shfl_xor_sync(0xffffffff, l[r], 2);
+        const int t = q0 + w * 16 + g + 8 * r;
+        if (t >= n) continue;
+        const float inv = 1.0f / l[r];
+#pragma unroll
+        for (int d = 0; d < HD / 8; d++) {
+            const size_t at = t * ld + hb + d * 8 + 2 * t4;
+            const float x0 = o[d][2 * r] * inv, x1 = o[d][2 * r + 1] * inv;
+            if (half) *(u32*)((u16*)out + at) = h2pack(x0, x1); else { out[at] = x0; out[at + 1] = x1; }
+        }
+    }
 }
 #endif
 
