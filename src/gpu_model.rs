@@ -5307,7 +5307,6 @@ impl<'a> GpuModel<'a> {
 
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
-    fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
         let parts = {
             let e = self.parked.get(i).ok_or_else(|| anyhow::anyhow!("no parked state {i}"))?.clone();
             ensure!(self.layout_fits(&e), "saved state does not fit this model's buffers");
@@ -5317,16 +5316,28 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Install a parked state whose objects were already materialised by `cache_begin`.
+    /// Failure-atomic: validates before modifying live state, keeps the entry pinned during the operation,
+    /// and only removes it after the new state is successfully installed.
     fn unpark_with_parts(&mut self, i: usize, parts: Vec<crate::prompt_cache::PartSnap>) -> anyhow::Result<()> {
+        // Validate: entry exists and layout fits before modifying anything.
         let (n, owner, ids, cvec) = {
             let e = self.parked.get(i).ok_or_else(|| anyhow::anyhow!("no parked state {i}"))?;
             ensure!(self.layout_fits(e), "saved state does not fit this model's buffers");
             (e.ids.len(), e.owner, e.ids.clone(), e.cvec)
         };
-        let _ = self.parked.remove(i)?;
-        // The parked state's K/V rows replace the slot's: the checkpoints' rows are gone with the states they name.
+        // Pin the entry so it's not evicted during the operation.
+        let entry_gen = self.parked.get(i).unwrap().generation;
+        self.parked.pin(i);
+        // Clear checkpoints after validation, before any destructive operations.
         self.checkpoints.clear();
+        // Park the current conversation (this inserts the current state into the cache at index 0).
+        // If this fails, the entry we want to unpark is still in the cache and pinned.
         self.park_conversation()?;
+        // The entry we want to unpark may have shifted due to the insert at 0 and shadow rules.
+        // Generation identity is exact even across push() duplicates of the same content.
+        let target_idx = self.parked.iter().position(|e| e.generation == entry_gen)
+            .or_else(|| self.parked.iter().position(|e| e.ids == ids && e.owner == owner && e.cvec == cvec))
+            .ok_or_else(|| anyhow::anyhow!("entry {i} vanished during park_conversation"))?;
         self.kv_need(self.cur, n)?;
         // A slot that never saved has no buffers to take the state yet.
         if self.saved.is_empty() { self.save_state()?; }
@@ -5339,7 +5350,11 @@ impl<'a> GpuModel<'a> {
             q = m.next.as_deref_mut();
         }
         self.reply_kept = false;
-        self.restore_state()
+        self.restore_state()?;
+        // Commit: only now remove the original entry and unpin.
+        self.parked.unpin(target_idx);
+        self.parked.remove(target_idx)?;
+        Ok(())
     }
 
     /// Return to the state of the last `stash`, which also becomes the saved state.
