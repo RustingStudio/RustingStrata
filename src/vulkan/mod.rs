@@ -2014,7 +2014,8 @@ impl Vk {
             let mut st = self.0.st();
             #[cfg(test)]
             { st.quant_q8_1_dispatches += 1; }
-            st.batch_q8_1.record(st.batch, st.rec.is_some(), st.shared, out, key);
+            let (batch, rec, shared) = (st.batch, st.rec.is_some(), st.shared);
+            st.batch_q8_1.record(batch, rec, shared, out, key);
             Ok(())
         } else {
             self.quant_xq(x, xs, cols, nt, out)
