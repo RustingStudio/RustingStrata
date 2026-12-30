@@ -293,8 +293,9 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the steps of the products with adapters.
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, crate::backend::AdapterSteps);
+/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), the steps of the products with adapters, and
+/// the scratch of `nemo_select_one` (made at first use).
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, crate::backend::AdapterSteps, std::sync::OnceLock<Buf>);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -1201,6 +1202,7 @@ impl Vk {
             Buf::new(0, 0, ()),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
             Default::default(),
         );
@@ -2380,6 +2382,7 @@ impl Backend for Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
             Default::default(),
+            Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         Ok(Box::new(v))
@@ -3325,7 +3328,7 @@ impl Backend for Vk {
 
     fn nemo_kv_rows(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, wi: u64, wo: u64, hk: [u64; 3],
                     nt: usize, hd: usize, id: usize, ih: usize, eps: f32, ws: f32) -> anyhow::Result<()> {
-        anyhow::ensure!(id <= 256 && ih <= 256 && hd % 2 == 0 && nt <= 65535, "nemo_kv_rows: {nt} rows of {hd} and {id} are over the kernel's limits");
+        anyhow::ensure!(id <= 256 && id % 2 == 0 && ih <= 256 && hd % 2 == 0 && nt <= 65535, "nemo_kv_rows: {nt} rows of {hd} and {id} are over the kernel's limits");
         if nt == 0 { return Ok(()); }
         ensure!(id > 0, "nemo_kv_rows: no indexer keys");
         self.run("nemo_kv_rows", &[0, id as u32], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &wi, &wo, &hk[0], &hk[1], &hk[2], &(hd as u32), &(id as u32), &(ih as u32), &eps, &ws])
@@ -3334,6 +3337,7 @@ impl Backend for Vk {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
         self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
+    fn idx_key_bytes(&self) -> usize { 2 }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(nt <= 65535 && nk <= 8 * 65535 && nt <= nk && nt * nk < 1 << 32, "nemo_select: {nt} queries over {nk} keys");
         // A chunk's scores on cooperative matrices round differently from nemo_scores (the caller runs in fast mode only).
@@ -3344,11 +3348,16 @@ impl Backend for Vk {
         } else if nt < 16 || !self.idx_scores_cm(q, Some((w, scale)), k, scratch, 0, nk - nt, nt, nk, 0)? {
             self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
         }
-        // One query: the same picks from a kernel that keeps the row in registers. A few lengths of it, so that a growing context seldom
-        // needs a new pipeline. Past 65536 keys it gains nothing.
-        let spec = [0, nk.div_ceil(1024).next_power_of_two().max(8) as u32];
-        if nt == 1 && spec[1] <= 64 && self.0.ballot && self.lanes32_fit("nemo_select_one", &spec) {
-            return self.run("nemo_select_one", &spec, [1, 1, 1], &[&scratch, &ids, &(nk as u32)]);
+        // One query: the same picks from a kernel that keeps its keys in registers, 16384 a workgroup. A longer row first gives up all but
+        // the 2048 best of every 16384 (at most 16384 are left of 131072).
+        const BLOCK: usize = 16384;
+        if nt == 1 && nk <= 8 * BLOCK && self.0.ballot && self.lanes32_fit("nemo_select_one", &[]) {
+            if nk <= BLOCK { return self.run("nemo_select_one", &[], [1, 1, 1], &[&scratch, &0u64, &ids, &0u64, &(nk as u32)]); }
+            if self.7.get().is_none() { let _ = self.7.set(self.alloc(2 * 4 * BLOCK)?); }
+            let (at, best) = (self.7.get().unwrap().addr(), self.7.get().unwrap().addr() + 4 * BLOCK as u64);
+            let (blocks, rest) = (nk.div_ceil(BLOCK), (nk - 1) % BLOCK + 1);
+            self.run("nemo_select_one", &[], [blocks, 1, 1], &[&scratch, &0u64, &at, &best, &(nk as u32)])?;
+            return self.run("nemo_select_one", &[], [1, 1, 1], &[&best, &at, &ids, &0u64, &(((blocks - 1) * 2048 + rest.min(2048)) as u32)]);
         }
         self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }

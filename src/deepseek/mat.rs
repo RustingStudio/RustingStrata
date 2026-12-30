@@ -320,12 +320,17 @@ pub(crate) mod dev {
     /// lock poisoned by a panic is taken too.
     pub(in crate::deepseek) fn lock_as_is() -> std::sync::MutexGuard<'static, Dev> { DEV.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    static KEY_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4);
+    /// `Backend::idx_key_bytes` of the first GPU, without its lock.
+    pub fn idx_key_bytes() -> usize { KEY_BYTES.load(std::sync::atomic::Ordering::Relaxed) }
+
     /// DeepSeek knows the size of its layer matrices before the first upload.
     pub(in crate::deepseek) fn init(layer_bytes: Option<&[usize]>) -> Option<&'static Mutex<Dev>> {
         let mut on = OPEN.lock().unwrap();
         if on.is_none() {
             let d = open(layer_bytes);
             *on = Some(d.is_some());
+            if let Some(p) = d.as_ref().and_then(|d| d.parts.first()) { KEY_BYTES.store(p.be.idx_key_bytes(), std::sync::atomic::Ordering::Relaxed); }
             *DEV.lock().unwrap() = d.unwrap_or_default();
         }
         on.unwrap().then(|| &*DEV)
@@ -3240,7 +3245,10 @@ pub(crate) mod dev {
             let m = c.capacity * 256;
             be.put(&k[c.rows * 256..], &c.buf, c.rows * 256).ok()?;
             be.put(&v[c.rows * 256..], &c.buf, m + c.rows * 256).ok()?;
-            be.put(&ik[c.rows * 128..], &c.buf, 2 * m + c.rows * 128).ok()?;
+            if be.idx_key_bytes() == 2 {
+                let half: Vec<u16> = ik[c.rows * 128..].iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+                be.put(&half, &c.buf, 4 * m + c.rows * 128).ok()?;
+            } else { be.put(&ik[c.rows * 128..], &c.buf, 2 * m + c.rows * 128).ok()?; }
             c.rows = n;
             let (tmp, off) = sections(p, &[4*q.len(), 4*iq.len(), 4*iw.len(), 4*nt*n, 4*nt*2048, 4*q.len()])?;
             let addr = |i: usize| tmp.addr() + off[i] as u64;
@@ -3387,7 +3395,7 @@ pub(crate) mod dev {
             p.be.get(&b, o[3] / 4, nt * down.rows).ok()
         }
         /// Rows `from..to` of NemoChonk's caches on the card, read back as f32: the K and V rows of `hd` under `kvkey`
-        /// (f16, as `kv_rows_f16`), the indexer keys of `id` under `ikey`. One trip. None unless both hold them.
+        /// (f16, as `kv_rows_f16`), the indexer keys of `id` under `ikey` (`Backend::idx_key_bytes`). One trip. None unless both hold them.
         pub fn kv_rows_back(&self, ikey: usize, kvkey: usize, from: usize, to: usize, hd: usize, id: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
             let ((ib, fi), (kb, fk), (vb, _)) = (self.kv.get(&ikey)?, self.kv.get(&kvkey)?, self.kv.get(&v_key(kvkey))?);
             if to > *fi || to > *fk || from > to { return None; }
@@ -3397,7 +3405,8 @@ pub(crate) mod dev {
             trip();
             let k = f(be.get::<u16>(kb, from * hd, n * hd).ok()?);
             let v = f(be.get::<u16>(vb, from * hd, n * hd).ok()?);
-            Some((k, v, be.get::<f32>(ib, from * id, n * id).ok()?))
+            let ik = if be.idx_key_bytes() == 2 { f(be.get::<u16>(ib, from * id, n * id).ok()?) } else { be.get::<f32>(ib, from * id, n * id).ok()? };
+            Some((k, v, ik))
         }
 
         /// `rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows).

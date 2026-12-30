@@ -1510,7 +1510,7 @@ fn rows_count_as_written_only_once_their_attention_has_its_scratch() {
     let (ikey, kvkey, p0, hd, id) = (1usize, 2usize, 300_000usize, 2usize, 128usize);
     let (ib, kb, vb) = (0x4000_0000_0000u64, 0x5000_0000_0000u64, 0x6000_0000_0000u64);
     // The caches hold the rows before the token and have room for the ones after it.
-    d.kv.insert(ikey, (Buf::new(ib, (p0 + 8) * 4 * id, ()), p0));
+    d.kv.insert(ikey, (Buf::new(ib, (p0 + 8) * 2 * id, ()), p0));
     for (key, at) in [(kvkey, kb), (v_key(kvkey), vb)] { d.kv.insert(key, (Buf::new(at, (p0 + 8) * 2 * hd, ()), p0)); }
     let (k, v, ik) = (vec![0f32; (p0 + 1) * hd], vec![0f32; (p0 + 1) * hd], vec![0f32; (p0 + 1) * id]);
     let src = |n: usize| KvSrc { k_at: 16, v_at: 32, ik_at: 48, iq_at: 64, w_at: 80, nw: 96, nb: 112, eps: 1e-5, wscale: 1.0,
@@ -1522,7 +1522,7 @@ fn rows_count_as_written_only_once_their_attention_has_its_scratch() {
     // The host ran it and holds its row. The next token on the card brings that row up first: the indexer key and
     // the K and V rows at row `p0` of their buffers.
     assert!(d.idx_attn_card(ikey, kvkey, p0 + 1, 1, &src(p0 + 1), 8, 24, 1, hd, 4, id, 2048).is_none());
-    assert_eq!(*up.lock().unwrap(), [(ib + (p0 * 4 * id) as u64, 4 * id), (kb + (p0 * 2 * hd) as u64, 2 * hd), (vb + (p0 * 2 * hd) as u64, 2 * hd)]);
+    assert_eq!(*up.lock().unwrap(), [(ib + (p0 * 2 * id) as u64, 2 * id), (kb + (p0 * 2 * hd) as u64, 2 * hd), (vb + (p0 * 2 * hd) as u64, 2 * hd)]);
     assert_eq!((d.rows_held(ikey), d.rows_held(kvkey)), (p0 + 1, p0 + 1));
     drop(d);
     tier_set(None);

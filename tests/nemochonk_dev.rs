@@ -294,6 +294,11 @@ fn idx_score_matches_f64() {
     }
 }
 
+/// Indexer keys as `nemo_select` reads them (`Backend::idx_key_bytes`).
+fn up_keys(g: &dyn Backend, k: &[f32]) -> rusting_strata::backend::Buf {
+    if g.idx_key_bytes() == 2 { common::up(g, &k.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>()) } else { common::up(g, k) }
+}
+
 /// `nemo_select` for one query with weights scaled already (a decode token: Vulkan scores it with `idx_score_dec`, HIP with `nemo_score_dec`) picks
 /// the keys the host picks, with scores of both signs and past one workgroup's keys.
 #[test]
@@ -305,7 +310,7 @@ fn one_query_picks_match_host() {
             let (q, w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1));
             assert!(w.iter().any(|&x| x < 0.0) && w.iter().any(|&x| x > 0.0), "weights of one sign");
             let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
-            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), up_keys(g, &k));
             let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
             g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
             let got: Vec<u32> = common::down(g, &ib);
@@ -328,7 +333,7 @@ fn one_query_picks_are_exact() {
     let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
     let g: &dyn Backend = &vk;
     let mut s = 67;
-    for nk in [2048usize, 2049, 8192, 8193, 8293, 16384, 16385, 40000, 65537, 131073] {
+    for nk in [2048usize, 2049, 8192, 8293, 16384, 16385, 18432, 18433, 32768, 40000, 65536, 65537, 131072, 131073] {
         for kind in ["random", "few rows", "equal", "ascending", "one far ahead"] {
             let (q, mut w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1).iter().map(|x| x.abs()).collect::<Vec<f32>>());
             let mut k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
@@ -339,7 +344,7 @@ fn one_query_picks_are_exact() {
                 "one far ahead" => for i in 0..128 { k[(nk / 3) * 128 + i] = q[i] * 1e4; },
                 _ => {}
             }
-            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), up_keys(g, &k));
             let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
             g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
             let (got, keys): (Vec<u32>, Vec<u32>) = (common::down(g, &ib), common::down(g, &sb));
@@ -360,8 +365,9 @@ fn nemo_kv_rows_match_host_over_many_rows() {
     let (k, v, ik, nw, nb, wi) = (rand(nt * hd, &mut s, 3.0), rand(nt * hd, &mut s, 3.0), rand(nt * id, &mut s, 3.0), rand(id, &mut s, 1.0), rand(id, &mut s, 0.3), rand(nt * ih, &mut s, 1.0));
     let b: Vec<_> = [&k, &v, &ik, &nw, &nb, &wi].iter().map(|x| common::up(g, x)).collect();
     let (kc, vc) = (g.zeros::<u16>(nt * hd).unwrap(), g.zeros::<u16>(nt * hd).unwrap());
-    let f: Vec<_> = [nt * id, nt * ih, nt * hd, nt * hd, nt * id].iter().map(|&n| g.zeros::<f32>(n).unwrap()).collect();
-    g.nemo_kv_rows(b[0].addr(), b[1].addr(), b[2].addr(), b[3].addr(), b[4].addr(), kc.addr(), vc.addr(), f[0].addr(), b[5].addr(), f[1].addr(), [f[2].addr(), f[3].addr(), f[4].addr()], nt, hd, id, ih, eps, 0.5).unwrap();
+    let ic = g.zeros::<u16>(nt * id).unwrap();
+    let f: Vec<_> = [nt * id, nt * ih, nt * hd, nt * hd].iter().map(|&n| g.zeros::<f32>(n).unwrap()).collect();
+    g.nemo_kv_rows(b[0].addr(), b[1].addr(), b[2].addr(), b[3].addr(), b[4].addr(), kc.addr(), vc.addr(), ic.addr(), b[5].addr(), f[1].addr(), [f[2].addr(), f[3].addr(), f[0].addr()], nt, hd, id, ih, eps, 0.5).unwrap();
     let bits = |x: &[f32]| x.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
     assert!(common::down::<u16>(g, &kc) == bits(&k) && common::down::<u16>(g, &vc) == bits(&v), "K or V rows are not the host's f16 values");
     let want: Vec<f32> = ik.chunks(id).flat_map(|x| {
@@ -374,7 +380,7 @@ fn nemo_kv_rows_match_host_over_many_rows() {
     let off = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
     assert!(off <= want.len() / 1000 && rel(&got, &want) < 1e-4, "{off} of {} indexer key values differ from the host's", want.len());
     assert!(common::down::<f32>(g, &f[1]) == wi.iter().map(|x| x * 0.5).collect::<Vec<_>>(), "indexer weights");
-    assert!(common::down::<f32>(g, &f[2]) == k.iter().map(|&x| r16(x)).collect::<Vec<_>>() && common::down::<f32>(g, &f[4]) == got, "the host's copy");
+    assert!(common::down::<f32>(g, &f[2]) == k.iter().map(|&x| r16(x)).collect::<Vec<_>>() && common::down::<u16>(g, &ic) == bits(&got), "the host's copy");
 }
 
 /// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape) over f16 rows and per-query key lists
@@ -471,7 +477,7 @@ fn nemo_kv_rows_match_host() {
             let (k, v, ik) = (rand(nt * hd, &mut s, range), rand(nt * hd, &mut s, 3.0), rand(nt * id, &mut s, 3.0));
             let (nw, nb, wi) = (rand(id, &mut s, 1.0), rand(id, &mut s, 0.3), rand(nt * ih, &mut s, 2.0));
             let (kb, vb, ib, nwb, nbb, wb) = (common::up(g, &k), common::up(g, &v), common::up(g, &ik), common::up(g, &nw), common::up(g, &nb), common::up(g, &wi));
-            let (kc, vc, ic, wo) = (common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7f32; (nt + 1) * id]), common::up(g, &vec![7f32; (nt + 1) * ih]));
+            let (kc, vc, ic, wo) = (common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7u16; (nt + 1) * hd]), up_keys(g, &vec![7f32; (nt + 1) * id]), common::up(g, &vec![7f32; (nt + 1) * ih]));
             let h: Vec<_> = [hd, hd, id].iter().map(|w| common::up(g, &vec![7f32; (nt + 1) * w])).collect();
             let hk = if copy { [h[0].addr(), h[1].addr(), h[2].addr()] } else { [0; 3] };
             g.nemo_kv_rows(kb.addr(), vb.addr(), ib.addr(), nwb.addr(), nbb.addr(), kc.addr(), vc.addr(), ic.addr(), wb.addr(), wo.addr(), hk, nt, hd, id, ih, eps, ws).unwrap();
@@ -489,7 +495,9 @@ fn nemo_kv_rows_match_host() {
                 let same = if copy { src.iter().zip(&back).all(|(&x, y)| r16(x).to_bits() == y.to_bits()) } else { back.iter().all(|&x| x == 7.0) };
                 assert!(same && back[nt * hd..].iter().all(|&x| x == 7.0), "{bk}: the host's copy, asked for: {copy}");
             }
-            let (got, back, w): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &ic), common::down(g, &h[2]), common::down(g, &wo));
+            // The cache's indexer keys are halves where the backend keeps them so; the host's copy is always f32.
+            let got: Vec<f32> = if g.idx_key_bytes() == 2 { common::down::<u16>(g, &ic).into_iter().map(|x| f16::from_bits(x).to_f32()).collect() } else { common::down(g, &ic) };
+            let (back, w): (Vec<f32>, Vec<f32>) = (common::down(g, &h[2]), common::down(g, &wo));
             idx_off += got.iter().zip(&want_idx).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
             idx_all += want_idx.len();
             assert!(rel(&got[..nt * id], &want_idx) < 1e-4 && got[nt * id..].iter().all(|&x| x == 7.0), "{bk}: indexer keys");
@@ -736,7 +744,7 @@ fn nemo_sparse_keys_and_attention_match_host() {
                     weights[t * 4 + h] = if nt > 1 && t + 1 == nt { 0.0 } else { [1., -2., 3., -4.][h] };
                 }
             }
-            let (qb, wb, kb) = (common::up(g, &queries), common::up(g, &weights), common::up(g, &keys));
+            let (qb, wb, kb) = (common::up(g, &queries), common::up(g, &weights), up_keys(g, &keys));
             let (scratch, ids) = (g.zeros::<u32>(nt*n).unwrap(), g.zeros::<u32>(nt*top).unwrap());
             g.nemo_select(qb.addr(), wb.addr(), kb.addr(), scratch.addr(), ids.addr(), nt, n, 0.5).unwrap();
             let selected: Vec<u32> = common::down(g, &ids);
@@ -804,9 +812,9 @@ fn nemo_select_matches_reference() {
                     k.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 128 == 0 { ((i / 128) % 50) as f32 } else { 0.0 });
                 }
                 "ulps" => {
-                    q.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 512 == 0 { 1.0 } else { 0.0 });
+                    q.iter_mut().enumerate().for_each(|(i, x)| *x = match i % 512 { 0 => 1.0, 1 => f32::EPSILON, 2 => 64.0 * f32::EPSILON, _ => 0.0 });
                     w.iter_mut().for_each(|x| *x = 1.0);
-                    k.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 128 == 0 { 1.0 + ((i / 128 * 7919) % 3000) as f32 * f32::EPSILON } else { 0.0 });
+                    k.iter_mut().enumerate().for_each(|(i, x)| { let m = (i / 128 * 7919) % 3000; *x = match i % 128 { 0 => 1.0, 1 => (m % 64) as f32, 2 => (m / 64) as f32, _ => 0.0 } });
                 }
                 "zero threshold" => {
                     // One key in 30 scores above 0, the rest exactly 0 (a negative dot product, through the relu).
@@ -816,7 +824,7 @@ fn nemo_select_matches_reference() {
                 }
                 _ => {}
             }
-            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), up_keys(g, &k));
             let (scratch, ids) = (g.zeros::<u32>(nt * nk).unwrap(), common::up(g, &vec![u32::MAX; nt * top]));
             g.nemo_select(qb.addr(), wb.addr(), kb.addr(), scratch.addr(), ids.addr(), nt, nk, 0.5).unwrap();
             let (keys, got): (Vec<u32>, Vec<u32>) = (common::down(g, &scratch), common::down(g, &ids));

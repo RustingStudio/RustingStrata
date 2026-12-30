@@ -8,7 +8,7 @@ layout(local_size_x = 256) in;
 // Row r (at most 64) is the query at position p0 + r and scores keys 0 .. (p0 + r + 1) / CELLS - 1 into s[r * sst + key];
 // rows with `top` keys or fewer score nothing.
 // - QSA (as qsa_score): a key pools 4 cells; Q and the keys are rounded to f16 on load; the sum is divided by sqrt(128).
-// - NEMO (as nemo_scores): a key is one cell, already an f16 value. Each head vector of Q is scaled by a power of two
+// - NEMO (as nemo_scores): a key is one cell, its row in memory as f16. Each head vector of Q is scaled by a power of two
 //   that brings its largest |value| into [2^14, 2^15) (undone on the products) and goes in as hi = f16(q) plus
 //   lo = f16(q - hi). The heads are weighted by w * scale, and the sum is stored as nemo_select's sortable key.
 // Workgroup x walks the key tiles x, x + gx, ... of BN keys. Subgroup w owns head vectors 32w .. 32w + 31 (query rows
@@ -51,6 +51,14 @@ void load(F32 x, uint r0, uint lim, bool sc, bool lo) {
         uvec4 h = halves(a, b);
         if (lo) h = halves(a - vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y)), b - vec4(unpackHalf2x16(h.z), unpackHalf2x16(h.w)));
         ts[r * PQ + c] = h;
+    }
+}
+
+// NEMO: key rows r0 .. r0 + 63 into ts, halves in memory already.
+void load_keys(U32 x, uint r0, uint lim) {
+    for (uint i = gl_LocalInvocationID.x; i < BN * 16; i += 256) {
+        uint r = i / 16, c = i % 16, o = (r0 + r) * 64 + 4 * c;
+        ts[r * PQ + c] = r0 + r < lim ? uvec4(x.v[o], x.v[o + 1], x.v[o + 2], x.v[o + 3]) : uvec4(0);
     }
 }
 
@@ -114,7 +122,7 @@ void main() {
     }
     for (uint b0 = gl_WorkGroupID.x * BN; b0 < nk; b0 += gl_NumWorkGroups.x * BN) {
         barrier();
-        load(p.k, b0, nk, false, false);
+        if (NEMO) load_keys(U32(p.k), b0, nk); else load(p.k, b0, nk, false, false);
         barrier();
         if (8 * w >= p.rows) continue;
         ACC acc[2][4];

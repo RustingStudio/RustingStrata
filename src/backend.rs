@@ -901,6 +901,9 @@ pub trait Backend: Send {
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv not implemented", self.name())
     }
+    /// Bytes of a value of the indexer keys `nemo_select` reads and `nemo_kv_rows` writes: 4 (f32) or 2 (f16; the keys
+    /// are f16 values, so both hold the same).
+    fn idx_key_bytes(&self) -> usize { 4 }
     /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)
     /// causal key positions in ascending order to ids[t][2048]. Scratch is nt*nk words.
     #[allow(clippy::too_many_arguments)]
@@ -918,7 +921,7 @@ pub trait Backend: Send {
 
     /// NemoChonk attention layer, `nt` tokens of a prompt chunk: token t's K and V rows (`hd` floats at `k`, `v` + t hd)
     /// into the f16 caches `kc`, `vc` (row t, as `nemo_kv` rounds them) and its indexer key (`id` floats, layer-normed
-    /// with `nw`, `nb`) into the f32 cache `ic`; with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`
+    /// with `nw`, `nb`) into the cache `ic` (`idx_key_bytes`); with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`
     /// as well. The `ih` indexer weights a token at `wi` go to `wo` times `ws`.
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv_rows(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _wi: u64, _wo: u64, _hk: [u64; 3],

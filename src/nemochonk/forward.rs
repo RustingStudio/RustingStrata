@@ -1056,7 +1056,7 @@ impl<'a> NemoModel<'a> {
     /// The first `n` rows of attention layer `il` on the card (`Dev::rows_ensure`): its indexer keys, K and V.
     fn layer_rows(&self, il: usize, n: usize) -> [crate::deepseek::mat::dev::RowsAt; 3] {
         let (cfg, k) = (&self.cfg, self.card_key(il, 0));
-        [(self.card_key(il, 1), 4 * cfg.idx_dim, false, n), (k, 2 * cfg.head_dim, false, n), (crate::deepseek::mat::dev::v_key(k), 2 * cfg.head_dim, false, n)]
+        [(self.card_key(il, 1), crate::deepseek::mat::dev::idx_key_bytes() * cfg.idx_dim, false, n), (k, 2 * cfg.head_dim, false, n), (crate::deepseek::mat::dev::v_key(k), 2 * cfg.head_dim, false, n)]
     }
 
     /// `layer_rows` of every attention layer, the MTP head's (the layer after the last) included: it never holds more rows
@@ -1780,15 +1780,15 @@ impl<'a> NemoModel<'a> {
         let pair = gpu_chunk && mid.is_some();
         // The experts of a token, or of a token and its draft, can be chosen on the card (`forward_route`).
         let route = (gpu_gdp || pair) && self.can_route(nt);
-        // Past the indexer's `top_k` keys the attention of one token, and of a pair on that route, reads the caches the prompt
-        // path keeps on the card; rows they lack (a prompt of the host path, tokens on the device caches or in another pair)
-        // come up from `kv` (`Dev::idx_attn_card`).
-        let card = (gpu_gdp || route) && p0 + nt > self.cfg.idx_top_k.max(super::dev::CTX) && self.card_decode();
+        // On that route, and for one token past the indexer's `top_k` keys, the attention reads the caches the prompt path keeps on the
+        // card; rows they lack (a prompt of the host path, tokens on the device caches or in another pair) come up from `kv`
+        // (`Dev::idx_attn_card`).
+        let card = (route || gpu_gdp && p0 + nt > self.cfg.idx_top_k.max(super::dev::CTX)) && self.card_decode();
         if (gpu_gdp || pair) && self.ndev.is_some() && (p0 + nt <= super::dev::CTX || card || std::env::var_os("STRATA_NEMO_NODEVLONG").is_none()) {
             self.lend_end();
             // Past `CTX` keys the attention layers run over the card's caches (`card`), or from the host's between two
             // stretches of device layers.
-            let long = p0 + nt > super::dev::CTX;
+            let long = card || p0 + nt > super::dev::CTX;
             if long {
                 if !card || self.kv_dev { self.kv_to_host(); }
                 // The rows on the card (`mix_attn_card`, `attention_prompt`), before anything changes.

@@ -4,9 +4,9 @@
 //! with the stream write queued behind it. Where the host can wait for a part of the queue (`Ahead`), a MoE layer's router
 //! logits and latent come back before its mixer has run, so the CPU experts start beside the mixer.
 //! The attention runs here for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps
-//! every key, so it needs no selection (`mix_attn`). Past that the attention reads the caches the prompt
-//! path keeps on the card (`mix_attn_card`): the indexer scores every key, picks the top ones and the attention runs over
-//! them, all queued. Where that is not possible (`NemoModel::forward_at`) it reads its input back and runs from the host's caches
+//! every key, so it needs no selection (`mix_attn`). Past that, and at every length where the card chooses the experts, the attention
+//! reads the caches the prompt path keeps on the card (`mix_attn_card`): the indexer scores every key, picks the top ones and the
+//! attention runs over them, all queued. Over few keys that costs little, and its kernels spread one token over the whole card. Where that is not possible (`NemoModel::forward_at`) it reads its input back and runs from the host's caches
 //! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
 use crate::backend::{Buf, GpuTensor, HostSignal, LOGITS_NEAR, SignalWaiter};
 use crate::deepseek::mat::{Mat, dev::{Beside, Dev, KvSrc, NemoGdp, STAGED}};

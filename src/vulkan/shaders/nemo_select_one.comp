@@ -6,11 +6,14 @@ layout(local_size_x = 1024) in;
 // nemo_select for one query (a decode token): the positions of the 2048 greatest of nk score keys (ties to the earlier one) in order.
 // nemo_select reads the row four times in tiles of 1024, each tile only when the one before is done: 36 waits for the memory at
 // 8K. Here an invocation has a contiguous run of the row, all of it loaded at once and kept in registers.
+// A workgroup takes BLOCK keys. A longer row runs in two steps (`Vk::nemo_select`): every block's own 2048 best side by side, with their
+// keys (`outs`), then the best of those, their positions in the row in `pos`. In order of position both times, so ties fall the same way.
 // The 2048th greatest key: a histogram of 2048 bins down from the greatest key, 2^14 wide (4 octaves of the scores together), finds the
 // bin it lies in, and of the few keys there it is the one with the right number of keys before it. A bin with more than 32 keys is counted
 // again in bins of 8. If that leaves too many (equal scores), or 2048 keys are not in reach of the greatest: nemo_select's radix select.
-layout(push_constant) uniform P { U32 scores; U32 ids; uint nk; } p;
-layout(constant_id = 1) const uint TM = 16;  // the longest run of an invocation: nk <= 1024 TM
+layout(push_constant) uniform P { U32 scores; U32 pos; U32 ids; U32 outs; uint nk; } p;
+layout(constant_id = 1) const uint TM = 16;
+const uint BLOCK = 1024 * TM;  // the longest run of an invocation
 const uint CAND = 32, SH = 14;
 shared uint hist[2048], sthr, skk, ws[32], smax, scnt, slow, list[CAND];
 
@@ -27,14 +30,17 @@ uint block_scan(uint v, out uint tot) {
 }
 
 void main() {
-    uint i = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, n = p.nk;
+    uint i = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, s0 = gl_WorkGroupID.x * BLOCK, o0 = gl_WorkGroupID.x * 2048, n = min(p.nk - s0, BLOCK);
+    bool named = uint64_t(p.pos) != 0, keys = uint64_t(p.outs) != 0;
     if (n <= 2048) {
-        for (uint j = i; j < n; j += 1024) p.ids.v[j] = j;
+        for (uint j = i; j < n; j += 1024) { p.ids.v[o0 + j] = named ? p.pos.v[s0 + j] : s0 + j; if (keys) p.outs.v[o0 + j] = p.scores.v[s0 + j]; }
         return;
     }
     // Left undefined past T: a value there would have to wait for the loads.
-    uint T = (n + 1023) / 1024, a = i * T, have = n > a ? min(n - a, T) : 0, k[TM];
-    [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) k[r] = p.scores.v[min(a + r, n - 1)];
+    uint T = (n + 1023) / 1024, a = i * T, have = n > a ? min(n - a, T) : 0, k[TM], at[TM];
+    [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) k[r] = p.scores.v[s0 + min(a + r, n - 1)];
+    if (named) { [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) at[r] = p.pos.v[s0 + min(a + r, n - 1)]; }
+    else [[unroll]] for (uint r = 0; r < TM; r++) at[r] = s0 + a + r;
     // thr = the 2048th greatest key, kk = how many keys equal to it to take.
     uint thr = 0, kk = 2048, mx = 0, tot;
     [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) mx = max(mx, r < have ? k[r] : 0);
@@ -117,7 +123,7 @@ void main() {
     uint g = ge >> 20, e = ge & 0xfffffu;
     [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) if (r < have) {
         bool gt = k[r] > thr, eq = k[r] == thr;
-        if (gt || eq && e < kk) p.ids.v[g + min(e, kk)] = a + r;
+        if (gt || eq && e < kk) { uint o = o0 + g + min(e, kk); p.ids.v[o] = at[r]; if (keys) p.outs.v[o] = k[r]; }
         g += uint(gt); e += uint(eq);
     }
 }
