@@ -294,29 +294,30 @@ fn idx_score_matches_f64() {
     }
 }
 
-/// `nemo_select` for one query with weights scaled already (a decode token: Vulkan scores it with `idx_score_dec`) picks
+/// `nemo_select` for one query with weights scaled already (a decode token: Vulkan scores it with `idx_score_dec`, HIP with `nemo_score_dec`) picks
 /// the keys the host picks, with scores of both signs and past one workgroup's keys.
 #[test]
 fn one_query_picks_match_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
-    let mut s = 61;
-    for nk in [2049usize, 2101, 5000, 70001] {
-        let (q, w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1));
-        assert!(w.iter().any(|&x| x < 0.0) && w.iter().any(|&x| x > 0.0), "weights of one sign");
-        let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
-        let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
-        let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
-        g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
-        let got: Vec<u32> = common::down(g, &ib);
-        let score = |j: usize| (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] as f64 * k[j * 128 + i] as f64).sum::<f64>().max(0.0) * w[h] as f64).sum::<f64>();
-        let mut want: Vec<(f64, u32)> = (0..nk).map(|j| (score(j), j as u32)).collect();
-        want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        let edge = want[2047].0;
-        assert!(got.windows(2).all(|p| p[0] < p[1]), "{nk} keys: positions not ascending");
-        // Only keys at the border may differ from the f64 pick.
-        let set: std::collections::HashSet<u32> = want[..2048].iter().map(|x| x.1).collect();
-        for &j in got.iter().filter(|j| !set.contains(j)) { assert!((score(j as usize) - edge).abs() < 1e-5, "{nk} keys: key {j} is not among the best"); }
+    for (bk, gpu) in common::backends_except(&["cuda"]) {
+        let g: &dyn Backend = &*gpu;
+        let mut s = 61;
+        for nk in [2049usize, 2101, 5000, 70001] {
+            let (q, w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1));
+            assert!(w.iter().any(|&x| x < 0.0) && w.iter().any(|&x| x > 0.0), "weights of one sign");
+            let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
+            g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
+            let got: Vec<u32> = common::down(g, &ib);
+            let score = |j: usize| (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] as f64 * k[j * 128 + i] as f64).sum::<f64>().max(0.0) * w[h] as f64).sum::<f64>();
+            let mut want: Vec<(f64, u32)> = (0..nk).map(|j| (score(j), j as u32)).collect();
+            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let edge = want[2047].0;
+            assert!(got.windows(2).all(|p| p[0] < p[1]), "{bk}, {nk} keys: positions not ascending");
+            // Only keys at the border may differ from the f64 pick.
+            let set: std::collections::HashSet<u32> = want[..2048].iter().map(|x| x.1).collect();
+            for &j in got.iter().filter(|j| !set.contains(j)) { assert!((score(j as usize) - edge).abs() < 1e-5, "{bk}, {nk} keys: key {j} is not among the best"); }
+        }
     }
 }
 

@@ -1333,7 +1333,7 @@ impl<'a> NemoModel<'a> {
     fn card_indexer(&self) -> bool { (self.cfg.idx_heads, self.cfg.idx_dim, self.cfg.idx_top_k) == (4, 128, 2048) }
 
     /// Whether a decode token past the indexer's `top_k` keys runs on the device streams with its attention over the
-    /// caches on the card (`mix_attn_card`): in fast mode on Vulkan or CUDA with no dump, unless `STRATA_NEMO_NOGPUATT` is set.
+    /// caches on the card (`mix_attn_card`): in fast mode on Vulkan, HIP or CUDA with no dump, unless `STRATA_NEMO_NOGPUATT` is set.
     fn card_decode(&self) -> bool {
         fast() && !self.dumping() && self.card_indexer() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
             && crate::deepseek::mat::dev::get().is_some_and(|d| d.lock().unwrap().parts[0].be.nemo_indexed_decode(self.cfg.n_head, self.cfg.head_dim))
