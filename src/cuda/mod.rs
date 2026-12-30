@@ -199,7 +199,7 @@ pub struct Gpu {
     capturing: AtomicBool,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// one while the GPU works (expert streaming in prefill). Head offset and the regions queued copies still read.
-    ring: std::sync::Mutex<(PinnedHostSlice<u8>, usize, VecDeque<(usize, usize, CudaEvent)>)>,
+    ring: std::sync::Mutex<UploadRing<PinnedHostSlice<u8>, CudaEvent>>,
     /// Events behind `side_mark`/`main_mark` (the last 64) and how many were made.
     marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
     /// Recorded by `wait`.
@@ -221,6 +221,149 @@ pub struct Gpu {
 }
 
 const RING: usize = 64 << 20;
+
+/// Ring-buffer occupancy for asynchronous `htod` staging.
+/// Ensures no host range is overwritten before its transfer is confirmed complete, even if
+/// event synchronization or post-submission event recording fails.
+pub(crate) struct RingState<E> {
+    head: usize,
+    busy: VecDeque<(usize, usize, E)>,
+    poisoned: bool,
+}
+
+impl<E> RingState<E> {
+    pub(crate) fn new() -> Self { Self { head: 0, busy: VecDeque::new(), poisoned: false } }
+
+    #[cfg(test)]
+    pub(crate) fn is_poisoned(&self) -> bool { self.poisoned }
+
+    pub(crate) fn step<Err>(
+        &mut self,
+        cap: usize,
+        len: usize,
+        mut wait_event: impl FnMut(&E) -> Result<(), Err>,
+        mut submit: impl FnMut(usize) -> Result<(), Err>,
+        mut record_event: impl FnMut() -> Result<E, Err>,
+        mut sync_stream: impl FnMut() -> Result<(), Err>,
+    ) -> Result<(), Option<Err>> {
+        if self.poisoned { return Err(None); }
+        if self.head + len > cap { self.head = 0; }
+        let (a, b) = (self.head, self.head + len);
+        while self.busy.iter().any(|&(s, e, _)| s < b && a < e) {
+            // Confirm completion before popping so a failed wait never drops an active range.
+            wait_event(&self.busy.front().unwrap().2).map_err(Some)?;
+            self.busy.pop_front();
+        }
+        submit(a).map_err(Some)?;
+        match record_event() {
+            Ok(ev) => {
+                self.busy.push_back((a, b, ev));
+                self.head = b;
+                Ok(())
+            }
+            Err(e) => {
+                // `submit` already queued DMA from `[a..b]`. Establish completion before returning
+                // so that range cannot be reused in flight; fail closed if completion is unconfirmed.
+                if sync_stream().is_err() {
+                    self.poisoned = true;
+                }
+                Err(Some(e))
+            }
+        }
+    }
+
+    /// Combine the results of synchronizing all CUDA streams (`side`, `copy`, `stream`) and
+    /// fail closed if the upload ring was permanently poisoned by an earlier unconfirmed transfer.
+    pub(crate) fn check_sync<Err>(
+        &self,
+        side: Result<(), Err>,
+        copy: Result<(), Err>,
+        main: Result<(), Err>,
+    ) -> Result<(), Option<Err>> {
+        side.map_err(Some)?;
+        copy.map_err(Some)?;
+        main.map_err(Some)?;
+        if self.poisoned { return Err(None); }
+        Ok(())
+    }
+}
+
+/// Pinned upload ring paired with its occupancy tracker.
+/// Holds the pinned backing in `ManuallyDrop` so teardown must confirm completion of all
+/// queued raw DMA transfers before freeing it, or retain the backing if completion cannot
+/// be established.
+struct UploadRing<P, E> {
+    pin: Option<std::mem::ManuallyDrop<P>>,
+    state: RingState<E>,
+}
+
+impl<P, E> UploadRing<P, E> {
+    fn new(pin: P) -> Self {
+        Self { pin: Some(std::mem::ManuallyDrop::new(pin)), state: RingState::new() }
+    }
+
+    fn backing_mut(&mut self) -> Option<(&mut P, &mut RingState<E>)> {
+        self.pin.as_deref_mut().map(|p| (p, &mut self.state))
+    }
+
+    fn state(&self) -> &RingState<E> { &self.state }
+
+    /// Drain any queued raw transfers before releasing the pinned backing.
+    /// Returns `true` if the backing was safely released (or already absent), or `false` if
+    /// completion could not be established and the pinned backing was retained to prevent
+    /// freeing host memory while a GPU DMA may still read it.
+    fn teardown<Err>(
+        &mut self,
+        mut wait_event: impl FnMut(&E) -> Result<(), Err>,
+        mut sync_all: impl FnMut() -> Result<(), Err>,
+    ) -> bool {
+        let Some(mut pin) = self.pin.take() else { return true };
+        let drained = if !self.state.poisoned && self.state.busy.is_empty() {
+            true
+        } else if !self.state.poisoned {
+            let mut events_ok = true;
+            while let Some(front) = self.state.busy.front() {
+                if wait_event(&front.2).is_ok() {
+                    self.state.busy.pop_front();
+                } else {
+                    events_ok = false;
+                    break;
+                }
+            }
+            if events_ok {
+                true
+            } else if sync_all().is_ok() {
+                self.state.busy.clear();
+                true
+            } else {
+                self.state.poisoned = true;
+                false
+            }
+        } else if sync_all().is_ok() {
+            self.state.busy.clear();
+            true
+        } else {
+            false
+        };
+        if drained {
+            // SAFETY: every raw DMA transfer reading from `pin` has been confirmed complete.
+            unsafe { std::mem::ManuallyDrop::drop(&mut pin); }
+        }
+        drained
+    }
+}
+
+impl<P, E> Drop for UploadRing<P, E> {
+    fn drop(&mut self) {
+        if let Some(mut pin) = self.pin.take() {
+            // Only release automatically when no raw DMA can be in flight; otherwise retain
+            // the backing (callers with live streams must drain through `teardown()` first).
+            if !self.state.poisoned && self.state.busy.is_empty() {
+                unsafe { std::mem::ManuallyDrop::drop(&mut pin); }
+            }
+        }
+    }
+}
 
 /// Smaller copies take the driver's pageable path (staged before the call returns).
 const RING_MIN: usize = 256 << 10;
@@ -1089,7 +1232,7 @@ impl Gpu {
         }
         let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
-        let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
+        let ring = std::sync::Mutex::new(UploadRing::new(unsafe { ctx.alloc_pinned::<u8>(RING)? }));
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
@@ -1617,20 +1760,27 @@ impl Gpu {
             return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?);
         }
         let mut g = self.ring.lock().unwrap();
-        let (pin, head, busy) = &mut *g;
+        let Some((pin, state)) = g.backing_mut() else {
+            anyhow::bail!("htod: upload ring backing unavailable");
+        };
         let base = pin.as_mut_ptr()?;
         for (i, c) in src.chunks(RING).enumerate() {
-            if *head + c.len() > RING { *head = 0; }
-            let (a, b) = (*head, *head + c.len());
-            while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
-            unsafe {
-                let p = base.add(a);
-                // One thread writes this memory at a fraction of the bus's speed.
-                crate::crew::copy(c, p);
-                result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
-            }
-            busy.push_back((a, b, st.record_event(None)?));
-            *head = b;
+            state.step(
+                RING,
+                c.len(),
+                |ev| ev.synchronize(),
+                |a| unsafe {
+                    let p = base.add(a);
+                    // One thread writes this memory at a fraction of the bus's speed.
+                    crate::crew::copy(c, p);
+                    result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())
+                },
+                || st.record_event(None),
+                || st.synchronize(),
+            ).map_err(|e| match e {
+                Some(err) => anyhow::Error::from(err),
+                None => anyhow::anyhow!("htod: upload ring has an unconfirmed async transfer"),
+            })?;
         }
         Ok(())
     }
@@ -1771,7 +1921,7 @@ impl Backend for Gpu {
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
-        let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
+        let ring = std::sync::Mutex::new(UploadRing::new(unsafe { self.ctx.alloc_pinned::<u8>(RING)? }));
         let wait_policy = self.wait_policy;
         let done = self.ctx.new_event(wait_policy.event_flags())?;
         let g = Gpu {
@@ -1968,9 +2118,13 @@ impl Backend for Gpu {
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
     // The copy queues too: a copy still queued there must not write into a buffer that is dropped next.
     fn sync_freed(&self) -> anyhow::Result<()> {
-        self.side.synchronize()?;
-        self.copy.synchronize()?;
-        Ok(self.stream.synchronize()?)
+        let side = self.side.synchronize();
+        let copy = self.copy.synchronize();
+        let main = self.stream.synchronize();
+        self.ring.lock().unwrap().state().check_sync(side, copy, main).map_err(|e| match e {
+            Some(err) => anyhow::Error::from(err),
+            None => anyhow::anyhow!("CUDA upload ring poisoned after unconfirmed async transfer"),
+        })
     }
 
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> {
@@ -3200,6 +3354,250 @@ mod tests {
     }
 
     #[test]
+    fn upload_ring_guards_in_flight_range_on_wait_and_post_submit_errors() {
+        // 1. Wait error keeps the busy range registered until synchronization actually succeeds.
+        let mut ring = RingState::new();
+        assert_eq!(ring.step(64, 40, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(1usize), || Ok(())), Ok(()));
+        let mut submitted = 0usize;
+        assert_eq!(
+            ring.step(64, 40, |_| Err("wait err"), |_| { submitted += 1; Ok(()) }, || Ok(2), || Ok(())),
+            Err(Some("wait err"))
+        );
+        assert_eq!(submitted, 0, "failed event wait must not submit over an active range");
+        assert_eq!(ring.busy.len(), 1, "active range must remain tracked after failed wait");
+        let mut waited = vec![];
+        assert_eq!(
+            ring.step(64, 40, |&id| { waited.push(id); Ok::<(), &str>(()) }, |_| { submitted += 1; Ok(()) }, || Ok(2), || Ok(())),
+            Ok(())
+        );
+        assert_eq!(waited, vec![1]);
+        assert_eq!(submitted, 1);
+
+        // 2. Post-submission `record_event` failure synchronizes the stream before returning,
+        // allowing safe reuse on retry once completion is established.
+        let mut ring = RingState::new();
+        let in_flight = std::cell::Cell::new(false);
+        let mut synced = 0usize;
+        let r = ring.step(
+            64, 32,
+            |_| Ok::<(), &str>(()),
+            |_| { assert!(!in_flight.get(), "reused ring while DMA in flight"); in_flight.set(true); Ok(()) },
+            || Err("event err"),
+            || { synced += 1; in_flight.set(false); Ok(()) },
+        );
+        assert_eq!(r, Err(Some("event err")));
+        assert_eq!(synced, 1);
+        assert!(!in_flight.get() && !ring.poisoned);
+        assert_eq!(ring.check_sync::<&str>(Ok(()), Ok(()), Ok(())), Ok(()));
+        assert_eq!(
+            ring.step(64, 32, |_| Ok::<(), &str>(()), |_| { assert!(!in_flight.get()); Ok(()) }, || Ok(1usize), || Ok(())),
+            Ok(())
+        );
+
+        // 3. Post-submission `record_event` failure whose completion sync also fails poisons
+        // the ring fail-closed so no later call can overwrite the uncertain range and
+        // `sync_freed` (`check_sync`) propagates the poisoning even if later stream syncs succeed.
+        let mut ring = RingState::new();
+        let mut submits = 0usize;
+        let r = ring.step(
+            64, 32,
+            |_| Ok::<(), &str>(()),
+            |_| { submits += 1; Ok(()) },
+            || Err("event err"),
+            || Err("sync err"),
+        );
+        assert_eq!(r, Err(Some("event err")));
+        assert!(ring.poisoned && submits == 1);
+        assert_eq!(ring.check_sync::<&str>(Ok(()), Ok(()), Ok(())), Err(None));
+        assert_eq!(ring.check_sync::<&str>(Err("side"), Ok(()), Ok(())), Err(Some("side")));
+        assert_eq!(ring.check_sync::<&str>(Ok(()), Err("copy"), Ok(())), Err(Some("copy")));
+        assert_eq!(ring.check_sync::<&str>(Ok(()), Ok(()), Err("main")), Err(Some("main")));
+        let r2 = ring.step(
+            64, 32,
+            |_| Ok::<(), &str>(()),
+            |_| { submits += 1; Ok(()) },
+            || Ok(1usize),
+            || Ok(()),
+        );
+        assert_eq!(r2, Err(None));
+        assert_eq!(submits, 1, "poisoned ring must reject all subsequent uploads");
+    }
+
+    #[test]
+    fn upload_ring_teardown_drains_or_retains_backing_safely() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}};
+
+        struct TrackedPin(Arc<AtomicBool>);
+        impl Drop for TrackedPin {
+            fn drop(&mut self) { self.0.store(true, SeqCst); }
+        }
+
+        // 1. Idle ring releases its backing cleanly without invoking waits or stream syncs.
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut ring = UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone()));
+            let mut syncs = 0usize;
+            assert!(ring.teardown(|_| -> Result<(), &str> { panic!("no busy events") }, || -> Result<(), &str> { syncs += 1; Ok(()) }));
+            assert!(dropped.load(SeqCst));
+            assert_eq!(syncs, 0);
+        }
+
+        // 2. Idle ring dropped directly (e.g., partial Gpu::new failure) also frees its backing.
+        let dropped = Arc::new(AtomicBool::new(false));
+        drop(UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone())));
+        assert!(dropped.load(SeqCst));
+
+        // 3. Active unpoisoned transfers: teardown waits for every tracked event before freeing.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut ring = UploadRing::new(TrackedPin(dropped.clone()));
+        {
+            let (_, st) = ring.backing_mut().unwrap();
+            assert_eq!(st.step(64, 16, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(11usize), || Ok(())), Ok(()));
+            assert_eq!(st.step(64, 16, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(22usize), || Ok(())), Ok(()));
+        }
+        let mut waited = vec![];
+        let mut syncs = 0usize;
+        assert!(ring.teardown(
+            |&ev| {
+                assert!(!dropped.load(SeqCst), "backing freed before event {ev} completed");
+                waited.push(ev);
+                Ok::<(), &str>(())
+            },
+            || -> Result<(), &str> { syncs += 1; Ok(()) },
+        ));
+        assert_eq!(waited, vec![11, 22]);
+        assert_eq!(syncs, 0);
+        assert!(dropped.load(SeqCst));
+
+        // 4. Active transfer whose event wait fails falls back to full-device sync_all:
+        //    (a) if sync_all succeeds, backing is released after confirmation.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut ring = UploadRing::new(TrackedPin(dropped.clone()));
+        ring.backing_mut().unwrap().1.step(64, 16, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(1usize), || Ok(())).unwrap();
+        let mut syncs = 0usize;
+        assert!(ring.teardown(
+            |_| Err("event wait err"),
+            || -> Result<(), &str> {
+                assert!(!dropped.load(SeqCst), "backing freed before sync_all completed");
+                syncs += 1;
+                Ok(())
+            },
+        ));
+        assert_eq!(syncs, 1);
+        assert!(dropped.load(SeqCst));
+
+        //    (b) if sync_all also fails, backing is retained even after UploadRing drops.
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut ring = UploadRing::new(TrackedPin(dropped.clone()));
+            ring.backing_mut().unwrap().1.step(64, 16, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(1usize), || Ok(())).unwrap();
+            assert!(!ring.teardown(|_| Err("event wait err"), || Err("sync_all err")));
+            assert!(ring.state().is_poisoned());
+            assert!(!dropped.load(SeqCst), "backing must be retained when completion is unconfirmed");
+        }
+        assert!(!dropped.load(SeqCst), "Drop must not free retained backing after failed teardown");
+
+        // 5. Poisoned ring (failed record_event + failed sync_stream) followed by backend unload:
+        //    (a) teardown sync_all fails -> backing is retained across unload.
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut ring = UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone()));
+            let r = ring.backing_mut().unwrap().1.step(
+                64, 32, |_| Ok::<(), &str>(()), |_| Ok(()), || Err("record_event err"), || Err("sync_stream err"),
+            );
+            assert_eq!(r, Err(Some("record_event err")));
+            assert!(ring.state().is_poisoned());
+            let mut syncs = 0usize;
+            assert!(!ring.teardown(
+                |_| -> Result<(), &str> { panic!("poisoned ring must drain via sync_all") },
+                || { syncs += 1; Err("teardown sync_all err") },
+            ));
+            assert_eq!(syncs, 1);
+            assert!(!dropped.load(SeqCst));
+        }
+        assert!(!dropped.load(SeqCst), "poisoned ring with failed unload sync must retain backing");
+
+        //    (b) healthy driver later confirms drain via sync_all on teardown -> backing is released.
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut ring = UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone()));
+            let r = ring.backing_mut().unwrap().1.step(
+                64, 32, |_| Ok::<(), &str>(()), |_| Ok(()), || Err("record_event err"), || Err("sync_stream err"),
+            );
+            assert_eq!(r, Err(Some("record_event err")));
+            assert!(ring.state().is_poisoned());
+            // During runtime, sync_freed still reports the ring poisoned to trigger caller quarantine.
+            assert_eq!(ring.state().check_sync::<&str>(Ok(()), Ok(()), Ok(())), Err(None));
+            // On unload, a confirmed full-device sync_all establishes completion and releases the backing.
+            let mut syncs = 0usize;
+            assert!(ring.teardown(
+                |_| -> Result<(), &str> { panic!("poisoned ring must drain via sync_all") },
+                || -> Result<(), &str> {
+                    assert!(!dropped.load(SeqCst), "backing freed before confirmed drain");
+                    syncs += 1;
+                    Ok(())
+                },
+            ));
+            assert_eq!(syncs, 1);
+            assert!(dropped.load(SeqCst));
+        }
+
+        // 6. Fail-safe Drop without teardown() retains backing whenever busy or poisoned.
+        for poison in [false, true] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            {
+                let mut ring = UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone()));
+                if poison {
+                    let _ = ring.backing_mut().unwrap().1.step(
+                        64, 32, |_| Ok::<(), &str>(()), |_| Ok(()), || Err("event"), || Err("sync"),
+                    );
+                } else {
+                    ring.backing_mut().unwrap().1.step(
+                        64, 32, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(1usize), || Ok(()),
+                    ).unwrap();
+                }
+            }
+            assert!(!dropped.load(SeqCst), "poison={poison}: direct Drop without confirmed drain must retain backing");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU 0"]
+    fn cuda_upload_ring_teardown_and_sync_freed_smoke() {
+        let len = 1usize << 20; // 1 MiB > RING_MIN (256 KiB), exercises the pinned upload ring
+        let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        // Cycle 1: submit ring uploads on main and side streams, verify exact bytes, leave an
+        // async ring transfer queued in `busy`, and drop `Gpu` to exercise `UploadRing::teardown`.
+        {
+            let gpu = Gpu::new(0).expect("open CUDA GPU 0");
+            let g: &dyn Backend = &gpu;
+            let dst = g.alloc(len).expect("alloc 1 MiB");
+            g.htod(&payload, &dst, 0).expect("ring htod");
+            g.sync().expect("sync main");
+            let mut got = vec![0u8; len];
+            g.dtoh(&dst, 0, &mut got).expect("dtoh main");
+            assert_eq!(got, payload);
+            g.htod_side(&payload, &dst, 0).expect("ring htod_side");
+            g.sync_freed().expect("sync_freed after side upload");
+            // Queue one more large upload without waiting so `Gpu::drop` drains a non-empty `busy`.
+            g.htod(&payload, &dst, 0).expect("queued ring htod before drop");
+            drop(dst);
+            drop(gpu);
+        }
+        // Cycle 2: reopen GPU 0 in the same process and confirm clean ring allocation and transfer.
+        {
+            let gpu = Gpu::new(0).expect("reopen CUDA GPU 0");
+            let g: &dyn Backend = &gpu;
+            let dst = g.alloc(len).expect("alloc 1 MiB cycle 2");
+            g.htod(&payload, &dst, 0).expect("ring htod cycle 2");
+            g.sync_freed().expect("sync_freed cycle 2");
+            let mut got = vec![0u8; len];
+            g.dtoh(&dst, 0, &mut got).expect("dtoh cycle 2");
+            assert_eq!(got, payload);
+        }
+    }
+
+    #[test]
     fn wait_policy_gpu_sync_and_dtoh_smoke() {
         let gpu = match Gpu::new(0) {
             Ok(gpu) => gpu,
@@ -4275,6 +4673,24 @@ static LIVE_GPUS: AtomicUsize = AtomicUsize::new(0);
 impl Drop for Gpu {
     fn drop(&mut self) {
         if *KPROF { kprof_dump(); }
+        let released = self.ring.get_mut().unwrap_or_else(|e| e.into_inner()).teardown(
+            |ev| {
+                self.ctx.bind_to_thread()?;
+                ev.synchronize()
+            },
+            || {
+                self.ctx.bind_to_thread()?;
+                let side = self.side.synchronize();
+                let copy = self.copy.synchronize();
+                let main = self.stream.synchronize();
+                side?;
+                copy?;
+                main
+            },
+        );
+        if !released {
+            crate::say!("warning: retaining {} MiB CUDA upload ring on drop after unconfirmed DMA drain", RING >> 20);
+        }
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
             for (p, len, kind) in pinned {
