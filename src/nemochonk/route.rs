@@ -431,6 +431,9 @@ impl DevRoute {
         if need || wait { d.parts.first()?.be.sync().ok()?; }
         let p = guard.take().unwrap();
         drop(guard);
+        // The host has waited for the copies. That makes them visible to the host, not to the compute queue: its next submission waits for them too.
+        let be = &*d.parts.first()?.be;
+        be.main_waits(be.side_mark().ok()?).ok()?;
         self.patch_entries(d, &p.changed)?;
         self.synced_gen = d.res_gen;
         Some(())
