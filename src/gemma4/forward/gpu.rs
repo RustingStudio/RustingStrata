@@ -2,7 +2,7 @@
 //! single readback of the logits. The host forward in `../forward.rs` stays the reference. The routed experts live in
 //! Qwen's slot pool (`expert_cache`), as many as fit beside the other weights; the ones that do not are computed by
 //! the CPU worker of `cpu_worker` from the mapped file while the card runs the resident ones, and `moe_combine` adds
-//! its answer. A prompt goes through `gpu_prefill.rs` in chunks. Limits: no PLE or shared-KV layers (the E models);
+//! its answer. A prompt goes through `gpu_prefill.rs` in chunks; `gpu_mtp.rs` drafts tokens a step then checks. Limits: no PLE or shared-KV layers (the E models);
 //! the K/V cache is f16, full-attention layers hold `--ctx` rows and sliding-window layers a bounded ring
 //! (`STRATA_G4_LAYERS=N` runs only the first N layers).
 use super::{Gemma4Model, Layer};
@@ -10,11 +10,19 @@ use crate::backend::{Backend, Buf, GpuTensor, att_gqa_min};
 use crate::cpu_worker::{CpuWorker, HostExperts};
 use crate::deepseek::mat::Mat;
 use crate::expert_cache::{ExpertCache, ExpertSource};
+use crate::gguf::Gguf;
 use crate::weights::Tensor;
 use anyhow::{Context, Result, ensure};
 
 #[path = "gpu_prefill.rs"]
 mod prefill;
+#[path = "gpu_mtp.rs"]
+mod mtp;
+pub(in crate::gemma4) use mtp::prob as draft_prob;
+
+/// What a step returns of its rows: nothing, their logits, or the argmax of each, taken on the card.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Want { Nothing, Logits, Argmax }
 
 /// A layer's routed experts in the mapped file: gate_up, down, and the per-expert down scale. `'static` because the
 /// worker thread holds them: they borrow the `Gguf` the model borrows, and the worker is joined when `GpuG4` drops.
@@ -153,6 +161,12 @@ pub struct GpuG4 {
     adapt_max: std::time::Duration,
     /// The prefill's scratch and expert staging; None with `STRATA_G4_CHUNK=1`.
     pf: Option<prefill::Pf>,
+    /// The MTP drafter of `--mtp-model`.
+    mtp: Option<mtp::Drafter>,
+    /// First position and rows of the last step, when `xn` holds their normed output (`Want::Logits` or `Argmax`).
+    normed: Option<(usize, usize)>,
+    /// The argmax of each row.
+    amax: Buf,
 }
 
 /// Most rows one step takes (the current token and its drafts): what `gemvn` takes on every backend.
@@ -204,8 +218,13 @@ fn up_v(be: &dyn Backend, v: &[f32]) -> Result<Buf> {
 impl GpuG4 {
     pub(super) fn backend_name(&self) -> &'static str { self.be.name() }
 
-    /// None unless `STRATA_G4_RESIDENT` is set.
-    pub fn open(m: &Gemma4Model, ctx: usize) -> Result<Option<GpuG4>> {
+    pub(super) fn has_mtp(&self) -> bool { self.mtp.is_some() }
+
+    /// Positions the K/V cache holds.
+    pub(super) fn ctx(&self) -> usize { self.ctx }
+
+    /// None unless `STRATA_G4_RESIDENT` is set. `drafter`: the file of `--mtp-model`.
+    pub fn open(m: &Gemma4Model, ctx: usize, drafter: Option<&Gguf>) -> Result<Option<GpuG4>> {
         if std::env::var_os("STRATA_G4_RESIDENT").is_none() { return Ok(None); }
         ensure!(std::env::var_os("STRATA_G4_CPU").is_none(), "STRATA_G4_RESIDENT and STRATA_G4_CPU are both set");
         // The control vector is added to the hidden state between the layers, which only the host forward does.
@@ -326,6 +345,8 @@ impl GpuG4 {
             adapt_every: std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1),
             adapt_swaps: std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
             adapt_time: Default::default(), adapt_max: Default::default(), pf: None,
+            // before the expert slots, which take what is left
+            mtp: drafter.map(|d| mtp::Drafter::new(be_ref, d, m)).transpose().context("MTP drafter")?, normed: None, amax: zi(1)?,
             be,
         };
         let mut g = g;
@@ -400,22 +421,24 @@ impl GpuG4 {
     pub fn stats(&self) -> [usize; 3] { [self.hits, self.misses, self.reruns] }
 
     /// The tokens at positions `pos..` (`x`: their scaled embeddings, a row each, at most `STEP_ROWS`), each attending
-    /// to the ones before it. The logits of every row when `want`. A caller that rejects the last rows goes on from
-    /// an earlier position: their K/V rows are written over, and the caches keep the window of the first row.
-    pub fn step(&mut self, m: &Gemma4Model, x: &[f32], pos: usize, want: bool) -> Result<Vec<f32>> {
+    /// to the ones before it. The logits, or the argmax, of every row as `want` says; the other is empty. A caller that
+    /// rejects the last rows goes on from an earlier position: their K/V rows are written over, and the caches keep the
+    /// window of the first row.
+    pub fn step(&mut self, m: &Gemma4Model, x: &[f32], pos: usize, want: Want) -> Result<(Vec<f32>, Vec<u32>)> {
         let t = x.len() / m.cfg.n_embd;
         ensure!((1..=STEP_ROWS).contains(&t), "resident decode: {t} rows in a step (1 to {STEP_ROWS})");
         ensure!(pos + t <= self.ctx, "resident decode: position {} is past the {} reserved for the K/V cache", pos + t - 1, self.ctx);
         // Once, before the retry loop: a retried step must not shift the cache twice.
         self.compact_swa(pos, t, m.cfg.window)?;
+        self.normed = None;
         let dump = std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let mut last = None;
-        let logits = loop {
+        let out = loop {
             let seq = self.worker.as_mut().map_or(0, |w| w.begin());
-            let logits = self.run(m, x, pos, want, seq)?;
+            let out = self.run(m, x, pos, want, seq)?;
             // A Vulkan combine gave up waiting for the CPU worker (a cold drive) and the rest of the submission was
             // skipped. A step runs again whole from its embeddings: its K/V stores write the same rows.
-            if !self.be.stalled() { break logits; }
+            if !self.be.stalled() { break out; }
             ensure!(!dump, "a MoE combine gave up waiting for the CPU worker in a STRATA_G4_DUMP run");
             let w = self.worker.as_ref().context("a MoE combine gave up waiting, but there is no CPU worker")?;
             let il = w.stalled_layer().context("a MoE combine gave up waiting, but no layer says so")?;
@@ -425,6 +448,7 @@ impl GpuG4 {
             self.reruns += 1;
             w.wait_done(il)?;
         };
+        if want != Want::Nothing { self.normed = Some((pos, t)); }
         // Every row counts, rejected ones too: a step reads the experts of its drafts whether they are kept or not.
         self.tokens += t;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
@@ -443,10 +467,10 @@ impl GpuG4 {
                 self.adapt_max = self.adapt_max.max(t.elapsed());
             }
         }
-        Ok(logits)
+        Ok(out)
     }
 
-    fn run(&self, m: &Gemma4Model, x: &[f32], pos: usize, want: bool, seq: u32) -> Result<Vec<f32>> {
+    fn run(&self, m: &Gemma4Model, x: &[f32], pos: usize, want: Want, seq: u32) -> Result<(Vec<f32>, Vec<u32>)> {
         let cfg = &m.cfg;
         let (n, nf, eps, nh, nk) = (cfg.n_embd, cfg.n_ff_exp, cfg.eps, cfg.n_head, cfg.n_used);
         let t = x.len() / n;
@@ -541,12 +565,17 @@ impl GpuG4 {
             be.add_scale(a(&self.x), a(&self.tmp2), t * n, ml.out_scale)?;
             tr("l_out", il, &self.x, n)?;
         }
-        if !want { be.sync()?; return Ok(vec![]); }
+        if want == Want::Nothing { be.sync()?; return Ok((vec![], vec![])); }
         be.rms_norm(a(&self.x), n, a(&self.out_norm), a(&self.xn), n, n, t, eps)?;
         mv(&self.out, &self.xn, &self.logits)?;
         if cfg.softcap > 0.0 { be.softcap(a(&self.logits), t * cfg.n_vocab, cfg.softcap)?; }
+        if want == Want::Argmax {
+            be.argmax_rows(a(&self.logits), cfg.n_vocab, t, a(&self.amax))?;
+            be.sync()?;
+            return Ok((vec![], be.get::<i32>(&self.amax, 0, t)?.iter().map(|&i| i as u32).collect()));
+        }
         be.sync()?;
-        be.get::<f32>(&self.logits, 0, t * cfg.n_vocab)
+        Ok((be.get::<f32>(&self.logits, 0, t * cfg.n_vocab)?, vec![]))
     }
 }
 
