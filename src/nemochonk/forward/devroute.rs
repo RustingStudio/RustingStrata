@@ -122,7 +122,7 @@ impl NemoModel<'_> {
     /// Whether the start of the step at `p0`, the one after a step on the card like it, can be queued before its token is known: nothing of
     /// it comes from or goes to the host, and its rows have their memory already, so that no expert has to leave under the running step.
     fn ahead_fits(&self, d: &Dev, p0: usize, card: bool) -> bool {
-        self.more && (self.mtp.is_none() || self.plain_next) && p0 < self.cfg.n_ctx && self.first_experts() > 0
+        self.more && (self.mtp.is_none() || self.plain_next) && !d.tier_late() && p0 < self.cfg.n_ctx && self.first_experts() > 0
             && d.parts.first().is_some_and(|p| p.be.nemo_ahead_ok()) && self.route.as_ref().is_some_and(|rt| rt.reports(d) && !rt.dead())
             && if card { !d.rows_short(&self.trunk_rows(p0 + 1)) } else { p0 < super::super::dev::CTX }
     }

@@ -1258,6 +1258,9 @@ pub(crate) mod dev {
             t.grow(&*p.be, DECODE_ROOM, wait || p.be.name() == "hip");
             self.tier_short = more && t.range.bound() < t.range.len();
         }
+        /// Whether the arena still waits for room (`tier_catch_up`). It binds on the queue the kernels run on, so not behind a step that waits
+        /// for its token.
+        pub fn tier_late(&self) -> bool { self.tier_short }
         /// Between two tokens: the room the driver has counted as free since the arena last grew.
         pub fn tier_catch_up(&mut self) { if self.tier_short { self.tier_grow(false); } }
         /// `slot_or_alloc`, once more with the room that has come since where the arena is full.
