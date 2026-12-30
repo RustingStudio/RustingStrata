@@ -1031,21 +1031,32 @@ pub(crate) mod dev {
             }
             if d == 0 && crate::backend::upload_type(ty) == ty && let Some(t) = tier() {
                 self.reclaim();
-                let b = tier_slot(&t, data.len(), None)?;
+                let Some(b) = tier_slot(&t, data.len(), None) else { refuse(0); return None };
                 let p = &mut self.parts[0];
-                p.be.htod(data, &b, 0).ok()?;
+                if p.be.htod(data, &b, 0).is_err() { refuse(2); return None; }
                 p.bytes += data.len();
                 p.ts.push(GpuTensor::new(ty, rows, cols, b).with_scale(scale));
                 crate::weights::cold(data);
                 return Some(p.ts.len() as u32 - 1);
             }
-            if !self.arena_on_part(d) || crate::backend::upload_type(ty) != ty { return self.upload_on(d, data, ty, rows, cols, scale); }
+            if !self.arena_on_part(d) || crate::backend::upload_type(ty) != ty {
+                let id = self.upload_on(d, data, ty, rows, cols, scale);
+                if id.is_none() { refuse(1); }
+                return id;
+            }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
             if !p.arena.last().is_some_and(|(b, used)| used + len <= b.len()) {
-                let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
-                let b = p.be.alloc(n).ok()?;
+                let Some(n) = chunk_size(p.budget.saturating_sub(p.bytes), len) else { refuse(0); return None };
+                let b = match p.be.alloc(n) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        refuse(1);
+                        REFUSED_SAID.call_once(|| crate::say!("nemochonk: an expert fill was refused: {e:#}"));
+                        return None;
+                    }
+                };
                 p.bytes += n;
                 p.arena.push((b, 0));
             }
@@ -1053,7 +1064,7 @@ pub(crate) mod dev {
             // The slice keeps the chunk alive: it is freed once `release` dropped the chunk and every slice of it.
             let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
             *used += len;
-            p.be.htod(data, &view, 0).ok()?;
+            if p.be.htod(data, &view, 0).is_err() { refuse(2); return None; }
             p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
             crate::weights::cold(data);
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
@@ -3582,6 +3593,13 @@ pub static BY_COL: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomi
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Expert fills the budget approved but the card refused, by reason: [no room in the budget for a chunk, an
+/// allocation refused (the `--vram-margin` floor, or the driver), a failed host-to-device copy]. A miss that finds
+/// no room takes no slot and is not one of these: a refusal means the budget and the card disagreed.
+pub static EX_REFUSED: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+fn refuse(i: usize) { EX_REFUSED[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+/// The first refusal is said once: it is a failure mode, not how a full cache behaves.
+static REFUSED_SAID: std::sync::Once = std::sync::Once::new();
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
 /// Expert-budget bytes not yet used (0 without a GPU).
 pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
