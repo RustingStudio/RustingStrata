@@ -193,6 +193,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_moe_route_wide", spv!("nemo_moe_route_wide.spv")),
     ("nemo_moe_combine", spv!("nemo_moe_combine.spv")),
     ("logits_near", spv!("logits_near.spv")),
+    ("nemo_guess", spv!("nemo_guess.spv")),
     ("nemo_report", spv!("nemo_report.spv")),
     ("nemo_table", spv!("nemo_table.spv")),
     ("nemo_token", spv!("nemo_token.spv")),
@@ -469,8 +470,11 @@ struct Inner {
     moe_rpw_num: usize,
     /// Subgroup ballot in compute shaders (`nemo_down_tile`, `nemo_moe_route_wide`, `nemo_select_one`).
     ballot: bool,
-    /// Workgroups of 512 invocations on RADV (`nemo_gdp_token`).
-    radv_wg512: bool,
+    radv: bool,
+    nvidia: bool,
+    /// Most invocations of a workgroup in one dimension.
+    wg_max: usize,
+    narrow_route: std::sync::atomic::AtomicBool,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
     /// Device has shaderFloat16; without it the `SPV_NOFP16` variants run when available.
@@ -1189,7 +1193,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), back: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, radv_wg512: drv.driver_id == vk::DriverId::MESA_RADV && limits.max_compute_work_group_invocations >= 512 && limits.max_compute_work_group_size[0] >= 512, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), back: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, narrow_route: Default::default(), wg_max: limits.max_compute_work_group_invocations.min(limits.max_compute_work_group_size[0]) as usize, radv: drv.driver_id == vk::DriverId::MESA_RADV, nvidia: drv.driver_id == vk::DriverId::NVIDIA_PROPRIETARY, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -2031,6 +2035,51 @@ impl Vk {
         !self.0.wave64 && spv_smem::shared_bytes(name, spec, 0).is_ok_and(|b| b <= self.0.smem_limit)
     }
 
+    /// For tests: `nemo_moe_route` with one wave a row, as on a card without room for `nemo_moe_route_wide`.
+    #[doc(hidden)]
+    pub fn hold_wide_route(&self, held: bool) { self.0.narrow_route.store(held, std::sync::atomic::Ordering::Relaxed); }
+
+    /// Whether `nemo_moe_route_wide` takes `rows` tokens with a latent of `nl`.
+    fn route_wide(&self, nl: usize, rows: usize) -> bool {
+        256 * rows <= self.0.wg_max && self.0.ballot && self.lanes32_fit("nemo_moe_route_wide", &[0, nl as u32, 256 * rows as u32])
+    }
+
+    /// `nemo_scores` of one query.
+    fn score_one(&self, q: u64, w: u64, k: u64, scores: u64, nk: usize) -> anyhow::Result<()> {
+        self.run("idx_score_dec", &[], [nk.div_ceil(128), 1, 1], &[&q, &w, &k, &scores, &(nk as u32)])
+    }
+
+    /// `nemo_select` of a query each, given its scores, room for its picks and its number of keys, at most four, side by side: the same picks from
+    /// a kernel that keeps its keys in registers, 16384 a workgroup. A longer row first gives up all but the 2048 best of every 16384 (at most
+    /// 16384 are left of 131072), into scratch of its own, for that step runs beside the others' too.
+    fn select_ones(&self, qs: &[(u64, u64, usize)]) -> anyhow::Result<()> {
+        const BLOCK: usize = 16384;
+        const QUERIES: usize = 4;
+        ensure!(qs.len() <= QUERIES, "select_ones: {} queries", qs.len());
+        let fits = self.0.ballot && self.lanes32_fit("nemo_select_one", &[]);
+        let two = |nk: usize| fits && nk > BLOCK && nk <= 8 * BLOCK;
+        if qs.iter().any(|q| two(q.2)) && self.7.get().is_none() { let _ = self.7.set(self.alloc(QUERIES * 2 * 4 * BLOCK)?); }
+        self.batch(&mut || {
+            for (t, &(scores, ids, nk)) in qs.iter().enumerate() {
+                if two(nk) {
+                    let at = self.7.get().unwrap().addr() + (t * 2 * 4 * BLOCK) as u64;
+                    self.run("nemo_select_one", &[], [nk.div_ceil(BLOCK), 1, 1], &[&scores, &0u64, &at, &(at + 4 * BLOCK as u64), &(nk as u32)])?;
+                } else if fits && nk <= BLOCK { self.run("nemo_select_one", &[], [1, 1, 1], &[&scores, &0u64, &ids, &0u64, &(nk as u32)])?; }
+                else { self.run("nemo_select", &[], [1, 1, 1], &[&scores, &ids, &1u32, &(nk as u32)])?; }
+            }
+            Ok(())
+        })?;
+        if !qs.iter().any(|q| two(q.2)) { return Ok(()); }
+        self.batch(&mut || {
+            for (t, &(_, ids, nk)) in qs.iter().enumerate().filter(|q| two(q.1.2)) {
+                let at = self.7.get().unwrap().addr() + (t * 2 * 4 * BLOCK) as u64;
+                let left = (nk.div_ceil(BLOCK) - 1) * 2048 + ((nk - 1) % BLOCK + 1).min(2048);
+                self.run("nemo_select_one", &[], [1, 1, 1], &[&(at + 4 * BLOCK as u64), &at, &ids, &0u64, &(left as u32)])?;
+            }
+            Ok(())
+        })
+    }
+
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {
         let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
         let t = self.2.addr();
@@ -2310,7 +2359,8 @@ fn vk_qsa_gather_min(value: Option<&str>, has: bool) -> Option<usize> {
 
 /// Warps that share the column blocks of four rows in `nemo_moe_f8_dev` and `nemo_down_col` (the order of their sums, so one
 /// rule for both): few rows (an expert's down GEMV) make a grid too small to hide memory latency, so the columns are split
-/// over warps, as long as there are blocks for them, until the picks have enough warps.
+/// over warps, as long as there are blocks for them, until the picks have enough warps. `k`: the picks of one token, so that a token's sums
+/// are the same alone and with drafts.
 fn down_split(rows: usize, cols: usize, k: usize) -> usize {
     let mut split = 1;
     while split < 8 && (rows / 4) * split * k < 4096 && cols / 32 >= 8 * split { split *= 2; }
@@ -3090,6 +3140,12 @@ impl Backend for Vk {
         self.run("logits_near", &[0, 1], [64, 1, 1], &[&x, &part, &out, &(n as u32), &range])?;
         Ok(Some(out))
     }
+    fn nemo_guess(&self, x: u64, n: usize) -> anyhow::Result<Option<u64>> {
+        ensure!(n > 0 && n <= i32::MAX as usize, "nemo_guess: {n} logits");
+        let (out, part) = (self.1.addr(), self.1.addr() + 65536);
+        for (step, g) in [(0u32, 64), (1, 64), (2, 1)] { self.run("nemo_guess", &[0, step], [g, 1, 1], &[&x, &part, &out, &(n as u32)])?; }
+        Ok(Some(out))
+    }
     fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         const PARTS: usize = 32;
         const MAX_K: usize = 32;
@@ -3191,6 +3247,10 @@ impl Backend for Vk {
         let args: [&dyn Arg; 11] = [&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &act, &lim];
         self.run(if big { "moe_f8_256" } else { "moe_f8" }, &[], [rows.div_ceil(128), n_tiles, 1], &args)
     }
+    fn nemo_step_rows(&self, k: usize, nl: usize) -> usize {
+        // `nemo_moe_route` has a warp of 32 lanes a row in one workgroup of 64; the state after more than one token is `nemo_gdp_token`'s to keep.
+        if self.route_wide(nl, 4) && self.nemo_gdp_token_ok(128, 64, 3) { 4 } else if 2 * k <= 32 { 2 } else { 1 }
+    }
     fn nemo_dev_route_ok(&self) -> bool {
         // Without device-coherent memory the card caches the mailbox, one that needs an explicit handoff shows its choice only after the
         // step, and without conditional rendering a combine that gave up on the CPU worker has no way back. No 8-bit float matrices are
@@ -3207,9 +3267,9 @@ impl Backend for Vk {
         self.run(if big { "moe_f8_256_col" } else { "moe_f8_col" }, &[], [rows / 128, n_tiles, 1],
             &[&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &0u32, &0f32])
     }
-    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
-        ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535, "nemo_down_cols: {rows} x {cols}, {k} picks");
-        let split = down_split(rows, cols, k);
+    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, nt: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
+        ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535 && nt > 0 && k % nt == 0, "nemo_down_cols: {rows} x {cols}, {k} picks of {nt} tokens");
+        let split = down_split(rows, cols, k / nt);
         let args: [&dyn Arg; 9] = [&tab, &ids, &slots, &x, &s, &y, &(rows as u32), &(cols as u32), &(split as u32)];
         // The same bits from fewer instructions: warps of 32 lanes, whole steps of the split, room for its lists.
         if self.lanes32_fit("nemo_down_tile", &[]) && self.0.ballot && cols <= 4096 && (cols / 32) % (8 * split) == 0 {
@@ -3220,22 +3280,22 @@ impl Backend for Vk {
     #[allow(clippy::too_many_arguments)]
     fn nemo_moe_route(&self, logits: u64, bias: u64, res: u64, ids: u64, wts: u64, slots: u64, wh: u64, lat: u64, mb: u64, miss: u64,
                       k: usize, n_expert: usize, nl: usize, h_off: usize, seq: u32, rows: usize, scale: f32) -> anyhow::Result<()> {
-        ensure!(n_expert <= 512 && k > 0 && (1..=2).contains(&rows) && k * rows <= 32, "nemo_moe_route: top {k} of {n_expert} experts, {rows} rows");
+        ensure!(n_expert <= 512 && k > 0 && k <= 32 && (1..=self.nemo_step_rows(k, nl)).contains(&rows), "nemo_moe_route: top {k} of {n_expert} experts, {rows} rows");
         // The kernel holds the latent in registers.
         ensure!(nl > 0 && nl <= 1024, "nemo_moe_route: latent {nl}");
-        // One row (a decode token): the same bits from 8 waves of 32 lanes instead of one.
-        let spec = [0, nl as u32];
-        let wide = rows == 1 && self.0.ballot && self.lanes32_fit("nemo_moe_route_wide", &spec);
-        self.run(if wide { "nemo_moe_route_wide" } else { "nemo_moe_route" }, &spec, [1, 1, 1], &[&logits, &bias, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
+        // The same bits from 8 waves of 32 lanes a row instead of one.
+        let spec = [0, nl as u32, 256 * rows as u32];
+        let wide = self.route_wide(nl, rows) && !self.0.narrow_route.load(std::sync::atomic::Ordering::Relaxed);
+        self.run(if wide { "nemo_moe_route_wide" } else { "nemo_moe_route" }, if wide { &spec } else { &spec[..2] }, [1, 1, 1], &[&logits, &bias, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
             &(k as u32), &(n_expert as u32), &(nl as u32), &(h_off as u32), &seq, &(rows as u32), &scale])
     }
-    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
+    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, nt: usize, x: u64, s: u64, y: u64,
                              side: u32, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
-        ensure!(cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
+        ensure!(cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535 && nt > 0 && k % nt == 0, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks of {nt} tokens");
         // The kernel's workgroup is 8 warps of 4 rows each; `split` warps take the same rows and share the column
         // blocks (summed in shared memory) so that a shape with few rows (a down GEMV) still fills the card.
         const R: usize = 4;
-        let split = down_split(rows, cols, k);
+        let split = down_split(rows, cols, k / nt);
         let rows_per_wg = (8 / split) * R;
         let args: [&dyn Arg; 13] = [&tab, &ids, &slots, &x, &s, &y,
             &(rows as u32), &(cols as u32), &side, &(per_slot as u32), &(act as u32), &lim, &(split as u32)];
@@ -3325,11 +3385,11 @@ impl Backend for Vk {
         self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
     }
     fn nemo_streams_ok(&self) -> bool { true }
-    fn nemo_streams(&self, x: u64, mix: u64, wr: u64, u: u64, add: u64, reads: &[[u64; 3]], n: usize, eps: f32) -> anyhow::Result<()> {
+    fn nemo_streams(&self, x: u64, mix: u64, wr: u64, u: u64, add: u64, reads: &[(u64, u64, u64, usize)], n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
         ensure!(n > 0 && n <= 8192 && matches!(reads.len(), 1 | 2), "nemo_streams: streams of {n}, {} reads", reads.len());
         let [a, b] = [reads[0], reads[reads.len() - 1]];
-        self.run("nemo_streams", &[0, n as u32, reads.len() as u32, (add != 0) as u32], [1, 1, 1],
-            &[&x, &mix, &wr, &u, &add, &a[0], &b[0], &a[1], &b[1], &a[2], &b[2], &(n as u32), &eps])
+        self.run("nemo_streams", &[0, n as u32, reads.len() as u32, (add != 0) as u32], [1, rows, 1],
+            &[&x, &mix, &wr, &u, &add, &a.0, &b.0, &a.1, &b.1, &a.2, &b.2, &(n as u32), &eps, &(a.3 as u32), &(b.3 as u32)])
     }
     fn nemo_read_rows(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
         ensure!(rows <= 65535, "nemo_read_rows: {rows} tokens in one launch");
@@ -3361,25 +3421,21 @@ impl Backend for Vk {
     fn idx_key_bytes(&self) -> usize { 2 }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(nt <= 65535 && nk <= 8 * 65535 && nt <= nk && nt * nk < 1 << 32, "nemo_select: {nt} queries over {nk} keys");
+        // A token and its drafts: each with the kernels it would have as the only one, side by side, so that it sees the same keys.
+        if (2..=4).contains(&nt) && scale == 1.0 && nk.div_ceil(128) <= 65535 {
+            let row = |t: usize| (scratch + 4 * (t * nk) as u64, nk - nt + 1 + t);
+            self.batch(&mut || { for t in 0..nt { let (s, n) = row(t); self.score_one(q + 4 * (t * 512) as u64, w + 4 * (t * 4) as u64, k, s, n)?; } Ok(()) })?;
+            return self.select_ones(&(0..nt).map(|t| { let (s, n) = row(t); (s, ids + 4 * (t * 2048) as u64, n) }).collect::<Vec<_>>());
+        }
         // A chunk's scores on cooperative matrices round differently from nemo_scores (the caller runs in fast mode only).
         if nt == 1 && scale == 1.0 && nk.div_ceil(128) <= 65535 {
             // One query (decode), its weights scaled already: whole rows a load. RX 9070 XT, 65536 keys: 240 us with a
             // kernel whose lanes each read a row of their own.
-            self.run("idx_score_dec", &[], [nk.div_ceil(128), 1, 1], &[&q, &w, &k, &scratch, &(nk as u32)])?;
+            self.score_one(q, w, k, scratch, nk)?;
         } else if nt < 16 || !self.idx_scores_cm(q, Some((w, scale)), k, scratch, 0, nk - nt, nt, nk, 0)? {
             self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
         }
-        // One query: the same picks from a kernel that keeps its keys in registers, 16384 a workgroup. A longer row first gives up all but
-        // the 2048 best of every 16384 (at most 16384 are left of 131072).
-        const BLOCK: usize = 16384;
-        if nt == 1 && nk <= 8 * BLOCK && self.0.ballot && self.lanes32_fit("nemo_select_one", &[]) {
-            if nk <= BLOCK { return self.run("nemo_select_one", &[], [1, 1, 1], &[&scratch, &0u64, &ids, &0u64, &(nk as u32)]); }
-            if self.7.get().is_none() { let _ = self.7.set(self.alloc(2 * 4 * BLOCK)?); }
-            let (at, best) = (self.7.get().unwrap().addr(), self.7.get().unwrap().addr() + 4 * BLOCK as u64);
-            let (blocks, rest) = (nk.div_ceil(BLOCK), (nk - 1) % BLOCK + 1);
-            self.run("nemo_select_one", &[], [blocks, 1, 1], &[&scratch, &0u64, &at, &best, &(nk as u32)])?;
-            return self.run("nemo_select_one", &[], [1, 1, 1], &[&best, &at, &ids, &0u64, &(((blocks - 1) * 2048 + rest.min(2048)) as u32)]);
-        }
+        if nt == 1 { return self.select_ones(&[(scratch, ids, nk)]); }
         self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }
 
@@ -3421,10 +3477,14 @@ impl Backend for Vk {
     }
     // Only where its sums are known to round as those of the kernels it stands for, which a token and its draft take together: the kernel adds
     // them in the order RADV's compiler gives those (NVIDIA's rounds a few otherwise).
-    fn nemo_gdp_token_ok(&self, dk: usize, dv: usize, r: usize) -> bool { (dk, dv, r) == (128, 64, 3) && self.0.radv_wg512 && self.lanes32_fit("nemo_gdp_token", &[]) }
-    fn nemo_gdp_token(&self, qkv: u64, conv: u64, w: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
-                      h: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
-        self.run("nemo_gdp_token", &[], [h, 1, 1], &[&qkv, &conv, &w, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
+    // Checked on these two: a token alone and with drafts gets the same bits. On RADV they are those of the kernels it stands for; NVIDIA's
+    // compiler adds a few sums in another order.
+    fn nemo_gdp_token_ok(&self, dk: usize, dv: usize, r: usize) -> bool { (dk, dv, r) == (128, 64, 3) && (self.0.radv || self.0.nvidia) && self.0.wg_max >= 512 && self.lanes32_fit("nemo_gdp_token", &[]) }
+    fn nemo_gdp_token_exact(&self) -> bool { self.0.radv }
+    fn nemo_gdp_token(&self, qkv: u64, conv: u64, w: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, snaps: (u64, u64),
+                      h: usize, nt: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        ensure!((1..=4).contains(&nt) && (nt == 1 || snaps.0 != 0 && snaps.1 != 0), "nemo_gdp_token: {nt} tokens");
+        self.run("nemo_gdp_token", &[0, nt as u32], [h, 1, 1], &[&qkv, &conv, &w, &al, &be, &gt, &dtb, &a, &norm, &s, &o, &snaps.0, &snaps.1,
                  &(h as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
     }
     fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {

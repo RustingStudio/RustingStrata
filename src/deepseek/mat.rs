@@ -3021,12 +3021,13 @@ pub(crate) mod dev {
             self.small_f32_on(0, v)
         }
         /// Device copy of one NemoChonk recurrent layer's state and small weights (`nemo_gdp_step`), on the first GPU.
-        /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors.
-        pub fn nemo_gdp_new(&self, conv_w: &[f32], a: &[f32], dtb: &[f32], norm: &[f32], conv_len: usize, state_len: usize, work_len: usize, snap: bool) -> Option<NemoGdp> {
+        /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors. `snaps`: room for so many copies of the states.
+        pub fn nemo_gdp_new(&self, conv_w: &[f32], a: &[f32], dtb: &[f32], norm: &[f32], conv_len: usize, state_len: usize, work_len: usize, snaps: usize) -> Option<NemoGdp> {
             self.parts.first()?;
             let up = |v: &[f32]| self.small_f32(v);
             let zero = |n: usize| -> Option<Buf> { up(&vec![0f32; n]) };
-            let snap = if snap { Some((zero(conv_len)?, zero(state_len)?)) } else { None };
+            let zeros = |n: usize| if 4 * n > 1 << 20 { dev::big_alloc(&*self.parts[0].be, 4 * n).ok() } else { zero(n) };
+            let snap = if snaps > 0 { Some((zeros(snaps * conv_len)?, zeros(snaps * state_len)?)) } else { None };
             Some(NemoGdp { snap, conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
         }
         /// Replace the device conv state and delta-net state of `g` (host values are authoritative after a CPU forward).
@@ -3164,11 +3165,11 @@ pub(crate) mod dev {
             drop(owned);
             Some(())
         }
-        /// Put the state of `g` back to its snapshot (queued, no round trip).
-        pub fn nemo_gdp_restore(&self, g: &NemoGdp) -> Option<()> {
+        /// Put the state of `g` back to its copy `i` (queued, no round trip).
+        pub fn nemo_gdp_restore(&self, g: &NemoGdp, i: usize) -> Option<()> {
             let (p, (c, s)) = (self.parts.first()?, g.snap.as_ref()?);
-            p.be.dtod(c, 0, &g.conv, 0, g.conv.len()).ok()?;
-            p.be.dtod(s, 0, &g.state, 0, g.state.len()).ok()
+            p.be.dtod(c, i * g.conv.len(), &g.conv, 0, g.conv.len()).ok()?;
+            p.be.dtod(s, i * g.state.len(), &g.state, 0, g.state.len()).ok()
         }
         /// `nt` tokens (1, or 2 with room in `g.work`) through a NemoChonk recurrent layer in one round trip:
         /// `nemo_gdp_dev` on the host rows `x`, read back.
@@ -3217,9 +3218,10 @@ pub(crate) mod dev {
             }).ok();
             if beside.is_some() { step(0, &|| Ok(()))?; }
             if scan || beside.is_some() { step(1, &six)?; } else { six().ok()?; }
-            if scan && nt == 1 && p.be.nemo_gdp_token_ok(dk, dv, r) {
-                step(2, &|| p.be.nemo_gdp_token(qkv, g.conv.addr(), g.conv_w.addr(), al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, 1.0 / (dk as f32).sqrt(), eps, dmin))?;
-                step(3, &|| p.be.gemv(&ts[6], rd, y))?;
+            if scan && p.be.nemo_gdp_token_ok(dk, dv, r) {
+                let snaps = if snap { let (c, s) = g.snap.as_ref()?; (c.addr(), s.addr()) } else { (0, 0) };
+                step(2, &|| p.be.nemo_gdp_token(qkv, g.conv.addr(), g.conv_w.addr(), al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snaps, h, nt, 1.0 / (dk as f32).sqrt(), eps, dmin))?;
+                step(3, &|| mv(&ts[6], rd, h * dv, y, o.rows))?;
                 drop(owned);
                 return Some(());
             }

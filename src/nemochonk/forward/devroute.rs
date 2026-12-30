@@ -43,11 +43,12 @@ impl NemoModel<'_> {
     pub fn pairs_on_card(&self) -> bool { fast() && !self.route_off && !self.route_held }
 
     /// Whether the experts of the `nt` tokens to run can be chosen on the card (`route.rs`): fast mode, a
-    /// normalized router with its bias there, at most 32 picks (`Backend::nemo_moe_route`), and every MoE layer's matrices but the experts in VRAM on the first GPU.
+    /// normalized router with its bias there, at most `Backend::nemo_step_rows` tokens, and every MoE layer's matrices but the experts in VRAM on the first GPU.
     pub(super) fn can_route(&self, nt: usize) -> bool {
         let Some(nd) = &self.ndev else { return false };
-        if !fast() || self.route_off || self.route_held || nt * self.cfg.n_used > 32 || self.dumping() || !self.chk.is_empty() || !self.chk_mid.is_empty() { return false; }
+        if !fast() || self.route_off || self.route_held || self.dumping() || !self.chk.is_empty() || !self.chk_mid.is_empty() { return false; }
         let Some(d) = dev::get().map(|d| d.lock().unwrap()) else { return false };
+        if nt > d.parts[0].be.nemo_step_rows(self.cfg.n_used, self.cfg.latent).min(super::super::dev::ROWS) { return false; }
         self.layers.iter().enumerate().all(|(il, l)| match &l.ffn {
             Some((_, _, Ffn::Moe { gate_inp, lat_down, lat_up, up_sh, down_sh, .. })) => nd.router_bias(il).is_some()
                 && [gate_inp, lat_down, lat_up, up_sh, down_sh].iter().all(|m| d.part_of(m) == Some(0) && m.gpu != Some(STAGED)),
@@ -182,17 +183,22 @@ impl NemoModel<'_> {
             m.tok_embd.row_into(tok as usize, &mut emb);
             m.ndev.as_ref().unwrap().embed(d, t, &emb).expect("nemochonk: embed");
         };
-        self.ndev.as_ref().unwrap().joins.store(nt == 1, Relaxed);
+        self.ndev.as_ref().unwrap().joins.store(true, Relaxed);
         if begun.is_none() { embed(self, &d); }
         let first = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
         // An MTP head reads the normed trunk row of every token.
         let all = self.mtp.is_some();
         // The admission needs only the experts' choice, which stands before the output projection.
-        let beside = want && !all && self.route.as_ref().unwrap().reports(&d);
+        let beside = want && self.route.as_ref().unwrap().reports(&d);
+        // With a head the best logits come through the mailbox, as with a step begun ahead: its next draft need not wait for the submission to end.
+        let near = self.best_range.filter(|_| beside && all);
         // The layer a pass starts at, and whether it goes on from that layer's combine, which had given up waiting for the CPU.
         let (mut from, mut resumed) = (if begun.is_some() { self.first_experts() } else { 0 }, false);
         let mut admitted = false;
-        let (logits, hs) = loop {
+        // A pass after a late worker puts the head's rows where the first put them: HIP cannot skip what is queued behind a combine, so
+        // there the pass leaves those kernels out, and they write to the first pass's place.
+        let place = self.ndev.as_ref().unwrap().next_row.load(Relaxed);
+        let (logits, row) = loop {
             let (nd, rt) = (self.ndev.as_ref().unwrap(), self.route.as_ref().unwrap());
             for il in from..self.cfg.n_layer {
                 self.route_layer(&mut d, nd, il, p0, nt, card, seq, resumed && il == from).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card"));
@@ -201,31 +207,35 @@ impl NemoModel<'_> {
                 if if begun.is_some() { il + 1 == from + 8 } else { matches!(il - from, 0 | 3 | 11) } { d.parts[0].be.kick().expect("nemochonk: kick"); }
             }
             if !beside { rt.copy_miss(&d).expect("nemochonk: miss counters to the host"); }
-            if want || all { nd.head_queue(&d, &self.out_w, nt, first, self.cfg.eps, || if beside { rt.report(&d, PICKS) } else { Some(()) }).expect("nemochonk: head"); }
+            nd.next_row.store(place, Relaxed);
+            let row = if want || all { nd.head_queue(&d, &self.out_w, nt, first, self.cfg.eps, || if beside { rt.report(&d, PICKS) } else { Some(()) }).expect("nemochonk: head") } else { 0 };
             nd.settle(&d).expect("nemochonk: stream write");
             // The next step's start goes with this one's end, one submission. Its best logits then come through the mailbox: waiting for
             // the queue would give up what was begun.
             let next = beside && nt == 1 && self.ahead_fits(&d, p0 + 1, card);
             if next {
-                rt.report_near(&d, nd.logits.addr(), self.out_w.rows, self.best_range.unwrap()).expect("nemochonk: best logits");
+                rt.report_near(&d, nd.logits.addr(), self.out_w.rows, 1, self.best_range.unwrap()).expect("nemochonk: best logits");
                 self.ahead_begin(&mut d, p0 + 1, card);
                 d.parts[0].be.step_turn().expect("nemochonk: next step");
+            } else if let Some(r) = near {
+                rt.report_near(&d, nd.logits.addr(), self.out_w.rows, nt - first, r).expect("nemochonk: best logits");
+                d.parts[0].be.step_turn().expect("nemochonk: step");
             } else if beside { d.parts[0].be.kick().expect("nemochonk: kick"); }
             work();
             if beside && self.route.as_ref().unwrap().wait_report(&d, PICKS, true) {
                 self.route_admit(&mut d, true);
                 admitted = true;
             }
-            let out = if next {
+            let out = if next || near.is_some() {
                 if !admitted || !self.route.as_ref().unwrap().wait_report(&d, LOGITS, false) { d.parts[0].be.sync().expect("nemochonk: token sync"); }
-                (vec![], vec![])
-            } else if want || all { self.head_result(&d, nt, first, all) } else {
+                vec![]
+            } else if want { self.head_result(&d, nt, first) } else {
                 d.parts[0].be.sync().expect("nemochonk: token sync");
-                (vec![], vec![])
+                vec![]
             };
             if !d.parts[0].be.stalled() {
-                if next { self.best = Some(self.route.as_ref().unwrap().near()); }
-                break out;
+                if next || near.is_some() { self.bests = (0..nt - first).map(|t| self.route.as_ref().unwrap().near(t)).collect(); }
+                break (out, row);
             }
             // What was begun behind this step was skipped with it.
             self.ahead_drop(&mut d);
@@ -246,7 +256,7 @@ impl NemoModel<'_> {
         };
         self.ndev.as_ref().unwrap().joins.store(false, Relaxed);
         if card { (self.kv_card, self.card_rows) = (true, p0 + nt); } else { self.dev_rows = p0 + nt; }
-        self.rows = hs;
+        self.rows = if all { (0..nt).map(|t| super::super::dev::Row::Card(row + t)).collect() } else { vec![] };
         // A step that took too long to report has its picks in the mailbox now.
         if !admitted { self.route_admit(&mut d, beside); }
         self.route_end(&mut d);

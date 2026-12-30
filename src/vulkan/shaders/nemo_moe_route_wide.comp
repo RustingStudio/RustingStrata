@@ -2,23 +2,25 @@
 #pragma use_vulkan_memory_model
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_ballot : require
-// nemo_moe_route over 8 waves instead of one, for one row (a decode token): the same picks in the same order, weights, slots, mailbox and REQ, bit
+// nemo_moe_route over 8 waves a row instead of one, for a decode token and its drafts (ROWS, all in one workgroup, so REQ goes up once): the same picks in the same order, weights, slots, mailbox and REQ, bit
 // for bit. nemo_moe_route finds the top k in k rounds over 16 experts a lane, one after the other in a single wave. Here a lane has two experts:
 // 1. the best key of each of 16 groups of 32 experts; the k-th best of those is a floor, at least k experts reach it, and few others do;
 // 2. the experts that reach it go to shared memory, and a candidate's place is the number of candidates before it (key, then the lower id).
-// More than 32 candidates (many equal scores, k near 16): k rounds over all waves, slower, the same result.
-layout(local_size_x = 256) in;
+// More than 32 candidates in any row (many equal scores, k near 16): k rounds over all waves, slower, the same result.
+layout(local_size_x_id = 2) in;
 #include "common.glsl"
 #include "mailbox.glsl"
 layout(push_constant) uniform P { F32 logits; F32 bias; I32 res; I32 ids; F32 wts; I32 slots; F32 wh; F32 lat; MB mb; U32 miss;
     uint k; uint n_expert; uint nl; uint h_off; uint seq; uint rows; float exp_scale; } p;
 layout(constant_id = 1) const uint NL = 768;
+layout(constant_id = 2) const uint LANES = 256;
+const uint ROWS = LANES / 256;
 const uint RL = (NL + 255) / 256;
 const bool FULL = NL % 256 == 0;
 const uint CAND = 32;
-shared uint s_g[16], s_t[16], s_n, s_miss;
-shared uint s_kh[CAND], s_kl[CAND], s_oi[CAND];  // key; ~id above a bit that is 1 when the card does not hold the expert
-shared float s_p[CAND], s_op[CAND];
+shared uint s_g[16 * ROWS], s_t[16 * ROWS], s_n[ROWS], s_miss, s_slow;
+shared uint s_kh[CAND * ROWS], s_kl[CAND * ROWS], s_oi[CAND * ROWS];  // key; ~id above a bit that is 1 when the card does not hold the expert
+shared float s_p[CAND * ROWS], s_op[CAND * ROWS];
 
 uint f2key(float x) {
     uint u = floatBitsToUint(x == 0.0 ? 0.0 : x);
@@ -27,12 +29,13 @@ uint f2key(float x) {
 MB at(uint o) { return MB(uint64_t(p.mb) + 4ul * uint64_t(o)); }
 
 void main() {
-    uint inv = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, w = gl_SubgroupID;
+    uint inv = gl_LocalInvocationID.x & 255u, lane = gl_SubgroupInvocationID, w = gl_SubgroupID & 7u, row = gl_SubgroupID >> 3;
+    uint g = 16u * row, cb = CAND * row;  // the row's part of the shared arrays
     float lg[2], bs[2], pr[2], la[RL]; int rs[2]; uint key[2], lo[2], ix[2];
-    [[unroll]] for (uint r = 0; r < 2; r++) { ix[r] = min(inv + 256 * r, p.n_expert - 1); lg[r] = p.logits.v[ix[r]]; rs[r] = p.res.v[ix[r]]; bs[r] = 0.0; }
+    [[unroll]] for (uint r = 0; r < 2; r++) { ix[r] = min(inv + 256 * r, p.n_expert - 1); lg[r] = p.logits.v[row * p.n_expert + ix[r]]; rs[r] = p.res.v[ix[r]]; bs[r] = 0.0; }
     if (uint64_t(p.bias) != 0ul) [[unroll]] for (uint r = 0; r < 2; r++) bs[r] = p.bias.v[ix[r]];
-    [[unroll]] for (uint r = 0; r < RL; r++) la[r] = p.lat.v[FULL ? inv + 256 * r : min(inv + 256 * r, NL - 1)];
-    if (inv == 0u) { s_n = 0u; s_miss = 0u; }
+    [[unroll]] for (uint r = 0; r < RL; r++) la[r] = p.lat.v[row * NL + (FULL ? inv + 256 * r : min(inv + 256 * r, NL - 1))];
+    if (inv == 0u) { s_n[row] = 0u; if (row == 0u) { s_miss = 0u; s_slow = 0u; } }
     [[unroll]] for (uint r = 0; r < 2; r++) {
         pr[r] = sigmoid(lg[r]);
         // Of two NaN the score's stays, as in nemo_moe_route; which one an addition keeps is the compiler's order of the operands.
@@ -40,27 +43,29 @@ void main() {
         lo[r] = (~(inv + 256 * r) << 1) | (rs[r] > 0 ? 0u : 1u);
     }
     uint g0 = subgroupMax(key[0]), g1 = subgroupMax(key[1]);
-    if (lane < 2u) s_g[w + 8u * lane] = lane == 0u ? g0 : g1;
+    if (lane < 2u) s_g[g + w + 8u * lane] = lane == 0u ? g0 : g1;
     barrier();
     // Two of the 16 bests a wave, one a half: how many of the 16 reach it.
-    uint half_ = lane >> 4, x = s_g[2u * w + half_], c = subgroupBallot(s_g[lane & 15u] >= x).x;
+    uint half_ = lane >> 4, x = s_g[g + 2u * w + half_], c = subgroupBallot(s_g[g + (lane & 15u)] >= x).x;
     uint nr = half_ == 0u ? bitCount(c & 0xffffu) : bitCount(c >> 16);
-    if ((lane & 15u) == 0u) s_t[2u * w + half_] = nr >= p.k ? x : 0u;
+    if ((lane & 15u) == 0u) s_t[g + 2u * w + half_] = nr >= p.k ? x : 0u;
     barrier();
-    uint floor_ = max(subgroupMax(s_t[lane & 15u]), 1u);  // key 0 is never picked
+    uint floor_ = max(subgroupMax(s_t[g + (lane & 15u)]), 1u);  // key 0 is never picked
     uvec4 b0 = subgroupBallot(key[0] >= floor_), b1 = subgroupBallot(key[1] >= floor_);
     uint c0 = bitCount(b0.x), cn = c0 + bitCount(b1.x), off = 0u;
     if (cn != 0u) {
-        if (lane == 0u) off = atomicAdd(s_n, cn);
+        if (lane == 0u) off = atomicAdd(s_n[row], cn);
         off = subgroupBroadcastFirst(off);
         uint q0 = off + subgroupBallotExclusiveBitCount(b0), q1 = off + c0 + subgroupBallotExclusiveBitCount(b1);
-        if (key[0] >= floor_ && q0 < CAND) { s_kh[q0] = key[0]; s_kl[q0] = lo[0]; s_p[q0] = pr[0]; }
-        if (key[1] >= floor_ && q1 < CAND) { s_kh[q1] = key[1]; s_kl[q1] = lo[1]; s_p[q1] = pr[1]; }
+        if (key[0] >= floor_ && q0 < CAND) { s_kh[cb + q0] = key[0]; s_kl[cb + q0] = lo[0]; s_p[cb + q0] = pr[0]; }
+        if (key[1] >= floor_ && q1 < CAND) { s_kh[cb + q1] = key[1]; s_kl[cb + q1] = lo[1]; s_p[cb + q1] = pr[1]; }
     }
     barrier();
-    uint n = s_n;
-    if (n <= CAND && n >= p.k) {
-        uint kh = lane < n ? s_kh[lane] : 0u, kl = lane < n ? s_kl[lane] : 0u, rk = 0xffffffffu;
+    uint n = s_n[row];
+    if (inv == 0u && (n > CAND || n < p.k)) atomicOr(s_slow, 1u);
+    barrier();
+    if (s_slow == 0u) {
+        uint kh = lane < n ? s_kh[cb + lane] : 0u, kl = lane < n ? s_kl[cb + lane] : 0u, rk = 0xffffffffu;
         uint64_t me = packUint2x32(uvec2(kl, kh));
         [[unroll]] for (uint q = 0; q < 4; q++) {
             uint cand = 4u * w + q;
@@ -68,43 +73,43 @@ void main() {
             uint before = bitCount(subgroupBallot(me > o).x);
             if (lane == cand) rk = before;
         }
-        if (lane < n && rk < p.k) { s_oi[rk] = kl; s_op[rk] = s_p[lane]; if ((kl & 1u) != 0u) atomicOr(s_miss, 1u); }
+        if (lane < n && rk < p.k) { s_oi[cb + rk] = kl; s_op[cb + rk] = s_p[cb + lane]; if ((kl & 1u) != 0u) atomicOr(s_miss, 1u); }
     } else for (uint j = 0; j < p.k; j++) {
         uint m = subgroupMax(max(key[0], key[1]));
-        if (lane == 0u) s_g[w] = m;
+        if (lane == 0u) s_g[g + w] = m;
         barrier();
-        m = subgroupMax(s_g[lane & 7u]);
+        m = subgroupMax(s_g[g + (lane & 7u)]);
         uint i = subgroupMin(m == 0u ? 0xffffffffu : key[0] == m ? inv : key[1] == m ? inv + 256u : 0xffffffffu);
-        if (lane == 0u) s_t[w] = i;
+        if (lane == 0u) s_t[g + w] = i;
         barrier();
-        i = subgroupMin(s_t[lane & 7u]);
-        [[unroll]] for (uint r = 0; r < 2; r++) if (inv + 256 * r == i) { key[r] = 0u; s_oi[j] = lo[r]; s_op[j] = pr[r]; if ((lo[r] & 1u) != 0u) atomicOr(s_miss, 1u); }
-        if (i == 0xffffffffu && inv == 0u) { s_oi[j] = 0u; s_op[j] = 0.0; }  // fewer than k scores to pick from: id -1, weight 0
+        i = subgroupMin(s_t[g + (lane & 7u)]);
+        [[unroll]] for (uint r = 0; r < 2; r++) if (inv + 256 * r == i) { key[r] = 0u; s_oi[cb + j] = lo[r]; s_op[cb + j] = pr[r]; if ((lo[r] & 1u) != 0u) atomicOr(s_miss, 1u); }
+        if (i == 0xffffffffu && inv == 0u) { s_oi[cb + j] = 0u; s_op[cb + j] = 0.0; }  // fewer than k scores to pick from: id -1, weight 0
     }
     barrier();
     if (w == 0u) {
-        uint o = lane < p.k ? s_oi[lane] : 0u, k = p.k;
-        float mine = lane < p.k ? s_op[lane] : 0.0, sum = 0.0;
+        uint o = lane < p.k ? s_oi[cb + lane] : 0u, k = p.k, at0 = row * k + lane, kt = k * ROWS;
+        float mine = lane < p.k ? s_op[cb + lane] : 0.0, sum = 0.0;
         for (uint j = 0; j < k; j++) sum += subgroupShuffle(mine, j);  // in the order of the picks, as nemo_moe_route adds them
         float scale = fdiv(p.exp_scale, sum + 1e-20);
         if (lane < k) {
             uint id = uint(int(~o) >> 1);
             int s = (o & 1u) != 0u ? -1 : 1;
             float wt = mine * scale;
-            p.ids.v[lane] = int(id);
-            p.wts.v[lane] = wt;
-            p.slots.v[lane] = s;
-            p.wh.v[lane] = s >= 0 ? wt : 0.0;
-            at(32u).v[lane] = id;
-            at(32u + k).v[lane] = floatBitsToUint(wt);
-            at(32u + 2u * k).v[lane] = uint(s);
+            p.ids.v[at0] = int(id);
+            p.wts.v[at0] = wt;
+            p.slots.v[at0] = s;
+            p.wh.v[at0] = s >= 0 ? wt : 0.0;
+            at(32u).v[at0] = id;
+            at(32u + kt).v[at0] = floatBitsToUint(wt);
+            at(32u + 2u * kt).v[at0] = uint(s);
             if (s < 0) atomicAdd(p.miss.v[id], 1u);
         }
     }
-    if (s_miss != 0u) { MB h = at(p.h_off); [[unroll]] for (uint r = 0; r < RL; r++) if (FULL || inv + 256 * r < NL) h.v[inv + 256 * r] = floatBitsToUint(la[r]); }
+    if (s_miss != 0u) { MB h = at(p.h_off); [[unroll]] for (uint r = 0; r < RL; r++) if (FULL || inv + 256 * r < NL) h.v[row * NL + inv + 256 * r] = floatBitsToUint(la[r]); }
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable);
     barrier();
-    if (inv == 0u) {
+    if (gl_LocalInvocationID.x == 0u) {
         p.mb.v[1] = p.rows;
         if (s_miss != 0u) atomicStore(p.mb.v[0], p.seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
     }

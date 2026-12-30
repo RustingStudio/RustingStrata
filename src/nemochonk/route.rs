@@ -28,7 +28,7 @@ const NTOK: usize = 1;
 const GAVE_UP: usize = 8;
 const DONE: usize = 16;
 const IDS: usize = 32;
-/// Most rows a step carries: a token and its MTP draft.
+/// Most rows a step carries: a token and its MTP drafts.
 const MAX_ROWS: usize = super::dev::ROWS;
 
 #[derive(Clone, Copy)]
@@ -43,8 +43,15 @@ pub(super) const LOGITS: usize = 16;
 const GO: usize = 32;
 const STOP: usize = 48;
 const LEFT: usize = 64;
-const TOP: usize = 80;
-const EMB: usize = TOP + (1 + 2 * LOGITS_NEAR).next_multiple_of(16);
+/// The number of an MTP head's step once its guess, the token and its probability, is at `GUESS_AT`.
+pub(super) const GUESS: usize = 80;
+const GUESS_AT: usize = 84;
+/// A flag nobody waits for.
+const NOBODY: usize = 88;
+/// A row's best logits, `NEAR` words each.
+const TOP: usize = 96;
+const NEAR: usize = 1 + 2 * LOGITS_NEAR;
+const EMB: usize = TOP + (MAX_ROWS * NEAR).next_multiple_of(16);
 /// Most changed table entries in a list behind that block (`Layout::list`, two in turn), 8 words each (`nemo_table.comp`).
 const LIST: usize = 512;
 
@@ -370,14 +377,14 @@ impl DevRoute {
         let k = self.k * self.rows;
         match step {
             0 => be.quant_f8(self.lat.addr(), nl, false, if two { self.xrow.addr() } else { 0 }, nl, if two { k } else { 1 }, self.qx.addr(), 2 * nl, self.qxs.addr()),
-            1 => be.nemo_experts_1_f8_dev(ur, nl, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k,
+            1 => be.nemo_experts_1_f8_dev(ur, nl, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k, self.rows,
                 self.qx.addr(), self.qxs.addr(), self.up.addr(), 0, true, two, lim),
             2 => be.quant_f8(self.up.addr(), ur, true, 0, ur, k, self.upq.addr(), 2 * ur, self.upqs.addr()),
             _ if self.by_col[m] => {
                 crate::deepseek::mat::BY_COL[1].fetch_add(1, Ordering::Relaxed);
-                be.nemo_down_cols(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k, self.upq.addr(), self.upqs.addr(), self.ye.addr())
+                be.nemo_down_cols(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k, self.rows, self.upq.addr(), self.upqs.addr(), self.ye.addr())
             }
-            _ => be.nemo_experts_1_f8_dev(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k,
+            _ => be.nemo_experts_1_f8_dev(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k, self.rows,
                 self.upq.addr(), self.upqs.addr(), self.ye.addr(), 1, false, true, lim),
         }.ok()
     }
@@ -403,15 +410,27 @@ impl DevRoute {
     fn step_word(&self, w: usize) -> *mut u32 { (self.mbox_host + 4 * (self.layout.step + w)) as *mut u32 }
     /// Queue `flag` of the step's block with the step's number: everything queued before is done.
     pub(super) fn report(&self, d: &Dev, flag: usize) -> Option<()> { d.parts.first()?.be.nemo_report(self.addr_step(), flag, 0, 0, 0, self.seq).ok() }
-    /// Queue the logits of the row `x` of `n` within `range` of the best into the step's block, then `LOGITS`.
-    pub(super) fn report_near(&self, d: &Dev, x: u64, n: usize, range: f32) -> Option<()> {
+    /// Queue the logits within `range` of the best of each of the `rows` rows of `n` at `x` into the step's block, then `LOGITS`.
+    pub(super) fn report_near(&self, d: &Dev, x: u64, n: usize, rows: usize, range: f32) -> Option<()> {
         let be = &*d.parts.first()?.be;
-        let near = be.logits_near(x, n, range).ok()??;
-        be.nemo_report(self.addr_step(), LOGITS, near, TOP, 1 + 2 * LOGITS_NEAR, self.seq).ok()
+        for t in 0..rows {
+            let near = be.logits_near(x + 4 * (t * n) as u64, n, range).ok()??;
+            be.nemo_report(self.addr_step(), if t + 1 == rows { LOGITS } else { NOBODY }, near, TOP + t * NEAR, NEAR, self.seq).ok()?;
+        }
+        Some(())
     }
-    /// The logits of the step that raised `LOGITS` (`dev::near`).
+    /// Those of row `t` of the step that raised `LOGITS` (`dev::near`).
     // SAFETY: the step's block of the mapped mailbox, written before the flag.
-    pub(super) fn near(&self) -> Vec<(u32, f32)> { super::dev::near(&unsafe { rd_words(self.step_word(TOP) as usize, 1 + 2 * LOGITS_NEAR) }) }
+    pub(super) fn near(&self, t: usize) -> Vec<(u32, f32)> { super::dev::near(&unsafe { rd_words(self.step_word(TOP + t * NEAR) as usize, NEAR) }) }
+    /// Queue the guess from the MTP head's `n` logits at `x` into the step's block, then `GUESS`.
+    pub(super) fn report_guess(&self, d: &Dev, x: u64, n: usize) -> Option<()> {
+        let be = &*d.parts.first()?.be;
+        let guess = be.nemo_guess(x, n).ok()??;
+        be.nemo_report(self.addr_step(), GUESS, guess, GUESS_AT, 2, self.seq).ok()
+    }
+    /// The guess of the step that raised `GUESS`: the token and its probability.
+    // SAFETY: the step's block of the mapped mailbox, written before the flag.
+    pub(super) fn guess(&self) -> (u32, f32) { let w = unsafe { rd_words(self.step_word(GUESS_AT) as usize, 2) }; (w[0], f32::from_bits(w[1])) }
 
     /// Queue a step's wait for its token, whose embedding (`n` floats) goes into the streams at `x`. Returns the wait's number.
     pub(super) fn wait_token(&mut self, d: &Dev, x: u64, n: usize) -> Option<u32> {
@@ -588,7 +607,7 @@ impl DevRoute {
         if beside {
             let kt = self.k * self.rows;
             counted.resize(l * ne, 0u32);
-            for m in 0..l {
+            for m in (0..l).filter(|&m| Some(m) != self.head) {
                 // SAFETY: the layer's block of the mailbox, written before the card raised `PICKS`.
                 let w = unsafe { rd_words(self.mbox_host + 4 * (m * self.layout.stride + IDS), 3 * kt) };
                 for j in 0..kt { if (w[2 * kt + j] as i32) < 0 && (w[j] as usize) < ne { counted[m * ne + w[j] as usize] += 1; } }
@@ -751,7 +770,7 @@ struct WorkerScratch {
 }
 
 /// Most CPU picks of one layer: `DevRoute::can` limits `n_used` to 32.
-const MAX_PICKS: usize = 32;
+const MAX_PICKS: usize = 32 * MAX_ROWS;
 
 impl WorkerScratch {
     fn new() -> WorkerScratch {

@@ -15,8 +15,16 @@ use std::sync::atomic::Ordering::Relaxed;
 /// Rows of the device K/V and indexer caches of an attention layer.
 pub(super) const CTX: usize = 2048;
 
-/// Tokens one device forward takes with an MTP head: the token and its draft.
-pub(super) const ROWS: usize = 2;
+/// Tokens one device forward takes with an MTP head: the token and its drafts.
+pub(super) const ROWS: usize = 4;
+
+/// The normed trunk rows the card keeps for an MTP head (`NemoDev::rows`), those of the last steps.
+pub(super) const KEPT: usize = 64;
+
+/// A trunk row an MTP head has not run yet: on the host, in place `0..KEPT` of `NemoDev::rows`, or for the second draft of a chain and those after it the
+/// head's own output (`HeadDev::own`).
+#[derive(Clone)]
+pub(super) enum Row { Host(Vec<f32>), Card(usize), Own }
 
 /// A stream block's weights: read (3), write (3), mix (3 x 3, row-major), as one buffer.
 pub(super) struct DevHc(pub(super) Buf);
@@ -32,9 +40,9 @@ pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Op
 
 pub(super) struct NemoDev {
     pub n: usize,
-    /// A write to one token's streams that goes out with the next read of them (`write`): the weights' mix and write, the update, a row added
-    /// to it. Only while `joins` is up, which a step on the card without a readback does.
-    pub unwritten: std::sync::Mutex<Option<[u64; 4]>>,
+    /// A write to the streams that goes out with the next read of them (`write`): the weights' mix and write, the update, rows added to it, and
+    /// how many tokens'. Only while `joins` is up, which a step on the card without a readback does.
+    pub unwritten: std::sync::Mutex<Option<([u64; 4], usize)>>,
     pub joins: std::sync::atomic::AtomicBool,
     /// The buffers below hold a row (or three streams, `xs`) for each of up to `ROWS` tokens.
     pub xs: Buf,
@@ -57,6 +65,10 @@ pub(super) struct NemoDev {
     pub iw: Buf,
     pub att: Buf,
     pub logits: Buf,
+    /// The normed rows of the last steps' tokens, what `head_queue` projects: `KEPT` with an MTP head, which reads them here, else one. And where the
+    /// next step's go.
+    pub rows: Buf,
+    pub next_row: std::sync::atomic::AtomicUsize,
     pub head_read: Buf,
     pub out_norm: Buf,
     pub ahead: Option<Ahead>,
@@ -79,6 +91,9 @@ pub(super) struct HeadDev {
     pub q_norm: (Buf, Buf),
     pub joined: Buf,
     pub res: Buf,
+    /// The head's own normed output of its last row.
+    pub own: Buf,
+    /// In mailbox memory: the host reads the rows once the card reports the guess, before the submission ends.
     pub kvh: (Buf, usize),
 }
 
@@ -169,35 +184,37 @@ impl NemoDev {
     /// Row `t` of a buffer of `n`-float rows.
     fn row(b: &Buf, t: usize, n: usize) -> u64 { b.addr() + 4 * (t * n) as u64 }
 
-    /// Queue the write of `nt` tokens' updates in `upd`, plus the rows at `add` (0: none), to their streams with `hc`'s weights. One token's, where
-    /// the backend has both in one kernel, only goes out with the next `read` of the streams, or with `settle`.
+    /// Queue the write of `nt` tokens' updates in `upd`, plus the rows at `add` (0: none), to their streams with `hc`'s weights. Where
+    /// the backend has both in one kernel, it only goes out with the next `read` of the streams, or with `settle`.
     fn write(&self, d: &Dev, hc: &DevHc, nt: usize, add: u64) -> Option<()> {
         self.settle(d)?;
         let upd = Self::a(&self.upd);
-        if nt == 1 && self.joins.load(Relaxed) && be(d).nemo_streams_ok() {
-            *self.unwritten.lock().unwrap_or_else(|e| e.into_inner()) = Some([hc.mix(), hc.write(), upd, add]);
+        if self.joins.load(Relaxed) && be(d).nemo_streams_ok() {
+            *self.unwritten.lock().unwrap_or_else(|e| e.into_inner()) = Some(([hc.mix(), hc.write(), upd, add], nt));
             return Some(());
         }
+        self.write_now(d, [hc.mix(), hc.write(), upd, add], nt)
+    }
+
+    fn write_now(&self, d: &Dev, [mix, wr, upd, add]: [u64; 4], nt: usize) -> Option<()> {
         if add != 0 { be(d).add(upd, add, nt * self.n).ok()?; }
-        together(d, || { for t in 0..nt { be(d).nemo_write(Self::row(&self.xs, t, 3 * self.n), hc.mix(), hc.write(), Self::row(&self.upd, t, self.n), self.n).ok()?; } Some(()) })
+        together(d, || { for t in 0..nt { be(d).nemo_write(Self::row(&self.xs, t, 3 * self.n), mix, wr, upd + 4 * (t * self.n) as u64, self.n).ok()?; } Some(()) })
     }
 
     /// Queue the write that waits for a read, if there is one: before what else needs the streams, and where what is queued after it may
     /// run without what is queued before (a combine that gives up, the end of a step begun ahead of its token).
     pub fn settle(&self, d: &Dev) -> Option<()> {
-        let Some([mix, wr, upd, add]) = self.unwritten.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Some(()) };
-        if add != 0 { be(d).add(upd, add, self.n).ok()?; }
-        be(d).nemo_write(Self::a(&self.xs), mix, wr, upd, self.n).ok()
+        let Some((w, nt)) = self.unwritten.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Some(()) };
+        self.write_now(d, w, nt)
     }
 
     /// Queue block inputs of `nt` tokens from their streams, none waiting for another, with the write before them: per input the weights, the
     /// norm, where the first token's goes and the floats from one token's to the next.
     fn read(&self, d: &Dev, reads: &[(u64, u64, u64, usize)], nt: usize, eps: f32) -> Option<()> {
         let kept = self.unwritten.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some([mix, wr, upd, add]) = kept {
-            assert!(nt == 1, "nemochonk: a stream write kept for one token, read for {nt}");
-            let l: Vec<[u64; 3]> = reads.iter().map(|r| [r.0, r.1, r.2]).collect();
-            return be(d).nemo_streams(Self::a(&self.xs), mix, wr, upd, add, &l, self.n, eps).ok();
+        if let Some(([mix, wr, upd, add], of)) = kept {
+            assert!(nt == of, "nemochonk: a stream write kept for {of} tokens, read for {nt}");
+            return be(d).nemo_streams(Self::a(&self.xs), mix, wr, upd, add, reads, self.n, eps, nt).ok();
         }
         together(d, || {
             for t in 0..nt { for &(w, norm, to, step) in reads { be(d).nemo_read(Self::row(&self.xs, t, 3 * self.n), w, norm, to + 4 * (t * step) as u64, self.n, eps).ok()?; } }
@@ -285,7 +302,7 @@ impl NemoDev {
     /// attention's projections of the normed result (`q` too, and the indexer's, when `query`). Returns where its K/V rows
     /// come from; the host's copies go to `kvh`.
     #[allow(clippy::too_many_arguments)]
-    pub fn head_in<'k>(&self, d: &Dev, h: &HeadDev, eh: &Mat, ms: [&Mat; 6], embs: &[f32], hs: &[f32], query: bool, dims: AttnDims, eps: f32, norm_eps: f32, kv: (&'k [f32], &'k [f32], &'k [f32])) -> Option<KvSrc<'k>> {
+    pub fn head_in<'k>(&self, d: &Dev, h: &HeadDev, eh: &Mat, ms: [&Mat; 6], embs: &[f32], hs: &[Row], query: bool, dims: AttnDims, eps: f32, norm_eps: f32, kv: (&'k [f32], &'k [f32], &'k [f32])) -> Option<KvSrc<'k>> {
         let (n, nt, p) = (self.n, embs.len() / self.n, &d.parts[0]);
         let AttnDims { nh: _, hd, id, ih, .. } = dims;
         let all = [&[*eh][..], &ms.map(|m| *m)[..]].concat();
@@ -293,10 +310,21 @@ impl NemoDev {
         let b = &*p.be;
         let (cur, upd, res, joined) = (Self::a(&self.cur), Self::a(&self.upd), Self::a(&h.res), Self::a(&h.joined));
         b.put(embs, &self.cur, 0).ok()?;
-        b.put(hs, &self.upd, 0).ok()?;
+        // The rows where they are when the card has them one after another.
+        let place = |i: usize| match &hs[i] { Row::Card(s) => Some(Self::row(&self.rows, *s, n)), Row::Own => Some(Self::a(&h.own)), Row::Host(_) => None };
+        let hs_at = match place(0) { Some(a) if (1..nt).all(|i| place(i) == Some(a + 4 * (i * n) as u64)) => a, _ => upd };
+        if hs_at == upd {
+            for (i, r) in hs.iter().enumerate() {
+                match r {
+                    Row::Host(v) => b.put(v, &self.upd, i * n),
+                    Row::Card(s) => b.dtod(&self.rows, 4 * s * n, &self.upd, 4 * i * n, 4 * n),
+                    Row::Own => b.dtod(&h.own, 0, &self.upd, 4 * i * n, 4 * n),
+                }.ok()?;
+            }
+        }
         together(d, || {
             b.rms_norm(cur, n, Self::a(&h.enorm), joined, 2 * n, n, nt, eps).ok()?;
-            b.rms_norm(upd, n, Self::a(&h.hnorm), joined + 4 * n as u64, 2 * n, n, nt, eps).ok()
+            b.rms_norm(hs_at, n, Self::a(&h.hnorm), joined + 4 * n as u64, 2 * n, n, nt, eps).ok()
         })?;
         Self::mv(d, &ts[0], joined, 2 * n, res, nt)?;
         b.rms_norm(res, n, Self::a(&h.attn_norm), cur, n, n, nt, eps).ok()?;
@@ -329,21 +357,19 @@ impl NemoDev {
         Some(())
     }
 
-    /// The MTP head's logits of that row, whose routed sum is in `sums`, read back.
+    /// The MTP head's logits of that row, whose routed sum is in `sums`, queued.
     #[allow(clippy::too_many_arguments)]
-    pub fn head_out(&self, d: &Dev, h: &HeadDev, lat_up: &Mat, out_w: &Mat, nt: usize, eps: f32) -> Option<Vec<f32>> {
+    pub fn head_out(&self, d: &Dev, h: &HeadDev, lat_up: &Mat, out_w: &Mat, nt: usize, eps: f32) -> Option<()> {
         let (n, p) = (self.n, &d.parts[0]);
         let (owned, ts) = d.tensors(p, &[&[*lat_up, *out_w][..]])?;
         let (b, last) = (&*p.be, Self::row(&h.res, nt - 1, n));
         b.gemv(&ts[0], Self::a(&self.sums), Self::a(&self.upd)).ok()?;
         b.add(last, Self::a(&self.upd), n).ok()?;
         b.add(last, Self::a(&self.shared), n).ok()?;
-        b.rms_norm(last, n, Self::a(&h.shared_norm), Self::a(&self.cur), n, n, 1, eps).ok()?;
-        b.gemv(&ts[1], Self::a(&self.cur), Self::a(&self.logits)).ok()?;
-        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
-        let y = b.get::<f32>(&self.logits, 0, out_w.rows).ok();
+        b.rms_norm(last, n, Self::a(&h.shared_norm), Self::a(&h.own), n, n, 1, eps).ok()?;
+        b.gemv(&ts[1], Self::a(&h.own), Self::a(&self.logits)).ok()?;
         drop(owned);
-        y
+        Some(())
     }
 
     /// The rest of a MoE layer for `nt` tokens whose routed sums are in `sums`: normalized, projected up, the shared expert's
@@ -529,13 +555,17 @@ impl NemoDev {
     }
 
     /// The head, queued: the streams weighted and normed, then the output projection of tokens `from..nt` (none when `from == nt`),
-    /// with `beside` beside it. `head_read` brings the results.
-    pub fn head_queue(&self, d: &Dev, out_w: &Mat, nt: usize, from: usize, eps: f32, beside: impl Fn() -> Option<()>) -> Option<()> {
+    /// with `beside` beside it. `head_read` brings the logits. Returns the place of the first token's normed row in `rows`, the others' follow.
+    pub fn head_queue(&self, d: &Dev, out_w: &Mat, nt: usize, from: usize, eps: f32, beside: impl Fn() -> Option<()>) -> Option<usize> {
         if !resident(d, &[out_w]) { return None; }
         let (p, n) = (&d.parts[0], self.n);
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
-        self.read(d, &[(Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), n)], nt, eps)?;
-        let x = Self::row(&self.cur, from, n);
+        let kept = self.rows.len() / 4 / n;
+        let at = self.next_row.load(Relaxed);
+        let at = if at + nt > kept { 0 } else { at };
+        self.next_row.store(at + nt, Relaxed);
+        self.read(d, &[(Self::a(&self.head_read), Self::a(&self.out_norm), Self::row(&self.rows, at, n), n)], nt, eps)?;
+        let x = Self::row(&self.rows, at + from, n);
         together(d, || {
             beside()?;
             match nt - from {
@@ -545,20 +575,19 @@ impl NemoDev {
             }
         })?;
         drop(owned);
-        Some(())
+        Some(at)
     }
 
-    /// The logits of that `head_queue` and, with `rows`, the normed row of every token.
-    pub fn head_read(&self, d: &Dev, out_w: &Mat, nt: usize, from: usize, rows: bool) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
-        let (p, n, want) = (&d.parts[0], self.n, nt - from);
+    /// Rows `from..from + rows` of the logits of that `head_queue`.
+    pub fn head_read(&self, d: &Dev, out_w: &Mat, from: usize, rows: usize) -> Option<Vec<f32>> {
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
-        // The rows come back behind the logits, in one wait.
-        let (nl, nh) = (want * out_w.rows, if rows { nt * n } else { 0 });
-        if nh > 0 { p.be.dtod(&self.cur, 0, &self.logits, 4 * nl, 4 * nh).ok()?; }
-        let mut y = if nl + nh > 0 { p.be.get::<f32>(&self.logits, 0, nl + nh).ok()? } else { vec![] };
-        let hs = y[nl..].chunks_exact(n).map(|c| c.to_vec()).collect();
-        y.truncate(nl);
-        Some((y, hs))
+        be(d).get::<f32>(&self.logits, from * out_w.rows, rows * out_w.rows).ok()
+    }
+
+    /// The normed row at place `s` of `rows`, read back.
+    pub fn row_down(&self, d: &Dev, s: usize) -> Option<Vec<f32>> {
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        be(d).get::<f32>(&self.rows, s * self.n, self.n).ok()
     }
 
     /// The logits of the last `head_queue` of one token within `range` of the best (`near`), read back in place of all of them, which

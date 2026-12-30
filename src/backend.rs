@@ -792,6 +792,9 @@ pub trait Backend: Send {
     /// The logits of the row `x` within `range` of the best, queued without a readback: the device address of their number and, up to
     /// `LOGITS_NEAR` of them, the pairs (value bits, index) in no order, there until the next op that takes quantized-x scratch. None without it.
     fn logits_near(&self, _x: u64, _n: usize, _range: f32) -> anyhow::Result<Option<u64>> { Ok(None) }
+    /// The greatest of the `n` logits at `x`, the first of equals, and its probability, queued: the address of its index and the probability (a
+    /// u32, an f32) in the backend's scratch. None where it has no such kernel.
+    fn nemo_guess(&self, _x: u64, _n: usize) -> anyhow::Result<Option<u64>> { Ok(None) }
     /// Top-`k` `(index, value)` pairs per row (descending; first index on ties) from `rows` contiguous rows of `n`
     /// f32s at `x`. Returns `Ok(None)` when unsupported or outside device kernel bounds so callers fall back to CPU.
     fn topk_rows(&self, _x: u64, _n: usize, _rows: usize, _k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
@@ -898,13 +901,16 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
     }
-    /// `nemo_conv_chunk`, `nemo_conv_state` and `nemo_gdp_ring` for one token in one launch, the same bits: projections `qkv`, conv state `conv`
-    /// and weights `w`, the rest as there. No scratch.
+    /// `nemo_conv_chunk`, `nemo_conv_state` and `nemo_gdp_ring` for `nt` tokens (1 to 4) in one launch (their bits: `nemo_gdp_token_exact`): projections `qkv`, conv state
+    /// `conv` and weights `w`, the rest as there. No scratch. The conv state and the state after each token but the last go to `snaps`, one
+    /// after another.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_gdp_token(&self, _qkv: u64, _conv: u64, _w: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
-                      _h: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+    fn nemo_gdp_token(&self, _qkv: u64, _conv: u64, _w: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _snaps: (u64, u64),
+                      _h: usize, _nt: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_token not implemented", self.name())
     }
+    /// Whether `nemo_gdp_token` has the bits of the kernels it stands for; everywhere it has the same for a token alone and among others.
+    fn nemo_gdp_token_exact(&self) -> bool { false }
     /// Whether `nemo_gdp_token` runs, for heads of this shape.
     fn nemo_gdp_token_ok(&self, _dk: usize, _dv: usize, _r: usize) -> bool { false }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
@@ -913,9 +919,10 @@ pub trait Backend: Send {
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
     /// The stream write and the reads after it in one launch, the same bits: `add` (0: none) into `u` as `add` does, though `u` itself stays,
-    /// `nemo_write` with it, then `nemo_read` for each of `reads` (weights, norm, output), one or two.
+    /// `nemo_write` with it, then `nemo_read` for each of `reads` (weights, norm, output, floats from one token's output to the next), one or two.
+    /// For `rows` tokens as `nemo_write_rows`.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_streams(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _add: u64, _reads: &[[u64; 3]], _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_streams not implemented", self.name()) }
+    fn nemo_streams(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _add: u64, _reads: &[(u64, u64, u64, usize)], _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_streams not implemented", self.name()) }
     /// Whether `nemo_streams` runs.
     fn nemo_streams_ok(&self) -> bool { false }
     /// `nemo_read` on `rows` tokens: token r reads the streams at `x + r * 3n` and writes `o + r * n`.
@@ -983,10 +990,12 @@ pub trait Backend: Send {
         self.relu_sqr(x, n * cols, lim)?;
         self.gemm(ty, rows, cols, tiles, n_tiles, x, cols, n, 0, y, rows, 0)
     }
+    /// The most tokens a decode step of NemoChonk takes on kernels that give each the bits it has alone (`k` picks of a latent of `nl`).
+    fn nemo_step_rows(&self, k: usize, _nl: usize) -> usize { if 2 * k <= 32 { 2 } else { 1 } }
     /// Whether NemoChonk's decode token with the experts chosen on the card runs here (`nemo_moe_route`,
     /// `nemo_experts_1_f8_dev`, `nemo_moe_combine`).
     fn nemo_dev_route_ok(&self) -> bool { false }
-    /// NemoChonk's router of a decode token, or of a token and its draft (`rows`, at most 2; every buffer holds them one after
+    /// NemoChonk's router of a decode token, or of a token and its drafts (`rows`; every buffer holds them one after
     /// another), and the lookup of its picks, in one launch: the top `k` of `n_expert` experts
     /// as `ink_route` picks them (`ids`, `wts`), each with its resident flag from `res` (`slots`, -1 for the CPU) and its
     /// weight for the card's sum (`wh`, 0 for the CPU's picks). The picks go into the layer's mailbox `mb` too; when one
@@ -1001,9 +1010,9 @@ pub trait Backend: Send {
     /// at `ids[j]`, its address from the layer's table `tab[2 * id + side]` (side 0 in the up table, 1 the down one),
     /// skipped when `slots[j] < 0` (CPU). `x`: the E4M3 rows of `quant_f8` (hi then lo, `2 * cols` bytes a row), pick j's own when
     /// `per_slot`, else row 0, with its scale at `s`. `act` writes the clamped squared ReLU (`lim`) as halves into `y` (`k` x
-    /// `rows`), else floats.
+    /// `rows`), else floats. The picks are those of `nt` tokens, `k / nt` each: the bits of a pick do not depend on `nt`.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_experts_1_f8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64,
+    fn nemo_experts_1_f8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _nt: usize, _x: u64, _s: u64, _y: u64,
                              _side: u32, _act: bool, _per_slot: bool, _lim: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_experts_1_f8_dev not implemented", self.name())
     }
@@ -1079,7 +1088,7 @@ pub trait Backend: Send {
     /// (`GgmlType::MXFP4Cols`), at most 4096 columns: the columns of a zero in x are not read: the
     /// same bits.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
+    fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _nt: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_down_cols not implemented", self.name())
     }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows

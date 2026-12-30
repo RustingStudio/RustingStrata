@@ -2,13 +2,15 @@
 #pragma use_vulkan_memory_model
 layout(local_size_x = 512) in;
 #include "common.glsl"
-// NemoChonk recurrent layer, one token, from the projections to the normed read: nemo_conv_chunk (both modes), nemo_gdp_gram,
-// nemo_gdp_ring and nemo_gdp_norm at nt = 1 in one launch, with their bits (the sums keep their order). No head needs another one's
+// NemoChonk recurrent layer, a decode token or a few (a token and its drafts, NT), from the projections to the normed read: nemo_conv_chunk (both modes), nemo_gdp_gram,
+// nemo_gdp_ring and nemo_gdp_norm in one launch, with their bits (the sums keep their order). No head needs another one's
 // values, so a workgroup is a head: it asks for everything it reads at once, and what those kernels handed on through memory, each
 // behind a barrier of the whole card, stays in shared memory here.
 // 128 floats a key (dk), 64 rows a head (dv), 3 updates. Invocation t: row t / 8 of the state, 16 floats of it (element t % 8 + 8 m);
 // channel t of the 512 of q and the 3 keys, and for t < 192 of the 3 x 64 of the values.
-layout(push_constant) uniform P { F32 qkv; F32 conv; F32 w; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 norm; F32 state; F32 o; uint h; float scale; float eps; float dmin; uint has_min; } p;
+// Token after token in the same registers; the states after each but the last go to `snapc` and `snaps`, one after another.
+layout(constant_id = 1) const uint NT = 1;
+layout(push_constant) uniform P { F32 qkv; F32 conv; F32 w; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 norm; F32 state; F32 o; F32 snapc; F32 snaps; uint h; float scale; float eps; float dmin; uint has_min; } p;
 const uint DK = 128, DV = 64, EPL = 16, CH = 704;
 shared float ks[4 * DK], vs[3 * DV], part[16], gram[6], rec[4], res[DV];
 float lsum(float v) { v += subgroupShuffleXor(v, 1); v += subgroupShuffleXor(v, 2); v += subgroupShuffleXor(v, 4); return v; }
@@ -18,17 +20,26 @@ void main() {
     uint t = gl_LocalInvocationID.x, lane = t & 31u, w = t >> 5, hd = gl_WorkGroupID.x, h = p.h, ch = h * CH;
     uint sub = t & 7u, j = t >> 3, t2 = t % (3u * DV);
     uint c = (t / DK) * h * DK + hd * DK + t % DK, c2 = 4u * h * DK + (t2 / DV) * h * DV + hd * DV + t2 % DV, row = hd * DV + j;
-    float i1[4], i2[4], w1[4], w2[4], st[EPL], be[3];
+    float i1[3 + NT], i2[3 + NT], w1[4], w2[4], st[EPL], bes[3 * NT], gts[NT], als[NT];
     [[unroll]] for (uint k = 0; k < 3; k++) { i1[k] = p.conv.v[k * ch + c]; i2[k] = p.conv.v[k * ch + c2]; }
-    i1[3] = p.qkv.v[c]; i2[3] = p.qkv.v[c2];
+    [[unroll]] for (uint n = 0; n < NT; n++) { i1[3 + n] = p.qkv.v[n * ch + c]; i2[3 + n] = p.qkv.v[n * ch + c2]; }
     [[unroll]] for (uint k = 0; k < 4; k++) { w1[k] = p.w.v[c * 4 + k]; w2[k] = p.w.v[c2 * 4 + k]; }
     [[unroll]] for (uint m = 0; m < EPL; m++) st[m] = p.state.v[row * DK + sub + 8u * m];
-    float gate = p.gt.v[row], nrm = p.norm.v[hd * DV + (t & 63u)], al = p.al.v[hd], dtb = p.dtb.v[hd], a = p.a.v[hd];
-    [[unroll]] for (uint k = 0; k < 3; k++) be[k] = p.be.v[k * h + hd];
+    float nrm = p.norm.v[hd * DV + (t & 63u)], dtb = p.dtb.v[hd], a = p.a.v[hd];
+    [[unroll]] for (uint n = 0; n < NT; n++) {
+        gts[n] = p.gt.v[n * h * DV + row]; als[n] = p.al.v[n * h + hd];
+        [[unroll]] for (uint k = 0; k < 3; k++) bes[3 * n + k] = p.be.v[(3 * n + k) * h + hd];
+    }
+    [[unroll]] for (uint k = 0; k < 3; k++) { p.conv.v[k * ch + c] = i1[k + NT]; if (t < 3u * DV) p.conv.v[k * ch + c2] = i2[k + NT]; }
+
+    [[unroll]] for (uint n = 0; n < NT; n++) {
+    float gate = gts[n], al = als[n], be[3], j1[4], j2[4];
+    [[unroll]] for (uint k = 0; k < 3; k++) be[k] = bes[3 * n + k];
+    [[unroll]] for (uint k = 0; k < 4; k++) { j1[k] = i1[n + k]; j2[k] = i2[n + k]; }
 
     // The conv and SiLU, the conv state one row on, the l2 norms of q and the keys (4 warps each).
-    float v1 = silu(taps(i1, w1)), v2 = silu(taps(i2, w2));
-    [[unroll]] for (uint k = 0; k < 3; k++) { p.conv.v[k * ch + c] = i1[k + 1]; if (t < 3u * DV) p.conv.v[k * ch + c2] = i2[k + 1]; }
+    float v1 = silu(taps(j1, w1)), v2 = silu(taps(j2, w2));
+    if (n + 1u < NT) [[unroll]] for (uint k = 0; k < 3; k++) { uint to = (3u * n + k) * ch; p.snapc.v[to + c] = j1[k + 1]; if (t < 3u * DV) p.snapc.v[to + c2] = j2[k + 1]; }
     float q = warp_sum(v1 * v1);
     if (lane == 0u) part[w] = q;
     if (t < 3u * DV) vs[t] = v2;
@@ -71,15 +82,19 @@ void main() {
     float r = (e * xq + d0 * gram[3] + d1 * gram[4] + d2 * gram[5]) * p.scale;
     [[unroll]] for (uint m = 0; m < EPL; m++) {
         uint i = sub + 8u * m;
-        p.state.v[row * DK + i] = e * st[m] + d0 * ks[i + DK] + d1 * ks[i + 2u * DK] + d2 * ks[i + 3u * DK];
+        st[m] = e * st[m] + d0 * ks[i + DK] + d1 * ks[i + 2u * DK] + d2 * ks[i + 3u * DK];
+        if (n + 1u < NT) p.snaps.v[(n * h * DV + row) * DK + i] = st[m]; else p.state.v[row * DK + i] = st[m];
     }
     r *= silu(gate);
     if (sub == 0u) res[j] = r;
     barrier();
 
     // The head's RMS norm over the 64 rows: both warps that write take both halves' sums.
-    if (t >= DV) return;
-    float ra = res[lane], rb = res[32u + lane];
-    float ms = (warp_sum(ra * ra) + warp_sum(rb * rb)) / float(DV);
-    p.o.v[hd * DV + t] = (w == 0u ? ra : rb) * fdiv(1.0, sqrt_(ms + p.eps)) * nrm;
+    // The next token's first writes to shared memory are to what nothing reads from here on.
+    if (t < DV) {
+        float ra = res[lane], rb = res[32u + lane];
+        float ms = (warp_sum(ra * ra) + warp_sum(rb * rb)) / float(DV);
+        p.o.v[(n * h + hd) * DV + t] = (w == 0u ? ra : rb) * fdiv(1.0, sqrt_(ms + p.eps)) * nrm;
+    }
+    }
 }

@@ -217,12 +217,14 @@ pub struct NemoModel<'a> {
     /// The MTP head and its state (`mtp.rs`), once `attach_mtp` has loaded it.
     mtp: Option<mtp::Head<'a>>,
     /// The head's input row of every token of the last forward, while a head is attached.
-    rows: Vec<Vec<f32>>,
+    rows: Vec<super::dev::Row>,
     /// The next forward returns the logits of every token, not the last one's.
     all_logits: bool,
-    /// `step_best`: a decode step on the card may leave its logits there and return those this far below the best in `best`.
+    /// `step_best`: a decode step on the card may leave its logits there and return those this far below the best in `bests`, a list a row.
     best_range: Option<f32>,
-    best: Option<Vec<(u32, f32)>>,
+    bests: Vec<Vec<(u32, f32)>>,
+    /// The row of the last step's logits that the caller is at (`last_row`): with drafts, the last one that held.
+    at_row: usize,
     /// Another step follows the running one unless the reply ends (`step_best`): the card may start it before its token is known, `ahead` then.
     more: bool,
     ahead: Option<Ahead>,
@@ -985,8 +987,8 @@ impl<'a> NemoModel<'a> {
             mtp: None,
             rows: vec![],
             all_logits: false,
-            best_range: None,
-            best: None,
+            best_range: None, at_row: 0,
+            bests: vec![],
             more: false,
             ahead: None,
             uses: Default::default(),
@@ -1038,7 +1040,7 @@ impl<'a> NemoModel<'a> {
                 (rec[il].conv, rec[il].state) = d.nemo_gdp_get(g, rec[il].conv.len(), rec[il].state.len()).expect("nemochonk: read back a recurrent state");
             }
         }
-        Checkpoint { toks: self.toks.clone(), rec, kv_dev: self.kv_dev, head: self.head_state() }
+        Checkpoint { toks: self.toks.clone(), rec, kv_dev: self.kv_dev, head: self.head_saved() }
     }
 
     /// Roll the model back to `c`, taken since its last `reset`: the cache rows past it are dropped (the card's count
@@ -1329,7 +1331,7 @@ impl<'a> NemoModel<'a> {
         for (il, l) in self.layers.iter().enumerate() {
             let Mixer::Gdp { q, k, v, o, gate, alpha, beta, conv, a, dt_b, norm } = &l.mixer else { out.push(None); continue };
             if [q, k, v, o, gate, alpha, beta].iter().any(|m| d.part_of(m) != Some(0) || m.gpu == Some(crate::deepseek::mat::dev::STAGED)) { return; }
-            match d.nemo_gdp_new(conv, a, dt_b, norm, self.rec[il].conv.len(), self.rec[il].state.len(), work, pair) {
+            match d.nemo_gdp_new(conv, a, dt_b, norm, self.rec[il].conv.len(), self.rec[il].state.len(), work, if pair { super::dev::ROWS - 1 } else { 0 }) {
                 Some(g) => out.push(Some(g)),
                 None => return,
             }
@@ -1368,14 +1370,14 @@ impl<'a> NemoModel<'a> {
             };
             layers.push(DevLayer { attn_norm: nd::upload(d, &l.attn_norm)?, attn_hc: nd::hc_buf(d, &l.hc_attn.read, &l.hc_attn.write, &l.hc_attn.mix)?, ffn, kv });
         }
-        let nt = if self.mtp.is_some() { nd::ROWS } else { 1 };
+        let (nt, kept) = if self.mtp.is_some() { (nd::ROWS, nd::KEPT) } else { (1, 1) };
         Some(nd::NemoDev { unwritten: Default::default(), joins: Default::default(),
             n, xs: nd::zeros(d, 3 * n * nt)?, cur: nd::zeros(d, n * nt)?, fin: nd::zeros(d, 2 * n * nt)?, upd: nd::zeros(d, n * nt)?,
             hid: nd::zeros(d, self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).map(|l| match &l.ffn { Some((_, _, Ffn::Dense { up, .. } | Ffn::Moe { up_sh: up, .. })) => up.rows, _ => 1 }).max().unwrap_or(1) * nt)?,
             sums: nd::zeros(d, cfg.latent * nt)?, shared: nd::zeros(d, n * nt)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, k: nd::zeros(d, cfg.head_dim * nt)?, v: nd::zeros(d, cfg.head_dim * nt)?, ik: nd::zeros(d, cfg.idx_dim * nt)?,
             iq: nd::zeros(d, cfg.idx_heads * cfg.idx_dim * nt)?, iw: nd::zeros(d, cfg.idx_heads * nt)?,
-            att: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, logits: nd::zeros(d, (cfg.n_vocab + n) * nt)?,
+            att: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, logits: nd::zeros(d, cfg.n_vocab * nt)?, rows: nd::zeros(d, n * kept)?, next_row: Default::default(),
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, ahead: nd::Ahead::new(d, nt * (cfg.n_expert + cfg.latent + n)), layers,
         })
     }
@@ -1495,11 +1497,11 @@ impl<'a> NemoModel<'a> {
             .expect("nemochonk: recurrent layer on the GPU")
     }
 
-    /// The device's recurrent states go back to after the first token of the last pair.
-    fn rec_restore(&mut self) {
+    /// The device's recurrent states go back to after token `i` of the last few.
+    fn rec_restore(&mut self, i: usize) {
         debug_assert!(self.on_device);
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
-        for g in self.gdev.iter().flatten() { d.nemo_gdp_restore(g).expect("nemochonk: restore a recurrent state"); }
+        for g in self.gdev.iter().flatten() { d.nemo_gdp_restore(g, i).expect("nemochonk: restore a recurrent state"); }
     }
 
     /// A chunk of tokens through recurrent layer `il` on the GPU, a round trip per `MIN_CHUNK` tokens (state and conv
@@ -1558,7 +1560,7 @@ impl<'a> NemoModel<'a> {
     }
 
     /// `step`, but where the card picks the logits within `range` of the best only those come back (`Logits::Best`), and the whole
-    /// row stays there for `last_row`. Without a `range`, or with an MTP head, this is `step`. `more`: another step follows unless the
+    /// row stays there for `last_row`. Without a `range` this is `step`. `more`: another step follows unless the
     /// reply ends; its start may be queued ahead of its token, and `ahead_end` gives it up when none comes.
     pub fn step_best(&mut self, tok: u32, range: Option<f32>, more: bool) -> Result<Logits> { self.step_best_while(tok, range, more, &mut || ()) }
 
@@ -1567,36 +1569,41 @@ impl<'a> NemoModel<'a> {
     pub fn step_best_while(&mut self, tok: u32, range: Option<f32>, more: bool, work: &mut dyn FnMut()) -> Result<Logits> {
         let mut ran = false;
         let mut once = || if !std::mem::replace(&mut ran, true) { work() };
-        self.best_range = range.filter(|_| self.mtp.is_none() && std::env::var_os("STRATA_NEMO_CHECK_DEV").is_none());
-        self.more = more && self.best_range.is_some();
+        self.best_range = range.filter(|_| std::env::var_os("STRATA_NEMO_CHECK_DEV").is_none());
+        self.more = more && self.best_range.is_some() && self.mtp.is_none();
         // No head has rows to take, and nothing is checked beside it (`forward`).
-        let l = if self.best_range.is_some() { self.forward_impl(&[tok], true, None, &mut once) } else { once(); self.step(tok) };
+        let l = if self.best_range.is_some() && self.mtp.is_none() { self.forward_impl(&[tok], true, None, &mut once) } else { once(); self.step(tok) };
         once();
         self.more = false;
-        let (best, range) = (self.best.take(), self.best_range.take());
-        Ok(match (l?, best) {
-            // More than the card returns, or none that is a number.
-            (_, Some(b)) if b.is_empty() => Logits::Row(self.last_row()),
-            (_, Some(b)) => { let floor = b[0].1 - range.unwrap(); Logits::Best(b, floor) }
-            (l, None) => Logits::Row(l),
-        })
+        let (best, range) = (std::mem::take(&mut self.bests).pop(), self.best_range.take());
+        self.at_row = 0;
+        Ok(match (l?, best) { (_, Some(b)) => self.near_or_row(0, b, range.unwrap()), (l, None) => Logits::Row(l) })
     }
 
-    /// The whole row of the last step, of which `step_best` returned the best.
-    pub fn last_row(&mut self) -> Vec<f32> {
+    /// The best logits `b` of row `t` of the last step, within `range`, or the whole row where they are more than the card returns or none is a number.
+    fn near_or_row(&self, t: usize, b: Vec<(u32, f32)>, range: f32) -> Logits {
+        if b.is_empty() { return Logits::Row(self.whole_row(t)); }
+        let floor = b[0].1 - range;
+        Logits::Best(b, floor)
+    }
+
+    fn whole_row(&self, t: usize) -> Vec<f32> {
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
-        self.ndev.as_ref().unwrap().head_read(&d, &self.out_w, 1, 0, false).expect("nemochonk: logits").0
+        self.ndev.as_ref().unwrap().head_read(&d, &self.out_w, t, 1).expect("nemochonk: logits")
     }
 
-    /// The logits of the tokens `from..nt` behind a `head_queue` and, with `rows`, every token's normed row. Those of one token stay
-    /// on the card where `step_best` asked for the best, which go to `best`.
-    fn head_result(&mut self, d: &crate::deepseek::mat::dev::Dev, nt: usize, from: usize, rows: bool) -> (Vec<f32>, Vec<Vec<f32>>) {
+    /// The whole row of which `step_best` returned the best, or `verify_all` after the last draft that held.
+    pub fn last_row(&mut self) -> Vec<f32> { self.whole_row(self.at_row) }
+
+    /// The logits of the tokens `from..nt` behind a `head_queue`. Those of one token stay on the card where `step_best` asked for the best, which go
+    /// to `bests`.
+    fn head_result(&mut self, d: &crate::deepseek::mat::dev::Dev, nt: usize, from: usize) -> Vec<f32> {
         let nd = self.ndev.as_ref().unwrap();
-        if let Some(r) = self.best_range.filter(|_| !rows && nt == 1 && from == 0) {
-            self.best = nd.head_near(d, &self.out_w, r);
-            if self.best.is_some() { return (vec![], vec![]); }
+        if let Some(r) = self.best_range.filter(|_| nt == 1 && from == 0) {
+            self.bests = nd.head_near(d, &self.out_w, r).into_iter().collect();
+            if !self.bests.is_empty() { return vec![]; }
         }
-        nd.head_read(d, &self.out_w, nt, from, rows).expect("nemochonk: head")
+        nd.head_read(d, &self.out_w, 0, nt - from).expect("nemochonk: head")
     }
 
     /// Logits of a normed hidden row through `output.weight`.
@@ -1948,7 +1955,7 @@ impl<'a> NemoModel<'a> {
                 self.out_w.matvec(cur, &mut logits[at..]);
             }
         }
-        self.rows = if all { hs } else { vec![] };
+        self.rows = if all { hs.into_iter().map(super::dev::Row::Host).collect() } else { vec![] };
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             let (hits_vram, hits_total) = prof_hits_delta();
@@ -2121,7 +2128,7 @@ impl<'a> NemoModel<'a> {
         }
         self.on_device = true;
         // An MTP head reads the normed trunk row of every token: on the card, or read back for `head_catch_up`.
-        self.rows = if self.mtp.is_some() && self.head_rows_chunk(&nd, &c, p0, nt).is_none() { nd.chunk_rows(&lock(), &c, nt, cfg.eps).expect("nemochonk: chunk rows readback") } else { vec![] };
+        self.rows = if self.mtp.is_some() && self.head_rows_chunk(&nd, &c, p0, nt).is_none() { nd.chunk_rows(&lock(), &c, nt, cfg.eps).expect("nemochonk: chunk rows readback").into_iter().map(super::dev::Row::Host).collect() } else { vec![] };
         let logits = if want { nd.head_at(&lock(), &self.out_w, c.row(n, nt - 1), cfg.eps).expect("nemochonk: head") } else {
             // The chunk's work must finish before the next one reuses the rows: a wait without a readback is a 1-float read.
             let d = lock();
@@ -2633,11 +2640,11 @@ impl<'a> NemoModel<'a> {
         let from = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
         // An MTP head reads the normed trunk row of every token.
         let all = self.mtp.is_some();
-        let (logits, hs) = if want || all {
-            nd.head_queue(&lock(), &self.out_w, nt, from, cfg.eps, || Some(())).expect("nemochonk: head");
-            self.head_result(&lock(), nt, from, all)
-        } else { (vec![], vec![]) };
-        self.rows = hs;
+        let logits = if want || all {
+            let at = nd.head_queue(&lock(), &self.out_w, nt, from, cfg.eps, || Some(())).expect("nemochonk: head");
+            self.rows = if all { (0..nt).map(|t| super::dev::Row::Card(at + t)).collect() } else { vec![] };
+            if want { self.head_result(&lock(), nt, from) } else { vec![] }
+        } else { vec![] };
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             let (hits_vram, hits_total) = prof_hits_delta();

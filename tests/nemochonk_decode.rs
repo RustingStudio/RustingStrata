@@ -463,7 +463,8 @@ fn a_few_tokens_run_the_experts_by_column_on_the_card() {
 /// Pairs of a token and its MTP draft with their experts chosen on the card, between single tokens, in one conversation
 /// before, across and past the indexer's top-k: accepted and rejected drafts, replies that end with one pending, a checkpoint
 /// restored. Fed as pairs, the logits and the drafts must be those of the same tokens one at a time on that route (`checkpoint`
-/// and `restore` for a rejected draft): K/V rows and the recurrent states after the first token are right. Then against the
+/// and `restore` for a rejected draft), bit for bit where no expert runs on the CPU (which experts do depends on the steps so far, and the
+/// CPU rounds differently): K/V rows and the recurrent states after the first token are right. Then against the
 /// host's choice (`hold_route`), whose kernels round differently: a router's near tie may flip a row here and there. With all
 /// experts in VRAM, and with half of them and slots changing hands. In child processes: the budget is fixed when the GPU path
 /// opens.
@@ -472,7 +473,7 @@ fn devroute_draft_pairs_match_single_tokens() {
     const NAME: &str = "devroute_draft_pairs_match_single_tokens";
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mode) = std::env::var("NEMO_TEST_PAIRS") else {
-        for mode in ["all", "tight", "columns"] {
+        for mode in ["all", "wide", "tight", "columns"] {
             if mode == "columns" && !columns_ok() { eprintln!("SKIP: {} reads no experts by column", bk()); continue; }
             child(NAME, "NEMO_TEST_PAIRS", mode, "pairs off the route");
         }
@@ -484,11 +485,10 @@ fn devroute_draft_pairs_match_single_tokens() {
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_pairs_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_pairs.gguf");
-    let columns = mode == "columns";
-    if columns { build_wide(&path, true) } else { build_mtp(&path) }
+    if matches!(&mode[..], "wide" | "columns") { build_wide(&path, true) } else { build_mtp(&path) }
     let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
     let (plain, exps) = sizes(&g);
-    let tight = mode != "all";
+    let tight = matches!(&mode[..], "tight" | "columns");
     // SAFETY: before the GPU path opens.
     if tight { unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) } }
     let mut m = NemoModel::new(&g).unwrap();
@@ -551,10 +551,74 @@ fn devroute_draft_pairs_match_single_tokens() {
         // Off the route the experts run on kernels that round otherwise, further apart without 8-bit float matrices.
         assert!(sorted[far.len() / 2] <= if tiles_round_alike() { 0.005 } else { 0.01 } && flipped.len() <= if route && !tight { 0 } else { far.len() / 50 }, "{mode}: the pairs differ from {what}");
         let same = drafts.iter().zip(&drafted).filter(|(a, b)| a == b).count();
-        // The head's two best tokens are now and then as close as its rounding. More often in the wide shapes: there the card adds up an
-        // expert's second step in other groups for the picks of two tokens than for those of one (`down_split`).
+        if route && !tight {
+            let other: Vec<_> = got.iter().zip(&want).enumerate().filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.to_bits() != b.to_bits())).map(|x| x.0).collect();
+            assert!(other.is_empty() && same == drafts.len(), "{mode}: rows {other:?} of {} and {} of {} drafts are not those of {what}", got.len(), drafts.len() - same, drafts.len());
+        }
+        // The head's two best tokens are now and then as close as its rounding, more often where many experts change between the card and
+        // the CPU, which round differently.
         assert!(same + if cpu > all / 10 { 8 } else { 3 } >= drafts.len(), "{mode}: {same} of {} drafts as with {what}", drafts.len());
     }
+    drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A token with one to three drafts in one step against the same tokens one at a time, bit for bit: every number of drafts that hold, replies that end with
+/// some pending, before, across and past the indexer's top-k. A chain of the head's guesses starts with its guess for one draft and leaves the head as it
+/// was. With all experts in VRAM. In child processes, as above.
+#[test]
+fn several_drafts_match_single_tokens() {
+    const NAME: &str = "several_drafts_match_single_tokens";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mode) = std::env::var("NEMO_TEST_DRAFTS") else {
+        for mode in ["small", "wide"] { child(NAME, "NEMO_TEST_DRAFTS", mode, "rows equal"); }
+        return;
+    };
+    if !route_ok() { return; }
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0")] { std::env::set_var(k, v); } }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_drafts_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_drafts.gguf");
+    if mode == "wide" { build_wide(&path, true) } else { build_mtp(&path) }
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    m.attach_mtp(&g).unwrap();
+    m.reset();
+    m.prefill(&toks(300, 5)).unwrap();
+    m.step(3).unwrap();
+    if m.most_drafts() < 3 { return eprintln!("SKIP: this device takes {} drafts a step", m.most_drafts()); }
+    let mut run = |together: bool| {
+        let (mut out, mut drafts) = (vec![], vec![]);
+        for (len, seed) in [(300, 5), (2030, 3), (2300, 4)] {
+            m.reset();
+            out.push(m.prefill(&toks(len, seed)).unwrap());
+            for (i, &t) in toks(30, seed + 1).iter().enumerate() {
+                let (k, hold) = (1 + i % 3, i / 3 % (2 + i % 3));
+                let ds: Vec<u32> = (0..k as u32).map(|j| (t + 7 + 5 * j) % VOCAB as u32).collect();
+                // Steps without a draft leave the head rows to catch up on.
+                if i % 7 == 6 { for &t in &ds { out.push(m.step(t).unwrap()); } }
+                drafts.push(if together { let c = m.draft_chain(t, k); assert_eq!(c.len(), k); c[0] } else { m.draft(t).unwrap() });
+                if together {
+                    let rows = m.verify_all(t, &ds, None).unwrap();
+                    out.extend(rows.into_iter().take(1 + hold).map(|l| match l { Logits::Row(l) => l, Logits::Best(..) => panic!("a whole row was asked for") }));
+                    for _ in 0..hold { m.accept(); }
+                    if hold < k { let then = i % 2 == 0; let l = m.rollback(then.then_some(1)).unwrap(); if then { out.push(l); } }
+                } else {
+                    for &t in [&[t][..], &ds[..hold]].concat().iter() { out.push(m.step(t).unwrap()); }
+                    if hold < k && i % 2 == 0 { out.push(m.step(1).unwrap()); }
+                }
+            }
+        }
+        (out, drafts)
+    };
+    let (got, chained) = run(true);
+    let (want, single) = run(false);
+    assert_eq!((got.len(), chained.len()), (want.len(), single.len()));
+    let other: Vec<_> = got.iter().zip(&want).enumerate().filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.to_bits() != b.to_bits())).map(|x| x.0).collect();
+    assert!(other.is_empty(), "{mode}: rows {other:?} of {} are not those of single tokens", got.len());
+    assert_eq!(chained, single, "{mode}: the first guess of a chain");
+    eprintln!("{mode}: {} rows equal", got.len());
     drop(m);
     let _ = std::fs::remove_dir_all(&dir);
 }
