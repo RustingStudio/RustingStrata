@@ -75,6 +75,9 @@ pub struct Gpu {
     /// The copy queue of `htod_side`, and the events its marks are recorded in (reused round robin: a wait already
     /// queued keeps the record it saw).
     side: ffi::Stream,
+    /// The queue of `dtoh`. The plain `hipMemcpy` would use the process's default stream, which the runtime refuses
+    /// (`hipErrorStreamCaptureImplicit`) while any thread captures a graph, and the capture fails too.
+    reads: ffi::Stream,
     marks: Vec<Event>,
     next_mark: std::sync::atomic::AtomicUsize,
     /// Host ranges `pin_host` registered (start, end, the device address of start or 0): `htod` copies from them
@@ -575,6 +578,8 @@ impl Gpu {
         hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
         let mut side: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut side, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(side)")?;
+        let mut reads: ffi::Stream = std::ptr::null_mut();
+        hip.check(unsafe { (hip.stream_create)(&mut reads, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(reads)")?;
         let mut copyq: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut copyq, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(copy)")?;
         let copy_ev = Event::new(&hip)?;
@@ -633,7 +638,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, dp4a, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, reads, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, dp4a, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -1100,6 +1105,7 @@ impl Drop for Gpu {
         unsafe {
             (self.hip.module_unload)(self.module);
             (self.hip.stream_destroy)(self.copyq);
+            (self.hip.stream_destroy)(self.reads);
             (self.hip.stream_destroy)(self.side);
             (self.hip.stream_destroy)(self.stream);
         }
@@ -1469,9 +1475,10 @@ impl Backend for Gpu {
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
         anyhow::ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
         self.wait_compute()?;
-        let r = unsafe { (self.hip.memcpy)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
-                                           ffi::MEMCPY_D2H) };
-        self.hip.check(r, "hipMemcpyAsync(dtoh)")
+        let r = unsafe { (self.hip.memcpy_async)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
+                                                 ffi::MEMCPY_D2H, self.reads) };
+        self.hip.check(r, "hipMemcpyAsync(dtoh)")?;
+        self.hip.check(unsafe { (self.hip.stream_sync)(self.reads) }, "hipStreamSynchronize(dtoh)")
     }
 
     fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
@@ -2571,6 +2578,40 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read-back of one `Gpu` while another one captures a graph on its own thread: both must succeed.
+    #[test]
+    fn dtoh_beside_a_capture() {
+        let (Ok(a), Ok(b)) = (Gpu::new(0), Gpu::new(0)) else { eprintln!("skipping: no HIP device"); return };
+        let v: Vec<f32> = (0..4096).map(|i| i as f32).collect();
+        let a: &dyn Backend = &a;
+        let (sum, x) = (a.alloc(16384).unwrap(), a.alloc(16384).unwrap());
+        a.put(&v, &x, 0).unwrap();
+        let ((ready, is_ready), (go, wait), (done, read)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        std::thread::scope(|s| {
+            let v = &v;
+            s.spawn(move || {
+                let b: &dyn Backend = &{ b };
+                let z = b.alloc(16384).unwrap();
+                b.put(v, &z, 0).unwrap();
+                b.sync().unwrap();
+                ready.send(()).unwrap();
+                if wait.recv().is_ok() { done.send(b.get::<f32>(&z, 0, 4096).map_err(|e| format!("{e:#}"))).unwrap(); }
+            });
+            is_ready.recv().unwrap();
+            let mut got = None;
+            let captured = a.graph(1, &mut || {
+                a.add(sum.addr(), x.addr(), 4096)?;
+                if a.capturing() && got.is_none() { go.send(()).unwrap(); got = Some(read.recv().unwrap()); }
+                Ok(())
+            });
+            drop(go);
+            let Some(got) = got else { eprintln!("skipping: no graph capture"); return };
+            assert_eq!(got.as_ref(), Ok(v), "the read-back");
+            captured.unwrap();
+            assert_eq!(&a.get::<f32>(&sum, 0, 4096).unwrap(), v, "the captured forward");
+        });
+    }
 
     #[test]
     fn copy_queue_enabled_for_early_staging_or_streaming() {
