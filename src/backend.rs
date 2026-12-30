@@ -509,7 +509,8 @@ pub trait Backend: Send {
         for &(s, d) in copies { self.htod_side(s, &Buf::new(d, s.len(), ()), 0)?; }
         Ok(())
     }
-    /// Whether `data` lies in `alloc_host_mapped` memory, which the card copies from in place (`htod`, `htod_side_many`).
+    /// Whether `data` lies in `alloc_host_mapped` memory, on HIP also in registered pages (`pin_host`), which the card copies from in place
+    /// (`htod`, `htod_side_many`).
     fn copies_in_place(&self, _data: &[u8]) -> bool { false }
     /// `htod_side_many` after the main queue's mark `after`; returns the mark of the copies' end for `main_waits`.
     fn stage_many(&self, copies: &[(&[u8], u64)], after: usize) -> anyhow::Result<usize> {

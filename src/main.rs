@@ -100,7 +100,7 @@ struct Engine {
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
     /// Qwen4 and the other MoE models of the main engine on a discrete Vulkan card: the experts, as many as fit, then
     /// move to RAM the GPU copies from directly.
-    /// NemoChonk on Vulkan and main-engine MoE models on HIP keep as many experts as fit in RAM.
+    /// NemoChonk on Vulkan and HIP and main-engine MoE models on HIP keep as many experts as fit in RAM.
     #[arg(long)]
     arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
@@ -1112,7 +1112,8 @@ impl Engine {
         // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
         let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
         if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk)); }
-        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, g.moe.arena);
+        let hip = self.backend.as_deref() == Some("hip");
+        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, rusting_strata::nemochonk::forward::lends(hip, g.moe.arena));
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
             if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {

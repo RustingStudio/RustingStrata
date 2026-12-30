@@ -40,8 +40,9 @@ pub enum StorageStrategy {
 
 impl StorageStrategy {
     /// Choose the storage strategy from backend capability and requested addressing mode.
+    /// HIP binds portions for the models on `deepseek::mat::dev` only.
     pub fn select(gpu: &dyn Backend, prefer_indirect: bool, mapped: bool) -> Self {
-        Self::select_for_capability(gpu.bind_granule() > 0, prefer_indirect, mapped)
+        Self::select_for_capability(gpu.bind_granule() > 0 && gpu.name() != "hip", prefer_indirect, mapped)
     }
 
     /// Choose the storage strategy from an explicit runtime `portions()` probe result.

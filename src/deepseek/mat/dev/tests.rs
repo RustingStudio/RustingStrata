@@ -1423,7 +1423,11 @@ fn rows_the_card_has_no_room_for_leave_everything_as_it_was() {
 }
 #[test]
 fn slots_keep_their_bytes_when_the_cards_portions_behind_them_go_and_come_back() {
-    let Ok(be) = crate::backend::open(Some("vulkan"), 0) else { eprintln!("skipping: no Vulkan device"); return };
+    for name in ["vulkan", "hip"] { slots_keep_their_bytes_on(name); }
+}
+
+fn slots_keep_their_bytes_on(name: &str) {
+    let Ok(be) = crate::backend::open(Some(name), 0) else { eprintln!("skipping: no {name} device"); return };
     // Slots of 1.6 MiB, 100 of them: two portions and a short one, a slot across each border.
     let (unit, n) = (1671usize << 10, 100usize);
     let Some(range) = be.portions(n * unit, PORTION, false).unwrap() else { eprintln!("skipping: no memory in portions"); return };
@@ -1448,6 +1452,50 @@ fn slots_keep_their_bytes_when_the_cards_portions_behind_them_go_and_come_back()
     assert_eq!(range.bound(), n * unit);
     for i in 40..n { slots.push(fill(i + 100)); }
     for (i, b) in slots.iter().enumerate() { check(b, if i < 40 { i } else { i + 100 }); }
+}
+/// A prompt's loan on the card itself, 320 MiB of experts in five portions: half of them leave, the rest move to the start,
+/// what is behind goes to the driver and into another buffer, and all come back with their bytes.
+#[test]
+fn a_loan_on_hip_comes_back_whole() {
+    let Ok(be) = crate::backend::open(Some("hip"), 0) else { eprintln!("skipping: no hip device"); return };
+    let (unit, n) = (8usize << 20, 40usize);
+    let (free0, used0) = (be.mem_info().unwrap().0, be.mem_used().unwrap());
+    if free0 < 4 << 30 || be.portions(unit, unit, false).unwrap().is_none() { eprintln!("skipping: no room, or no memory in portions"); return; }
+    let data: Vec<Vec<u8>> = (0..n).map(|e| (0..unit).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 ^ e as u8).collect()).collect();
+    tier_set(None);
+    tier_plan(0, true);
+    // The cached experts, and those whose slot holds other bytes.
+    let slots = |d: &Dev| (d.exs.len(), d.exs.iter().filter(|e| {
+        let (t, m) = (d.tensor(e.0), data.iter().find(|m| m.as_ptr() as usize == e.1).unwrap());
+        let mut got = vec![0u8; unit];
+        d.parts[0].be.dtoh(t.buf(), 0, &mut got).unwrap();
+        got != *m
+    }).count());
+    let bound = || tier().unwrap().lock().unwrap().range.bound();
+    let mut d = Dev { free0, used0, cache_limit: n * unit, ..Default::default() };
+    d.parts.push(test_part(be, n * unit));
+    assert!(d.tier_open(unit));
+    assert_eq!(bound(), n * unit);
+    for (i, m) in data.iter().enumerate() {
+        assert!(d.upload_expert(0, m, GgmlType::F32, 1, unit / 4, 1.0).is_some());
+        d.ex.insert(m.as_ptr() as usize, i);
+        d.exs.push((i as u32, m.as_ptr() as usize, i as u64, 1.0));
+    }
+    for round in 0..3 {
+        let lent: Vec<&[u8]> = data.iter().skip(round % 2).step_by(2).map(|m| &m[..]).collect();
+        assert_eq!(d.lend(&lent).len(), n / 2);
+        d.lent_free();
+        assert!(d.compact() > 0);
+        assert_eq!(d.tier_give_back(usize::MAX), 2 * PORTION);
+        assert_eq!(slots(&d), (n / 2, 0), "the kept experts after the move");
+        let other = d.parts[0].be.alloc(2 * PORTION).unwrap();
+        drop(other);
+        // SAFETY: `data` outlives the cache.
+        assert_eq!(unsafe { d.restore(&[]) }, n / 2 * unit);
+        assert_eq!((bound(), slots(&d)), (n * unit, (n, 0)), "round {round}");
+    }
+    drop(d);
+    tier_set(None);
 }
 #[test]
 fn rows_count_as_written_only_once_their_attention_has_its_scratch() {

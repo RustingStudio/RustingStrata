@@ -445,7 +445,12 @@ impl Gguf {
         drop(st);
         dst.par_chunks_mut(PIECE).enumerate().try_for_each(|(i, d)| read_exact_at(&f, d, off + (i * PIECE) as u64))?;
         #[cfg(target_os = "linux")]
-        drop_cache(&f, off, dst.len());
+        {
+            // `STRATA_MLOCK_EXPERTS` locked them, and the page cache keeps a page as long as a mapping holds it.
+            let (a, e) = ((src.as_ptr() as usize).next_multiple_of(4096), (src.as_ptr() as usize + src.len()) & !4095);
+            if e > a { crate::weights::munlock(a, e - a); crate::weights::drop_mapped(a, e - a); }
+            drop_cache(&f, off, dst.len());
+        }
         Ok(())
     }
 

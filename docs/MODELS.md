@@ -594,11 +594,11 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
   larger fixed chunk 8192.
 
-On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent layers and, past 2,048 keys, the scores
-(`idx_score`), the key choice (`idx_select`, with the CPU path's order and tie-break) and the attention over the chosen rows
-(`attn_sel_hip`). HIP has no host-mapped expert memory, no `nemo_kv_rows` and no 8-bit float expert GEMM yet. So the host
-chooses the experts and rounds the K/V rows, no prompt borrows the expert cache (`--arena` moves no experts there), and MXFP4
-experts run on the int8 GEMM. At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
+On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent layers, the scores (`idx_score`), the key
+choice (`idx_select`, with the CPU path's order and tie-break), the attention over the chosen rows (`attn_sel_wmma`; within
+the first 2,048 keys a list of all of them) and the router. MXFP4 experts run on 8-bit float matrix cores on gfx1200 and gfx1201, elsewhere on the int8 GEMM. A prompt borrows the
+expert cache with `--arena`, and also with `STRATA_MLOCK_EXPERTS=1` and a model that fits in RAM: the copies then read the
+registered pages of the file, and no expert moves. At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
 `STRATA_MLOCK_EXPERTS=1`), measured on 2026-12-20, before this path and Vulkan's fast mode were merged. The weight budget
 keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
 allocation, and the experts then ran on the CPU (about 70 tok/s).
@@ -635,7 +635,7 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
 | `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8; goes before `STRATA_NEMO_FP8` |
 | `STRATA_NEMO_FP8` | unset | Round BF16 matrices off the FP8 grid to MXFP8 at load: `1` those the original checkpoint has FP8 scales for, `2` also the recurrent projections and the output head |
-| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all. Unset, in Vulkan fast mode with `--arena`, the CPU takes those with at most 24 tokens, but no more than it gets through while the card copies the others, and none with `--fixed-experts` |
+| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all. Unset, in fast mode with `--arena` (on HIP also with `STRATA_MLOCK_EXPERTS=1`), the CPU takes those with at most 24 tokens, but no more than it gets through while the card copies the others, and none with `--fixed-experts` |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
 

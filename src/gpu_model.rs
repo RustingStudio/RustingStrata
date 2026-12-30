@@ -9585,7 +9585,7 @@ mod tests {
 /// (`Weights::home_experts`, whose bytes it returns). Does nothing on other backends, and for layers that are there already.
 fn home_experts(m: &Model, gpu: &dyn Backend, layers: impl Iterator<Item = usize>) -> (usize, usize) {
     let layers: Vec<usize> = layers.collect();
-    if !m.w.g.moe.arena || !matches!(gpu.alloc_host_mapped(1 << 20), Ok(Some(_))) { return (0, 0); }
+    if !m.w.g.moe.arena || gpu.copies_from_file() || !matches!(gpu.alloc_host_mapped(1 << 20), Ok(Some(_))) { return (0, 0); }
     if crate::expert_cache::experts_in_place(m, gpu, layers.iter().copied()) { return (0, 0); }
     m.w.home_experts(gpu, layers.into_iter(), usize::MAX)
 }

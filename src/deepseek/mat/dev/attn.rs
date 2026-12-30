@@ -197,9 +197,7 @@ impl Dev {
     #[allow(clippy::too_many_arguments)]
     fn idx_attn(&mut self, ikey: usize, kvkey: usize, p0: usize, keys: Keys, q: Rows, out_at: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
         let be = &self.parts.first()?.be;
-        // HIP has no `nemo_kv_rows` yet, so its keys come from the host (`Keys::Host`).
-        let ok_be = matches!(be.name(), "vulkan" | "cuda") || (be.name() == "hip" && matches!(keys, Keys::Host { .. }));
-        if !ok_be || (ih, id, top) != (4, 128, 2048) { return None; }
+        if !matches!(be.name(), "vulkan" | "hip" | "cuda") || (ih, id, top) != (4, 128, 2048) { return None; }
         let nt = match (&keys, &q) { (Keys::Host { w, .. }, _) => w.len() / ih, (Keys::Card(_), Rows::Dev { nt, .. }) => *nt, _ => return None };
         let nk = p0 + nt;
         let q_ok = match q { Rows::Host(q) => q.len() == nt * nh * hd, Rows::Dev { nt: n, .. } => n == nt };

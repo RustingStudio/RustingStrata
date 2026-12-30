@@ -10,7 +10,8 @@ use nemo_tiny::{VOCAB, build};
 
 #[test]
 fn arena_keeps_every_bit() {
-    let Ok(be) = rusting_strata::backend::open(Some("vulkan"), 0) else { return eprintln!("SKIP: no Vulkan device") };
+    let bk = if std::env::var("NEMO_TEST_BACKEND").as_deref() == Ok("hip") { "hip" } else { "vulkan" };
+    let Ok(be) = rusting_strata::backend::open(Some(bk), 0) else { return eprintln!("SKIP: no {bk} device") };
     if !matches!(be.alloc_host_mapped(1 << 20), Ok(Some(_))) { return eprintln!("SKIP: no host memory the device copies from in place") }
     drop(be);
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_arena_{}", std::process::id()));
@@ -26,7 +27,7 @@ fn arena_keeps_every_bit() {
     // SAFETY: the only test of this binary; set before the GPU path opens.
     unsafe {
         std::env::set_var("STRATA_DS_GPU", "1");
-        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_DS_BACKEND", bk);
         // A quarter of the experts fit in VRAM.
         std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 4) as f64 / 1e9));
         std::env::set_var("STRATA_NEMO_CPUMIN", "24");
