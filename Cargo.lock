@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "rusting_strata"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "anyhow",
  "ash",

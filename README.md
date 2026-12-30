@@ -29,7 +29,7 @@ and [Muse Glimmer 1.5](docs/MODELS.md#muse-glimmer-15-30b).
 
 See the [model table](docs/MODELS.md#architectures) for GPU support, decoding options and limits per model.
 
-Version 1.9.2.
+Version 1.9.3.
 
 ## Numbers
 
