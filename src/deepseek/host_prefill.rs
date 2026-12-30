@@ -94,7 +94,7 @@ pub(super) struct Workspace {
     input: Slab,
 }
 
-fn read_into(be: &dyn Backend, b: &Buf, at: usize, n: usize, out: &mut [f32]) -> Option<()> {
+pub(super) fn read_into(be: &dyn Backend, b: &Buf, at: usize, n: usize, out: &mut [f32]) -> Option<()> {
     if n != out.len() { return None; }
     // All f32 bit patterns are valid. dtoh completes before returning.
     let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), size_of_val(out)) };
