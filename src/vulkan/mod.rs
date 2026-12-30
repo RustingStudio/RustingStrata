@@ -427,9 +427,13 @@ struct State {
     graphs: HashMap<u64, vk::CommandBuffer>,
     /// The graph being recorded; ops go there instead of `cur`.
     rec: Option<vk::CommandBuffer>,
-    /// Inside `batch`: dispatches get no barrier after them (except quant_xq, read by the GEMV after it). quant_xq
-    /// output has one scratch buffer, so at most one GEMV in a batch may quantize its own input.
+    /// Inside `batch`: dispatches get no barrier after them (except `quant_xq`, read by the GEMV after it).
     batch: bool,
+    /// Shared `Vk.1` scratch has been written inside the active `batch`; a later `quant_xq` into `Vk.1` in the same
+    /// batch must emit a compute barrier first so earlier in-flight GEMVs finish reading it.
+    batch_xq_used: bool,
+    #[cfg(test)]
+    batch_xq_prebarriers: usize,
     /// Inside `beside` (with a transfer queue): staged copies go to `tcur` on the transfer queue, after the compute
     /// submit `bwait` (the work before `beside`).
     beside: bool,
@@ -995,7 +999,7 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
+        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
@@ -1258,6 +1262,25 @@ impl Inner {
         let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(dst_access);
         unsafe { self.dev.cmd_pipeline_barrier(cb, all, dst, vk::DependencyFlags::empty(), &[m], &[], &[]) }
+    }
+
+    /// Compute-only barrier (`COMPUTE_SHADER` -> `COMPUTE_SHADER`) to finish earlier GEMV reads of shared `Vk.1`
+    /// scratch before a subsequent batched `quant_xq` overwrites it.
+    fn barrier_compute(&self, cb: vk::CommandBuffer) {
+        let m = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        unsafe {
+            self.dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[m],
+                &[],
+                &[],
+            );
+        }
     }
 
     /// Orders shader writes before a subsequent indirect compute dispatch (`DRAW_INDIRECT` + `COMPUTE_SHADER`).
@@ -1611,6 +1634,13 @@ impl Vk {
         let p = self.0.pipeline(&mut st, name, spec)?;
         let cb = self.0.cb(&mut st)?;
         let d = &self.0.dev;
+        let writes_scratch = quant_xq_writes_scratch(name, &pc, self.1.addr());
+        if st.batch && writes_scratch && st.batch_xq_used {
+            // Earlier batched GEMV(s) may still be reading the shared Vk.1 scratch buffer.
+            self.0.barrier_compute(cb);
+            #[cfg(test)]
+            { st.batch_xq_prebarriers += 1; }
+        }
         unsafe {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
             d.cmd_push_constants(cb, self.0.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
@@ -1620,6 +1650,7 @@ impl Vk {
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
         }
         if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
+        if st.batch && writes_scratch { st.batch_xq_used = true; }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
             let label = match (name, spec.get(1).copied()) {
                 ("gemv_q", Some(11)) => "gemv_q:Q3_K",
@@ -2309,10 +2340,28 @@ impl Backend for Vk {
 
     /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        self.0.st().batch = true;
+        struct BatchGuard<'a> { inner: &'a Inner, prev: bool, active: bool }
+        impl Drop for BatchGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut st = self.inner.st();
+                    st.batch = self.prev;
+                    if !self.prev { st.batch_xq_used = false; }
+                }
+            }
+        }
+        let prev = {
+            let mut st = self.0.st();
+            let prev = std::mem::replace(&mut st.batch, true);
+            if !prev { st.batch_xq_used = false; }
+            prev
+        };
+        let mut guard = BatchGuard { inner: &self.0, prev, active: true };
         let r = f();
         let mut st = self.0.st();
-        st.batch = false;
+        st.batch = prev;
+        st.batch_xq_used = false;
+        guard.active = false;
         let cb = self.0.cb(&mut st)?;
         self.0.barrier(cb, false);
         r
@@ -6161,6 +6210,13 @@ fn vulkan_copy_beside_and_independent_round_trip() {
     for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
 }
 
+/// Whether a `quant_xq` dispatch targets the backend-private shared `Vk.1` scratch buffer (`pc[8..16]`).
+fn quant_xq_writes_scratch(name: &str, pc: &[u8], scratch_addr: u64) -> bool {
+    name == "quant_xq"
+        && pc.len() >= 16
+        && u64::from_le_bytes(pc[8..16].try_into().unwrap()) == scratch_addr
+}
+
 #[cfg(test)]
 mod label_tests {
     use super::*;
@@ -6170,5 +6226,260 @@ mod label_tests {
         assert_eq!(flush_span(&[5, 9], 0), 0);
         assert_eq!(flush_span(&[3, 4, 7, 12], 2), 9);
         assert_eq!(flush_span(&[3, 4], 2), 0);
+    }
+
+    #[test]
+    fn quant_xq_scratch_target_matches_only_shared_scratch() {
+        const SCRATCH: u64 = 0x1234_5678_9abc_def0;
+        const OTHER: u64 = 0x2234_5678_9abc_def0;
+        let mut pc_scratch = Vec::with_capacity(32);
+        pc_scratch.extend_from_slice(&0xdead_beefu64.to_le_bytes());
+        pc_scratch.extend_from_slice(&SCRATCH.to_le_bytes());
+        pc_scratch.extend_from_slice(&0u64.to_le_bytes());
+
+        let mut pc_other = Vec::with_capacity(32);
+        pc_other.extend_from_slice(&0xdead_beefu64.to_le_bytes());
+        pc_other.extend_from_slice(&OTHER.to_le_bytes());
+        pc_other.extend_from_slice(&0u64.to_le_bytes());
+
+        assert!(quant_xq_writes_scratch("quant_xq", &pc_scratch, SCRATCH));
+        assert!(!quant_xq_writes_scratch("quant_xq", &pc_other, SCRATCH));
+        assert!(!quant_xq_writes_scratch("quant_xq", &pc_scratch[..12], SCRATCH));
+        assert!(!quant_xq_writes_scratch("swiglu_q", &pc_scratch, SCRATCH));
+        assert!(!quant_xq_writes_scratch("gemv_q", &pc_scratch, SCRATCH));
+        assert!(!quant_xq_writes_scratch("gemv_f", &pc_scratch, SCRATCH));
+    }
+}
+
+#[test]
+fn vulkan_batch_quant_xq_scratch_ordering() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    const ROWS: usize = 256;
+    const COLS: usize = 1024;
+    const N_ROWS_IDX: usize = 64;
+    const TOP_K: usize = 4;
+
+    let make_q4_0 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 32;
+        let row_bytes = blocks * GgmlType::Q4_0.block_bytes();
+        let mut out = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let blk = &mut out[r * row_bytes + b * 18..][..18];
+                let scale = (1 + (r + b + seed) % 5) as f32 / 64.0;
+                blk[0..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+                for j in 0..16 {
+                    blk[2 + j] = (((j + b + r + seed) & 15) | (((j * 3 + r + seed) & 15) << 4)) as u8;
+                }
+            }
+        }
+        out
+    };
+    let make_q8_0 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 32;
+        let row_bytes = blocks * GgmlType::Q8_0.block_bytes();
+        let mut out = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let blk = &mut out[r * row_bytes + b * 34..][..34];
+                let scale = (1 + (r * 3 + b + seed) % 7) as f32 / 128.0;
+                blk[0..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+                for j in 0..32 {
+                    let q = (((r * 7 + b * 13 + j * 5 + seed) % 251) as i32 - 125) as i8;
+                    blk[2 + j] = q as u8;
+                }
+            }
+        }
+        out
+    };
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+    let prebarriers = || vk.0.st().batch_xq_prebarriers;
+    let gpu = &vk as &dyn Backend;
+
+    let upload_q = |ty: GgmlType, rows: usize, cols: usize, raw: &[u8]| -> GpuTensor {
+        let b = gpu.zeros::<u8>(raw.len()).unwrap();
+        gpu.put(raw, &b, 0).unwrap();
+        GpuTensor::new(ty, rows, cols, b)
+    };
+    let w1 = upload_q(GgmlType::Q4_0, ROWS, COLS, &make_q4_0(ROWS, COLS, 1));
+    let w2 = upload_q(GgmlType::Q4_0, ROWS, COLS, &make_q4_0(ROWS, COLS, 2));
+    let w3 = upload_q(GgmlType::Q8_0, ROWS, COLS, &make_q8_0(ROWS, COLS, 3));
+    let wf_data: Vec<f32> = (0..ROWS * COLS).map(|i| ((i * 17 + 5) % 31) as f32 / 32.0 - 0.5).collect();
+    let wf_buf = gpu.zeros::<f32>(wf_data.len()).unwrap();
+    gpu.put(&wf_data, &wf_buf, 0).unwrap();
+    let w_f32 = GpuTensor::new(GgmlType::F32, ROWS, COLS, wf_buf);
+
+    // Distinct activations so any unordered overwrite of shared Vk.1 scratch produces visibly wrong values.
+    let make_x = |len: usize, scale: f32, bias: f32, step: usize| -> Vec<f32> {
+        (0..len).map(|i| (((i * step + 7) % 37) as f32 / 18.5 - 1.0) * scale + bias).collect()
+    };
+    let x1_buf = gpu.zeros::<f32>(2 * COLS).unwrap();
+    let x2_buf = gpu.zeros::<f32>(COLS).unwrap();
+    let x3_buf = gpu.zeros::<f32>(COLS).unwrap();
+    let x4_buf = gpu.zeros::<f32>(COLS).unwrap();
+    gpu.put(&make_x(2 * COLS, 1.5, 0.25, 11), &x1_buf, 0).unwrap();
+    gpu.put(&make_x(COLS, -2.0, -0.75, 13), &x2_buf, 0).unwrap();
+    gpu.put(&make_x(COLS, 3.0, 1.25, 19), &x3_buf, 0).unwrap();
+    gpu.put(&make_x(COLS, 0.75, -0.125, 23), &x4_buf, 0).unwrap();
+    let xq_ext = gpu.zeros::<u8>(COLS * 9 / 8).unwrap();
+
+    let (y1_ref, y2_ref, y3_ref, yf_ref) = (
+        gpu.zeros::<f32>(2 * ROWS).unwrap(),
+        gpu.zeros::<f32>(2 * ROWS).unwrap(),
+        gpu.zeros::<f32>(ROWS).unwrap(),
+        gpu.zeros::<f32>(ROWS).unwrap(),
+    );
+    let (y1_got, y2_got, y3_got, yf_got) = (
+        gpu.zeros::<f32>(2 * ROWS).unwrap(),
+        gpu.zeros::<f32>(2 * ROWS).unwrap(),
+        gpu.zeros::<f32>(ROWS).unwrap(),
+        gpu.zeros::<f32>(ROWS).unwrap(),
+    );
+
+    // 1. Sequential baseline outside batch emits zero batch scratch pre-barriers.
+    let b0 = prebarriers();
+    gpu.gemv(&w1, x1_buf.addr(), y1_ref.addr()).unwrap();
+    gpu.gemv(&w2, x2_buf.addr(), y2_ref.addr()).unwrap();
+    gpu.gemv(&w3, x3_buf.addr(), y3_ref.addr()).unwrap();
+    assert_eq!(prebarriers() - b0, 0, "unbatched GEMVs must not emit batch scratch pre-barriers");
+    let ref1 = bits(&gpu.get::<f32>(&y1_ref, 0, ROWS).unwrap());
+    let ref2 = bits(&gpu.get::<f32>(&y2_ref, 0, ROWS).unwrap());
+    let ref3 = bits(&gpu.get::<f32>(&y3_ref, 0, ROWS).unwrap());
+
+    // 2. Multiple GEMVs in one batch using distinct activations and shared Vk.1 scratch.
+    for iter in 0..4 {
+        let b0 = prebarriers();
+        gpu.batch(&mut || {
+            gpu.gemv(&w1, x1_buf.addr(), y1_got.addr())?;
+            gpu.gemv(&w2, x2_buf.addr(), y2_got.addr())?;
+            gpu.gemv(&w3, x3_buf.addr(), y3_got.addr())
+        }).unwrap();
+        assert_eq!(prebarriers() - b0, 2, "iter {iter}: 3 shared-scratch GEMVs require exactly 2 pre-barriers");
+        assert_eq!(bits(&gpu.get::<f32>(&y1_got, 0, ROWS).unwrap()), ref1, "iter {iter}: y1 mismatch");
+        assert_eq!(bits(&gpu.get::<f32>(&y2_got, 0, ROWS).unwrap()), ref2, "iter {iter}: y2 mismatch");
+        assert_eq!(bits(&gpu.get::<f32>(&y3_got, 0, ROWS).unwrap()), ref3, "iter {iter}: y3 mismatch");
+    }
+
+    // 3. No extra pre-barriers for external quant_xq buffers, pre-quantized GEMVs, or float GEMVs.
+    gpu.quant_xq(x4_buf.addr(), COLS, COLS, 1, xq_ext.addr()).unwrap();
+    gpu.gemvq(&w2, x4_buf.addr(), COLS, xq_ext.addr(), y2_ref.addr(), ROWS, 1).unwrap();
+    gpu.gemv(&w_f32, x2_buf.addr(), yf_ref.addr()).unwrap();
+    let ref2_ext = bits(&gpu.get::<f32>(&y2_ref, 0, ROWS).unwrap());
+    let reff = bits(&gpu.get::<f32>(&yf_ref, 0, ROWS).unwrap());
+    let b0 = prebarriers();
+    gpu.batch(&mut || {
+        gpu.gemv(&w1, x1_buf.addr(), y1_got.addr())?;
+        gpu.quant_xq(x4_buf.addr(), COLS, COLS, 1, xq_ext.addr())?;
+        gpu.gemvq(&w2, x4_buf.addr(), COLS, xq_ext.addr(), y2_got.addr(), ROWS, 1)?;
+        gpu.gemv(&w_f32, x2_buf.addr(), yf_got.addr())
+    }).unwrap();
+    assert_eq!(prebarriers() - b0, 0, "external quant_xq, pre-quantized GEMV, and float GEMV must not trigger Vk.1 pre-barriers");
+    assert_eq!(bits(&gpu.get::<f32>(&y1_got, 0, ROWS).unwrap()), ref1);
+    assert_eq!(bits(&gpu.get::<f32>(&y2_got, 0, ROWS).unwrap()), ref2_ext);
+    assert_eq!(bits(&gpu.get::<f32>(&yf_got, 0, ROWS).unwrap()), reff);
+
+    // 4. Mixed & paired operations in one batch: gemvq2 (nt=2), float gemv, gemv_rows_n, pre-quantized gemvq, and moe_gemv.
+    let row_ids: Vec<i32> = (0..N_ROWS_IDX as i32).map(|i| (i * 3) % ROWS as i32).collect();
+    let row_ids_buf = gpu.zeros::<i32>(N_ROWS_IDX).unwrap();
+    gpu.put(&row_ids, &row_ids_buf, 0).unwrap();
+    let y_rows_ref = gpu.zeros::<f32>(N_ROWS_IDX).unwrap();
+    let y_rows_got = gpu.zeros::<f32>(N_ROWS_IDX).unwrap();
+
+    let exp_stride = (ROWS * (COLS / 32) * GgmlType::Q4_0.block_bytes()).next_multiple_of(32);
+    let mut exp_raw = vec![0u8; TOP_K * exp_stride];
+    for e in 0..TOP_K {
+        let m = make_q4_0(ROWS, COLS, 10 + e);
+        exp_raw[e * exp_stride..][..m.len()].copy_from_slice(&m);
+    }
+    let exp_buf = gpu.zeros::<u8>(exp_raw.len()).unwrap();
+    let exp_ids = gpu.zeros::<i32>(TOP_K).unwrap();
+    gpu.put(&exp_raw, &exp_buf, 0).unwrap();
+    gpu.put(&(0..TOP_K as i32).collect::<Vec<_>>(), &exp_ids, 0).unwrap();
+    let ye_ref = gpu.zeros::<f32>(TOP_K * ROWS).unwrap();
+    let ye_got = gpu.zeros::<f32>(TOP_K * ROWS).unwrap();
+    let y_ext_ref = gpu.zeros::<f32>(ROWS).unwrap();
+    let y_ext_got = gpu.zeros::<f32>(ROWS).unwrap();
+
+    gpu.gemvq2(&w1, &w2, x1_buf.addr(), COLS, 0, y1_ref.addr(), y2_ref.addr(), 2).unwrap();
+    gpu.gemv_rows_n(&w3, x3_buf.addr(), COLS, 0, row_ids_buf.addr(), N_ROWS_IDX, y_rows_ref.addr(), 1).unwrap();
+    gpu.gemvq(&w1, x4_buf.addr(), COLS, xq_ext.addr(), y_ext_ref.addr(), ROWS, 1).unwrap();
+    gpu.moe_gemv(GgmlType::Q4_0, ROWS, COLS, exp_buf.addr(), exp_stride, exp_ids.addr(), TOP_K, x2_buf.addr(), COLS, TOP_K, ye_ref.addr(), None, 0).unwrap();
+
+    let b0 = prebarriers();
+    gpu.batch(&mut || {
+        gpu.gemvq2(&w1, &w2, x1_buf.addr(), COLS, 0, y1_got.addr(), y2_got.addr(), 2)?;
+        gpu.gemv(&w_f32, x2_buf.addr(), yf_got.addr())?;
+        gpu.gemv_rows_n(&w3, x3_buf.addr(), COLS, 0, row_ids_buf.addr(), N_ROWS_IDX, y_rows_got.addr(), 1)?;
+        gpu.gemvq(&w1, x4_buf.addr(), COLS, xq_ext.addr(), y_ext_got.addr(), ROWS, 1)?;
+        gpu.moe_gemv(GgmlType::Q4_0, ROWS, COLS, exp_buf.addr(), exp_stride, exp_ids.addr(), TOP_K, x2_buf.addr(), COLS, TOP_K, ye_got.addr(), None, 0)
+    }).unwrap();
+    assert_eq!(prebarriers() - b0, 2, "3 shared-scratch producers in mixed batch require exactly 2 pre-barriers");
+    assert_eq!(bits(&gpu.get::<f32>(&y1_got, 0, 2 * ROWS).unwrap()), bits(&gpu.get::<f32>(&y1_ref, 0, 2 * ROWS).unwrap()));
+    assert_eq!(bits(&gpu.get::<f32>(&y2_got, 0, 2 * ROWS).unwrap()), bits(&gpu.get::<f32>(&y2_ref, 0, 2 * ROWS).unwrap()));
+    assert_eq!(bits(&gpu.get::<f32>(&yf_got, 0, ROWS).unwrap()), reff);
+    assert_eq!(bits(&gpu.get::<f32>(&y_rows_got, 0, N_ROWS_IDX).unwrap()), bits(&gpu.get::<f32>(&y_rows_ref, 0, N_ROWS_IDX).unwrap()));
+    assert_eq!(bits(&gpu.get::<f32>(&y_ext_got, 0, ROWS).unwrap()), bits(&gpu.get::<f32>(&y_ext_ref, 0, ROWS).unwrap()));
+    assert_eq!(bits(&gpu.get::<f32>(&ye_got, 0, TOP_K * ROWS).unwrap()), bits(&gpu.get::<f32>(&ye_ref, 0, TOP_K * ROWS).unwrap()));
+
+    // 5. Batch error restores state and nested batch preserves outer scratch tracking.
+    let err = gpu.batch(&mut || {
+        gpu.gemv(&w1, x1_buf.addr(), y1_got.addr())?;
+        anyhow::bail!("injected batch error")
+    });
+    assert!(err.is_err());
+    {
+        let st = vk.0.st();
+        assert!(!st.batch && !st.batch_xq_used);
+    }
+    let b0 = prebarriers();
+    gpu.batch(&mut || gpu.gemv(&w2, x2_buf.addr(), y2_got.addr())).unwrap();
+    assert_eq!(prebarriers() - b0, 0, "fresh batch after error must not carry stale batch_xq_used");
+
+    let b0 = prebarriers();
+    gpu.batch(&mut || {
+        gpu.gemv(&w1, x1_buf.addr(), y1_got.addr())?;
+        gpu.batch(&mut || gpu.gemv(&w2, x2_buf.addr(), y2_got.addr()))?;
+        assert!(vk.0.st().batch && !vk.0.st().batch_xq_used);
+        gpu.gemv(&w3, x3_buf.addr(), y3_got.addr())
+    }).unwrap();
+    assert_eq!(prebarriers() - b0, 1, "nested batch must barrier before overwriting outer Vk.1 scratch");
+    assert_eq!(bits(&gpu.get::<f32>(&y1_got, 0, ROWS).unwrap()), ref1);
+    assert_eq!(bits(&gpu.get::<f32>(&y2_got, 0, ROWS).unwrap()), ref2);
+    assert_eq!(bits(&gpu.get::<f32>(&y3_got, 0, ROWS).unwrap()), ref3);
+
+    // 6. Graph capture records the pre-barriers and replays bit-identically.
+    if std::env::var_os("STRATA_NO_GRAPH").is_none() {
+        const GRAPH_KEY: u64 = 0x5817_0001;
+        let run_graph = || {
+            gpu.graph(GRAPH_KEY, &mut || {
+                gpu.batch(&mut || {
+                    gpu.gemv(&w1, x1_buf.addr(), y1_got.addr())?;
+                    gpu.gemv(&w2, x2_buf.addr(), y2_got.addr())?;
+                    gpu.gemv(&w3, x3_buf.addr(), y3_got.addr())
+                })
+            })
+        };
+        gpu.memset(&y1_got).unwrap();
+        gpu.memset(&y2_got).unwrap();
+        gpu.memset(&y3_got).unwrap();
+        let b0 = prebarriers();
+        run_graph().unwrap();
+        assert_eq!(prebarriers() - b0, 2, "graph capture must record 2 shared-scratch pre-barriers");
+        assert_eq!(bits(&gpu.get::<f32>(&y1_got, 0, ROWS).unwrap()), ref1);
+        assert_eq!(bits(&gpu.get::<f32>(&y2_got, 0, ROWS).unwrap()), ref2);
+        assert_eq!(bits(&gpu.get::<f32>(&y3_got, 0, ROWS).unwrap()), ref3);
+
+        for replay in 0..3 {
+            gpu.memset(&y1_got).unwrap();
+            gpu.memset(&y2_got).unwrap();
+            gpu.memset(&y3_got).unwrap();
+            let b1 = prebarriers();
+            run_graph().unwrap();
+            assert_eq!(prebarriers() - b1, 0, "replay {replay} must reuse recorded graph");
+            assert_eq!(bits(&gpu.get::<f32>(&y1_got, 0, ROWS).unwrap()), ref1, "replay {replay}: y1 mismatch");
+            assert_eq!(bits(&gpu.get::<f32>(&y2_got, 0, ROWS).unwrap()), ref2, "replay {replay}: y2 mismatch");
+            assert_eq!(bits(&gpu.get::<f32>(&y3_got, 0, ROWS).unwrap()), ref3, "replay {replay}: y3 mismatch");
+        }
+        gpu.graph_clear().unwrap();
     }
 }
