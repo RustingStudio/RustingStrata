@@ -3,7 +3,7 @@
 //! `nemochonk_forward.rs`.
 //! The tests set process-wide environment variables: run them one at a time.
 use rusting_strata::gguf::Gguf;
-use rusting_strata::nemochonk::forward::{Logits, NemoModel, routed};
+use rusting_strata::nemochonk::forward::{Logits, NemoModel, dev_chunks, routed};
 use std::io::Write;
 
 const N: usize = 256;
@@ -731,6 +731,53 @@ fn steps_without_a_draft_begin_ahead_beside_a_head() {
     let ahead = routed().ahead - from.ahead;
     eprintln!("780 steps equal, {asked} with a draft, {ahead} begun ahead");
     if can { assert!(ahead > 200, "{ahead} steps began ahead of their token"); } else { eprintln!("this device does not begin a step before its token"); }
+    drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A prompt chunk on the card right after steps without a draft, whose trunk rows still wait there for the MTP head: the logits and the
+/// head's next guess are those of the same conversation with the rows on the host before the chunk.
+#[test]
+fn a_prompt_after_steps_takes_the_rows_waiting_for_the_head() {
+    const NAME: &str = "a_prompt_after_steps_takes_the_rows_waiting_for_the_head";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("NEMO_TEST_WAITING").is_none() { return child(NAME, "NEMO_TEST_WAITING", "1", "prompts equal"); }
+    if !route_ok() { return; }
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe {
+        for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_NOADMIT", "1"), ("STRATA_NEMO_MTP_MIN_P", "0")] {
+            std::env::set_var(k, v);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_waiting_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_waiting.gguf");
+    build_mtp(&path);
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    m.attach_mtp(&g).unwrap();
+    let mut n = 0;
+    for len in [300, 1500, 2300] {
+        for steps in [1usize, 7, 60] {
+            let mut run = |down: bool| {
+                m.reset();
+                m.prefill(&toks(len, 5)).unwrap();
+                for &t in &toks(steps, 3) { m.step(t).unwrap(); }
+                if down { let c = m.checkpoint(); m.restore(&c); }
+                // The case itself: the rows wait on the card, and the prompt runs there.
+                assert_eq!(m.head_rows_waiting(), if down { 0 } else { steps }, "{len} tokens, {steps} steps: rows waiting on the card");
+                let chunks = dev_chunks();
+                let l = m.prefill(&toks(64, 9)).unwrap();
+                assert_eq!(dev_chunks() - chunks, 1, "{len} tokens, {steps} steps: chunks on the card");
+                (l, m.draft(11))
+            };
+            let (got, want) = (run(false), run(true));
+            assert!(got.0.iter().zip(&want.0).all(|(a, b)| a.to_bits() == b.to_bits()), "{len} tokens, {steps} steps: the logits differ");
+            assert_eq!(got.1, want.1, "{len} tokens, {steps} steps: the head's guess");
+            n += 1;
+        }
+    }
+    eprintln!("{n} prompts equal");
     drop(m);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2031,6 +2031,8 @@ impl<'a> NemoModel<'a> {
         self.way_begin(nt, p0);
         self.lend_issue(routed);
         self.kv_to_host();
+        // Trunk rows of the last steps still wait on the card for the MTP head: they come down while the model has its device buffers.
+        self.head_rows_down();
         self.rec_to_device();
         DEV_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (nd, c) = (self.ndev.take().unwrap(), self.cdev.take().unwrap());

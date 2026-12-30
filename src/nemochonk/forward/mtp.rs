@@ -145,8 +145,12 @@ impl<'a> NemoModel<'a> {
     /// Drafts checked and accepted so far.
     pub fn drafts(&self) -> (usize, usize) { self.mtp.as_ref().map_or((0, 0), |h| h.drafts) }
 
+    /// Trunk rows of the last steps that wait on the card for the head, for tests.
+    #[doc(hidden)]
+    pub fn head_rows_waiting(&self) -> usize { self.mtp.as_ref().map_or(0, |h| h.hs.iter().filter(|r| matches!(r, Row::Card(_))).count()) }
+
     /// The pending rows come to the host: the card's buffer they lie in does not outlive what follows.
-    fn head_rows_down(&mut self) {
+    pub(super) fn head_rows_down(&mut self) {
         let Some(mt) = &mut self.mtp else { return };
         if mt.hs.iter().all(|r| matches!(r, Row::Host(_))) { return; }
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
@@ -325,12 +329,11 @@ impl<'a> NemoModel<'a> {
     /// The head's rows for a prompt chunk of `nt` tokens at `p0` whose streams are still in `c`: those pending and the chunk's but
     /// the last, which waits for its token. Only their K, V and indexer keys, which is all that later rows read of them; they
     /// come to `kv` through `kvh`, and from there to the card's cache with the next draft. None, with nothing changed, where the
-    /// card does not take it.
+    /// card does not take it. The pending rows are on the host (`head_rows_down`).
     pub(super) fn head_rows_chunk(&mut self, nd: &super::super::dev::NemoDev, c: &super::super::dev::ChunkDev, p0: usize, nt: usize) -> Option<()> {
         use crate::deepseek::mat::dev::{self, STAGED};
         let cfg = self.cfg.clone();
         let (n, hd, id, na) = (cfg.n_embd, cfg.head_dim, cfg.idx_dim, self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count());
-        self.head_rows_down();
         self.head_kv_down();
         let (hb, hp, cap) = self.kvh.as_ref()?;
         let mt = self.mtp.as_mut()?;
