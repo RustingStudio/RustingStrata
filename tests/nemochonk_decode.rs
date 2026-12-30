@@ -217,7 +217,9 @@ fn route_ok() -> bool {
 /// Runs test `name` of this binary in a child process with `var` = `mode`: the budget of the expert cache is fixed when the GPU
 /// path opens. It must print `said`, or skip itself.
 fn child(name: &str, var: &str, mode: &str, said: &str) {
-    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(var, mode).output().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(var, mode)
+        // Left behind by the tests before this one, in whatever order they ran.
+        .env_remove("STRATA_NEMO_NOADMIT").env_remove("STRATA_NEMO_MTP_MIN_P").output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     eprintln!("{err}");
     assert!(out.status.success() && (err.contains(said) || err.contains("SKIP")), "the run in the child process ({mode}) failed: {}", String::from_utf8_lossy(&out.stdout));
