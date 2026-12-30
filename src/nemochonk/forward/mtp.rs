@@ -190,7 +190,7 @@ impl<'a> NemoModel<'a> {
     /// trunk's are (`route.rs`); the rows before it, and all without `want`, only bring their K, V and indexer keys, which is
     /// all that later rows read of them. None, with nothing changed, where the card does not take it.
     fn head_run_card(&mut self, next: u32, want: bool) -> Option<Vec<f32>> {
-        use super::super::dev::ROWS;
+        use super::super::dev::{ROWS, together};
         use crate::deepseek::mat::dev::{self, STAGED};
         let il = self.cfg.n_layer;
         let (rows, done) = { let h = self.mtp.as_ref()?; (h.hs.len(), h.done) };
@@ -225,9 +225,11 @@ impl<'a> NemoModel<'a> {
             rt.sync_tables(&d).expect("nemochonk: expert tables");
             let seq = rt.begin_step(&d, 1);
             let (xr, xs) = nd.router_input();
-            rt.route_gemvs(&d, gate_inp, lat_down, xr, xs).expect("nemochonk: MTP head router");
+            together(&d, || rt.route_gemvs(&d, gate_inp, lat_down, xr, xs)).expect("nemochonk: MTP head router");
             rt.route(&d, m, h.bias.addr(), cfg.weights_scale, seq).expect("nemochonk: MTP head expert lookup");
-            rt.experts(&d, m, RELU_CLAMP, |step| nd.moe_shared(&d, None, up_sh, down_sh, 1, step, RELU_CLAMP, cfg.eps)).expect("nemochonk: MTP head experts");
+            for step in 0..4 {
+                together(&d, || { nd.moe_shared(&d, None, up_sh, down_sh, 1, step, RELU_CLAMP, cfg.eps)?; rt.experts(&d, m, step, RELU_CLAMP) }).expect("nemochonk: MTP head experts");
+            }
             rt.issue_pending(&d, m);
             loop {
                 rt.combine(&d, nd.sums.addr(), m, seq, h.routed_norm.addr(), cfg.eps).expect("nemochonk: MTP head combine");

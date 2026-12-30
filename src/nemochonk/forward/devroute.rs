@@ -2,9 +2,9 @@
 //! router's choice, the experts in VRAM and their sums stay on the card, a worker thread runs the other experts, and the host
 //! reads the step's results at its end.
 use super::*;
-use super::super::dev::NemoDev;
+use super::super::dev::{NemoDev, together};
 use super::super::route::DevRoute;
-use crate::deepseek::mat::dev::{self, Dev, STAGED};
+use crate::deepseek::mat::dev::{self, Beside, Dev, STAGED};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Host time of the device route's between-token admission and its worker's busy time.
@@ -169,27 +169,50 @@ impl NemoModel<'_> {
     fn route_layer(&self, d: &mut Dev, nd: &NemoDev, il: usize, p0: usize, nt: usize, card: bool, seq: u32, resumed: bool) -> Option<()> {
         let (cfg, l) = (&self.cfg, &self.layers[il]);
         let Some((_, _, Ffn::Moe { gate_inp, lat_down, lat_up, up_sh, down_sh, .. })) = &l.ffn else {
-            self.route_mixer(d, nd, il, p0, nt, card, true)?;
+            self.route_mixer(d, nd, il, p0, nt, card, true, None)?;
             return match &l.ffn { Some((_, _, Ffn::Dense { up, down })) => nd.ffn_dense(d, il, up, down, nt, cfg.eps), _ => Some(()) };
         };
         let rt = self.route.as_ref()?;
         let m = rt.layer_of(il)?;
+        let rnorm = nd.routed_norm(il)?;
+        let combine = |d: &Dev| rt.combine(d, nd.sums.addr(), m, seq, rnorm, cfg.eps);
         if !resumed {
             nd.block_in(d, il, nt, cfg.eps)?;
             let (xr, xs) = nd.router_input();
-            rt.route_gemvs(d, gate_inp, lat_down, xr, xs)?;
-            rt.route(d, m, nd.router_bias(il)?, cfg.weights_scale, seq)?;
-            self.route_mixer(d, nd, il, p0, nt, card, false)?;
-            rt.experts(d, m, RELU_CLAMP, |step| nd.moe_shared(d, Some(il), up_sh, down_sh, nt, step, RELU_CLAMP, cfg.eps))?;
-            rt.issue_pending(d, m);
+            let bias = nd.router_bias(il)?;
+            let gdp = matches!(l.mixer, Mixer::Gdp { .. });
+            // The routed experts read the streams before the mixer, so they run beside it, the choice first: the CPU has its
+            // request as early as without. Attention has no steps to spare past its projections; there they run beside the shared
+            // expert.
+            let beside = |d: &Dev, step: usize| match step {
+                0 => rt.route_gemvs(d, gate_inp, lat_down, xr, xs),
+                1 => rt.route(d, m, bias, cfg.weights_scale, seq).and_then(|()| rt.experts(d, m, 0, RELU_CLAMP)),
+                _ => rt.experts(d, m, step - 1, RELU_CLAMP),
+            };
+            self.route_mixer(d, nd, il, p0, nt, card, false, Some(&beside))?;
             let next = self.layers.get(il + 1).map_or(vec![], |l| match (&l.ffn, &l.mixer) {
                 (Some((_, _, Ffn::Moe { gate_inp, lat_down, .. })), _) => vec![gate_inp, lat_down],
                 (_, Mixer::Gdp { q, k, v, gate, .. }) => vec![q, k, v, gate],
                 _ => vec![],
             });
-            rt.prefetch(d, &[&[lat_up][..], &next].concat())?;
-        }
-        rt.combine(d, nd.sums.addr(), m, seq, nd.routed_norm(il)?, cfg.eps)?;
+            let last = &[&[lat_up][..], &next].concat();
+            let d = &*d;
+            for step in 0..4 {
+                together(d, || {
+                    nd.moe_shared(d, Some(il), up_sh, down_sh, nt, step, RELU_CLAMP, cfg.eps)?;
+                    match (gdp, step) {
+                        (_, 0) | (true, 2) => Some(()),
+                        (true, 1) => rt.experts(d, m, 3, RELU_CLAMP),
+                        // The combine last: where it gives up, only what is queued behind it is skipped (`DevRoute::resume`).
+                        (true, _) => rt.prefetch(d, last).and_then(|()| combine(d)),
+                        (false, _) => rt.experts(d, m, step, RELU_CLAMP),
+                    }
+                })?;
+                // Behind the last read of the experts' slots.
+                if step == if gdp { 1 } else { 3 } { rt.issue_pending(d, m); }
+            }
+            if !gdp { together(d, || rt.prefetch(d, last).and_then(|()| combine(d)))?; }
+        } else { combine(d)?; }
         nd.moe_tail(d, il, lat_up, nt)?;
         // The card starts while the rest of the step is recorded.
         if il % 2 == 0 { d.parts[0].be.kick().ok()?; }
@@ -197,19 +220,19 @@ impl NemoModel<'_> {
         Some(())
     }
 
-    /// Layer `il`'s mixer, queued. `read`: its block inputs are not there yet (`NemoDev::block_in`).
+    /// Layer `il`'s mixer, queued, with `beside` its steps. `read`: its block inputs are not there yet (`NemoDev::block_in`).
     #[allow(clippy::too_many_arguments)]
-    fn route_mixer(&self, d: &mut Dev, nd: &NemoDev, il: usize, p0: usize, nt: usize, card: bool, read: bool) -> Option<()> {
+    fn route_mixer(&self, d: &mut Dev, nd: &NemoDev, il: usize, p0: usize, nt: usize, card: bool, read: bool, beside: Option<Beside>) -> Option<()> {
         let cfg = &self.cfg;
         match &self.layers[il].mixer {
             Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
-                nd.mix_gdp(d, il, self.gdev[il].as_ref()?, [q, k, v, alpha, beta, gate], o, nt, nt > 1, true, read, (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER), cfg.eps, cfg.decay_min),
+                nd.mix_gdp(d, il, self.gdev[il].as_ref()?, [q, k, v, alpha, beta, gate], o, nt, nt > 1, true, read, (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER), cfg.eps, cfg.decay_min, beside),
             Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } if card => {
                 let kv = &self.kv[il];
                 nd.mix_attn_card(d, il, [q, k, v, o, idx_k, idx_q, idx_w], (self.card_key(il, 1), self.card_key(il, 0)), (&kv.k, &kv.v, &kv.idx),
-                    cfg.norm_eps, self.attn_dims(), p0, nt, read, cfg.eps)
+                    cfg.norm_eps, self.attn_dims(), p0, nt, read, cfg.eps, beside)
             }
-            Mixer::Attn { q, k, v, o, idx_k, .. } => nd.mix_attn(d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, nt, read, cfg.eps),
+            Mixer::Attn { q, k, v, o, idx_k, .. } => nd.mix_attn(d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, nt, read, cfg.eps, beside),
         }
     }
 }

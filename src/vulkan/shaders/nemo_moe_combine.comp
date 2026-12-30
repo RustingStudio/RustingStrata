@@ -12,17 +12,30 @@
 // leaves `seq` in the mailbox's word 8 and raises err[0]; the rest of the submission is skipped, and the host goes on from
 // this combine once the CPU has answered (`DevRoute::resume`).
 // The sums (at most 1024 a row) are normalized on the way out, as `rms_norm` does with the weights `rnorm`.
+// Every invocation issues the loads of all its picks' rows at once, before the wait: summing them as they come waits for the
+// memory once a pick and row block, 30 times for 10 picks of 768.
 layout(local_size_x = 256) in;
 #include "common.glsl"
 #include "mailbox.glsl"
+layout(constant_id = 1) const uint K = 10;
+layout(constant_id = 2) const uint NL = 768;
+const uint R = (NL + 255) / 256;
+const bool FULL = NL % 256 == 0;
 layout(push_constant) uniform P { F32 x; F32 ye; F32 wh; I32 slots; MB mb; U32 abort; U32 err; uint k; uint nl; uint y_off; uint seq; uint rows; F32 rnorm; float eps; } p;
 const uint SPINS = 1u << 19;  // 0.44 s on an RX 9070 XT
 shared bool sh_ok, sh_miss;
-shared float sy[1024];
 void main() {
     uint tid = gl_LocalInvocationID.x, row = gl_WorkGroupID.x, sb = row * p.k;
+    float w[K], ye[R * K], cpu[R], sy[R], g[R];
+    int sl[K];
+    [[unroll]] for (uint j = 0; j < K; j++) { sl[j] = p.slots.v[sb + j]; w[j] = p.wh.v[sb + j]; }
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        uint i = FULL ? tid + 256 * r : min(tid + 256 * r, NL - 1);
+        [[unroll]] for (uint j = 0; j < K; j++) ye[r * K + j] = p.ye.v[(sb + j) * NL + i];
+        g[r] = p.rnorm.v[i];
+    }
     bool miss = false;
-    for (uint j = 0; j < p.k; j++) if (p.slots.v[sb + j] < 0) { miss = true; break; }
+    [[unroll]] for (uint j = 0; j < K; j++) miss = miss || sl[j] < 0;
     if (tid == 0) {
         sh_ok = true;
         sh_miss = miss;
@@ -45,17 +58,17 @@ void main() {
     if (miss && gl_SubgroupInvocationID == 0)
         for (uint i = 0u; i < SPINS && atomicLoad(p.mb.v[16], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) != p.seq; i++) {}
     controlBarrier(gl_ScopeSubgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeVisible);
-    float ss = 0.0;
-    for (uint i = tid; i < p.nl; i += 256) {
+    [[unroll]] for (uint r = 0; r < R; r++) cpu[r] = 0.0;
+    if (miss) [[unroll]] for (uint r = 0; r < R; r++) cpu[r] = uintBitsToFloat(p.mb.v[p.y_off + row * NL + (FULL ? tid + 256 * r : min(tid + 256 * r, NL - 1))]);
+    // 0, but not to the compiler, as in nemo_read.
+    float ss = uintBitsToFloat(p.nl >> 31);
+    [[unroll]] for (uint r = 0; r < R; r++) {
         precise float y = 0.0;
-        for (uint j = 0; j < p.k; j++) {
-            float w = p.wh.v[sb + j];
-            if (w != 0.0) y = fma(w, p.ye.v[(sb + j) * p.nl + i], y);
-        }
-        if (miss) y += uintBitsToFloat(p.mb.v[p.y_off + row * p.nl + i]);
-        sy[i] = y;
-        ss += y * y;
+        [[unroll]] for (uint j = 0; j < K; j++) { precise float f = fma(w[j], ye[r * K + j], y); y = w[j] != 0.0 ? f : y; }
+        if (miss) y += cpu[r];
+        sy[r] = y;
+        if (FULL || tid + 256 * r < NL) ss += y * y;
     }
     float inv = fdiv(1.0, sqrt_(block_sum(ss) / float(p.nl) + p.eps));
-    for (uint i = tid; i < p.nl; i += 256) p.x.v[row * p.nl + i] = sy[i] * inv * p.rnorm.v[i];
+    [[unroll]] for (uint r = 0; r < R; r++) { uint i = tid + 256 * r; if (FULL || i < NL) p.x.v[row * NL + i] = sy[r] * inv * g[r]; }
 }

@@ -3136,7 +3136,9 @@ impl Backend for Vk {
     fn nemo_moe_route(&self, logits: u64, bias: u64, res: u64, ids: u64, wts: u64, slots: u64, wh: u64, lat: u64, mb: u64, miss: u64,
                       k: usize, n_expert: usize, nl: usize, h_off: usize, seq: u32, rows: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(n_expert <= 512 && k > 0 && (1..=2).contains(&rows) && k * rows <= 32, "nemo_moe_route: top {k} of {n_expert} experts, {rows} rows");
-        self.run("nemo_moe_route", &[], [1, 1, 1], &[&logits, &bias, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
+        // The kernel holds the latent in registers.
+        ensure!(nl > 0 && nl <= 1024, "nemo_moe_route: latent {nl}");
+        self.run("nemo_moe_route", &[0, nl as u32], [1, 1, 1], &[&logits, &bias, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
             &(k as u32), &(n_expert as u32), &(nl as u32), &(h_off as u32), &seq, &(rows as u32), &scale])
     }
     fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
@@ -3151,20 +3153,22 @@ impl Backend for Vk {
             &(rows as u32), &(cols as u32), &side, &(per_slot as u32), &(act as u32), &lim, &(split as u32)])
     }
     fn nemo_moe_combine(&self, x: u64, ye: u64, wh: u64, slots: u64, mb: u64, abort: u64, k: usize, nl: usize, y_off: usize, seq: u32, rows: usize, rnorm: u64, eps: f32) -> anyhow::Result<()> {
-        ensure!(k > 0 && k <= 32 && rows > 0 && nl <= 1024, "nemo_moe_combine: top {k}, {rows} rows");
+        ensure!(k > 0 && k <= 32 && rows > 0 && nl > 0 && nl <= 1024, "nemo_moe_combine: top {k}, {rows} rows");
         let err = self.0.st().err.3;
-        self.run("nemo_moe_combine", &[], [rows, 1, 1], &[&x, &ye, &wh, &slots, &mb, &abort, &err, &(k as u32), &(nl as u32), &(y_off as u32), &seq, &(rows as u32), &rnorm, &eps])?;
+        self.run("nemo_moe_combine", &[0, k as u32, nl as u32], [rows, 1, 1], &[&x, &ye, &wh, &slots, &mb, &abort, &err, &(k as u32), &(nl as u32), &(y_off as u32), &seq, &(rows as u32), &rnorm, &eps])?;
         self.0.skip_rest(&mut self.0.st())
     }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
-        self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
+        self.nemo_read_rows(x, w, norm, o, n, eps, 1)
     }
     fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
         self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
     }
     fn nemo_read_rows(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
         ensure!(rows <= 65535, "nemo_read_rows: {rows} tokens in one launch");
-        self.run("nemo_read", &[], [1, rows, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
+        // The kernel holds a column of the streams in registers.
+        ensure!(n > 0 && n <= 8192, "nemo_read_rows: streams of {n}");
+        self.run("nemo_read", &[0, n as u32], [1, rows, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
     }
     fn nemo_write_rows(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, rows: usize) -> anyhow::Result<()> {
         ensure!(rows <= 65535, "nemo_write_rows: {rows} tokens in one launch");

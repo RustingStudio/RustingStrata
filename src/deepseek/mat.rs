@@ -199,6 +199,8 @@ pub(crate) mod dev {
         pub fn truncate(&mut self, n: usize) { self.rows = self.rows.min(n); }
     }
 
+    /// Ops the caller of a block queues beside its step `i`, in the step's barrier-free batch: neither reads what the other writes.
+    pub type Beside<'a> = &'a dyn Fn(&Dev, usize) -> Option<()>;
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`). `snap`: a copy of the conv
     /// state and the state, for a pair of tokens whose second may be taken back (`nemo_gdp_dev`).
     pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf, snap: Option<(Buf, Buf)> }
@@ -3094,7 +3096,7 @@ pub(crate) mod dev {
             let yo = x.len() + nt * (2 * h * (dk + r * (dk + dv)) + h + r * h + 2 * h * dv);
             if (yo + nt * o.rows) * 4 > g.work.len() { return None; }
             p.be.put(x, &g.work, 0).ok()?;
-            self.nemo_gdp_dev(g, ms, o, g.work.addr(), g.work.addr() + 4 * yo as u64, x.len() / nt, nt, snap, scan && nt == 1, h, dk, dv, r, eps, conv_eps, dmin)?;
+            self.nemo_gdp_dev(g, ms, o, g.work.addr(), g.work.addr() + 4 * yo as u64, x.len() / nt, nt, snap, scan && nt == 1, h, dk, dv, r, eps, conv_eps, dmin, None)?;
             trip();
             p.be.get(&g.work, yo, nt * o.rows).ok()
         }
@@ -3104,9 +3106,9 @@ pub(crate) mod dev {
         /// into the rows at `y`. `snap` keeps a copy of the state after the first token (`nemo_gdp_restore`). `scan`: the prompt
         /// chunk's kernels where they take it, else token by token. Scratch is
         /// the part of `g.work` after its first `nt * n_in` floats. None unless all seven matrices are in VRAM on the
-        /// first GPU.
+        /// first GPU. `beside`: see `Beside`; its steps are 0 before the projections, 1 the projections, 2 the conv and 3 its state.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<()> {
+        pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
             let p = self.parts.first()?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -3125,9 +3127,16 @@ pub(crate) mod dev {
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             let mv = |t: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| if nt == 1 { p.be.gemv(t, x, y) } else { p.be.gemvn(t, x, xs, y, ys, nt) };
             let six = || -> anyhow::Result<()> { for (t, (y, ys)) in ts.iter().zip(outs) { mv(t, x, n_in, y, ys)?; } Ok(()) };
-            if scan { p.be.batch(&mut || six()) } else { six() }.ok()?;
+            // Step `i` in one batch with the caller's ops for it, which are queued first.
+            let step = |i: usize, f: &dyn Fn() -> anyhow::Result<()>| p.be.batch(&mut || {
+                if let Some(b) = beside { b(self, i).ok_or_else(|| anyhow::anyhow!("ops beside step {i}"))?; }
+                f()
+            }).ok();
+            if beside.is_some() { step(0, &|| Ok(()))?; }
+            if scan || beside.is_some() { step(1, &six)?; } else { six().ok()?; }
+            if beside.is_some() && !scan { for i in 2..4 { step(i, &|| Ok(()))?; } }
             if scan {
-                p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+                step(2, &|| p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)))?;
                 // The states after the first token: the conv's from its old one, the delta net's from within the scan.
                 let mut mid = 0;
                 if snap {
@@ -3136,7 +3145,7 @@ pub(crate) mod dev {
                     p.be.nemo_conv_state(qkv, c.addr(), ch, 1).ok()?;
                     mid = s.addr();
                 }
-                p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+                step(3, &|| p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt))?;
                 let rec = g.work.addr() + (g.work.len() / 4 - 16 * nt * h) as u64 * 4;
                 p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, mid, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             } else { for t in 0..nt {

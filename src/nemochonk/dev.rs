@@ -9,7 +9,7 @@
 //! them, all queued. Where that is not possible (`NemoModel::forward_at`) it reads its input back and runs from the host's caches
 //! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
 use crate::backend::{Buf, GpuTensor, HostSignal, SignalWaiter};
-use crate::deepseek::mat::{Mat, dev::{Dev, KvSrc, NemoGdp, STAGED}};
+use crate::deepseek::mat::{Mat, dev::{Beside, Dev, KvSrc, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Rows of the device K/V and indexer caches of an attention layer.
@@ -123,6 +123,11 @@ pub(super) fn together(d: &Dev, mut f: impl FnMut() -> Option<()>) -> Option<()>
     done
 }
 
+/// `together` for step `i` of a mixer, with the caller's ops for it queued first.
+fn step_beside(d: &Dev, beside: Option<Beside>, i: usize, mut f: impl FnMut() -> Option<()>) -> Option<()> {
+    together(d, || { if let Some(b) = beside { b(d, i)?; } f() })
+}
+
 pub(super) fn upload(d: &Dev, v: &[f32]) -> Option<Buf> {
     d.small_f32(v)
 }
@@ -208,8 +213,8 @@ impl NemoDev {
     /// The router's bias of layer `il`.
     pub fn router_bias(&self, il: usize) -> Option<u64> { self.layers[il].ffn.as_ref()?.bias.as_ref().map(Self::a) }
 
-    /// The shared expert of `nt` tokens on their block inputs in `fin`, into `shared`, in the steps of `DevRoute::experts`, beside
-    /// which they run: with `il` the first one reads those inputs from the streams behind the mixer. None, with nothing queued,
+    /// Step `step` of the shared expert of `nt` tokens on their block inputs in `fin`, into `shared`; each reads what the one before
+    /// wrote. With `il` step 0 reads those inputs from the streams behind the mixer. None, with nothing queued,
     /// unless both matrices are in VRAM on the first GPU.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_shared(&self, d: &Dev, il: Option<usize>, up_sh: &Mat, down_sh: &Mat, nt: usize, step: usize, lim: f32, eps: f32) -> Option<()> {
@@ -345,17 +350,18 @@ impl NemoDev {
     }
 
     /// Recurrent layer `il`, queued. `snap`: keep the state after the first token (`Dev::nemo_gdp_restore`); `scan`: with the prompt chunk's
-    /// kernels (`Dev::nemo_gdp_dev`).
+    /// kernels; `beside` as there (`Dev::nemo_gdp_dev`).
     #[allow(clippy::too_many_arguments)]
-    pub fn mix_gdp(&self, d: &Dev, il: usize, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, nt: usize, snap: bool, scan: bool, read: bool, dims: (usize, usize, usize, usize), eps: f32, dmin: Option<f32>) -> Option<()> {
+    pub fn mix_gdp(&self, d: &Dev, il: usize, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, nt: usize, snap: bool, scan: bool, read: bool, dims: (usize, usize, usize, usize), eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
         let (h, dk, dv, r) = dims;
-        self.mixer_io(d, il, nt, read, eps, &|| d.nemo_gdp_dev(g, ms, o, Self::a(&self.cur), Self::a(&self.upd), self.n, nt, snap, scan, h, dk, dv, r, eps, 1e-6, dmin))
+        self.mixer_io(d, il, nt, read, eps, &|| d.nemo_gdp_dev(g, ms, o, Self::a(&self.cur), Self::a(&self.upd), self.n, nt, snap, scan, h, dk, dv, r, eps, 1e-6, dmin, beside))
     }
 
     /// Attention layer `il` on the tokens at `pos..pos + nt`, queued: q, k, v and the indexer key from the block inputs, then
-    /// token by token the cache row and the attention over the keys up to its own, then the output projection.
+    /// token by token the cache row and the attention over the keys up to its own, then the output projection. `beside`: step 0 is
+    /// the indexer's part of the projections, step 1 q, k and v.
     #[allow(clippy::too_many_arguments)]
-    pub fn mix_attn(&self, d: &Dev, il: usize, ms: [&Mat; 5], norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32) -> Option<()> {
+    pub fn mix_attn(&self, d: &Dev, il: usize, ms: [&Mat; 5], norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32, beside: Option<Beside>) -> Option<()> {
         let [q, k, v, o, idx_k] = ms;
         if !resident(d, &ms) || pos + nt > CTX { return None; }
         let p = &d.parts[0];
@@ -366,10 +372,12 @@ impl NemoDev {
         self.mixer_io(d, il, nt, read, eps, &|| {
             let (cur, b) = (Self::a(&self.cur), &*p.be);
             let mv = |i: usize, x: u64, xs: usize, y: &Buf, ys: usize| if nt == 1 { b.gemv(&ts[i], x, Self::a(y)).ok() } else { b.gemvn(&ts[i], x, xs, Self::a(y), ys, nt).ok() };
-            mv(0, cur, self.n, &self.q, nh * hd)?;
-            mv(1, cur, self.n, &self.k, hd)?;
-            mv(2, cur, self.n, &self.v, hd)?;
-            mv(3, cur, self.n, &self.ik, id)?;
+            step_beside(d, beside, 0, || mv(3, cur, self.n, &self.ik, id))?;
+            step_beside(d, beside, 1, || {
+                mv(0, cur, self.n, &self.q, nh * hd)?;
+                mv(1, cur, self.n, &self.k, hd)?;
+                mv(2, cur, self.n, &self.v, hd)
+            })?;
             for t in 0..nt {
                 b.nemo_kv(Self::row(&self.k, t, hd), Self::row(&self.v, t, hd), Self::row(&self.ik, t, id), Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic), pos + t, hd, id, norm_eps).ok()?;
                 b.nemo_attn(Self::row(&self.q, t, nh * hd), Self::a(&kv.kc), Self::a(&kv.vc), Self::row(&self.att, t, nh * hd), pos + t + 1, hd, nh, 1.0 / (hd as f32).sqrt()).ok()?;
@@ -385,9 +393,9 @@ impl NemoDev {
     /// input, the token's cache rows into the caches there, the indexer's scores over all `pos + 1` keys, the pick of
     /// the top `dims.top` and the attention over them, the output projection. `host`: the host's cache rows (K, V,
     /// indexer keys), read only for rows the card lacks. None when a matrix is not in VRAM or a kernel refuses before
-    /// anything is queued.
+    /// anything is queued. `beside` as in `mix_attn`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mix_attn_card(&self, d: &mut Dev, il: usize, ms: [&Mat; 7], keys: (usize, usize), host: (&[f32], &[f32], &[f32]), norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32) -> Option<()> {
+    pub fn mix_attn_card(&self, d: &mut Dev, il: usize, ms: [&Mat; 7], keys: (usize, usize), host: (&[f32], &[f32], &[f32]), norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32, beside: Option<Beside>) -> Option<()> {
         let [q, k, v, o, idx_k, idx_q, idx_w] = ms;
         if !resident(d, &ms) { return None; }
         let (l, kv) = (&self.layers[il], self.layers[il].kv.as_ref()?);
@@ -400,11 +408,15 @@ impl NemoDev {
             let b = &*p.be;
             if read { together(d, || { for t in 0..nt { b.nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?; } Some(()) })?; }
             // The indexer query reads the layer-normed block input (in `upd` until the output lands there).
-            together(d, || {
-                for (t, out) in [&ts[0], &ts[1], &ts[2], &ts[3], &ts[5]].into_iter().zip([&self.q, &self.k, &self.v, &self.ik, &self.iw]) { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
-                b.vit_norm(cur, upd, Self::a(&kv.qw), Self::a(&kv.qb), nt, n, norm_eps).ok()
+            step_beside(d, beside, 0, || {
+                b.vit_norm(cur, upd, Self::a(&kv.qw), Self::a(&kv.qb), nt, n, norm_eps).ok()?;
+                for (t, out) in [(&ts[3], &self.ik), (&ts[5], &self.iw)] { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
+                Some(())
             })?;
-            Self::mv(d, &ts[4], upd, n, Self::a(&self.iq), nt)?;
+            step_beside(d, beside, 1, || {
+                for (t, out) in ts[..3].iter().zip([&self.q, &self.k, &self.v]) { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
+                Self::mv(d, &ts[4], upd, n, Self::a(&self.iq), nt)
+            })?;
             drop(owned);
         }
         let src = KvSrc { k_at: Self::a(&self.k), v_at: Self::a(&self.v), ik_at: Self::a(&self.ik), iq_at: Self::a(&self.iq), w_at: Self::a(&self.iw),

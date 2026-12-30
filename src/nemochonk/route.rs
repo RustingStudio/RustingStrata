@@ -295,15 +295,13 @@ impl DevRoute {
     }
 
     /// The router logits and the latents from the pre-mixer router inputs at `xr` (rows `xs` floats apart), queued without a
-    /// readback.
+    /// readback and without ordering between the two (in a `batch`).
     pub(super) fn route_gemvs(&self, d: &Dev, gate: &Mat<'_>, lat: &Mat<'_>, xr: u64, xs: usize) -> Option<()> {
         let p = d.parts.first()?;
         let (ne, nl, rows) = (self.ne, self.nl, self.rows);
         let (owned, ts) = d.tensors(p, &[&[*gate, *lat][..]])?;
-        super::dev::together(d, || {
-            p.be.gemvn(&ts[0], xr, xs, self.logits.addr(), ne, rows).ok()?;
-            p.be.gemvn(&ts[1], xr, xs, self.lat.addr(), nl, rows).ok()
-        })?;
+        p.be.gemvn(&ts[0], xr, xs, self.logits.addr(), ne, rows).ok()?;
+        p.be.gemvn(&ts[1], xr, xs, self.lat.addr(), nl, rows).ok()?;
         drop(owned);
         Some(())
     }
@@ -320,30 +318,23 @@ impl DevRoute {
     /// the picks' addresses read from the layer's table, CPU picks skipped. Of two rows every pick reads a latent of its own
     /// (`xrow`).
     ///
-    /// In four steps, each of which reads what the one before wrote; `beside` queues the same step of the shared expert, with no
-    /// ordering between the two.
-    pub(super) fn experts(&self, d: &Dev, m: usize, lim: f32, beside: impl Fn(usize) -> Option<()>) -> Option<()> {
+    /// Step `step` of four, each of which reads what the one before wrote. The first one reads only the latents, not the choice.
+    pub(super) fn experts(&self, d: &Dev, m: usize, step: usize, lim: f32) -> Option<()> {
         let be = &*d.parts.first()?.be;
         let (nl, ur, two) = (self.nl, self.ur, self.rows > 1);
         let k = self.k * self.rows;
-        for step in 0..4 {
-            super::dev::together(d, || {
-                beside(step)?;
-                match step {
-                    0 => be.quant_f8(self.lat.addr(), nl, false, if two { self.xrow.addr() } else { 0 }, nl, if two { k } else { 1 }, self.qx.addr(), 2 * nl, self.qxs.addr()),
-                    1 => be.nemo_experts_1_f8_dev(ur, nl, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k,
-                        self.qx.addr(), self.qxs.addr(), self.up.addr(), 0, true, two, lim),
-                    2 => be.quant_f8(self.up.addr(), ur, true, 0, ur, k, self.upq.addr(), 2 * ur, self.upqs.addr()),
-                    _ if self.by_col[m] => {
-                        crate::deepseek::mat::BY_COL[1].fetch_add(1, Ordering::Relaxed);
-                        be.nemo_down_cols(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k, self.upq.addr(), self.upqs.addr(), self.ye.addr())
-                    }
-                    _ => be.nemo_experts_1_f8_dev(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k,
-                        self.upq.addr(), self.upqs.addr(), self.ye.addr(), 1, false, true, lim),
-                }.ok()
-            })?;
-        }
-        Some(())
+        match step {
+            0 => be.quant_f8(self.lat.addr(), nl, false, if two { self.xrow.addr() } else { 0 }, nl, if two { k } else { 1 }, self.qx.addr(), 2 * nl, self.qxs.addr()),
+            1 => be.nemo_experts_1_f8_dev(ur, nl, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k,
+                self.qx.addr(), self.qxs.addr(), self.up.addr(), 0, true, two, lim),
+            2 => be.quant_f8(self.up.addr(), ur, true, 0, ur, k, self.upq.addr(), 2 * ur, self.upqs.addr()),
+            _ if self.by_col[m] => {
+                crate::deepseek::mat::BY_COL[1].fetch_add(1, Ordering::Relaxed);
+                be.nemo_down_cols(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k, self.upq.addr(), self.upqs.addr(), self.ye.addr())
+            }
+            _ => be.nemo_experts_1_f8_dev(nl, ur, self.addr_tab(m), self.ids.addr(), self.slots.addr(), k,
+                self.upq.addr(), self.upqs.addr(), self.ye.addr(), 1, false, true, lim),
+        }.ok()
     }
 
     /// The weighted sum of each row's picks into `sums`, normalized with the weights at `rnorm`, waiting for the worker's CPU sum
@@ -357,7 +348,8 @@ impl DevRoute {
     /// anyway.
     pub(super) fn prefetch(&self, d: &Dev, next: &[&Mat<'_>]) -> Option<()> {
         let be = &*d.parts.first()?.be;
-        super::dev::together(d, || { for (at, n) in next.iter().filter_map(|m| d.mat_ptr(m)) { be.prefetch(at, n, self.sink.addr()).ok()?; } Some(()) })
+        for (at, n) in next.iter().filter_map(|m| d.mat_ptr(m)) { be.prefetch(at, n, self.sink.addr()).ok()?; }
+        Some(())
     }
 
     /// Queue the copy of the miss counters into host-visible memory (read after the token's readback).
