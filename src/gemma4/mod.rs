@@ -521,8 +521,8 @@ pub fn greedy_run(m: &mut forward::Gemma4Model, lim: &mut Option<crate::grammar:
 /// raw-argmax fast path keeps a greedy run identical to before sampling existed, drafting in batches like `greedy_run`.
 /// A sampled run drafts one token a step and feeds it beside the next one: when the sampler picks the draft the step
 /// is saved, and when it does not the draft is rewound and the picked token takes its place. A draft still being
-/// checked when the reply ends is not part of it.
-fn decode_turn(
+/// checked when the reply ends is not part of it. `pub` for the resident decode tests, as `greedy_run` is.
+pub fn decode_turn(
     tok: &crate::tokenizer::Tokenizer,
     m: &mut forward::Gemma4Model,
     stop: &[u32],

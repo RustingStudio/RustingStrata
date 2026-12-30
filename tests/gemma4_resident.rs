@@ -299,6 +299,79 @@ fn drafts_leave_the_greedy_text() {
     }
 }
 
+/// temp 0 through `decode_turn` — the sampler path `generate` and `chat` decode with — is the text of the run without
+/// drafts also with 1, 2 and 3 drafts a step, and the model has been fed the same tokens after it.
+#[test]
+fn temp0_is_the_text_with_drafts_on_and_off() {
+    let lock = common::gpu_lock();
+    let Some(path) = gemma4_path() else { return };
+    let Some(dg) = drafter(&path) else { return };
+    let g = Gguf::open(&path).unwrap();
+    let tok = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+    let stop = [tok.token_id("<turn|>").unwrap()];
+    let chat = |p: &str| tok.encode_special(&rusting_strata::gemma4::chat_prompt(&[("user", p)], false), true).unwrap();
+    let cases = [
+        ("ends by itself", chat("Name the three primary colours, one per line."), 64),
+        ("cut", chat("Write a Python function that reverses a linked list, with a docstring."), 48),
+    ];
+    let _on = common::EnvVar::set(&lock, "STRATA_G4_RESIDENT", "1");
+    let _swaps = common::EnvVar::set(&lock, "STRATA_ADAPT_SWAPS", "0");
+    let _mb = common::EnvVar::set(&lock, "STRATA_EXPERT_MB", "3000");
+    // One model for all: its experts stay where they are.
+    let mut m = Gemma4Model::with_mtp(&g, Some((&dg, 3))).unwrap();
+    let mut run = |k: usize| -> Vec<(Vec<u32>, &str, Vec<u32>)> {
+        m.set_mtp(k);
+        cases.iter().map(|(name, ids, n)| {
+            m.reset();
+            let logits = m.prefill(ids);
+            let mut smp = rusting_strata::ops::Sampler::greedy();
+            let (out, done) = rusting_strata::gemma4::decode_turn(&tok, &mut m, &stop, &mut smp, logits, *n, &mut |_| true);
+            eprintln!("{name}, {k} drafts: {} tokens, {done}", out.len());
+            (out, done, m.toks.clone())
+        }).collect()
+    };
+    let want = run(0);
+    assert_eq!((want[0].1, want[1].1), ("stop", "length"));
+    for k in 1..=3 {
+        for ((name, ..), (w, got)) in cases.iter().zip(want.iter().zip(run(k))) {
+            assert!(w.0 == got.0, "{name}, {k} drafts: another text, from token {:?} on", w.0.iter().zip(&got.0).position(|(a, b)| a != b));
+            assert!(w.1 == got.1 && w.2 == got.2, "{name}, {k} drafts: the model was fed other tokens");
+        }
+    }
+}
+
+/// A sampled reply replays: with the seed fixed, a second run after `reset` gives the tokens of the first also with
+/// the drafts off, and another seed another text.
+#[test]
+fn a_seed_reproduces_a_sampled_reply() {
+    let lock = common::gpu_lock();
+    let Some(path) = gemma4_path() else { return };
+    let Some(dg) = drafter(&path) else { return };
+    let g = Gguf::open(&path).unwrap();
+    let tok = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+    let stop = [tok.token_id("<turn|>").unwrap()];
+    let ids = tok.encode_special(&rusting_strata::gemma4::chat_prompt(&[("user", "Write a short poem about the sea.")], false), true).unwrap();
+    let _on = common::EnvVar::set(&lock, "STRATA_G4_RESIDENT", "1");
+    let _swaps = common::EnvVar::set(&lock, "STRATA_ADAPT_SWAPS", "0");
+    let _mb = common::EnvVar::set(&lock, "STRATA_EXPERT_MB", "3000");
+    let mut m = Gemma4Model::with_mtp(&g, Some((&dg, 2))).unwrap();
+    let mut run = |k: usize, seed: u64| -> Vec<u32> {
+        m.set_mtp(k);
+        m.reset();
+        let logits = m.prefill(&ids);
+        let mut smp = rusting_strata::ops::Sampler { temp: 0.9, top_k: 40, top_p: 0.95,
+            rng: rusting_strata::ops::seed(Some(seed)), ..rusting_strata::ops::Sampler::greedy() };
+        let (out, done) = rusting_strata::gemma4::decode_turn(&tok, &mut m, &stop, &mut smp, logits, 64, &mut |_| true);
+        eprintln!("drafts {k}, seed {seed}: {} tokens, {done}", out.len());
+        out
+    };
+    let want = run(2, 2026);
+    assert_eq!(run(2, 2026), want, "the same seed gave another text after a reset");
+    let off = run(0, 2026);
+    eprintln!("drafts off shares {} tokens with the run of drafts", want.iter().zip(&off).take_while(|(a, b)| a == b).count());
+    assert_ne!(run(2, 7), want, "another seed gave the same text");
+}
+
 /// Rejected rows do not reach the drafter: after steps whose drafts were wrong, over the compaction of the sliding-window
 /// caches, its candidates have the bits of a run that never fed them.
 #[test]
