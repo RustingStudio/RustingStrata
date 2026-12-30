@@ -490,6 +490,18 @@ in the background unless the weights are preloaded or in the arena. Set `STRATA_
 Use `--chunk 1024` to leave more room for cached experts on smaller cards. `STRATA_NEMO_NOGDP=1` keeps
 the recurrent state on the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
 
+For a long-running single-GPU CUDA process, `STRATA_NEMO_PIN_MIB` sets an optional budget in MiB
+for a pinned copy of off-card experts. Leave it unset for short runs. In fast mode the first grouped
+prompt pays the copy cost after routing has populated the GPU cache. The engine packs complete layers
+up to the budget, checking for 3 GiB of available system RAM beyond each allocation. The driver can
+refuse an allocation. Pinned pages stay in RAM until the model is dropped.
+
+Once any layer is packed, the engine keeps the current GPU placement and stops promoting or reseeding
+experts. An expert removed to make room for a growing context can still fall back to the file.
+Packed layers group adjacent uploads and default to `STRATA_NEMO_CPUMIN=0` for prefill. CPU decode can
+also read the pinned copy. This can change token choices and slow decode when later prompts use
+different experts. Do not combine this option with a host arena.
+
 Past 2,048 keys, fast mode can run Nano's indexer and sparse attention on the GPU.
 Each query scores only the keys it can see. The best 2,048 positions are kept in sequence order,
 with earlier positions winning ties. Each attention layer keeps a GPU copy of its key, value and
@@ -587,6 +599,7 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
 | `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on CUDA, Vulkan and HIP as described above |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
+| `STRATA_NEMO_PIN_MIB` | unset | CUDA fast mode, one GPU. Maximum MiB of pinned off-card expert weights after the first grouped prompt. Keeps GPU placement stable while active. |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |

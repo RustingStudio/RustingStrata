@@ -242,6 +242,11 @@ pub trait SharedHost: Send {
     fn f32s(&mut self) -> &mut [f32];
 }
 
+/// Immutable host storage registered for direct weight uploads.
+pub trait PinnedWeights: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+
 pub trait DeviceTimer {
     fn stop(&mut self) -> anyhow::Result<()>;
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
@@ -1562,6 +1567,9 @@ pub trait Backend: Send {
     fn verify_rows(&self) -> usize { 4 }
     /// Whether `moe_route` takes a host share and `host_register` can make host memory readable by kernels.
     fn host_share(&self) -> bool { false }
+
+    /// Pack immutable weights into one pinned block, in the supplied order.
+    fn pin_weights(&self, _rows: &[&[u8]]) -> anyhow::Result<Option<Box<dyn PinnedWeights>>> { Ok(None) }
 
     /// Whether this range is already registered for direct host-to-device DMA.
     fn host_is_pinned(&self, _data: &[u8]) -> bool { false }

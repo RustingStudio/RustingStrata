@@ -543,7 +543,7 @@ fn nemo_select_matches_reference() {
     for (name, gpu) in common::backends() {
         let g = &*gpu;
         // (case, keys nk, queries nt)
-        for (case, nk, nt) in [("random", 65536 + 37, 3), ("random", 2050, 4), ("random", 1027, 3), ("random", 3075, 4),
+        for (case, nk, nt) in [("random", 65536 + 37, 3), ("random", 2050, 4), ("random", 2051, 7), ("random", 1027, 3), ("random", 3075, 4),
                                ("tied", 8193, 4), ("ulps", 65536 + 5, 2), ("zero threshold", 20000, 2)] {
             let mut seed = 7 + nk as u64;
             let (mut q, mut w, mut k) = (rand(nt * 512, &mut seed, 1.0), rand(nt * 4, &mut seed, 1.0), rand(nk * 128, &mut seed, 1.0));
@@ -810,5 +810,25 @@ fn mxfp8_gemv_of_fast_mode_matches_f64() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn cuda_pinned_experts_upload_in_order() {
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" { continue; }
+        let g: &dyn Backend = &*gpu;
+        let (up, down) = (vec![17u8; 320 << 10], vec![91u8; 384 << 10]);
+        let block = g.pin_weights(&[&up, &down]).unwrap().unwrap();
+        let data = block.bytes();
+        assert_eq!(data.len(), up.len() + down.len());
+        assert!(g.host_is_pinned(data));
+        assert!(g.host_is_pinned(&data[up.len()..]));
+        let dst = g.alloc(data.len()).unwrap();
+        g.htod(data, &dst, 0).unwrap();
+        let mut got = vec![0u8; data.len()];
+        g.dtoh(&dst, 0, &mut got).unwrap();
+        assert_eq!(got[..up.len()], up);
+        assert_eq!(got[up.len()..], down);
     }
 }

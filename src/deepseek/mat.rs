@@ -63,6 +63,21 @@ pub(crate) mod dev {
     /// The key of the V rows whose K rows are under `key`.
     pub fn v_key(key: usize) -> usize { key | 1 << (usize::BITS - 1) }
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
+    /// Join adjacent source and destination ranges within the same pinned layer.
+    /// A skipped or promoted expert leaves a hole, so start a fresh copy there.
+    fn stage_range<'a>(copies: &mut Vec<(&'a [u8], usize)>, src: &'a [u8], dst: usize, packed: Option<&'a [u8]>) {
+        if let Some(block) = packed
+            && let Some((prev, off)) = copies.last_mut()
+            && *off + prev.len() == dst
+            && prev.as_ptr_range().end == src.as_ptr()
+            && let Some(start) = (prev.as_ptr() as usize).checked_sub(block.as_ptr() as usize)
+            && let Some(span) = block.get(start..).and_then(|b| b.get(..prev.len() + src.len())) {
+            *prev = span;
+            return;
+        }
+        copies.push((src, dst));
+    }
+
     /// The most pairs a unit of `relu2_core` runs at once.
     const MAX_PAIRS: usize = 8192;
     /// `relu2_core`'s sections of the part's scratch: the tables of `ints` tile words, `np` pairs and `nt` tokens of `k`
@@ -2557,20 +2572,20 @@ pub(crate) mod dev {
         /// None when a matrix is on another GPU or scaled, the shapes differ, or a launch fails.
         #[allow(clippy::too_many_arguments)]
         pub fn relu2_stream(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], sums: &[usize], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
-            self.relu2_core(ups, downs, pairs, Some(sums), Rows::Host(x), k, lim, None, None)
+            self.relu2_core(ups, downs, pairs, Some(sums), Rows::Host(x), k, lim, None, None, None)
         }
         /// `relu2_chunk` on device rows: the activations are `nt` rows at `x` on the first GPU, the sums go to `out`
         /// (`nt` rows of the latent width), queued without a readback.
         #[allow(clippy::too_many_arguments)]
-        pub fn relu2_stream_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
-            self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), None).map(|_| ())
+        pub fn relu2_stream_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf, packed: Option<&[u8]>) -> Option<()> {
+            self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), None, packed).map(|_| ())
         }
         /// `relu2_stream_dev` with each expert's (up, down) weights at the device addresses `at` on the first GPU (its VRAM
         /// slot or a prompt's staging), the matrices `ups` and `downs` giving only their shapes: nothing is staged here.
         #[allow(clippy::too_many_arguments)]
         pub fn relu2_stream_at(&self, ups: &[Mat], downs: &[Mat], at: &[(u64, u64)], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
             if at.len() != ups.len() { return None; }
-            self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), Some(at)).map(|_| ())
+            self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), Some(at), None).map(|_| ())
         }
         /// NemoChonk's routed experts of a prompt chunk: expert i is `ups[i]`, the squared ReLU (clamped at `lim`) and
         /// `downs[i]`, applied to the token rows `pairs[i]` = (token, slot, weight) of `x`. Returns, per token, the
@@ -2664,7 +2679,7 @@ pub(crate) mod dev {
         /// `relu2_chunk` with the activations on the host or at a device address (`Rows`), the sums read back or left
         /// in `out`. `sums`: as `relu2_stream`, None one sum.
         #[allow(clippy::too_many_arguments)]
-        fn relu2_core(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], sums: Option<&[usize]>, x: Rows, k: usize, lim: f32, out: Option<&Buf>, at: Option<&[(u64, u64)]>) -> Option<Vec<f32>> {
+        fn relu2_core(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], sums: Option<&[usize]>, x: Rows, k: usize, lim: f32, out: Option<&Buf>, at: Option<&[(u64, u64)]>, packed: Option<&[u8]>) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
             let t0 = std::time::Instant::now();
             let ne = ups.len();
@@ -2720,7 +2735,7 @@ pub(crate) mod dev {
                         if m.gpu != Some(STAGED) { at_of[2 * i + side] = self.tensor(m.gpu?).ptr; continue; }
                         let at = (group[u]? % 3) * SLOT + off;
                         at_of[2 * i + side] = slots.as_ref()?.addr() + at as u64;
-                        copies[group[u]?].push((m.data, at));
+                        stage_range(&mut copies[group[u]?], m.data, at, packed);
                         off += m.data.len().next_multiple_of(256);
                     }
                 }

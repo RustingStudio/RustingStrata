@@ -2745,7 +2745,7 @@ impl Backend for Gpu {
     }
 
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
-        launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt.div_ceil(4) as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
         launch!(self, "nemo_select", cfg((nt as u32, 1), 256, 0), scratch, ids, nt as i32, nk as i32);
         Ok(())
     }
@@ -2779,7 +2779,7 @@ impl Backend for Gpu {
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && r == 3 && (4..=64).contains(&dv) && dv % 4 == 0 && ch == h * (4 * dk + 3 * dv)
             && (1..=65535).contains(&nt), "unsupported Nano scan shape");
-        launch!(self, "nemo_scan", cfg(((h * dv / 4) as u32, 1), 32, 0), mixed, al, be, gt, dtb, a, s, o,
+        launch!(self, "nemo_scan", cfg(((h * dv / 4) as u32, 1), if nt >= 16 { 128 } else { 32 }, 0), mixed, al, be, gt, dtb, a, s, o,
             h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or_default(), dmin.is_some() as i32);
         launch!(self, "nemo_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
         Ok(())
@@ -3524,6 +3524,20 @@ impl Backend for Gpu {
         let shared = |&(p, n): &(usize, usize)| start >= p && start + data.len() <= p + n;
         self.pinned.lock().unwrap().iter().any(own) || SHARED_HOST.lock().unwrap().iter().any(shared)
             || PINNED_FILE.lock().unwrap().iter().any(|&(s, e)| start >= s && start + data.len() <= e)
+    }
+
+    fn pin_weights(&self, rows: &[&[u8]]) -> anyhow::Result<Option<Box<dyn crate::backend::PinnedWeights>>> {
+        let n = rows.iter().map(|r| r.len()).sum();
+        let mut buf = unsafe { self.ctx.alloc_pinned_with_flags::<u8>(n, sys::CU_MEMHOSTALLOC_PORTABLE)? };
+        let dst = buf.as_mut_slice()?;
+        let mut off = 0;
+        for r in rows {
+            dst[off..off + r.len()].copy_from_slice(r);
+            off += r.len();
+        }
+        let p = dst.as_ptr() as usize;
+        SHARED_HOST.lock().unwrap().push((p, n));
+        Ok(Some(Box::new(CudaWeights(buf, p))))
     }
 
     fn alloc_shared_host(&self, n: usize) -> anyhow::Result<Option<Box<dyn crate::backend::SharedHost>>> {
@@ -4917,6 +4931,14 @@ mod tests {
 
 /// Ranges of every live `CudaSharedHost`: portable pinned memory, so every device's `htod` may DMA from it directly.
 static SHARED_HOST: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+struct CudaWeights(PinnedHostSlice<u8>, usize);
+impl crate::backend::PinnedWeights for CudaWeights {
+    fn bytes(&self) -> &[u8] { self.0.as_slice().expect("pinned weights") }
+}
+impl Drop for CudaWeights {
+    fn drop(&mut self) { SHARED_HOST.lock().unwrap().retain(|&(p, _)| p != self.1); }
+}
 
 struct CudaSharedHost(PinnedHostSlice<f32>, usize);
 

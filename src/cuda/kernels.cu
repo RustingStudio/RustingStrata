@@ -3654,22 +3654,30 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
 }
 
 #if !STRATA_HIP
-// Nano's four index heads share each 128-wide key. One warp scores a
-// query/key pair. Only the causal prefix is consumed by nemo_select.
+// A warp reuses one key across four consecutive queries. Keep each dot
+// and head sum in the same order as the single-query decode path.
 extern "C" __global__ void nemo_scores(const float* q, const float* w, const float* k,
                                         unsigned* scores, int nt, int nk, float scale) {
-    int t = blockIdx.y, j = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (j > nk - nt + t) return;
-    float sum = 0;
+    int t0 = blockIdx.y * 4, j = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (j > nk - nt + min(nt-1, t0+3)) return;
+    float key[4];
     #pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        float s = 0;
+    for (int i = 0; i < 4; ++i) key[i] = k[j*128 + lane + 32*i];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int t = t0+r;
+        if (t >= nt || j > nk - nt + t || nk - nt + t < 2048) continue;
+        float sum = 0;
         #pragma unroll
-        for (int i = lane; i < 128; i += 32) s += q[(t*4+h)*128+i] * k[j*128+i];
-        sum += fmaxf(0.0f, warp_sum(s)) * w[t*4+h] * scale;
+        for (int h = 0; h < 4; ++h) {
+            float s = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) s += q[(t*4+h)*128 + lane + 32*i] * key[i];
+            sum += fmaxf(0.0f, warp_sum(s)) * w[t*4+h] * scale;
+        }
+        unsigned u = __float_as_uint(sum);
+        if (!lane) scores[t*nk+j] = u ^ (u >> 31 ? 0xffffffffu : 0x80000000u);
     }
-    unsigned u = __float_as_uint(sum);
-    if (!lane) scores[t*nk+j] = u ^ (u >> 31 ? 0xffffffffu : 0x80000000u);
 }
 
 // One block per query. Find the 2048th greatest score by descending bytes.
@@ -3880,36 +3888,38 @@ extern "C" __global__ void nemo_l2(float* mixed, int ch) {
     *p = x / sqrtf(block_sum(x * x) + 1e-6f);
 }
 
-// Eight lanes own a 128-element state row across the entire sequence.
-// Only the first update decays the state. Read after the third update.
-extern "C" __global__ void nemo_scan(const float* mixed, const float* al, const float* be, const float* gt,
+// Four independent value rows per block. For prompt chunks give each
+// row a warp so every lane has just four serial FMAs per update. Keep
+// the narrower decode reduction for one or two tokens.
+template<int W>
+__device__ __forceinline__ void nemo_scan_rows(const float* mixed, const float* al, const float* be, const float* gt,
     const float* dtb, const float* a, float* state, float* out, int h, int dv, int nt, int ch,
     float scale, float dmin, int clamp_decay) {
-    int lane = threadIdx.x % 8;
-    int row = blockIdx.x * 4 + threadIdx.x / 8;
+    int lane = threadIdx.x % W;
+    int row = blockIdx.x * 4 + threadIdx.x / W;
     int head = row / dv;
-    float s[16];
+    float s[128/W];
     #pragma unroll
-    for (int i = 0; i < 16; ++i) s[i] = state[row * 128 + lane + 8*i];
+    for (int i = 0; i < 128/W; ++i) s[i] = state[row * 128 + lane + W*i];
     for (int t = 0; t < nt; ++t) {
         const float* x = mixed + (size_t)t * ch;
         float g = softplus(al[t*h + head] + dtb[head]) * a[head];
         float decay = expf(clamp_decay ? fminf(0.0f, fmaxf(dmin, g)) : g);
         #pragma unroll
-        for (int i = 0; i < 16; ++i) s[i] *= decay;
+        for (int i = 0; i < 128/W; ++i) s[i] *= decay;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float* k = x + ((j == 3 ? 0 : j+1) * h + head) * 128 + lane;
             float dot = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 16; ++i) dot += s[i] * k[8*i];
+            for (int i = 0; i < 128/W; ++i) dot += s[i] * k[W*i];
             #pragma unroll
-            for (int m = 1; m < 8; m *= 2) dot += __shfl_xor_sync(0xffffffff, dot, m, 8);
+            for (int m = 1; m < W; m *= 2) dot += __shfl_xor_sync(0xffffffff, dot, m, W);
             if (j < 3) {
                 float v = x[4*h*128 + j*h*dv + row];
                 float delta = (v - dot) * sigmoid(be[(3*t+j)*h + head]);
                 #pragma unroll
-                for (int i = 0; i < 16; ++i) s[i] += delta * k[8*i];
+                for (int i = 0; i < 128/W; ++i) s[i] += delta * k[W*i];
             } else if (lane == 0) {
                 int at = t*h*dv + row;
                 out[at] = dot * scale * silu(gt[at]);
@@ -3917,7 +3927,14 @@ extern "C" __global__ void nemo_scan(const float* mixed, const float* al, const 
         }
     }
     #pragma unroll
-    for (int i = 0; i < 16; ++i) state[row * 128 + lane + 8*i] = s[i];
+    for (int i = 0; i < 128/W; ++i) state[row * 128 + lane + W*i] = s[i];
+}
+
+extern "C" __global__ void nemo_scan(const float* mixed, const float* al, const float* be, const float* gt,
+    const float* dtb, const float* a, float* state, float* out, int h, int dv, int nt, int ch,
+    float scale, float dmin, int clamp_decay) {
+    if (blockDim.x == 128) nemo_scan_rows<32>(mixed, al, be, gt, dtb, a, state, out, h, dv, nt, ch, scale, dmin, clamp_decay);
+    else nemo_scan_rows<8>(mixed, al, be, gt, dtb, a, state, out, h, dv, nt, ch, scale, dmin, clamp_decay);
 }
 
 extern "C" __global__ void nemo_norm(float* out, const float* norm, int h, int dv, float eps) {

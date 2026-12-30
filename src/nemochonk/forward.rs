@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use half::f16;
 use rayon::prelude::*;
 
+mod cold;
 mod devroute;
 mod mtp;
 #[doc(hidden)]
@@ -207,6 +208,7 @@ pub struct NemoModel<'a> {
     _repacked: Vec<Box<[u8]>>,
     /// The host memory of the expert tensors `expert_homes` moved: the same rule.
     _homes: Vec<crate::backend::Buf>,
+    cold: cold::Cold,
 }
 
 /// Whether prompt chunks take the path that keeps their streams and attention on the card: fast mode on CUDA, Vulkan and HIP,
@@ -900,6 +902,7 @@ impl<'a> NemoModel<'a> {
             _repacked: packs.boxes,
             homed,
             _homes: homes,
+            cold: cold::Cold::default(),
         };
         m.pin_experts(g);
         Ok(m)
@@ -1520,6 +1523,7 @@ impl<'a> NemoModel<'a> {
                     if !self.reseed_due { self.reseed_experts(); }
                 }
                 self.hold_experts();
+                if card && toks.len() >= gpu_moe_min() { self.pin_cold(); }
                 return Ok(out);
             }
             crate::term::prefilled(n);
@@ -1590,7 +1594,7 @@ impl<'a> NemoModel<'a> {
         if self.can_route(1) { self.uses = Default::default(); return; }
         let max: usize = std::env::var("STRATA_NEMO_RESEED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
         let (uses, nt) = std::mem::take(&mut *self.uses.lock().unwrap());
-        if self.fixed || max == 0 || nt < 64.0 || std::env::var_os("STRATA_NEMO_NOADMIT").is_some() { return; }
+        if self.cold.active() || self.fixed || max == 0 || nt < 64.0 || std::env::var_os("STRATA_NEMO_NOADMIT").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
         let (t0, ne) = (std::time::Instant::now(), self.cfg.n_expert);
         let mut all = vec![];
@@ -1870,7 +1874,7 @@ impl<'a> NemoModel<'a> {
                     for stack in [up_exps, down_exps] {
                         for e in 0..cfg.n_expert {
                             let data = stack.expert_host(e, cfg.n_expert).data;
-                            if !d.resident(data) { ranges.push((data.as_ptr() as usize, data.len())); }
+                            if !d.resident(data) && !self.cold.contains(data) { ranges.push((data.as_ptr() as usize, data.len())); }
                         }
                     }
                     reader.send(ranges);
@@ -2237,14 +2241,14 @@ impl<'a> NemoModel<'a> {
             let exs: Vec<(Mat, Mat, Vec<(usize, usize, f32)>)> = by_e.iter().map(|(&e, uses)| {
                 let (up, down) = self.cached_expert(up_exps, down_exps, e);
                 let both = up.gpu.is_some_and(|g| g != STAGED) && down.gpu.is_some_and(|g| g != STAGED);
-                let (up, down) = if both { (up, down) } else { (up_exps.expert_host(e, ne).staged(), down_exps.expert_host(e, ne).staged()) };
+                let (up, down) = if both { (up, down) } else { (self.cold.get(up_exps.expert_host(e, ne)).staged(), self.cold.get(down_exps.expert_host(e, ne)).staged()) };
                 (up, down, uses.iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect())
             }).collect();
             HITS[0].fetch_add(exs.iter().filter(|x| x.0.gpu != Some(STAGED)).count() as u64, std::sync::atomic::Ordering::Relaxed);
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // Staged experts with at most `STRATA_NEMO_CPUMIN` uses run on the CPU from the latent read back, beside the
             // GPU call, as in `moe_experts_chunk`; their weighted sums go up into `c.lat` and are added to `c.sums`.
-            let cpumin = cpu_asked().unwrap_or_else(|| if lock().parts[0].be.name() == "cuda" { 4 } else { CPU_MOST });
+            let cpumin = cpu_asked().unwrap_or_else(|| if self.cold.layer(il).is_some() { 0 } else if lock().parts[0].be.name() == "cuda" { 4 } else { CPU_MOST });
             // From the arena the card copies an expert faster than the CPU gets many tokens through it: of the staged ones the
             // CPU takes the first few, fewest tokens first (`cpu_share`).
             let most = if !self.homed { None } else {
@@ -2273,7 +2277,7 @@ impl<'a> NemoModel<'a> {
                 let t = std::time::Instant::now();
                 let outs: Vec<Vec<f32>> = cpu_exs.par_iter().map(|&(&e, ref x)| {
                     let xs: Vec<&[f32]> = x.2.iter().map(|&(t, ..)| &lat[t * nl..(t + 1) * nl]).collect();
-                    let (up, down) = (up_exps.expert_host(e, ne), down_exps.expert_host(e, ne));
+                    let (up, down) = (self.cold.get(up_exps.expert_host(e, ne)), self.cold.get(down_exps.expert_host(e, ne)));
                     let mut y = matvec_rows(&up, &xs);
                     y.iter_mut().for_each(|v| *v = relu_sqr(*v));
                     matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
@@ -2292,7 +2296,7 @@ impl<'a> NemoModel<'a> {
                 let ran = if ups.is_empty() {
                     lock().parts[0].be.memset(&crate::backend::Buf::new(c.sums.addr(), 4 * nt * nl, c.sums.clone())).is_ok()
                 } else {
-                    lock().relu2_stream_dev(&ups, &downs, &pairs, c.lat.addr(), nt, cfg.n_used, RELU_CLAMP, &c.sums).is_some()
+                    lock().relu2_stream_dev(&ups, &downs, &pairs, c.lat.addr(), nt, cfg.n_used, RELU_CLAMP, &c.sums, self.cold.layer(il)).is_some()
                 };
                 (ran, h.map_or_else(Vec::new, |h| h.join().expect("nemochonk: CPU experts")))
             });
@@ -2341,7 +2345,7 @@ impl<'a> NemoModel<'a> {
 
     /// Whether decode moves the experts it misses into VRAM: not with `--fixed-experts` or `STRATA_NEMO_NOADMIT`, nor while
     /// a prompt borrows the cache (the MTP head runs then too): the loan's plan holds the slots' addresses.
-    fn admits(&self) -> bool { !self.fixed && self.lend.lock().unwrap().is_none() && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() }
+    fn admits(&self) -> bool { !self.cold.active() && !self.fixed && self.lend.lock().unwrap().is_none() && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() }
 
     /// One token, or a token and its draft, with the streams on the GPU (`dev.rs`): the mixers queue without a readback; each layer's FFN runs on the host
     /// from one readback of its block input and router input.
@@ -3057,7 +3061,7 @@ impl<'a> NemoModel<'a> {
                 let cpu_run = |list: &[&(usize, &Vec<(usize, usize)>, Mat, Mat)]| -> Vec<Vec<f32>> {
                     list.par_iter().map(|x| {
                         let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
-                        let (up, down) = (Mat { gpu: None, ..x.2 }, Mat { gpu: None, ..x.3 });
+                        let (up, down) = (self.cold.get(Mat { gpu: None, ..x.2 }), self.cold.get(Mat { gpu: None, ..x.3 }));
                         let mut y = matvec_rows(&up, &xs);
                         y.iter_mut().for_each(|v| *v = relu_sqr(*v));
                         matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
@@ -3123,7 +3127,7 @@ impl<'a> NemoModel<'a> {
                 let r = c.par_iter().map(|x| {
                     let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
                     // An expert with only one matrix in VRAM runs wholly on the CPU: its GPU half would cost a round trip.
-                    let (up, down) = (Mat { gpu: None, ..x.2 }, Mat { gpu: None, ..x.3 });
+                    let (up, down) = (self.cold.get(Mat { gpu: None, ..x.2 }), self.cold.get(Mat { gpu: None, ..x.3 }));
                     let mut y = matvec_rows(&up, &xs);
                     y.iter_mut().for_each(|v| *v = relu_sqr(*v));
                     matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())

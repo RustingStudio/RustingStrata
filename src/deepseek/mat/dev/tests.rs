@@ -1514,3 +1514,17 @@ fn uploaded_f16_batch_projects_the_first_column() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn stage_range_only_joins_adjacent_bytes_in_the_same_block() {
+    let a: Vec<u8> = (0..100).collect();
+    let mut copies = vec![];
+    stage_range(&mut copies, &a[..10], 0, Some(&a));
+    stage_range(&mut copies, &a[10..20], 10, Some(&a));
+    stage_range(&mut copies, &a[20..30], 20, Some(&a));
+    stage_range(&mut copies, &a[40..50], 30, Some(&a)); // promoted expert
+    stage_range(&mut copies, &a[50..60], 48, Some(&a)); // alignment padding
+    stage_range(&mut copies, &a[60..70], 58, Some(&a[..60])); // outside block
+    stage_range(&mut copies, &a[70..80], 68, None);
+    assert_eq!(copies, [(&a[..30], 0), (&a[40..50], 30), (&a[50..60], 48), (&a[60..70], 58), (&a[70..80], 68)]);
+}
