@@ -162,6 +162,11 @@ pub struct Entry {
     pub ckpt: u64,
     /// Content address of the immutable on-disk entry descriptor, when disk backing is enabled.
     pub disk_id: Option<u64>,
+    /// Unique durable generation identity: every logical entry gets a distinct generation, separate from
+    /// the content hashes used for KV object deduplication. Two identical snapshots are two entries with
+    /// two different generations and therefore two different disk descriptors; releasing one never deletes
+    /// the descriptor the other depends on.
+    pub generation: u64,
     /// Whether this entry's objects currently count against the host-RAM budget. Disk-only entries remain searchable.
     resident: bool,
     pub stats: CacheStats,
@@ -225,6 +230,9 @@ pub struct Store {
     admitted: u64,
     /// Saved states declined by the `cache_ram` budget at park time.
     rejected: u64,
+    /// Next unique generation identity assigned to a newly inserted entry. Monotonic across restart:
+    /// recovered entries keep their persisted generation, new entries take the next number.
+    next_generation: u64,
 }
 
 impl Store {
@@ -251,6 +259,7 @@ impl Store {
             evicted: 0,
             admitted: 0,
             rejected: 0,
+            next_generation: 1,
         }
     }
 
@@ -271,8 +280,13 @@ impl Store {
         }
         recovered.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.stats.last_access));
         // A newly persisted entry must sort ahead of the recovered entries on the next open.
+        let mut next_gen: u64 = 1;
+        for (_, entry) in &recovered {
+            if entry.generation >= next_gen { next_gen = entry.generation.saturating_add(1); }
+        }
         if let Some((_, newest)) = recovered.first() { s.clock = newest.stats.last_access.saturating_add(1); }
         s.entries = recovered.into_iter().map(|(_, e)| e).collect();
+        s.next_generation = next_gen;
         s.disk = Some(disk);
         if let Some(disk) = &s.disk { disk.gc()?; }
         Ok(s)
@@ -360,17 +374,15 @@ impl Store {
             && old.owner == s.owner && old.cvec == s.cvec && old.ids == s.ids);
         s.sys |= kept;
         let tier = Tier::from_snapshot(&s);
-        // A shadowed state is removed: release what it alone referenced, then register the new one.
-        // The replacement is committed to disk before the old entry's disk descriptor is dropped, so
-        // a failed disk write cannot destroy the entry being replaced.
+        // Identify shadowed entries without removing them: they stay in the index (and their disk
+        // descriptors stay authoritative) until the replacement commits. A failed register() leaves
+        // every shadowed entry intact.
         let mut carried = Carry::default();
         let shadow_indices: Vec<usize> = self.entries.iter().enumerate().filter(|(_, old)| old.layout.same_shape(&layout, old.ids.len(), s.ids.len())
             && old.owner == s.owner && old.cvec == s.cvec && (old.ids == s.ids || (!old.sys && s.ids.starts_with(&old.ids))))
             .map(|(i, _)| i).collect();
-        let shadowed: Vec<Entry> = self.entries.extract_if(.., |old| old.layout.same_shape(&layout, old.ids.len(), s.ids.len())
-            && old.owner == s.owner && old.cvec == s.cvec && (old.ids == s.ids || (!old.sys && s.ids.starts_with(&old.ids)))).collect();
-        for i in shadow_indices.into_iter().rev() { self.pinned_shift_after_removal(i); }
-        for e in &shadowed {
+        for &i in &shadow_indices {
+            let e = &self.entries[i];
             if e.ids == s.ids && e.owner == s.owner && e.cvec == s.cvec {
                 carried = Carry {
                     observations: e.stats.observations.saturating_add(1),
@@ -379,6 +391,7 @@ impl Store {
                     estimated_prefill_ms_saved: e.stats.estimated_prefill_ms_saved,
                     last_access: e.stats.last_access,
                 };
+                break;
             }
         }
         // Register and persist the new entry first. Shadowed entries are released only afterwards,
@@ -390,21 +403,37 @@ impl Store {
         entry.stats.last_access = carried.last_access;
         let disk_committed = entry.disk_id.is_some();
         self.score_entry(&mut entry);
+        // Commit the replacement into the in-memory index.
         self.pinned_insert_at(0);
         self.entries.insert(0, entry);
         self.tick();
+        // Release the previous entries: the replacement is already committed, so deleting their
+        // descriptors cannot invalidate the replacement. Adjust indices for the insert at front.
         if self.disk.is_some() {
             if disk_committed {
-                for e in &shadowed { self.release_entry(e)?; }
+                for &i in shadow_indices.iter().rev() {
+                    let adj = i + 1;
+                    self.pinned_shift_after_removal(adj);
+                    let e = self.entries.remove(adj);
+                    self.release_entry(&e)?;
+                }
             } else {
                 // The replacement did not commit: free host RAM but keep the old on-disk descriptors
-                // and their objects alive so the replaced entry survives a restart. Do not journal
-                // decrements and do not remove descriptors; the replaced entry's objects stay
-                // referenced on disk.
-                for e in &shadowed { self.release_entry_keep_disk(e)?; }
+                // and their objects alive so the replaced entry survives a restart.
+                for &i in shadow_indices.iter().rev() {
+                    let adj = i + 1;
+                    self.pinned_shift_after_removal(adj);
+                    let e = self.entries.remove(adj);
+                    self.release_entry_keep_disk(&e)?;
+                }
             }
         } else {
-            for e in &shadowed { self.release_entry(e)?; }
+            for &i in shadow_indices.iter().rev() {
+                let adj = i + 1;
+                self.pinned_shift_after_removal(adj);
+                let e = self.entries.remove(adj);
+                self.release_entry(&e)?;
+            }
         }
         if self.disk.is_some() && self.disk_budget_bytes > 0 {
             let _ = self.evict_disk_to(self.disk_budget_bytes);
@@ -550,7 +579,7 @@ impl Store {
         disk.put_obj(OBJ_TAIL, e.tail, &tail)?;
         disk.put_obj(OBJ_CKPT, e.ckpt, &ckpt)?;
         let record = serialize_entry(e);
-        let entry_hash = key(ENTRY_SALT, &[], None, &record);
+        let entry_hash = disk_id_of(e);
         let mut hashes = e.blocks.clone();
         hashes.extend([e.tail, e.ckpt]);
         disk.put_obj(OBJ_ENTRY, entry_hash, &record)?;
@@ -796,16 +825,17 @@ impl Store {
         }
         let mut entry = Entry {
             ids: s.ids.clone(), owner: s.owner, sys: s.sys, cvec: s.cvec, tier, layout: layout.clone(),
-            blocks, tail, ckpt, disk_id: None, resident: true,
+            blocks, tail, ckpt, disk_id: None, generation: self.next_generation, resident: true,
             stats: CacheStats { hits: 0, last_access: self.clock, tokens_reused: 0, observations,
                 estimated_prefill_ms_saved: 0.0, consecutive_hits: 0, unique_kv_bytes, checkpoint_bytes: add as u64 },
         };
+        self.next_generation = self.next_generation.saturating_add(1);
         if persist {
           if let Some(disk) = &self.disk {
             let mut hashes: Vec<u64> = entry.blocks.clone();
             hashes.extend([entry.tail, entry.ckpt]);
             let record = serialize_entry(&entry);
-            let entry_hash = key(ENTRY_SALT, &[], None, &record);
+            let entry_hash = disk_id_of(&entry);
             if disk.put_obj(OBJ_ENTRY, entry_hash, &record).is_ok() && disk.note_refs(entry_hash, &hashes).is_ok() {
                 entry.disk_id = Some(entry_hash);
             } else {
@@ -1044,6 +1074,13 @@ impl CacheSummary {
 }
 
 
+/// Content-addressed disk id for an entry: the generation identity is folded into the hash so two
+/// identical snapshots get distinct descriptors and one entry's release cannot delete another's.
+fn disk_id_of(entry: &Entry) -> u64 {
+    let record = serialize_entry(entry);
+    key(ENTRY_SALT, &entry.generation.to_le_bytes(), None, &record)
+}
+
 /// Encode the immutable entry descriptor. KV payloads remain in their own immutable objects.
 fn serialize_entry(e: &Entry) -> Vec<u8> {
     let mut b = Vec::new();
@@ -1066,6 +1103,7 @@ fn serialize_entry(e: &Entry) -> Vec<u8> {
     b.extend_from_slice(&e.tail.to_le_bytes());
     b.extend_from_slice(&e.ckpt.to_le_bytes());
     b.extend_from_slice(&e.stats.last_access.to_le_bytes());
+    b.extend_from_slice(&e.generation.to_le_bytes());
     b
 }
 
@@ -1106,8 +1144,9 @@ fn deserialize_entry(b: &[u8]) -> Option<Entry> {
     for _ in 0..nb { blocks.push(r.u64()?); }
     let tail = r.u64()?; let ckpt = r.u64()?;
     let last_access = r.u64()?;
+    let generation = r.u64()?;
     if r.i != b.len() { return None; }
-    Some(Entry { ids, owner, sys, cvec, tier, layout: Layout { parts }, blocks, tail, ckpt, disk_id: None, resident: false,
+    Some(Entry { ids, owner, sys, cvec, tier, layout: Layout { parts }, blocks, tail, ckpt, disk_id: None, generation, resident: false,
         stats: CacheStats { hits: 0, last_access, tokens_reused: 0, observations: 1,
             estimated_prefill_ms_saved: 0.0, consecutive_hits: 0, unique_kv_bytes: 0, checkpoint_bytes: 0 } })
 }
@@ -1256,6 +1295,94 @@ mod tests {
             "old entry must survive a failed replacement across restart");
         assert!(!st.iter().any(|e| e.ids == ids(18)),
             "failed replacement must not persist across restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two identical snapshots inserted via `insert()` shadow each other (same identity): the replacement
+    /// keeps its own distinct disk descriptor and stays restorable across restart.
+    #[test]
+    fn insert_identical_snapshot_twice_replacement_stays_valid() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-identical-insert-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = snap(1, &ids(17), &[5u8; 17]);
+        {
+            let mut st = Store::with_disk(&dir).unwrap();
+            st.insert(s.clone()).unwrap();
+            let first_id = st.get(0).unwrap().disk_id;
+            st.insert(s.clone()).unwrap();
+            // Same identity → one entry replaces the other, not two.
+            assert_eq!(st.len(), 1);
+            let e = st.get(0).unwrap();
+            assert!(e.disk_id.is_some(), "replacement entry must have a committed descriptor");
+            assert_ne!(e.disk_id, first_id, "replacement must get its own descriptor via generation identity");
+            assert_same_parts(&st.restore(e).unwrap(), &s.parts);
+        }
+        let st = Store::with_disk(&dir).unwrap();
+        assert_eq!(st.len(), 1, "the surviving entry is recovered after restart");
+        assert_same_parts(&st.restore(st.get(0).unwrap()).unwrap(), &s.parts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two identical snapshots pushed via `push()` are separate entries with distinct generations and
+    /// disk descriptors. Removing one leaves the other restorable; demoting the survivor and restarting
+    /// still recovers it; reference counts and garbage collection stay consistent.
+    #[test]
+    fn push_identical_snapshot_twice_independent_removal() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-identical-push-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = snap(1, &ids(17), &[5u8; 17]);
+        {
+            let mut st = Store::with_disk(&dir).unwrap();
+            st.push(s.clone()).unwrap();
+            st.push(s.clone()).unwrap();
+            assert_eq!(st.len(), 2, "push never shadows: two separate entries");
+            let e0 = st.get(0).unwrap();
+            let e1 = st.get(1).unwrap();
+            assert_ne!(e0.generation, e1.generation, "distinct generation identity");
+            assert_ne!(e0.disk_id, e1.disk_id, "distinct disk descriptors");
+            assert_same_parts(&st.restore(e0).unwrap(), &s.parts);
+            assert_same_parts(&st.restore(e1).unwrap(), &s.parts);
+            // Remove the newest duplicate; the older must remain restorable.
+            st.remove(0).unwrap();
+            assert_eq!(st.len(), 1);
+            let survivor = st.get(0).unwrap();
+            assert_same_parts(&st.restore(survivor).unwrap(), &s.parts);
+            // Demote the survivor to disk-only: it stays indexed and restorable from disk.
+            assert_eq!(st.evict_to(0).unwrap(), 1);
+            assert!(!st.get(0).unwrap().resident, "survivor demoted to disk-only");
+            assert_same_parts(&st.restore(st.get(0).unwrap()).unwrap(), &s.parts);
+        }
+        let st = Store::with_disk(&dir).unwrap();
+        assert_eq!(st.len(), 1, "survivor recovered after restart");
+        assert_same_parts(&st.restore(st.get(0).unwrap()).unwrap(), &s.parts);
+        // All objects remain on disk and referenced by the surviving entry: nothing garbage-collected away.
+        assert!(st.disk_bytes() > 0, "survivor's objects are still on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two identical snapshots via `insert()` then via `push()` on the same store: the inserted pair
+    /// collapses to one live entry while the pushed pair stays two; removal of either never invalidates
+    /// the other's descriptor.
+    #[test]
+    fn mixed_insert_and_push_identical_snapshots() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-mixed-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = snap(1, &ids(17), &[5u8; 17]);
+        {
+            let mut st = Store::with_disk(&dir).unwrap();
+            st.insert(s.clone()).unwrap();
+            st.insert(s.clone()).unwrap();
+            assert_eq!(st.len(), 1, "insert shadows identical snapshots to one entry");
+            st.push(s.clone()).unwrap();
+            st.push(s.clone()).unwrap();
+            assert_eq!(st.len(), 3, "push adds two distinct entries after the inserted one");
+            // Remove the middle duplicate (a pushed entry): the inserted entry and the other push stay valid.
+            st.remove(1).unwrap();
+            assert_eq!(st.len(), 2);
+            for e in st.iter() { assert_same_parts(&st.restore(e).unwrap(), &s.parts); }
+        }
+        let st = Store::with_disk(&dir).unwrap();
+        assert_eq!(st.len(), 2, "both surviving entries recovered after restart");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
