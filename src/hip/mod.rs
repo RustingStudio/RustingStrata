@@ -1433,6 +1433,11 @@ impl Backend for Gpu {
 
     fn device(&self) -> String { self.hip.device_name(self.device as i32) }
 
+    fn copies_from_file(&self) -> bool {
+        const INTEGRATED: i32 = 16;  // hipDeviceAttributeIntegrated
+        self.hip.attribute(INTEGRATED, self.device as i32).is_ok_and(|v| v == 0)
+    }
+
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         self.use_dev();
         self.check_floor(bytes)?;

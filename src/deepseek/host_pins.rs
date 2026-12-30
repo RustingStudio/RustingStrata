@@ -59,7 +59,7 @@ impl PinTable {
 /// What to register for `tensors`. Neighbouring tensors share a page, and HIP rounds a range outward and may refuse one
 /// that overlaps another, so ranges with a common page become one. With `per_tensor` (CUDA, `Backend::pin_cold_only`)
 /// each tensor stays a range of its own: the backend rounds inward, and its fallback copies a whole range at once.
-fn ranges(tensors: &[&[u8]], per_tensor: bool) -> Vec<Range> {
+pub(crate) fn ranges(tensors: &[&[u8]], per_tensor: bool) -> Vec<Range> {
     let raw = tensors.iter().filter(|t| !t.is_empty()).map(|t| (t.as_ptr() as usize, t.len()));
     if per_tensor { return raw.collect(); }
     let mut pages: Vec<(usize, usize)> = raw.map(|(a, n)| crate::gguf::page_range(a, n)).collect();

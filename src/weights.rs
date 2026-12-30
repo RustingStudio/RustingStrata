@@ -529,8 +529,8 @@ impl<'a> Weights<'a> {
 /// Host memory a GPU driver mapped (`Backend::alloc_host_mapped`): (address, bytes).
 static DRIVER_MEMORY: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Weights live in driver memory at `p` (`len` 0: no longer). `cold` and the other page advice leave it alone: it has
-/// no file behind it to read dropped pages from.
+/// Weights live in driver memory at `p` (`len` 0: no longer), or the card copies from them there (`HeldPages`). `cold` and the other page
+/// advice leave it alone: driver memory has no file behind it to read dropped pages from.
 pub fn driver_memory(p: usize, len: usize) {
     let mut m = DRIVER_MEMORY.write().unwrap();
     m.retain(|r| r.0 != p);
@@ -545,6 +545,43 @@ fn madvise(p: usize, n: usize, advice: i32) {
 }
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
+
+/// Pages of the model file that `--arena` keeps in RAM for a card that copies from them in place (`Backend::copies_from_file`, HIP): locked as far
+/// as `ulimit -l` allows, and left alone by `cold` and the other page advice, so also a model larger than RAM keeps them. Registering them
+/// with the card is not enough: amdgpu lets the kernel reclaim registered pages and faults them in again. Released on drop.
+pub struct HeldPages { ranges: Vec<(usize, usize)>, pub locked: bool }
+
+impl HeldPages {
+    /// RAM that stays free, as `--arena` leaves elsewhere.
+    const SPARE: usize = 6 << 30;
+
+    /// Holds the first of `tensors` that fit in RAM; returns how many. Their pages must stay mapped until the drop.
+    pub fn new(tensors: &[&[u8]]) -> (usize, HeldPages) {
+        Self::within(tensors, (crate::memory::available_ram().unwrap_or(0) as usize).saturating_sub(Self::SPARE))
+    }
+
+    fn within(tensors: &[&[u8]], room: usize) -> (usize, HeldPages) {
+        let n = tensors.iter().scan(0usize, |sum, t| { *sum += t.len(); Some(*sum) }).take_while(|&sum| sum <= room).count();
+        let ranges = crate::deepseek::host_pins::ranges(&tensors[..n], false);
+        for &(p, len) in &ranges { driver_memory(p, len); }
+        let locked = ranges.iter().all(|&(p, len)| mlock(p, len) == 0);
+        (n, HeldPages { ranges, locked })
+    }
+
+    /// For the line that says how much was registered: what `rest`, the tensors that did not fit, comes to, and a lock that failed.
+    pub fn note(&self, rest: &[&[u8]]) -> String {
+        let (mb, mut s) = (rest.iter().map(|t| t.len()).sum::<usize>() >> 20, String::new());
+        if mb > 0 { s += &format!(", {mb} MB more do not fit in RAM"); }
+        if !self.locked { s += ", not locked in RAM (`ulimit -l`)"; }
+        s
+    }
+}
+
+impl Drop for HeldPages {
+    fn drop(&mut self) {
+        for &(p, len) in &self.ranges { munlock(p, len); driver_memory(p, 0); }
+    }
+}
 
 /// `STRATA_MLOCK_EXPERTS` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
 /// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
@@ -1029,6 +1066,34 @@ pub fn preload(b: &[u8], read: bool) {
 #[cfg(test)]
 mod preload_tests {
     use super::*;
+
+    /// `HeldPages` takes the tensors that fit and keeps their pages through `cold`, which drops them again once it is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn held_pages_stay_until_the_drop() {
+        use std::os::unix::fs::FileExt;
+        const PAGE: usize = 4096;
+        let path = std::env::temp_dir().join(format!("strata-held-{}", std::process::id()));
+        std::fs::write(&path, vec![7u8; 12 * PAGE]).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&path).unwrap()).unwrap() };
+        std::fs::remove_file(&path).ok();
+        let here = |t: &[u8]| {
+            let mut b = [0u8; 8];
+            std::fs::File::open("/proc/self/pagemap").unwrap().read_exact_at(&mut b, (t.as_ptr() as u64 + PAGE as u64) / PAGE as u64 * 8).unwrap();
+            u64::from_le_bytes(b) >> 63 == 1
+        };
+        // The first two share a page.
+        let ts = [&map[..4 * PAGE + 100], &map[4 * PAGE + 100..8 * PAGE], &map[8 * PAGE..]];
+        let (n, held) = HeldPages::within(&ts, 8 * PAGE);
+        assert_eq!((n, held.ranges.clone()), (2, vec![(map.as_ptr() as usize, 8 * PAGE)]));
+        assert_eq!(held.note(&ts[n..]).contains("ulimit"), !held.locked);
+        NO_FIT.set(true);
+        let drop_all = || { assert!(map.iter().all(|&b| b == 7)); ts.iter().for_each(|t| cold(t)); ts.map(here) };
+        assert_eq!(drop_all(), [true, true, false]);
+        drop(held);
+        assert_eq!(drop_all(), [false; 3]);
+        NO_FIT.set(false);
+    }
 
     #[test]
     fn preload_threads_clamps_default_and_override() {

@@ -491,6 +491,9 @@ pub trait Backend: Send {
     /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
     /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
     fn pin_cold_only(&self) -> bool { false }
+    /// Whether `--arena` keeps the experts in the mapped file, held in RAM and registered with the card (`weights::HeldPages`), so that a
+    /// copy reads them there: HIP on a card with its own memory.
+    fn copies_from_file(&self) -> bool { false }
     /// `pin_host` for a thread of its own, so the load does not wait for the expert pages' registration
     /// (`STRATA_MLOCK_EXPERTS`): a `htod` from pages registered meanwhile goes through the staging buffer until then.
     /// None where the backend registers on the loading thread only.

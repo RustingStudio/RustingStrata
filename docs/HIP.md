@@ -40,6 +40,19 @@ HIP is never picked on its own. Without `--backend hip`, CUDA opens when it load
 output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)`. Every other flag is in
 [USAGE.md](USAGE.md).
 
+### Experts outside VRAM
+
+When the experts do not all fit in VRAM, add `--arena`. Qwen4 and the other MoE models of the main engine then keep their
+experts in RAM and the card copies them from there itself, without a detour through a staging buffer. Prompts are read faster;
+the output stays the same.
+
+- The experts stay in the mapped file, so nothing is copied at load. As many as fit are held, with 6 GB of RAM left free;
+  the rest goes through the staging buffer as without the flag.
+- They are locked in RAM as far as `ulimit -l` allows. The line `expert pages: registered ...` says when it does not. The
+  copies are direct then too, but when RAM runs short the kernel can drop the pages, and they are read from the drive again.
+- An integrated GPU has [a switch of its own](#integrated-gpus).
+- `STRATA_MLOCK_EXPERTS=1` does the same without `--arena`, but only for a model that fits in RAM as a whole.
+
 ## What works and what does not
 
 HIP runs everything the Vulkan backend runs.
