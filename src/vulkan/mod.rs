@@ -83,9 +83,16 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
     ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
+    ("vit_attn_x16", include_bytes!("spv/vit_attn_x16.spv")),
+    ("add_norm_f16", include_bytes!("spv/add_norm_f16.spv")),
+    ("vit_v_tiles", include_bytes!("spv/vit_v_tiles.spv")),
+    ("swiglu_f16", include_bytes!("spv/swiglu_f16.spv")),
     ("vit_norm", include_bytes!("spv/vit_norm.spv")),
     ("vit_bias", include_bytes!("spv/vit_bias.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope.spv")),
+    ("gemm_x16", include_bytes!("spv/gemm_x16.spv")),
+    ("to_f16", include_bytes!("spv/to_f16.spv")),
+    ("vit_rope_tab", include_bytes!("spv/vit_rope_tab.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
     ("ink_commit_verify", include_bytes!("spv/ink_commit_verify.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
@@ -3392,13 +3399,56 @@ impl Backend for Vk {
         let ts = base.powf(-2.0 / (hd / 2) as f32);
         self.run("vit_rope", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(m as u32), &(mx as u32), &ts])
     }
+    fn gemm_x16_ok(&self, w: &GpuTensor) -> bool {
+        w.ty == GgmlType::F16 && self.0.coop && w.ptr % 16 == 0 && w.cols % 64 == 0 && w.rows % 8 == 0
+            && spv_smem::shared_bytes("gemm_x16", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
+    }
+    fn to_f16(&self, x: u64, out: u64, rest: u64, n: usize) -> anyhow::Result<()> {
+        ensure!(n % 2 == 0 && n <= 65535 * 512, "to_f16: {n} values");
+        self.run("to_f16", &[], [n.div_ceil(512), 1, 1], &[&x, &out, &rest, &(n as u32)])
+    }
+    fn gemm_x16(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize) -> anyhow::Result<()> {
+        ensure!(self.gemm_x16_ok(w) && xs % 8 == 0 && x % 16 == 0 && ys % 4 == 0 && y % 16 == 0, "gemm_x16: {} x {}, strides {xs} and {ys}", w.rows, w.cols);
+        self.run("gemm_x16", &[], [w.rows.div_ceil(256), n.div_ceil(256), 1], &[&w.ptr, &x, &y, &(n as u32), &(xs as u32), &(ys as u32), &(w.rows as u32), &((w.cols / 64) as u32), &w.scale])
+    }
+    fn swiglu_f16(&self, x: u64, out: u64, rest: u64, n: usize, rows: usize, s: f32) -> anyhow::Result<()> {
+        ensure!(n % 512 == 0 && rows <= 65535, "swiglu_f16: {rows} rows of {n}");
+        self.run("swiglu_f16", &[], [n / 512, rows, 1], &[&x, &out, &rest, &(n as u32), &s])
+    }
+    fn vit_rope_tab(&self, x: u64, xs: usize, tab: u64, out: u64, n: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        self.run("vit_rope_tab", &[], [n, 1, 1], &[&x, &tab, &out, &(xs as u32), &(nh as u32), &(hd as u32)])
+    }
+    fn add_norm_f16(&self, x: u64, y: u64, w: u64, out: u64, n: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
+        ensure!(n % 8 == 0 && n <= 4096 && rows <= 65535, "add_norm_f16: {rows} rows of {n}");
+        self.run("add_norm_f16", &[], [rows, 1, 1], &[&x, &y, &w, &out, &(n as u32), &eps])
+    }
+    fn vit_v_tiles(&self, v: u64, vs: usize, out: u64, n: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        ensure!(hd == 128, "vit_v_tiles: head dim {hd}");
+        self.run("vit_v_tiles", &[], [16 * n.div_ceil(64), nh, 1], &[&v, &out, &(n as u32), &(nh as u32), &(vs as u32)])
+    }
+    fn vit_x16_ok(&self, hd: usize) -> bool {
+        // The kernel relies on where the driver keeps a matrix's elements (`layout_test`).
+        hd == 128 && self.0.coop && self.0.st().gemmi_r && spv_smem::shared_bytes("vit_attn_x16", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
+    }
+    fn vit_attn_x16(&self, q: u64, k: u64, v: u64, out: u64, half: bool, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        ensure!(self.vit_x16_ok(hd), "vit_attn_x16: head dim {hd} or this device");
+        self.run("vit_attn_x16", &[], [n.div_ceil(256), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &(scale * std::f32::consts::LOG2_E), &(half as u32)])
+    }
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128, "vit_attn: head dim {hd} not supported");
         // Cooperative matrices: the head padded to 80 (STRATA_VIT_SCALAR=1 keeps the scalar kernel).
         if self.0.coop && hd <= 80 && hd % 8 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none() {
             return self.run("vit_attn_cm", &[], [n.div_ceil(64), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &(hd as u32), &scale]);
         }
-        self.run("vit_attn", &[0, hd as u32], [n.div_ceil(32), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &scale])
+        // A few heads a submission: for thousands of rows all of them take seconds on a small GPU, and drivers reset one that
+        // works on a submission for too long (2 s on Windows, 10 s with amdgpu).
+        let step = ((1 << 26) / (n * n)).clamp(1, nh);
+        for h in (0..nh).step_by(step) {
+            let at = (4 * h * hd) as u64;
+            self.run("vit_attn", &[0, hd as u32], [n.div_ceil(32), step.min(nh - h), 1], &[&(q + at), &(k + at), &(v + at), &(out + at), &(n as u32), &(nh as u32), &scale])?;
+            if step < nh { self.sync()?; }
+        }
+        Ok(())
     }
     fn ink_ffn_sum_n(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, nt: usize, cpu: u64) -> anyhow::Result<()> {
         self.run("ink_ffn_sum", &[], [n.div_ceil(256), nt, 1], &[&acc, &d, &wts, &cpu, &(ne as u32), &(n as u32)])

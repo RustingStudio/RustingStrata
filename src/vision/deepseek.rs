@@ -48,7 +48,7 @@ pub(super) fn preprocess(c: &ClipConfig, img: &Rgb) -> Result<PreprocessedImage>
     PreprocessedImage::from_u8(w, h, &pixels, c.image_mean, c.image_std)
 }
 
-fn unfold(x: &[f32], w: usize, h: usize, d: usize, m: usize) -> Vec<f32> {
+pub(super) fn unfold(x: &[f32], w: usize, h: usize, d: usize, m: usize) -> Vec<f32> {
     let nx = w.div_ceil(m);
     let mut out = vec![0.; nx * h.div_ceil(m) * d * m * m];
     for y in 0..h {

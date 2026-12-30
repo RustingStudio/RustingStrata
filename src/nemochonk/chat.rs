@@ -1,7 +1,7 @@
 //! `rustingstrata generate|chat|serve` for NemoChonk Nano: the engine's sampler, the thinking budget and the
 //! template's reasoning effort; the projections and resident experts on the GPU when it is open, the K/V and the
 //! recurrent state kept across requests while the new prompt extends them or a checkpoint of them (`serve`).
-//! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; images are refused.
+//! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; `serve` takes images.
 use super::forward::NemoModel;
 use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, Result, bail, ensure};
@@ -12,6 +12,7 @@ const THINK_END: &str = "[/THINK]";
 const EOS_TEXT: &str = "</s>";
 const CALLS: &str = "[TOOL_CALLS]";
 const ARGS: &str = "[ARGS]";
+const IMG: &str = "[IMG]";
 
 pub use crate::deepseek::chat::gpu_defaults;
 
@@ -52,14 +53,15 @@ fn dump(j: &Json) -> String {
 /// `[/TOOL_RESULTS]` directly. An assistant message last is a start of the reply the model continues (llama.cpp's
 /// continuation: its thinking block, empty or not, then its text, no `</s>`; with reasoning and no text the thinking
 /// block stays open, so the model goes on reasoning). Content given as parts is joined without a separator, as the
-/// template loops over them. An effort the template does not know, a system message after the first and images are
-/// refused, as the template raises on them.
+/// template loops over them; an image is `[IMG]` (`image_prompt` puts its rows there). An effort the template does not
+/// know, a system message after the first and images outside user and tool messages are refused, as the template raises
+/// on them.
 // ponytail: the template's role-alternation check is not enforced.
 pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
     ensure!(EFFORTS.contains(&effort), "reasoning_effort should be one of low, high, max, got {effort:?}");
     let text = msg_text;
     let think = |m: &Msg| m.reasoning.as_deref().filter(|r| !r.is_empty()).map_or(String::new(), |r| format!("{THINK}{r}{THINK_END}"));
-    ensure!(msgs.iter().all(|m| m.images.is_empty()), "images are not supported for nemochonk");
+    ensure!(msgs.iter().all(|m| m.images.is_empty() || matches!(m.role.as_str(), "user" | "tool")), "only user and tool messages can hold images");
     let mut s = String::from("<s>");
     let sys = msgs.first().filter(|m| m.role == "system");
     if let Some(m) = sys { s += &format!("[SYSTEM_PROMPT]{}{}[/SYSTEM_PROMPT]", think(m), text(m)); }
@@ -118,8 +120,96 @@ fn reply_calls(bodies: &[String], q: &crate::serve::ChatRequest, stop: bool) -> 
     (calls, finish)
 }
 
-/// A message's text as the template sees it: its text parts joined without a separator, else its content.
-fn msg_text(m: &Msg) -> String { m.texts.as_ref().map_or_else(|| m.content.clone(), |t| t.concat()) }
+/// A message's text as the template sees it: its parts joined without a separator, `[IMG]` for an image, else its content.
+fn msg_text(m: &Msg) -> String {
+    let Some(texts) = &m.texts else { return m.content.clone() };
+    if m.images.is_empty() { return texts.concat(); }
+    // `content` holds the parts in order, a line break between two and `IMAGE_MARK` for each image.
+    let (mut rest, mut texts, mut s) = (m.content.as_str(), texts.iter().peekable(), String::new());
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix(crate::chat::IMAGE_MARK) { (rest, s) = (r, s + IMG); }
+        else if let Some(r) = texts.next().and_then(|t| { s += t; rest.strip_prefix(t.as_str()) }) { rest = r; }
+        else { break; }
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    s
+}
+
+/// `text` as typed beside `n` images: `[IMG]` where it has `<image>`, else all of them before it.
+fn with_images(text: &str, n: usize) -> String {
+    if n == 0 { text.into() } else if text.contains("<image>") { text.replace("<image>", IMG) } else { IMG.repeat(n) + text }
+}
+
+/// The prompt's tokens `ids` with each `[IMG]` replaced by the pseudo tokens of the next of `images` (hash of its source, rows of
+/// the encoder) and `[IMG_END]`; the `[IMG_BREAK]`s are among the rows.
+fn image_prompt(tok: &Tokenizer, ids: Vec<u32>, images: &[(u64, usize)]) -> Result<Vec<u32>> {
+    if images.is_empty() { return Ok(ids); }
+    let mark = tok.token_id(IMG).context("the vocabulary has no [IMG]")?;
+    let end = tok.token_id("[IMG_END]").context("the vocabulary has no [IMG_END]")?;
+    let places = ids.iter().filter(|&&t| t == mark).count();
+    ensure!(places == images.len(), "the prompt has {places} place(s) for {} image(s)", images.len());
+    let (mut next, mut out) = (images.iter(), Vec::with_capacity(ids.len() + images.iter().map(|i| i.1).sum::<usize>()));
+    for t in ids {
+        if t != mark { out.push(t); continue; }
+        let &(hash, rows) = next.next().unwrap();
+        out.extend(super::forward::image_ids(hash, rows));
+        out.push(end);
+    }
+    Ok(out)
+}
+
+/// The projector, and the images of the last prompt as it encoded them, by the hash of their source.
+struct Images { projector: Option<crate::vision::VisionProjector>, rows: std::collections::HashMap<u64, std::sync::Arc<Vec<Vec<f32>>>> }
+
+impl Images {
+    fn open(mmproj: Option<&std::path::Path>, m: &NemoModel) -> Result<Images> {
+        let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
+        if let Some(p) = &projector {
+            ensure!(p.cfg().kind == crate::vision::ProjectorKind::Pixtral, "nemochonk needs a pixtral projector, not {}", p.cfg().projector_type);
+            crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?;
+        }
+        Ok(Images { projector, rows: Default::default() })
+    }
+
+    /// The images `srcs` of a prompt, encoded where the last one did not have them: hash and number of rows of each.
+    fn encode<'s>(&mut self, m: &mut NemoModel, srcs: impl Iterator<Item = &'s String>) -> Result<Vec<(u64, usize)>> {
+        use std::hash::{Hash, Hasher};
+        let t = std::time::Instant::now();
+        let (mut images, mut used) = (vec![], std::collections::HashMap::new());
+        for src in srcs {
+            ensure!(crate::chat::video_source(src).is_none(), "video input is not supported for nemochonk");
+            let p = self.projector.as_ref().context("image input needs --mmproj")?;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            src.hash(&mut h);
+            let h = h.finish();
+            let rows = match used.get(&h).or_else(|| self.rows.get(&h)) {
+                Some(r) => std::sync::Arc::clone(r),
+                None => {
+                    let img = crate::vision::load_image_on_white(src)?;
+                    let room = p.room(img.width() as usize, img.height() as usize);
+                    if let Some(r) = room { m.make_way(r); }
+                    let rows = crate::vision::encode_image(p, &img);
+                    if room.is_some() { m.take_back(); }
+                    std::sync::Arc::new(rows?.0)
+                }
+            };
+            images.push((h, rows.len()));
+            used.insert(h, rows);
+        }
+        if !images.is_empty() { crate::detail!("nemochonk: {} image(s), {} rows, after {:.1} s", images.len(), images.iter().map(|i| i.1).sum::<usize>(), t.elapsed().as_secs_f32()); }
+        self.rows = used;
+        Ok(images)
+    }
+
+    /// `encode` for a command that takes its images once: the model has their rows, the projector and its memory go.
+    fn once(mmproj: Option<&std::path::Path>, m: &mut NemoModel, srcs: &[String]) -> Result<Vec<(u64, usize)>> {
+        if srcs.is_empty() { return Ok(vec![]); }
+        let mut all = Images::open(mmproj, m)?;
+        let images = all.encode(m, srcs.iter())?;
+        m.set_images(all.rows.into_iter());
+        Ok(images)
+    }
+}
 
 /// The prompt ends inside a thinking block: the last message is the assistant's, with reasoning and no text or calls
 /// (llama.cpp's reasoning continuation).
@@ -353,13 +443,15 @@ fn open_model<'a>(g: &'a Gguf, mtp: Option<&'a Gguf>) -> Result<NemoModel<'a>> {
     Ok(m)
 }
 
-/// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
-pub fn generate<'a>(g: &'a Gguf, prompt: &str, n: usize, mut smp: Sampler, mtp: Option<&'a Gguf>) -> Result<()> {
+/// `rustingstrata generate`: raw prompt (no template, BOS in front) with the images `srcs`, sampled with `smp`, prints the continuation.
+pub fn generate<'a>(g: &'a Gguf, prompt: &str, n: usize, mut smp: Sampler, mtp: Option<&'a Gguf>, srcs: &[String], mmproj: Option<&std::path::Path>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = open_model(g, mtp)?;
     let max_ctx = m.cfg.n_ctx;
-    let ids = tok.encode_special(prompt, true)?;
+    let ids = tok.encode_special(&with_images(prompt, srcs.len()), true)?;
+    let images = Images::once(mmproj, &mut m, srcs)?;
+    let ids = image_prompt(&tok, ids, &images)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
     let logits = read(&mut m, &ids, ids.len())?;
@@ -373,12 +465,14 @@ pub fn generate<'a>(g: &'a Gguf, prompt: &str, n: usize, mut smp: Sampler, mtp: 
 }
 
 /// `rustingstrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
-/// turn to the cache. Reasoning prints dimmed in brackets; `budget` caps it.
-pub fn chat<'a>(g: &'a Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize, mtp: Option<&'a Gguf>) -> Result<()> {
+/// turn to the cache. Reasoning prints dimmed in brackets; `budget` caps it. The images `srcs` belong to the first turn.
+#[allow(clippy::too_many_arguments)]
+pub fn chat<'a>(g: &'a Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize, mtp: Option<&'a Gguf>, srcs: &[String], mmproj: Option<&std::path::Path>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = open_model(g, mtp)?;
     let max_ctx = m.cfg.n_ctx;
+    let images = Images::once(mmproj, &mut m, srcs)?;
     let mut rng = smp.rng;
     let stdin = std::io::stdin();
     loop {
@@ -390,13 +484,12 @@ pub fn chat<'a>(g: &'a Gguf, system: Option<String>, n: usize, effort: &str, smp
         if line.is_empty() { continue; }
         // First turn: the full template. Later turns: the cache holds everything up to the reply (thinking included),
         // so only the end token and the next user turn go in.
-        let text = if m.toks.is_empty() {
-            let msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).chain([Msg::new("user", line)]).collect();
-            render(&msgs, &[], effort)?
+        let ids = if m.toks.is_empty() {
+            let msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).chain([Msg::new("user", &with_images(line, srcs.len()))]).collect();
+            match image_prompt(&tok, tok.encode(&render(&msgs, &[], effort)?)?, &images) { Ok(ids) => ids, Err(e) => { println!("{e:#}"); continue; } }
         } else {
-            format!("{EOS_TEXT}[INST]{line}[/INST]")
+            tok.encode(&format!("{EOS_TEXT}[INST]{line}[/INST]"))?
         };
-        let ids = tok.encode(&text)?;
         if m.toks.len() + ids.len() >= max_ctx {
             println!("context is full ({max_ctx} tokens); restart the chat");
             break;
@@ -519,17 +612,20 @@ const CKPT_MIN_PIECE: usize = 64;
 
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
-/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state
+/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images need a projector (`mmproj`). The recurrent state
 /// cannot be cut back, so the prompt is read on from the model's state when it starts with every token fed so far,
 /// else in fast mode from the newest checkpoint it starts with (`Ckpts`; a client need not send `reasoning_content`
 /// back), else from the start.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mtp: Option<&'a Gguf>) -> Result<crate::serve::Own<'a>> {
+#[allow(clippy::too_many_arguments)]
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mtp: Option<&'a Gguf>, mmproj: Option<&std::path::Path>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = open_model(g, mtp)?;
     crate::serve::warm_up(tok, |ids| { if let Err(e) = m.prefill(ids) { crate::say!("warm-up: {e:#}"); } m.reset(); })?;
     m.hold_experts();
     let max_ctx = m.cfg.n_ctx;
+    let mut images = Images::open(mmproj, &m)?;
+    if let Some(p) = &images.projector { p.prepare(); }
     // The number of the request, which its checkpoints keep (`Ckpts::add`).
     let mut req = 0u64;
     // Checkpoints split a prompt into pieces, which round differently: fast mode only.
@@ -540,7 +636,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut steer = Steer::for_request(tok, q, budget)?;
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
         steer.think_open = continues_thinking(&q.messages);
-        let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
+        let found = images.encode(&mut m, q.messages.iter().flat_map(|msg| &msg.images))?;
+        let ids = image_prompt(tok, tok.encode(&text)?, &found)?;
+        ensure!(!ids.is_empty(), "cannot encode prompt");
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
@@ -556,6 +654,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 ckpts = Ckpts::default();
                 (0, None)
             };
+            // Whatever the model still reads is part of this prompt now.
+            m.set_images(images.rows.iter().map(|(&h, r)| (h, r.clone())));
             // The prompt goes in pieces that end where a checkpoint is taken.
             let mut at = keep;
             m.expect_prompt(ids.len());
@@ -667,9 +767,11 @@ mod tests {
             assert!(render(&[m("user", "hi")], &[], e).is_err(), "{e:?}");
         }
         assert!(render(&[m("user", "a"), m("system", "b")], &[], "low").is_err());
-        let mut img = m("user", "a");
-        img.images.push("x".into());
-        assert!(render(&[img], &[], "low").is_err());
+        // An image is [IMG] where it stands among the parts, without a separator.
+        let parts = |role: &str| Msg::from_json(&serde_json::from_str::<Json>(&format!(r#"{{"role": "{role}", "content": [{{"type": "text", "text": "a"}},
+            {{"type": "image_url", "image_url": {{"url": "data:image/png;base64,AA=="}}}}, {{"type": "text", "text": "b\nc"}}]}}"#)).unwrap()).unwrap();
+        assert_eq!(r(&[parts("user")], "low"), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]a[IMG]b\nc[/INST]");
+        assert!(render(&[parts("system"), m("user", "a")], &[], "low").is_err());
     }
 
     #[test]
@@ -709,6 +811,26 @@ mod tests {
         let path = std::env::var_os("STRATA_TEST_TEKKEN_GGUF").map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tekken-tokenizer.gguf"));
         Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap()
+    }
+
+    /// `<image>` in a typed prompt is where an image goes, else all go before it; each takes its rows and an end token.
+    #[test]
+    fn typed_prompts_take_images() {
+        assert_eq!(with_images("no picture", 0), "no picture");
+        assert_eq!(with_images("a <image> stays text", 0), "a <image> stays text");
+        assert_eq!(with_images("what is this?", 2), "[IMG][IMG]what is this?");
+        assert_eq!(with_images("this: <image>, and that: <image>?", 2), "this: [IMG], and that: [IMG]?");
+        let tok = tekken();
+        let ids = |s: &str| tok.encode(s).unwrap();
+        let end = tok.token_id("[IMG_END]").unwrap();
+        let rows = |hash, n| crate::nemochonk::forward::image_ids(hash, n).chain([end]).collect::<Vec<_>>();
+        let prompt = |s: &str, images: &[(u64, usize)]| image_prompt(&tok, ids(&with_images(s, images.len())), images);
+        assert_eq!(prompt("one", &[]).unwrap(), ids("one"));
+        assert_eq!(prompt("one", &[(7, 3)]).unwrap(), [rows(7, 3), ids("one")].concat());
+        assert_eq!(prompt("[INST]<image><image>[/INST]", &[(7, 3), (9, 2)]).unwrap(), [ids("[INST]"), rows(7, 3), rows(9, 2), ids("[/INST]")].concat());
+        // One place for two images, and two for one.
+        assert!(prompt("<image>", &[(7, 3), (9, 2)]).is_err());
+        assert!(prompt("<image><image>", &[(7, 3)]).is_err());
     }
 
     /// The fixture splits the tests' strings into the same pieces as the full vocabulary (its ordinary ids differ).

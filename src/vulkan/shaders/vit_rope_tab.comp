@@ -1,0 +1,15 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 x; F32 tab; U32 o; uint xs; uint nh; uint hd; } p;
+
+// The heads of row t = workgroup with their neighbouring pairs (2i, 2i + 1) turned by the angles of that row, as f16:
+// x rows of [nh][hd] floats xs apart, tab [n][hd / 2][cos, sin], o [n][nh][hd] halves.
+void main() {
+    uint t = gl_WorkGroupID.x, ld = p.nh * p.hd;
+    for (uint j = 2 * gl_LocalInvocationID.x; j < ld; j += 512) {
+        uint r = t * p.xs + j, s = t * p.hd + j % p.hd;
+        float a = p.x.v[r], b = p.x.v[r + 1], cs = p.tab.v[s], sn = p.tab.v[s + 1];
+        p.o.v[(t * ld + j) / 2] = packFloat2x16(f16vec2(a * cs - b * sn, a * sn + b * cs));
+    }
+}

@@ -419,7 +419,7 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
-- Text only: there is no vision; a request with images is refused.
+- Images: with a projector (`--mmproj`), see [VISION.md](VISION.md).
 - `--mtp 1` drafts with the MTP head in the main file (block `blk.40`). A file without one takes
   `mtp-<model file name>` from its folder, or the only MTP head there; `--mtp-model PATH` names another head file and
   wins over both. Without either flag nothing is drafted. The head drafts one token a step (an attention layer and a

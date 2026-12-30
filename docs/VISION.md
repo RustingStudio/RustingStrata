@@ -12,6 +12,7 @@ GGUF). The general flag reference is in [USAGE.md](USAGE.md).
 | Gemma 4 (`gemma4v`) | the `gemma-4-26B-A4B` mmproj-F16 |
 | Gemma 4 unified (`gemma4uv`) | the `gemma-4-unified-0.8B-tiny` mmproj-f16 with its Q2_K text GGUF |
 | Inkling 2 | the Inkling 2 mmproj-F16 |
+| NemoChonk Nano (`pixtral`) | BF16 projector made by llama.cpp's converter, against Mistral's formulas in FP32 |
 | DeepSeek-V4.1-Flash-1214 (`deepseek41v`) | AtomicChat BF16 projector against PyTorch, synthetic decoder tests |
 
 DeepSeek needs the 1214 text shards and matching projector. The older 1017 text weights lack the image routing bias.
@@ -24,6 +25,24 @@ Run the projector check with the [AtomicChat GGUF](https://huggingface.co/Atomic
 ```bash
 STRATA_DS_MMPROJ=mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf cargo test --release --test vision deepseek41v_projector
 ```
+
+NemoChonk Nano takes images in all three commands, in `serve` in user and tool messages, without video. An image keeps its size up to
+1540 pixels on its longest side, which is 3025 tokens for a square, plus one for each line but the last and an end token
+(`STRATA_IMAGE_MAX_TOKENS` lowers that). It is prepared as mistral-common does it: turned as its EXIF orientation says, area
+averaging, transparent areas over white. A `data:` image travels in the request body, which `--max-body` limits (8 MiB by default, so
+about 6 MB of image). The projector is not part of the model's file: `convert_hf_to_gguf.py <release> --mistral-format --mmproj` makes it.
+With `--gpu` the encoder runs on the card. It takes up to 0.93 GB of VRAM during an image, which the expert cache lends it.
+
+- CUDA (RTX 30 and later), HIP and Vulkan with Mesa's RADV driver have kernels for it. An image of 1540 x 1540 takes a second on an RX
+  9070 XT. The weights (3.3 GB) stay in RAM where at least 3 GB more are free; else they are made ready from the file for each
+  image, which takes a second or two longer.
+- Other cards, NVIDIA with Vulkan among them, take its products and attentions one by one, and the host does the rest. The rows are as
+  exact, but it is slow: 16 s for 1120 x 560 and 87 s for 1540 x 1540 on an RTX 3060, 59 s for 1120 x 560 on a Steam Deck.
+  `STRATA_IMAGE_MAX_TOKENS` helps there.
+- Without `--gpu` the CPU takes 33 s and 5 minutes for these two (12 threads).
+
+Not tested: RX 7000. Its driver offers the same 16 x 16 matrices, and at the start a test asks where it keeps their elements
+(`layout_test`). If they are where the RX 9070 XT has them, the kernels for it run; if not, the slow way does.
 
 The target is the whole Qwen family: `qwen35`, `qwen35moe`, `qwen4exp`, `qwen3next`, `qwen3`, `qwen3moe`.
 
@@ -45,6 +64,8 @@ rustingstrata serve --model model.gguf --mmproj mmproj.gguf --gpu
 
 - In `generate`, each image goes where the prompt has `<image>`. Without `<image>`, all images go before the prompt.
 - `generate` is raw completion. A chat-tuned Gemma 4 needs its template in `--prompt`, or use `chat`.
+  NemoChonk goes on writing from the bare prompt; for an answer to a question give it the template too:
+  `--prompt '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]<image>What is this?[/INST]'`.
 - `chat` and `serve` use the model's `tokenizer.chat_template`. `--think` turns Gemma 4 thinking on.
 - Image files are png, jpeg or webp.
 
@@ -72,7 +93,7 @@ An `http(s)` image is fetched only from a public address:
 
 ## GPU
 
-With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CUDA or Vulkan. HIP runs Qwen3-VL's (Qwen4's projector) on the GPU, and the others were not run there.
+With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CUDA or Vulkan. HIP runs Qwen3-VL's (Qwen4's projector) and NemoChonk's on the GPU, and the others were not run there.
 
 - A 1024x768 image with the Qwen3.6-35B-A3B mmproj-BF16 on the RTX 3060 encodes in 4.1 to 4.5 s with CUDA and 3.8 to
   4.7 s with Vulkan, against 24 s on the CPU (12 threads).

@@ -8,8 +8,8 @@ layout(push_constant) uniform P { F32 q; F32 k; F32 v; F32 outp; uint n; uint nh
 // are f32 [n][nh][HD]. A workgroup takes 32 query rows of head gl_WorkGroupID.y (8 a warp) and walks the keys 32 at
 // a time through shared memory, one key a lane, with an online softmax. The 8 rows of a warp share each K and V load;
 // each lane keeps its own part of the softmax sum until the end. A key row takes HD + 1 floats so the 32 lanes, each
-// on its own key, hit 32 banks.
-shared float qs[32 * HD], vs[32 * HD], ks[32 * (HD + 1)], ps[4 * 256];
+// on its own key, hit 32 banks; the V rows take the K rows' place, so a head of 128 fits in 48 KiB.
+shared float qs[32 * HD], ks[32 * (HD + 1)], ps[4 * 256];
 void main() {
     uint h = gl_WorkGroupID.y, q0 = gl_WorkGroupID.x * 32u, lane = LANE, w = WARP, tid = gl_LocalInvocationID.x;
     uint n = p.n, ld = p.nh * HD;
@@ -26,10 +26,8 @@ void main() {
     for (uint k0 = 0u; k0 < n; k0 += 32u) {
         barrier();
         for (uint i = tid; i < 32u * HD; i += 128u) {
-            uint r = i / HD, d = i - r * HD, g = (k0 + r) * ld + h * HD + d;
-            bool inr = k0 + r < n;
-            ks[r * (HD + 1u) + d] = inr ? p.k.v[g] : 0.0;
-            vs[i] = inr ? p.v.v[g] : 0.0;
+            uint r = i / HD, d = i - r * HD;
+            ks[r * (HD + 1u) + d] = k0 + r < n ? p.k.v[(k0 + r) * ld + h * HD + d] : 0.0;
         }
         barrier();
         bool valid = k0 + lane < n;
@@ -50,10 +48,15 @@ void main() {
             ps[w * 256u + r * 32u + lane] = e;
         }
         barrier();
+        for (uint i = tid; i < 32u * HD; i += 128u) {
+            uint r = i / HD, d = i - r * HD;
+            ks[r * (HD + 1u) + d] = k0 + r < n ? p.v.v[(k0 + r) * ld + h * HD + d] : 0.0;
+        }
+        barrier();
         for (uint j = 0u; j < 32u; j++) {
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
                 if (lane + 32u * c >= HD) continue;
-                float vv = vs[j * HD + lane + 32u * c];
+                float vv = ks[j * (HD + 1u) + lane + 32u * c];
                 [[unroll]] for (uint r = 0u; r < 8u; r++) o[r][c] = fma(ps[w * 256u + r * 32u + j], vv, o[r][c]);
             }
         }

@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 x; U32 o; U32 r; uint n; } p;
+
+// The floats x[0, n) (n even) as halves at o, to the nearest; with r also what that leaves of them, times 2048.
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (2 * i >= p.n) return;
+    vec2 v = vec2(p.x.v[2 * i], p.x.v[2 * i + 1]), h = vec2(rh(v.x), rh(v.y));
+    p.o.v[i] = packFloat2x16(f16vec2(h));
+    if (uint64_t(p.r) != 0) p.r.v[i] = packFloat2x16(f16vec2((v - h) * 2048.0));
+}

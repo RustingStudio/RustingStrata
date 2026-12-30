@@ -1,0 +1,30 @@
+#version 460
+layout(local_size_x = 256) in;
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(push_constant) uniform P { FV4 x; FV4 y; FV4 w; UV4 o; uint n; float eps; } p;
+
+// For row = workgroup of n values (a multiple of 8, at most 4096): x += y, then o = x / sqrt(mean(x^2) + eps) * w as halves.
+// A lane keeps its up to 16 sums between the two.
+void main() {
+    uint xo = gl_WorkGroupID.x * (p.n / 4), at = 2 * gl_LocalInvocationID.x;
+    vec4 v[4];
+    float s = 0.0;
+    [[unroll]] for (uint j = 0; j < 4; j++) {
+        uint i = at + (j & 1) + 512 * (j >> 1);
+        v[j] = vec4(0.0);
+        if (i >= p.n / 4) continue;
+        v[j] = p.x.v[xo + i] + p.y.v[xo + i];
+        p.x.v[xo + i] = v[j];
+        s += dot(v[j], v[j]);
+    }
+    float inv = inversesqrt(block_sum(s) / float(p.n) + p.eps);
+    [[unroll]] for (uint j = 0; j < 2; j++) {
+        uint i = at + 512 * j;
+        if (i >= p.n / 4) continue;
+        vec4 a = v[2 * j] * inv * p.w.v[i], b = v[2 * j + 1] * inv * p.w.v[i + 1];
+        p.o.v[(xo + i) / 2] = uvec4(packFloat2x16(f16vec2(a.xy)), packFloat2x16(f16vec2(a.zw)), packFloat2x16(f16vec2(b.xy)), packFloat2x16(f16vec2(b.zw)));
+    }
+}

@@ -5252,3 +5252,119 @@ fn metal_codex_review_regressions() {
         assert_eq!(down::<f32>(g, &dy), vec![0.0, 0.0], "empty physical matrix indirect gemv_rows must emit 0.0");
     }
 }
+/// The operations of the image encoders that work in f16 (`to_f16` to `vit_attn_x16`) and `vit_attn`, each against plain f64 code. Sizes
+/// leave partial tiles: 256 rows a tile in the products, 64 keys in the attention.
+#[test]
+fn f16_encoder_ops_match_cpu() {
+    use half::f16;
+    let f = |x: &[f16]| x.iter().map(|v| v.to_f32() as f64).collect::<Vec<_>>();
+    let halves = |g: &dyn Backend, b: &rusting_strata::backend::Buf| down::<u16>(g, b).into_iter().map(f16::from_bits).collect::<Vec<_>>();
+    let up16 = |g: &dyn Backend, v: &[f32]| up(g, &v.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>());
+    let near = |what: &str, got: &[f64], want: &[f64], tol: f64| {
+        assert_eq!(got.len(), want.len(), "{what}");
+        let (e, s) = got.iter().zip(want).fold((0.0, 0.0), |(e, s), (a, b)| (e + (a - b) * (a - b), s + b * b));
+        eprintln!("  {what}: relative error {:.1e}", (e / s).sqrt());
+        assert!((e / s).sqrt() < tol, "{what}: relative error {:.1e}, not under {tol:.0e}", (e / s).sqrt());
+    };
+    let rnd = |n: usize, seed: u32, size: f32| {
+        let mut s = seed;
+        (0..n).map(|_| { s = s.wrapping_mul(1664525).wrapping_add(1013904223); ((s >> 9) as f32 / 4194304.0 - 1.0) * size }).collect::<Vec<f32>>()
+    };
+    let _gpu = common::gpu_lock();
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        eprintln!("backend {bk}");
+        // Rounding, and what it leaves: together they are x to about 22 bits.
+        let x = rnd(3000, 1, 90.0);
+        let (gx, gh, gr) = (up(g, &x), g.zeros::<u16>(3000).unwrap(), g.zeros::<u16>(3000).unwrap());
+        g.to_f16(gx.addr(), gh.addr(), gr.addr(), 3000).unwrap();
+        let (h, r) = (halves(g, &gh), halves(g, &gr));
+        assert!(h.iter().zip(&x).all(|(h, &x)| *h == f16::from_f32(x)), "to_f16 rounds to the nearest");
+        near("to_f16 with its rest", &h.iter().zip(&r).map(|(h, r)| h.to_f32() as f64 + r.to_f32() as f64 / 2048.0).collect::<Vec<_>>(), &x.iter().map(|&v| v as f64).collect::<Vec<_>>(), 1e-6);
+        // x += y and its norm.
+        let (n, rows) = (640usize, 5usize);
+        let (x, y, w) = (rnd(n * rows, 2, 3.0), rnd(n * rows, 3, 3.0), rnd(n, 4, 1.0));
+        let (gx, gy, gw, go) = (up(g, &x), up(g, &y), up(g, &w), g.zeros::<u16>(n * rows).unwrap());
+        g.add_norm_f16(gx.addr(), gy.addr(), gw.addr(), go.addr(), n, rows, 1e-5).unwrap();
+        let sum: Vec<f64> = x.iter().zip(&y).map(|(a, b)| *a as f64 + *b as f64).collect();
+        near("add_norm_f16: the sum", &down::<f32>(g, &gx).iter().map(|&v| v as f64).collect::<Vec<_>>(), &sum, 1e-6);
+        let want: Vec<f64> = sum.chunks_exact(n).flat_map(|r| {
+            let k = 1.0 / (r.iter().map(|v| v * v).sum::<f64>() / n as f64 + 1e-5).sqrt();
+            r.iter().zip(&w).map(|(v, w)| v * k * *w as f64).collect::<Vec<_>>()
+        }).collect();
+        near("add_norm_f16", &f(&halves(g, &go)), &want, 5e-4);
+        // The gated middle, made smaller.
+        let (n, rows) = (1024usize, 3usize);
+        let x = rnd(2 * n * rows, 5, 9.0);
+        let (gx, go, gr) = (up(g, &x), g.zeros::<u16>(n * rows).unwrap(), g.zeros::<u16>(n * rows).unwrap());
+        g.swiglu_f16(gx.addr(), go.addr(), gr.addr(), n, rows, 0.25).unwrap();
+        let want: Vec<f64> = x.chunks_exact(2 * n).flat_map(|r| (0..n).map(|i| { let v = r[i] as f64; v / (1.0 + (-v).exp()) * r[n + i] as f64 * 0.25 }).collect::<Vec<_>>()).collect();
+        let (h, r) = (f(&halves(g, &go)), f(&halves(g, &gr)));
+        near("swiglu_f16", &h, &want, 5e-4);
+        near("swiglu_f16 with its rest", &h.iter().zip(&r).map(|(h, r)| h + r / 2048.0).collect::<Vec<_>>(), &want, 1e-5);
+        // Q, K and V side by side: the first two turned, V in tiles.
+        let (n, nh, hd) = (200usize, 3usize, 128usize);
+        let ld = nh * hd;
+        let qkv = rnd(3 * n * ld, 6, 1.5);
+        let tab: Vec<f32> = rnd(n * hd / 2, 7, 3.0).iter().flat_map(|a| [a.cos(), a.sin()]).collect();
+        let (gx, gt) = (up(g, &qkv), up(g, &tab));
+        let [gq, gk] = [(); 2].map(|_| g.zeros::<u16>(n * ld).unwrap());
+        let gv = g.zeros::<u16>(n.next_multiple_of(64) * ld).unwrap();
+        g.vit_rope_tab(gx.addr(), 3 * ld, gt.addr(), gq.addr(), n, nh, hd).unwrap();
+        g.vit_rope_tab(gx.addr() + 4 * ld as u64, 3 * ld, gt.addr(), gk.addr(), n, nh, hd).unwrap();
+        g.vit_v_tiles(gx.addr() + 8 * ld as u64, 3 * ld, gv.addr(), n, nh, hd).unwrap();
+        let turned = |part: usize| -> Vec<f64> {
+            (0..n * ld).map(|i| {
+                let (t, c) = (i / ld, i % ld);
+                let (at, a) = ((3 * t + part) * ld + c, t * hd + c % hd);
+                let v = |i: usize| qkv[i] as f64;
+                if c % 2 == 0 { v(at) * tab[a] as f64 - v(at + 1) * tab[a + 1] as f64 } else { v(at - 1) * tab[a] as f64 + v(at) * tab[a - 1] as f64 }
+            }).collect()
+        };
+        let (q, k) = (turned(0), turned(1));
+        near("vit_rope_tab", &f(&halves(g, &gq)), &q, 5e-4);
+        near("vit_rope_tab, second part", &f(&halves(g, &gk)), &k, 5e-4);
+        let v = |t: usize, h: usize, d: usize| if t < n { qkv[(3 * t + 2) * ld + h * hd + d] as f64 } else { 0.0 };
+        let want: Vec<f64> = (0..n.next_multiple_of(64) * ld).map(|i| v(i / (64 * ld) * 64 + i % 64, i / (64 * hd) % nh, i / 64 % hd)).collect();
+        near("vit_v_tiles", &f(&halves(g, &gv)), &want, 5e-4);
+        let scale = 1.0 / (hd as f64).sqrt();
+        {
+            let mut want = vec![0f64; n * ld];
+            for h in 0..nh {
+                for i in 0..n {
+                    let s: Vec<f64> = (0..n).map(|j| (0..hd).map(|d| q[i * ld + h * hd + d] * k[j * ld + h * hd + d]).sum::<f64>() * scale).collect();
+                    let top = s.iter().cloned().fold(f64::MIN, f64::max);
+                    let e: Vec<f64> = s.iter().map(|x| (x - top).exp()).collect();
+                    let z: f64 = e.iter().sum();
+                    for d in 0..hd { want[i * ld + h * hd + d] = (0..n).map(|j| e[j] / z * v(j, h, d)).sum(); }
+                }
+            }
+            let (whole, half) = (g.zeros::<f32>(n * ld).unwrap(), g.zeros::<u16>(n * ld).unwrap());
+            // `vit_attn` takes heads of 128 on every card: the encoder's way without `vit_attn_x16`.
+            let f32s = |x: &[f64]| up(g, &x.iter().map(|&v| v as f32).collect::<Vec<_>>());
+            let vs: Vec<f64> = (0..n * ld).map(|i| v(i / ld, i % ld / hd, i % hd)).collect();
+            let (fq, fk, fv) = (f32s(&q), f32s(&k), f32s(&vs));
+            g.vit_attn(fq.addr(), fk.addr(), fv.addr(), whole.addr(), n, nh, hd, scale as f32).unwrap();
+            near("vit_attn", &down::<f32>(g, &whole).iter().map(|&v| v as f64).collect::<Vec<_>>(), &want, 2e-3);
+            if !g.vit_x16_ok(hd) { eprintln!("  SKIP: {bk}: no vit_attn_x16"); continue; }
+            g.vit_attn_x16(gq.addr(), gk.addr(), gv.addr(), whole.addr(), false, n, nh, hd, scale as f32).unwrap();
+            g.vit_attn_x16(gq.addr(), gk.addr(), gv.addr(), half.addr(), true, n, nh, hd, scale as f32).unwrap();
+            near("vit_attn_x16", &down::<f32>(g, &whole).iter().map(|&v| v as f64).collect::<Vec<_>>(), &want, 2e-3);
+            near("vit_attn_x16 to f16", &f(&halves(g, &half)), &want, 2e-3);
+        }
+        // The product: rows and positions that leave partial tiles, x rows and y rows apart.
+        for (rows, cols, n) in [(328usize, 192usize, 300usize), (8, 64, 1)] {
+            let (w, x) = (rnd(rows * cols, 8, 0.3), rnd(n * (cols + 8), 9, 2.0));
+            let t = GpuTensor::new(GgmlType::F16, rows, cols, up16(g, &w)).with_scale(0.5);
+            if !g.gemm_x16_ok(&t) { eprintln!("  SKIP: {bk}: no gemm_x16"); break; }
+            let (gx, ys) = (up16(g, &x), rows + 4);
+            let gy = up(g, &vec![7f32; n * ys]);
+            g.gemm_x16(&t, n, gx.addr(), cols + 8, gy.addr(), ys).unwrap();
+            let y = down::<f32>(g, &gy);
+            assert!(y.chunks_exact(ys).all(|r| r[rows..].iter().all(|&v| v == 7.0)), "gemm_x16 writes past its rows");
+            let r16 = |v: f32| f16::from_f32(v).to_f64();
+            let want: Vec<f64> = (0..n * rows).map(|i| 0.5 * (0..cols).map(|j| r16(w[i % rows * cols + j]) * r16(x[i / rows * (cols + 8) + j])).sum::<f64>()).collect();
+            near("gemm_x16", &y.chunks_exact(ys).flat_map(|r| r[..rows].iter().map(|&v| v as f64)).collect::<Vec<_>>(), &want, 1e-5);
+        }
+    }
+}
