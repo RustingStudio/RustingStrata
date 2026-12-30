@@ -338,12 +338,12 @@ pub fn chat(
 /// The chat of `rustingstrata serve` for gemma4 (see `serve::Own`): one request at a time, JSON or SSE.
 /// Greedy only (sampling is not applied); prompt + reply limited
 /// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
-/// `mmproj` when given.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>) -> anyhow::Result<crate::serve::Own<'a>> {
+/// `mmproj` when given. With `mtp` a reply drafts, except under a grammar.
+pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, mtp: Mtp) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     use std::io::Write;
     gpu_defaults();
-    let mut m = forward::Gemma4Model::new(g)?;
+    let mut m = forward::Gemma4Model::with_mtp(g, mtp)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
     let stop = stop_ids(tok);
@@ -423,12 +423,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let stream = q.stream;
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
+        let d0 = m.drafts();
         // `decode_greedy` finishes with "stop" when the callback ends the reply.
         let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
             let t = hold.push(t);
             (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
         });
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done,
+                                       drafts: crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::Mtp, false), d0, m.drafts()) };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if stream {

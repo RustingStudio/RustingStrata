@@ -156,5 +156,16 @@ Batched prefill with the pool (2026-12-17, branch gemma4/unscrew = expert-pool +
 - Decode, 25-token prompt, -n 128, settled profile: the scratch costs about 100 slots and 0.2-0.3 ms/token (HIP
   11.4-11.6 against 11.2-11.3 with `STRATA_G4_CHUNK=1`, Vulkan 11.8-12.0 against 11.5-11.7).
 
-Not done: a K/V ring for the sliding layers (every layer allocates the whole context), serve integration, `--pin`
-for the Gemma worker, CUDA runs, a CPU share of the missed experts in the prefill.
+Steps of several tokens and the MTP drafter (2026-12-29):
+- `GpuG4::step` takes up to 4 rows. Their logits have the bits of single steps, over a compaction of the sliding caches
+  and after rejected rows too. The CPU worker's loop is the one Qwen uses; Gemma adds its `many`.
+- `gpu_mtp.rs` runs the drafter on the target's K/V rows: its sliding layers on layer 28, its full layer on layer 29, every
+  draft of a round at the position of the token it starts from, which has no key yet. One readback a draft: 1.15 ms on
+  Vulkan, 1.4 ms on HIP, where the logits are read whole (no `topk_rows`).
+- Against llama.cpp on a fixed text the first draft is the same on 97 to 98 of 100 positions, past the window on 80 of 80.
+- Speed: [MODELS.md](MODELS.md#draft-with-the-mtp-file). The prompt is slower only by the experts that lost their slot:
+  at 512 tokens 1331 to 1341 experts staged ran at 506-513 tok/s, 1483 to 1494 at 456-465, and at equal slots on HIP both
+  arms at 617-649.
+
+Not done: `--pin` for the Gemma worker, CUDA runs, a CPU share of the missed experts in the prefill, drafts without a
+readback between them (the token's embedding would have to be looked up on the card).

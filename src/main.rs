@@ -7260,7 +7260,6 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     engine.take_sampling(&g);
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
-    if arch == "gemma4" && engine.mtp_model.is_some() { say!("warning: serve decodes '{arch}' without drafts: --mtp-model is ignored"); }
     let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
     if own { engine.prepare_own_kv(false)?; }
     engine.own_calib(model);
@@ -7277,10 +7276,14 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
-        aux_g = if arch == rusting_strata::nemochonk::ARCH { open_mtp_gguf(engine.nemo_head_path())? } else { None };
+        aux_g = match arch {
+            rusting_strata::nemochonk::ARCH => open_mtp_gguf(engine.nemo_head_path())?,
+            "gemma4" => open_mtp_gguf(engine.g4_mtp_path())?,
+            _ => None,
+        };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
-            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
+            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref(), engine.g4_mtp(&aux_g))?,
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
             "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,

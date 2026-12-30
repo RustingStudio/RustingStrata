@@ -259,7 +259,41 @@ STRATA_G4_RESIDENT=1 rustingstrata chat --model <file>.gguf --vram-margin 512 --
   for the first pairs and huge afterwards. Only device 0 is used. `--pin` is not applied to the Gemma worker.
 - With a control vector loaded the switch is ignored and the model runs as it does without it; a line in the log says so.
 - Backends: Vulkan and HIP were run on an RX 9070 XT. The new CUDA kernels compile with NVRTC 12.9 for sm_70, sm_75
-  and sm_80 (`cargo test --lib cuda::tests::nvrtc`) and were never run on an NVIDIA card. `serve` was not tried.
+  and sm_80 (`cargo test --lib cuda::tests::nvrtc`) and were never run on an NVIDIA card.
+- `serve` uses the switch too, one request at a time as without it.
+
+#### Draft with the MTP file
+
+```bash
+STRATA_G4_RESIDENT=1 rustingstrata serve --model gemma-4-26B-A4B-it-UD-Q4_K_M.gguf \
+  --mtp-model mtp-gemma-4-26B-A4B-it-Q8_0.gguf --mtp 2
+```
+
+`--mtp-model` names the drafter, a separate 0.46 GB file (architecture `gemma4-assistant`). `generate`, `chat`, `serve` and
+`bench` use it, in the resident decode only; without `STRATA_G4_RESIDENT=1` it is ignored with a warning.
+
+- `--mtp N` drafts up to N tokens a step, at most 3. `--mtp-model` alone means 1, `--mtp 0` does not load the file.
+  The file is not looked for next to the model.
+- The model checks the drafts together with the token before them, and a draft that is its own greedy choice costs no
+  step. The text is the one without drafts as long as the experts sit in the same place; the drafter takes the room of
+  about 120 experts, and an expert that moves between card and CPU can flip a near tie.
+- A run of drafts the drafter gives less than 0.7 is not checked.
+- Fewer experts in VRAM also slow the prompt: 512 tokens were read 8-10% slower with the drafter loaded.
+- A reply under a grammar takes no drafts. Images work. `timings` carry `draft_n` and `draft_n_accepted`.
+- The drafts attend to the target's own KV cache, so the drafter adds no cache.
+
+Decode on an RX 9070 XT (16 GB), UD-Q4_K_M, `--vram-margin` 3072, 320 tokens a reply (about 1000 for the code edit),
+median of three runs in tok/s:
+
+| | Vulkan: none | 1 draft | 2 drafts | HIP: none | 1 draft | 2 drafts |
+|---|---|---|---|---|---|---|
+| English prose | 66.7 | 85.1 | 87.2 | 64.0 | 78.3 | 82.7 |
+| German prose | 70.5 | 83.4 | 92.2 | 71.5 | 78.5 | 87.2 |
+| Code | 62.9 | 81.9 | 94.5 | 59.2 | 74.4 | 88.5 |
+| Reasoning | 67.3 | 92.2 | 108.0 | 66.1 | 87.1 | 101.3 |
+| Code edit | 75.0 | 112.1 | 135.4 | 76.8 | 106.4 | 127.1 |
+
+#### Speed and accuracy
 
 Measured on an RX 9070 XT (16 GB) with `--vram-margin 512` and the UD-Q4_K_M file, on Vulkan and HIP:
 
