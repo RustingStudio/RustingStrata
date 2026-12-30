@@ -120,6 +120,8 @@ as much prefill but decodes 8 % slower, since its buffer keeps the slots all the
 
 Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
 activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
+On gfx1200 and gfx1201 (RDNA4) `gemmi_r_*` runs the large ones: it unpacks each weight straight into the registers of the
+matrix cores instead of through shared memory, with the same bits.
 It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:
 
 | | pp 512 | pp 4096 |
@@ -434,7 +436,7 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. Prefill at pp 1024: 737 tok/s, against 1684. |
 | `STRATA_HIP_RDNA2=1` | Enable int8 prefill and wave32 QSA gather on gfx1030..gfx1032. This can change greedy output. `STRATA_NO_DP4A=1` disables both. |
 | `STRATA_MMQ=types` | The weight types the dense int8 prefill GEMM keeps for. Empty is the f16 GEMM for all. |
-| `STRATA_Q6K_REPACK=1` | Dense Q6_K weights are repacked to int8 in a scratch of at most 34 MB before the int8 prefill GEMM. Same output; prefill about 1.5-2.5 % faster on Qwen3.8-Flash-Next, +34 MB VRAM. |
+| `STRATA_Q6K_REPACK=1` | Dense Q6_K weights are repacked to int8 in a scratch of at most 34 MB before the int8 prefill GEMM. No effect on RDNA4, whose default is faster. Same output; prefill about 1.5-2.5 % faster on Qwen3.8-Flash-Next, +34 MB VRAM. |
 | `STRATA_DS_ARENA=0` | DeepSeek-style models (NemoChonk, GigaChat 4, ...) on HIP: one allocation per cached expert matrix, dense matrix (those over 16 MiB always have their own) and small per-layer vector, instead of shared 64, 64 and 4 MiB chunks. Each allocation rounds up to 2 MiB. |
 | `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
