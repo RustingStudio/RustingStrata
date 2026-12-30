@@ -1820,7 +1820,7 @@ impl<'a> GpuModel<'a> {
                 else { "unsupported KV modes (turbo/q5)".to_string() };
             crate::say!("gpu_model: --kv-stream is not used here ({why}); the contiguous caches are");
         }
-        let kvrt = if paged_kv {
+        let mut kvrt = if paged_kv {
             let n_pl = range.clone().filter(|&il| c.layers[il] == LayerKind::Attn).count();
             // The head rides the pool as one more logical layer (its KV rows are the model's: same hd, same mode).
             let n_lay = n_pl + head_paged as usize;
@@ -1834,7 +1834,7 @@ impl<'a> GpuModel<'a> {
             // extra slots instead of re-streaming them every token.
             let mib = std::env::var("STRATA_KV_RESIDENT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let mib_decode = std::env::var("STRATA_KV_RESIDENT_MIB_DECODE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-            let free_w = free0.saturating_sub(part_weight_bytes(m, range.clone(), last) + vram_margin);
+            let free_w = free0.saturating_sub(part_weight_bytes(m, range.clone(), last, gpu.has_lora_rows(), TMAX) + vram_margin);
             let resident = if mib > 0 { mib * (1 << 20) } else { free_w / 4 };
             let per_cell = n_lay * (k_row + v_row);
             let n_slots = crate::kv_stream::KvStream::slots_for(resident, per_cell).min(n_pages.max(1));
@@ -2634,18 +2634,6 @@ impl<'a> GpuModel<'a> {
             host_pinned += if ds.host_pinned { ds.host_slab.len() } else { 0 };
             host_mapped += ds.host_slab.len();
         }
-        // The paged host store is host RAM; its bytes go on the pinned line when registered, the mapped line otherwise.
-        let mut kv_mapped_host = kv_usage.host_bytes;
-        let mut paged_kv_pinned_bytes = 0usize;
-        if let Some(rt) = &kvrt {
-            if rt.pool.is_pinned() {
-                host_pinned += rt.pool.layout.host_bytes();
-                host_mapped -= rt.pool.layout.host_bytes();
-                paged_kv_pinned_bytes = rt.pool.layout.host_bytes();
-            } else {
-                kv_mapped_host += rt.pool.layout.host_bytes();
-            }
-        }
         ledger.update_host_memory(0, host_pinned, 0, host_mapped);
         ledger.reconcile(free1);
 
@@ -2840,6 +2828,18 @@ impl<'a> GpuModel<'a> {
             stream.pin_slab(&*gpu);
             if stream.host_pinned && !was_pinned {
                 ledger.update_host_memory(0, stream.host_slab.len(), 0, 0);
+            }
+        }
+        // A failed load must never drop an mmap still registered for DMA. Only pin after
+        // the last fallible allocation, when GpuModel will drain and unregister it.
+        let mut kv_mapped_host = kv_usage.host_bytes + kv_usage.paged_host_bytes;
+        let mut paged_kv_pinned_bytes = 0;
+        if let Some(rt) = &mut kvrt {
+            rt.pool.pin(&*gpu);
+            if rt.pool.is_pinned() {
+                paged_kv_pinned_bytes = kv_usage.paged_host_bytes;
+                kv_mapped_host -= paged_kv_pinned_bytes;
+                ledger.update_host_memory(0, paged_kv_pinned_bytes, paged_kv_pinned_bytes, 0);
             }
         }
         let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
@@ -8261,7 +8261,7 @@ mod tests {
         // 2. Poisoned cache refuses both decode (`layer`) and prefill (`prefill_chunk_to`) MoE forward cleanly.
         state.fail_alloc.store(false, Relaxed);
         let layer_err = gm
-            .layer(0, &gm.layers[0], &gm.x, 0, gm.step_buf.addr(), gm.worker.as_ref(), 1, 0, 0, false, false)
+            .layer(0, &gm.layers[0], &gm.x, 0, gm.step_buf.addr(), gm.worker.as_ref(), 1, 0, 0, false, false, None)
             .unwrap_err();
         assert!(
             layer_err.to_string().contains("expert cache is poisoned")

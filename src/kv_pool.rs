@@ -172,21 +172,19 @@ impl KvPool {
         // neighbour. An anonymous mmap is empty-page-backed, page-aligned, and rounded whole in length.
         let host_len = layout.host_bytes();
         let host = MmapOptions::new().len(host_len.max(1)).map_anon().context("kv_pool: map the host store")?;
-        let mut host_pinned = match gpu.pin_host_rw(&host[..host_len]) {
-            Ok(pinned) => pinned,
-            Err(e) => {
-                crate::say!("kv_pool: the host store is not pinned ({e:#}); the paged KV stream-ins copy through the ring, slower");
-                false
-            }
-        };
-        if !host_pinned {
-            crate::say!("kv_pool: the host store is not pinned; the paged KV stream-ins copy through the ring, slower");
-        }
-        Ok(KvPool { layout, pool_k, pool_v, ring_k, ring_v, host, host_len, host_pinned })
+        Ok(KvPool { layout, pool_k, pool_v, ring_k, ring_v, host, host_len, host_pinned: false })
     }
 
-    /// Unpin the host store after the caller drained the backend queues. Calling it without a drain could unpin
-    /// memory an in-flight DMA still reads or writes.
+    /// Register only once the owner can guarantee a queue drain and unpin on drop.
+    /// Standalone pools and Inkling use the backend's staged transfers.
+    pub(crate) fn pin(&mut self, gpu: &dyn Backend) {
+        if self.host_pinned { return; }
+        match gpu.pin_host_rw(&self.host[..self.host_len]) {
+            Ok(pinned) => self.host_pinned = pinned,
+            Err(e) => crate::say!("kv_pool: host registration failed ({e:#}), using staged copies"),
+        }
+    }
+
     pub fn is_pinned(&self) -> bool { self.host_pinned }
 
     pub fn unpin(&mut self, gpu: &dyn Backend) {

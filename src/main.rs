@@ -359,7 +359,7 @@ struct Engine {
     /// full-context cache (~512 MB at ctx 524288 q8 hd 256) for the expert cache instead.
     #[arg(long)]
     kv_stream_mtp: bool,
-    /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
+    /// GPU backend (cuda, vulkan, hip or metal). Defaults to Metal on macOS, otherwise CUDA then Vulkan.
     #[arg(long)]
     backend: Option<String>,
     /// GPU index, or several separated by commas (such as 0,1) to split the layers over those GPUs in proportion to

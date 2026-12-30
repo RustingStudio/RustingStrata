@@ -182,6 +182,12 @@ const SPV: &[(&str, &[u8])] = &[
 /// Whether `attn_sel_cm` was refused once.
 static ATTN_CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// These are optional half-precision paths. The encoder has a separate full-precision
+// path and the experimental accumulator is selected only on shaderFloat16 devices.
+fn requires_fp16(name: &str) -> bool {
+    matches!(name, "gemm_f_mm_f16" | "to_f16" | "swiglu_f16" | "add_norm_f16" | "vit_rope_tab" | "vit_v_tiles")
+}
+
 /// Kernels using half/f16 helpers, built with `-DNO_FP16` by `tools/gen_spirv.sh` for devices without `shaderFloat16`.
 const SPV_NOFP16: &[(&str, &[u8])] = &[
     ("attn_decode", include_bytes!("spv/attn_decode_nofp16.spv")),
@@ -205,11 +211,14 @@ const SPV_NOFP16: &[(&str, &[u8])] = &[
     ("gemv_q", include_bytes!("spv/gemv_q_nofp16.spv")),
     ("hc_up_mix_q", include_bytes!("spv/hc_up_mix_q_nofp16.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn_nofp16.spv")),
+    ("ink_attn_paged", include_bytes!("spv/ink_attn_paged_nofp16.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill_nofp16.spv")),
+    ("ink_attn_prefill_paged", include_bytes!("spv/ink_attn_prefill_paged_nofp16.spv")),
     ("ink_attn_prefill_tile", include_bytes!("spv/ink_attn_prefill_tile_nofp16.spv")),
     ("ink_attn_verify", include_bytes!("spv/ink_attn_verify_nofp16.spv")),
     ("ink_attn_verify_1p", include_bytes!("spv/ink_attn_verify_1p_nofp16.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp16.spv")),
+    ("ink_clip_paged", include_bytes!("spv/ink_clip_paged_nofp16.spv")),
     ("ink_conv_clip_kv", include_bytes!("spv/ink_conv_clip_kv_nofp16.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp16.spv")),
     ("moe_down_combine", include_bytes!("spv/moe_down_combine_nofp16.spv")),
@@ -231,6 +240,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("hc_up_mix_q", include_bytes!("spv/hc_up_mix_q_nofp64.spv")),
     ("hc_write_norm", include_bytes!("spv/hc_write_norm_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
+    ("ink_clip_paged", include_bytes!("spv/ink_clip_paged_nofp64.spv")),
     ("ink_conv_clip_kv", include_bytes!("spv/ink_conv_clip_kv_nofp64.spv")),
     ("ink_mix_norm_q", include_bytes!("spv/ink_mix_norm_q_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
@@ -1593,6 +1603,7 @@ impl Inner {
     /// The pipeline of kernel `name` with specialization constants `spec` (ids 0, 1, ...), created on first use.
     fn pipeline(&self, st: &mut State, name: &'static str, spec: &[u32]) -> anyhow::Result<vk::Pipeline> {
         if let Some(&p) = st.pipes.get(&(name, spec.to_vec())) { return Ok(p); }
+        ensure!(self.fp16 || !requires_fp16(name), "Vulkan kernel {name} requires shaderFloat16");
         let code: &[u8] = (if self.fp16 { None } else { SPV_NOFP16.iter().find(|s| s.0 == name) })
             .or_else(|| if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) })
             .or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1;
@@ -2727,8 +2738,8 @@ impl Backend for Vk {
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, mut spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
-        if w.ty == GgmlType::MXFP8 && crate::nemochonk::forward::fast() {
-            // The sums round differently from gemv_f's, so only in NemoChonk's fast mode (no other model has the type).
+        if w.ty == GgmlType::MXFP8 && self.0.gfx11 && self.0.llama == 0 && crate::nemochonk::forward::fast() {
+            // Keep the reordered sums on RDNA in fast mode. On NVIDIA they exceed the BF16 comparison tolerance.
             // Two rows a subgroup and 8 subgroups a workgroup; a few-row matrix (a latency-bound call) one row a
             // workgroup, to spread over more of the GPU.
             let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
@@ -4556,7 +4567,7 @@ mod tests {
         for (name, bytes) in SPV {
             let caps = caps_of(name, bytes);
             if caps.contains(&CAP_FLOAT16) && !caps.contains(&CAP_COOP_MAT_KHR) {
-                assert!(SPV_NOFP16.iter().any(|s| s.0 == *name), "non-coop Float16 kernel {name} missing from SPV_NOFP16");
+                assert!(requires_fp16(name) || SPV_NOFP16.iter().any(|s| s.0 == *name), "non-coop Float16 kernel {name} missing from SPV_NOFP16");
             }
         }
     }

@@ -1,13 +1,10 @@
 # Paged KV streaming (`--kv-stream`)
 
-The KV cache of a long context does not have to fit in VRAM. With `--kv-stream`, the full-attention
-layers' KV lives in a VRAM-resident pool backed by a pinned host-RAM store: pages (256 tokens) move
-between the two over the copy engine while compute runs, so a context far larger than VRAM runs
-without OOM. Off by default — with it off, nothing about the output or the memory layout changes.
+With `--kv-stream`, full-attention layers keep a pool of 256-token pages in VRAM and move older pages to host RAM.
+The pool and its transfer buffers still need to fit on the card. The option is off by default.
 
-It works on the Vulkan and the HIP backend ([HIP.md](HIP.md)). The CUDA backend has the launchers for all six paged
-ops (the pool store, the decode and prefill attention, and Inkling 2's clip, decode and prefill) and compiles the paged
-kernels; they have not been run on an NVIDIA card yet — this repository's development box has no CUDA device.
+CUDA, Vulkan and HIP have paged kernels. Metal keeps contiguous caches. The main engine tries to pin the host
+store after loading succeeds. Inkling 2 and devices that decline registration use staged copies.
 
 ## How it works
 
