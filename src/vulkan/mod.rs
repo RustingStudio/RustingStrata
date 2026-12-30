@@ -1437,8 +1437,19 @@ impl Inner {
         Ok(c)
     }
 
+    /// Orders everything recorded so far before what follows (`HOST`: also before host reads).
+    fn barrier(&self, cb: vk::CommandBuffer, host: bool) {
+        let all = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        let (dst, dst_access) = if host { (vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ) } else {
+            (all, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
+        };
+        let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(dst_access);
+        unsafe { self.dev.cmd_pipeline_barrier(cb, all, dst, vk::DependencyFlags::empty(), &[m], &[], &[]) }
+    }
+
     /// Compute-only barrier (`COMPUTE_SHADER` -> `COMPUTE_SHADER`) to finish earlier GEMV reads of shared `Vk.1`
-    /// scratch before a subsequent batched `quant_xq` overwrites it (reused from upstream #701).
+    /// scratch before a subsequent batched `quant_xq` overwrites it.
     fn barrier_compute(&self, cb: vk::CommandBuffer) {
         let m = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -1455,18 +1466,6 @@ impl Inner {
             );
         }
     }
-
-    /// Orders everything recorded so far before what follows (`HOST`: also before host reads).
-    fn barrier(&self, cb: vk::CommandBuffer, host: bool) {
-        let all = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-        let (dst, dst_access) = if host { (vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ) } else {
-            (all, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
-        };
-        let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(dst_access);
-        unsafe { self.dev.cmd_pipeline_barrier(cb, all, dst, vk::DependencyFlags::empty(), &[m], &[], &[]) }
-    }
-
 
     /// Orders shader writes before a subsequent indirect compute dispatch (`DRAW_INDIRECT` + `COMPUTE_SHADER`).
     fn barrier_indirect(&self, cb: vk::CommandBuffer) {
@@ -1837,7 +1836,7 @@ impl Vk {
         let d = &self.0.dev;
         let writes_scratch = quant_xq_writes_scratch(name, &pc, self.1.addr());
         if st.batch && writes_scratch && st.batch_xq_used {
-            // Earlier batched GEMV(s) may still be reading the shared Vk.1 scratch buffer (upstream #701).
+            // Earlier batched GEMV(s) may still be reading the shared Vk.1 scratch buffer.
             self.0.barrier_compute(cb);
             #[cfg(test)]
             { st.batch_xq_prebarriers += 1; }
@@ -2744,7 +2743,6 @@ impl Backend for Vk {
                     st.batch = self.prev;
                     if !self.prev { st.batch_xq_used = false; }
                     st.batch_q8_1.clear();
-                    if !self.prev { st.batch_xq_used = false; }
                 }
             }
         }
@@ -2759,14 +2757,11 @@ impl Backend for Vk {
         let r = f();
         let mut st = self.0.st();
         st.batch = prev;
-        if !prev { st.batch_xq_used = false; }
+        st.batch_xq_used = false;
         st.batch_q8_1.clear();
-        if !prev { st.batch_xq_used = false; }
         guard.active = false;
-        if !prev {
-            let cb = self.0.cb(&mut st)?;
-            self.0.barrier(cb, false);
-        }
+        let cb = self.0.cb(&mut st)?;
+        self.0.barrier(cb, false);
         r
     }
     fn beside_overlaps(&self) -> bool { self.0.tq.is_some() }
@@ -4369,7 +4364,17 @@ impl Vk {
             let (vec_x, wgs, tiled, rpw, grid_x) = moe_gemv_f_dispatch(
                 self.6, self.0.moe_rpw_num, self.0.wave64, self.0.igpu, rows, cols, xg, x, x_stride,
             );
-            let spec = [&ws[..], &[vec_x as u32, wgs, tiled as u32]].concat();
+            // Keep upstream #710's exact spec keys for non-tiled wave32 dispatches so scalar/vec4
+            // pipelines share the generic key without duplicating defaults.
+            let spec = if tiled {
+                [&ws[..], &[vec_x as u32, wgs, 1]].concat()
+            } else if self.0.wave64 {
+                [&ws[..], &[vec_x as u32, wgs]].concat()
+            } else if vec_x {
+                [&ws[..], &[1]].concat()
+            } else {
+                ws.to_vec()
+            };
             self.invalidate_batch_q8_1_overlap(y, y_bytes);
             if pair.is_some() { self.invalidate_batch_q8_1_overlap(y.wrapping_add(y2 as u64), y_bytes); }
             return self.run("moe_gemv_f", &spec, [grid_x, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
