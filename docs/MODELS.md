@@ -499,6 +499,11 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   recently used experts, and the others are copied in two layers ahead. When decode resumes, the cache takes its slots
   back. `RADV_EXPERIMENTAL=transfer_queue` lets those copies run beside the compute. This needs a driver with sparse
   buffers; without them, or without `--arena`, experts stream through the three slots.
+- A short chunk needs only some of those experts. There the cache stays as it is, each layer copies the experts its router
+  picked, and meanwhile the CPU runs those that few tokens use. Which of the two ways is faster is estimated from the
+  chunks before: the share of experts they used, the copy rate and the times taken. The CPU's part
+  follows measured times, so a short prompt read twice can round differently and flip near ties; with `--fixed-experts` all of
+  these experts run on the card.
 - `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what is
   new, also when the client leaves the thinking out of the history.
 - A prompt is read in chunks of 8192 tokens. Where the card has no room for one, the chunk is halved for that prompt,
@@ -547,7 +552,7 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
 | `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8 |
-| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
+| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all. Unset, in Vulkan fast mode with `--arena`, the CPU takes those with at most 24 tokens, but no more than it gets through while the card copies the others, and none with `--fixed-experts` |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
 

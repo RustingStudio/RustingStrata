@@ -1482,6 +1482,10 @@ pub(crate) mod tests {
         pub(crate) pinned: std::sync::Mutex<Vec<(usize, usize)>>,
         unpinned: std::sync::Mutex<usize>,
     }
+    // What other programs hold of a test thread's card (`StubCard`): the kernel driver counts it, this process does not.
+    thread_local! { pub(crate) static OTHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    // The address ranges a test thread's card still hands out.
+    thread_local! { pub(crate) static RANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
     /// A card of `size` bytes that binds memory in portions (`portions_stub`).
     struct StubCard {
         size: usize,
@@ -1544,6 +1548,15 @@ pub(crate) mod tests {
         stub.copy = Some(Box::new(copy));
         stub.moved = Some(Box::new(moved));
         stub.card = Some(std::sync::Arc::new(StubCard { size, used: 0.into(), next: (1 << 40).into(), gone: Box::new(gone) }));
+        Box::new(stub)
+    }
+    /// `portions_stub` that names itself the Vulkan backend; nothing records its copies.
+    pub(crate) fn vulkan_portions_stub(size: usize) -> Box<dyn Backend> {
+        let mut stub = StubPin::new(|_| Ok(false), vec![]);
+        stub.copy = Some(Box::new(|_, _| Ok(())));
+        stub.moved = Some(Box::new(|_, _, _| ()));
+        stub.vulkan = true;
+        stub.card = Some(std::sync::Arc::new(StubCard { size, used: 0.into(), next: (1 << 40).into(), gone: Box::new(|_, _| ()) }));
         Box::new(stub)
     }
     impl StubPin {
@@ -1723,10 +1736,13 @@ pub(crate) mod tests {
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
         fn bind_granule(&self) -> usize { if self.card.is_some() { 256 << 10 } else { 0 } }
         fn portions(&self, bytes: usize, portion: usize, host: bool) -> anyhow::Result<Option<std::sync::Arc<dyn crate::backend::Portions>>> {
+            anyhow::ensure!(RANGES.get() > 0, "no address range");
+            RANGES.set(RANGES.get() - 1);
             Ok(self.card.as_ref().map(|c| std::sync::Arc::new(StubRange { card: c.clone(), addr: c.place(bytes), len: bytes, portion, host, pieces: Default::default() }) as _))
         }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.card.as_ref().map_or((1 << 30, 2 << 30), |c| (c.size - c.used(), c.size))) }
         fn mem_used(&self) -> Option<usize> { self.card.as_ref().map(|c| c.used()).or(self.used) }
+        fn free_now(&self) -> Option<usize> { self.card.as_ref().map(|c| c.size.saturating_sub(c.used() + OTHERS.get())) }
         fn sync(&self) -> anyhow::Result<()> { if let Some(g) = &self.rows { g.run(); } Ok(()) }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
             let v = vec![0u32; words.max(1)].into_boxed_slice();

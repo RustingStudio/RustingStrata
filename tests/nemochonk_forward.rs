@@ -419,6 +419,87 @@ fn iq2xxs_prompt_path_matches_host() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The two ways the experts off the card reach a prompt chunk with `--arena`, ahead of the routing and after it (without a
+/// loan of the expert cache, and into the one the chunk before took): the same logits after every token of a chunk of 200
+/// behind 2300, bit for bit while every expert runs on the card, and up to rounding where the CPU takes some. Then
+/// eight given tokens one by one, which read the caches and the recurrent state the chunk left. 128 experts, 2 a token, a
+/// quarter of them in VRAM, so a chunk finds experts there, misses some and leaves others out. In a child process: the
+/// budget is fixed when the GPU path opens.
+#[test]
+fn both_ways_to_the_experts_give_the_same_logits() {
+    if std::env::var_os("NEMO_TEST_WAYS").is_none() {
+        if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rusting_strata::deepseek::mat::dev_free();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "both_ways_to_the_experts_give_the_same_logits", "--nocapture"]).env("NEMO_TEST_WAYS", "1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{err}");
+        assert!(out.status.success() && (err.contains("some experts on the CPU: max diff") || err.contains("SKIP")), "the run in the child process failed");
+        return;
+    }
+    // SAFETY: this child runs only this test; set before the GPU path opens.
+    unsafe {
+        for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_CHUNK", "2300")] { std::env::set_var(k, v); }
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_ways_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_ways.gguf");
+    build_impl(&path, 7, Exps::F32, 128, 2, LAT, NFE, false);
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let (mut plain, mut exps) = (0usize, 0usize);
+    for t in g.tensors.values() { if t.name.contains("_exps") { exps += g.bytes(t).len() } else { plain += g.bytes(t).len() } }
+    // SAFETY: as above.
+    unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 4) as f64 / 1e9)) };
+    let mut m = NemoModel::new(&g).unwrap();
+    // `routed`: the way of the second chunk; `lent`: it finds the loan of the first; `cpu`: `STRATA_NEMO_CPUMIN`.
+    let mut run = |routed: bool, lent: bool, cpu: Option<&str>| {
+        // SAFETY: as above.
+        unsafe { match cpu { Some(n) => std::env::set_var("STRATA_NEMO_CPUMIN", n), None => std::env::remove_var("STRATA_NEMO_CPUMIN") } };
+        m.reset();
+        m.force_way(Some(false));
+        m.prefill(&toks(2300, 5)).unwrap();
+        if !m.chunk_ran().lent { return None; }
+        // A decode token ends the loan.
+        if !lent { m.step(5).unwrap(); } else { m.force_way(Some(true)); m.prefill(&[5; 60]).unwrap(); }
+        if lent { assert!(m.chunk_ran().lent && m.chunk_ran().routed); }
+        m.force_way(Some(routed));
+        let logits = m.prefill_all(&toks(200, 9)).unwrap();
+        let ran = m.chunk_ran();
+        assert_eq!((ran.routed, ran.lent), (routed, lent || !routed), "{ran:?}");
+        assert_eq!(logits.len(), 200);
+        Some((ran, logits, (0..8u32).map(|t| m.step((7 + 11 * t) % VOCAB as u32).unwrap()).collect::<Vec<_>>()))
+    };
+    let far = |a: &[Vec<f32>], b: &[Vec<f32>]| a.iter().zip(b).map(|(a, b)| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
+    }).fold(0f32, f32::max);
+    let Some((old, want, steps)) = run(false, false, Some("0")) else { return eprintln!("SKIP: the device lends no expert cache") };
+    assert!(old.missed > 0 && old.missed < old.off && old.on_cpu == 0, "{old:?}");
+    let mut given = vec![];
+    for (cpu, what) in [(Some("0"), "every expert on the card"), (Some("1"), "those of one token on the CPU"), (Some("1"), "the same again"), (None, "some experts on the CPU")] {
+        let (ran, got, then) = run(true, false, cpu).unwrap();
+        let used = got.iter().flatten().all(|x| x.is_finite());
+        eprintln!("after the routing, {what}: max diff {:.2e} of the logits' range over 200 tokens, {:.2e} over 8 more one by one; {ran:?}", far(&got, &want), far(&then, &steps));
+        assert!(used && ran.missed > 0 && ran.missed < ran.off, "{ran:?}");
+        if cpu == Some("1") { given.push((ran.on_cpu, got.clone())); }
+        if cpu == Some("0") { assert!(ran.on_cpu == 0 && got == want, "the card alone gives other logits: {ran:?}"); }
+        else { assert!((cpu.is_none() || ran.on_cpu > 0) && ran.on_cpu < ran.missed && far(&got, &want) <= 0.002, "{ran:?}"); }
+        assert!(far(&then, &steps) <= 0.002, "the tokens after the chunk");
+    }
+    assert!(given[0] == given[1], "a given `STRATA_NEMO_CPUMIN` does not follow the times");
+    // Into the loan of the chunk before: against the way ahead behind the same tokens.
+    let (_, got, then) = run(true, true, Some("0")).unwrap();
+    let (ran, want, steps) = run(false, true, Some("0")).unwrap();
+    eprintln!("after the routing, into the loan: max diff {:.2e}, then {:.2e}; {ran:?}", far(&got, &want), far(&then, &steps));
+    assert!(got == want && far(&then, &steps) <= 0.002);
+    let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
+    assert!(fell.is_empty(), "the on-card chunks ran {fell:?} through the host");
+    drop(m);
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A checkpoint, decode tokens whose rows the card's caches take, a restore, and a continuation short enough to run
 /// on the host (it puts no rows up): the next token on the card must read the continuation's rows there, not the
 /// rows the dropped decode tokens left at the same positions. Against the same pieces read afresh.

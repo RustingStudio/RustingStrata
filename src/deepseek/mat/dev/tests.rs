@@ -1090,6 +1090,89 @@ fn the_reserve_of_a_prompt_chunk_gives_way_to_plain_weights_and_stays_without_a_
     assert!(d.chunk_fits(room - 4096, 512, 2048) && !d.chunk_fits(room - 4096, 512, 2049));
 }
 #[test]
+fn what_other_programs_take_of_the_reserve_costs_as_many_experts_and_no_more() {
+    use crate::expert_cache::tests::{vulkan_portions_stub, OTHERS};
+    // A card full with 40 experts of 16 MiB, four a portion, and rows of 2.5 GiB, the room an arena leaves them: nothing is
+    // left but what stays free.
+    let (mib, unit, n, ctx, full_rows) = (1usize << 20, 16usize << 20, 40usize, 4096usize, 2560usize);
+    let data: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; unit]).collect();
+    let full = || {
+        OTHERS.set(0);
+        tier_set(None);
+        tier_plan(0, false);
+        let size = Dev::default().room_kept() + full_rows * mib + n * unit;
+        let mut d = Dev { free0: size, cache_limit: n * unit, ..Default::default() };
+        d.parts.push(test_part(vulkan_portions_stub(size), n * unit));
+        assert!(d.tier_open(unit));
+        for (i, m) in data.iter().enumerate() {
+            assert!(d.upload_expert(0, m, GgmlType::F32, 1, unit / 4, 1.0).is_some());
+            d.ex.insert(m.as_ptr() as usize, i);
+            d.exs.push((i as u32, m.as_ptr() as usize, i as u64, 1.0));
+        }
+        assert!(d.rows_ensure(&[(7, mib, false, full_rows)], ctx, 0, &mut |_| Some(())).unwrap());
+        assert_eq!((d.room_left(), d.exs.len()), (0, n));
+        d
+    };
+    // `rows` more MiB of rows.
+    let grow = |d: &mut Dev, rows: usize| d.rows_ensure(&[(7, mib, false, full_rows + rows)], ctx, 0, &mut |_| Some(()));
+    let bound = || tier().unwrap().lock().unwrap().range.bound() / PORTION;
+    // Alone on the card, 4 MiB of rows take one portion.
+    let mut d = full();
+    assert!(grow(&mut d, 4).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 4, 9));
+    // Another program holds 100 MiB of what stays free: they come back too, with the second portion.
+    let mut d = full();
+    OTHERS.set(100 * mib);
+    assert!(grow(&mut d, 4).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 8, 8));
+    // The next rows find 24 MiB there and take one portion for the rest.
+    assert!(grow(&mut d, 28).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 8, 8));
+    assert!(grow(&mut d, 68).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 12, 7));
+    // The buffers of a prompt chunk where the placement is settled, two portions of the arena free: one goes for them,
+    // and no expert leaves for what another program holds.
+    let mut d = full();
+    d.forget_rows(&[7]);
+    let held = big_alloc(&*d.parts[0].be, full_rows * mib - DECODE_ROOM).unwrap();
+    d.evict_to_arena(8 * unit);
+    OTHERS.set(100 * mib);
+    assert!(d.chunk_ensure(32 * mib, true, &mut |_| panic!("no expert may leave")));
+    assert_eq!((d.exs.len(), bound()), (n - 8, 10));
+    OTHERS.set(0);
+    assert!(d.chunk_ensure(32 * mib, true, &mut |_| Some(())));
+    assert_eq!((d.exs.len(), bound()), (n - 8, 9));
+    // The card has 320 MiB now. 400 MiB find no room beside a settled placement; else they and a decode step's 256 MiB take six
+    // portions of the experts.
+    assert!(!d.chunk_ensure(400 * mib, true, &mut |_| panic!("no expert may leave")));
+    assert_eq!((d.room_left() / mib, d.exs.len(), bound()), (320, n - 8, 9));
+    assert!(d.chunk_ensure(400 * mib, false, &mut |_| Some(())));
+    assert_eq!((d.room_left() / mib, d.exs.len(), bound()), (704, n - 28, 3));
+    drop(held);
+    // Seven portions leave for 400 MiB. The arena takes back what the card has beside a decode step's buffers once the
+    // other program is gone, not before, and then no more.
+    let mut d = full();
+    OTHERS.set(400 * mib);
+    assert!(grow(&mut d, 4).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 28, 3));
+    let t = std::time::Instant::now();
+    d.tier_regrow();
+    assert!(bound() == 3 && t.elapsed() < crate::backend::FREE_SETTLE / 2, "no wait for the other program");
+    OTHERS.set(0);
+    for _ in 0..2 { d.tier_regrow(); assert_eq!(bound(), 5); }
+    assert!(d.expert_fits(0, unit));
+    // Too little with the whole cache gone: the error's limit is what fits, and the experts' room comes back as far as it is there.
+    let mut d = full();
+    OTHERS.set(400 * mib);
+    let e = grow(&mut d, 344).unwrap_err();
+    assert_eq!(e.downcast_ref::<NoRoom>().unwrap().fits, full_rows + n * unit / mib - 400);
+    assert_eq!((d.rows_cap(7, mib), d.exs.len()), (full_rows, 0));
+    assert!(grow(&mut d, n * unit / mib - 400).unwrap());
+    OTHERS.set(0);
+    drop(d);
+    tier_set(None);
+}
+#[test]
 fn a_card_without_memory_in_portions_keeps_one_buffer_a_matrix_and_lends_nothing() {
     // The Vulkan backend's name, room for the arena, a planned slot size, but no `Backend::portions`.
     let unit = 1usize << 20;
@@ -1192,6 +1275,36 @@ fn rows_grow_in_place_into_portions_the_least_used_experts_left() {
     resident_checked(&d, &mem, &data, &[&d.kv[&key].0, &scr]);
     assert!(d.rows_ensure(&rows(ctx + 1), ctx, 0, &mut |_| Some(())).unwrap_err().to_string().contains("is full"));
     drop((d, scr));
+    tier_set(None);
+}
+/// The second of two caches gets no address range: neither keeps one, both move as they grow, and what they hold stays.
+#[test]
+fn rows_without_an_address_range_grow_by_moving() {
+    use crate::expert_cache::tests::RANGES;
+    let data: Vec<Vec<u8>> = (1..=2u8).map(|i| vec![i; 1 << 20]).collect();
+    let (mut d, _mem) = portions_dev(1 << 20, 64 << 20, &data);
+    let (per, ctx) = (1024usize, 1usize << 16);
+    let rows = |n: usize| [(7, per, false, n), (8, per, false, n)];
+    let ensure = |d: &mut Dev, n: usize| d.rows_ensure(&rows(n), ctx, 0, &mut |_| panic!("nothing to settle"));
+    RANGES.set(1);
+    assert!(!ensure(&mut d, 100).unwrap());
+    RANGES.set(usize::MAX);
+    assert!(d.ranges.is_empty() && d.rows_short(&rows(100)));
+    for key in [7, 8] {
+        assert_eq!(d.rows_room(0, key, 0, 100, per), Some(0));
+        d.kv.get_mut(&key).unwrap().1 = 100;
+    }
+    // Ranges are to be had again, but would come without the rows that are there.
+    assert!(!ensure(&mut d, 200).unwrap());
+    assert_eq!((d.rows_held(7), d.rows_held(8), d.ranges.len()), (100, 100, 0));
+    // The next conversation has them, and without one for more rows beside these the error stays.
+    d.forget_rows(&[7, 8]);
+    assert!(ensure(&mut d, 100).unwrap());
+    assert_eq!(d.ranges.len(), 2);
+    RANGES.set(0);
+    assert!(d.rows_ensure(&[(7, per, false, 100), (9, per, false, 100)], ctx, 0, &mut |_| Some(())).is_err());
+    RANGES.set(usize::MAX);
+    drop(d);
     tier_set(None);
 }
 #[test]
