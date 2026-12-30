@@ -340,9 +340,12 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
     let src = m.data;
-    let heap = if let Some(b) = repack_fp8(name, &m) {
+    let t0 = std::time::Instant::now();
+    let pack = repack_fp8(g, name, &m);
+    packs.borrow_mut().secs += t0.elapsed().as_secs_f64();
+    let heap = if let Some((b, rounded)) = pack {
         let mut p = packs.borrow_mut();
-        (p.bf16, p.fp8) = (p.bf16 + m.data.len(), p.fp8 + b.len());
+        (p.bf16, p.fp8, p.rounded) = (p.bf16 + m.data.len(), p.fp8 + b.len(), p.rounded + rounded as usize);
         // SAFETY: the box's heap bytes stay put when it moves into `NemoModel::_repacked`, which drops after every Mat
         // of the model and is never written. Their pages are never dropped either (`Dev::upload_heap` below): the CPU
         // paths read `m.data` (a matvec without a VRAM copy, `STRATA_NEMO_CHECK`).
@@ -365,21 +368,57 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Resul
 
 /// The MXFP8 repacks of a model's load and their sizes (`load`).
 #[derive(Default)]
-struct Packs { boxes: Vec<Box<[u8]>>, bf16: usize, fp8: usize }
+struct Packs { boxes: Vec<Box<[u8]>>, bf16: usize, fp8: usize, rounded: usize, secs: f64 }
+
+impl Packs {
+    /// One line on what the repack saved: always when it rounded weights, else with `STRATA_VERBOSE=1`.
+    fn report(&self, of: &str) {
+        if self.boxes.is_empty() { return; }
+        let s = format!("{of}: {} BF16 matrices repacked as MXFP8 ({} rounded, the others on the FP8 grid): {:.2} GB -> {:.2} GB, {:.2} GB saved, {:.1} s",
+            self.boxes.len(), self.rounded, self.bf16 as f64 / 1e9, self.fp8 as f64 / 1e9, (self.bf16 - self.fp8) as f64 / 1e9, self.secs);
+        if self.rounded > 0 { crate::say!("{s}"); } else { crate::detail!("{s}"); }
+    }
+}
+
+/// The least `STRATA_NEMO_FP8` that rounds the matrix `name` to MXFP8, as the targets of papillon's
+/// tools/convert_nemochonk_mxfp8.py. 1: the original checkpoint has FP8 block scales for it (attention, indexer queries,
+/// shared experts, dense FFN, MTP projection). 2: it has none, and Basalt rounds it all the same (a recurrent layer's
+/// projections, the output head). None: routers, latent projections, decay, indexer keys and weights, experts.
+fn fp8_level(name: &str, recurrent: bool) -> Option<u8> {
+    if name == "output.weight" { return Some(2); }
+    match name.strip_prefix("blk.")?.split_once('.')?.1 {
+        "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_output.weight" => Some(if recurrent { 2 } else { 1 }),
+        "attn_gate.weight" => recurrent.then_some(2),
+        "indexer.attn_q_b.weight" | "ffn_up_shexp.weight" | "ffn_down_shexp.weight" | "ffn_up.weight" | "ffn_down.weight" | "nextn.eh_proj.weight" => Some(1),
+        _ => None,
+    }
+}
 
 /// A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 along a row an E4M3
 /// value times one power of two, as weights dequantised from block-scaled FP8 are) comes back as MXFP8: the same values
 /// in 33 bytes a block instead of 64 (`quant::bf16_blocks_to_mxfp8`, exact to the bit or nothing: a matrix with a block off
 /// the grid stays BF16, the check stopping at that block). Which of a file's matrices qualify is decided per matrix at load;
-/// the `detail` line says how many. On the CPU, Vulkan and HIP: CUDA has no MXFP8 kernels, so there the
+/// `Packs::report` says how many. On the CPU, Vulkan and HIP: CUDA has no MXFP8 kernels, so there the
 /// matrices stay BF16. `STRATA_NEMO_NOFP8=1` turns it off.
-fn repack_fp8(name: &str, m: &Mat) -> Option<Box<[u8]>> {
+/// `STRATA_NEMO_FP8=1` and `2` also round the matrices off the grid that `fp8_level` names (`true` in the result): the
+/// published BF16 weights are off it, though the checkpoint means those of level 1 to be rounded, with scales that follow
+/// the rule of `quant::bf16_blocks_to_mxfp8_rounded`.
+fn repack_fp8(g: &Gguf, name: &str, m: &Mat) -> Option<(Box<[u8]>, bool)> {
     use crate::quant::GgmlType;
     if m.ty != GgmlType::BF16 || m.cols % 32 != 0 || name.contains("_exps") || std::env::var_os("STRATA_NEMO_NOFP8").is_some() { return None; }
     if let Some((be, ..)) = crate::deepseek::mat::dev_info() && !GgmlType::MXFP8.gpu(be) { return None; }
     const CHUNK: usize = 1 << 16;  // values a task: 128 KiB of BF16
     let mut out = vec![0u8; m.data.len() / 64 * 33].into_boxed_slice();
-    m.data.par_chunks(2 * CHUNK).zip(out.par_chunks_mut(CHUNK / 32 * 33)).all(|(s, d)| crate::quant::bf16_blocks_to_mxfp8(s, d)).then_some(out)
+    let mut pack = |f: fn(&[u8], &mut [u8]) -> bool| m.data.par_chunks(2 * CHUNK).zip(out.par_chunks_mut(CHUNK / 32 * 33)).all(|(s, d)| f(s, d));
+    if pack(crate::quant::bf16_blocks_to_mxfp8) { return Some((out, false)); }
+    (fp8_rounds(g, name) && pack(crate::quant::bf16_blocks_to_mxfp8_rounded)).then_some((out, true))
+}
+
+/// Whether `STRATA_NEMO_FP8` asks to round the BF16 matrix `name` of `g`.
+fn fp8_rounds(g: &Gguf, name: &str) -> bool {
+    let level = std::env::var("STRATA_NEMO_FP8").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0);
+    let recurrent = name.strip_prefix("blk.").and_then(|n| n.split_once('.')).is_some_and(|(il, _)| g.tensors.contains_key(&format!("blk.{il}.ssm_alpha.weight")));
+    fp8_level(name, recurrent).is_some_and(|l| l <= level)
 }
 
 /// Says once when RADV offers no transfer queue: a prompt that borrows the expert cache then copies and computes in turn.
@@ -689,14 +728,17 @@ impl<'a> NemoModel<'a> {
         let cfg = NemoConfig::from_gguf(g)?;
         // `Mat::load` puts a matrix in VRAM when the GPU path is open (STRATA_DS_GPU=1); the routed experts stay mapped.
         let packs = std::cell::RefCell::new(Packs::default());
-        let t0 = std::time::Instant::now();
         let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
         let v = |il: usize, n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
         let asked = chunk_asked();
         // Plain weights that do not fit beside the reserve of a chunk that may be halved take of it: without them in VRAM
         // no chunk runs on the card.
         if card_prompt() && !matches!(asked, Chunk::Fixed(_)) && let Some(d) = crate::deepseek::mat::dev::get() {
-            let plain: usize = g.tensors.values().filter(|t| !t.name.contains("_exps") && t.name != "token_embd.weight").map(|t| g.bytes(t).len()).sum();
+            let plain: usize = g.tensors.values().filter(|t| !t.name.contains("_exps") && t.name != "token_embd.weight").map(|t| {
+                let n = g.bytes(t).len();
+                // Rounded to MXFP8 (`repack_fp8`), a matrix takes 33 bytes for 64.
+                if t.ty == 30 && std::env::var_os("STRATA_NEMO_NOFP8").is_none() && fp8_rounds(g, &t.name) { n / 64 * 33 } else { n }
+            }).sum();
             let give = asked.reserved(g.moe.arena, cfg.n_ctx).saturating_sub(asked.sizes(true).1);
             d.lock().unwrap().reserve_give(plain, give * crate::deepseek::mat::CHUNK_TOKEN);
         }
@@ -768,10 +810,7 @@ impl<'a> NemoModel<'a> {
             }
         }
         let packs = packs.into_inner();
-        if !packs.boxes.is_empty() {
-            crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
-                packs.boxes.len(), packs.bf16 as f64 / 1e9, packs.fp8 as f64 / 1e9, t0.elapsed().as_secs_f64());
-        }
+        packs.report("nemochonk");
         let mut m = NemoModel {
             tok_embd: Embd { table: Mat::load_host(g, "token_embd.weight")?, images: Default::default() },
             away: None,
@@ -3463,6 +3502,19 @@ mod tests {
         for n in [0, 1, 8, 24, 255, 256] {
             assert_eq!(top_experts(&p, &b, n), ids[..n]);
         }
+    }
+
+    #[test]
+    fn fp8_levels_follow_the_converter() {
+        let of = |n: &str| (fp8_level(&format!("blk.3.{n}.weight"), false), fp8_level(&format!("blk.3.{n}.weight"), true));
+        assert_eq!(fp8_level("output.weight", false), Some(2));
+        for n in ["attn_q", "attn_k", "attn_v", "attn_output"] { assert_eq!(of(n), (Some(1), Some(2)), "{n}"); }
+        assert_eq!(of("attn_gate").1, Some(2));
+        for n in ["indexer.attn_q_b", "ffn_up_shexp", "ffn_down_shexp", "ffn_up", "ffn_down", "nextn.eh_proj"] { assert_eq!(of(n).0, Some(1), "{n}"); }
+        for n in ["ssm_alpha", "ssm_beta", "ssm_conv1d", "indexer.attn_k", "indexer.proj", "ffn_gate_inp", "ffn_latent_down", "ffn_latent_up", "ffn_up_exps", "ffn_down_exps"] {
+            assert_eq!(of(n), (None, None), "{n}");
+        }
+        assert_eq!(fp8_level("token_embd.weight", false), None);
     }
 
     #[test]

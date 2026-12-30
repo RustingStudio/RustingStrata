@@ -466,6 +466,11 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
   matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. On the CPU,
   Vulkan and HIP (CUDA has no MXFP8 kernels); `STRATA_NEMO_NOFP8=1` turns it off.
+- The published BF16 weights are off that grid. `STRATA_NEMO_FP8=1` rounds the matrices for which the original
+  checkpoint gives FP8 block scales (attention, indexer queries, shared experts, dense FFN, MTP projection), with the same
+  scales. `STRATA_NEMO_FP8=2` also rounds the projections of the recurrent layers and the output head, for which it gives
+  none: an approximation. The load prints the bytes saved. On 3 x 4096 wikitext tokens perplexity against BF16 stayed within
+  0.005 (7.758); the top token agreed in 97.6 % (`1`) and 96.1 % (`2`) of the positions, 99.0 % without rounding.
 
 On CUDA, `STRATA_NEMO_CUDA_MOE=1` runs the clamped squared ReLU between the expert projections on the GPU.
 It also enables grouped GPU experts for prompt chunks. GPU rounding can change the selected tokens.
@@ -585,7 +590,8 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
-| `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8 |
+| `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8; goes before `STRATA_NEMO_FP8` |
+| `STRATA_NEMO_FP8` | unset | Round BF16 matrices off the FP8 grid to MXFP8 at load: `1` those the original checkpoint has FP8 scales for, `2` also the recurrent projections and the output head |
 | `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all. Unset, in Vulkan fast mode with `--arena`, the CPU takes those with at most 24 tokens, but no more than it gets through while the card copies the others, and none with `--fixed-experts` |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
@@ -850,6 +856,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | Name | What it does |
 |---|---|
 | `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
+| `STRATA_NEMO_FP8` | `1` or `2` rounds NemoChonk Nano's BF16 matrices to MXFP8 at load |
 | `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano; goes before `--chunk` |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |

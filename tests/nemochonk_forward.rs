@@ -43,10 +43,34 @@ enum Exps {
     Mxfp4,
     /// The first MoE layer IQ2_XXS, the later ones F32: files mix types from layer to layer.
     Mixed,
+    /// F32 experts, and the dense matrices BF16 on an FP8 grid, as the original weights have them.
+    DenseFp8,
+    /// F32 experts, and the dense matrices BF16 off any FP8 grid, as the published weights have them.
+    DenseBf16,
+    /// `DenseBf16` with the matrices `STRATA_NEMO_FP8` = this rounds rounded already.
+    DenseRounded(u8),
+}
+
+/// The matrices `STRATA_NEMO_FP8` = `level` rounds, of these models (blocks 0 and 2 are recurrent).
+fn rounds_fp8(name: &str, level: u8) -> bool {
+    let recurrent = ["blk.0.attn_", "blk.2.attn_"].iter().any(|p| name.starts_with(p)) || name == "output.weight";
+    let is = |of: &[&str]| of.iter().any(|n| name.ends_with(&format!(".{n}.weight")));
+    if recurrent { level >= 2 } else { level >= 1 && is(&["attn_q", "attn_k", "attn_v", "attn_output", "attn_q_b", "ffn_up_shexp", "ffn_down_shexp", "ffn_up", "ffn_down"]) && !name.contains("indexer.attn_k") }
 }
 
 /// The GGUF, all tensors F32.
 fn build(path: &std::path::Path) { build_impl(path, 7, Exps::F32, NE, NUSED, LAT, NFE, false) }
+
+/// BF16 bytes of `vals`, each block of 32 rounded to E4M3 values times one power of two (what `repack_fp8` takes).
+fn bf16_on_fp8_grid(vals: &[f32]) -> Vec<u8> {
+    vals.chunks(32).flat_map(|b| {
+        let d = (b.iter().fold(1e-20f32, |m, v| m.max(v.abs())) / 448.0).log2().ceil().exp2();
+        b.iter().flat_map(move |v| {
+            let step = ((v / d).abs().max(1.0 / 64.0).log2().floor() - 3.0).exp2();
+            half::bf16::from_f32((v / d / step).round() * step * d).to_le_bytes()
+        }).collect::<Vec<_>>()
+    }).collect()
+}
 
 /// `build` with an MTP head behind the last block.
 fn build_mtp(path: &std::path::Path) { build_impl(path, 7, Exps::F32, NE, NUSED, LAT, NFE, true) }
@@ -207,6 +231,18 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
             (16, iq2xxs(vals))
         } else if exps == Exps::Mxfp4 && name.contains("_exps") {
             (39, mxfp4(vals))
+        } else if matches!(exps, Exps::DenseFp8 | Exps::DenseBf16 | Exps::DenseRounded(_)) && dims.len() == 2 && dims[0] % 32 == 0 && name != "token_embd.weight" {
+            let raw: Vec<u8> = vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect();
+            (30, match exps {
+                Exps::DenseFp8 => bf16_on_fp8_grid(vals),
+                Exps::DenseRounded(level) if rounds_fp8(name, level) => {
+                    let (mut q, mut v) = (vec![0u8; raw.len() / 64 * 33], vec![0f32; vals.len()]);
+                    assert!(rusting_strata::quant::bf16_blocks_to_mxfp8_rounded(&raw, &mut q));
+                    rusting_strata::quant::dequant_row(rusting_strata::quant::GgmlType::MXFP8, &q, &mut v);
+                    v.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect()
+                }
+                _ => raw,
+            })
         } else {
             (0, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
         };
@@ -256,7 +292,7 @@ fn session(g: &Gguf, m: &mut NemoModel) -> Vec<Vec<f32>> {
 
 #[test]
 fn gpu_prompt_path_matches_host() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     // `NEMO_TEST_BACKEND=hip` runs the same comparison on HIP, without the arena modes: only Vulkan lends the expert cache.
     let bk = backend_name();
     if bk == "cuda" { return eprintln!("SKIP: CUDA has no on-card prompt chunks"); }
@@ -347,6 +383,15 @@ fn backend_open() -> bool {
     true
 }
 
+/// The tests of this file one at a time, each on a device opened anew: scratch an earlier one grew, or the margin one left as it
+/// panicked, would decide what fits.
+fn fresh() -> std::sync::MutexGuard<'static, ()> {
+    let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    rusting_strata::deepseek::mat::dev_free();
+    rusting_strata::deepseek::mat::dev_set_margin(&[0]);
+    env
+}
+
 /// The prompt path on the card with IQ2_XXS routed experts against the host: the wide shapes (latent 768, expert
 /// width 1024, 12 experts, 10 picks) and a 2176-token prompt in chunks of 1024 (10240 pairs a chunk, so more than one
 /// unit), once with every expert resident and once with a budget that keeps a quarter of them in VRAM and streams the
@@ -370,7 +415,7 @@ fn iq2xxs_prompt_path_matches_host() {
         }
         return;
     }
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     if !backend_open() { return; }
     let mode = std::env::var("NEMO_TEST_IQ2XXS").unwrap();
     let staged = mode != "all";
@@ -505,7 +550,7 @@ fn both_ways_to_the_experts_give_the_same_logits() {
 /// rows the dropped decode tokens left at the same positions. Against the same pieces read afresh.
 #[test]
 fn restore_drops_the_rows_the_card_holds_past_the_checkpoint() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_restore_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -603,7 +648,7 @@ fn mtp_session(m: &mut NemoModel) -> (Vec<Vec<f32>>, Vec<u32>) {
 #[test]
 fn mtp_head_follows_the_prompt_path_on_the_card() {
     const NAME: &str = "mtp_head_follows_the_prompt_path_on_the_card";
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     if std::env::var_os("NEMO_TEST_MTP").is_none() {
         // The expert cache of the tests before holds the card's free memory.
@@ -750,7 +795,7 @@ fn cpu_experts_beside_the_mixer_keep_every_bit() {
 /// the draft, the token goes in alone, and the next one, without room, leaves both too.
 #[test]
 fn no_room_for_a_draft_leaves_the_model_and_its_head() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_mtp_full_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -802,6 +847,65 @@ fn no_room_for_a_draft_leaves_the_model_and_its_head() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A model whose dense BF16 matrices are on an FP8 grid, repacked as MXFP8 and kept as BF16 (`STRATA_NEMO_NOFP8=1`): the
+/// logits of a prompt chunk and of decode tokens. Then a model off the grid with `STRATA_NEMO_FP8` 1 and 2 against one
+/// whose matrices were rounded in the file and run as BF16. In a child process, whose `STRATA_VERBOSE` lines show the repacks.
+#[test]
+fn dense_fp8_repack_matches_bf16() {
+    const NAME: &str = "dense_fp8_repack_matches_bf16";
+    let _env = fresh();
+    if backend_name() == "cuda" { return eprintln!("SKIP: CUDA has no MXFP8 kernels"); }
+    if !backend_open() { return; }
+    if std::env::var_os("NEMO_TEST_FP8").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
+            .env("NEMO_TEST_FP8", "1").env("STRATA_VERBOSE", "1").env("STRATA_DS_GPU", "1").env("STRATA_DS_BACKEND", backend_name())
+            .env("STRATA_NEMO_NOADMIT", "1").env("STRATA_NEMO_FAST", "1").env("STRATA_NEMO_CPUMIN", "24").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        for l in err.lines().filter(|l| l.contains("FP8") || l.contains("off the grid") || l.contains("logits") || l.contains("panicked")) { eprintln!("{l}"); }
+        assert!(out.status.success() && err.contains("repacked as MXFP8"), "{err}");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_fp8_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A file a run: the card's copies are found again by the address of the mapped tensor.
+    use Exps::*;
+    let gs: Vec<Gguf> = [DenseFp8, DenseFp8, DenseBf16, DenseRounded(1), DenseBf16, DenseRounded(2), DenseBf16].into_iter().enumerate().map(|(i, e)| {
+        let p = dir.join(format!("{i}.gguf"));
+        build_impl(&p, 7, e, NE, NUSED, LAT, NFE, false);
+        Gguf::open(&p).unwrap()
+    }).collect();
+    let run = |g: &Gguf| {
+        let mut m = NemoModel::new(g).unwrap();
+        let mut out = vec![m.prefill(&toks(2300, 5)).unwrap()];
+        for t in 0..4 { out.push(m.step(40 + 5 * t).unwrap()); }
+        out.push(m.prefill(&toks(60, 9)).unwrap());
+        out
+    };
+    let same = |what: &str, a: &[Vec<f32>], b: &[Vec<f32>]| for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        let (d, n) = (apart(a, b), a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count());
+        eprintln!("{what}, step {i}: {n} of {VOCAB} logits differ, {d:.2e} of the range");
+        assert!(a.iter().all(|x| x.is_finite()) && d <= 1e-4, "{what}, step {i}: {d}");
+    };
+    // SAFETY: ENV_LOCK held.
+    let bf16 = |g: &Gguf| {
+        unsafe { std::env::set_var("STRATA_NEMO_NOFP8", "1") };
+        let out = run(g);
+        unsafe { std::env::remove_var("STRATA_NEMO_NOFP8") };
+        out
+    };
+    same("on the FP8 grid", &run(&gs[1]), &bf16(&gs[0]));
+    let plain = run(&gs[6]);
+    for level in [1, 2] {
+        unsafe { std::env::set_var("STRATA_NEMO_FP8", level.to_string()) };
+        let got = run(&gs[2 * level]);
+        unsafe { std::env::remove_var("STRATA_NEMO_FP8") };
+        same(&format!("STRATA_NEMO_FP8={level}"), &got, &bf16(&gs[2 * level + 1]));
+        eprintln!("off the grid: STRATA_NEMO_FP8={level} moves the logits by {:.2e} of the range", apart(&got[0], &plain[0]));
+        assert!(got[0] != plain[0], "STRATA_NEMO_FP8={level} rounded nothing");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The largest difference of two logit rows over the range of the second.
 fn apart(a: &[f32], b: &[f32]) -> f32 {
     let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
@@ -814,7 +918,7 @@ fn apart(a: &[f32], b: &[f32]) -> f32 {
 /// memory in portions a decode step's new buffers take the rows up from the host.
 #[test]
 fn rows_grow_in_place_and_read_as_on_the_host() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_rows_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -866,7 +970,7 @@ fn rows_grow_in_place_and_read_as_on_the_host() {
 /// logits once there is room.
 #[test]
 fn no_room_for_the_rows_is_an_error_the_model_survives() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_full_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -942,7 +1046,7 @@ fn no_room_for_the_rows_is_an_error_the_model_survives() {
 /// prompt read in one call.
 #[test]
 fn prompt_in_pieces_plans_the_card_for_its_end() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_pieces_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -982,7 +1086,7 @@ fn prompt_in_pieces_plans_the_card_for_its_end() {
 #[test]
 fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     use rusting_strata::nemochonk::forward::{dev_chunk_lent, dev_chunks, set_chunk, Chunk};
-    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = fresh();
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_chunk_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
