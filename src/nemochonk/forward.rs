@@ -228,6 +228,8 @@ pub struct NemoModel<'a> {
     /// Another step follows the running one unless the reply ends (`step_best`): the card may start it before its token is known, `ahead` then.
     more: bool,
     ahead: Option<Ahead>,
+    /// With an MTP head: the step after the running one is sure to have no draft, and the head runs no rows before it (`step_drafts`).
+    plain_next: bool,
     /// How often the prompt's chunks used each expert (`[layer][expert]`, the MTP head's layer last), in tokens, and the
     /// tokens counted; older chunks count half (`reseed_experts`).
     uses: std::sync::Mutex<(Vec<f32>, f32)>,
@@ -479,10 +481,11 @@ fn note_no_transfer_queue() {
 /// `--arena` where the GPU copies from host memory in place (`Backend::alloc_host_mapped`, Vulkan and HIP on a discrete card):
 /// the routed experts move there, tensor by tensor from the first layer on, at most `cap` bytes and as long as 6 GB of
 /// RAM stay free. Staged experts and expert cache fills then skip the staging buffer, and the CPU experts read the same
-/// copy. The tensors after that stay where the file is (mapped, or in RAM when `--arena` read all of it). The returned
+/// copy. The tensors after that stay where the file is (mapped, or in RAM when `--arena` read all of it). `first`: the number of the first layer in the
+/// file, for an MTP head's. The returned
 /// buffers own the memory the `Mat`s of `layers` point into. With `cols`, once all of them moved, the down experts are stored by
 /// column (`down_by_column`). `downs_only`: the ups stay in the file, whose registered pages the card reads in place (`pin_experts`).
-fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>, downs_only: bool) -> Vec<crate::backend::Buf> {
+fn expert_homes(g: &Gguf, first: usize, layers: &mut [Layer], cap: usize, cols: Option<usize>, downs_only: bool) -> Vec<crate::backend::Buf> {
     const SPARE: usize = 6 << 30;
     let Some(d) = crate::deepseek::mat::dev::get() else { return vec![] };
     let d = d.lock().unwrap();
@@ -504,7 +507,7 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>,
             // SAFETY: `n` bytes of a live allocation nothing else uses yet. After the copy they are only read, and `b`
             // goes to `NemoModel::_homes`, which drops after every `Mat` of the model.
             let to = unsafe { std::slice::from_raw_parts_mut(at, n) };
-            if let Err(e) = g.move_out(&g.tensors[&format!("blk.{il}.{name}.weight")], to) {
+            if let Err(e) = g.move_out(&g.tensors[&format!("blk.{}.{name}.weight", first + il)], to) {
                 crate::say!("arena: {e:#}");
                 full = true;
                 continue;
@@ -515,7 +518,7 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>,
             if name == "ffn_down_exps" { downs.push((m, at)); }
         }
     }
-    if matches!(p.be.name(), "vulkan" | "hip") {
+    if matches!(p.be.name(), "vulkan" | "hip") && first == 0 {
         crate::say!("arena: {} of {} MB of NemoChonk's experts in host memory the GPU copies from, {:.1} s", bytes >> 20, all >> 20, t0.elapsed().as_secs_f64());
         if fast() && offered && bytes < all {
             crate::say!("note: a prompt borrows the expert cache only with all of them there, so long prompts are read more slowly; {} MB more free RAM \
@@ -907,7 +910,7 @@ impl<'a> NemoModel<'a> {
         // HIP reads registered file pages in place, but nothing can be stored by column there: then the down experts move alone.
         let turn = arena == 0 && cols.is_some() && lends(crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "hip"), false)
             && crate::deepseek::mat::dev::get().is_some_and(|d| { let d = d.lock().unwrap(); d.parts.len() == 1 && d.parts[0].be.moe_f8_cols_ok() });
-        let homes = if arena > 0 || turn { expert_homes(g, &mut layers, if turn { usize::MAX } else { arena }, cols, turn) } else { vec![] };
+        let homes = if arena > 0 || turn { expert_homes(g, 0, &mut layers, if turn { usize::MAX } else { arena }, cols, turn) } else { vec![] };
         let embd = Mat::load_host(g, "token_embd.weight")?;
         if !homes.is_empty() { warm_embeddings(embd.data); }
         // On the card's prompt path the expert cache's slots go in an arena (`Dev::tier_open`): the attention's rows take room
@@ -990,7 +993,7 @@ impl<'a> NemoModel<'a> {
             best_range: None, at_row: 0,
             bests: vec![],
             more: false,
-            ahead: None,
+            ahead: None, plain_next: false,
             uses: Default::default(),
             reseed_due: false,
             pins: pins.into_iter().collect(),
@@ -1378,6 +1381,8 @@ impl<'a> NemoModel<'a> {
             q: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, k: nd::zeros(d, cfg.head_dim * nt)?, v: nd::zeros(d, cfg.head_dim * nt)?, ik: nd::zeros(d, cfg.idx_dim * nt)?,
             iq: nd::zeros(d, cfg.idx_heads * cfg.idx_dim * nt)?, iw: nd::zeros(d, cfg.idx_heads * nt)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim * nt)?, logits: nd::zeros(d, cfg.n_vocab * nt)?, rows: nd::zeros(d, n * kept)?, next_row: Default::default(),
+            // HIP copies them with the queue, as `put` does.
+            sent: Some(&d.parts[0].be).filter(|be| be.name() != "hip").and_then(|be| be.alloc_host_mapped(16 * nd::ROWS * n).ok().flatten()).map(|(b, p)| (b, p as usize, Default::default())),
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, ahead: nd::Ahead::new(d, nt * (cfg.n_expert + cfg.latent + n)), layers,
         })
     }
@@ -1403,6 +1408,7 @@ impl<'a> NemoModel<'a> {
     /// The host `kv` is current (rows `0..dev_rows` come back from the device, or the rows past its own from the card's
     /// caches after decode tokens there).
     fn kv_to_host(&mut self) {
+        self.head_kv_down();
         if self.kv_card {
             let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
             let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
@@ -1561,18 +1567,22 @@ impl<'a> NemoModel<'a> {
 
     /// `step`, but where the card picks the logits within `range` of the best only those come back (`Logits::Best`), and the whole
     /// row stays there for `last_row`. Without a `range` this is `step`. `more`: another step follows unless the
-    /// reply ends; its start may be queued ahead of its token, and `ahead_end` gives it up when none comes.
+    /// reply ends; its start may be queued ahead of its token, and `ahead_end` gives it up when none comes. With an MTP head only where that step has no draft.
     pub fn step_best(&mut self, tok: u32, range: Option<f32>, more: bool) -> Result<Logits> { self.step_best_while(tok, range, more, &mut || ()) }
 
-    /// `step_best`, with work of the host that the step does not need, as the output of `tok`: it runs once, while the card has the step if
-    /// that was begun ahead of its token, else before it.
+    /// `step_best`, with work of the host that the step does not need, as the output of `tok`: it runs once, while the card has the step where
+    /// that is one submission, else before it.
     pub fn step_best_while(&mut self, tok: u32, range: Option<f32>, more: bool, work: &mut dyn FnMut()) -> Result<Logits> {
         let mut ran = false;
         let mut once = || if !std::mem::replace(&mut ran, true) { work() };
         self.best_range = range.filter(|_| std::env::var_os("STRATA_NEMO_CHECK_DEV").is_none());
-        self.more = more && self.best_range.is_some() && self.mtp.is_none();
-        // No head has rows to take, and nothing is checked beside it (`forward`).
-        let l = if self.best_range.is_some() && self.mtp.is_none() { self.forward_impl(&[tok], true, None, &mut once) } else { once(); self.step(tok) };
+        self.more = more && self.best_range.is_some() && (self.mtp.is_none() || self.plain_next);
+        let l = if self.best_range.is_some() {
+            // `step`, where nothing is checked beside it (`forward`).
+            let l = self.forward_impl(&[tok], true, None, &mut once);
+            if l.is_ok() { self.head_catch_up(); } else { self.head_undo(); }
+            l
+        } else { once(); self.step(tok) };
         once();
         self.more = false;
         let (best, range) = (std::mem::take(&mut self.bests).pop(), self.best_range.take());
@@ -1807,8 +1817,8 @@ impl<'a> NemoModel<'a> {
 
     /// `forward_inner` of a token and its draft, keeping the recurrent state after the first: on the device when it runs there
     /// (`rec_restore`), else in `mid`.
-    fn forward_pair(&mut self, toks: &[u32], want: bool, mid: &mut Vec<Rec>) -> Result<Vec<f32>> {
-        self.forward_impl(toks, want, Some(mid), &mut || ())
+    fn forward_pair(&mut self, toks: &[u32], want: bool, mid: &mut Vec<Rec>, work: &mut dyn FnMut()) -> Result<Vec<f32>> {
+        self.forward_impl(toks, want, Some(mid), work)
     }
 
     /// `forward_at`; an error leaves `toks` as they were, like everything else.
@@ -1835,7 +1845,6 @@ impl<'a> NemoModel<'a> {
             if on { return Ok(self.forward_route(toks, want, p0, a.card, Some(a.id), t0, work).expect("nemochonk: a step begun ahead of its token")); }
             self.ahead = Some(a);
         }
-        work();
         self.ahead_end();
         let dump = self.dumping();
         // One token with no dump: the recurrent layers run on the GPU. Anything else reads the host state.
@@ -1870,9 +1879,11 @@ impl<'a> NemoModel<'a> {
             // An attention that needs nothing of the host: the experts can be chosen on the card. The other ways use the expert
             // cache too, and find it settled.
             if route && (card || self.kv_dev) && let Some(l) = self.forward_route(toks, want, p0, card, None, t0, work) { return Ok(l); }
+            work();
             self.flush_route();
             return Ok(self.forward_dev(toks, want, p0, card, t0));
         }
+        work();
         // Any path other than the device route must see a settled expert cache.
         self.flush_route();
         // A prompt chunk with every dense matrix in VRAM: the streams and activations stay on the card.

@@ -553,6 +553,7 @@ impl DevRoute {
         if self.head_picks.len() > 64 * self.k { self.head_picks.clear(); }
         // SAFETY: the layer's block of the mailbox, written before the step's end that the caller saw.
         let w = unsafe { rd_words(self.mbox_host + 4 * (m * self.layout.stride + IDS), 3 * self.k) };
+        super::forward::count(|r| r.head_on_cpu += (0..self.k).filter(|&j| (w[2 * self.k + j] as i32) < 0).count() as u64);
         self.head_picks.extend((0..self.k).filter(|&j| (w[j] as usize) < self.ne).map(|j| (w[j] as usize, (w[2 * self.k + j] as i32) < 0)));
     }
     /// The head's drafts for this step are done, and it reads its slots only after the next admission: the copies that wait for them start.

@@ -533,8 +533,16 @@ fn devroute_draft_pairs_match_single_tokens() {
             a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
         }).collect()
     };
-    let before = routed().head_drafts;
+    let (before, cpu0) = (routed().head_drafts, routed().head_on_cpu);
     let (got, drafts, layers, cpu, all) = run(&mut m, true, true);
+    // The head's experts come to the card as the trunk's do.
+    let (n, head) = (routed().head_drafts - before, routed().head_on_cpu - cpu0);
+    let k = if matches!(&mode[..], "wide" | "columns") { 10 } else { NUSED as u64 };
+    eprintln!("{mode}: {head} of the head's {} picks on the CPU", n * k);
+    // With half the room: a layer admits from four missed experts on, more than a token of the small shapes takes, and in these short replies the
+    // head is asked too seldom.
+    let most = if tight { n * k } else { k * 6 };
+    assert!(head <= most, "{mode}: {head} of the head's {} picks on the CPU", n * k);
     // The first draft after a prompt that borrowed the expert cache takes the other way.
     assert!((routed().head_drafts - before) as usize + 6 >= drafts.len(), "{} of {} drafts on the card", routed().head_drafts - before, drafts.len());
     // Three layers a step: per block of six tokens three alone, three pairs and the token after a rejected draft.
@@ -563,15 +571,54 @@ fn devroute_draft_pairs_match_single_tokens() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With room for half the experts, many more than a token takes: in a long reply that asks the head in every step its experts earn slots against the
+/// trunk's, and the next prompt, which says nothing about them, does not take them away. In a child process, as above.
+#[test]
+fn the_heads_experts_earn_slots_and_keep_them() {
+    const NAME: &str = "the_heads_experts_earn_slots_and_keep_them";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("NEMO_TEST_SLOTS").is_none() { return child(NAME, "NEMO_TEST_SLOTS", "1", "after the next prompt"); }
+    if !route_ok() { return; }
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0")] { std::env::set_var(k, v); } }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_slots_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_slots.gguf");
+    build(&path, 7, 40, 10, 768, 1024, true);
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let (plain, exps) = sizes(&g);
+    // SAFETY: as above.
+    unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) };
+    let mut m = NemoModel::new(&g).unwrap();
+    m.attach_mtp(&g).unwrap();
+    // The share of the head's picks the CPU runs over `n` steps.
+    let left = |m: &mut NemoModel, n: usize| {
+        let from = (routed().head_drafts, routed().head_on_cpu);
+        for t in toks(n, 2) { m.draft(t).unwrap(); m.step(t).unwrap(); }
+        (routed().head_on_cpu - from.1) as f64 / ((routed().head_drafts - from.0) * 10) as f64
+    };
+    m.prefill(&toks(300, 9)).unwrap();
+    left(&mut m, 240);
+    let then = left(&mut m, 40);
+    m.reset();
+    m.prefill(&toks(2300, 11)).unwrap();
+    let after = left(&mut m, 20);
+    eprintln!("{then:.2} of the head's picks on the CPU after 240 tokens, {after:.2} after the next prompt");
+    assert!(then < 0.6 && after < 0.6, "{then} and {after}");
+    drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A token with one to three drafts in one step against the same tokens one at a time, bit for bit: every number of drafts that hold, replies that end with
 /// some pending, before, across and past the indexer's top-k. A chain of the head's guesses starts with its guess for one draft and leaves the head as it
-/// was. With all experts in VRAM. In child processes, as above.
+/// was. With all experts in VRAM; with half of them, where a prompt borrows the cache and the host makes the guess after it, only as closely as
+/// the CPU's experts allow. In child processes, as above.
 #[test]
 fn several_drafts_match_single_tokens() {
     const NAME: &str = "several_drafts_match_single_tokens";
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mode) = std::env::var("NEMO_TEST_DRAFTS") else {
-        for mode in ["small", "wide"] { child(NAME, "NEMO_TEST_DRAFTS", mode, "rows equal"); }
+        for mode in ["small", "wide", "tight"] { child(NAME, "NEMO_TEST_DRAFTS", mode, "rows equal"); }
         return;
     };
     if !route_ok() { return; }
@@ -582,6 +629,9 @@ fn several_drafts_match_single_tokens() {
     let path = dir.join("tiny_drafts.gguf");
     if mode == "wide" { build_wide(&path, true) } else { build_mtp(&path) }
     let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let ((plain, exps), tight) = (sizes(&g), mode == "tight");
+    // SAFETY: before the GPU path opens.
+    if tight { unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) } }
     let mut m = NemoModel::new(&g).unwrap();
     m.attach_mtp(&g).unwrap();
     m.reset();
@@ -589,18 +639,21 @@ fn several_drafts_match_single_tokens() {
     m.step(3).unwrap();
     if m.most_drafts() < 3 { return eprintln!("SKIP: this device takes {} drafts a step", m.most_drafts()); }
     let mut run = |together: bool| {
-        let (mut out, mut drafts) = (vec![], vec![]);
+        let (mut out, mut drafts, mut short) = (vec![], vec![], 0);
         for (len, seed) in [(300, 5), (2030, 3), (2300, 4)] {
             m.reset();
             out.push(m.prefill(&toks(len, seed)).unwrap());
             for (i, &t) in toks(30, seed + 1).iter().enumerate() {
-                let (k, hold) = (1 + i % 3, i / 3 % (2 + i % 3));
-                let ds: Vec<u32> = (0..k as u32).map(|j| (t + 7 + 5 * j) % VOCAB as u32).collect();
+                // Three first: after a prompt that borrowed the expert cache the host makes the first guess, and no chain goes on from it.
                 // Steps without a draft leave the head rows to catch up on.
-                if i % 7 == 6 { for &t in &ds { out.push(m.step(t).unwrap()); } }
-                drafts.push(if together { let c = m.draft_chain(t, |ps| ps.len() < k); assert_eq!(c.len(), k); c[0].0 } else { m.draft(t).unwrap() });
+                if i % 7 == 6 { for t in 5..7 { out.push(m.step(t).unwrap()); } }
+                let k = (3 - i % 3).min(m.most_drafts());
+                if k == 0 { out.push(m.step(t).unwrap()); continue; }
+                let hold = i / 3 % (k + 1);
+                let ds: Vec<u32> = (0..k as u32).map(|j| (t + 7 + 5 * j) % VOCAB as u32).collect();
+                drafts.push(if together { let c = m.draft_chain(t, |ps| ps.len() < k); assert!(c.len() == k || i == 0 && !c.is_empty(), "{} guesses of {k}", c.len()); short += (c.len() < k) as usize; c[0].0 } else { m.draft(t).unwrap() });
                 if together {
-                    let rows = m.verify_all(t, &ds, None).unwrap();
+                    let rows = m.verify_all(t, &ds, None, &mut || ()).unwrap();
                     out.extend(rows.into_iter().take(1 + hold).map(|l| match l { Logits::Row(l) => l, Logits::Best(..) => panic!("a whole row was asked for") }));
                     for _ in 0..hold { m.accept(); }
                     if hold < k { let then = i % 2 == 0; let l = m.rollback(then.then_some(1)).unwrap(); if then { out.push(l); } }
@@ -610,15 +663,74 @@ fn several_drafts_match_single_tokens() {
                 }
             }
         }
-        (out, drafts)
+        (out, drafts, short)
     };
-    let (got, chained) = run(true);
-    let (want, single) = run(false);
+    let (got, chained, short) = run(true);
+    let (want, single, _) = run(false);
     assert_eq!((got.len(), chained.len()), (want.len(), single.len()));
+    if tight {
+        assert!(short > 0, "the card made the guess after every prompt");
+        let far = got.iter().zip(&want).filter(|(a, b)| {
+            let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+            a.iter().zip(*b).any(|(x, y)| (x - y).abs() > 0.02 * range)
+        }).count();
+        assert!(far <= got.len() / 50, "{far} of {} rows are not those of single tokens", got.len());
+        return eprintln!("{mode}: {} rows equal or close, {short} chains cut short after a prompt", got.len());
+    }
     let other: Vec<_> = got.iter().zip(&want).enumerate().filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.to_bits() != b.to_bits())).map(|x| x.0).collect();
     assert!(other.is_empty(), "{mode}: rows {other:?} of {} are not those of single tokens", got.len());
     assert_eq!(chained, single, "{mode}: the first guess of a chain");
     eprintln!("{mode}: {} rows equal", got.len());
+    drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reply with an MTP head whose guesses do not hold: the steps ask it for a while and then go without, and those begin before their token is known. The
+/// best logits of every step against the same tokens fed one by one without drafts, bit for bit, past the indexer's top-k too.
+#[test]
+fn steps_without_a_draft_begin_ahead_beside_a_head() {
+    const NAME: &str = "steps_without_a_draft_begin_ahead_beside_a_head";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("NEMO_TEST_PLAIN").is_none() { return child(NAME, "NEMO_TEST_PLAIN", "1", "steps equal"); }
+    if !route_ok() { return; }
+    let can = {
+        use rusting_strata::backend::Backend;
+        rusting_strata::vulkan::Vk::new(0).unwrap().nemo_ahead_ok()
+    };
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1")] { std::env::set_var(k, v); } }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_plain_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_plain.gguf");
+    build_mtp(&path);
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    m.attach_mtp(&g).unwrap();
+    let (mut asked, from) = (0, routed());
+    for (len, seed) in [(300, 5), (1990, 3), (2300, 4)] {
+        let seq = toks(260, seed + 1);
+        m.reset();
+        m.prefill(&toks(len, seed)).unwrap();
+        let mut got = vec![];
+        for (i, &t) in seq.iter().enumerate() {
+            // What the host does beside a step, with drafts or without, runs once and leaves it alone.
+            let mut ran = 0;
+            let (l, drafts) = m.step_drafts(t, seq.len() - i, Some(0.0), &mut || { ran += 1; if i % 16 == 1 { std::thread::sleep(std::time::Duration::from_millis(3)); } }).unwrap();
+            assert_eq!(ran, 1, "prompt of {len}, step {i}");
+            got.push(match l { Logits::Best(b, _) => b[0], Logits::Row(r) => { let i = (0..r.len()).rev().max_by(|&a, &b| r[a].total_cmp(&r[b])).unwrap(); (i as u32, r[i]) } });
+            if !drafts.is_empty() { asked += 1; m.draft_failed(); m.rollback(None).unwrap(); }
+        }
+        m.ahead_end();
+        m.reset();
+        m.prefill(&toks(len, seed)).unwrap();
+        for (i, (&t, g)) in seq.iter().zip(&got).enumerate() {
+            let r = m.step(t).unwrap();
+            assert!(r[g.0 as usize].to_bits() == g.1.to_bits() && r.iter().all(|x| *x <= g.1), "prompt of {len}, step {i}: {g:?}");
+        }
+    }
+    let ahead = routed().ahead - from.ahead;
+    eprintln!("780 steps equal, {asked} with a draft, {ahead} begun ahead");
+    if can { assert!(ahead > 200, "{ahead} steps began ahead of their token"); } else { eprintln!("this device does not begin a step before its token"); }
     drop(m);
     let _ = std::fs::remove_dir_all(&dir);
 }

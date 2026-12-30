@@ -118,6 +118,9 @@ impl Drafting {
         true
     }
 
+    /// Whether the next step surely goes without the head: it can begin before its token is known.
+    pub fn plain_next(&self) -> bool { self.pause > 0 }
+
     /// A step's guesses with their chances, of which the first `m` were checked, and the milliseconds of the head and of the step.
     pub fn stepped(&mut self, ps: &[f32], m: usize, head: f64, step: f64) {
         if !ps.is_empty() { for s in &mut self.seen { *s *= FADE; } }

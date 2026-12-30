@@ -400,20 +400,23 @@ fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &m
         if eos.contains(&next) { return (out, true, None); }
         out.push(next);
         crate::term::decoded(1);
-        // The text goes out while the card runs the next step, which needs only the token. It goes first where no step follows, where it may
-        // end the reply, and with an MTP head, which checks drafts of what comes after it.
+        // The text goes out while the card runs the next step, which needs only the token. It goes first where no step follows and where it may
+        // end the reply. Where it ends it all the same (the client is gone), the caller takes back the drafts that went in with the token.
         let mut emit = |parts: &mut Parts, steer: &mut Steer, smp: &mut Sampler| {
             let was = parts.part;
             let goes_on = parts.push(tok, next, &mut piece);
             if goes_on { steer.took(next, was, parts.part, smp); }
             goes_on
         };
-        let first = i + 1 == n || steer.stops || !carry.is_empty() || m.mtp_ready();
-        let mut goes_on = !first || emit(&mut parts, steer, smp);
+        let (mut due, mut goes_on) = (true, true);
+        if i + 1 == n || steer.stops { (due, goes_on) = (false, emit(&mut parts, steer, smp)); }
         if !goes_on { return (out, false, None); }
         if i + 1 < n {
             let range = smp.best_range();
-            let l = feed(m, next, n - i - 1, carry, range, &mut || if !first { goes_on = emit(&mut parts, steer, smp) });
+            let mut work = || if std::mem::take(&mut due) { goes_on = emit(&mut parts, steer, smp) };
+            let l = feed(m, next, n - i - 1, carry, range, &mut work);
+            // Beside no step: the token was a draft that held, or the step failed first.
+            work();
             if !goes_on { return (out, false, None); }
             match l { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) }
         }
@@ -427,8 +430,8 @@ type Carry = std::collections::VecDeque<(u32, Logits)>;
 /// Feeds the model `next` and returns the logits after it, of which `left` tokens are still to be taken. With an MTP head drafts of the tokens after
 /// `next` go in beside it (`NemoModel::step_drafts`); `carry` has those and the logits after each. The next token fed either is the first of
 /// them, which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
-/// no room for `next`. The best logits within `range` do (`NemoModel::step_best`), and `work` is
-/// done beside a step without a head (`NemoModel::step_best_while`).
+/// no room for `next`. The best logits within `range` do (`NemoModel::step_best`). `work` is
+/// done while the card runs the step, where there is one (`NemoModel::step_best_while`).
 fn feed(m: &mut NemoModel, next: u32, left: usize, carry: &mut Carry, range: Option<f32>, work: &mut dyn FnMut()) -> Result<Logits> {
     match carry.pop_front() {
         Some((d, after)) if d == next => { m.accept(); return Ok(after); }
@@ -436,7 +439,7 @@ fn feed(m: &mut NemoModel, next: u32, left: usize, carry: &mut Carry, range: Opt
             carry.clear();
             m.draft_failed();
             // Where a step with drafts is one submission, `next` goes in with drafts of its own like any other token.
-            if !m.pairs_on_card() { return m.rollback(Some(next)).map(Logits::Row); }
+            if !m.pairs_on_card() { work(); return m.rollback(Some(next)).map(Logits::Row); }
             m.rollback(None)?;
         }
         None => {}

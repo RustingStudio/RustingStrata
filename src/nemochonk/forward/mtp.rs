@@ -9,9 +9,12 @@
 //! cut back, so a copy of it after each token but the last is kept, on the device when the trunk runs there. `rollback` goes back to
 //! the one after the last token that holds and feeds the token that takes the next draft's place. A second draft and those after it come from the head
 //! alone: its own output stands in for the trunk row, as in Basalt's drafter (`Session::draft_chain`).
-use super::super::dev::{KEPT, ROWS, Row};
+use super::super::dev::{KEPT, ROWS, Row, guessed};
 use super::super::route::GUESS;
 use super::*;
+
+/// Trunk rows that wait on the card for the next draft before the head runs them: the last steps' stay well clear of where new ones go.
+const WAITING: usize = KEPT / 2;
 
 /// Weights and cache of the head, a layer index after the trunk's last.
 pub(super) struct Head<'a> {
@@ -71,7 +74,6 @@ fn head_dev(mt: &mut Head, d: &crate::deepseek::mat::dev::Dev, cfg: &NemoConfig)
         enorm: up(&mt.enorm)?, hnorm: up(&mt.hnorm)?, attn_norm: up(&mt.layer.attn_norm)?, ffn_norm: up(ffn_norm)?, pre_norm: up(pre_norm)?,
         routed_norm: up(routed_norm)?, shared_norm: up(&mt.shared_norm)?, bias: up(bias)?, k_norm: (up(&k_norm.0)?, up(&k_norm.1)?), q_norm: (up(&q_norm.0)?, up(&q_norm.1)?),
         joined: zeros(d, 2 * cfg.n_embd * ROWS)?, res: zeros(d, cfg.n_embd * ROWS)?, own: zeros(d, cfg.n_embd)?,
-        kvh: d.parts[0].be.host_mailbox(ROWS * (2 * cfg.head_dim + cfg.idx_dim)).ok().map(|(b, p)| (b, p as usize))?,
     });
     Some(())
 }
@@ -89,7 +91,7 @@ impl<'a> NemoModel<'a> {
         let packs = std::cell::RefCell::new(Packs::default());
         let m = |n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
         let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
-        let layer = Layer {
+        let mut layer = Layer {
             attn_norm: v("attn_norm.weight")?,
             hc_attn: empty_hc(),
             mixer: Mixer::Attn {
@@ -107,6 +109,12 @@ impl<'a> NemoModel<'a> {
             })),
         };
         let eh_proj = m("nextn.eh_proj")?;
+        // With the trunk's experts in the arena the head's go there too, stored alike: the expert cache copies from there, and gives a matrix only the slot of
+        // one like it. From the file the CPU would read them off the drive in the middle of a draft.
+        if self.homed && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 != "hip") {
+            let cols = self.layers.iter().any(|l| matches!(&l.ffn, Some((_, _, Ffn::Moe { down_exps, .. })) if down_exps.ty == crate::quant::GgmlType::MXFP4Cols)).then_some(self.cfg.n_expert);
+            self._homes.extend(expert_homes(g, il, std::slice::from_mut(&mut layer), usize::MAX, cols, false));
+        }
         let packs = packs.into_inner();
         packs.report("nemochonk MTP head");
         let min_ctx = std::env::var("STRATA_NEMO_MTP_MIN_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -164,7 +172,22 @@ impl<'a> NemoModel<'a> {
         (best as u32, 1.0 / logits.iter().filter(|&&x| x > logits[best] - 30.0).map(|&x| (x - logits[best]).exp()).sum::<f32>())
     }
 
+    /// The rows of the head's cache that only the card has come to the host's.
+    pub(super) fn head_kv_down(&mut self) {
+        let (hd, id, il) = (self.cfg.head_dim, self.cfg.idx_dim, self.cfg.n_layer);
+        let keys = (self.card_key(il, 1), self.card_key(il, 0));
+        let Some(mt) = &mut self.mtp else { return };
+        let have = mt.kv.k.len() / hd;
+        if have >= mt.done { return; }
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let (k, v, idx) = d.kv_rows_back(keys.0, keys.1, have, mt.done, hd, id).expect("nemochonk: read back the MTP head's K/V rows");
+        mt.kv.k.extend(k);
+        mt.kv.v.extend(v);
+        mt.kv.idx.extend(idx);
+    }
+
     fn head_run_host(&mut self, next: u32, want: bool) -> Vec<f32> {
+        self.head_kv_down();
         // The head's experts share the cache with the trunk's: copies a token on the card has planned are done first.
         self.flush_route();
         let il = self.cfg.n_layer;
@@ -224,6 +247,8 @@ impl<'a> NemoModel<'a> {
     fn head_run_card(&mut self, next: u32, want: bool) -> Option<(u32, f32)> {
         use super::super::dev::together;
         use crate::deepseek::mat::dev::{self, STAGED};
+        // Nothing of the head goes behind a step that waits for its token.
+        self.ahead_end();
         let il = self.cfg.n_layer;
         let (rows, done) = { let h = self.mtp.as_ref()?; (h.hs.len(), h.done) };
         if !(1..=ROWS).contains(&rows) || !self.card_decode() || !self.can_route(1) || self.lend.lock().unwrap().is_some() { return None; }
@@ -247,18 +272,19 @@ impl<'a> NemoModel<'a> {
         if need.iter().any(|m| d.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
         let (h, nd) = (mt.dev.as_ref()?, self.ndev.as_ref()?);
         // From here on a failure is the card's: what is queued has no way back.
-        let src = nd.head_in(&d, h, &mt.eh_proj, [k, v, idx_k, q, idx_q, idx_w], &embs, &mt.hs, want, dims, cfg.eps, cfg.norm_eps, (&mt.kv.k, &mt.kv.v, &mt.kv.idx))
-            .expect("nemochonk: MTP head input on the card");
+        let ms = [k, v, idx_k, q, idx_q, idx_w];
+        let kv = (&mt.kv.k[..], &mt.kv.v[..], &mt.kv.idx[..]);
         let guess = if let Some(m) = m {
-            d.idx_attn_card(keys.0, keys.1, done, rows, &src, nd.q.addr(), nd.att.addr(), dims.nh, hd, dims.ih, id, dims.top).expect("nemochonk: MTP head attention on the card");
-            nd.head_mid(&d, h, o, rows, cfg.eps).expect("nemochonk: MTP head FFN input");
             let rt = self.route.as_mut().unwrap();
             if rt.overwritten(m) { rt.flush_pending(&mut d).expect("nemochonk: settle pending expert admission"); }
             rt.sync_tables(&d).expect("nemochonk: expert tables");
             let seq = rt.begin_step(&d, 1);
             let (xr, xs) = nd.router_input();
-            together(&d, || rt.route_gemvs(&d, gate_inp, lat_down, xr, xs)).expect("nemochonk: MTP head router");
-            rt.route(&d, m, h.bias.addr(), cfg.weights_scale, seq).expect("nemochonk: MTP head expert lookup");
+            let router = |step: usize| if step == 0 { rt.route_gemvs(&d, gate_inp, lat_down, xr, xs) }
+                else { rt.route(&d, m, h.bias.addr(), cfg.weights_scale, seq) };
+            let src = nd.head_in(&d, h, &mt.eh_proj, ms, &embs, &mt.hs, Some(&router), dims, cfg.eps, cfg.norm_eps, kv).expect("nemochonk: MTP head input on the card");
+            d.idx_attn_card(keys.0, keys.1, done, rows, &src, nd.q.addr(), nd.att.addr(), dims.nh, hd, dims.ih, id, dims.top).expect("nemochonk: MTP head attention on the card");
+            nd.head_mid(&d, h, o, rows, cfg.eps).expect("nemochonk: MTP head FFN input");
             for step in 0..4 {
                 together(&d, || { nd.moe_shared(&d, None, up_sh, down_sh, 1, step, RELU_CLAMP, cfg.eps)?; rt.experts(&d, m, step, RELU_CLAMP) }).expect("nemochonk: MTP head experts");
             }
@@ -267,11 +293,12 @@ impl<'a> NemoModel<'a> {
                 nd.head_out(&d, h, lat_up, &self.out_w, rows, cfg.eps).expect("nemochonk: MTP head output");
                 // Where the card can tell the host, nothing waits for the submission to end.
                 if rt.reports(&d) {
-                    rt.report_guess(&d, nd.logits.addr(), self.out_w.rows).expect("nemochonk: MTP head guess");
+                    rt.report_guess(&d, nd.logits.addr(), self.out_w.rows.min(guessed(&d))).expect("nemochonk: MTP head guess");
                     d.parts[0].be.kick().expect("nemochonk: kick");
                     if rt.wait_report(&d, GUESS, false) { break rt.guess(); }
                 }
-                let logits = nd.head_read(&d, &self.out_w, 0, 1).expect("nemochonk: MTP head logits");
+                let mut logits = nd.head_read(&d, &self.out_w, 0, 1).expect("nemochonk: MTP head logits");
+                logits.truncate(guessed(&d));
                 // The combine gave up waiting for the CPU: it runs again with the answer.
                 if !d.parts[0].be.stalled() {
                     let best = crate::ops::argmax(&logits);
@@ -282,20 +309,14 @@ impl<'a> NemoModel<'a> {
             if want { rt.note_head(); }
             guess
         } else {
+            let src = nd.head_in(&d, h, &mt.eh_proj, ms, &embs, &mt.hs, None, dims, cfg.eps, cfg.norm_eps, kv).expect("nemochonk: MTP head input on the card");
             d.kv_rows_card(keys.0, keys.1, done, rows, &src, hd, id).expect("nemochonk: MTP head rows on the card");
-            // The host's copy is read below.
-            d.parts[0].be.sync().expect("nemochonk: MTP head rows");
+            d.parts[0].be.kick().expect("nemochonk: MTP head rows");
             (0, 0.0)
         };
         if m.is_some() { count(|r| r.head_drafts += 1); }
         drop(d);
-        let mapped = |at: usize, n: usize| -> &[f32] {
-            // SAFETY: inside `kvh`, which the card wrote before its report or the wait above, and nothing writes until the next call.
-            unsafe { std::slice::from_raw_parts((h.kvh.1 as *const f32).add(at), n) }
-        };
-        mt.kv.k.extend_from_slice(mapped(0, rows * hd));
-        mt.kv.v.extend_from_slice(mapped(ROWS * hd, rows * hd));
-        mt.kv.idx.extend_from_slice(mapped(2 * ROWS * hd, rows * id));
+        // Its K, V and indexer keys are on the card only (`head_kv_down`).
         mt.done += rows;
         mt.hs.clear();
         Some(guess)
@@ -310,6 +331,7 @@ impl<'a> NemoModel<'a> {
         let cfg = self.cfg.clone();
         let (n, hd, id, na) = (cfg.n_embd, cfg.head_dim, cfg.idx_dim, self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count());
         self.head_rows_down();
+        self.head_kv_down();
         let (hb, hp, cap) = self.kvh.as_ref()?;
         let mt = self.mtp.as_mut()?;
         let (done, pend) = (mt.done, mt.hs.len());
@@ -412,7 +434,7 @@ impl<'a> NemoModel<'a> {
     pub(super) fn head_catch_up(&mut self) {
         self.head_take_rows();
         // Rows on the card can wait there until a draft needs them, as long as no step overwrites them.
-        if self.mtp.as_ref().is_some_and(|mt| mt.hs.len() + 2 * ROWS <= KEPT / 2 && mt.hs.iter().all(|r| matches!(r, Row::Card(_)))) { return; }
+        if self.mtp.as_ref().is_some_and(|mt| mt.hs.len() <= WAITING && mt.hs.iter().all(|r| matches!(r, Row::Card(_)))) { return; }
         self.head_run_but(1);
     }
 
@@ -442,7 +464,7 @@ impl<'a> NemoModel<'a> {
         self.draft_chain(next, |_| false).first().filter(|g| g.1 >= min_p).map(|g| g.0)
     }
 
-    /// The most drafts `verify_all` takes.
+    /// The most drafts a step takes.
     pub fn most_drafts(&self) -> usize {
         let Some(mt) = &self.mtp else { return 0 };
         (1..ROWS).rev().find(|k| self.can_route(1 + k)).unwrap_or(1).min(mt.most)
@@ -452,8 +474,11 @@ impl<'a> NemoModel<'a> {
     pub fn begin_drafts(&mut self, by_clock: bool) { if let Some(mt) = &mut self.mtp { mt.policy.begin(by_clock); } }
 
     /// Feed the trunk `next` with as many drafts behind it as pay, at most `left - 1`, and return the logits after `next` and each draft, with the
-    /// draft. An error when the card has no room for `next`; without room for the drafts beside it, `next` goes in alone. Without a head this is `step_best_while`.
+    /// draft. An error when the card has no room for `next`; without room for the drafts beside it, `next` goes in alone. Without a head this is `step_best_while`,
+    /// and `work` is done as there.
     pub fn step_drafts(&mut self, next: u32, left: usize, range: Option<f32>, work: &mut dyn FnMut()) -> Result<(Logits, Vec<(u32, Logits)>)> {
+        let mut ran = false;
+        let work = &mut || if !std::mem::replace(&mut ran, true) { work() };
         let most = if left > 1 && self.mtp_ready() { self.most_drafts().min(left - 1) } else { 0 };
         // A fixed bound (`STRATA_NEMO_MTP_MIN_P`), or a pair the host runs layer by layer, where one that fails costs most of a step.
         let min_p = self.mtp.as_ref().and_then(|h| h.min_p).or_else(|| (!self.pairs_on_card()).then(|| self.min_p()));
@@ -469,11 +494,16 @@ impl<'a> NemoModel<'a> {
         let m = match min_p { Some(p) => ps.iter().take_while(|&&x| x >= p).count(), None => self.mtp.as_ref().map_or(0, |h| h.policy.check(&ps)) };
         let t1 = std::time::Instant::now();
         let ds: Vec<u32> = guesses[..m].iter().map(|g| g.0).collect();
-        let rows = if m > 0 { self.verify_all(next, &ds, range).ok() } else { None };
+        let rows = if m > 0 { self.verify_all(next, &ds, range, work).ok() } else { None };
         let m = if rows.is_some() { m } else { 0 };
         let out = match rows {
             Some(rows) => { let mut rows = rows.into_iter(); (rows.next().unwrap(), ds.into_iter().zip(rows).collect()) }
-            None => (self.step_best_while(next, range, left > 1, work)?, vec![]),
+            None => {
+                self.plain_next = min_p.is_none() && self.mtp.as_ref().is_some_and(|h| h.policy.plain_next() && h.hs.len() + 1 <= WAITING);
+                let l = self.step_best_while(next, range, left > 1, work);
+                self.plain_next = false;
+                (l?, vec![])
+            }
         };
         if let Some(h) = &mut self.mtp {
             h.policy.stepped(&ps, m, (t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
@@ -493,14 +523,19 @@ impl<'a> NemoModel<'a> {
         let (mut t, mut ps) = (next, vec![]);
         loop {
             let from = self.mtp.as_ref().unwrap().done;
-            let (best, p) = self.head_run(t, true);
+            // The first guess comes from the trunk's rows, on the card or on the host. The chain goes on from the head's own row, which only the card
+            // keeps, and only from its last run: where the host made the guess before, or the card does not take this one, it ends.
+            let (guess, on_card) = match self.head_run_card(t, true) {
+                Some(g) => (g, true),
+                None if out.is_empty() => (self.head_run(t, true), false),
+                None => { self.mtp.as_mut().unwrap().hs.clear(); break; }
+            };
             // Only `next` is known to follow the trunk's rows: a draft's own row goes again when the trunk has run it.
             if !out.is_empty() { self.head_cut(from); }
-            out.push((best, p));
-            ps.push(p);
-            t = best;
-            // The chain goes on from the head's own row, which only the card keeps.
-            if !more(&ps) || !self.can_route(1) || !self.card_decode() || self.mtp.as_ref().unwrap().dev.is_none() { break; }
+            out.push(guess);
+            ps.push(guess.1);
+            t = guess.0;
+            if !on_card || !more(&ps) { break; }
             self.mtp.as_mut().unwrap().hs = vec![Row::Own];
         }
         if let (Some(rt), Some(d)) = (&self.route, crate::deepseek::mat::dev::get()) { rt.copies_behind_head(&d.lock().unwrap()); }
@@ -523,15 +558,15 @@ impl<'a> NemoModel<'a> {
     /// `first` and after `d`. `accept` or `rollback` must follow. An error when the card has no room for both tokens' rows:
     /// the model is as before the `draft`.
     pub fn verify(&mut self, first: u32, d: u32) -> Result<(Vec<f32>, Vec<f32>)> {
-        let mut rows = self.verify_all(first, &[d], None)?.into_iter().map(|l| match l { Logits::Row(l) => l, Logits::Best(..) => unreachable!() });
+        let mut rows = self.verify_all(first, &[d], None, &mut || ())?.into_iter().map(|l| match l { Logits::Row(l) => l, Logits::Best(..) => unreachable!() });
         Ok((rows.next().unwrap(), rows.next().unwrap()))
     }
 
     /// Feed the trunk `first` and the drafts `ds` together. Returns the logits after each, as `step_best` does with `range`; for each draft
     /// that is the token taken, `accept` follows, and then `rollback` unless all were. An error as from `verify`.
-    pub fn verify_all(&mut self, first: u32, ds: &[u32], range: Option<f32>) -> Result<Vec<Logits>> {
+    pub fn verify_all(&mut self, first: u32, ds: &[u32], range: Option<f32>, work: &mut dyn FnMut()) -> Result<Vec<Logits>> {
         self.best_range = range.filter(|_| std::env::var_os("STRATA_NEMO_CHECK_MTP").is_none());
-        let r = self.verify_rows(first, ds);
+        let r = self.verify_rows(first, ds, work);
         self.all_logits = false;
         let (range, bests) = (self.best_range.take(), std::mem::take(&mut self.bests));
         if r.is_err() { self.head_undo(); }
@@ -541,7 +576,7 @@ impl<'a> NemoModel<'a> {
         Ok(rows.chunks_exact(self.out_w.rows).map(|l| Logits::Row(l.to_vec())).collect())
     }
 
-    fn verify_rows(&mut self, first: u32, ds: &[u32]) -> Result<Vec<f32>> {
+    fn verify_rows(&mut self, first: u32, ds: &[u32], work: &mut dyn FnMut()) -> Result<Vec<f32>> {
         let (p0, toks) = (self.toks.len(), [&[first][..], ds].concat());
         // `STRATA_NEMO_CHECK_MTP`: the same tokens one at a time from this state, to compare them with.
         let want = if std::env::var_os("STRATA_NEMO_CHECK_MTP").is_some() {
@@ -558,7 +593,7 @@ impl<'a> NemoModel<'a> {
         } else { vec![] };
         self.all_logits = true;
         let mut mid = vec![Rec::default(); self.cfg.n_layer];
-        let all = self.forward_pair(&toks, true, &mut mid)?;
+        let all = self.forward_pair(&toks, true, &mut mid, work)?;
         self.head_take_rows();
         let rec = (!self.on_device).then_some(mid);
         let mt = self.mtp.as_mut().unwrap();
