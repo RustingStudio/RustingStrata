@@ -394,6 +394,9 @@ pub trait Portions: Send + Sync {
     fn unbind_from(&self, keep: usize) -> anyhow::Result<()>;
 }
 
+/// Most logits `Backend::logits_near` returns (`logits_near.comp`).
+pub const LOGITS_NEAR: usize = 256;
+
 pub trait Backend: Send {
     /// Direct CUDA stream access for the Qwen4 cache codec.
     fn cuda_device(&self) -> Option<&crate::cuda::Gpu> { None }
@@ -759,6 +762,9 @@ pub trait Backend: Send {
     }
     /// out[r] = argmax of row r of x (`rows` rows of n floats), first index on ties.
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()>;
+    /// The logits of the row `x` within `range` of the best, queued without a readback: the device address of their number and, up to
+    /// `LOGITS_NEAR` of them, the pairs (value bits, index) in no order, there until the next op that takes quantized-x scratch. None without it.
+    fn logits_near(&self, _x: u64, _n: usize, _range: f32) -> anyhow::Result<Option<u64>> { Ok(None) }
     /// Top-`k` `(index, value)` pairs per row (descending; first index on ties) from `rows` contiguous rows of `n`
     /// f32s at `x`. Returns `Ok(None)` when unsupported or outside device kernel bounds so callers fall back to CPU.
     fn topk_rows(&self, _x: u64, _n: usize, _rows: usize, _k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
@@ -963,6 +969,31 @@ pub trait Backend: Send {
     fn nemo_moe_combine(&self, _x: u64, _ye: u64, _wh: u64, _slots: u64, _mb: u64, _abort: u64, _k: usize, _nl: usize, _y_off: usize, _seq: u32, _rows: usize, _rnorm: u64, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_moe_combine not implemented", self.name())
     }
+    /// Whether `nemo_report` and `nemo_table` work here, in memory the card does not cache.
+    fn nemo_report_ok(&self) -> bool { false }
+    /// `n` words from `src` into the mailbox `mb` at word `at`, then `seq` into its word `flag`: how far a decode step is, for the
+    /// host to see while the card goes on.
+    fn nemo_report(&self, _mb: u64, _flag: usize, _src: u64, _at: usize, _n: usize, _seq: u32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_report not implemented", self.name()) }
+    /// The `n` changed entries listed in the mailbox `mb` from word `at` on into the expert tables at `tab` (`nemo_table.comp`).
+    fn nemo_table(&self, _mb: u64, _at: usize, _n: usize, _tab: u64) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_table not implemented", self.name()) }
+    /// Whether a decode step can be submitted before its token is known (`nemo_token_wait`).
+    fn nemo_ahead_ok(&self) -> bool { false }
+    /// Queue a wait for the host to put `n` floats (the token's embedding) into the mailbox `mb` at word `at` and then `id` into its
+    /// word `go`; they go into the three streams at `x`. The ops queued after it, up to `nemo_token_end`, are skipped when no token comes:
+    /// the host raises `stop`, which its next wait for the card does by itself, and the kernel leaves `id` in word `left`. `words`: `go`,
+    /// `stop`, `left` and `at`; `host`: the mailbox in host memory.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_token_wait(&self, _mb: u64, _host: usize, _words: [usize; 4], _x: u64, _n: usize, _id: u32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_token_wait not implemented", self.name()) }
+    /// What is queued from here on runs whether the token comes or not.
+    fn nemo_token_end(&self) {}
+    /// The token comes (the caller raises `go` next), and what is queued from here on is the rest of its step: skipped where the kernel gave
+    /// up a moment before (`stalled`). False when the wait was given up.
+    fn nemo_token_go(&self) -> anyhow::Result<bool> { Ok(false) }
+    /// A decode step is queued and the next one follows without a wait for the card: submit, and use the command buffers of the step before
+    /// the one just queued, which the card is done with, again.
+    fn step_turn(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Whether a kernel gave up waiting (`stalled`) in work the host has not waited for yet.
+    fn gave_up(&self) -> bool { false }
     /// Hy4 flash attention with compressed KV (512+64), rotated queries (192+64)
     /// and one sink per head. idx holds nt+1 absolute offsets followed by row
     /// numbers, between 1 and 2048 per token. Output is [nt, nh, 512].

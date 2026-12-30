@@ -8,7 +8,7 @@
 //! path keeps on the card (`mix_attn_card`): the indexer scores every key, picks the top ones and the attention runs over
 //! them, all queued. Where that is not possible (`NemoModel::forward_at`) it reads its input back and runs from the host's caches
 //! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
-use crate::backend::{Buf, GpuTensor, HostSignal, SignalWaiter};
+use crate::backend::{Buf, GpuTensor, HostSignal, LOGITS_NEAR, SignalWaiter};
 use crate::deepseek::mat::{Mat, dev::{Beside, Dev, KvSrc, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -126,6 +126,15 @@ pub(super) fn together(d: &Dev, mut f: impl FnMut() -> Option<()>) -> Option<()>
 /// `together` for step `i` of a mixer, with the caller's ops for it queued first.
 fn step_beside(d: &Dev, beside: Option<Beside>, i: usize, mut f: impl FnMut() -> Option<()>) -> Option<()> {
     together(d, || { if let Some(b) = beside { b(d, i)?; } f() })
+}
+
+/// The logits `Backend::logits_near` left as `words`, most likely first; empty when there were more than it returns.
+pub(super) fn near(words: &[u32]) -> Vec<(u32, f32)> {
+    let n = words[0] as usize;
+    if n > LOGITS_NEAR { return vec![]; }
+    let mut v: Vec<(u32, f32)> = words[1..1 + 2 * n].chunks_exact(2).map(|p| (p[1], f32::from_bits(p[0]))).collect();
+    v.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    v
 }
 
 pub(super) fn upload(d: &Dev, v: &[f32]) -> Option<Buf> {
@@ -493,19 +502,29 @@ impl NemoDev {
         Some(y)
     }
 
-    /// The head: the streams weighted and normed, then the output projection. Returns the logits of tokens `from..nt` (none
-    /// when `from == nt`) and, with `rows`, the normed row of every token.
-    pub fn head(&self, d: &Dev, out_w: &Mat, nt: usize, from: usize, rows: bool, eps: f32) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
+    /// The head, queued: the streams weighted and normed, then the output projection of tokens `from..nt` (none when `from == nt`),
+    /// with `beside` beside it. `head_read` brings the results.
+    pub fn head_queue(&self, d: &Dev, out_w: &Mat, nt: usize, from: usize, eps: f32, beside: impl Fn() -> Option<()>) -> Option<()> {
         if !resident(d, &[out_w]) { return None; }
         let (p, n) = (&d.parts[0], self.n);
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
         for t in 0..nt { p.be.nemo_read(Self::row(&self.xs, t, 3 * n), Self::a(&self.head_read), Self::a(&self.out_norm), Self::row(&self.cur, t, n), n, eps).ok()?; }
-        let want = nt - from;
-        match want {
-            0 => {}
-            1 => p.be.gemv(&ts[0], Self::row(&self.cur, from, n), Self::a(&self.logits)).ok()?,
-            _ => p.be.gemvn(&ts[0], Self::row(&self.cur, from, n), n, Self::a(&self.logits), out_w.rows, want).ok()?,
-        }
+        let x = Self::row(&self.cur, from, n);
+        together(d, || {
+            beside()?;
+            match nt - from {
+                0 => Some(()),
+                1 => p.be.gemv(&ts[0], x, Self::a(&self.logits)).ok(),
+                want => p.be.gemvn(&ts[0], x, n, Self::a(&self.logits), out_w.rows, want).ok(),
+            }
+        })?;
+        drop(owned);
+        Some(())
+    }
+
+    /// The logits of that `head_queue` and, with `rows`, the normed row of every token.
+    pub fn head_read(&self, d: &Dev, out_w: &Mat, nt: usize, from: usize, rows: bool) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
+        let (p, n, want) = (&d.parts[0], self.n, nt - from);
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
         // The rows come back behind the logits, in one wait.
         let (nl, nh) = (want * out_w.rows, if rows { nt * n } else { 0 });
@@ -513,8 +532,16 @@ impl NemoDev {
         let mut y = if nl + nh > 0 { p.be.get::<f32>(&self.logits, 0, nl + nh).ok()? } else { vec![] };
         let hs = y[nl..].chunks_exact(n).map(|c| c.to_vec()).collect();
         y.truncate(nl);
-        drop(owned);
         Some((y, hs))
+    }
+
+    /// The logits of the last `head_queue` of one token within `range` of the best (`near`), read back in place of all of them, which
+    /// stay on the card (`head_read`). None where the backend cannot pick them.
+    pub fn head_near(&self, d: &Dev, out_w: &Mat, range: f32) -> Option<Vec<(u32, f32)>> {
+        let at = be(d).logits_near(Self::a(&self.logits), out_w.rows, range).ok()??;
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        let n = 1 + 2 * LOGITS_NEAR;
+        Some(near(&be(d).get::<u32>(&Buf::new(at, 4 * n, ()), 0, n).ok()?))
     }
 
     /// Rows `0..rows` of layer `il`'s caches: K, V, indexer keys.

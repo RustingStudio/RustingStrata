@@ -3,7 +3,7 @@
 //! reads the step's results at its end.
 use super::*;
 use super::super::dev::{NemoDev, together};
-use super::super::route::DevRoute;
+use super::super::route::{DevRoute, LOGITS, PICKS};
 use crate::deepseek::mat::dev::{self, Beside, Dev, STAGED};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static ADMIT_NS: AtomicU64 = AtomicU64::new(0);
 static WORKER_NS: AtomicU64 = AtomicU64::new(0);
 /// What ran on the device route in this process, for tests: MoE layers, the picks of its tokens and those of them on the CPU, steps
-/// that went on from a combine that had given up waiting for the CPU, drafts and prompt rows of the MTP head.
+/// that went on from a combine that had given up waiting for the CPU, drafts and prompt rows of the MTP head, steps begun before their
+/// token was known and those of them begun again because it came too late.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct Routed { pub layers: u64, pub picks: u64, pub on_cpu: u64, pub resumed: u64, pub head_drafts: u64, pub head_rows: u64 }
-static ROUTED: std::sync::Mutex<Routed> = std::sync::Mutex::new(Routed { layers: 0, picks: 0, on_cpu: 0, resumed: 0, head_drafts: 0, head_rows: 0 });
+pub struct Routed { pub layers: u64, pub picks: u64, pub on_cpu: u64, pub resumed: u64, pub head_drafts: u64, pub head_rows: u64, pub ahead: u64, pub again: u64 }
+static ROUTED: std::sync::Mutex<Routed> = std::sync::Mutex::new(Routed { layers: 0, picks: 0, on_cpu: 0, resumed: 0, head_drafts: 0, head_rows: 0, ahead: 0, again: 0 });
 #[doc(hidden)]
 pub fn routed() -> Routed { *ROUTED.lock().unwrap_or_else(|e| e.into_inner()) }
 pub(in crate::nemochonk) fn count(f: impl FnOnce(&mut Routed)) { f(&mut ROUTED.lock().unwrap_or_else(|e| e.into_inner())) }
@@ -74,28 +75,34 @@ impl NemoModel<'_> {
         Some(rt.begin_step(&d, nt))
     }
 
-    /// End that step, whose work is done: the experts it missed enter the cache (`DevRoute::admit_after_token`).
-    pub(super) fn route_end(&mut self) {
+    /// The experts that step missed enter the cache (`DevRoute::admit_after_token`), once its work is done or, `beside`, while the
+    /// card still runs its output projection.
+    fn route_admit(&mut self, d: &mut Dev, beside: bool) {
         let t = std::time::Instant::now();
-        let mut d = dev::get().unwrap().lock().unwrap();
         let admits = self.admits();
         let rt = self.route.as_mut().unwrap();
         if admits {
-            let (miss, picks, adm) = rt.admit_after_token(&mut d);
+            let (miss, picks, adm) = rt.admit_after_token(d, beside);
             HITS[0].fetch_add(picks.saturating_sub(miss), Relaxed);
             HITS[1].fetch_add(picks, Relaxed);
             ADMITS.fetch_add(adm as u64, Relaxed);
             count(|r| { r.on_cpu += miss; r.picks += picks; });
-        } else { rt.flush_pending(&mut d).expect("nemochonk: settle pending expert admission"); }
-        if rt.dead() {
-            crate::say!("warning: nemochonk: the CPU expert worker stopped, from here on the host chooses the experts");
-            // The copies just planned: their experts count as resident.
-            rt.flush_pending(&mut d).expect("nemochonk: settle pending expert admission");
-            (self.route, self.route_off) = (None, true);
-            return;
-        }
+        } else { rt.flush_pending(d).expect("nemochonk: settle pending expert admission"); }
         ADMIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         WORKER_NS.store(rt.busy_ns(), Relaxed);
+    }
+
+    /// End that step, whose work is done and whose experts are admitted.
+    fn route_end(&mut self, d: &mut Dev) {
+        let rt = self.route.as_mut().unwrap();
+        if rt.dead() {
+            self.ahead_drop(d);
+            let rt = self.route.as_mut().unwrap();
+            crate::say!("warning: nemochonk: the CPU expert worker stopped, from here on the host chooses the experts");
+            // The copies just planned: their experts count as resident.
+            rt.flush_pending(d).expect("nemochonk: settle pending expert admission");
+            (self.route, self.route_off) = (None, true);
+        }
     }
 
     /// For tests: tokens from here on do not (`held`) or do choose their experts on the card. Without it the host chooses them, and the
@@ -107,8 +114,53 @@ impl NemoModel<'_> {
     #[doc(hidden)]
     pub fn end_route_worker(&mut self) -> bool { self.route.as_mut().map(|r| r.end_worker()).is_some() }
 
+    /// For tests: the card, not the CPU worker, gives up the step that waits for its token.
+    #[doc(hidden)]
+    pub fn hold_token_wait(&self) { if let Some(rt) = &self.route { rt.hold_token_wait(); } }
+
+    /// Whether the start of the step at `p0`, the one after a step on the card like it, can be queued before its token is known: nothing of
+    /// it comes from or goes to the host, and its rows have their memory already, so that no expert has to leave under the running step.
+    fn ahead_fits(&self, d: &Dev, p0: usize, card: bool) -> bool {
+        self.more && self.mtp.is_none() && p0 < self.cfg.n_ctx && self.first_experts() > 0
+            && d.parts.first().is_some_and(|p| p.be.nemo_ahead_ok()) && self.route.as_ref().is_some_and(|rt| rt.reports(d) && !rt.dead())
+            && if card { !d.rows_short(&self.trunk_rows(p0 + 1)) } else { p0 < super::super::dev::CTX }
+    }
+
+    /// The first layer with experts.
+    fn first_experts(&self) -> usize { self.layers.iter().position(|l| matches!(l.ffn, Some((_, _, Ffn::Moe { .. })))).unwrap_or(0) }
+
+    /// Queue the start of the step at `p0` behind the running one: a wait for the token, then the layers before the first experts. No table of
+    /// experts is read and no copies of new ones start before the token is there, so the admission after the running step may still
+    /// change both, and a step that is given up leaves them as they were.
+    fn ahead_begin(&mut self, d: &mut Dev, p0: usize, card: bool) {
+        let nd = self.ndev.as_ref().unwrap();
+        let id = self.route.as_mut().unwrap().wait_token(d, nd.xs.addr(), nd.n).expect("nemochonk: wait for a token");
+        for il in 0..self.first_experts() { self.route_layer(d, nd, il, p0, 1, card, 0, false).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card")); }
+        d.parts[0].be.nemo_token_end();
+        self.ahead = Some(Ahead { p0, id, card });
+        count(|r| r.ahead += 1);
+    }
+
+    /// Give up the step that was begun for a token which does not come: the card skips it, so the states and rows there are as after the
+    /// last token.
+    pub fn ahead_end(&mut self) {
+        if self.ahead.is_none() { return; }
+        let dv = dev::get().unwrap();
+        self.ahead_drop(&mut dv.lock().unwrap());
+    }
+    fn ahead_drop(&mut self, d: &mut Dev) {
+        if self.ahead.take().is_none() { return; }
+        // This wait gives it up.
+        d.parts[0].be.sync().expect("nemochonk: give up a step");
+        // The skipped rows counted as written.
+        let n = self.toks.len();
+        d.rows_cut(&self.card_keys(), n);
+        self.card_rows = self.card_rows.min(n);
+    }
+
     /// Settle a pending device-route admission before a path that uses the expert cache outside the device route.
     pub(super) fn flush_route(&mut self) {
+        self.ahead_end();
         if self.route.is_none() { return; }
         let Some(dv) = dev::get() else { return };
         let mut d = dv.lock().unwrap();
@@ -116,44 +168,79 @@ impl NemoModel<'_> {
     }
 
     /// A step of `toks` at `p0` whose experts are chosen on the card. `card`: past the indexer's `top_k` keys, with the attention
-    /// over the card's caches. None, and nothing done, where the route could not be set up.
-    pub(super) fn forward_route(&mut self, toks: &[u32], want: bool, p0: usize, card: bool, t0: std::time::Instant) -> Option<Vec<f32>> {
+    /// over the card's caches. `begun`: the wait of a step whose start the card has already, its token given (`ahead_begin`). None, and nothing
+    /// done, where the route could not be set up.
+    pub(super) fn forward_route(&mut self, toks: &[u32], want: bool, p0: usize, card: bool, mut begun: Option<u32>, t0: std::time::Instant) -> Option<Vec<f32>> {
         let nt = toks.len();
         let seq = self.route_begin(nt)?;
-        let cfg = &self.cfg;
-        let nd = self.ndev.as_ref().unwrap();
         let mut d = dev::get().unwrap().lock().unwrap();
-        for (t, &tok) in toks.iter().enumerate() {
-            let mut emb = vec![0f32; cfg.n_embd];
-            self.tok_embd.row_into(tok as usize, &mut emb);
-            nd.embed(&d, t, &emb).expect("nemochonk: embed");
-        }
+        let embed = |m: &Self, d: &Dev| for (t, &tok) in toks.iter().enumerate() {
+            let mut emb = vec![0f32; m.cfg.n_embd];
+            m.tok_embd.row_into(tok as usize, &mut emb);
+            m.ndev.as_ref().unwrap().embed(d, t, &emb).expect("nemochonk: embed");
+        };
+        if begun.is_none() { embed(self, &d); }
+        let first = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
+        // An MTP head reads the normed trunk row of every token.
+        let all = self.mtp.is_some();
+        // The admission needs only the experts' choice, which stands before the output projection.
+        let beside = want && !all && self.route.as_ref().unwrap().reports(&d);
         // The layer a pass starts at, and whether it goes on from that layer's combine, which had given up waiting for the CPU.
-        let (mut from, mut resumed) = (0, false);
+        let (mut from, mut resumed) = (if begun.is_some() { self.first_experts() } else { 0 }, false);
+        let mut admitted = false;
         let (logits, hs) = loop {
-            for il in from..cfg.n_layer {
+            let (nd, rt) = (self.ndev.as_ref().unwrap(), self.route.as_ref().unwrap());
+            for il in from..self.cfg.n_layer {
                 self.route_layer(&mut d, nd, il, p0, nt, card, seq, resumed && il == from).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card"));
             }
-            self.route.as_ref().unwrap().copy_miss(&d).expect("nemochonk: miss counters to the host");
-            let first = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
-            // An MTP head reads the normed trunk row of every token.
-            let all = self.mtp.is_some();
-            let out = if want || all { nd.head(&d, &self.out_w, nt, first, all, cfg.eps).expect("nemochonk: head") } else {
+            if !beside { rt.copy_miss(&d).expect("nemochonk: miss counters to the host"); }
+            if want || all { nd.head_queue(&d, &self.out_w, nt, first, self.cfg.eps, || if beside { rt.report(&d, PICKS) } else { Some(()) }).expect("nemochonk: head"); }
+            // The next step's start goes with this one's end, one submission. Its best logits then come through the mailbox: waiting for
+            // the queue would give up what was begun.
+            let next = beside && nt == 1 && self.ahead_fits(&d, p0 + 1, card);
+            if next {
+                rt.report_near(&d, nd.logits.addr(), self.out_w.rows, self.best_range.unwrap()).expect("nemochonk: best logits");
+                self.ahead_begin(&mut d, p0 + 1, card);
+                d.parts[0].be.step_turn().expect("nemochonk: next step");
+            } else if beside { d.parts[0].be.kick().expect("nemochonk: kick"); }
+            if beside && self.route.as_ref().unwrap().wait_report(&d, PICKS, true) {
+                self.route_admit(&mut d, true);
+                admitted = true;
+            }
+            let out = if next {
+                if !admitted || !self.route.as_ref().unwrap().wait_report(&d, LOGITS, false) { d.parts[0].be.sync().expect("nemochonk: token sync"); }
+                (vec![], vec![])
+            } else if want || all { self.head_result(&d, nt, first, all) } else {
                 d.parts[0].be.sync().expect("nemochonk: token sync");
                 (vec![], vec![])
             };
-            if !d.parts[0].be.stalled() { break out; }
+            if !d.parts[0].be.stalled() {
+                if next { self.best = Some(self.route.as_ref().unwrap().near()); }
+                break out;
+            }
+            // What was begun behind this step was skipped with it.
+            self.ahead_drop(&mut d);
             let rt = self.route.as_mut().unwrap();
+            if begun.take().is_some_and(|id| rt.token_left(id)) {
+                // The token came just after the card had given up on it: nothing of the step has run but the copies of experts.
+                rt.flush_pending(&mut d).expect("nemochonk: settle pending expert admission");
+                embed(self, &d);
+                (from, resumed) = (0, false);
+                count(|r| r.again += 1);
+                continue;
+            }
             let m = rt.resume(&mut d);
             let il = rt.layer_at(m);
             // The answer was there the last time.
             assert!(!resumed || il != from, "nemochonk: the card does not see what the CPU computed for the experts of layer {il}");
             (from, resumed) = (il, true);
         };
-        drop(d);
         if card { (self.kv_card, self.card_rows) = (true, p0 + nt); } else { self.dev_rows = p0 + nt; }
         self.rows = hs;
-        self.route_end();
+        // A step that took too long to report has its picks in the mailbox now.
+        if !admitted { self.route_admit(&mut d, beside); }
+        self.route_end(&mut d);
+        drop(d);
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             let (hits, total) = prof_hits_delta();
             prof_refused();

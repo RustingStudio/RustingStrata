@@ -112,6 +112,14 @@ impl Embd<'_> {
     }
 }
 
+/// The logits after a decode step: the whole row, or the best of them, most likely first, and what every other lies below
+/// (`NemoModel::last_row` has the rest).
+pub enum Logits { Row(Vec<f32>), Best(Vec<(u32, f32)>, f32) }
+
+/// A step queued before its token is known (`ahead_begin`): its position, the number of its wait, and whether its attention runs over the
+/// card's caches.
+struct Ahead { p0: usize, id: u32, card: bool }
+
 pub struct NemoModel<'a> {
     pub cfg: NemoConfig,
     tok_embd: Embd<'a>,
@@ -192,6 +200,12 @@ pub struct NemoModel<'a> {
     rows: Vec<Vec<f32>>,
     /// The next forward returns the logits of every token, not the last one's.
     all_logits: bool,
+    /// `step_best`: a decode step on the card may leave its logits there and return those this far below the best in `best`.
+    best_range: Option<f32>,
+    best: Option<Vec<(u32, f32)>>,
+    /// Another step follows the running one unless the reply ends (`step_best`): the card may start it before its token is known, `ahead` then.
+    more: bool,
+    ahead: Option<Ahead>,
     /// How often the prompt's chunks used each expert (`[layer][expert]`, the MTP head's layer last), in tokens, and the
     /// tokens counted; older chunks count half (`reseed_experts`).
     uses: std::sync::Mutex<(Vec<f32>, f32)>,
@@ -741,7 +755,9 @@ fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f1
 /// The model's rows on the card go with it.
 impl Drop for NemoModel<'_> {
     fn drop(&mut self) {
-        // After a panic the lock is poisoned, and the card may be lost: what is planned is settled where it can be.
+        // After a panic the lock is poisoned, and the card may be lost: what is planned is settled where it can be. A step that waits for its
+        // token reads the route's mailbox: the wait here gives it up.
+        if self.ahead.take().is_some() && let Some(d) = crate::deepseek::mat::dev::opened() && let Some(p) = d.lock().unwrap_or_else(|e| e.into_inner()).parts.first() { let _ = p.be.sync(); }
         if let Some(rt) = &mut self.route && let Some(d) = crate::deepseek::mat::dev::opened() {
             let _ = rt.flush_pending(&mut d.lock().unwrap_or_else(|e| e.into_inner()));
         }
@@ -945,6 +961,10 @@ impl<'a> NemoModel<'a> {
             mtp: None,
             rows: vec![],
             all_logits: false,
+            best_range: None,
+            best: None,
+            more: false,
+            ahead: None,
             uses: Default::default(),
             reseed_due: false,
             pins: pins.into_iter().collect(),
@@ -995,6 +1015,7 @@ impl<'a> NemoModel<'a> {
     /// Roll the model back to `c`, taken since its last `reset`: the cache rows past it are dropped (the card's count
     /// as not written from there on), the recurrent states go up again with the next GPU token.
     pub fn restore(&mut self, c: &Checkpoint) {
+        self.ahead_end();
         let n = c.toks.len();
         assert!(n <= self.toks.len() && self.toks[..n] == c.toks[..], "nemochonk: a checkpoint of another sequence");
         // Decode tokens past `top_k` left their rows only in the card's caches: bring them to the host first, so the
@@ -1507,6 +1528,40 @@ impl<'a> NemoModel<'a> {
         logits
     }
 
+    /// `step`, but where the card picks the logits within `range` of the best only those come back (`Logits::Best`), and the whole
+    /// row stays there for `last_row`. Without a `range`, or with an MTP head, this is `step`. `more`: another step follows unless the
+    /// reply ends; its start may be queued ahead of its token, and `ahead_end` gives it up when none comes.
+    pub fn step_best(&mut self, tok: u32, range: Option<f32>, more: bool) -> Result<Logits> {
+        self.best_range = range.filter(|_| self.mtp.is_none() && std::env::var_os("STRATA_NEMO_CHECK_DEV").is_none());
+        self.more = more && self.best_range.is_some();
+        let l = self.step(tok);
+        self.more = false;
+        let (best, range) = (self.best.take(), self.best_range.take());
+        Ok(match (l?, best) {
+            // More than the card returns, or none that is a number.
+            (_, Some(b)) if b.is_empty() => Logits::Row(self.last_row()),
+            (_, Some(b)) => { let floor = b[0].1 - range.unwrap(); Logits::Best(b, floor) }
+            (l, None) => Logits::Row(l),
+        })
+    }
+
+    /// The whole row of the last step, of which `step_best` returned the best.
+    pub fn last_row(&mut self) -> Vec<f32> {
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        self.ndev.as_ref().unwrap().head_read(&d, &self.out_w, 1, 0, false).expect("nemochonk: logits").0
+    }
+
+    /// The logits of the tokens `from..nt` behind a `head_queue` and, with `rows`, every token's normed row. Those of one token stay
+    /// on the card where `step_best` asked for the best, which go to `best`.
+    fn head_result(&mut self, d: &crate::deepseek::mat::dev::Dev, nt: usize, from: usize, rows: bool) -> (Vec<f32>, Vec<Vec<f32>>) {
+        let nd = self.ndev.as_ref().unwrap();
+        if let Some(r) = self.best_range.filter(|_| !rows && nt == 1 && from == 0) {
+            self.best = nd.head_near(d, &self.out_w, r);
+            if self.best.is_some() { return (vec![], vec![]); }
+        }
+        nd.head_read(d, &self.out_w, nt, from, rows).expect("nemochonk: head")
+    }
+
     /// Logits of a normed hidden row through `output.weight`.
     fn head_logits(&self, h: &[f32]) -> Vec<f32> {
         let mut logits = vec![0f32; self.out_w.rows];
@@ -1701,6 +1756,15 @@ impl<'a> NemoModel<'a> {
         let (n, nt) = (self.cfg.n_embd, toks.len());
         let p0 = self.toks.len();
         self.toks.extend_from_slice(toks);
+        // The step the card has started already.
+        if nt == 1 && want && let Some(a) = self.ahead.take_if(|a| a.p0 == p0) {
+            let mut emb = vec![0f32; n];
+            self.tok_embd.row_into(toks[0] as usize, &mut emb);
+            let on = self.can_route(1) && self.route.as_ref().is_some_and(|rt| rt.token(&crate::deepseek::mat::dev::get().unwrap().lock().unwrap(), a.id, &emb));
+            if on { return Ok(self.forward_route(toks, want, p0, a.card, Some(a.id), t0).expect("nemochonk: a step begun ahead of its token")); }
+            self.ahead = Some(a);
+        }
+        self.ahead_end();
         let dump = self.dumping();
         // One token with no dump: the recurrent layers run on the GPU. Anything else reads the host state.
         if nt == 1 && !dump && !self.force_host { self.open_gdev(); }
@@ -1733,7 +1797,7 @@ impl<'a> NemoModel<'a> {
             if !long { self.kv_to_device(p0); }
             // An attention that needs nothing of the host: the experts can be chosen on the card. The other ways use the expert
             // cache too, and find it settled.
-            if route && (card || self.kv_dev) && let Some(l) = self.forward_route(toks, want, p0, card, t0) { return Ok(l); }
+            if route && (card || self.kv_dev) && let Some(l) = self.forward_route(toks, want, p0, card, None, t0) { return Ok(l); }
             self.flush_route();
             return Ok(self.forward_dev(toks, want, p0, card, t0));
         }
@@ -2514,7 +2578,10 @@ impl<'a> NemoModel<'a> {
         let from = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
         // An MTP head reads the normed trunk row of every token.
         let all = self.mtp.is_some();
-        let (logits, hs) = if want || all { nd.head(&lock(), &self.out_w, nt, from, all, cfg.eps).expect("nemochonk: head") } else { (vec![], vec![]) };
+        let (logits, hs) = if want || all {
+            nd.head_queue(&lock(), &self.out_w, nt, from, cfg.eps, || Some(())).expect("nemochonk: head");
+            self.head_result(&lock(), nt, from, all)
+        } else { (vec![], vec![]) };
         self.rows = hs;
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;

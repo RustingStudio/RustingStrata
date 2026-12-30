@@ -9,10 +9,10 @@
 //! lookups and the oldest lookup among equals); since slots are shared across layers by shape, an admission can evict
 //! an expert of another layer, so the tables of every touched layer are patched.
 use super::{NemoConfig, RELU_CLAMP};
-use crate::backend::Buf;
+use crate::backend::{Buf, LOGITS_NEAR};
 use crate::deepseek::mat::{Mat, dev::{Dev, DeferredCopy, TierVictims}};
 use crate::quant::GgmlType;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::mpsc;
 
 /// Mailbox word offsets (shared with `nemo_moe_route.comp`, `nemo_moe_combine.comp` and the worker), as in the
@@ -28,15 +28,31 @@ const IDS: usize = 32;
 const MAX_ROWS: usize = super::dev::ROWS;
 
 #[derive(Clone, Copy)]
-struct Layout { k: usize, nl: usize, h: usize, y: usize, stride: usize, abort: usize, words: usize }
+struct Layout { k: usize, nl: usize, h: usize, y: usize, stride: usize, abort: usize, step: usize, list: usize, words: usize }
+
+/// Words of the step's own block in the mailbox (`Layout::step`), flags on cache lines of their own: the step's number once every layer's
+/// experts are done (`PICKS`), and once its best logits are (`LOGITS`), at `TOP` as `Backend::logits_near` leaves them.
+pub(super) const PICKS: usize = 0;
+pub(super) const LOGITS: usize = 16;
+/// The number of a step's wait for its token (`wait_token`): from the host once the token's embedding is at `EMB` (`GO`) or when the step is
+/// given up (`STOP`), from the card when it goes on without the token (`LEFT`).
+const GO: usize = 32;
+const STOP: usize = 48;
+const LEFT: usize = 64;
+const TOP: usize = 80;
+const EMB: usize = TOP + (1 + 2 * LOGITS_NEAR).next_multiple_of(16);
+/// Most changed table entries in a list behind that block (`Layout::list`, two in turn), 8 words each (`nemo_table.comp`).
+const LIST: usize = 512;
 
 impl Layout {
-    fn new(k: usize, nl: usize, layers: usize) -> Layout {
+    fn new(k: usize, nl: usize, layers: usize, n: usize) -> Layout {
         // Per layer: up to `MAX_ROWS` rows of k ids, k weight bits and k slots, then the rows' latents and sums.
         let h = (IDS + 3 * k * MAX_ROWS).next_multiple_of(4);
         let y = (h + MAX_ROWS * nl).next_multiple_of(4);
         let stride = (y + MAX_ROWS * nl).next_multiple_of(4);
-        Layout { k, nl, h, y, stride, abort: layers * stride, words: layers * stride + 4 }
+        let step = (layers * stride + 4).next_multiple_of(16);
+        let list = step + (EMB + n).next_multiple_of(16);
+        Layout { k, nl, h, y, stride, abort: layers * stride, step, list, words: list + 2 * 8 * LIST }
     }
 }
 
@@ -94,6 +110,24 @@ unsafe fn rd_words(p: usize, n: usize) -> Vec<u32> {
 /// copies were queued (during the next token, behind that layer's compute mark), and the table entries the batch
 /// changes (written after the next token, when the copies have landed).
 struct PendingAdmit { copies: Vec<Vec<DeferredCopy>>, issued: Vec<bool>, changed: Vec<(usize, usize)> }
+
+/// A step's wait for its token, between the host that brings it and the CPU worker, which gives the wait up after `TOKEN_WAIT`: the card must not
+/// sit in a kernel for as long as a client reads slowly. Whoever takes it first has it.
+struct TokenWait { open: AtomicU32, since: AtomicU64, base: std::time::Instant }
+const TOKEN_WAIT: u64 = 100;
+
+impl TokenWait {
+    fn open(&self, id: u32) {
+        self.since.store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.open.store(id, Ordering::Release);
+    }
+    fn take(&self, id: u32) -> bool { self.open.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() }
+    /// The wait that has lasted too long, taken.
+    fn late(&self) -> Option<u32> {
+        let id = self.open.load(Ordering::Acquire);
+        (id != 0 && (self.base.elapsed().as_millis() as u64).saturating_sub(self.since.load(Ordering::Relaxed)) > TOKEN_WAIT && self.take(id)).then_some(id)
+    }
+}
 
 pub(super) struct DevRoute {
     /// MoE layer index of each layer (in model order).
@@ -153,6 +187,11 @@ pub(super) struct DevRoute {
     synced_gen: u64,
     pending: std::sync::Mutex<Option<PendingAdmit>>,
     busy_ns: std::sync::Arc<AtomicU64>,
+    /// The half of the list of changed table entries used last.
+    half: usize,
+    /// The last step's wait for its token, and its number.
+    token: std::sync::Arc<TokenWait>,
+    waits: u32,
     /// Victim index of the tier admission, kept across tokens so its lists reuse their capacity.
     victims: TierVictims,
 }
@@ -196,7 +235,7 @@ impl DevRoute {
                 expert_of.insert(up.ptr, (m, e)); expert_of.insert(dn.ptr, (m, e));
             }
         }
-        let layout = Layout::new(k, nl, nl_count);
+        let layout = Layout::new(k, nl, nl_count, cfg.n_embd);
         let alloc = |n: usize| be.alloc(n.max(4)).ok();
         let tab_res = (8 * 2 * ne).next_multiple_of(16);
         let tab_layer = tab_res + (4 * ne).next_multiple_of(16);
@@ -226,6 +265,8 @@ impl DevRoute {
         let exps = std::sync::Arc::new(exps);
         let (lay, host_ptr) = (layout, mbox_host as usize);
         let (st, bn, ex) = (stop.clone(), busy_ns.clone(), exps.clone());
+        let token = std::sync::Arc::new(TokenWait { open: AtomicU32::new(0), since: AtomicU64::new(0), base: std::time::Instant::now() });
+        let tk = token.clone();
         // As for Qwen4's worker (`cpu_worker.rs`): some answers come that many ms late, as from a cold drive.
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis);
         // The worker runs in a pool of its own, so the single dispatch of `cpu_picks_rows` starts on it at once and it takes part
@@ -233,7 +274,7 @@ impl DevRoute {
         let pool = crate::cpu_worker::worker_pool("strata-nemochonk-experts", pin).ok()?;
         let thread = std::thread::Builder::new().name("strata-nemochonk-experts".into()).spawn(move || pool.install(move || {
             let abort = (host_ptr + 4 * lay.abort) as *mut u32;
-            let run = std::panic::AssertUnwindSafe(|| worker_loop(&ex, lay, host_ptr, rx, &st, &bn, delay));
+            let run = std::panic::AssertUnwindSafe(|| worker_loop(&ex, lay, host_ptr, rx, &st, &bn, &tk, delay));
             if std::panic::catch_unwind(run).is_err() {
                 // SAFETY: `mbox` lives in the model that owns the route, whose drop joins this thread.
                 unsafe { abort.write_volatile(1) };
@@ -242,7 +283,7 @@ impl DevRoute {
         })).ok()?;
         let mut r = DevRoute { moe, k, ne, nl, ur, tabs, tab_layer, tab_res, mbox, mbox_host: host_ptr, layout,
             logits, ids, wts, slots, wh, lat, qx, qxs, up, upq, upqs, ye, by_col: layers.iter().map(|x| x.2.ty == GgmlType::MXFP4Cols).collect(), xrow, sink, miss, miss_host, miss_host_ptr,
-            exps, up_groups, down_groups, expert_of, tx: Some(tx), stop, thread: Some(thread), seq: 0, rows: 0, head: layers.iter().position(|x| x.0 == cfg.n_layer), synced_gen: u64::MAX, pending: std::sync::Mutex::new(None), busy_ns, victims: TierVictims::default() };
+            exps, up_groups, down_groups, expert_of, tx: Some(tx), stop, thread: Some(thread), seq: 0, rows: 0, head: layers.iter().position(|x| x.0 == cfg.n_layer), synced_gen: u64::MAX, pending: std::sync::Mutex::new(None), busy_ns, half: 0, token, waits: 0, victims: TierVictims::default() };
         // The first tables: every resident expert of every MoE layer at the model's current state.
         for m in 0..r.moe.len() {
             let bytes = r.build_layer_table(d, m);
@@ -352,6 +393,67 @@ impl DevRoute {
         Some(())
     }
 
+    /// Whether the card can tell the host how far a step is (`report`).
+    pub(super) fn reports(&self, d: &Dev) -> bool { d.parts.first().is_some_and(|p| p.be.nemo_report_ok()) }
+    fn addr_step(&self) -> u64 { self.mbox.addr() + 4 * self.layout.step as u64 }
+    fn step_word(&self, w: usize) -> *mut u32 { (self.mbox_host + 4 * (self.layout.step + w)) as *mut u32 }
+    /// Queue `flag` of the step's block with the step's number: everything queued before is done.
+    pub(super) fn report(&self, d: &Dev, flag: usize) -> Option<()> { d.parts.first()?.be.nemo_report(self.addr_step(), flag, 0, 0, 0, self.seq).ok() }
+    /// Queue the logits of the row `x` of `n` within `range` of the best into the step's block, then `LOGITS`.
+    pub(super) fn report_near(&self, d: &Dev, x: u64, n: usize, range: f32) -> Option<()> {
+        let be = &*d.parts.first()?.be;
+        let near = be.logits_near(x, n, range).ok()??;
+        be.nemo_report(self.addr_step(), LOGITS, near, TOP, 1 + 2 * LOGITS_NEAR, self.seq).ok()
+    }
+    /// The logits of the step that raised `LOGITS` (`dev::near`).
+    // SAFETY: the step's block of the mapped mailbox, written before the flag.
+    pub(super) fn near(&self) -> Vec<(u32, f32)> { super::dev::near(&unsafe { rd_words(self.step_word(TOP) as usize, 1 + 2 * LOGITS_NEAR) }) }
+
+    /// Queue a step's wait for its token, whose embedding (`n` floats) goes into the streams at `x`. Returns the wait's number.
+    pub(super) fn wait_token(&mut self, d: &Dev, x: u64, n: usize) -> Option<u32> {
+        self.waits = self.waits.wrapping_add(1).max(1);
+        d.parts.first()?.be.nemo_token_wait(self.addr_step(), self.step_word(0) as usize, [GO, STOP, LEFT, EMB], x, n, self.waits).ok()?;
+        self.token.open(self.waits);
+        Some(self.waits)
+    }
+    /// The token of wait `id`: its embedding, then the card goes on. False, and nothing done, where the wait was given up.
+    pub(super) fn token(&self, d: &Dev, id: u32, emb: &[f32]) -> bool {
+        if !self.token.take(id) || !d.parts[0].be.nemo_token_go().expect("nemochonk: go on with a step") { return false; }
+        assert!(self.layout.step + EMB + emb.len() <= self.layout.list);
+        // SAFETY: the step's block of the mapped mailbox; the card reads the embedding only once `GO` is up.
+        unsafe {
+            std::ptr::copy_nonoverlapping(emb.as_ptr(), self.step_word(EMB).cast::<f32>(), emb.len());
+            fence(Ordering::SeqCst);
+            self.step_word(GO).write_volatile(id);
+        }
+        fence(Ordering::SeqCst);
+        true
+    }
+    /// Whether the card went on without the token of wait `id`: nothing of its step has run.
+    // SAFETY: a word of the mapped mailbox.
+    pub(super) fn token_left(&self, id: u32) -> bool { unsafe { self.step_word(LEFT).read_volatile() == id } }
+    /// For tests: the worker does not give up the open wait, the card does.
+    pub(super) fn hold_token_wait(&self) { self.token.since.store(u64::MAX, Ordering::Relaxed); }
+
+    fn reported(&self, flag: usize) -> bool {
+        // SAFETY: a word of the mapped mailbox, which lives as long as the route.
+        let up = unsafe { self.step_word(flag).read_volatile() } == self.seq;
+        if up { fence(Ordering::SeqCst); }
+        up
+    }
+    /// Wait for the card to raise `flag` for this step, asleep between looks with `nap`. False where a kernel gave up waiting or the
+    /// step takes long: the caller waits for the queue, which bounds the wait and says what happened (`Backend::stalled`).
+    pub(super) fn wait_report(&self, d: &Dev, flag: usize, nap: bool) -> bool {
+        let t0 = std::time::Instant::now();
+        loop {
+            // The word of a kernel that gave up is behind the flags of what ran before it.
+            let gone = d.parts[0].be.gave_up() || t0.elapsed() > std::time::Duration::from_secs(1);
+            if self.reported(flag) { return true; }
+            if gone { return false; }
+            if nap { std::thread::sleep(std::time::Duration::from_micros(50)); } else { std::hint::spin_loop(); }
+        }
+    }
+
     /// Queue the copy of the miss counters into host-visible memory (read after the token's readback).
     pub(super) fn copy_miss(&self, d: &Dev) -> Option<()> {
         let be = &*d.parts.first()?.be;
@@ -366,13 +468,18 @@ impl DevRoute {
     }
 
     /// Write the device table entries of `changed` from the current residency.
-    fn patch_entries(&self, d: &Dev, changed: &[(usize, usize)]) -> Option<()> {
+    fn patch_entries(&mut self, d: &Dev, changed: &[(usize, usize)]) -> Option<()> {
         if changed.is_empty() { return Some(()); }
         let be = &*d.parts.first()?.be;
         let mut changed = changed.to_vec();
         changed.sort_unstable();
         changed.dedup();
-        for (mm, e) in changed {
+        // One kernel for the whole list: written one by one, each entry waits for the one before.
+        self.half ^= 1;
+        let at_list = self.layout.list + self.half * 8 * LIST;
+        let list = (be.nemo_report_ok() && changed.len() <= LIST).then_some((self.mbox_host + 4 * at_list) as *mut u32);
+        let n = changed.len();
+        for (i, (mm, e)) in changed.into_iter().enumerate() {
             let (up, dn) = self.exps[mm][e];
             let (pu, pd) = (resident(d, &up), resident(d, &dn));
             let mut ent = [0u8; 16];
@@ -382,8 +489,21 @@ impl DevRoute {
                 ent[8..].copy_from_slice(&b.to_le_bytes());
                 resv.copy_from_slice(&1i32.to_le_bytes());
             }
-            be.htod(&ent, &self.tabs, mm * self.tab_layer + 16 * e).ok()?;
-            be.htod(&resv, &self.tabs, mm * self.tab_layer + self.tab_res + 4 * e).ok()?;
+            let (at, res_at) = (mm * self.tab_layer + 16 * e, mm * self.tab_layer + self.tab_res + 4 * e);
+            if let Some(p) = list {
+                let mut w = [at as u32 / 4, res_at as u32 / 4, 0, 0, 0, 0, u32::from_le_bytes(resv), 0];
+                for j in 0..4 { w[2 + j] = u32::from_le_bytes(ent[4 * j..4 * j + 4].try_into().unwrap()); }
+                // SAFETY: the mapped mailbox has room for `LIST` entries in each half. The card has read what was in this one: that
+                // was two lists ago, and a step it has finished was queued since.
+                for (j, x) in w.into_iter().enumerate() { unsafe { p.add(8 * i + j).write_volatile(x) }; }
+                continue;
+            }
+            be.htod(&ent, &self.tabs, at).ok()?;
+            be.htod(&resv, &self.tabs, res_at).ok()?;
+        }
+        if list.is_some() {
+            fence(Ordering::SeqCst);
+            be.nemo_table(self.mbox.addr(), at_list, n, self.tabs.addr()).ok()?;
         }
         Some(())
     }
@@ -431,6 +551,20 @@ impl DevRoute {
         Some(())
     }
 
+    /// `settle_pending` while the card still works on the step (its experts are done): nothing waits here, the next compute submit,
+    /// which carries the changed entries, waits for the copies.
+    fn settle_beside(&mut self, d: &mut Dev) -> Option<()> {
+        let Some(p) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Some(()) };
+        let be = &*d.parts.first()?.be;
+        let list: Vec<(&[u8], u64)> = p.copies.iter().zip(&p.issued).filter(|(_, issued)| !**issued).flat_map(|(cs, _)| cs.iter().map(|c| c.bytes())).collect();
+        if !list.is_empty() { be.stage_many(&list, be.main_mark().ok()?).ok()?; }
+        be.kick().ok()?;
+        be.main_waits(be.side_mark().ok()?).ok()?;
+        self.patch_entries(d, &p.changed)?;
+        self.synced_gen = d.res_gen;
+        Some(())
+    }
+
     /// Settle a pending admission before a path that uses the expert cache outside the device route (a prompt chunk,
     /// another decode path, a reset or the model's drop).
     pub(super) fn flush_pending(&mut self, d: &mut Dev) -> Option<()> { self.settle_pending(d, true) }
@@ -439,13 +573,25 @@ impl DevRoute {
     /// policy, up to `claims_per_row` copies a window), patching the device table entries of the admitted and the
     /// evicted experts in every layer (slots are shared across layers). Returns (CPU picks, all picks, admitted). The
     /// caller has waited for the token (the miss mirror is readable, the mailbox holds the picks and the queue is
-    /// idle).
-    pub(super) fn admit_after_token(&mut self, d: &mut Dev) -> (u64, u64, usize) {
-        self.settle_pending(d, false).expect("nemochonk: settle the previous expert admission");
+    /// idle). `beside`: only the step's experts are done (`PICKS`), its output projection still runs; the misses are then
+    /// counted from the mailbox, which holds every layer's picks and where they ran.
+    pub(super) fn admit_after_token(&mut self, d: &mut Dev, beside: bool) -> (u64, u64, usize) {
+        if beside { self.settle_beside(d) } else { self.settle_pending(d, false) }.expect("nemochonk: settle the previous expert admission");
         let delayed = self.admit_delayed(d);
         let l = self.moe.len();
         let ne = self.ne;
-        let counts = unsafe { std::slice::from_raw_parts(self.miss_host_ptr as *const u32, l * ne) };
+        let mut counted = vec![];
+        if beside {
+            let kt = self.k * self.rows;
+            counted.resize(l * ne, 0u32);
+            for m in 0..l {
+                // SAFETY: the layer's block of the mailbox, written before the card raised `PICKS`.
+                let w = unsafe { rd_words(self.mbox_host + 4 * (m * self.layout.stride + IDS), 3 * kt) };
+                for j in 0..kt { if (w[2 * kt + j] as i32) < 0 && (w[j] as usize) < ne { counted[m * ne + w[j] as usize] += 1; } }
+            }
+        }
+        // SAFETY: the mirror of the counters, which the card has written.
+        let counts = if beside { &counted[..] } else { unsafe { std::slice::from_raw_parts(self.miss_host_ptr as *const u32, l * ne) } };
         // Basalt's Mistral5 tier policy: every pick of the token (hits too) counts as a lookup for the victim choice
         // and the admission margin, entries halve every 256 tokens.
         {
@@ -619,8 +765,8 @@ impl WorkerScratch {
 /// The CPU worker: waits for a layer's request (REQ == seq) of the current step, computes its CPU picks for all rows of
 /// the request in one pooled dispatch (an expert both rows routed to is read once for them), writes the rows' weighted
 /// sums to the mailbox and raises DONE with the step's sequence number. Layers are answered in model order; a newer
-/// step skips the rest of the old one.
-fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mpsc::Receiver<u32>, stop: &AtomicBool, busy: &AtomicU64, delay: Option<std::time::Duration>) {
+/// step skips the rest of the old one. It also gives up a step that has waited too long for its token (`TokenWait`).
+fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mpsc::Receiver<u32>, stop: &AtomicBool, busy: &AtomicU64, token: &TokenWait, delay: Option<std::time::Duration>) {
     let l = exps.len();
     let at = |m: usize, o: usize| host_ptr + 4 * (m * lay.stride + o);
     let req = |m: usize, seq: u32| unsafe { (at(m, REQ) as *const u32).read_volatile() } == seq;
@@ -636,6 +782,8 @@ fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mps
             Err(mpsc::TryRecvError::Empty) => {}
         }
         if stop.load(Ordering::Relaxed) { return; }
+        // SAFETY: a word of the mailbox, as the layers' above.
+        if let Some(id) = token.late() { unsafe { ((host_ptr + 4 * (lay.step + STOP)) as *mut u32).write_volatile(id) }; fence(Ordering::SeqCst); }
         if let Some(sl) = (next..l).find(|&sl| req(sl, seq)) {
             if let Some(d) = delay && (seq as usize * 31 + sl) % 17 == 0 { std::thread::sleep(d) }
             process_layer(exps, lay, at(sl, 0), sl, seq, busy, &mut sc);

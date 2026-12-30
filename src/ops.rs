@@ -499,6 +499,32 @@ impl Sampler {
         Ok(Some(i))
     }
 
+    /// How far below the best logit `pick_best` needs them all to settle a token under these settings; None when it takes the whole row.
+    pub fn best_range(&self) -> Option<f32> {
+        if self.limit.is_some() || self.has_penalties() { return None; }
+        if self.temp <= 0.0 { return Some(0.0); }
+        // Min-p keeps a logit of at least the best plus ln(min_p), whatever the temperature (`filter_candidates`); a bit more for the rounding.
+        (self.top_k == 0 && self.top_p >= 1.0 && self.min_p >= 1e-4).then(|| 1.0 - self.min_p.ln())
+    }
+
+    /// `pick` from the best logits, (token, logit) with the most likely first: every other token the sampler may take has a logit
+    /// of at most `floor`. The same token and the same state after it as from the whole row; None (nothing changed) where a token
+    /// that is not in `top` could still be drawn.
+    pub fn pick_best(&mut self, top: &[(u32, f32)], floor: f32) -> anyhow::Result<Option<usize>> {
+        if self.best_range().is_none() || top.is_empty() || !floor.is_finite() || top.iter().any(|x| !x.1.is_finite()) { return Ok(None); }
+        let i = if self.temp <= 0.0 { top[0].0 as usize } else {
+            // min-p keeps weights of at least `w` (`filter_candidates`). A weight falls with the logit, so with that of `floor` below
+            // `w` no token outside `top` stays. A top-p of 1 cuts nothing min-p keeps: a few hundred weights stay, each far above the
+            // rounding of their sum.
+            let (m, w) = (top[0].1, self.min_p.powf(1.0 / self.temp));
+            if ((floor - m) / self.temp).exp() >= w { return Ok(None); }
+            let c = self.cands_from(m, top.iter().map(|x| (x.0 as usize, x.1)));
+            self.draw(&c)?
+        };
+        self.note(i);
+        Ok(Some(i))
+    }
+
     /// Exact speculative `accept` from GPU top-k pairs (`Ok(None)` = caller should fall back to full logits;
     /// `Ok(Some(None))` = draft accepted; `Ok(Some(Some(x)))` = rejected, draw `x`).
     pub fn accept_topk(&mut self, topk: &[(u32, f32)], d: usize) -> anyhow::Result<Option<Option<usize>>> {
@@ -684,10 +710,15 @@ impl Sampler {
         let tail = ch.remainder().iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
         let m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
             .into_iter().fold(tail, f32::max);
+        self.cands_from(m, logits.iter().copied().enumerate())
+    }
+
+    /// `cands` of the logits `l` whose best is `m`.
+    fn cands_from(&self, m: f32, l: impl Iterator<Item = (usize, f32)>) -> Vec<(usize, f32)> {
         let lo = m - 21.0 * self.temp;
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
-        let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
-            .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        let mut c: Vec<(usize, f32)> = l.filter(|x| x.1 >= lo)
+            .map(|(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
         self.filter_candidates(&mut c);
         c
     }
@@ -739,6 +770,35 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `pick_best` from the logits near the best against `pick` from the row: the same tokens and random state, or None and nothing changed.
+    #[test]
+    fn best_logits_settle_the_same_token() {
+        let (mut settled, mut open, mut min_p_settled) = (0, 0, 0);
+        for case in 0..400u64 {
+            let mut z = seed(Some(case));
+            let mut r = || { z ^= z << 13; z ^= z >> 7; z ^= z << 17; (z >> 40) as f32 / (1u64 << 24) as f32 };
+            // From a clear favourite to hundreds of near equals, with ties.
+            let (spread, sharp) = [(2.0, 3), (12.0, 40), (20.0, 200), (30.0, 600)][case as usize % 4];
+            let logits: Vec<f32> = (0..5000).map(|_| (spread * r().powi(sharp) * 8.0).round() / 8.0).collect();
+            let mut top: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &x)| (i as u32, x)).collect();
+            top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            for (temp, top_k, top_p, min_p) in [(0.0, 0, 1.0, 0.0), (1.0, 0, 1.0, 0.02), (0.6, 0, 1.0, 0.05), (1.3, 0, 1.0, 0.3), (1.0, 20, 0.9, 0.0), (1.0, 0, 0.9, 0.02), (1.0, 0, 1.0, 0.0)] {
+                let new = || Sampler { temp, top_k, top_p, min_p, rng: seed(Some(case + 7)), ..Sampler::greedy() };
+                let (mut a, mut b) = (new(), new());
+                let want = a.pick(&logits).unwrap();
+                let floor = top[0].1 - new().best_range().unwrap_or(1.0);
+                let near: Vec<(u32, f32)> = top.iter().copied().filter(|x| x.1 >= floor).take(256).collect();
+                let all = near.len() < 256;
+                match b.pick_best(if all { &near } else { &[] }, floor).unwrap() {
+                    Some(got) => { settled += 1; min_p_settled += (temp > 0.0 && top_k == 0) as usize; assert_eq!((got, b.rng, &b.hist), (want, a.rng, &a.hist), "case {case}, temperature {temp}, top-k {top_k}, top-p {top_p}, min-p {min_p}"); }
+                    None => { open += 1; assert!(b.hist.is_empty() && b.rng == new().rng); }
+                }
+                assert!(temp <= 0.0 || top_k == 0 && top_p >= 1.0 && min_p > 0.0 || b.hist.is_empty(), "a cut that needs the whole row was settled without it");
+            }
+        }
+        assert!(min_p_settled > 700 && open > 800, "{settled} settled, {min_p_settled} of them by min-p, {open} open");
+    }
 
     #[test]
     fn grouped_attention_matches_independent_heads() {

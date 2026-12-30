@@ -185,6 +185,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_moe_f8_dev", spv!("nemo_moe_f8_dev.spv")),
     ("nemo_moe_route", spv!("nemo_moe_route.spv")),
     ("nemo_moe_combine", spv!("nemo_moe_combine.spv")),
+    ("logits_near", spv!("logits_near.spv")),
+    ("nemo_report", spv!("nemo_report.spv")),
+    ("nemo_table", spv!("nemo_table.spv")),
+    ("nemo_token", spv!("nemo_token.spv")),
     ("prefetch", spv!("prefetch.spv")),
     ("idx_score_dec", spv!("idx_score_dec.spv")),
     ("attn_sel_wide", spv!("attn_sel_wide.spv")),
@@ -509,7 +513,14 @@ struct Inner {
     st: Mutex<State>,
 }
 
+/// The command buffers of the decode step before the current one (`Backend::step_turn`): their pools, and the values of `csem` and `tsem`
+/// at which the card is done with them.
+struct Turn { pool: vk::CommandPool, used: Vec<vk::CommandBuffer>, spare: Vec<vk::CommandBuffer>, cval: u64, tpool: vk::CommandPool, tused: Vec<vk::CommandBuffer>, tspare: Vec<vk::CommandBuffer>, tval: u64 }
+
 struct State {
+    /// A queued step waits for its token (`nemo_token_wait`): the host addresses of its stop and its left word, and its number.
+    token: Option<(usize, usize, u32)>,
+    turn: Option<Turn>,
     /// Command buffers for ops outside graphs, recycled after each wait.
     pool: vk::CommandPool,
     spare: Vec<vk::CommandBuffer>,
@@ -788,6 +799,7 @@ impl Drop for Inner {
             self.dev.destroy_command_pool(st.pool, None);
             self.dev.destroy_command_pool(st.gpool, None);
             self.dev.destroy_command_pool(st.tpool, None);
+            if let Some(t) = &st.turn { self.dev.destroy_command_pool(t.pool, None); self.dev.destroy_command_pool(t.tpool, None); }
             self.dev.destroy_semaphore(self.csem, None);
             self.dev.destroy_semaphore(self.tsem, None);
             for &p in st.pipes.values() { self.dev.destroy_pipeline(p, None) }
@@ -1130,7 +1142,7 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, beside: false, tpool, tcur: None,
+        let st = State { token: None, turn: None, pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
@@ -1507,6 +1519,13 @@ impl Inner {
         })?;
         st.twait = 0;
         st.busy = true;
+        // Nothing the host waits for here comes from a step whose token is still open: that step is given up.
+        let open = if wait { st.token.take() } else { None };
+        if let Some((stop, _, id)) = open {
+            // SAFETY: a word of the mapped mailbox; the route that owns it frees it only after a wait like this one.
+            unsafe { (stop as *mut u32).write_volatile(id) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
         if wait {
             // A fence also covers every earlier submission on the queue; the transfer queue's copies are waited too.
             // A MoE combine waiting for the CPU worker gives up after SPINS polls, but a poll can be slow enough (RADV)
@@ -1543,6 +1562,13 @@ impl Inner {
                     self.dev.reset_command_pool(st.tpool, vk::CommandPoolResetFlags::empty())?;
                     let t = std::mem::take(&mut st.tused);
                     st.tspare.extend(t);
+                }
+                if let Some(t) = &mut st.turn {
+                    self.dev.reset_command_pool(t.pool, vk::CommandPoolResetFlags::empty())?;
+                    self.dev.reset_command_pool(t.tpool, vk::CommandPoolResetFlags::empty())?;
+                    t.spare.append(&mut t.used);
+                    t.tspare.append(&mut t.tused);
+                    (t.cval, t.tval) = (0, 0);
                 }
                 st.tring.clear();
                 st.cstaged = false;
@@ -1585,6 +1611,9 @@ impl Inner {
             st.need_cond = false;
             st.staged = 0;
             if !e.is_null() { unsafe { e.add(1).write_volatile(0) }; }
+            // The step without a token left by its own word. Had a combine before it given up, its wait would have been skipped too.
+            // SAFETY: as above.
+            if let Some((_, left, id)) = open && !e.is_null() && unsafe { (left as *const u32).read_volatile() } == id { unsafe { e.write_volatile(0) }; }
             if !e.is_null() && unsafe { e.read_volatile() } != 0 {
                 // The word stays up until the caller has asked (`Backend::stalled`): what it queues before that, after a wait in
                 // the middle of its forward, is skipped too.
@@ -3012,6 +3041,13 @@ impl Backend for Vk {
         self.run("argmax_rows", &[0, 0], [64, rows, 1], &[&x, &part, &out, &(n as u32)])?;
         self.run("argmax_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32)])
     }
+    fn logits_near(&self, x: u64, n: usize, range: f32) -> anyhow::Result<Option<u64>> {
+        if n == 0 || n > i32::MAX as usize || !(range >= 0.0) { return Ok(None); }
+        let (out, part) = (self.1.addr(), self.1.addr() + 65536);
+        self.run("logits_near", &[0, 0], [64, 1, 1], &[&x, &part, &out, &(n as u32), &range])?;
+        self.run("logits_near", &[0, 1], [64, 1, 1], &[&x, &part, &out, &(n as u32), &range])?;
+        Ok(Some(out))
+    }
     fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         const PARTS: usize = 32;
         const MAX_K: usize = 32;
@@ -3157,6 +3193,72 @@ impl Backend for Vk {
         let err = self.0.st().err.3;
         self.run("nemo_moe_combine", &[0, k as u32, nl as u32], [rows, 1, 1], &[&x, &ye, &wh, &slots, &mb, &abort, &err, &(k as u32), &(nl as u32), &(y_off as u32), &seq, &(rows as u32), &rnorm, &eps])?;
         self.0.skip_rest(&mut self.0.st())
+    }
+    fn nemo_report_ok(&self) -> bool { self.0.amd_coherent }
+    fn nemo_report(&self, mb: u64, flag: usize, src: u64, at: usize, n: usize, seq: u32) -> anyhow::Result<()> {
+        self.run("nemo_report", &[], [1, 1, 1], &[&mb, &src, &(flag as u32), &(at as u32), &(n as u32), &seq])
+    }
+    fn nemo_table(&self, mb: u64, at: usize, n: usize, tab: u64) -> anyhow::Result<()> {
+        if n == 0 { return Ok(()); }
+        self.run("nemo_table", &[], [n.div_ceil(64), 1, 1], &[&mb, &tab, &(at as u32), &(n as u32)])
+    }
+    fn nemo_ahead_ok(&self) -> bool {
+        let st = self.0.st();
+        self.0.amd_coherent && self.0.cr.is_some() && !st.no_cond && st.prof.is_none()
+    }
+    fn nemo_token_wait(&self, mb: u64, host: usize, words: [usize; 4], x: u64, n: usize, id: u32) -> anyhow::Result<()> {
+        // The kernel holds a column of the embedding in registers.
+        ensure!(n > 0 && n <= 8192, "nemo_token_wait: streams of {n}");
+        let (err, [go, stop, left, at]) = (self.0.st().err.3, words);
+        self.run("nemo_token", &[0, n as u32], [1, 1, 1], &[&mb, &x, &err, &(go as u32), &(stop as u32), &(left as u32), &(at as u32), &id])?;
+        let mut st = self.0.st();
+        st.token = Some((host + 4 * stop, host + 4 * left, id));
+        self.0.skip_rest(&mut st)
+    }
+    fn nemo_token_end(&self) {
+        let mut st = self.0.st();
+        st.need_cond = false;
+        if let Some(c) = st.cur { self.0.end_cond(&mut st, c); }
+    }
+    fn nemo_token_go(&self) -> anyhow::Result<bool> {
+        let mut st = self.0.st();
+        if st.token.take().is_none() { return Ok(false); }
+        self.0.skip_rest(&mut st)?;
+        Ok(true)
+    }
+    fn step_turn(&self) -> anyhow::Result<()> {
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch && !st.beside, "step_turn inside a graph, batch or beside");
+        self.0.tsubmit(&mut st)?;
+        self.0.submit(&mut st, None, false)?;
+        let d = &self.0.dev;
+        let mut t = match st.turn.take() { Some(t) => t, None => {
+            let pool = |qf: u32| unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qf), None) };
+            Turn { pool: pool(self.0.qfs[0])?, used: vec![], spare: vec![], cval: 0, tpool: pool(self.0.qfs[1])?, tused: vec![], tspare: vec![], tval: 0 }
+        } };
+        unsafe {
+            d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.0.csem, self.0.tsem]).values(&[t.cval, t.tval]), u64::MAX)?;
+            d.reset_command_pool(t.pool, vk::CommandPoolResetFlags::empty())?;
+            d.reset_command_pool(t.tpool, vk::CommandPoolResetFlags::empty())?;
+        }
+        t.spare.append(&mut t.used);
+        t.tspare.append(&mut t.tused);
+        while st.tring.front().is_some_and(|r| r.2 <= t.tval) { st.tring.pop_front(); }
+        (t.cval, t.tval) = (st.cval, st.tval);
+        let s = &mut *st;
+        std::mem::swap(&mut s.pool, &mut t.pool);
+        std::mem::swap(&mut s.used, &mut t.used);
+        std::mem::swap(&mut s.spare, &mut t.spare);
+        std::mem::swap(&mut s.tpool, &mut t.tpool);
+        std::mem::swap(&mut s.tused, &mut t.tused);
+        std::mem::swap(&mut s.tspare, &mut t.tspare);
+        s.turn = Some(t);
+        Ok(())
+    }
+    fn gave_up(&self) -> bool {
+        let e = self.0.st().err.2 as *const u32;
+        // SAFETY: the error word is host-mapped for the backend's life.
+        !e.is_null() && unsafe { e.read_volatile() } != 0
     }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.nemo_read_rows(x, w, norm, o, n, eps, 1)

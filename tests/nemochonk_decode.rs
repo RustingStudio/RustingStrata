@@ -3,7 +3,7 @@
 //! `nemochonk_forward.rs`.
 //! The tests set process-wide environment variables: run them one at a time.
 use rusting_strata::gguf::Gguf;
-use rusting_strata::nemochonk::forward::{NemoModel, routed};
+use rusting_strata::nemochonk::forward::{Logits, NemoModel, routed};
 use std::io::Write;
 
 const N: usize = 256;
@@ -719,5 +719,144 @@ fn a_dead_cpu_worker_ends_the_route_and_not_the_conversation() {
     assert!(got[..5] == want[..5], "the token without its worker differs");
     assert!(ran.iter().all(|&n| n == ran[0]) && all[7] > all[0], "the route went on without its worker: {ran:?}, {all:?}");
     assert!(far.iter().all(|&d| d <= 0.01), "{far:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The best logits of a step (`step_best`) against the whole row of the same step (`step`), with the experts chosen on the card and by the
+/// host: the same tokens and bits, the whole row still on the card, and the steps after it the same.
+#[test]
+fn the_best_logits_of_a_step_are_those_of_its_row() {
+    const NAME: &str = "the_best_logits_of_a_step_are_those_of_its_row";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mode) = std::env::var("NEMO_TEST_BEST") else {
+        for mode in ["fast", "plain"] { child(NAME, "NEMO_TEST_BEST", mode, "the best logits"); }
+        return;
+    };
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe {
+        for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_FIXED_EXPERTS", "1")] { std::env::set_var(k, v); }
+        if mode == "fast" { std::env::set_var("STRATA_NEMO_FAST", "1") } else { std::env::remove_var("STRATA_NEMO_FAST") }
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_best_{mode}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_best.gguf");
+    build_mxfp4(&path);
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    let feed: Vec<u32> = (11..23).collect();
+    let (mut picked, mut most) = (0, 0);
+    for n in [300usize, 2040, 2300] {
+        m.reset();
+        m.prefill(&toks(n, 5)).unwrap();
+        let want: Vec<Vec<f32>> = feed.iter().map(|&t| m.step(t).unwrap()).collect();
+        m.reset();
+        m.prefill(&toks(n, 5)).unwrap();
+        for (i, &t) in feed.iter().enumerate() {
+            let range = [0.0, 0.5, 2.0, 1e9][i % 4];
+            match m.step_best(t, Some(range), false).unwrap() {
+                Logits::Row(l) => assert!(l == want[i], "prompt {n}, token {i}: the row"),
+                Logits::Best(b, floor) => {
+                    let mut near: Vec<(u32, f32)> = want[i].iter().enumerate().filter(|x| *x.1 >= floor).map(|(t, &x)| (t as u32, x)).collect();
+                    near.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    assert_eq!(b, near, "prompt {n}, token {i}: the logits within {range} of the best");
+                    assert!(m.last_row() == want[i], "prompt {n}, token {i}: the row behind them");
+                    (picked, most) = (picked + 1, most.max(b.len()));
+                }
+            }
+        }
+    }
+    eprintln!("the best logits ({mode}): {picked} of {} steps, at most {most} logits, {} layers with the experts chosen on the card", 3 * feed.len(), routed().layers);
+    assert!(picked > 0, "the card picked none");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decode steps begun before their token is known (`step_best`) against one after the other (`step`), every expert where it was: the same
+/// bits, also where the step that waits is given up for the whole row, a checkpoint, a restore, the end of the reply or another
+/// prompt, where the token comes too late for the host, and where it comes after the card has given up on it.
+#[test]
+fn steps_begun_before_their_token_match() {
+    const NAME: &str = "steps_begun_before_their_token_match";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mode) = std::env::var("NEMO_TEST_AHEAD") else {
+        for mode in ["card", "half", "slow"] { child(NAME, "NEMO_TEST_AHEAD", mode, "steps ahead"); }
+        return;
+    };
+    if !route_ok() { return; }
+    {
+        use rusting_strata::backend::Backend;
+        if !rusting_strata::vulkan::Vk::new(0).unwrap().nemo_ahead_ok() { return eprintln!("SKIP: this device does not begin a step before its token"); }
+    }
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_FIXED_EXPERTS", "1")] { std::env::set_var(k, v); } }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_ahead_{mode}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_ahead.gguf");
+    build_wide(&path, false);
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let (plain, exps) = sizes(&g);
+    // SAFETY: before the GPU path opens. Half of the experts in VRAM: the CPU worker answers in every step.
+    if mode != "card" { unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) } }
+    let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
+    let feed: Vec<u32> = (11..41).collect();
+    // Short of the indexer's top-k, across it, and past it.
+    let prompts = [900usize, 2030, 2300];
+    let mut m = NemoModel::new(&g).unwrap();
+    let want: Vec<Vec<Vec<f32>>> = prompts.iter().map(|&n| {
+        m.reset();
+        m.prefill(&toks(n, 5)).unwrap();
+        feed.iter().map(|&t| m.step(t).unwrap()).collect()
+    }).collect();
+    drop(m);
+    if mode == "slow" {
+        // Some answers of the worker outlast the wait of the combine: the step behind it was begun by then and is skipped with the rest.
+        // SAFETY: as above; the next model's worker reads it.
+        unsafe { std::env::set_var("STRATA_TEST_WORKER_DELAY", "700") };
+        rusting_strata::deepseek::mat::dev_free();
+    }
+    let mut m = NemoModel::new(&g).unwrap();
+    let from = routed();
+    for (want, n) in want.iter().zip(prompts) {
+        m.reset();
+        m.prefill(&toks(n, 5)).unwrap();
+        let (mut kept, mut i, mut went_back) = (None, 0, false);
+        while i < feed.len() {
+            match m.step_best(feed[i], Some(2.0), true).unwrap() {
+                Logits::Row(l) => assert!(l == want[i], "prompt {n}, token {i}: the row"),
+                Logits::Best(b, floor) => {
+                    let mut near: Vec<(u32, f32)> = want[i].iter().enumerate().filter(|x| *x.1 >= floor).map(|(t, &x)| (t as u32, x)).collect();
+                    near.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    assert_eq!(b, near, "prompt {n}, token {i}: the logits near the best");
+                    if i % 5 == 2 { assert!(m.last_row() == want[i], "prompt {n}, token {i}: the whole row"); }
+                }
+            }
+            match i {
+                9 if !went_back => kept = Some(m.checkpoint()),
+                // The host has taken the wait back by the time the token comes, or just now.
+                13 => ms(150),
+                14 => ms(101),
+                // The card gives up by itself, and the token comes after that.
+                16 => { m.hold_token_wait(); ms(1200); }
+                19 if !went_back => { m.restore(kept.as_ref().unwrap()); (i, went_back) = (9, true); }
+                21 => m.ahead_end(),
+                23 => { i += 1; assert!(m.step(feed[i]).unwrap() == want[i], "prompt {n}, token {i}: a plain step after one that was begun"); }
+                _ => {}
+            }
+            i += 1;
+        }
+        // The reply ends with a step begun: the next request follows at once, a prompt read on from here or a new one.
+        let on = m.prefill(&toks(40, 9)).unwrap();
+        m.reset();
+        m.prefill(&toks(n, 5)).unwrap();
+        for &t in &feed { m.step(t).unwrap(); }
+        assert!(m.prefill(&toks(40, 9)).unwrap() == on, "prompt {n}: the next prompt after a step that was given up");
+    }
+    // A model dropped with a step begun.
+    m.step_best(3, Some(0.0), true).unwrap();
+    drop(m);
+    let r = routed();
+    let (ahead, again, late) = (r.ahead - from.ahead, r.again - from.again, r.resumed - from.resumed);
+    eprintln!("steps ahead ({mode}): {ahead} begun before their token, {again} begun again, {late} went on after waiting for the CPU");
+    assert!(ahead > 60 && again > 0 && (mode != "slow" || late >= 3), "{ahead} steps ahead, {again} again, {late} late");
     let _ = std::fs::remove_dir_all(&dir);
 }
