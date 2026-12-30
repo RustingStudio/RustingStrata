@@ -332,14 +332,7 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
-        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
-        let mut threads = rayon::current_num_threads();
-        let cores = if pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
-        if let Some(c) = &cores { threads = c.len(); pin_host(); }
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
-            .thread_name(|i| format!("strata-experts-{i}"))
-            .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
-            .build()?;
+        let pool = worker_pool("strata-experts", pin)?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
             let mut ex = make();
             // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
@@ -683,6 +676,18 @@ fn wait_timeout() -> Duration {
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
 /// check, so a request the GPU never sends costs no core (#141).
 fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
+
+/// The pool of a CPU expert worker: as many threads as the calling thread's (`--threads`). `pin` (`--pin`): one a physical core
+/// but the first, which the calling thread, the one that drives the GPU, takes.
+pub(crate) fn worker_pool(name: &'static str, pin: bool) -> anyhow::Result<rayon::ThreadPool> {
+    let mut threads = rayon::current_num_threads();
+    let cores = if pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
+    if let Some(c) = &cores { threads = c.len(); pin_host(); }
+    Ok(rayon::ThreadPoolBuilder::new().num_threads(threads)
+        .thread_name(move |i| format!("{name}-{i}"))
+        .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
+        .build()?)
+}
 
 fn first_sibling(cpu: usize) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?

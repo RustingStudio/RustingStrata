@@ -1,0 +1,61 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+// NemoChonk's MoE combine of a decode token whose experts were chosen on the card, a workgroup a row: x[i] gets
+// the k picks' weighted rows `wh[j] * ye[j * nl + i]` plus, when any pick runs on the CPU (`slots[j] < 0`), the
+// worker's weighted sum from the mailbox (`mb[y_off ..]`). The combine waits for the worker's DONE only when a pick
+// missed. Only invocation 0 polls (uncached host reads over PCIe slow the GEMVs and the worker beside it); after the
+// barrier every wave that reads the CPU result takes the device-scope Acquire|MakeVisible load once itself (AMD
+// proprietary drivers read stale BAR words past wave 0 after only a workgroup barrier). An answer that takes longer than
+// SPINS polls, as from a worker that reads experts from a cold drive, must not outlast the driver's job timeout, which
+// resets the card: the combine gives up, also when the worker died (`abort`) or the host has waited too long (err[2]). It
+// leaves `seq` in the mailbox's word 8 and raises err[0]; the rest of the submission is skipped, and the host goes on from
+// this combine once the CPU has answered (`DevRoute::resume`).
+// The sums (at most 1024 a row) are normalized on the way out, as `rms_norm` does with the weights `rnorm`.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "mailbox.glsl"
+layout(push_constant) uniform P { F32 x; F32 ye; F32 wh; I32 slots; MB mb; U32 abort; U32 err; uint k; uint nl; uint y_off; uint seq; uint rows; F32 rnorm; float eps; } p;
+const uint SPINS = 1u << 19;  // 0.44 s on an RX 9070 XT
+shared bool sh_ok, sh_miss;
+shared float sy[1024];
+void main() {
+    uint tid = gl_LocalInvocationID.x, row = gl_WorkGroupID.x, sb = row * p.k;
+    bool miss = false;
+    for (uint j = 0; j < p.k; j++) if (p.slots.v[sb + j] < 0) { miss = true; break; }
+    if (tid == 0) {
+        sh_ok = true;
+        sh_miss = miss;
+        if (miss) for (uint i = 1u;; i++) {
+            if (atomicLoad(p.mb.v[16], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) == p.seq) break;
+            if ((i & 0xffu) == 0u && (i >= SPINS || atomicLoad(p.err.v[0], gl_ScopeDevice, 0, 0) != 0u || atomicLoad(p.err.v[2], gl_ScopeDevice, 0, 0) != 0u
+                    || atomicLoad(p.abort.v[0], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire) != 0u)) {
+                atomicStore(p.mb.v[8], p.seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+                p.err.v[0] = 1u;
+                sh_ok = false;
+                break;
+            }
+        }
+    }
+    barrier();
+    bool ok = sh_ok;
+    miss = sh_miss;
+    if (!ok) return;
+    // Invocation 0 saw the flag: one load a wave, bounded all the same.
+    if (miss && gl_SubgroupInvocationID == 0)
+        for (uint i = 0u; i < SPINS && atomicLoad(p.mb.v[16], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) != p.seq; i++) {}
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeVisible);
+    float ss = 0.0;
+    for (uint i = tid; i < p.nl; i += 256) {
+        precise float y = 0.0;
+        for (uint j = 0; j < p.k; j++) {
+            float w = p.wh.v[sb + j];
+            if (w != 0.0) y = fma(w, p.ye.v[(sb + j) * p.nl + i], y);
+        }
+        if (miss) y += uintBitsToFloat(p.mb.v[p.y_off + row * p.nl + i]);
+        sy[i] = y;
+        ss += y * y;
+    }
+    float inv = fdiv(1.0, sqrt_(block_sum(ss) / float(p.nl) + p.eps));
+    for (uint i = tid; i < p.nl; i += 256) p.x.v[row * p.nl + i] = sy[i] * inv * p.rnorm.v[i];
+}

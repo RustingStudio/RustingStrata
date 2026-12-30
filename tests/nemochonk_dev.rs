@@ -188,6 +188,7 @@ fn check_gdp(g: &dyn Backend, ring: bool) {
         } } }
         let (qb, alb, beb, gtb) = (common::up(g, &qkv), common::up(g, &al), common::up(g, &be), common::up(g, &gt));
         let (mb, ob, rb) = (g.zeros::<f32>(nt * ch).unwrap(), g.zeros::<f32>(nt * h * dv).unwrap(), g.zeros::<f32>(nt * h * 16).unwrap());
+        let (keeps, mid, mut first) = (ring && nt > 1 && g.name() == "vulkan", g.zeros::<f32>(h * dv * dk).unwrap(), vec![]);
         if nt == 1 && !ring {
             g.conv_silu(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, 4, 0, 1e-6).unwrap();
             g.nemo_gdp(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
@@ -196,7 +197,8 @@ fn check_gdp(g: &dyn Backend, ring: bool) {
             g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
             let scale = 1.0 / (dk as f32).sqrt();
             if ring {
-                g.nemo_gdp_ring(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), rb.addr(), h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
+                // `mid`: the state after the first token, which only Vulkan keeps.
+                g.nemo_gdp_ring(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), rb.addr(), if keeps { mid.addr() } else { 0 }, h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
             } else {
                 g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
             }
@@ -231,10 +233,11 @@ fn check_gdp(g: &dyn Backend, ring: bool) {
             }
             let ms = res.iter().map(|x| x * x).sum::<f32>() / dv as f32;
             for j in 0..dv { want[(t * h + hd) * dv + j] = res[j] / (ms + eps).sqrt() * norm[hd * dv + j]; }
-        } }
+        } if t == 0 { first = hs.clone(); } }
         let (got, gs, gc): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &ob), common::down(g, &sb), common::down(g, &cb));
         assert!(rel(&got, &want) < 1e-4, "chunk of {nt}: output rel err {:e}", rel(&got, &want));
         assert!(rel(&gs, &hs) < 1e-4, "chunk of {nt}: state rel err {:e}", rel(&gs, &hs));
+        if keeps { let got: Vec<f32> = common::down(g, &mid); assert!(rel(&got, &first) < 1e-4, "chunk of {nt}: state after the first token rel err {:e}", rel(&got, &first)); }
         assert!(rel(&gc, &hc) < 1e-6, "chunk of {nt}: conv state rel err {:e}", rel(&gc, &hc));
         for t in 0..nt {
             assert!(got[(t * h + 1) * dv..][..dv].iter().all(|&x| x == 0.0), "chunk of {nt}: token {t}'s zero head gave output");
@@ -291,6 +294,32 @@ fn idx_score_matches_f64() {
     }
 }
 
+/// `nemo_select` for one query with weights scaled already (a decode token: Vulkan scores it with `idx_score_dec`) picks
+/// the keys the host picks, with scores of both signs and past one workgroup's keys.
+#[test]
+fn one_query_picks_match_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let mut s = 61;
+    for nk in [2049usize, 2101, 5000, 70001] {
+        let (q, w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1));
+        assert!(w.iter().any(|&x| x < 0.0) && w.iter().any(|&x| x > 0.0), "weights of one sign");
+        let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
+        let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+        let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
+        g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
+        let got: Vec<u32> = common::down(g, &ib);
+        let score = |j: usize| (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] as f64 * k[j * 128 + i] as f64).sum::<f64>().max(0.0) * w[h] as f64).sum::<f64>();
+        let mut want: Vec<(f64, u32)> = (0..nk).map(|j| (score(j), j as u32)).collect();
+        want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let edge = want[2047].0;
+        assert!(got.windows(2).all(|p| p[0] < p[1]), "{nk} keys: positions not ascending");
+        // Only keys at the border may differ from the f64 pick.
+        let set: std::collections::HashSet<u32> = want[..2048].iter().map(|x| x.1).collect();
+        for &j in got.iter().filter(|j| !set.contains(j)) { assert!((score(j as usize) - edge).abs() < 1e-5, "{nk} keys: key {j} is not among the best"); }
+    }
+}
+
 /// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape) over f16 rows and per-query key lists
 /// of 40, 17, 1, 33, 16, 0 and 100 keys: the cooperative-matrix kernel (f16 Q and softmax weights; the wide f32
 /// kernel where the device refuses it); also 24 and 32 heads (3 and 4 a warp) on the wide f32 kernel.
@@ -326,6 +355,41 @@ fn attn_sel_one_kv_head_matches_host() {
             }
             let o = &got[t * nh * hd..(t + 1) * nh * hd];
             assert!(if keys.is_empty() { o.iter().all(|&x| x == 0.0) } else { rel(o, &want) < tol }, "attn_sel {nh} heads query {t}: rel err {:e}", rel(o, &want));
+        }
+    }
+    // The decode split (`attn_sel_split`): chunks of 32 and 64 keys, a chunk border inside a list, chunks past a
+    // list's end (one key: all chunks but the first empty, weight 0), against the host and the unsplit kernel.
+    let (nh, cnt) = (16usize, vec![40i32, 17, 1, 100]);
+    let nt = cnt.len();
+    let mut s = 97;
+    let (q, kc, vc) = (rand(nt * nh * hd, &mut s, 1.0), rand(nkv * hd, &mut s, 3.0), rand(nkv * hd, &mut s, 1.0));
+    let (kc, vc): (Vec<f32>, Vec<f32>) = (kc.iter().map(|&x| r16(x)).collect(), vc.iter().map(|&x| r16(x)).collect());
+    let bits = |v: &[f32]| v.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
+    let idx: Vec<u32> = (0..nt * ns).map(|i| ((i * 37 + i / ns * 11) % nkv) as u32).collect();
+    let (qb, kb, vb, ib, cb) = (common::up(g, &q), common::up(g, &bits(&kc)), common::up(g, &bits(&vc)), common::up(g, &idx), common::up(g, &cnt));
+    let scale = 1.0 / (hd as f32).sqrt();
+    let whole = g.zeros::<f32>(nt * nh * hd).unwrap();
+    g.attn_sel(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), whole.addr(), nt, nh, 1, hd, ns, scale).unwrap();
+    let whole: Vec<f32> = common::down(g, &whole);
+    for chunk in [32usize, 64] {
+        let (ob, part) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * ns.div_ceil(chunk) * (hd + 2)).unwrap());
+        if g.attn_sel_split(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), ob.addr(), part.addr(), nt, nh, 1, hd, ns, scale, chunk).is_err() {
+            eprintln!("SKIP {bk}: attn_sel_split does not run here");
+            break;
+        }
+        let got: Vec<f32> = common::down(g, &ob);
+        for t in 0..nt {
+            let keys = &idx[t * ns..t * ns + cnt[t] as usize];
+            let mut want = vec![0f32; nh * hd];
+            for h in 0..nh {
+                let qh = &q[(t * nh + h) * hd..][..hd];
+                let p: Vec<f32> = keys.iter().map(|&j| dot(qh, &kc[j as usize * hd..][..hd]) * scale).collect();
+                let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                let z: f32 = p.iter().map(|x| (x - mx).exp()).sum();
+                for (x, &j) in p.iter().zip(keys) { for e in 0..hd { want[h * hd + e] += (x - mx).exp() / z * vc[j as usize * hd + e]; } }
+            }
+            let (o, w) = (&got[t * nh * hd..(t + 1) * nh * hd], &whole[t * nh * hd..(t + 1) * nh * hd]);
+            assert!(rel(o, &want) < 2e-3 && rel(o, w) < 2e-3, "attn_sel_split chunk {chunk} query {t}: rel err {:e} to the host, {:e} unsplit", rel(o, &want), rel(o, w));
         }
     }
     }
@@ -658,6 +722,90 @@ fn host_mapped_copy_is_there_once_its_signal_is_up() {
                 // SAFETY: inside the mapping `host` owns, and nothing queued writes this half any more.
                 let got = unsafe { std::slice::from_raw_parts(p.cast::<f32>().add(at), 2048) };
                 assert_eq!(got, &v[at..at + 2048], "{bk}, round {round}, half at {at}");
+            }
+        }
+    }
+}
+
+/// Down experts stored by column give the bits of the same weights by row, for a decode token's picks and a prompt chunk's tiles.
+#[test]
+fn down_experts_by_column_match_rows() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    if !g.moe_f8_cols_ok() { return eprintln!("SKIP: no 8-bit float cooperative matrices"); }
+    let (rows, cols, bank) = (768usize, 4096usize, 5usize);
+    let (rb, groups) = (cols / 32 * 17, cols / 32);
+    let mut s = 5u64;
+    let mut next = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
+    let by_row: Vec<u8> = (0..bank * rows * rb).map(|i| if i % 17 == 0 { 105 + (next() % 20) as u8 } else { next() as u8 }).collect();
+    // The layout of `cpu_moe::mxfp4_cols`: tiles of 128 rows x 32 columns, 128 exponents, then 64 bytes a column.
+    let mut by_col = vec![0u8; by_row.len()];
+    for (e, (src, out)) in by_row.chunks(rows * rb).zip(by_col.chunks_mut(rows * rb)).enumerate() {
+        assert!(e < bank);
+        for r in 0..rows { for c in 0..groups {
+            let (b, o, q) = (&src[r * rb + c * 17..][..17], (r / 128 * groups + c) * 2176, r % 128);
+            out[o + q] = b[0];
+            for i in 0..32 { out[o + 128 + 64 * i + q % 64] |= (if i < 16 { b[1 + i] & 15 } else { b[i - 15] >> 4 }) << (4 * (q / 64)); }
+        } }
+    }
+    let (br, bc) = (common::up(g, &by_row), common::up(g, &by_col));
+    let at = |b: &rusting_strata::backend::Buf, e: usize| b.addr() + (e * rows * rb) as u64;
+    // Activations after the squared ReLU, most of them zero; 256 rows, as the largest tile takes.
+    let n = 256;
+    let x: Vec<f32> = (0..n * cols).map(|_| if next() % 100 < 12 { (next() % 1000 + 60) as f32 / 1000.0 } else { 0.0 }).collect();
+    let (x, q, sc) = (common::up(g, &x), g.alloc(2 * n * cols).unwrap(), g.alloc(4 * n).unwrap());
+    g.quant_f8(x.addr(), cols, false, 0, cols, n, q.addr(), 2 * cols, sc.addr()).unwrap();
+    let (yr, yc) = (g.zeros::<f32>(2 * n * rows).unwrap(), g.zeros::<f32>(2 * n * rows).unwrap());
+    let same = |len: usize, what: &str| {
+        let (a, b): (Vec<f32>, Vec<f32>) = (g.get(&yr, 0, len).unwrap(), g.get(&yc, 0, len).unwrap());
+        assert!(a.iter().any(|v| *v != 0.0) && a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: the values differ");
+    };
+    for k in [1usize, 4, 10, 20] {
+        let ids = common::up(g, &(0..k).map(|j| (j * 3 % bank) as i32).collect::<Vec<_>>());
+        let slots = common::up(g, &vec![1i32; k]);
+        let tab = |b| common::up(g, &(0..bank).flat_map(|e| [0u64, at(b, e)]).collect::<Vec<_>>());
+        let (tr, tc) = (tab(&br), tab(&bc));
+        g.nemo_experts_1_f8_dev(rows, cols, tr.addr(), ids.addr(), slots.addr(), k, q.addr(), sc.addr(), yr.addr(), 1, false, true, 0.0).unwrap();
+        g.nemo_down_cols(rows, cols, tc.addr(), ids.addr(), slots.addr(), k, q.addr(), sc.addr(), yc.addr()).unwrap();
+        same(k * rows, &format!("{k} picks"));
+    }
+    for big in [false, true] {
+        let t = if big { 256 } else { 128 };
+        let tiles = |b| common::up(g, &(0..n / t).flat_map(|i| [at(b, i + 1), (i * t) as u64 | (t as u64) << 32]).collect::<Vec<_>>());
+        let (tr, tc) = (tiles(&br), tiles(&bc));
+        g.moe_f8(tr.addr(), n / t, big, rows, cols, q.addr(), 2 * cols, sc.addr(), 0, yr.addr(), rows, None).unwrap();
+        g.moe_f8_cols(tc.addr(), n / t, big, rows, cols, q.addr(), 2 * cols, sc.addr(), 0, yc.addr(), rows).unwrap();
+        same(n * rows, &format!("tiles of {t} rows"));
+    }
+}
+
+/// The MXFP8 GEMV of fast mode (`gemv_f8`) against f64, one and two rows, a tall and a flat matrix, blocks at every offset in a
+/// word, among them zeros, both signs and the largest scale steps of a file.
+#[test]
+fn mxfp8_gemv_of_fast_mode_matches_f64() {
+    use rusting_strata::quant::{GgmlType, dequant_row};
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    // SAFETY: only `gemv` of this type reads it, which no other test of this file calls.
+    unsafe { std::env::set_var("STRATA_NEMO_FAST", "1") };
+    let mut s = 11u64;
+    for (rows, cols) in [(2056usize, 384usize), (72, 1024), (3, 4096)] {
+        let mut b = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as u8 };
+        let w: Vec<u8> = (0..rows * cols / 32 * 33).map(|i| { let v = b(); if i % 33 == 0 { 100 + v % 24 } else if v & 0x7F == 0x7F { 0 } else { v } }).collect();
+        let t = g.upload(&rusting_strata::weights::Tensor { ty: GgmlType::MXFP8, cols, rows, data: &w, scale: 1.0 }).unwrap();
+        let mut seed = 3;
+        for nt in [1usize, 2] {
+            let x = rand(nt * cols, &mut seed, 2.0);
+            let (xb, yb) = (common::up(g, &x), g.zeros::<f32>(nt * rows).unwrap());
+            g.gemvn(&t, xb.addr(), cols, yb.addr(), rows, nt).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let mut row = vec![0f32; cols];
+            for r in 0..rows {
+                dequant_row(GgmlType::MXFP8, &w[r * cols / 32 * 33..(r + 1) * cols / 32 * 33], &mut row);
+                for t in 0..nt {
+                    let (y, sum) = row.iter().zip(&x[t * cols..]).fold((0f64, 0f64), |(y, a), (w, x)| { let p = *w as f64 * *x as f64; (y + p, a + p.abs()) });
+                    assert!((got[t * rows + r] as f64 - y).abs() <= 1e-6 * sum, "{rows} x {cols}, input {t} of {nt}, row {r}: {} and {y}", got[t * rows + r]);
+                }
             }
         }
     }

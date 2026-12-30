@@ -59,6 +59,11 @@ impl Vk {
                         for wpb in [1u32, 8] {
                             let _ = self.0.pipeline(&mut st, "gemv_f", &[&ws[..], &[nt, 32 * wpb]].concat());
                         }
+                        if ty == GgmlType::MXFP8 {  // gemvq: (8 subgroups, 2 rows each) or (1, 1)
+                            for (wpb, r) in [(8u32, 2u32), (1, 1)] {
+                                let _ = self.0.pipeline(&mut st, "gemv_f8", &[&ws[..], &[nt, 32 * wpb, r]].concat());
+                            }
+                        }
                     }
                 }
             }
@@ -133,6 +138,7 @@ impl Vk {
                 push("dequant", ws.clone());
             } else {
                 for nt in 1..=4 { for wpb in [1u32, 8] { push("gemv_f", [&ws[..], &[nt, 32 * wpb]].concat()); } }
+                if ty == GgmlType::MXFP8 { for nt in 1..=4 { for (wpb, r) in [(8u32, 2u32), (1, 1)] { push("gemv_f8", [&ws[..], &[nt, 32 * wpb, r]].concat()); } } }
                 push("moe_gemv_f", ws.clone());
             }
         }

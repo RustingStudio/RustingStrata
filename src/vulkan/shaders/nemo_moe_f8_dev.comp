@@ -1,0 +1,112 @@
+#version 460
+// NemoChonk's routed experts of one decode token chosen on the card: each pick j (workgroup
+// y) reads the expert id `ids[j]` and its resident flag `slots[j]` from the device, takes the matrix's address from the
+// layer's table (`tab[2 * id + side]`, side 0 up, 1 down) and skips the pick when it runs on the CPU (`slots[j] < 0`).
+// Otherwise a GEMV of one MXFP4 matrix (rows x cols, rowbytes cols / 32 * 17): a logical warp takes R = 4 rows at once,
+// so the decoded x row is read once for them; lanes cover 8 blocks of 32 values per step, 4 lanes a block, each lane the
+// 8 values of one code word (its low nibbles are columns 4q .. 4q + 3, its high nibbles 16 + 4q .. 16 + 4q + 3). The
+// block is read as the aligned words around it, x and the codes converted by bit moves alone (an E4M3 is a half times
+// 2^8 as in gemv_f8; an E2M1 code is a half times 2^14 with its magnitude bits in bits 9 .. 11), the products summed in
+// f32, the block's E8M0 scale (2^(e - 128)) applied once per block and the warp's lanes summed at the end. `split`
+// warps of the workgroup take the same rows and share the column blocks (a down GEMV has few rows and long rows: its
+// grid has too few warps to hide the memory latency without the split), their sums combined through shared memory.
+// `per_slot` 1 reads x row j and its scale at s[j], else row 0. act 1: clamped squared ReLU (`lim`) as halves into `y`
+// (k rows of `rows`), else floats.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(push_constant) uniform P { U64 tab; I32 ids; I32 slots; U32 x; F32 s; U32 y; uint rows; uint cols; uint side; uint per_slot; uint act; float lim; uint split; } p;
+
+const uint R = 4;  // rows a warp takes at once
+shared float red[NWARPS * R];
+
+// Four E4M3 bytes of u as two half words: a holds bytes 0 and 2, b bytes 1 and 3, each the E4M3 value times 2^-8
+// (0x7F and 0xFF read as 0, as deq8 has it).
+void e4m3x4(uint u, out uint a, out uint b) {
+    uint t = u & 0x7F7F7F7Fu, bad = (t + 0x01010101u) & 0x80808080u;
+    t ^= bad - (bad >> 7);
+    a = ((t << 7) & 0x3F803F80u) | ((u << 8) & 0x80008000u);
+    b = ((t >> 1) & 0x3F803F80u) | (u & 0x80008000u);
+}
+// Four MXFP4 codes of u (one a byte, in the low nibbles when lo, else the high ones) as two half words: a holds bytes 0
+// and 2, b bytes 1 and 3, each the E2M1 value times 2^-14 (magnitude bits in bits 9 .. 11), sign in bit 15.
+void codes4(uint u, bool lo, out uint a, out uint b) {
+    if (lo) {
+        a = ((u << 9) & 0x0E000E00u) | ((u << 12) & 0x80008000u);
+        b = ((u << 1) & 0x0E000E00u) | ((u << 4) & 0x80008000u);
+    } else {
+        a = ((u << 5) & 0x0E000E00u) | ((u << 8) & 0x80008000u);
+        b = ((u >> 3) & 0x0E000E00u) | (u & 0x80008000u);
+    }
+}
+void main() {
+    uint j = gl_WorkGroupID.y;
+    if (p.slots.v[j] < 0) return;
+    uint id = uint(p.ids.v[j]);
+    uint64_t waddr = p.tab.v[2u * id + p.side];
+    if (waddr == 0ul) return;
+    uint lane = LANE, w = WARP, split = clamp(p.split, 1u, NWARPS);
+    uint nb = p.cols >> 5, rowb = nb * 17u;
+    uint rg = w / split, part = w % split;  // row group of the workgroup, its column part
+    uint row0 = (gl_WorkGroupID.x * (NWARPS / split) + rg) * R;
+    bool rok = row0 < p.rows;
+    uint rbase = rok ? row0 : p.rows - R;  // a partial last group reads the last rows again and writes nothing
+    uint xr = p.per_slot != 0u ? j : 0u;
+    U32 xr32 = U32(uint64_t(p.x) + uint64_t(xr) * 2u * p.cols);
+    uint bq = lane >> 2, q = lane & 3u, xq = 4u * q;
+    float acc[R];
+    [[unroll]] for (uint r = 0; r < R; r++) acc[r] = 0.0;
+    for (uint cb = part * 8u + bq; cb < nb; cb += 8u * split) {
+        // x of this lane's 8 columns: hi and lo words, each four E4M3 values.
+        uint bc = 32u * cb, h0a, h0b, h1a, h1b, l0a, l0b, l1a, l1b;
+        e4m3x4(xr32.v[(bc + xq) >> 2], h0a, h0b);
+        e4m3x4(xr32.v[(bc + 16u + xq) >> 2], h1a, h1b);
+        e4m3x4(xr32.v[(p.cols + bc + xq) >> 2], l0a, l0b);
+        e4m3x4(xr32.v[(p.cols + bc + 16u + xq) >> 2], l1a, l1b);
+        vec2 x0a = unpackHalf2x16(h0a) + unpackHalf2x16(l0a), x0b = unpackHalf2x16(h0b) + unpackHalf2x16(l0b);
+        vec2 x1a = unpackHalf2x16(h1a) + unpackHalf2x16(l1a), x1b = unpackHalf2x16(h1b) + unpackHalf2x16(l1b);
+        uint boff = cb * 17u;
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            // The block at `ab`: its scale byte, then 16 code bytes; the lane's word of 4 code bytes is at 1 + 4 q.
+            uint64_t ab = waddr + uint64_t((rbase + r) * rowb + boff);
+            U32 qw = U32(ab & ~3ul);
+            uint sh = uint(ab) & 3u, e = (qw.v[0] >> (8u * sh)) & 0xFFu;
+            float d = e < 2u ? uintBitsToFloat(0x00200000u << e) : uintBitsToFloat((e - 1u) << 23u);
+            uint ca = 1u + xq + sh, ci = ca >> 2, csh = 8u * (ca & 3u);
+            uint w0 = qw.v[ci], w1 = qw.v[min(ci + 1u, 4u)];
+            uint u = (w0 >> csh) | ((w1 << ((32u - csh) & 31u)) & (csh == 0u ? 0u : ~0u));
+            uint a0, b0, a1, b1;
+            codes4(u, true, a0, b0);
+            codes4(u, false, a1, b1);
+            vec2 p0a = unpackHalf2x16(a0), p0b = unpackHalf2x16(b0), p1a = unpackHalf2x16(a1), p1b = unpackHalf2x16(b1);
+            float s = 0.0;
+            s = fma(p0a.x, x0a.x, s); s = fma(p0a.y, x0a.y, s);
+            s = fma(p0b.x, x0b.x, s); s = fma(p0b.y, x0b.y, s);
+            s = fma(p1a.x, x1a.x, s); s = fma(p1a.y, x1a.y, s);
+            s = fma(p1b.x, x1b.x, s); s = fma(p1b.y, x1b.y, s);
+            acc[r] = fma(s, d, acc[r]);
+        }
+    }
+    // x decode gives E4M3 * 2^-8, a code E2M1 * 2^-14 and d 2^(e - 128): the product needs 2^23 more.
+    float sc = p.s.v[xr] * 8388608.0;
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        float v = warp_sum(acc[r]);
+        if (lane == 0u) red[w * R + r] = v;
+    }
+    barrier();
+    if (part != 0u || lane != 0u || !rok) return;
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        float v = 0.0;
+        for (uint sp = 0u; sp < split; sp++) v += red[(rg * split + sp) * R + r];
+        v *= sc;
+        uint64_t yi = uint64_t(j) * p.rows + row0 + r;
+        if (p.act != 0u) {
+            if (p.lim > 0.0) v = p.lim * tanh(v / p.lim);
+            v = max(v, 0.0);
+            v = v * v;
+            U16(uint64_t(p.y) + 2u * yi).v[0] = uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xFFFFu);
+        } else {
+            F32(uint64_t(p.y) + 4u * yi).v[0] = v;
+        }
+    }
+}

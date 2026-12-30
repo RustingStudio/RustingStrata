@@ -54,12 +54,12 @@ impl Dev {
     /// Memory for `rows` and `scr` bytes of the part's scratch, before a prompt chunk or a decode step uses them,
     /// after Basalt's `ensure_positions`: each has an address range as long as the context of `ctx` tokens, and what
     /// is missing before its last row is bound in one piece, rounded up to the driver's granule
-    /// (`Backend::bind_granule`), so nothing held moves. Where the card lacks the room, the least used experts
-    /// leave the cache: as many as it takes, then all it can spare.
+    /// (`Backend::bind_granule`), so nothing held moves. Where the card lacks the room, the planned copies are
+    /// settled (`settle`) and the least used experts leave the cache: as many as it takes, then all it can spare.
     /// While a prompt borrows the cache none leaves, its plan holds their addresses. An error when the room is not
     /// there (the driver itself would report none): nothing stays bound that was not before, and the cache takes
     /// its room back. Ok(false), and nothing done, on a device without memory in portions.
-    pub fn rows_ensure(&mut self, rows: &[RowsAt], ctx: usize, scr: usize) -> anyhow::Result<bool> {
+    pub fn rows_ensure(&mut self, rows: &[RowsAt], ctx: usize, scr: usize, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> anyhow::Result<bool> {
         if self.parts.is_empty() { return Ok(false); }
         for &(key, per, host, _) in rows {
             if self.ranges.contains_key(&key) { continue; }
@@ -73,7 +73,7 @@ impl Dev {
         let scr = if self.parts[0].scr.lock().unwrap().len() < scr { scr } else { 0 };
         let (need, budget) = (self.rows_growth(rows) + scr, self.parts[0].budget);
         let done = (|| {
-            if need > 0 { self.make_room(need, rows, scr)?; }
+            if need > 0 { self.make_room(need, rows, scr, settle)?; }
             for r in rows { self.ranges[&r.0].bind_to(r.3 * r.1)?; }
             if scr > 0 {
                 // The calls that use the scratch read their results back before they return: it is idle here.
@@ -95,10 +95,11 @@ impl Dev {
         done
     }
     /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch take (`rows_ensure`).
-    fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize) -> anyhow::Result<()> {
+    fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> anyhow::Result<()> {
         let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
         let (mut room, had) = (self.room_for(need), self.exs.len());
         if room < need && !self.lending {
+            settle(self).ok_or_else(|| anyhow::anyhow!("the planned expert copies did not settle"))?;
             for all in [false, true] {
                 let want = if all { usize::MAX } else { need - room };
                 if let Some(t) = tier() {

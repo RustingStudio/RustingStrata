@@ -504,6 +504,14 @@ pub trait Backend: Send {
         for &(s, d) in copies { self.htod_side(s, &Buf::new(d, s.len(), ()), 0)?; }
         Ok(())
     }
+    /// Whether `data` lies in `alloc_host_mapped` memory, which the card copies from in place (`htod`, `htod_side_many`).
+    fn copies_in_place(&self, _data: &[u8]) -> bool { false }
+    /// `htod_side_many` after the main queue's mark `after`; returns the mark of the copies' end for `main_waits`.
+    fn stage_many(&self, copies: &[(&[u8], u64)], after: usize) -> anyhow::Result<usize> {
+        self.side_waits(after)?;
+        self.htod_side_many(copies)?;
+        self.side_mark()
+    }
     /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
     fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
     /// Enable the copy path for asynchronous weight streaming on this model-owned backend.
@@ -655,6 +663,8 @@ pub trait Backend: Send {
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
+    /// Touch `bytes` at device address `addr` (16-byte aligned) to pull them into the card's cache; `sink`: 4 bytes of scratch.
+    fn prefetch(&self, _addr: u64, _bytes: usize, _sink: u64) -> anyhow::Result<()> { Ok(()) }
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each
     /// weight block is read once for all nt.
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
@@ -807,9 +817,10 @@ pub trait Backend: Send {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }
     /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
-    /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`.
+    /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`. `mid` (0: none): the state
+    /// after the first token goes there, for a draft that may be taken back.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_gdp_ring(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64,
+    fn nemo_gdp_ring(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64, _mid: u64,
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
     }
@@ -867,6 +878,37 @@ pub trait Backend: Send {
     }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
+    /// Whether NemoChonk's decode token with the experts chosen on the card runs here (`nemo_moe_route`,
+    /// `nemo_experts_1_f8_dev`, `nemo_moe_combine`).
+    fn nemo_dev_route_ok(&self) -> bool { false }
+    /// NemoChonk's router of a decode token, or of a token and its draft (`rows`, at most 2; every buffer holds them one after
+    /// another), and the lookup of its picks, in one launch: the top `k` of `n_expert` experts
+    /// as `ink_route` picks them (`ids`, `wts`), each with its resident flag from `res` (`slots`, -1 for the CPU) and its
+    /// weight for the card's sum (`wh`, 0 for the CPU's picks). The picks go into the layer's mailbox `mb` too; when one
+    /// missed, the latent `lat` (`nl` floats) goes there at word `h_off`, `miss` (n_expert counters) counts it, and REQ is
+    /// raised with `seq`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_route(&self, _logits: u64, _bias: u64, _res: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _lat: u64, _mb: u64, _miss: u64,
+                      _k: usize, _n_expert: usize, _nl: usize, _h_off: usize, _seq: u32, _rows: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_route not implemented", self.name())
+    }
+    /// NemoChonk's routed experts of a decode token with the picks on the device: k picks (workgroup y), the expert id
+    /// at `ids[j]`, its address from the layer's table `tab[2 * id + side]` (side 0 in the up table, 1 the down one),
+    /// skipped when `slots[j] < 0` (CPU). `x`: the E4M3 rows of `quant_f8` (hi then lo, `2 * cols` bytes a row), pick j's own when
+    /// `per_slot`, else row 0, with its scale at `s`. `act` writes the clamped squared ReLU (`lim`) as halves into `y` (`k` x
+    /// `rows`), else floats.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_1_f8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64,
+                             _side: u32, _act: bool, _per_slot: bool, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_experts_1_f8_dev not implemented", self.name())
+    }
+    /// NemoChonk's MoE combine of a decode token with the picks on the device: `x` = `rms_norm` (weights `rnorm`, `eps`) of
+    /// sum_j `wh[j]` * `ye[j]` plus the CPU worker's sum from `mb` (`y_off` words on) when a pick has `slots[j] < 0`; waits for the worker's DONE
+    /// (`seq`) only then, raising the error word when the worker aborted (`abort` word).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_combine(&self, _x: u64, _ye: u64, _wh: u64, _slots: u64, _mb: u64, _abort: u64, _k: usize, _nl: usize, _y_off: usize, _seq: u32, _rows: usize, _rnorm: u64, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_combine not implemented", self.name())
+    }
     /// Hy4 flash attention with compressed KV (512+64), rotated queries (192+64)
     /// and one sink per head. idx holds nt+1 absolute offsets followed by row
     /// numbers, between 1 and 2048 per token. Output is [nt, nh, 512].
@@ -894,6 +936,21 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: moe_f8 not implemented", self.name())
+    }
+    /// Whether `moe_f8_cols` and `nemo_down_cols` run.
+    fn moe_f8_cols_ok(&self) -> bool { false }
+    /// `moe_f8` without the activation for weights stored by column (`GgmlType::MXFP4Cols`), `rows` a multiple of 128: the
+    /// same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_f8_cols(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_f8_cols not implemented", self.name())
+    }
+    /// The down side (`side` 1, an x row a pick, no activation) of `nemo_experts_1_f8_dev` for weights stored by column
+    /// (`GgmlType::MXFP4Cols`), at most 4096 columns: the columns of a zero in x are not read: the
+    /// same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_down_cols not implemented", self.name())
     }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
@@ -1097,6 +1154,13 @@ pub trait Backend: Send {
     /// one key (each sees its own position): with `cnt[t]` 0 its output is undefined (Vulkan's one-K/V-head kernel
     /// writes 0, the general one divides by a zero sum).
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
+    /// `attn_sel` for a few queries (decode), the key lists split in chunks of `chunk` keys that run side by side and are
+    /// merged after (Basalt's decode attention): `part` is scratch of `attn_sel_split_bytes`. Errors (nothing queued)
+    /// where the backend lacks it for the shape; `attn_sel` then does it unsplit.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_sel_split(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _part: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32, _chunk: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: split attention over key lists not implemented", self.name())
+    }
     /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores
     /// up to each query's own position (j <= nk - nt + t) are defined.

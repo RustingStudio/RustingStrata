@@ -1,0 +1,5 @@
+#version 460
+// moe_f8_256 with the weights by column.
+#define TB 256
+#define WCOL
+#include "moe_f8.glsl"

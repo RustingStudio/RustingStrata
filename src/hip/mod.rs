@@ -2171,10 +2171,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    /// `nemo_gdp_scan`: HIP has no kernel that computes the records ahead, so `rec` stays unused.
+    /// `nemo_gdp_scan`: HIP has no kernel that computes the records ahead, so `rec` stays unused, and none that keeps the
+    /// state after the first token (`mid`).
     #[allow(clippy::too_many_arguments)]
-    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64,
+    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64, mid: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(mid == 0, "nemo_gdp_ring: HIP does not keep the state after the first token");
         self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, nt, ch, scale, eps, dmin)
     }
 

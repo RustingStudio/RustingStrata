@@ -40,6 +40,8 @@ mod kprefill;
 mod avx_vnni;
 pub(crate) mod partial_q8k;
 pub(crate) mod q8o;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(crate) mod mxfp4_cols;
 
 pub use kquant_fma::KQuantAccumPolicy;
 
@@ -73,7 +75,7 @@ pub fn quantize_q8k(x: &[f32]) -> Vec<Q8K> {
     x.chunks(256).map(quantize_q8k_block).collect()
 }
 
-fn quantize_q8k_block(b: &[f32]) -> Q8K {
+pub(crate) fn quantize_q8k_block(b: &[f32]) -> Q8K {
     let mut pad;
     let b: &[f32; 256] = if let Ok(block) = b.try_into() { block } else {
         pad = [0.0; 256];
@@ -5469,7 +5471,7 @@ fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per
 /// whole layer for a time slice; here the threads that come take the work and a late one finds none left.
 /// A pool with a logical CPU to spare (`--threads` below the CPU count) keeps `broadcast`: it wakes every thread at
 /// once, where the parallel iterator wakes them one steal at a time and a short layer ends on fewer threads.
-fn on_pool(f: impl Fn() + Sync) {
+pub(crate) fn on_pool(f: impl Fn() + Sync) {
     static CPUS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(0, |n| n.get()));
     let n = rayon::current_num_threads();
     if n < *CPUS { rayon::broadcast(|_| f()); } else { (0..n).into_par_iter().for_each(|_| f()); }

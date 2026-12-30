@@ -8,7 +8,11 @@ use half::{bf16, f16};
 use tables::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, PTQ1R, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4, MXFP8 }
+pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, PTQ1R, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4, MXFP8,
+    /// MXFP4 rows stored by column in tiles of 128 rows x 32 columns (`cpu_moe::mxfp4_cols`), the bytes of a matrix the same.
+    /// Only in memory, never in a file: it has no type id, a row of it cannot be read on its own (`dequant_row` panics), and
+    /// only the kernels named after it take it.
+    MXFP4Cols }
 use GgmlType::*;
 
 impl GgmlType {
@@ -36,18 +40,18 @@ impl GgmlType {
     /// A GPU matvec of this type reads its input as floats, not as int8: float types (including native F16 on Metal)
     /// and the trellis types, whose codebook is not on an int8 grid (as int8 its values are 0.8% off).
     pub fn float_x(self) -> bool { matches!(self, F32 | F16 | BF16 | F8E4M3 | MXFP8 | TQ2T | TQK6 | TQK7) }
-    pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 | MXFP8 => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | PTQ1R | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
+    pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 | MXFP4Cols | MXFP8 => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | PTQ1R | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
     pub const fn block_bytes(self) -> usize {
         match self {
             F32 => 4, F16 => 2, BF16 => 2, F8E4M3 => 1, Q1_0 | Q2_0 => 18, PQ2_0 => 34, TQ1_0 => 54, TQ2_0 => 66, PTQ1_0 => 28, PTQ1R => 34, TQ2T => 34, TQK6 => 26, TQK7 => 30, Q4_0 => 18, Q4_1 => 20, Q5_0 => 22, Q5_1 => 24, Q8_0 => 34, Q8_1 => 36, Q8K => 292, Q2K => 84, Q3K => 110, Q4K => 144, Q5K => 176, Q6K => 210,
-            IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 => 17, NVFP4 => 36, MXFP8 => 33,
+            IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 | MXFP4Cols => 17, NVFP4 => 36, MXFP8 => 33,
         }
     }
     /// Backend `backend` ("cuda", "hip", "vulkan" or "metal") has kernels for this type.
     /// F16 is converted to F32 on CUDA/Vulkan/HIP, while Metal supports native F16 matrix storage.
     /// MXFP4 has kernels on CUDA, Vulkan and HIP; MXFP8 runs on Vulkan and HIP.
     pub fn gpu(self, backend: &str) -> bool {
-        !matches!(self, Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K)
+        !matches!(self, Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K | MXFP4Cols)
             && (self != F16 || backend == "metal")
             && (self != MXFP4 || matches!(backend, "vulkan" | "hip" | "cuda"))
             && (self != MXFP8 || matches!(backend, "vulkan" | "hip"))
@@ -56,7 +60,7 @@ impl GgmlType {
     pub fn name(self) -> &'static str {
         match self {
             F32 => "F32", F16 => "F16", BF16 => "BF16", F8E4M3 => "F8_E4M3", Q1_0 => "Q1_0", PQ2_0 => "PQ2_0", Q2_0 => "Q2_0", TQ1_0 => "TQ1_0", TQ2_0 => "TQ2_0", PTQ1_0 => "PTQ1_0", PTQ1R => "PTQ1_0R", TQ2T => "TQ2_T", TQK6 => "TQK6", TQK7 => "TQK7", Q4_0 => "Q4_0", Q4_1 => "Q4_1", Q5_0 => "Q5_0", Q5_1 => "Q5_1", Q8_0 => "Q8_0", Q8_1 => "Q8_1", Q8K => "Q8_K", Q2K => "Q2_K", Q3K => "Q3_K", Q4K => "Q4_K",
-            Q5K => "Q5_K", Q6K => "Q6_K", IQ1S => "IQ1_S", IQ1M => "IQ1_M", IQ2XXS => "IQ2_XXS", IQ2XS => "IQ2_XS", IQ2S => "IQ2_S", IQ3XXS => "IQ3_XXS", IQ3S => "IQ3_S", IQ4XS => "IQ4_XS", IQ4NL => "IQ4_NL", MXFP4 => "MXFP4", NVFP4 => "NVFP4", MXFP8 => "MXFP8",
+            Q5K => "Q5_K", Q6K => "Q6_K", IQ1S => "IQ1_S", IQ1M => "IQ1_M", IQ2XXS => "IQ2_XXS", IQ2XS => "IQ2_XS", IQ2S => "IQ2_S", IQ3XXS => "IQ3_XXS", IQ3S => "IQ3_S", IQ4XS => "IQ4_XS", IQ4NL => "IQ4_NL", MXFP4 => "MXFP4", MXFP4Cols => "MXFP4 by column", NVFP4 => "NVFP4", MXFP8 => "MXFP8",
         }
     }
 }
@@ -126,6 +130,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
             Q8_1 => unpack_q8_1(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             Q8K => unpack_q8k(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             MXFP4 => unpack_mxfp4(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
+            MXFP4Cols => panic!("MXFP4 by column has no rows to read"),
             MXFP8 => mxfp8(blk, y),
             Q2K => q2k(blk, y), Q3K => q3k(blk, y), Q4K => q4k(blk, y), Q5K => q5k(blk, y), Q6K => q6k(blk, y),
             IQ1S => iq1s(blk, y), IQ1M => iq1m(blk, y), IQ2XXS => iq2xxs(blk, y), IQ2XS => iq2xs(blk, y), IQ2S => iq2s(blk, y), IQ3XXS => iq3xxs(blk, y), IQ3S => iq3s(blk, y), IQ4XS => iq4xs(blk, y), IQ4NL => iq4nl(blk, y), NVFP4 => nvfp4(blk, y),

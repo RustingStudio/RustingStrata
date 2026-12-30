@@ -64,6 +64,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2", include_bytes!("spv/gemmi_s2.spv")),
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
+    ("gemv_f8", include_bytes!("spv/gemv_f8.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
@@ -147,6 +148,11 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
+    ("nemo_moe_f8_dev", include_bytes!("spv/nemo_moe_f8_dev.spv")),
+    ("nemo_moe_route", include_bytes!("spv/nemo_moe_route.spv")),
+    ("nemo_moe_combine", include_bytes!("spv/nemo_moe_combine.spv")),
+    ("prefetch", include_bytes!("spv/prefetch.spv")),
+    ("idx_score_dec", include_bytes!("spv/idx_score_dec.spv")),
     ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
     ("attn_sel_cm", include_bytes!("spv/attn_sel_cm.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
@@ -155,6 +161,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("quant_f8", include_bytes!("spv/quant_f8.spv")),
     ("moe_f8", include_bytes!("spv/moe_f8.spv")),
     ("moe_f8_256", include_bytes!("spv/moe_f8_256.spv")),
+    ("moe_f8_col", include_bytes!("spv/moe_f8_col.spv")),
+    ("moe_f8_256_col", include_bytes!("spv/moe_f8_256_col.spv")),
+    ("nemo_down_col", include_bytes!("spv/nemo_down_col.spv")),
     ("gemm_h_bf16", include_bytes!("spv/gemm_h_bf16.spv")),
     ("gemm_h_mxfp8", include_bytes!("spv/gemm_h_mxfp8.spv")),
 ];
@@ -1452,8 +1461,10 @@ impl Inner {
             st.staged = 0;
             if !e.is_null() { unsafe { e.add(1).write_volatile(0) }; }
             if !e.is_null() && unsafe { e.read_volatile() } != 0 {
+                // The word stays up until the caller has asked (`Backend::stalled`): what it queues before that, after a wait in
+                // the middle of its forward, is skipped too.
+                if self.cr.is_some() && !st.no_cond { (st.stalled, st.need_cond) = (true, true); return Ok(()); }
                 unsafe { e.write_volatile(0) };
-                if self.cr.is_some() && !st.no_cond { st.stalled = true; return Ok(()); }
                 anyhow::ensure!(!self.amd_plain, "moe_combine: the CPU expert worker did not answer in time. This AMD GPU \
                     has no VK_AMD_device_coherent_memory, which the CPU expert path needs; RADV hides it on RDNA4 \
                     (RX 9000) unless you set radv_device_coherent_memory=true in the environment");
@@ -1671,7 +1682,7 @@ impl Vk {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
-                "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
+                "gemv_f" | "gemv_f8" => format!("{label} {}x{}", rd(36), rd(32)),
                 "gemm_f_mm" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     format!("gemm_f_mm{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
@@ -2027,6 +2038,15 @@ fn vk_qsa_gather_min(value: Option<&str>, has: bool) -> Option<usize> {
     has.then(|| value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)).flatten()
 }
 
+/// Warps that share the column blocks of four rows in `nemo_moe_f8_dev` and `nemo_down_col` (the order of their sums, so one
+/// rule for both): few rows (an expert's down GEMV) make a grid too small to hide memory latency, so the columns are split
+/// over warps, as long as there are blocks for them, until the picks have enough warps.
+fn down_split(rows: usize, cols: usize, k: usize) -> usize {
+    let mut split = 1;
+    while split < 8 && (rows / 4) * split * k < 4096 && cols / 32 >= 8 * split { split *= 2; }
+    split
+}
+
 /// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
 fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
 
@@ -2369,7 +2389,14 @@ impl Backend for Vk {
         r
     }
     fn beside_overlaps(&self) -> bool { self.0.tq.is_some() }
-    fn stalled(&self) -> bool { std::mem::take(&mut self.0.st().stalled) }
+    fn stalled(&self) -> bool {
+        let mut st = self.0.st();
+        if !std::mem::take(&mut st.stalled) { return false; }
+        // SAFETY: the error word is host-mapped for the backend's life, and nothing runs since the wait that saw it raised.
+        unsafe { (st.err.2 as *mut u32).write_volatile(0) };
+        st.need_cond = false;
+        true
+    }
     /// With a transfer queue: the work so far is submitted, the copies of `f` go to the transfer queue after it, and
     /// `f`'s dispatches are submitted without waiting for them; the compute submit after the next `beside` waits for them.
     fn beside_active(&self) -> bool { self.0.tq.is_some() && self.0.st().beside }
@@ -2441,6 +2468,7 @@ impl Backend for Vk {
         crate::backend::SIDE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+    fn copies_in_place(&self, data: &[u8]) -> bool { self.0.st().home_of(data).is_some() }
     /// The compute work queued so far is submitted; the mark is the value it signals on `csem`.
     fn main_mark(&self) -> anyhow::Result<usize> {
         let mut st = self.0.st();
@@ -2610,6 +2638,12 @@ impl Backend for Vk {
         self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
         Ok(())
     }
+    fn prefetch(&self, addr: u64, bytes: usize, sink: u64) -> anyhow::Result<()> {
+        ensure!(addr % 16 == 0 && sink != 0, "prefetch: unaligned buffer {addr:#x}");
+        let n = bytes / 16;
+        if n == 0 { return Ok(()); }
+        self.run("prefetch", &[], [n.div_ceil(256).min(4096), 1, 1], &[&addr, &sink, &(n as u32)])
+    }
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> { self.gemvq(w, x, 0, 0, y, 0, 1) }
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
@@ -2617,6 +2651,14 @@ impl Backend for Vk {
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, mut spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
+        if w.ty == GgmlType::MXFP8 && crate::nemochonk::forward::fast() {
+            // The sums round differently from gemv_f's, so only in NemoChonk's fast mode (no other model has the type).
+            // Two rows a subgroup and 8 subgroups a workgroup; a few-row matrix (a latency-bound call) one row a
+            // workgroup, to spread over more of the GPU.
+            let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
+            let spec = [&spec[..], &[32 * wpb as u32, r as u32]].concat();
+            return self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+        }
         if w.ty.float_x() {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
@@ -2809,6 +2851,49 @@ impl Backend for Vk {
         let args: [&dyn Arg; 11] = [&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &act, &lim];
         self.run(if big { "moe_f8_256" } else { "moe_f8" }, &[], [rows.div_ceil(128), n_tiles, 1], &args)
     }
+    fn nemo_dev_route_ok(&self) -> bool {
+        // Without device-coherent memory the card caches the mailbox, and without conditional rendering a combine that gave up on
+        // the CPU worker has no way back.
+        self.moe_f8_ok() && !self.0.amd_plain && self.0.cr.is_some() && !self.0.st().no_cond
+    }
+    fn moe_f8_cols_ok(&self) -> bool {
+        self.moe_f8_ok() && spv_smem::shared_bytes("moe_f8_256_col", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
+    }
+    fn moe_f8_cols(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, xrow: u64, y: u64, ys: usize) -> anyhow::Result<()> {
+        ensure!(self.moe_f8_cols_ok() && cols % 64 == 0 && xs % 16 == 0 && xs >= 2 * cols && rows % 128 == 0 && ys % 8 == 0 && n_tiles <= 65535, "moe_f8_cols: {rows} x {cols}, {n_tiles} tiles");
+        if n_tiles == 0 { return Ok(()); }
+        self.run(if big { "moe_f8_256_col" } else { "moe_f8_col" }, &[], [rows / 128, n_tiles, 1],
+            &[&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &0u32, &0f32])
+    }
+    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
+        ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535, "nemo_down_cols: {rows} x {cols}, {k} picks");
+        let split = down_split(rows, cols, k);
+        self.run("nemo_down_col", &[], [rows.div_ceil(8 / split * 4), k, 1], &[&tab, &ids, &slots, &x, &s, &y, &(rows as u32), &(cols as u32), &(split as u32)])
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_route(&self, logits: u64, bias: u64, res: u64, ids: u64, wts: u64, slots: u64, wh: u64, lat: u64, mb: u64, miss: u64,
+                      k: usize, n_expert: usize, nl: usize, h_off: usize, seq: u32, rows: usize, scale: f32) -> anyhow::Result<()> {
+        ensure!(n_expert <= 512 && k > 0 && (1..=2).contains(&rows) && k * rows <= 32, "nemo_moe_route: top {k} of {n_expert} experts, {rows} rows");
+        self.run("nemo_moe_route", &[], [1, 1, 1], &[&logits, &bias, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
+            &(k as u32), &(n_expert as u32), &(nl as u32), &(h_off as u32), &seq, &(rows as u32), &scale])
+    }
+    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
+                             side: u32, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
+        ensure!(cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
+        // The kernel's workgroup is 8 warps of 4 rows each; `split` warps take the same rows and share the column
+        // blocks (summed in shared memory) so that a shape with few rows (a down GEMV) still fills the card.
+        const R: usize = 4;
+        let split = down_split(rows, cols, k);
+        let rows_per_wg = (8 / split) * R;
+        self.run("nemo_moe_f8_dev", &[], [rows.div_ceil(rows_per_wg), k, 1], &[&tab, &ids, &slots, &x, &s, &y,
+            &(rows as u32), &(cols as u32), &side, &(per_slot as u32), &(act as u32), &lim, &(split as u32)])
+    }
+    fn nemo_moe_combine(&self, x: u64, ye: u64, wh: u64, slots: u64, mb: u64, abort: u64, k: usize, nl: usize, y_off: usize, seq: u32, rows: usize, rnorm: u64, eps: f32) -> anyhow::Result<()> {
+        ensure!(k > 0 && k <= 32 && rows > 0 && nl <= 1024, "nemo_moe_combine: top {k}, {rows} rows");
+        let err = self.0.st().err.3;
+        self.run("nemo_moe_combine", &[], [rows, 1, 1], &[&x, &ye, &wh, &slots, &mb, &abort, &err, &(k as u32), &(nl as u32), &(y_off as u32), &seq, &(rows as u32), &rnorm, &eps])?;
+        self.0.skip_rest(&mut self.0.st())
+    }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
     }
@@ -2840,7 +2925,11 @@ impl Backend for Vk {
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(nt <= 65535 && nk <= 8 * 65535 && nt <= nk && nt * nk < 1 << 32, "nemo_select: {nt} queries over {nk} keys");
         // A chunk's scores on cooperative matrices round differently from nemo_scores (the caller runs in fast mode only).
-        if nt < 16 || !self.idx_scores_cm(q, Some((w, scale)), k, scratch, 0, nk - nt, nt, nk, 0)? {
+        if nt == 1 && scale == 1.0 && nk.div_ceil(128) <= 65535 {
+            // One query (decode), its weights scaled already: whole rows a load. RX 9070 XT, 65536 keys: 240 us with a
+            // kernel whose lanes each read a row of their own.
+            self.run("idx_score_dec", &[], [nk.div_ceil(128), 1, 1], &[&q, &w, &k, &scratch, &(nk as u32)])?;
+        } else if nt < 16 || !self.idx_scores_cm(q, Some((w, scale)), k, scratch, 0, nk - nt, nt, nk, 0)? {
             self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
         }
         self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
@@ -2874,12 +2963,12 @@ impl Backend for Vk {
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
-    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, rec: u64,
+    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, rec: u64, mid: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_ring: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
         ensure!(nt <= 65535, "nemo_gdp_ring: {nt} tokens in one launch");
         self.run("nemo_gdp_gram", &[], [h, nt, 1], &[&mixed, &al, &be, &dtb, &a, &rec, &(h as u32), &(ch as u32), &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
-        self.run("nemo_gdp_ring", &[], [h * dv / 4, 1, 1], &[&mixed, &rec, &gt, &s, &o, &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale])?;
+        self.run("nemo_gdp_ring", &[], [h * dv / 4, 1, 1], &[&mixed, &rec, &gt, &s, &o, &mid, &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &((mid != 0) as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
     fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {
@@ -3218,7 +3307,7 @@ impl Backend for Vk {
             // 4e-4 relative to attn_sel_wide on a real layer). A device or driver that refuses the kernel keeps
             // attn_sel_wide (said once).
             if nh == 16 && hd == 256 && self.0.coop && self.0.vote && !ATTN_CM_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
-                match self.run("attn_sel_cm", &[], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale]) {
+                match self.run("attn_sel_cm", &[], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale, &0u64, &0u32]) {
                     Ok(()) => return Ok(()),
                     Err(e) => if !ATTN_CM_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) { crate::say!("warning: vulkan: attn_sel_cm refused ({e}); attention over key lists in f32"); },
                 }
@@ -3227,6 +3316,17 @@ impl Backend for Vk {
         }
         ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && (1..=8).contains(&per), "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
         self.run("attn_sel", &[0, hd as u32, per as u32, (32 * per) as u32], [nt, nkv, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(nkv as u32), &(ns as u32), &scale])
+    }
+    fn attn_sel_split(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, part: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32, chunk: usize) -> anyhow::Result<()> {
+        // NemoChonk's shape on cooperative matrices only (`attn_sel_cm`, its chunks as workgroups), then attn_merge over
+        // the chunks: its `step` (read, then moot with `ns1` = `ns`) points at the key lists.
+        // Only on AMD: NVIDIA's compiler (driver 620.85.02) did not finish this specialization in minutes.
+        ensure!(self.0.amd_coherent || self.0.amd_plain, "attn_sel_split: not on this device");
+        let nc = ns.div_ceil(chunk.max(1));
+        ensure!(nkv == 1 && nh == 16 && hd == 256 && chunk > 0 && chunk % 32 == 0 && nc <= 256 && nt <= 65535 && self.0.coop && self.0.vote
+            && !ATTN_CM_REFUSED.load(std::sync::atomic::Ordering::Relaxed), "attn_sel_split: unsupported shape nh={nh} nkv={nkv} hd={hd} chunk={chunk}");
+        self.run("attn_sel_cm", &[0, 1], [nt, nc, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale, &part, &(chunk as u32)])?;
+        self.run("attn_merge", &[], [nh, 1, nt], &[&part, &0u64, &out, &idx, &(hd as u32), &(nc as u32), &(nc as u32), &i32::MIN, &0u64, &0u64])
     }
     fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("vit_norm", &[], [rows, 1, 1], &[&x, &out, &w, &b, &(n as u32), &eps])

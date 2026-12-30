@@ -112,6 +112,8 @@ impl<'a> NemoModel<'a> {
     /// Run the head over its pending rows with the tokens that follow them (`next` after the last). Logits of the last
     /// row when `want`.
     fn head_run(&mut self, next: u32, want: bool) -> Vec<f32> {
+        // The head's experts share the cache with the trunk's: copies a token on the card has planned are done first.
+        self.flush_route();
         let il = self.cfg.n_layer;
         let (n, eps) = (self.cfg.n_embd, self.cfg.eps);
         let norm = |ys: &[Vec<f32>], w: &[f32]| -> Vec<Vec<f32>> {
@@ -257,8 +259,8 @@ impl<'a> NemoModel<'a> {
             None => self.rec_restore(),
         }
         self.toks.truncate(p);
-        // As in `restore`: what the card counts as written past here is the draft's.
-        crate::deepseek::mat::rows_cut(&self.card_keys(), p);
+        // What the card counts as written past here is the draft's.
+        self.cut_card_rows(p);
         if self.kv_dev { self.dev_rows = p; return; }
         let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
         for kv in &mut self.kv {

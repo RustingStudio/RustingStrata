@@ -33,9 +33,18 @@ void main() {
     for (uint j = t; j < n; j += 256) { float e = expf_(sc[j] - m); sc[j] = e; z += e; }
     z = block_sum(z);
     barrier();
+    // The weights once per key, not once per key and element: the refined division costs more than the load.
+    for (uint j = t; j < n; j += 256) sc[j] = fdiv(sc[j], z);
+    barrier();
     if (t < hd) {
+        // Four loads in flight, summed in key order as before.
         float acc = 0.0;
-        for (uint j = 0; j < n; j++) acc += fdiv(sc[j], z) * p.vc.v[j * hd + t];
+        uint j = 0;
+        for (; j + 4 <= n; j += 4) {
+            float v0 = p.vc.v[j * hd + t], v1 = p.vc.v[(j + 1) * hd + t], v2 = p.vc.v[(j + 2) * hd + t], v3 = p.vc.v[(j + 3) * hd + t];
+            acc += sc[j] * v0; acc += sc[j + 1] * v1; acc += sc[j + 2] * v2; acc += sc[j + 3] * v3;
+        }
+        for (; j < n; j++) acc += sc[j] * p.vc.v[j * hd + t];
         p.o.v[h * hd + t] = acc;
     }
 }

@@ -198,7 +198,7 @@ fn prompt_rows_count_only_what_the_card_caches_grow_by() {
     // A first prompt: every range up to its last row, rounded up to the driver's granule; the host's do not count.
     assert_eq!(d.rows_growth(&rows(20000)), (20000 * 1024usize).next_multiple_of(step) + (20000 * 512usize).next_multiple_of(step));
     // A follow-up turn: what has memory is in the heap's usage.
-    assert!(d.rows_ensure(&rows(20000), 1 << 20, 0).unwrap());
+    assert!(d.rows_ensure(&rows(20000), 1 << 20, 0, &mut |_| panic!("nothing to settle")).unwrap());
     assert_eq!(d.rows_growth(&rows(20000)), 0);
     // The narrower rows still fit in their last step.
     assert_eq!(d.rows_growth(&rows(20000 + step / 1024)), step);
@@ -1106,7 +1106,7 @@ fn a_card_without_memory_in_portions_keeps_one_buffer_a_matrix_and_lends_nothing
     // What the arena's steps do without one: nothing, and the buffers grow where they are used.
     assert_eq!((d.compact(), d.tier_give_back(usize::MAX), d.tier_free(), d.tier_portion()), (0, 0, 0, 0));
     let rows = [(7, 1024, false, 100)];
-    assert!(!d.rows_ensure(&rows, 8192, unit).unwrap());
+    assert!(!d.rows_ensure(&rows, 8192, unit, &mut |_| panic!("nothing to settle")).unwrap());
     assert!(d.rows_short(&rows) && d.rows_renew(&rows).is_some());
     assert_eq!((d.rows_cap(7, 1024), d.rows_room(0, 7, 0, 100, 1024)), (4096, Some(0)));
 }
@@ -1126,7 +1126,9 @@ fn a_prompt_gets_the_arenas_last_portions_and_they_come_back_as_far_as_the_card_
     assert_eq!(d.parts[0].bytes, 4 * unit);
     d.lent_free();
     assert_eq!(d.tier_free(), 4 * unit);
+    let gen0 = d.res_gen;
     assert_eq!(d.compact(), 2 * unit, "experts 7 and 5 move into the holes at 1 and 3 MiB");
+    assert_ne!(d.res_gen, gen0, "the route's tables are rebuilt after a move");
     // The driver does not get what a buffer needs by itself, and the buffer does not go into the arena.
     assert!(big_alloc(&*d.parts[0].be, room0 + unit).is_err());
     // The four experts that stay end at 4 MiB: the portions from 4.5 MiB on go, and the driver has their room.
@@ -1159,36 +1161,36 @@ fn rows_grow_in_place_into_portions_the_least_used_experts_left() {
     let (unit, portion) = (1usize << 20, 3usize << 19);
     let data: Vec<Vec<u8>> = (1..=8u8).map(|i| vec![i; unit]).collect();
     let (mut d, mem) = portions_dev(portion, 0, &data);
-    d.now = 1000;
-    for i in [1usize, 4, 6] { let at = d.ex[&(data[i].as_ptr() as usize)]; d.now += 1; d.exs[at].2 = d.now; }
-    let (key, per, ctx) = (7usize, 1024usize, 8192usize);
+    d.note_device_picks(&[1, 4, 6].map(|i: usize| data[i].as_ptr() as usize), 1);
+    let (key, per, ctx, mut settled) = (7usize, 1024usize, 8192usize, 0);
     let step = d.parts[0].be.bind_granule();
     let rows = |n: usize| [(key, per, false, n)];
-    let budget = d.parts[0].budget;
+    let (budget, gen0) = (d.parts[0].budget, d.res_gen);
     // The first row takes one step, for which one portion, the short one, and one expert leave the full card.
-    assert!(d.rows_ensure(&rows(100), ctx, 0).unwrap());
+    assert!(d.rows_ensure(&rows(100), ctx, 0, &mut |_| { settled += 1; Some(()) }).unwrap());
     let at = d.rows_addr(key).unwrap();
     d.kv.get_mut(&key).unwrap().1 = 100;
-    assert_eq!((d.rows_cap(key, per) * per, d.parts[0].budget, in_tier(at)), (step, budget, false));
+    assert_eq!((settled, d.rows_cap(key, per) * per, d.parts[0].budget, in_tier(at)), (1, step, budget, false));
     assert_eq!(resident_checked(&d, &mem, &data, &[&d.kv[&key].0]), [1, 2, 3, 4, 5, 6, 7]);
+    assert_ne!(d.res_gen, gen0);
     // Inside a token nothing is bound: a row past the memory is refused, the rows stay.
     assert_eq!(d.rows_room(0, key, 100, 300, per), None);
     // 4 MiB in one piece: the rows stay where they are, and the experts looked up last are the last to leave.
-    assert!(d.rows_ensure(&rows(4096), ctx, 0).unwrap());
-    assert_eq!((d.rows_addr(key), d.rows_cap(key, per), d.rows_held(key)), (Some(at), 4096, 100));
+    assert!(d.rows_ensure(&rows(4096), ctx, 0, &mut |_| { settled += 1; Some(()) }).unwrap());
+    assert_eq!((settled, d.rows_addr(key), d.rows_cap(key, per), d.rows_held(key)), (2, Some(at), 4096, 100));
     assert_eq!(resident_checked(&d, &mem, &data, &[&d.kv[&key].0]), [1, 4, 6]);
-    d.rows_ensure(&rows(4096), ctx, 0).unwrap();
+    d.rows_ensure(&rows(4096), ctx, 0, &mut |_| panic!("nothing to settle")).unwrap();
     // While a prompt borrows, nothing leaves.
     d.lending = true;
-    assert!(d.rows_ensure(&rows(8192), ctx, 0).is_err());
+    assert!(d.rows_ensure(&rows(8192), ctx, 0, &mut |_| panic!("no settling while a prompt borrows")).is_err());
     assert_eq!(d.ex.len(), 3);
     d.lending = false;
     // The attention's scratch is secured the same way.
-    d.rows_ensure(&rows(4096), ctx, unit).unwrap();
+    d.rows_ensure(&rows(4096), ctx, unit, &mut |_| Some(())).unwrap();
     let scr = d.parts[0].scr.lock().unwrap().clone();
     assert_eq!((scr.len(), in_tier(scr.addr())), (unit, false));
     resident_checked(&d, &mem, &data, &[&d.kv[&key].0, &scr]);
-    assert!(d.rows_ensure(&rows(ctx + 1), ctx, 0).unwrap_err().to_string().contains("is full"));
+    assert!(d.rows_ensure(&rows(ctx + 1), ctx, 0, &mut |_| Some(())).unwrap_err().to_string().contains("is full"));
     drop((d, scr));
     tier_set(None);
 }
@@ -1199,11 +1201,11 @@ fn rows_the_card_has_no_room_for_leave_everything_as_it_was() {
     let (mut d, _mem) = portions_dev(portion, DECODE_ROOM + unit, &data);
     let (per, ctx) = (1024usize, 1usize << 20);
     let step = d.parts[0].be.bind_granule();
-    assert!(d.rows_ensure(&[(7, per, false, 100)], ctx, 0).unwrap());
+    assert!(d.rows_ensure(&[(7, per, false, 100)], ctx, 0, &mut |_| Some(())).unwrap());
     d.kv.get_mut(&7).unwrap().1 = 100;
     let (at, budget, room) = (d.rows_addr(7), d.parts[0].budget, d.room_left());
     // More than the card has with the whole cache gone: the error says what is missing and what to lower.
-    let e = d.rows_ensure(&[(7, per, false, 200_000), (8, per, false, 200_000)], ctx, unit).unwrap_err();
+    let e = d.rows_ensure(&[(7, per, false, 200_000), (8, per, false, 200_000)], ctx, unit, &mut |_| Some(())).unwrap_err();
     let fits = e.downcast_ref::<NoRoom>().unwrap().fits;
     let e = e.to_string();
     assert!(e.contains("200000 tokens") && e.contains("MiB more") && e.contains("264 MiB are free") && e.contains("smaller --ctx"), "{e}");
@@ -1213,12 +1215,12 @@ fn rows_the_card_has_no_room_for_leave_everything_as_it_was() {
     // The error's limit is exact: one token more fails with the same limit, that many run.
     assert!(fits * per % step == 0 && fits > 100, "{fits}");
     let both = |n: usize| [(7, per, false, n), (8, per, false, n)];
-    let e = d.rows_ensure(&both(fits + 1), ctx, unit).unwrap_err();
+    let e = d.rows_ensure(&both(fits + 1), ctx, unit, &mut |_| Some(())).unwrap_err();
     assert_eq!(e.downcast_ref::<NoRoom>().unwrap().fits, fits);
     // The next context that fits runs.
-    assert!(d.rows_ensure(&[(7, per, false, 2000), (8, per, false, 2000)], ctx, 0).unwrap());
+    assert!(d.rows_ensure(&[(7, per, false, 2000), (8, per, false, 2000)], ctx, 0, &mut |_| Some(())).unwrap());
     assert_eq!((d.rows_addr(7), d.rows_held(7)), (at, 100));
-    assert!(d.rows_ensure(&both(fits), ctx, unit).unwrap());
+    assert!(d.rows_ensure(&both(fits), ctx, unit, &mut |_| Some(())).unwrap());
     drop(d);
     tier_set(None);
 }

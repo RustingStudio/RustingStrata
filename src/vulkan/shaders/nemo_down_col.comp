@@ -1,0 +1,99 @@
+#version 460
+// The down side of nemo_moe_f8_dev (`side` 1, x row j a pick, no activation) for weights by column
+// (`cpu_moe::mxfp4_cols`): a tile of 128 rows x 32 columns is 128 exponents, then 64 bytes a column, whose word i holds rows
+// 4 i .. 4 i + 3 in the low nibbles and 64 + 4 i .. in the high ones. Warps, lanes and `split` as there: a warp takes 4 rows,
+// a lane 8 columns of every block it has, and adds their products in the same order, so the sums are the same bits; a
+// column whose x is zero, which leaves a sum as it is, is not read. x of the next block is loaded beside a block's columns.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(push_constant) uniform P { U64 tab; I32 ids; I32 slots; U32 x; F32 s; U32 y; uint rows; uint cols; uint split; } p;
+const uint R = 4, TILE = 2176;
+shared float red[NWARPS * R];
+
+// As in nemo_moe_f8_dev.
+void e4m3x4(uint u, out uint a, out uint b) {
+    uint t = u & 0x7F7F7F7Fu, bad = (t + 0x01010101u) & 0x80808080u;
+    t ^= bad - (bad >> 7);
+    a = ((t << 7) & 0x3F803F80u) | ((u << 8) & 0x80008000u);
+    b = ((t >> 1) & 0x3F803F80u) | (u & 0x80008000u);
+}
+void codes4(uint u, bool lo, out uint a, out uint b) {
+    if (lo) {
+        a = ((u << 9) & 0x0E000E00u) | ((u << 12) & 0x80008000u);
+        b = ((u << 1) & 0x0E000E00u) | ((u << 4) & 0x80008000u);
+    } else {
+        a = ((u << 5) & 0x0E000E00u) | ((u << 8) & 0x80008000u);
+        b = ((u >> 3) & 0x0E000E00u) | (u & 0x80008000u);
+    }
+}
+void main() {
+    uint j = gl_WorkGroupID.y;
+    if (p.slots.v[j] < 0) return;
+    uint64_t waddr = p.tab.v[2u * uint(p.ids.v[j]) + 1u];
+    if (waddr == 0ul) return;
+    uint lane = LANE, w = WARP, split = clamp(p.split, 1u, NWARPS), nb = p.cols >> 5;
+    uint rg = w / split, part = w % split;
+    uint row0 = (gl_WorkGroupID.x * (NWARPS / split) + rg) * R;
+    bool rok = row0 < p.rows;
+    U32 xr32 = U32(uint64_t(p.x) + uint64_t(j) * 2u * p.cols);
+    uint q4 = 4u * (lane & 3u), rq = (row0 & 127u) >> 2;
+    uint64_t tb = waddr + uint64_t(row0 >> 7) * nb * TILE;
+    bool lo = rq < 16u;
+    float acc[R];
+    [[unroll]] for (uint r = 0; r < R; r++) acc[r] = 0.0;
+    uint xw[4], ew;
+    #define LOADX(cb) { uint bc = 32u * (cb) + q4; \
+        xw[0] = xr32.v[bc >> 2]; xw[1] = xr32.v[(bc + 16u) >> 2]; xw[2] = xr32.v[(p.cols + bc) >> 2]; xw[3] = xr32.v[(p.cols + bc + 16u) >> 2]; \
+        ew = U32(tb + uint64_t(cb) * TILE + 4u * rq).v[0]; }
+    uint cb = part * 8u + (lane >> 2), step = 8u * split;
+    if (rok && cb < nb) LOADX(cb)
+    if (rok) for (; cb < nb; cb += step) {
+        uint a, b, e = ew;
+        // The 8 columns in the order their products are added.
+        float x[8];
+        e4m3x4(xw[0], a, b); vec2 ha = unpackHalf2x16(a), hb = unpackHalf2x16(b);
+        e4m3x4(xw[2], a, b); ha += unpackHalf2x16(a); hb += unpackHalf2x16(b);
+        x[0] = ha.x; x[1] = ha.y; x[2] = hb.x; x[3] = hb.y;
+        e4m3x4(xw[1], a, b); ha = unpackHalf2x16(a); hb = unpackHalf2x16(b);
+        e4m3x4(xw[3], a, b); ha += unpackHalf2x16(a); hb += unpackHalf2x16(b);
+        x[4] = ha.x; x[5] = ha.y; x[6] = hb.x; x[7] = hb.y;
+        uint m = 0u;
+        [[unroll]] for (uint i = 0; i < 8; i++) if (x[i] != 0.0) m |= 1u << i;
+        uint64_t cw = tb + uint64_t(cb) * TILE + 128u + 64u * q4 + 4u * (rq & 15u);
+        bool more = cb + step < nb, first = true;
+        float s[R];
+        [[unroll]] for (uint r = 0; r < R; r++) s[r] = 0.0;
+        do {
+            uint k[4], u[4];
+            [[unroll]] for (uint i = 0; i < 4; i++) { k[i] = m != 0u ? uint(findLSB(m)) : 8u; m &= m - 1u; }
+            // Column k of the order: 0 2 1 3, then 16 further.
+            [[unroll]] for (uint i = 0; i < 4; i++) u[i] = k[i] < 8u ? U32(cw + 64u * (((0x3120u >> (4u * (k[i] & 3u))) & 3u) + 4u * (k[i] & 4u))).v[0] : 0u;
+            if (first && more) LOADX(cb + step)
+            first = false;
+            [[unroll]] for (uint i = 0; i < 4; i++) if (k[i] < 8u) {
+                codes4(u[i], lo, a, b);
+                vec2 pa = unpackHalf2x16(a), pb = unpackHalf2x16(b);
+                float xk = x[k[i]];
+                s[0] = fma(pa.x, xk, s[0]); s[1] = fma(pb.x, xk, s[1]); s[2] = fma(pa.y, xk, s[2]); s[3] = fma(pb.y, xk, s[3]);
+            }
+        } while (m != 0u);
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint er = (e >> (8u * r)) & 0xFFu;
+            acc[r] = fma(s[r], er < 2u ? uintBitsToFloat(0x00200000u << er) : uintBitsToFloat((er - 1u) << 23u), acc[r]);
+        }
+    }
+    float sc = p.s.v[j] * 8388608.0;
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        float v = warp_sum(acc[r]);
+        if (lane == 0u) red[w * R + r] = v;
+    }
+    barrier();
+    if (part != 0u || lane != 0u || !rok) return;
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        float v = 0.0;
+        for (uint sp = 0u; sp < split; sp++) v += red[(rg * split + sp) * R + r];
+        v *= sc;
+        F32(uint64_t(p.y) + 4u * (uint64_t(j) * p.rows + row0 + r)).v[0] = v;
+    }
+}
