@@ -926,6 +926,8 @@ impl Engine {
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         self.validate_streaming_cli()?;
+        // Before the load: with `--arena` it runs on rayon's pool, which is sized once.
+        if Gguf::arch(path).as_deref() == Some(rusting_strata::nemochonk::ARCH) { self.ds_threads(); }
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, arena_moves: self.arena_moves(path), pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
@@ -1073,7 +1075,7 @@ impl Engine {
         Ok(())
     }
 
-    /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
+    /// DeepSeek's and NemoChonk's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
     /// misses, memory-bound work that SMT siblings only slow (as on the main engine). Before the first rayon use.
     fn ds_threads(&self) {
         if let Some(n) = self.threads.or_else(physical_cores) { global_pool(n); }
@@ -8766,6 +8768,39 @@ mod preset_tests {
         assert!(format!("{err:#}").contains("CPU KV cache supports f16 and f32 only"), "{err:#}");
 
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// Opening a NemoChonk model, as every command does first, sizes the pool: `--threads`, else one thread a physical core.
+    #[test]
+    fn nemochonk_runs_on_the_threads_of_the_flag() {
+        use super::{Cli, Cmd};
+        // Rayon's pool is built once a process.
+        const CHILD: &str = "STRATA_TEST_NEMO_THREADS";
+        let Ok(path) = std::env::var(CHILD) else {
+            // A header that names the architecture is enough: the pool is sized before the tensors are read.
+            let mut g = b"GGUF".to_vec();
+            g.extend(3u32.to_le_bytes());
+            g.extend([0u64, 1].iter().flat_map(|n| n.to_le_bytes()));
+            for (tag, v) in [(None, "general.architecture"), (Some(8u32), rusting_strata::nemochonk::ARCH)] {
+                g.extend(tag.iter().flat_map(|t| t.to_le_bytes()));
+                g.extend((v.len() as u64).to_le_bytes());
+                g.extend(v.as_bytes());
+            }
+            let path = std::env::temp_dir().join(format!("strata-nemo-threads-{}.gguf", std::process::id()));
+            std::fs::write(&path, g).unwrap();
+            let ok = ["3", ""].map(|n| std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "preset_tests::nemochonk_runs_on_the_threads_of_the_flag", "--test-threads=1"])
+                .env(CHILD, &path).env("STRATA_TEST_N", n).env_remove("RAYON_NUM_THREADS").status().unwrap().success());
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(ok, [true, true], "with --threads 3, without");
+            return;
+        };
+        let n = std::env::var("STRATA_TEST_N").unwrap();
+        let mut argv = vec!["rustingstrata", "generate", "--model", &path, "--prompt", "hi"];
+        if !n.is_empty() { argv.extend(["--threads", &n]); }
+        let Some(Cmd::Generate { mut engine, .. }) = <Cli as clap::Parser>::try_parse_from(argv).unwrap().cmd else { unreachable!() };
+        let _ = engine.open_model(std::path::Path::new(&path));
+        if let Some(want) = n.parse().ok().or_else(super::physical_cores) { assert_eq!(rayon::current_num_threads(), want); }
     }
 
     #[test]
