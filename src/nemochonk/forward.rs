@@ -694,6 +694,26 @@ fn att_widths(cfg: &NemoConfig) -> [usize; 7] {
     [q, cfg.head_dim, cfg.head_dim, cfg.idx_dim, cfg.idx_heads * cfg.idx_dim, cfg.idx_heads, q]
 }
 
+// Keep the full batch for the sparse experts, but reuse the recurrent
+// workspace across successive tiles. Each tile consumes the previous
+// tile's convolution history and recurrent state on the same CUDA stream.
+fn cuda_wy(backend: &str) -> bool {
+    backend == "cuda" && std::env::var("STRATA_NEMO_WY").as_deref() == Ok("1")
+        && std::env::var_os("STRATA_LLAMA_NUMERICS").is_none()
+}
+
+fn gdp_tile(nt: usize, enabled: bool) -> usize {
+    if nt > 4096 && enabled {
+        // Balance the tail and split only at WY block boundaries.
+        nt.div_ceil(nt.div_ceil(4096)).next_multiple_of(16)
+    } else { nt }
+}
+
+fn gdp_workspace(cfg: &NemoConfig, nt: usize, backend: &str) -> usize {
+    let width = crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
+    (gdp_tile(nt, cuda_wy(backend)) * width).div_ceil(nt.max(1))
+}
+
 fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
 
 /// The model's rows on the card go with it.
@@ -1067,7 +1087,7 @@ impl<'a> NemoModel<'a> {
         if !routed && self.chunk_stays { self.drop_chunk(); }
         if !routed { self.lend_plan(nt); }
         let lent = self.lend.lock().unwrap().is_some();
-        let trunk = if self.gpu_attention() && p0 + nt > self.cfg.idx_top_k { p0 + nt } else { 0 };
+        let trunk = if self.gpu_attention() && self.chunk_uses_indexer(p0, nt) { p0 + nt } else { 0 };
         self.ensure_positions(trunk, 0)?;
         // The rows found no room beside the loan, which ended: it is planned again with them there.
         if lent && self.lend.lock().unwrap().is_none() { self.lend_plan(nt); }
@@ -1125,7 +1145,7 @@ impl<'a> NemoModel<'a> {
     fn chunk_sizes(&self, dv: &crate::deepseek::mat::dev::Dev, nt: usize, p0: usize, slots: bool) -> (usize, usize, usize) {
         let cfg = &self.cfg;
         let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else { super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt) };
-        let floats = nt * crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER).max(att_widths(cfg).iter().sum());
+        let floats = nt * gdp_workspace(cfg, nt, dv.parts[0].be.name()).max(att_widths(cfg).iter().sum());
         // The scratch as the prompt's last chunk needs it, as in `lend_begin`: it grows with the keys.
         (rows + if slots { dv.stream_slots_missing() } else { 0 }, floats, self.chunk_scratch(dv, nt, self.prompt_end.max(p0 + nt)))
     }
@@ -1490,6 +1510,12 @@ impl<'a> NemoModel<'a> {
         let card = card_prompt() && !self.dumping() && !self.force_host;
         let asked = chunk_asked();
         let (mut limit, min) = if self.dumping() && !matches!(asked, Chunk::Fixed(_)) { (usize::MAX, usize::MAX) } else { asked.sizes(card) };
+        if card && matches!(asked, Chunk::Unset) && !self.homed
+            && crate::deepseek::mat::dev_info().is_some_and(|d| cuda_wy(d.0)) {
+            // Try twice the usual expert batch without taking more space
+            // from decode at load time. fit_chunk halves it if needed.
+            limit = 16384;
+        }
         let mut done = 0;
         self.reseed_due = false;
         self.prompt_end = (self.toks.len() + toks.len()).max(self.prompt_total);
@@ -1812,7 +1838,7 @@ impl<'a> NemoModel<'a> {
         if nt > MAX_ROWS { return None; }
         let lock = || dev::get().unwrap().lock().unwrap();
         let cfg = &self.cfg;
-        let gdp = crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
+        let gdp = gdp_workspace(cfg, nt, lock().parts[0].be.name());
         let scr = self.chunk_scratch(&lock(), nt, p0 + nt);
         let att = lock().prepare_nemo_chunk(nt, gdp, att_widths(cfg).iter().sum(), scr)?;
         if let Some(c) = self.cdev.as_mut().filter(|c| c.cap >= nt) { c.att = att; } else {
@@ -1861,6 +1887,7 @@ impl<'a> NemoModel<'a> {
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         // The attention layers whose cache rows wait in `kvh` (layer, slot).
         let mut pend: Vec<(usize, usize)> = vec![];
+        let tile = gdp_tile(nt, cuda_wy(lock().parts[0].be.name()));
         // A long prompt uses nearly every expert. Queue the next layer's file reads
         // while this layer runs, skipping weights already on the card.
         let reads = (nt >= 2048 && !self.homed && !crate::weights::preloaded()
@@ -1893,7 +1920,14 @@ impl<'a> NemoModel<'a> {
             let on_card = match &self.layers[il].mixer {
                 Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } => {
                     let d = lock();
-                    d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, c.cur.addr(), c.upd.addr(), n, nt, h, dk, dv, r, cfg.eps, cfg.decay_min).is_some()
+                    (0..nt).step_by(tile).all(|start| {
+                        let offset = (4 * start * n) as u64;
+                        let ok = d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o,
+                            c.cur.addr() + offset, c.upd.addr() + offset, n, tile.min(nt - start), h, dk, dv, r, cfg.eps, cfg.decay_min).is_some();
+                        // Replaying the layer on the host after a successful tile would advance the state twice.
+                        assert!(ok || start == 0, "nemochonk: recurrent tile failed after state update");
+                        ok
+                    })
                 }
                 Mixer::Attn { .. } => {
                     let mut kv = std::mem::take(&mut self.kv[il]);
@@ -1923,7 +1957,12 @@ impl<'a> NemoModel<'a> {
                 nd.chunk_ffn_in(&lock(), &c, il, nt, cfg.eps).expect("nemochonk: chunk FFN input");
                 let on_card = match ffn {
                     Ffn::Moe { .. } => self.moe_chunk_dev(il, &nd, &c, nt, mark, routed),
-                    Ffn::Dense { up, down } => lock().nemo_dense_chunk_dev(up, down, c.cur.addr(), c.upd.addr(), nt, RELU_CLAMP).is_some(),
+                    // Dense activations share the recurrent workspace too.
+                    Ffn::Dense { up, down } => (0..nt).step_by(tile).all(|start| {
+                        let offset = (4 * start * n) as u64;
+                        lock().nemo_dense_chunk_dev(up, down, c.cur.addr() + offset, c.upd.addr() + offset,
+                            tile.min(nt - start), RELU_CLAMP).is_some()
+                    }),
                 };
                 if on_card {
                     nd.chunk_ffn_out(&lock(), &c, il, nt).expect("nemochonk: chunk FFN stream write");
@@ -2028,12 +2067,21 @@ impl<'a> NemoModel<'a> {
         });
     }
 
+    // CUDA can use the same device attention for short prompts. Every
+    // causal key fits, so nemo_select just generates ascending positions.
+    // Below 1K keep the original reduction order. At 512 the device
+    // path changed greedy choices without a meaningful speed gain.
+    fn chunk_uses_indexer(&self, p0: usize, nt: usize) -> bool {
+        p0 + nt > self.cfg.idx_top_k || (nt >= MIN_CHUNK && self.card_indexer()
+            && crate::deepseek::mat::dev_info().is_some_and(|d| cuda_wy(d.0)))
+    }
+
     /// Attention layer `il` of an on-card chunk: its block input in `c.cur`, its output into `c.upd`. The projections run
-    /// on the card. Past `idx_top_k` keys with host-mapped memory (`kvh`) the cache rows go into the card's caches there and
+    /// on the card. With device selection and host-mapped memory (`kvh`) the cache rows go into the card's caches there and
     /// the layer queues without a readback (`idx_attn_card`; the host's copy in `pend`, read at the end of the chunk).
     /// Without it the cache rows and the indexer's inputs come back in one readback (the cache rows keep the host path's
-    /// order and rounding: `kv_extend`), while the queries and the attention's output stay (`idx_attn_rows_dev`). Within
-    /// `idx_top_k` keys, or when the card refuses, the queries come back as well, `attention_core` runs the attention and
+    /// order and rounding: `kv_extend`), while the queries and the attention's output stay (`idx_attn_rows_dev`). Without
+    /// device selection, or when the card refuses, the queries come back as well, `attention_core` runs the attention and
     /// its output goes up once. False (nothing queued) when a matrix is not in VRAM.
     #[allow(clippy::too_many_arguments)]
     fn attention_chunk_dev(&self, il: usize, nd: &super::dev::NemoDev, c: &super::dev::ChunkDev, p0: usize, nt: usize, kv: &mut Kv, pend: &mut Vec<(usize, usize)>) -> bool {
@@ -2041,8 +2089,8 @@ impl<'a> NemoModel<'a> {
         let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
         let (n, nh, hd) = (cfg.n_embd, cfg.n_head, cfg.head_dim);
-        let sel_on = p0 + nt > cfg.idx_top_k;
-        let q_on_card = sel_on && self.gpu_attention();
+        let q_on_card = self.gpu_attention() && self.chunk_uses_indexer(p0, nt);
+        let sel_on = q_on_card || p0 + nt > cfg.idx_top_k;
         let lock = || dev::get().unwrap().lock().unwrap();
         let Some(dkv) = nd.layers[il].kv.as_ref() else { return false };
         let widths = att_widths(cfg);
@@ -2248,7 +2296,13 @@ impl<'a> NemoModel<'a> {
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // Staged experts with at most `STRATA_NEMO_CPUMIN` uses run on the CPU from the latent read back, beside the
             // GPU call, as in `moe_experts_chunk`; their weighted sums go up into `c.lat` and are added to `c.sums`.
-            let cpumin = cpu_asked().unwrap_or_else(|| if self.cold.layer(il).is_some() { 0 } else if lock().parts[0].be.name() == "cuda" { 4 } else { CPU_MOST });
+            // Even one CPU expert needs the whole latent matrix down and
+            // the sums back up (96 MiB at 16K). Stream rare experts too.
+            let cpumin = cpu_asked().unwrap_or_else(|| {
+                let backend = lock().parts[0].be.name();
+                if self.cold.layer(il).is_some() || nt >= 8192 && cuda_wy(backend) { 0 }
+                else if backend == "cuda" { 4 } else { CPU_MOST }
+            });
             // From the arena the card copies an expert faster than the CPU gets many tokens through it: of the staged ones the
             // CPU takes the first few, fewest tokens first (`cpu_share`).
             let most = if !self.homed { None } else {
@@ -3274,7 +3328,7 @@ impl<'a> NemoModel<'a> {
         const MARGIN: usize = 256 << 20;
         let room = d.room_left();
         let (tier_free, edge) = (d.tier_free(), d.tier_portion());
-        let gdp = 4 * nt * crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
+        let gdp = 4 * nt * gdp_workspace(cfg, nt, d.parts[0].be.name()).max(att_widths(cfg).iter().sum());
         let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else {
             super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt)
         };
@@ -3524,6 +3578,21 @@ impl<'a> NemoModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recurrent_tiles_keep_complete_wy_blocks_and_a_useful_tail() {
+        for nt in 1..=MAX_ROWS {
+            assert_eq!(gdp_tile(nt, false), nt);
+            let tile = gdp_tile(nt, true);
+            assert!(tile <= 4096);
+            if tile < nt {
+                assert_eq!(tile % 16, 0);
+                // Half of 4096, less at most one block of alignment.
+                assert!(1 + (nt - 1) % tile >= 2048 - 15);
+            }
+        }
+        assert_eq!(gdp_tile(16384, true), 4096);
+    }
 
     #[test]
     fn chunk_sizes_and_reserves_follow_the_option() {

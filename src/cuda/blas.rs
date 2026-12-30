@@ -33,9 +33,21 @@ impl Gpu {
                 || (matches!(ty, IQ3S | IQ3XXS) && self.fns.contains_key("k_gdp_wy_prep_c16")))
             || (ty != BF16 && n < 2048)
             || cols == 0 || cols % 256 != 0 || rows < 256 || rows % 8 != 0
-            || n > 8192 || cols > 65536 || xs < cols || xs % 4 != 0 || x % 16 != 0
+            || n > 16384 || cols > 65536 || xs < cols || xs % 4 != 0 || x % 16 != 0
             || ys < rows || xs.max(ys) > i32::MAX as usize / n {
             return Ok(false);
+        }
+        // A Nano expert batch can outgrow the dense workspace. Split the
+        // token dimension before packing X so both halves still use cuBLAS.
+        // The larger half runs first. If it fits, so does the second one.
+        if n > 8192 {
+            if act != 0 || !self.fns.contains_key("k_gdp_wy_prep_c16") { return Ok(false); }
+            let first = n.div_ceil(2).next_multiple_of(16);
+            if !self.try_blas(ty, rows, cols, w, first, x, xs, y, ys, act, scale)? { return Ok(false); }
+            let done = self.try_blas(ty, rows, cols, w, n - first,
+                x + (4 * first * xs) as u64, xs, y + (4 * first * ys) as u64, ys, act, scale)?;
+            anyhow::ensure!(done, "cuBLAS declined the second half of a dense projection");
+            return Ok(true);
         }
         // Pack X once. Tile output rows to fit dequantized W and, for SwiGLU, the temporary product.
         let x_bytes = 2 * cols * n;

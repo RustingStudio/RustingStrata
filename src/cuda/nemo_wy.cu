@@ -399,3 +399,60 @@ extern "C" __global__ void nemo_relu_q8(const float* x, unsigned char* dst, int 
         if (!(i & 15)) ((float*)(o + cols + cols / 8))[i / 16] = q * d;
     }
 }
+
+// Nano's four-head indexer. A block scores 32 queries against 64 keys.
+// Stage 32 channels at a time, keeping both scores and dot products in
+// float. The padding makes adjacent rows land in different shared banks.
+extern "C" __global__ void nemo_scores_tiled(const float* q, const float* w, const float* k,
+                                             unsigned* scores, int nt, int nk, float scale) {
+    const int t0 = 32 * blockIdx.y, j0 = 64 * blockIdx.x;
+    const int last = nk - nt + min(nt, t0 + 32);
+    if (last <= 2048 || j0 >= last) return;
+    __shared__ float qs[32][33], ks[64][33];
+    const int tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
+    float sum[4][4] = {};
+    #pragma unroll 1
+    for (int h = 0; h < 4; ++h) {
+        float dots[4][4] = {};
+        #pragma unroll 1
+        for (int base = 0; base < 128; base += 32) {
+            __syncthreads();
+            const int col = tid % 32;
+            #pragma unroll
+            for (int r = tid / 32; r < 32; r += 4)
+                qs[r][col] = t0+r < nt ? q[((t0+r)*4+h)*128 + base+col] : 0.f;
+            #pragma unroll
+            for (int r = tid / 32; r < 64; r += 4)
+                ks[r][col] = j0+r < last ? k[(j0+r)*128 + base+col] : 0.f;
+            __syncthreads();
+            #pragma unroll
+            for (int c = 0; c < 32; ++c) {
+                #pragma unroll
+                for (int a = 0; a < 4; ++a) {
+                    const float x = qs[ty+8*a][c];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) dots[a][b] += x * ks[tx+16*b][c];
+                }
+            }
+        }
+        #pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            const int t = t0 + ty + 8*a;
+            const float weight = t < nt ? w[t*4+h] : 0.f;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) sum[a][b] += fmaxf(0.f, dots[a][b]) * weight * scale;
+        }
+    }
+    #pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        const int t = t0 + ty + 8*a;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int j = j0 + tx + 16*b;
+            if (t < nt && nk-nt+t >= 2048 && j <= nk-nt+t) {
+                unsigned u = __float_as_uint(sum[a][b]);
+                scores[t*nk+j] = u ^ (u >> 31 ? 0xffffffffu : 0x80000000u);
+            }
+        }
+    }
+}

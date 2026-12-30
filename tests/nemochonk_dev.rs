@@ -471,7 +471,7 @@ fn nemo_sparse_keys_and_attention_match_host() {
     for (name, gpu) in common::backends() {
         eprintln!("checking sparse attention on {name}");
         let g = &*gpu;
-        for (n, nt) in [(2051usize, 6usize), (4099, 3), (4099, 20), (8193, 1)] {
+        for (n, nt) in [(512usize, 7usize), (2048, 8), (2051, 6), (2079, 65), (4099, 3), (4099, 20), (4103, 33), (8193, 1)] {
             let (nh, hd, top) = (2, 256, 2048);
             let mut keys = vec![0f32; n * 128];
             let mut queries = vec![0f32; nt * 4 * 128];
@@ -543,7 +543,7 @@ fn nemo_select_matches_reference() {
     for (name, gpu) in common::backends() {
         let g = &*gpu;
         // (case, keys nk, queries nt)
-        for (case, nk, nt) in [("random", 65536 + 37, 3), ("random", 2050, 4), ("random", 2051, 7), ("random", 1027, 3), ("random", 3075, 4),
+        for (case, nk, nt) in [("random", 4113, 65), ("random", 65536 + 37, 3), ("random", 2050, 4), ("random", 2051, 7), ("random", 1027, 3), ("random", 3075, 4),
                                ("tied", 8193, 4), ("ulps", 65536 + 5, 2), ("zero threshold", 20000, 2)] {
             let mut seed = 7 + nk as u64;
             let (mut q, mut w, mut k) = (rand(nt * 512, &mut seed, 1.0), rand(nt * 4, &mut seed, 1.0), rand(nk * 128, &mut seed, 1.0));
@@ -572,6 +572,19 @@ fn nemo_select_matches_reference() {
             for t in 0..nt {
                 let n = nk - nt + t + 1;
                 let u = &keys[t * nk..t * nk + n];
+                // Check the tiled CUDA scores themselves, including both
+                // partial tiles. The reduction order differs from the warp path.
+                if name == "cuda" && nt == 65 {
+                    for j in (0..n).step_by(17).chain([n - 1]) {
+                        let expected: f32 = (0..4).map(|h| {
+                            let a = (4 * t + h) * 128;
+                            let dot: f32 = q[a..a + 128].iter().zip(&k[j * 128..]).map(|(x, y)| x * y).sum();
+                            dot.max(0.0) * w[t * 4 + h] * 0.5
+                        }).sum();
+                        let score = f32::from_bits(if u[j] >> 31 == 0 { !u[j] } else { u[j] ^ 0x80000000 });
+                        assert!((score - expected).abs() < 2e-5, "query {t}, key {j}: {score} vs {expected}");
+                    }
+                }
                 let mut want: Vec<u32> = (0..n as u32).collect();
                 want.sort_by_key(|&j| (std::cmp::Reverse(u[j as usize]), j));
                 want.truncate(top);
@@ -907,6 +920,32 @@ fn nemo_down_matches_separate_activation_and_gemm() {
             g.gemm(GgmlType::Q8_0, rows, cols, tiles.addr(), 2, x2.addr(), cols, n, 0, z.addr(), rows, 0).unwrap();
             let (got, want) = (common::down::<f32>(g, &y), common::down::<f32>(g, &z));
             assert!(got == want, "activation packing changed the projection with limit {lim}");
+        }
+    }
+}
+
+/// A token batch larger than the cuBLAS pack buffer's 8192-row limit.
+/// An identity projection makes both the tail and any stride errors visible.
+#[test]
+fn nemo_long_dense_strides() {
+    use rusting_strata::{backend::GpuTensor, quant::GgmlType};
+    for (name, gpu) in common::backends() {
+        if name != "cuda" { continue; }
+        let g = &*gpu;
+        let (width, xs, ys) = (256usize, 268usize, 272usize);
+        let mut identity = vec![0u16; width * width];
+        for i in 0..width { identity[i * (width + 1)] = 0x3f80; }
+        let w = GpuTensor::new(GgmlType::BF16, width, width, common::up(g, &identity));
+        for n in [8193, 16384] {
+            let input: Vec<f32> = (0..n * xs).map(|i| (i % 251) as f32 - 125.0).collect();
+            let x = common::up(g, &input);
+            let y = g.zeros::<f32>(n * ys).unwrap();
+            g.gemm_dense(&w, n, x.addr(), xs, y.addr(), ys, 0).unwrap();
+            let out = common::down::<f32>(g, &y);
+            for (i, row) in out.chunks_exact(ys).enumerate() {
+                assert_eq!(&row[..width], &input[i * xs..i * xs + width], "row {i} of {n}");
+                assert!(row[width..].iter().all(|&x| x == 0.0));
+            }
         }
     }
 }

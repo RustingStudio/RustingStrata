@@ -1258,7 +1258,7 @@ impl Gpu {
         }
         if maj >= 8 && !llama_numerics() && std::env::var("STRATA_NEMO_WY").as_deref() == Ok("1") {
             let wy = ctx.load_module(ptx(include_str!("nemo_wy.cu"), arch, (maj, min))?)?;
-            for k in ["k_gdp_wy_prep_c16", "k_gdp_wy_scan_c16", "nemo_relu_q8"] {
+            for k in ["k_gdp_wy_prep_c16", "k_gdp_wy_scan_c16", "nemo_relu_q8", "nemo_scores_tiled"] {
                 fns.insert(k.to_string(), wy.load_function(k).with_context(|| format!("kernel {k}"))?);
             }
         }
@@ -2788,7 +2788,12 @@ impl Backend for Gpu {
     }
 
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
-        launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt.div_ceil(4) as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        // With at most 2048 keys the selection kernel never reads scores.
+        if nk > 2048 && nt >= 32 && self.fns.contains_key("nemo_scores_tiled") {
+            launch!(self, "nemo_scores_tiled", cfg((nk.div_ceil(64) as u32, nt.div_ceil(32) as u32), 128, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        } else if nk > 2048 {
+            launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt.div_ceil(4) as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        }
         launch!(self, "nemo_select", cfg((nt as u32, 1), 256, 0), scratch, ids, nt as i32, nk as i32);
         Ok(())
     }
