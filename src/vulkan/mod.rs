@@ -405,7 +405,7 @@ struct Inner {
     /// Intel XMX (8 x 8 x 16 f16 cooperative matrix, subgroup size 8): the f16 GEMM runs as `gemm_f_xmx`. Opt-in (STRATA_VK_XMX=1): its summation
     /// order differs from `gemm_f_mm`, so it is never on with --llama-numerics.
     xmx: bool,
-    /// Intel XMX int8 (8 x 8 x 32 s8 -> s32): the int8 GEMM runs as `gemmi_xmx`. Opt-in with the f16 one; the min-type results differ in the last bit.
+    /// Intel XMX int8 (8 x 8 x 32 s8 -> s32): the int8 GEMM runs as `gemmi_xmx`. Opt-in (STRATA_VK_XMX_I8=1), independent of STRATA_VK_XMX; the min-type results differ in the last bit.
     xmx_i8: bool,
     /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
     delta_nc: u32,
@@ -943,9 +943,9 @@ impl Vk {
             && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (8, 8, 16) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == vk::ComponentTypeKHR::FLOAT16 && c.b_type == vk::ComponentTypeKHR::FLOAT16 && c.c_type == vk::ComponentTypeKHR::FLOAT32
             && c.result_type == vk::ComponentTypeKHR::FLOAT32);
-        let xmx_i8 = xmx && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (8, 8, 32) && c.scope == vk::ScopeKHR::SUBGROUP
+        let xmx_i8 = !wave64 && !coop && unsafe { instance.get_physical_device_properties(pd) }.vendor_id == 0x8086 && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (8, 8, 32) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == vk::ComponentTypeKHR::SINT8 && c.b_type == vk::ComponentTypeKHR::SINT8 && c.c_type == vk::ComponentTypeKHR::SINT32
-            && c.result_type == vk::ComponentTypeKHR::SINT32) && tune_flag("STRATA_VK_XMX_I8", true);
+            && c.result_type == vk::ComponentTypeKHR::SINT32) && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_XMX_I8").as_deref() == Ok("1");
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
         // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
@@ -978,7 +978,7 @@ impl Vk {
                 .iter().any(|k| name_up.contains(k)));
         // attn_sel_cm.
         let vote = sg_ops.contains(vk::SubgroupFeatureFlags::VOTE);
-        if coop || xmx { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
+        if coop || xmx || xmx_i8 { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         if coop_f8 { exts.push(c"VK_EXT_shader_float8".as_ptr()) }
         let mut f8f = Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), shader_float8: vk::TRUE, shader_float8_cooperative_matrix: vk::TRUE, ..Default::default() };
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
@@ -1020,7 +1020,7 @@ impl Vk {
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
         f.features.shader_float64 = if fp64 { vk::TRUE } else { vk::FALSE };
-        if coop || xmx { f = f.push_next(&mut fcoop) }
+        if coop || xmx || xmx_i8 { f = f.push_next(&mut fcoop) }
         if coop_f8 { f = f.push_next(&mut f8f) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
