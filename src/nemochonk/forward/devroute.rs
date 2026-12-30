@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static ADMIT_NS: AtomicU64 = AtomicU64::new(0);
 static WORKER_NS: AtomicU64 = AtomicU64::new(0);
 /// What ran on the device route in this process, for tests: MoE layers, the picks of its tokens and those of them on the CPU, steps
-/// that went on from a combine that had given up waiting for the CPU.
+/// that went on from a combine that had given up waiting for the CPU, drafts and prompt rows of the MTP head.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct Routed { pub layers: u64, pub picks: u64, pub on_cpu: u64, pub resumed: u64 }
-static ROUTED: std::sync::Mutex<Routed> = std::sync::Mutex::new(Routed { layers: 0, picks: 0, on_cpu: 0, resumed: 0 });
+pub struct Routed { pub layers: u64, pub picks: u64, pub on_cpu: u64, pub resumed: u64, pub head_drafts: u64, pub head_rows: u64 }
+static ROUTED: std::sync::Mutex<Routed> = std::sync::Mutex::new(Routed { layers: 0, picks: 0, on_cpu: 0, resumed: 0, head_drafts: 0, head_rows: 0 });
 #[doc(hidden)]
 pub fn routed() -> Routed { *ROUTED.lock().unwrap_or_else(|e| e.into_inner()) }
 pub(in crate::nemochonk) fn count(f: impl FnOnce(&mut Routed)) { f(&mut ROUTED.lock().unwrap_or_else(|e| e.into_inner())) }
@@ -38,6 +38,9 @@ impl NemoModel<'_> {
         (!all).then_some("not all dense matrices of the model are in VRAM on the first GPU")
     }
 
+    /// Whether a token and its draft run on the card together (`route.rs`).
+    pub fn pairs_on_card(&self) -> bool { fast() && !self.route_off && !self.route_held }
+
     /// Whether the experts of the `nt` tokens to run can be chosen on the card (`route.rs`): fast mode, a
     /// normalized router with its bias there, at most 32 picks (`Backend::nemo_moe_route`), and every MoE layer's matrices but the experts in VRAM on the first GPU.
     pub(super) fn can_route(&self, nt: usize) -> bool {
@@ -53,11 +56,13 @@ impl NemoModel<'_> {
 
     /// Start a step of `nt` tokens whose experts are chosen on the card: the route is built at the first one and its tables
     /// follow the cache. Returns the step's number for the CPU worker; None: the tokens take the other way.
-    fn route_begin(&mut self, nt: usize) -> Option<u32> {
+    pub(super) fn route_begin(&mut self, nt: usize) -> Option<u32> {
         let d = dev::get()?.lock().unwrap();
         if self.route.is_none() {
-            let moe: Vec<(usize, Mat, Mat)> = self.layers.iter().enumerate()
+            // The MTP head's layer last, unless its experts are stored another way than the trunk's.
+            let mut moe: Vec<(usize, Mat, Mat)> = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).enumerate()
                 .filter_map(|(il, l)| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((il, *up_exps, *down_exps)), _ => None }).collect();
+            if self.mtp.is_some() && !DevRoute::can(&self.cfg, &moe) { moe.pop(); }
             self.route = DevRoute::new(&self.cfg, &moe, self.pin, &d);
             if self.route.is_none() {
                 self.route_off = true;
@@ -70,7 +75,7 @@ impl NemoModel<'_> {
     }
 
     /// End that step, whose work is done: the experts it missed enter the cache (`DevRoute::admit_after_token`).
-    fn route_end(&mut self) {
+    pub(super) fn route_end(&mut self) {
         let t = std::time::Instant::now();
         let mut d = dev::get().unwrap().lock().unwrap();
         let admits = self.admits();

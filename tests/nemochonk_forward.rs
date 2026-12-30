@@ -561,6 +561,8 @@ fn mtp_head_follows_the_prompt_path_on_the_card() {
     assert!(chunks >= 9 && lent > 0, "{chunks} chunks on the card, {lent} layers from the borrowed expert cache");
     let fell = [rusting_strata::nemochonk::forward::cpu_fallbacks(), rusting_strata::nemochonk::forward::dev_chunk_fallbacks()].concat();
     assert!(fell.is_empty(), "the GPU session ran {fell:?} through the host");
+    let rows = rusting_strata::nemochonk::forward::routed().head_rows;
+    assert!(rows > 2000, "{rows} prompt rows of the head on the card");
     // The host's: no recurrent layer and no stream on the card, so the pair's state is the host's too.
     unsafe {
         std::env::remove_var("STRATA_NEMO_FAST");

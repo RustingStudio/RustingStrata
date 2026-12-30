@@ -869,11 +869,7 @@ impl<'a> NemoModel<'a> {
         self.layers.iter().filter_map(|l| match &l.ffn {
             Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some(scr(Some((&up_exps.expert_host(0, ne), &down_exps.expert_host(0, ne), ne, cfg.n_used)))),
             _ => None,
-        }).max().unwrap_or_else(|| scr(None)).max(match &self.mtp {
-            // The head runs after each chunk with its queries and output on the host.
-            Some(_) => crate::deepseek::mat::dev::Dev::attn_scratch(nt.min(MIN_CHUNK), keys, cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_top_k),
-            None => 0,
-        })
+        }).max().unwrap_or_else(|| scr(None))
     }
 
     /// Before a prompt chunk (`nt` 0) or a decode step of `nt` tokens on the card changes anything, after Basalt's
@@ -1449,12 +1445,12 @@ impl<'a> NemoModel<'a> {
         if nt >= gpu_moe_min() && !dump && !self.force_host && self.gdev.is_empty()
             && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() && std::env::var_os("STRATA_NEMO_NOGDP").is_none() { cpu_fallback(REC); }
         let pair = gpu_chunk && mid.is_some();
-        // The experts of a token can be chosen on the card (`forward_route`).
-        let route = gpu_gdp && self.can_route(nt);
-        // Past the indexer's `top_k` keys a single token's attention reads the caches the prompt path keeps on the card;
-        // rows they lack (a prompt of the host path, tokens on the device caches or in a pair) come up from `kv`
-        // (`Dev::idx_attn_card`).
-        let card = gpu_gdp && p0 >= self.cfg.idx_top_k.max(super::dev::CTX) && self.card_decode();
+        // The experts of a token, or of a token and its draft, can be chosen on the card (`forward_route`).
+        let route = (gpu_gdp || pair) && self.can_route(nt);
+        // Past the indexer's `top_k` keys the attention of one token, and of a pair on that route, reads the caches the prompt
+        // path keeps on the card; rows they lack (a prompt of the host path, tokens on the device caches or in another pair)
+        // come up from `kv` (`Dev::idx_attn_card`).
+        let card = (gpu_gdp || route) && p0 + nt > self.cfg.idx_top_k.max(super::dev::CTX) && self.card_decode();
         if (gpu_gdp || pair) && self.ndev.is_some() && (p0 + nt <= super::dev::CTX || card || std::env::var_os("STRATA_NEMO_NODEVLONG").is_none()) {
             self.lend_end();
             // Past `CTX` keys the attention layers run over the card's caches (`card`), or from the host's between two
@@ -1595,7 +1591,8 @@ impl<'a> NemoModel<'a> {
             let cfg = &self.cfg;
             self.cdev = Some(ChunkDev::new(&lock(), cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
             self.kvh = None;
-            let na = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
+            // One more for an MTP head (`head_rows_chunk`).
+            let na = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count() + self.mtp.is_some() as usize;
             self.kvh = lock().parts[0].be.alloc_host_mapped(4 * na * nt * (2 * cfg.head_dim + cfg.idx_dim)).ok().flatten().map(|(b, p)| (b, p as usize, nt));
         }
         Some(())
@@ -1701,8 +1698,8 @@ impl<'a> NemoModel<'a> {
             t_ffn += t1.elapsed().as_secs_f64();
         }
         self.on_device = true;
-        // An MTP head reads the normed trunk row of every token.
-        self.rows = if self.mtp.is_some() { nd.chunk_rows(&lock(), &c, nt, cfg.eps).expect("nemochonk: chunk rows readback") } else { vec![] };
+        // An MTP head reads the normed trunk row of every token: on the card, or read back for `head_catch_up`.
+        self.rows = if self.mtp.is_some() && self.head_rows_chunk(&nd, &c, p0, nt).is_none() { nd.chunk_rows(&lock(), &c, nt, cfg.eps).expect("nemochonk: chunk rows readback") } else { vec![] };
         let logits = if want { nd.head_at(&lock(), &self.out_w, c.row(n, nt - 1), cfg.eps).expect("nemochonk: head") } else {
             // The chunk's work must finish before the next one reuses the rows: a wait without a readback is a 1-float read.
             let d = lock();
@@ -2954,9 +2951,7 @@ impl<'a> NemoModel<'a> {
         };
         let scr = self.chunk_scratch(&d, nt, self.prompt_end);
         let kv = d.rows_growth(&self.trunk_rows(self.prompt_end));
-        // The MTP head's experts off the card stream through the three slots (`relu2_stream`), beside the loan.
-        let head = if self.mtp.is_some() { 3 * dev::SLOT } else { 0 };
-        let need = rows + gdp + scr + kv + head + MARGIN;
+        let need = rows + gdp + scr + kv + MARGIN;
         let maxr = res.iter().map(|v| v.len()).max().unwrap_or(0);
         let mut nearest = (usize::MAX, 0usize);  // the smallest shortfall, at which number of kept experts
         let plan = (0..=maxr).rev().find_map(|keep| {
