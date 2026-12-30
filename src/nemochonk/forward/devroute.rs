@@ -252,6 +252,8 @@ impl NemoModel<'_> {
             let il = rt.layer_at(m);
             // The answer was there the last time.
             assert!(!resumed || il != from, "nemochonk: the card does not see what the CPU computed for the experts of layer {il}");
+            // The layers after it were skipped, and with them what they made of the states.
+            for g in self.gdev[il + 1..].iter().flatten() { d.nemo_gdp_skipped(g); }
             (from, resumed) = (il, true);
         };
         self.ndev.as_ref().unwrap().joins.store(false, Relaxed);

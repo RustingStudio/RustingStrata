@@ -17,8 +17,8 @@ use crate::quant::GgmlType;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::mpsc;
 
-/// The missed experts a token from which a layer admits: fewer are done on the CPU before the card needs their sum.
-const ADMIT_FROM: u64 = 4;
+/// The missed experts a step from which a layer admits: fewer are done on the CPU before the card needs their sum.
+const ADMIT_FROM: usize = 4;
 /// Mailbox word offsets (shared with `nemo_moe_route.comp`, `nemo_moe_combine.comp` and the worker), as in the
 /// Qwen4 worker's `Mailbox`: flags on separate cache lines, then k ids, k weight bits, k slots, then the latent and
 /// the CPU sum (each `nl` words).
@@ -192,9 +192,10 @@ pub(super) struct DevRoute {
     seq: u32,
     /// The rows of the running step.
     rows: usize,
-    /// The route layer of the MTP head, the last one, when it has one: its drafts are steps of their own without an
-    /// admission, so the trunk's experts keep the slots.
+    /// The route layer of the MTP head, the last one, when it has one: its drafts are steps of their own, admitted with the trunk's step after them.
     head: Option<usize>,
+    /// The experts of its drafts since the last admission, and whether each ran on the CPU.
+    head_picks: Vec<(usize, bool)>,
     synced_gen: u64,
     pending: std::sync::Mutex<Option<PendingAdmit>>,
     busy_ns: std::sync::Arc<AtomicU64>,
@@ -294,7 +295,7 @@ impl DevRoute {
         })).ok()?;
         let mut r = DevRoute { moe, k, ne, nl, ur, tabs, tab_layer, tab_res, mbox, mbox_host: host_ptr, layout,
             logits, ids, wts, slots, wh, lat, qx, qxs, up, upq, upqs, ye, by_col: layers.iter().map(|x| x.2.ty == GgmlType::MXFP4Cols).collect(), xrow, sink, miss, miss_host, miss_host_ptr,
-            exps, up_groups, down_groups, expert_of, tx: Some(tx), stop, thread: Some(thread), seq: 0, rows: 0, head: layers.iter().position(|x| x.0 == cfg.n_layer), synced_gen: u64::MAX, pending: std::sync::Mutex::new(None), busy_ns, half: 0, token, waits: 0, victims: TierVictims::default() };
+            exps, up_groups, down_groups, expert_of, tx: Some(tx), stop, thread: Some(thread), seq: 0, rows: 0, head: layers.iter().position(|x| x.0 == cfg.n_layer), head_picks: vec![], synced_gen: u64::MAX, pending: std::sync::Mutex::new(None), busy_ns, half: 0, token, waits: 0, victims: TierVictims::default() };
         // The first tables: every resident expert of every MoE layer at the model's current state.
         for m in 0..r.moe.len() {
             let bytes = r.build_layer_table(d, m);
@@ -545,6 +546,26 @@ impl DevRoute {
         p.issued[m] = true;
     }
 
+    /// The MTP head's step is done: its experts count at the next admission, as the trunk's.
+    pub(super) fn note_head(&mut self) {
+        let Some(m) = self.head else { return };
+        // Nothing takes them where no step admits (`--fixed-experts`).
+        if self.head_picks.len() > 64 * self.k { self.head_picks.clear(); }
+        // SAFETY: the layer's block of the mailbox, written before the step's end that the caller saw.
+        let w = unsafe { rd_words(self.mbox_host + 4 * (m * self.layout.stride + IDS), 3 * self.k) };
+        self.head_picks.extend((0..self.k).filter(|&j| (w[j] as usize) < self.ne).map(|j| (w[j] as usize, (w[2 * self.k + j] as i32) < 0)));
+    }
+    /// The head's drafts for this step are done, and it reads its slots only after the next admission: the copies that wait for them start.
+    pub(super) fn copies_behind_head(&self, d: &Dev) {
+        let Some(m) = self.head else { return };
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = guard.as_mut().filter(|p| !p.copies[m].is_empty() && !p.issued[m]) else { return };
+        let list: Vec<(&[u8], u64)> = p.copies[m].iter().map(|c| c.bytes()).collect();
+        let be = &*d.parts[0].be;
+        be.stage_many(&list, be.main_mark().expect("nemochonk: expert copy mark")).expect("nemochonk: expert copies on the transfer queue");
+        p.issued[m] = true;
+    }
+
     /// Whether copies were queued for slots of layer `m`'s experts whose table entries still stand: the layer cannot run
     /// again before they are settled.
     pub(super) fn overwritten(&self, m: usize) -> bool { self.pending.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.issued[m]) }
@@ -614,7 +635,14 @@ impl DevRoute {
             }
         }
         // SAFETY: the mirror of the counters, which the card has written.
-        let counts = if beside { &counted[..] } else { unsafe { std::slice::from_raw_parts(self.miss_host_ptr as *const u32, l * ne) } };
+        if !beside { counted = unsafe { std::slice::from_raw_parts(self.miss_host_ptr as *const u32, l * ne) }.to_vec(); }
+        let head_picks = std::mem::take(&mut self.head_picks);
+        let head_runs = head_picks.len().div_ceil(self.k);
+        if let Some(h) = self.head {
+            counted[h * ne..(h + 1) * ne].fill(0);
+            for &(e, cpu) in &head_picks { counted[h * ne + e] += cpu as u32; }
+        }
+        let counts = &counted[..];
         // Basalt's Mistral5 tier policy: every pick of the token (hits too) counts as a lookup for the victim choice
         // and the admission margin.
         {
@@ -627,7 +655,8 @@ impl DevRoute {
                     if id < self.exps[m].len() { let (up, dn) = self.exps[m][id]; ptrs.push(up.ptr); ptrs.push(dn.ptr); }
                 }
             }
-            d.note_device_picks(&ptrs, 1);
+            if let Some(h) = self.head { for &(e, _) in &head_picks { let (up, dn) = self.exps[h][e]; ptrs.push(up.ptr); ptrs.push(dn.ptr); } }
+            d.note_device_picks(&ptrs, self.rows as u64);
         }
         let (mut misses, mut picks, mut admits) = (0u64, 0u64, 0usize);
         // Basalt's tier claims at most `claims_per_row` (128) copies a window; slots are shared across the layers, so
@@ -639,15 +668,16 @@ impl DevRoute {
         // Free room under the budget is what `expert_grouped` fills; with the budget full it cannot take a matrix and
         // every miss would only pay for the failed attempt.
         let free_room = d.budget_left() > 0;
-        for m in (0..l).filter(|&m| Some(m) != self.head) {
-            picks += (self.k * self.rows) as u64;
+        for m in 0..l {
+            let trunk = Some(m) != self.head;
+            if trunk { picks += (self.k * self.rows) as u64; }
             let base = m * ne;
             let miss_list: Vec<usize> = (0..ne).filter(|&e| counts[base + e] > 0).collect();
             if miss_list.is_empty() { continue; }
-            let missed: u64 = miss_list.iter().map(|&e| counts[base + e] as u64).sum();
-            misses += missed;
-            // The CPU is through with a few experts before the card needs them: only a layer that misses more waits, so only its experts move.
-            let many = missed >= ADMIT_FROM * self.rows as u64;
+            if trunk { misses += miss_list.iter().map(|&e| counts[base + e] as u64).sum::<u64>(); }
+            // The CPU is through with a few experts before the card needs them: only a layer that misses more waits, so only its experts move. It
+            // reads an expert once for all rows of the step, and more rows leave it hardly more time; the head's picks are those of several runs.
+            let many = miss_list.len() >= ADMIT_FROM * if trunk { 1 } else { head_runs };
             let mut cands: Vec<[(&[u8], GgmlType, usize, usize, f32); 2]> = vec![];
             let mut earn: Vec<bool> = vec![];
             let mut cand_e: Vec<usize> = vec![];

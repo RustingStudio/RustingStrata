@@ -35,6 +35,10 @@ pub(super) struct Head<'a> {
     min_ctx: usize,
     /// The least probability of a draft worth checking (`STRATA_NEMO_MTP_MIN_P`; `NemoModel::min_p`).
     min_p: Option<f32>,
+    /// How many drafts to check (`drafting.rs`), at most `most` a step, and the chances of those being checked.
+    pub policy: super::super::drafting::Drafting,
+    pub most: usize,
+    pub chances: std::collections::VecDeque<f32>,
     /// Its buffers for a draft on the card (`head_run_card`).
     dev: Option<super::super::dev::HeadDev>,
     /// Heap bytes of MXFP8 repacks the head's `Mat`s point into.
@@ -114,7 +118,7 @@ impl<'a> NemoModel<'a> {
             hnorm: v("nextn.hnorm.weight")?,
             shared_norm: v("nextn.shared_head_norm.weight")?,
             kv: Kv::default(), done: 0, hs: vec![], snap: None, undo: None, drafts: (0, 0),
-            min_ctx, min_p, dev: None,
+            min_ctx, min_p, policy: Default::default(), most: super::super::MTP.load(std::sync::atomic::Ordering::Relaxed).clamp(1, ROWS - 1), chances: Default::default(), dev: None,
             _repacked: packs.boxes,
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
@@ -258,8 +262,7 @@ impl<'a> NemoModel<'a> {
             for step in 0..4 {
                 together(&d, || { nd.moe_shared(&d, None, up_sh, down_sh, 1, step, RELU_CLAMP, cfg.eps)?; rt.experts(&d, m, step, RELU_CLAMP) }).expect("nemochonk: MTP head experts");
             }
-            rt.issue_pending(&d, m);
-            loop {
+            let guess = loop {
                 rt.combine(&d, nd.sums.addr(), m, seq, h.routed_norm.addr(), cfg.eps).expect("nemochonk: MTP head combine");
                 nd.head_out(&d, h, lat_up, &self.out_w, rows, cfg.eps).expect("nemochonk: MTP head output");
                 // Where the card can tell the host, nothing waits for the submission to end.
@@ -275,7 +278,9 @@ impl<'a> NemoModel<'a> {
                     break (best as u32, 1.0 / logits.iter().filter(|&&x| x > logits[best] - 30.0).map(|&x| (x - logits[best]).exp()).sum::<f32>());
                 }
                 rt.resume(&mut d);
-            }
+            };
+            if want { rt.note_head(); }
+            guess
         } else {
             d.kv_rows_card(keys.0, keys.1, done, rows, &src, hd, id).expect("nemochonk: MTP head rows on the card");
             // The host's copy is read below.
@@ -432,36 +437,73 @@ impl<'a> NemoModel<'a> {
 
     /// The head's greedy guess at the token after `next`, which the trunk has not been fed. None without a head, or
     /// when the head gives its guess less than `min_p`: checking a draft that fails costs most of a step.
-    pub fn draft(&mut self, next: u32) -> Option<u32> { self.draft_chain(next, 1).first().copied() }
+    pub fn draft(&mut self, next: u32) -> Option<u32> {
+        let min_p = self.min_p();
+        self.draft_chain(next, |_| false).first().filter(|g| g.1 >= min_p).map(|g| g.0)
+    }
 
     /// The most drafts `verify_all` takes.
     pub fn most_drafts(&self) -> usize {
-        if self.mtp.is_none() { return 0; }
-        (1..ROWS).rev().find(|k| self.can_route(1 + k)).unwrap_or(1)
+        let Some(mt) = &self.mtp else { return 0 };
+        (1..ROWS).rev().find(|k| self.can_route(1 + k)).unwrap_or(1).min(mt.most)
     }
 
-    /// Up to `k` greedy guesses of the head at the tokens after `next`, each on top of the ones before, until one has less than `min_p`.
-    pub fn draft_chain(&mut self, next: u32, k: usize) -> Vec<u32> {
+    /// A reply begins; `by_clock`: the drafts checked may depend on measured times (`drafting.rs`).
+    pub fn begin_drafts(&mut self, by_clock: bool) { if let Some(mt) = &mut self.mtp { mt.policy.begin(by_clock); } }
+
+    /// Feed the trunk `next` with as many drafts behind it as pay, at most `left - 1`, and return the logits after `next` and each draft, with the
+    /// draft. An error when the card has no room for `next`; without room for the drafts beside it, `next` goes in alone. Without a head this is `step_best_while`.
+    pub fn step_drafts(&mut self, next: u32, left: usize, range: Option<f32>, work: &mut dyn FnMut()) -> Result<(Logits, Vec<(u32, Logits)>)> {
+        let most = if left > 1 && self.mtp_ready() { self.most_drafts().min(left - 1) } else { 0 };
+        // A fixed bound (`STRATA_NEMO_MTP_MIN_P`), or a pair the host runs layer by layer, where one that fails costs most of a step.
+        let min_p = self.mtp.as_ref().and_then(|h| h.min_p).or_else(|| (!self.pairs_on_card()).then(|| self.min_p()));
+        let t0 = std::time::Instant::now();
+        let guesses = if most > 0 && (min_p.is_some() || self.mtp.as_mut().unwrap().policy.ask()) {
+            // The card's rows and the head do not both fit in one borrow: the policy steps aside for the chain.
+            let policy = std::mem::take(&mut self.mtp.as_mut().unwrap().policy);
+            let g = self.draft_chain(next, |ps| ps.len() < most && min_p.map_or_else(|| policy.go_on(ps), |p| ps[ps.len() - 1] >= p));
+            self.mtp.as_mut().unwrap().policy = policy;
+            g
+        } else { vec![] };
+        let ps: Vec<f32> = guesses.iter().map(|g| g.1).collect();
+        let m = match min_p { Some(p) => ps.iter().take_while(|&&x| x >= p).count(), None => self.mtp.as_ref().map_or(0, |h| h.policy.check(&ps)) };
+        let t1 = std::time::Instant::now();
+        let ds: Vec<u32> = guesses[..m].iter().map(|g| g.0).collect();
+        let rows = if m > 0 { self.verify_all(next, &ds, range).ok() } else { None };
+        let m = if rows.is_some() { m } else { 0 };
+        let out = match rows {
+            Some(rows) => { let mut rows = rows.into_iter(); (rows.next().unwrap(), ds.into_iter().zip(rows).collect()) }
+            None => (self.step_best_while(next, range, left > 1, work)?, vec![]),
+        };
+        if let Some(h) = &mut self.mtp {
+            h.policy.stepped(&ps, m, (t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
+            h.chances = ps[..m].iter().copied().collect();
+        }
+        Ok(out)
+    }
+
+    /// Greedy guesses of the head at the tokens after `next` with their probabilities, each on top of the ones before, as long as `more` says so of
+    /// the probabilities so far.
+    pub fn draft_chain(&mut self, next: u32, more: impl Fn(&[f32]) -> bool) -> Vec<(u32, f32)> {
         let mut out = vec![];
         // One run takes the last rows; those of steps without a draft go before.
         self.head_run_but(ROWS);
         let Some(at) = self.head_state() else { return out };
         self.mtp.as_mut().unwrap().undo = Some(at);
-        let (min_p, mut t) = (self.min_p(), next);
-        while out.len() < k {
+        let (mut t, mut ps) = (next, vec![]);
+        loop {
             let from = self.mtp.as_ref().unwrap().done;
             let (best, p) = self.head_run(t, true);
             // Only `next` is known to follow the trunk's rows: a draft's own row goes again when the trunk has run it.
             if !out.is_empty() { self.head_cut(from); }
-            if !(p >= min_p) { break; }
-            out.push(best);
+            out.push((best, p));
+            ps.push(p);
             t = best;
-            if out.len() < k {
-                // The chain goes on from the head's own row, which only the card keeps.
-                if !self.can_route(1) || !self.card_decode() || self.mtp.as_ref().unwrap().dev.is_none() { break; }
-                self.mtp.as_mut().unwrap().hs = vec![Row::Own];
-            }
+            // The chain goes on from the head's own row, which only the card keeps.
+            if !more(&ps) || !self.can_route(1) || !self.card_decode() || self.mtp.as_ref().unwrap().dev.is_none() { break; }
+            self.mtp.as_mut().unwrap().hs = vec![Row::Own];
         }
+        if let (Some(rt), Some(d)) = (&self.route, crate::deepseek::mat::dev::get()) { rt.copies_behind_head(&d.lock().unwrap()); }
         out
     }
 
@@ -552,6 +594,7 @@ impl<'a> NemoModel<'a> {
     /// The next draft was the token taken.
     pub fn accept(&mut self) {
         let Some(mt) = &mut self.mtp else { return };
+        if let Some(p) = mt.chances.pop_front() { mt.policy.outcome(p, true); }
         mt.drafts.1 += 1;
         self.at_row += 1;
         let Some(s) = &mut mt.snap else { return };
@@ -559,11 +602,15 @@ impl<'a> NemoModel<'a> {
         if s.kept == s.nt { mt.snap = None; }
     }
 
+    /// The next draft is not the token taken: what `rollback` need not mean, which also ends a reply.
+    pub fn draft_failed(&mut self) { if let Some(mt) = &mut self.mtp && let Some(p) = mt.chances.pop_front() { mt.policy.outcome(p, false); } }
+
     /// The next draft was wrong, or the reply ends: the trunk goes back to after the last token of the `verify` that holds and is fed `then`
     /// instead of the draft. Returns the logits after `then` (none without it). An error when the card has no room for `then`: the
     /// model holds what came before it.
     pub fn rollback(&mut self, then: Option<u32>) -> Result<Vec<f32>> {
         let mt = self.mtp.as_mut().unwrap();
+        mt.chances.clear();
         let snap = mt.snap.take().expect("nemochonk: rollback without verify");
         // The head has run nothing since: its last pending rows are the drafts'.
         mt.hs.truncate(mt.hs.len() + snap.kept - snap.nt);

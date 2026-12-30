@@ -903,9 +903,9 @@ pub trait Backend: Send {
     }
     /// `nemo_conv_chunk`, `nemo_conv_state` and `nemo_gdp_ring` for `nt` tokens (1 to 4) in one launch (their bits: `nemo_gdp_token_exact`): projections `qkv`, conv state
     /// `conv` and weights `w`, the rest as there. No scratch. The conv state and the state after each token but the last go to `snaps`, one
-    /// after another.
+    /// after another; `from` are the states before the first token, `conv` and `s` or among `snaps`.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_gdp_token(&self, _qkv: u64, _conv: u64, _w: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _snaps: (u64, u64),
+    fn nemo_gdp_token(&self, _qkv: u64, _conv: u64, _w: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _snaps: (u64, u64), _from: (u64, u64),
                       _h: usize, _nt: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_token not implemented", self.name())
     }

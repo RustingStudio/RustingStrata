@@ -3481,11 +3481,11 @@ impl Backend for Vk {
     // compiler adds a few sums in another order.
     fn nemo_gdp_token_ok(&self, dk: usize, dv: usize, r: usize) -> bool { (dk, dv, r) == (128, 64, 3) && (self.0.radv || self.0.nvidia) && self.0.wg_max >= 512 && self.lanes32_fit("nemo_gdp_token", &[]) }
     fn nemo_gdp_token_exact(&self) -> bool { self.0.radv }
-    fn nemo_gdp_token(&self, qkv: u64, conv: u64, w: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, snaps: (u64, u64),
+    fn nemo_gdp_token(&self, qkv: u64, conv: u64, w: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, snaps: (u64, u64), from: (u64, u64),
                       h: usize, nt: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         ensure!((1..=4).contains(&nt) && (nt == 1 || snaps.0 != 0 && snaps.1 != 0), "nemo_gdp_token: {nt} tokens");
-        self.run("nemo_gdp_token", &[0, nt as u32], [h, 1, 1], &[&qkv, &conv, &w, &al, &be, &gt, &dtb, &a, &norm, &s, &o, &snaps.0, &snaps.1,
-                 &(h as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
+        self.run("nemo_gdp_token", &[0, nt as u32, scale.to_bits(), dmin.is_some() as u32], [h, 1, 1], &[&qkv, &conv, &w, &al, &be, &gt, &dtb, &a, &norm, &s, &o, &snaps.0, &snaps.1, &from.0, &from.1,
+                 &eps, &dmin.unwrap_or(0.0)])
     }
     fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {
         self.run("hy4_attn", &[], [nh, nt, 1], &[&qn, &q, &kv, &sink, &idx, &out])

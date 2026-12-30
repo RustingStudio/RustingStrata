@@ -8,23 +8,26 @@ layout(local_size_x = 512) in;
 // behind a barrier of the whole card, stays in shared memory here.
 // 128 floats a key (dk), 64 rows a head (dv), 3 updates. Invocation t: row t / 8 of the state, 16 floats of it (element t % 8 + 8 m);
 // channel t of the 512 of q and the 3 keys, and for t < 192 of the 3 x 64 of the values.
-// Token after token in the same registers; the states after each but the last go to `snapc` and `snaps`, one after another.
+// Token after token in the same registers, from the states at `conv0` and `state0`; those after each token but the last go to `snapc` and `snaps`, one after
+// another, and the last ones to `conv` and `state`. Where the first are among the ones written, each invocation has read its part before it writes.
 layout(constant_id = 1) const uint NT = 1;
-layout(push_constant) uniform P { F32 qkv; F32 conv; F32 w; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 norm; F32 state; F32 o; F32 snapc; F32 snaps; uint h; float scale; float eps; float dmin; uint has_min; } p;
+layout(constant_id = 2) const uint SCALE = 0;    // float bits
+layout(constant_id = 3) const uint HAS_MIN = 0;
+layout(push_constant) uniform P { F32 qkv; F32 conv; F32 w; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 norm; F32 state; F32 o; F32 snapc; F32 snaps; F32 conv0; F32 state0; float eps; float dmin; } p;
 const uint DK = 128, DV = 64, EPL = 16, CH = 704;
 shared float ks[4 * DK], vs[3 * DV], part[16], gram[6], rec[4], res[DV];
 float lsum(float v) { v += subgroupShuffleXor(v, 1); v += subgroupShuffleXor(v, 2); v += subgroupShuffleXor(v, 4); return v; }
 float wsum(float v) { [[unroll]] for (uint o = 1u; o < 32u; o <<= 1u) v += subgroupShuffleXor(v, o); return v; }
 float taps(float i[4], float w[4]) { float acc = 0.0; [[unroll]] for (uint k = 0; k < 4; k++) acc += w[k] * i[k]; return acc; }
 void main() {
-    uint t = gl_LocalInvocationID.x, lane = t & 31u, w = t >> 5, hd = gl_WorkGroupID.x, h = p.h, ch = h * CH;
+    uint t = gl_LocalInvocationID.x, lane = t & 31u, w = t >> 5, hd = gl_WorkGroupID.x, h = gl_NumWorkGroups.x, ch = h * CH;
     uint sub = t & 7u, j = t >> 3, t2 = t % (3u * DV);
     uint c = (t / DK) * h * DK + hd * DK + t % DK, c2 = 4u * h * DK + (t2 / DV) * h * DV + hd * DV + t2 % DV, row = hd * DV + j;
     float i1[3 + NT], i2[3 + NT], w1[4], w2[4], st[EPL], bes[3 * NT], gts[NT], als[NT];
-    [[unroll]] for (uint k = 0; k < 3; k++) { i1[k] = p.conv.v[k * ch + c]; i2[k] = p.conv.v[k * ch + c2]; }
+    [[unroll]] for (uint k = 0; k < 3; k++) { i1[k] = p.conv0.v[k * ch + c]; i2[k] = p.conv0.v[k * ch + c2]; }
     [[unroll]] for (uint n = 0; n < NT; n++) { i1[3 + n] = p.qkv.v[n * ch + c]; i2[3 + n] = p.qkv.v[n * ch + c2]; }
     [[unroll]] for (uint k = 0; k < 4; k++) { w1[k] = p.w.v[c * 4 + k]; w2[k] = p.w.v[c2 * 4 + k]; }
-    [[unroll]] for (uint m = 0; m < EPL; m++) st[m] = p.state.v[row * DK + sub + 8u * m];
+    [[unroll]] for (uint m = 0; m < EPL; m++) st[m] = p.state0.v[row * DK + sub + 8u * m];
     float nrm = p.norm.v[hd * DV + (t & 63u)], dtb = p.dtb.v[hd], a = p.a.v[hd];
     [[unroll]] for (uint n = 0; n < NT; n++) {
         gts[n] = p.gt.v[n * h * DV + row]; als[n] = p.al.v[n * h + hd];
@@ -69,7 +72,7 @@ void main() {
         if (lane == 0u) gram[w] = y;
     } else if (w == 6u) {
         float y = softplus(al + dtb) * a;
-        if (p.has_min != 0) y = clamp(y, p.dmin, 0.0);
+        if (HAS_MIN != 0) y = clamp(y, p.dmin, 0.0);
         if (lane == 0u) { rec[0] = expf_(y); [[unroll]] for (uint k = 0; k < 3; k++) rec[1u + k] = sigmoid(be[k]); }
     }
     barrier();
@@ -79,7 +82,7 @@ void main() {
     float d0 = rec[1] * (vs[j] - e * x0);
     float d1 = rec[2] * (vs[DV + j] - (e * x1 + d0 * gram[0]));
     float d2 = rec[3] * (vs[2u * DV + j] - (e * x2 + d0 * gram[1] + d1 * gram[2]));
-    float r = (e * xq + d0 * gram[3] + d1 * gram[4] + d2 * gram[5]) * p.scale;
+    float r = (e * xq + d0 * gram[3] + d1 * gram[4] + d2 * gram[5]) * uintBitsToFloat(SCALE);
     [[unroll]] for (uint m = 0; m < EPL; m++) {
         uint i = sub + 8u * m;
         st[m] = e * st[m] + d0 * ks[i + DK] + d1 * ks[i + 2u * DK] + d2 * ks[i + 3u * DK];

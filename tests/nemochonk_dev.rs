@@ -668,7 +668,8 @@ fn gdp_token_matches_its_steps() {
             let l = Gdp::new(g, h, &mut s);
             let (ch, down) = (h * Gdp::CH, |b: &rusting_strata::backend::Buf| common::down::<f32>(g, b));
             let (rd, sc, ss) = (g.zeros::<f32>(4 * h * 64).unwrap(), g.zeros::<f32>(3 * 3 * ch).unwrap(), g.zeros::<f32>(3 * h * 64 * 128).unwrap());
-            let run = |x: [u64; 4], i: usize, nt: usize| g.nemo_gdp_token(x[0], l.conv[i].addr(), l.w.addr(), x[1], x[2], x[3], l.dtb.addr(), l.a.addr(), l.norm.addr(), l.state[i].addr(), rd.addr(), (sc.addr(), ss.addr()), h, nt, 1.0 / 128f32.sqrt(), 1e-5, dmin).unwrap();
+            let run = |x: [u64; 4], i: usize, nt: usize, from: (u64, u64)| g.nemo_gdp_token(x[0], l.conv[i].addr(), l.w.addr(), x[1], x[2], x[3], l.dtb.addr(), l.a.addr(), l.norm.addr(), l.state[i].addr(), rd.addr(), (sc.addr(), ss.addr()), from, h, nt, 1.0 / 128f32.sqrt(), 1e-5, dmin).unwrap();
+            let own = |i: usize| (l.conv[i].addr(), l.state[i].addr());
             let mut tok = 0;
             for step in 0..32 {
                 let nt = 1 + step % 4;
@@ -679,7 +680,7 @@ fn gdp_token_matches_its_steps() {
                     let x = inputs(g, h, &mut s, m);
                     for (r, x) in rows.iter_mut().zip(&x) { r.extend(down(x)); }
                     l.run(g, &x, dmin);
-                    run(x.each_ref().map(|b| b.addr()), 1, 1);
+                    run(x.each_ref().map(|b| b.addr()), 1, 1, own(1));
                     let (one, old) = (down(&rd)[..h * 64].to_vec(), down(&l.out));
                     assert!(old.iter().all(|v| v.is_finite()));
                     let n = differ(&one, &old) + differ(&down(&l.state[0]), &down(&l.state[1])) + differ(&down(&l.conv[0]), &down(&l.conv[1]));
@@ -692,7 +693,15 @@ fn gdp_token_matches_its_steps() {
                     tok += 1;
                 }
                 let x = rows.each_ref().map(|r| common::up(g, r));
-                run(x.each_ref().map(|b| b.addr()), 2, nt);
+                // Every other time from a copy of the states among those it writes, as after a draft that failed.
+                let at = step / 4 % 3;
+                let from = if step / 2 % 2 == 0 { own(2) } else {
+                    g.dtod(&l.conv[2], 0, &sc, 4 * at * 3 * ch, 4 * 3 * ch).unwrap();
+                    g.dtod(&l.state[2], 0, &ss, 4 * at * h * 64 * 128, 4 * h * 64 * 128).unwrap();
+                    for (b, n) in [(&l.conv[2], 3 * ch), (&l.state[2], h * 64 * 128)] { g.put(&vec![f32::NAN; n], b, 0).unwrap(); }
+                    (sc.addr() + 4 * (at * 3 * ch) as u64, ss.addr() + 4 * (at * h * 64 * 128) as u64)
+                };
+                run(x.each_ref().map(|b| b.addr()), 2, nt, from);
                 let mut n: Vec<(&str, usize)> = [("reads", &rd), ("conv states between", &sc), ("states between", &ss)].iter().zip(&want).map(|((what, b), w)| (*what, differ(&down(b)[..w.len()], w))).collect();
                 n.extend([("state", &l.state), ("conv state", &l.conv)].map(|(what, b)| { let a = down(&b[1]); assert!(a.iter().any(|v| *v != 0.0)); (what, differ(&a, &down(&b[2]))) }));
                 assert!(n.iter().all(|n| n.1 == 0), "{name}: {h} heads, step {step}: values of {nt} tokens at once that differ from one after another: {n:?}");

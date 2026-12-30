@@ -1395,15 +1395,20 @@ fn a_prompts_picks_count_like_the_tokens_of_an_answer() {
     for d in [&mut one, &mut all] { for _ in 0..24 { d.note_device_picks(&[7], 1); } }
     // 40 tokens, all of which chose matrix 1 and every fourth matrix 2.
     for t in 0..40 { one.note_device_picks(&[1, if t % 4 == 0 { 2 } else { 0 }], 1); }
-    all.note_prompt_picks(&[(1, 40.0), (2, 10.0)], 40.0);
+    all.note_prompt_picks(&[(1, 40.0), (2, 10.0)], 40.0, &[]);
     for m in [1, 2, 7] { let (a, b) = (of(&one, m), of(&all, m)); assert!((a / b - 1.0).abs() < 0.15, "matrix {m}: {a} and {b}"); }
     // Its picks are looked up before the answer's first token, so they can leave for it.
     all.note_device_picks(&[3], 1);
     assert!(all.looks_of(1).1 <= all.dev_tok0 && all.looks_of(3).1 > all.dev_tok0);
     // After a long one only its own count, and no sum runs over.
-    for _ in 0..3 { all.note_prompt_picks(&[(4, 5e5), (5, 1.0)], 5e5); }
+    for _ in 0..3 { all.note_prompt_picks(&[(4, 5e5), (5, 1.0)], 5e5, &[]); }
     assert!((of(&all, 4) - 80.0).abs() < 1e-6 && of(&all, 5) > 0.0 && of(&all, 5) < 1e-3, "{} {}", of(&all, 4), of(&all, 5));
     assert_eq!(of(&all, 1), 0.0);
+    // The counts it says nothing about stay, after a short one and a long one.
+    all.note_device_picks(&[8, 9, 8], 1);
+    let was = [8, 9].map(|m| of(&all, m));
+    for n in [30.0, 5e5, 700.0] { all.note_prompt_picks(&[(4, n)], n, &[8, 9, 10]); }
+    for (m, w) in [8, 9].into_iter().zip(was) { assert!((of(&all, m) / w - 1.0).abs() < 1e-9, "matrix {m}: {} of {w}", of(&all, m)); }
 }
 #[test]
 fn rows_grow_in_place_into_portions_the_least_used_experts_left() {

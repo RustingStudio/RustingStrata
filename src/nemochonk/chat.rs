@@ -424,29 +424,26 @@ fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &m
 /// The drafts still being checked, each with the logits after it.
 type Carry = std::collections::VecDeque<(u32, Logits)>;
 
-/// Feeds the model `next` and returns the logits after it, of which `left` tokens are still to be taken. With more than one and an MTP head it also
-/// drafts the token after `next` and feeds the model both; `carry` is that draft and the logits after it. The next token fed either is the draft,
-/// which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
-/// no room for `next`; without room for the draft beside it, `next` goes in alone. The best logits within `range` do
-/// (`NemoModel::step_best_while`, which without a draft does `work` beside the step).
+/// Feeds the model `next` and returns the logits after it, of which `left` tokens are still to be taken. With an MTP head drafts of the tokens after
+/// `next` go in beside it (`NemoModel::step_drafts`); `carry` has those and the logits after each. The next token fed either is the first of
+/// them, which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
+/// no room for `next`. The best logits within `range` do (`NemoModel::step_best`), and `work` is
+/// done beside a step without a head (`NemoModel::step_best_while`).
 fn feed(m: &mut NemoModel, next: u32, left: usize, carry: &mut Carry, range: Option<f32>, work: &mut dyn FnMut()) -> Result<Logits> {
     match carry.pop_front() {
         Some((d, after)) if d == next => { m.accept(); return Ok(after); }
-        // Where a pair is one submission, `next` goes in with a draft of its own like any other token.
-        Some(_) if m.pairs_on_card() => { carry.clear(); m.rollback(None)?; }
-        Some(_) => { carry.clear(); return m.rollback(Some(next)).map(Logits::Row); }
+        Some(_) => {
+            carry.clear();
+            m.draft_failed();
+            // Where a step with drafts is one submission, `next` goes in with drafts of its own like any other token.
+            if !m.pairs_on_card() { return m.rollback(Some(next)).map(Logits::Row); }
+            m.rollback(None)?;
+        }
         None => {}
     }
-    if left > 1 && m.mtp_ready() {
-        let ds = m.draft_chain(next, 1);
-        if !ds.is_empty() && let Ok(rows) = m.verify_all(next, &ds, range) {
-            let mut rows = rows.into_iter();
-            let now = rows.next().unwrap();
-            carry.extend(ds.into_iter().zip(rows));
-            return Ok(now);
-        }
-    }
-    m.step_best_while(next, range, left > 1, work)
+    let (now, drafts) = m.step_drafts(next, left, range, work)?;
+    carry.extend(drafts);
+    Ok(now)
 }
 
 /// Greedy decode of up to `n` tokens after `logits` for `bench`, drafting with the head when one is attached (the same
@@ -486,7 +483,7 @@ fn open_model<'a>(g: &'a Gguf, mtp: Option<&'a Gguf>) -> Result<NemoModel<'a>> {
     let mut m = NemoModel::new(g)?;
     if let Some(h) = mtp {
         m.attach_mtp(h)?;
-        crate::say!("nemochonk: MTP head loaded, drafting one token a step");
+        crate::say!("nemochonk: MTP head loaded, drafting up to {} tokens a step", super::MTP.load(std::sync::atomic::Ordering::Relaxed));
     }
     Ok(m)
 }
@@ -682,6 +679,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         req += 1;
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
+        // With a seed, and without sampling, the same request gives the same reply: no drafts by the clock then.
+        m.begin_drafts(q.seed.or(seed).is_none() && smp.temp > 0.0);
         let mut steer = Steer::for_request(tok, q, budget)?;
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
         steer.think_open = continues_thinking(&q.messages);

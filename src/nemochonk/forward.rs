@@ -1722,6 +1722,13 @@ impl<'a> NemoModel<'a> {
         (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))
     }
 
+    /// The matrices of the MTP head's experts.
+    fn head_experts(&self) -> Vec<Mat<'a>> {
+        let ne = self.cfg.n_expert;
+        let Some(mtp::Head { layer: Layer { ffn: Some((_, _, Ffn::Moe { up_exps, down_exps, .. })), .. }, .. }) = &self.mtp else { return vec![] };
+        (0..ne).flat_map(|e| [up_exps.expert_host(e, ne), down_exps.expert_host(e, ne)]).collect()
+    }
+
     /// After a prompt: the expert cache takes the experts the prompt used most (`Dev::reseed`), so decode starts with
     /// them instead of whatever the first chunk touched first. A prompt that borrowed the cache does so once it is given
     /// back, with the first token of the reply. `STRATA_NEMO_RESEED` caps the experts copied (0: off);
@@ -1742,7 +1749,10 @@ impl<'a> NemoModel<'a> {
                     for m in [up_exps, down_exps] { picks.push((m.expert_host(e, ne).data.as_ptr() as usize, uses[il * ne + e])); }
                 }
             }
-            if let Some(d) = crate::deepseek::mat::dev::get() { d.lock().unwrap().note_prompt_picks(&picks, nt); }
+            // The MTP head chooses none for a prompt that runs on the card: what its experts are worth stays, else they would be the first to leave.
+            let chose = uses.len() > self.cfg.n_layer * ne && uses[self.cfg.n_layer * ne..].iter().any(|&u| u > 0.0);
+            let keep: Vec<usize> = if chose { vec![] } else { self.head_experts().iter().map(|m| m.data.as_ptr() as usize).collect() };
+            if let Some(d) = crate::deepseek::mat::dev::get() { d.lock().unwrap().note_prompt_picks(&picks, nt, &keep); }
             return;
         }
         let max: usize = std::env::var("STRATA_NEMO_RESEED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
@@ -3620,9 +3630,15 @@ impl<'a> NemoModel<'a> {
         if self.held { order = self.held_set.iter().map(|&(il, e)| (0, il, e)).collect(); }
         let ne = self.cfg.n_expert;
         let mut fill = vec![];
+        let entry = |m: &Mat| (m.data.as_ptr() as usize, m.data.len(), m.ty, m.rows, m.cols, m.scale);
+        // The MTP head's own come back before those the prompt used, which says nothing about them.
+        if fill_first && !self.held {
+            let lent = d.lent_keys();
+            fill.extend(self.head_experts().iter().map(entry).filter(|m| lent.contains(&m.0)));
+        }
         for &(_, il, e) in &order {
             let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layer_at(il).ffn else { continue };
-            for m in [up_exps.expert_host(e, ne), down_exps.expert_host(e, ne)] { fill.push((m.data.as_ptr() as usize, m.data.len(), m.ty, m.rows, m.cols, m.scale)); }
+            fill.extend([up_exps.expert_host(e, ne), down_exps.expert_host(e, ne)].iter().map(entry));
         }
         // The staging's slots go back to the arena first: the lent experts and the fill take the lowest free ones.
         let _ = d.parts[0].be.sync();

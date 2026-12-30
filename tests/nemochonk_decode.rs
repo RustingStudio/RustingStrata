@@ -598,7 +598,7 @@ fn several_drafts_match_single_tokens() {
                 let ds: Vec<u32> = (0..k as u32).map(|j| (t + 7 + 5 * j) % VOCAB as u32).collect();
                 // Steps without a draft leave the head rows to catch up on.
                 if i % 7 == 6 { for &t in &ds { out.push(m.step(t).unwrap()); } }
-                drafts.push(if together { let c = m.draft_chain(t, k); assert_eq!(c.len(), k); c[0] } else { m.draft(t).unwrap() });
+                drafts.push(if together { let c = m.draft_chain(t, |ps| ps.len() < k); assert_eq!(c.len(), k); c[0].0 } else { m.draft(t).unwrap() });
                 if together {
                     let rows = m.verify_all(t, &ds, None).unwrap();
                     out.extend(rows.into_iter().take(1 + hold).map(|l| match l { Logits::Row(l) => l, Logits::Best(..) => panic!("a whole row was asked for") }));
@@ -719,34 +719,38 @@ fn a_slow_cpu_worker_delays_a_step_and_changes_nothing() {
         rusting_strata::deepseek::mat::dev_free();
         let mut m = NemoModel::new(&g).unwrap();
         m.attach_mtp(&g).unwrap();
-        let (mut out, mut drafts, from) = (vec![], vec![], resumed());
+        let (mut out, mut drafts, from, mut after) = (vec![], vec![], resumed(), 0);
         for (len, seed) in [(300, 5), (2040, 3)] {
             m.reset();
             m.prefill(&toks(len, seed)).unwrap();
-            for (i, &t) in toks(24, seed + 1).iter().enumerate() {
-                if i % 3 == 0 { out.push(m.step(t).unwrap()); continue; }
+            for (i, &t) in toks(80, seed + 1).iter().enumerate() {
+                if i % 7 == 0 { out.push(m.step(t).unwrap()); continue; }
                 drafts.push(m.draft(t));
                 let (a, b) = m.verify(t, (t + 7) % VOCAB as u32).unwrap();
                 out.extend([a, b]);
-                if i % 3 == 1 { m.accept() } else { out.push(m.rollback(Some((t + 11) % VOCAB as u32)).unwrap()) }
+                if i % 5 == 1 { m.accept(); continue; }
+                let n = resumed();
+                out.push(m.rollback(Some((t + 11) % VOCAB as u32)).unwrap());
+                after += resumed() - n;
             }
         }
-        (out, drafts, resumed() - from)
+        (out, drafts, resumed() - from, after)
     };
-    let (want, drafted, none) = run();
+    let (want, drafted, none, _) = run();
     assert_eq!(none, 0, "a worker in time was waited for");
     let again = run();
     assert!(again.0 == want && again.1 == drafted, "two runs with the worker in time differ");
     // SAFETY: as above; the next model's worker reads it.
     unsafe { std::env::set_var("STRATA_TEST_WORKER_DELAY", "700") };
-    let (got, drafts, late) = run();
+    let (got, drafts, late, after) = run();
     let far = got.iter().zip(&want).map(|(a, b)| {
         let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
         a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
     });
     let over = far.clone().filter(|&d| d > 0.01).count();
-    eprintln!("a slow worker ({mode}): {late} steps went on after waiting, {} rows, at most {:.6} of the range apart, {over} over 0.01", got.len(), far.fold(0f32, f32::max));
-    assert!(late >= 3, "{late} steps waited for the worker");
+    eprintln!("a slow worker ({mode}): {late} steps went on after waiting, {after} of them after a rejected draft, {} rows, at most {:.6} of the range apart, {over} over 0.01", got.len(), far.fold(0f32, f32::max));
+    // Those read the states from their copy, also in the layers that were skipped and run again.
+    assert!(late >= 3 && after >= 1, "{late} steps waited for the worker, {after} after a rejected draft");
     if mode == "fixed" { assert!(got == want && drafts == drafted, "a late answer changed the logits"); }
     assert!(over <= got.len() / 50, "{over} of {} rows differ", got.len());
     let _ = std::fs::remove_dir_all(&dir);

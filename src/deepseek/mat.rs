@@ -203,7 +203,9 @@ pub(crate) mod dev {
     pub type Beside<'a> = &'a dyn Fn(&Dev, usize) -> Option<()>;
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`). `snap`: a copy of the conv
     /// state and the state, for a pair of tokens whose second may be taken back (`nemo_gdp_dev`).
-    pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf, snap: Option<(Buf, Buf)> }
+    pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf, snap: Option<(Buf, Buf)>,
+        /// Where the state is: 0 in `conv` and `state`, else in copy `from - 1` of `snap`; and where the last step read it.
+        from: std::sync::atomic::AtomicUsize, was: std::sync::atomic::AtomicUsize }
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
@@ -1268,6 +1270,8 @@ pub(crate) mod dev {
         }
         /// A free slot of `n` bytes in the arena, the lowest.
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
+        /// The expert matrices that are lent and wait for `restore`.
+        pub fn lent_keys(&self) -> std::collections::HashSet<usize> { self.lent.iter().map(|l| l.1).collect() }
         /// Give the lent slots' VRAM back to the arena (`lend`); `restore` takes slots for them again.
         pub fn lent_free(&mut self) {
             for (_, _, t, _, _) in &mut self.lent {
@@ -1825,13 +1829,18 @@ pub(crate) mod dev {
             }
         }
         /// Count what a prompt of `tokens` tokens chose, (matrix, how often), as if the device route had run them: the counts before it fade over
-        /// its length, and its own picks count what they would have come to, spread evenly over it.
-        pub fn note_prompt_picks(&mut self, picks: &[(usize, f32)], tokens: f32) {
+        /// its length, and its own picks count what they would have come to, spread evenly over it. Those of `keep` stay what they are: of
+        /// experts the prompt had no say about.
+        pub fn note_prompt_picks(&mut self, picks: &[(usize, f32)], tokens: f32, keep: &[usize]) {
             let left = 0.9f64.powf(tokens as f64 / 8.0);
-            let now = self.look.max(1.0) / left;
-            if now < 1e100 { self.look = now; } else {
-                let f = left / self.look.max(1.0);
-                for v in self.looks.values_mut() { v.0 *= f; }
+            let was = self.look.max(1.0);
+            if was / left < 1e100 {
+                self.look = was / left;
+                for k in keep { if let Some(v) = self.looks.get_mut(k) { v.0 /= left; } }
+            } else {
+                let kept: Vec<_> = keep.iter().filter_map(|k| Some((*k, self.looks.get(k)?.0 / was))).collect();
+                for v in self.looks.values_mut() { v.0 *= left / was; }
+                for (k, n) in kept { self.looks.get_mut(&k).unwrap().0 = n; }
                 self.look = 1.0;
             }
             // A pick every token adds up to 8 / (1 - 0.9).
@@ -3028,17 +3037,19 @@ pub(crate) mod dev {
             let zero = |n: usize| -> Option<Buf> { up(&vec![0f32; n]) };
             let zeros = |n: usize| if 4 * n > 1 << 20 { dev::big_alloc(&*self.parts[0].be, 4 * n).ok() } else { zero(n) };
             let snap = if snaps > 0 { Some((zeros(snaps * conv_len)?, zeros(snaps * state_len)?)) } else { None };
-            Some(NemoGdp { snap, conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
+            Some(NemoGdp { from: Default::default(), was: Default::default(), snap, conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
         }
         /// Replace the device conv state and delta-net state of `g` (host values are authoritative after a CPU forward).
         pub fn nemo_gdp_set(&self, g: &NemoGdp, conv: &[f32], state: &[f32]) -> Option<()> {
             let p = self.parts.first()?;
+            g.from.store(0, std::sync::atomic::Ordering::Relaxed);
             p.be.put(conv, &g.conv, 0).ok()?;
             p.be.put(state, &g.state, 0).ok()
         }
         /// The device conv state and delta-net state of `g`.
         pub fn nemo_gdp_get(&self, g: &NemoGdp, conv_len: usize, state_len: usize) -> Option<(Vec<f32>, Vec<f32>)> {
             let p = self.parts.first()?;
+            self.nemo_gdp_settle(g)?;
             trip();
             Some((p.be.get(&g.conv, 0, conv_len).ok()?, p.be.get(&g.state, 0, state_len).ok()?))
         }
@@ -3165,8 +3176,21 @@ pub(crate) mod dev {
             drop(owned);
             Some(())
         }
-        /// Put the state of `g` back to its copy `i` (queued, no round trip).
+        /// The state of `g` is its copy `i` from here on: the next `nemo_gdp_token` reads it there, anything else brings it back first.
         pub fn nemo_gdp_restore(&self, g: &NemoGdp, i: usize) -> Option<()> {
+            g.snap.as_ref()?;
+            g.from.store(i + 1, std::sync::atomic::Ordering::Relaxed);
+            Some(())
+        }
+        /// The last step's launches for `g` were skipped: the next ones read the state where those would have.
+        pub fn nemo_gdp_skipped(&self, g: &NemoGdp) { g.from.store(g.was.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed); }
+        /// The state of `g` where the other kernels read it (queued, no round trip).
+        fn nemo_gdp_settle(&self, g: &NemoGdp) -> Option<()> {
+            let at = g.from.swap(0, std::sync::atomic::Ordering::Relaxed);
+            // For `nemo_gdp_skipped`: a step that runs again must queue these copies again, and HIP, which leaves out what is still queued,
+            // counts on it.
+            g.was.store(at, std::sync::atomic::Ordering::Relaxed);
+            let Some(i) = at.checked_sub(1) else { return Some(()) };
             let (p, (c, s)) = (self.parts.first()?, g.snap.as_ref()?);
             p.be.dtod(c, i * g.conv.len(), &g.conv, 0, g.conv.len()).ok()?;
             p.be.dtod(s, i * g.state.len(), &g.state, 0, g.state.len()).ok()
@@ -3220,11 +3244,18 @@ pub(crate) mod dev {
             if scan || beside.is_some() { step(1, &six)?; } else { six().ok()?; }
             if scan && p.be.nemo_gdp_token_ok(dk, dv, r) {
                 let snaps = if snap { let (c, s) = g.snap.as_ref()?; (c.addr(), s.addr()) } else { (0, 0) };
-                step(2, &|| p.be.nemo_gdp_token(qkv, g.conv.addr(), g.conv_w.addr(), al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snaps, h, nt, 1.0 / (dk as f32).sqrt(), eps, dmin))?;
+                let at = g.from.swap(0, std::sync::atomic::Ordering::Relaxed);
+                g.was.store(at, std::sync::atomic::Ordering::Relaxed);
+                let from = match (at, &g.snap) {
+                    (i, Some((c, s))) if i > 0 => (c.addr() + ((i - 1) * g.conv.len()) as u64, s.addr() + ((i - 1) * g.state.len()) as u64),
+                    _ => (g.conv.addr(), g.state.addr()),
+                };
+                step(2, &|| p.be.nemo_gdp_token(qkv, g.conv.addr(), g.conv_w.addr(), al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snaps, from, h, nt, 1.0 / (dk as f32).sqrt(), eps, dmin))?;
                 step(3, &|| mv(&ts[6], rd, h * dv, y, o.rows))?;
                 drop(owned);
                 return Some(());
             }
+            self.nemo_gdp_settle(g)?;
             if beside.is_some() && !scan { for i in 2..4 { step(i, &|| Ok(()))?; } }
             if scan {
                 step(2, &|| p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)))?;
@@ -3261,6 +3292,7 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_chunk(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
+            self.nemo_gdp_settle(g)?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || x.len() % nt != 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
@@ -3346,6 +3378,7 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
             let p = self.parts.first()?;
+            self.nemo_gdp_settle(g)?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
