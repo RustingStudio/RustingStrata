@@ -27,6 +27,10 @@ Native subgroup sums change floating-point reduction order. Enable them with `ST
   (8 x 8 x 32 s8 -> s32, subgroup size 8). Same 512 invocations, 128 position x 64 row tile and q8 activations as `gemmi_mm`; the exact
   int32 sum of every scale block comes from the matrix unit and is scaled in the same order as `gemmi_mm`. Q6_K, Q8_0 and Q3_K give the
   same bits as `gemmi_mm`; the types with a min (Q4_K, Q5_K, Q2_K) differ in the last bit of ~9 % of the outputs.
+- `attn_prefill_xmx` (with `STRATA_VK_XMX=1`): prefill attention on the XMX units (8 x 8 x 16 f16 cooperative matrix) for f16 KV caches and
+  head_dim >= 128: `S = Q K^T` and `O += P V` on the matrix units, the online softmax one row per subgroup. Close to `attn_prefill_tile`, not
+  the same bits (f16 Q and P). `STRATA_VK_NO_XMX_ATTN=1` runs `attn_prefill_tile`. Other KV types, turbo caches and `--llama-numerics` use
+  the old kernels.
 
 ## Environment flags
 

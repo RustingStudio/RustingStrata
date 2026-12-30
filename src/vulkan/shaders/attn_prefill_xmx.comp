@@ -1,0 +1,142 @@
+#version 460
+// Prefill attention on the XMX matrix units (cooperative matrix 8 x 8 x 16, f16 products summed in f32), for Intel Arc
+// (subgroup size 8), after attn_prefill_tile.comp: one workgroup handles `hper` query heads that share one KV head times `bq`
+// queries, 32 rows (tasks) in all, and walks the keys in tiles of BK.
+//   S = Q K^T on the matrix units into shared memory; one row per subgroup (8 lanes, 4 keys each) takes the online softmax
+//   natively (subgroupMax / subgroupAdd), writes P as f16 and the rescale factor of the row; O += P V on the matrix units, the
+//   accumulators staying in registers across the key tiles (component e of an accumulator is row e).
+// K and V are read as 16-byte vectors (8 halves) of the f16 cache and kept in shared memory as uvec4, which the matrix loads take as they are.
+// The K and V tiles share one shared-memory buffer (V is loaded by the subgroups that are not doing the softmax). Only f16 /
+// caches (f16 only; no q8, no turbo rotation) and HD >= 128 (4 HD / 8 subgroups: at least 64, 32 of them take the softmax). The scores are
+// f16 products of f16 Q (times the scale) and f16 K, P is rounded to f16: close to attn_prefill_tile, not the same bits.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 0) in;               // 4 HD invocations: HD / 2 subgroups of 8
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(constant_id = 1) const uint HD = 256;  // 128 or 256 (host spec constant)
+const uint BK = 32;                           // keys per tile
+const uint NSG = HD / 2;                      // subgroups: 4 row tiles x HD / 8 column tiles
+const uint QP = HD / 8 + 1;                   // row pitch of the Q and K/V tiles, in uvec4 (8 halves), + 1 against bank conflicts
+const uint SP = BK + 4, PP = BK + 8;          // pitch of the scores (f32) and of P (f16)
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
+shared uvec4 sq[32 * QP], skv[BK * QP];
+shared float ss[32 * SP];
+shared float16_t sp[32 * PP];
+shared vec4 crow4[8];
+shared float inv[32];
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, NT = 4 * HD;
+    uint g = p.nh / p.nkv;                     // query heads per KV head
+    uint kvh = gl_WorkGroupID.y / p.hgroups, head_group = gl_WorkGroupID.y % p.hgroups;
+    uint q0 = gl_WorkGroupID.x * p.bq;
+    if (q0 >= p.t) return;                     // uniform in the workgroup: no barrier below has run
+    uint pos0 = uint(p.step.v[0]), last_max = pos0 + p.q_off + min(q0 + p.bq, p.t) - 1;
+    uint kvd = p.nkv * HD, kvo = kvh * HD;
+    float ninf = uintBitsToFloat(0xff800000u);
+    // Q tile: row r is task r: head_local = r / bq, query q_local = r % bq.
+    for (uint i = tid; i < 32 * HD / 8; i += NT) {
+        uint r = i / (HD / 8), c8 = i % (HD / 8), hl = r / p.bq, ql = r % p.bq;
+        uint q = q0 + ql, h = kvh * g + head_group * p.hper + hl;
+        bool live = q < p.t && hl < p.hper && head_group * p.hper + hl < g;
+        uint at = ((q * p.nh + h) * HD + c8 * 8);
+        vec4 a = live ? vec4(p.q.v[at], p.q.v[at + 1], p.q.v[at + 2], p.q.v[at + 3]) * p.scale : vec4(0.0);
+        vec4 b = live ? vec4(p.q.v[at + 4], p.q.v[at + 5], p.q.v[at + 6], p.q.v[at + 7]) * p.scale : vec4(0.0);
+        sq[r * QP + c8] = uvec4(packFloat2x16(f16vec2(a.xy)), packFloat2x16(f16vec2(a.zw)), packFloat2x16(f16vec2(b.xy)), packFloat2x16(f16vec2(b.zw)));
+    }
+    // The softmax state of row sg (subgroups below 32): running max and sum, the position of its query.
+    uint row = sg;
+    float m = ninf, l = 0.0;
+    bool rlive = false;
+    uint rq = 0, rh = 0, rlast = 0;
+    if (sg < 32) {
+        uint hl = row / p.bq, ql = row % p.bq;
+        rq = q0 + ql; rh = kvh * g + head_group * p.hper + hl;
+        rlive = rq < p.t && hl < p.hper && head_group * p.hper + hl < g;
+        rlast = pos0 + p.q_off + rq;
+    }
+    uint rt = sg / (HD / 8), ct = sg % (HD / 8);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    for (uint k0 = 0; k0 <= last_max; k0 += BK) {
+        barrier();
+        // K tile (rows past the last key zero; every task masks them below).
+        for (uint i = tid; i < BK * HD / 8; i += NT) {
+            uint r = i / (HD / 8), c8 = i % (HD / 8), k = k0 + r;
+            skv[r * QP + c8] = k <= last_max ? UV4(uint64_t(p.kc)).v[(k * kvd + kvo) / 8 + c8] : uvec4(0);
+        }
+        barrier();
+        if (sg < 4 * (BK / 8)) {  // scores of the tile (rt_s, ct_s) of 8 rows x 8 keys
+            uint rs = sg / (BK / 8), cs = sg % (BK / 8);
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> s = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint kk = 0; kk < HD / 16; kk++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
+                coopMatLoad(a, sq, rs * 8 * QP + kk * 2, QP, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, skv, cs * 8 * QP + kk * 2, QP, gl_CooperativeMatrixLayoutColumnMajor);
+                s = coopMatMulAdd(a, b, s);
+            }
+            coopMatStore(s, ss, rs * 8 * SP + cs * 8, SP, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        if (sg < 32) {  // online softmax of row sg, 4 keys per lane
+            float sc4[BK / 8];
+            float tmax = ninf;
+            [[unroll]] for (uint j = 0; j < BK / 8; j++) {
+                uint k = k0 + lane + 8 * j;
+                bool ok = rlive && k <= rlast && !(p.win > 0 && k + uint(p.win) <= rlast) && !(uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + rq, k));
+                sc4[j] = ok ? ss[row * SP + lane + 8 * j] : ninf;
+                tmax = max(tmax, sc4[j]);
+            }
+            tmax = subgroupMax(tmax);
+            float mn = max(m, tmax);
+            float c = mn == ninf ? 1.0 : (m == ninf ? 0.0 : expf_(m - mn));
+            float psum = 0.0;
+            [[unroll]] for (uint j = 0; j < BK / 8; j++) {
+                float e = sc4[j] == ninf ? 0.0 : expf_(sc4[j] - mn);
+                psum += e;
+                sp[row * PP + lane + 8 * j] = float16_t(e);
+            }
+            psum = subgroupAdd(psum);
+            l = fma(l, c, psum);
+            m = mn;
+            if (lane == 0) crow4[row >> 2][row & 3] = c;
+        } else {  // V tile into the buffer the K tile left (the scores are in ss)
+            for (uint i = tid - 256; i < BK * HD / 8; i += NT - 256) {
+                uint r = i / (HD / 8), c8 = i % (HD / 8), k = k0 + r;
+                skv[r * QP + c8] = k <= last_max ? UV4(uint64_t(p.vc)).v[(k * kvd + kvo) / 8 + c8] : uvec4(0);
+            }
+        }
+        barrier();
+        {   // O += P V: the accumulator of rows 8 rt .. 8 rt + 7, columns 8 ct .. 8 ct + 7, first rescaled by its rows' factors
+            vec4 c0 = crow4[2 * rt], c1 = crow4[2 * rt + 1];
+            [[unroll]] for (uint e = 0; e < 4; e++) { acc[e] *= c0[e]; acc[e + 4] *= c1[e]; }
+            [[unroll]] for (uint kk = 0; kk < BK / 16; kk++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
+                coopMatLoad(a, sp, rt * 8 * PP + kk * 16, PP, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, skv, kk * 16 * QP + ct, QP, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+        }
+    }
+    if (sg < 32) {  // as attn_prefill_tile: the optional sink joins the softmax denominator
+        float sk = uint64_t(p.sink) != 0 && rlive ? p.sink.v[rh] : ninf;
+        float M = max(m, sk), sc = m == ninf ? 0.0 : expf_(m - M);
+        float den = l * sc + (uint64_t(p.sink) == 0 ? 0.0 : expf_(sk - M));
+        if (lane == 0) inv[row] = den > 0.0 ? fdiv(sc, den) : 0.0;
+    }
+    barrier();
+    [[unroll]] for (uint e = 0; e < 8; e++) {
+        uint r = rt * 8 + e, hl = r / p.bq, ql = r % p.bq;
+        uint q = q0 + ql, h = kvh * g + head_group * p.hper + hl;
+        if (q < p.t && hl < p.hper && head_group * p.hper + hl < g) {
+            uint col = ct * 8 + lane;
+            float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[q * p.nh * 2 * HD + h * 2 * HD + HD + col]) : 1.0;
+            p.o.v[q * p.nh * HD + h * HD + col] = acc[e] * inv[r] * gate;
+        }
+    }
+}

@@ -34,6 +34,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_llama", spv!("attn_prefill_llama.spv")),
     ("attn_prefill_tile", spv!("attn_prefill_tile.spv")),
     ("attn_prefill_tile_dot", spv!("attn_prefill_tile_dot.spv")),
+    ("attn_prefill_xmx", spv!("attn_prefill_xmx.spv")),
     ("attn_prefill_128", spv!("attn_prefill_128.spv")),
     ("attn_prefill_256", spv!("attn_prefill_256.spv")),
     ("attn_prefill_gather", spv!("attn_prefill_gather.spv")),
@@ -3677,7 +3678,9 @@ impl Backend for Vk {
         // is then STRATA_VK_ATTN_TARGET_MS (1 s by default) of that card's work — inside the
         // driver's job timeout at any depth. A shape with no rate yet runs the probe before its first slice.
         let pos = self.step_pos(step)?;
-        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+        let xmx_attn = self.0.xmx && !self.0.coop && self.0.llama == 0 && hd >= 128 && self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0
+            && std::env::var_os("STRATA_VK_NO_XMX_ATTN").is_none();
+        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else if xmx_attn { 1 << 27 } else { 1 << 25 };
         let over = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok());
         let adaptive = adaptive_on(std::env::var("STRATA_VK_ATTN_ADAPTIVE").ok());
         let target_ms = attn_target_ms(std::env::var("STRATA_VK_ATTN_TARGET_MS").ok());
@@ -3694,6 +3697,16 @@ impl Backend for Vk {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
             if !coop_fits {
+                if xmx_attn {
+                    // XMX flash attention: the same 32 (query, head) tasks per workgroup as attn_prefill_tile.
+                    let g = nh / nkv;
+                    let hper = g.min(32);
+                    let bq = 32 / hper;
+                    let hgroups = g.div_ceil(hper);
+                    return self.run("attn_prefill_xmx", &[4 * hd as u32, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                        &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
+                          &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
+                }
                 if self.0.dp_tile {
                     // One workgroup: 32 (query, head) tasks of one KV head, sharing a 32 KB K/V tile. hper query heads
                     // per KV head, bq queries each; h groups when there are more than 32 heads per KV head.
@@ -3724,7 +3737,7 @@ impl Backend for Vk {
         // that call keeps the fixed default (work that small is never sliced by it), and the shape's
         // next, bigger call probes.
         if over.is_none() && adaptive && rate == 0 {
-            let probe_default = if coop_fits && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+            let probe_default = if coop_fits && self.0.llama == 0 { 1 << 28 } else if xmx_attn { 1 << 27 } else { 1 << 25 };
             let n = probe_queries(probe_default, pos, t);
             let pairs = (n as f64) * ((pos + n) as f64);
             if pairs >= (1 << 20) as f64 {
