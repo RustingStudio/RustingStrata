@@ -139,6 +139,8 @@ fn vulkan_split_legacy_and_turbo() {
 
 /// Inkling 2 uses head_dim 64, where TurboQuant needs WHT-64 on both store and attention.
 fn ink_turbo_hd64_check(mode: &str) {
+    set("f16", "f16");
+    if open_vk().is_none() { return; }
     set(mode, mode);
     let Some(vk) = open_vk() else { return };
     let (nh, nkv, hd, nt, pos0, ring) = (4usize, 2usize, 64usize, 6usize, 3usize, 16usize);
@@ -191,6 +193,8 @@ fn vulkan_inkling_turbo3_hd64() {
 #[test]
 fn vulkan_turbo_k_tile_prefill() {
     let _lock = common::gpu_lock();
+    set("f16", "f16");
+    if open_vk().is_none() { return; }
     unsafe { std::env::set_var("STRATA_VK_NO_COOP", "1") };
     for (k, v) in [("turbo4", "turbo4"), ("turbo4", "f16")] {
         set(k, v);

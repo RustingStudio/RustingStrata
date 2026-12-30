@@ -328,7 +328,7 @@ impl GpuG4 {
     fn pool(&mut self, k: usize, n: usize, margin: usize) -> Result<()> {
         let be = self.be.as_ref();
         // The mailbox is device memory on Vulkan (BAR): its room comes off the budget.
-        let mb_bytes = 4 * crate::cpu_worker::Mailbox::new(k, n).stride * self.n_run + (64 << 20);
+        let mb_bytes = 4 * crate::cpu_worker::Mailbox::new(k, n).stride() * self.n_run + (64 << 20);
         let budget = match std::env::var("STRATA_EXPERT_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
             Some(mb) => mb << 20,
             None => be.mem_info()?.0.saturating_sub(margin + mb_bytes),
@@ -483,7 +483,7 @@ impl GpuG4 {
                     let cache = self.cache.as_ref().context("expert layer without slots")?;
                     let lx = cache.layer(il).context("expert layer without slots")?;
                     let (mb, h_off, y_off) = match &self.worker {
-                        Some(w) => (w.dev + (4 * il * w.layout.stride) as u64, w.layout.h, w.layout.y),
+                        Some(w) => (w.dev() + (4 * il * w.layout().stride()) as u64, w.layout().h(), w.layout().y()),
                         None => (0, 0, 0),
                     };
                     be.moe_route(a(&self.logits_r), cfg.n_expert, nk, 0.0, lx.table_dev.addr(), a(&self.ids), a(&self.wts), a(&self.slots),
