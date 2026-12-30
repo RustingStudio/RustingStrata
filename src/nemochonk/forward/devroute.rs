@@ -196,6 +196,9 @@ impl NemoModel<'_> {
             let (nd, rt) = (self.ndev.as_ref().unwrap(), self.route.as_ref().unwrap());
             for il in from..self.cfg.n_layer {
                 self.route_layer(&mut d, nd, il, p0, nt, card, seq, resumed && il == from).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card"));
+                // The card starts while the rest of the step is recorded, which takes a sixth of the time to run it: the layers sent so far always last
+                // until the next ones come. No more often than that, for the card stands still some 35 us from one submission to the next.
+                if if begun.is_some() { il + 1 == from + 8 } else { matches!(il - from, 0 | 3 | 11) } { d.parts[0].be.kick().expect("nemochonk: kick"); }
             }
             if !beside { rt.copy_miss(&d).expect("nemochonk: miss counters to the host"); }
             if want || all { nd.head_queue(&d, &self.out_w, nt, first, self.cfg.eps, || if beside { rt.report(&d, PICKS) } else { Some(()) }).expect("nemochonk: head"); }
@@ -309,8 +312,6 @@ impl NemoModel<'_> {
             if !gdp { together(d, || rt.prefetch(d, last).and_then(|()| combine(d)))?; }
         } else { combine(d)?; }
         nd.moe_tail(d, il, lat_up, nt)?;
-        // The card starts while the rest of the step is recorded.
-        if il % 2 == 0 { d.parts[0].be.kick().ok()?; }
         count(|r| r.layers += 1);
         Some(())
     }
