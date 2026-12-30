@@ -20,6 +20,7 @@ shared uvec2 sk[64u * 32u];
 shared uvec2 sv[64u * 32u];
 
 uvec2 ld_kv4_k_u2(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+#ifndef NO_FP16
     if (KV_MODE == 2u) {
         uint base16 = row * q4_row_stride + q4_head_off;
         uint b = uint(c.v[base16 + lane]);
@@ -29,6 +30,7 @@ uvec2 ld_kv4_k_u2(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stri
         f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
         return uvec2(packFloat2x16(a), packFloat2x16(z));
     }
+#endif
     uint off = row * kw + kh * 128u + lane * 4u;
     return KV_MODE == 0u
         ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
@@ -36,6 +38,7 @@ uvec2 ld_kv4_k_u2(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stri
 }
 
 uvec2 ld_kv4_v_u2(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+#ifndef NO_FP16
     if (VKV_MODE == 2u) {
         uint base16 = row * q4_row_stride + q4_head_off;
         uint b = uint(c.v[base16 + lane]);
@@ -45,6 +48,7 @@ uvec2 ld_kv4_v_u2(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stri
         f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
         return uvec2(packFloat2x16(a), packFloat2x16(z));
     }
+#endif
     uint off = row * kw + kh * 128u + lane * 4u;
     return VKV_MODE == 0u
         ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])

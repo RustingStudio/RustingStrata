@@ -35,7 +35,12 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec
 uint u8_(U8 w, uint o) { return uint(w.v[o]); }
 uint ld16(U8 w, uint o) { return uint(U16(uint64_t(w)).v[o >> 1u]); }
 uint ld32(U8 w, uint o) { return ld16(w, o) | (ld16(w, o + 2u) << 16u); }
-float ldh(U8 w, uint o) { return float(uint16BitsToFloat16(uint16_t(ld16(w, o)))); }
+#ifdef NO_FP16
+#define H2F(h) unpackHalf2x16(h).x
+#else
+#define H2F(h) float(uint16BitsToFloat16(uint16_t(h)))
+#endif
+float ldh(U8 w, uint o) { return H2F(ld16(w, o)); }
 uvec2 ld8(U8 w, uint o) {
     uint64_t a = uint64_t(w) + uint64_t(o);
     uint64_t b4 = a & ~3ul;
@@ -177,7 +182,7 @@ void step_sb_1(U8 w, uint b, uint ib, uint q_base, uint d_idx, inout precise flo
         acc = fma(d * dx, float(idot), acc);
     } else if (T == 29u) { // IQ1_M: 56 B super-block (qs[32] + qh[16] + scales[8])
         uint s0 = ld16(w, b + 48u), s1 = ld16(w, b + 50u), s2 = ld16(w, b + 52u), s3 = ld16(w, b + 54u);
-        float d = float(uint16BitsToFloat16(uint16_t((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u)))) * 0.125;
+        float d = H2F((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u)) * 0.125;
         uint sc = ld16(w, b + 48u + 2u * (ib >> 1u));
         uint qs = ld32(w, b + 4u * ib);
         uint qh = ld16(w, b + 32u + 2u * ib);
@@ -349,7 +354,7 @@ void step_sb_nm(U8 w, uint b, uint ib, uint q_base, uint d_idx, uint nm, inout p
         }
     } else if (T == 29u) { // IQ1_M
         uint s0 = ld16(w, b + 48u), s1 = ld16(w, b + 50u), s2 = ld16(w, b + 52u), s3 = ld16(w, b + 54u);
-        float d = float(uint16BitsToFloat16(uint16_t((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u)))) * 0.125;
+        float d = H2F((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u)) * 0.125;
         uint sc = ld16(w, b + 48u + 2u * (ib >> 1u));
         uint qs = ld32(w, b + 4u * ib);
         uint qh = ld16(w, b + 32u + 2u * ib);

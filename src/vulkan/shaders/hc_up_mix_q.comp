@@ -30,7 +30,11 @@ shared float sg[NT * 16u * 32u]; // up to NT x 16 streams x 32 channels (<= 8192
 
 float ld_f16(U8 buf, uint off) {
     uint16_t h = U16(uint64_t(buf)).v[off >> 1u];
+#ifdef NO_FP16
+    return unpackHalf2x16(uint(h)).x;
+#else
     return float(uint16BitsToFloat16(h));
+#endif
 }
 
 uvec2 ld_u32x2_u2(U8 buf, uint off) {

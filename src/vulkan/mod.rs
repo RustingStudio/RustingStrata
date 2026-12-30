@@ -171,6 +171,44 @@ const SPV: &[(&str, &[u8])] = &[
 /// Whether `attn_sel_cm` was refused once.
 static ATTN_CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Kernels using half/f16 helpers, built with `-DNO_FP16` by `tools/gen_spirv.sh` for devices without `shaderFloat16`.
+const SPV_NOFP16: &[(&str, &[u8])] = &[
+    ("attn_decode", include_bytes!("spv/attn_decode_nofp16.spv")),
+    ("attn_decode_llama", include_bytes!("spv/attn_decode_llama_nofp16.spv")),
+    ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp_nofp16.spv")),
+    ("attn_prefill_gather", include_bytes!("spv/attn_prefill_gather_nofp16.spv")),
+    ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama_nofp16.spv")),
+    ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile_nofp16.spv")),
+    ("attn_prefill_tile_dot", include_bytes!("spv/attn_prefill_tile_dot_nofp16.spv")),
+    ("attn_sel", include_bytes!("spv/attn_sel_nofp16.spv")),
+    ("dequant", include_bytes!("spv/dequant_nofp16.spv")),
+    ("dspark_attn", include_bytes!("spv/dspark_attn_nofp16.spv")),
+    ("dspark_markov", include_bytes!("spv/dspark_markov_nofp16.spv")),
+    ("gemm_f_dp", include_bytes!("spv/gemm_f_dp_nofp16.spv")),
+    ("gemm_f_mm", include_bytes!("spv/gemm_f_mm_nofp16.spv")),
+    ("gemm_f_r2", include_bytes!("spv/gemm_f_r2_nofp16.spv")),
+    ("gemmi_dp", include_bytes!("spv/gemmi_dp_nofp16.spv")),
+    ("gemmi_mm", include_bytes!("spv/gemmi_mm_nofp16.spv")),
+    ("gemmi_r2", include_bytes!("spv/gemmi_r2_nofp16.spv")),
+    ("gemv_f", include_bytes!("spv/gemv_f_nofp16.spv")),
+    ("gemv_q", include_bytes!("spv/gemv_q_nofp16.spv")),
+    ("hc_up_mix_q", include_bytes!("spv/hc_up_mix_q_nofp16.spv")),
+    ("ink_attn", include_bytes!("spv/ink_attn_nofp16.spv")),
+    ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill_nofp16.spv")),
+    ("ink_attn_prefill_tile", include_bytes!("spv/ink_attn_prefill_tile_nofp16.spv")),
+    ("ink_attn_verify", include_bytes!("spv/ink_attn_verify_nofp16.spv")),
+    ("ink_attn_verify_1p", include_bytes!("spv/ink_attn_verify_1p_nofp16.spv")),
+    ("ink_clip", include_bytes!("spv/ink_clip_nofp16.spv")),
+    ("ink_conv_clip_kv", include_bytes!("spv/ink_conv_clip_kv_nofp16.spv")),
+    ("kv_store", include_bytes!("spv/kv_store_nofp16.spv")),
+    ("moe_down_combine", include_bytes!("spv/moe_down_combine_nofp16.spv")),
+    ("moe_gemv_f", include_bytes!("spv/moe_gemv_f_nofp16.spv")),
+    ("moe_gemv_iq8", include_bytes!("spv/moe_gemv_iq8_nofp16.spv")),
+    ("moe_gemv_q", include_bytes!("spv/moe_gemv_q_nofp16.spv")),
+    ("moe_gemv_q8", include_bytes!("spv/moe_gemv_q8_nofp16.spv")),
+    ("rms_norm", include_bytes!("spv/rms_norm_nofp16.spv")),
+];
+
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
 const SPV_NOFP64: &[(&str, &[u8])] = &[
@@ -356,6 +394,8 @@ struct Inner {
     moe_rpw_num: usize,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
+    /// Device has shaderFloat16; without it the `SPV_NOFP16` variants run when available.
+    fp16: bool,
     /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
     /// NaN from it on Vega. AMD devices off RADV, unless STRATA_ATT_GQA_MIN is set.
     gqa1: bool,
@@ -730,7 +770,7 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     let missing: Vec<_> = [
         ("shaderInt16", int16), ("shaderInt64", int64), ("storageBuffer16BitAccess", f11.storage_buffer16_bit_access),
         ("bufferDeviceAddress", f12.buffer_device_address), ("storageBuffer8BitAccess", f12.storage_buffer8_bit_access),
-        ("shaderInt8", f12.shader_int8), ("shaderFloat16", f12.shader_float16), ("vulkanMemoryModel", f12.vulkan_memory_model),
+        ("shaderInt8", f12.shader_int8), ("vulkanMemoryModel", f12.vulkan_memory_model),
         ("vulkanMemoryModelDeviceScope", f12.vulkan_memory_model_device_scope),
         ("subgroupSizeControl", f13.subgroup_size_control), ("computeFullSubgroups", f13.compute_full_subgroups),
         ("shaderIntegerDotProduct", f13.shader_integer_dot_product),
@@ -843,7 +883,7 @@ impl Vk {
         let shape = |k, ab, cr| props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (16, 16, k) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == ab && c.b_type == ab && c.c_type == cr && c.result_type == cr);
         let coop = !wave64 && shape(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32)
-            && std::env::var_os("STRATA_VK_NO_COOP").is_none();  // STRATA_VK_NO_COOP: run the kernels for devices without them
+            && std::env::var_os("STRATA_VK_NO_COOP").is_none() && std::env::var_os("STRATA_VK_NO_FP16").is_none();  // STRATA_VK_NO_COOP: run the kernels for devices without them
         let coop_i8 = if !coop || std::env::var_os("STRATA_VK_NO_COOP_I8").is_some() { 0 }
             else if shape(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
             else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
@@ -884,6 +924,12 @@ impl Vk {
             unsafe { instance.get_physical_device_features2(pd, &mut f) };
             f.features.shader_float64 == vk::TRUE
         };
+        let fp16 = std::env::var_os("STRATA_VK_NO_FP16").is_none() && {
+            let mut f12_q = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f_q = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_q);
+            unsafe { instance.get_physical_device_features2(pd, &mut f_q) };
+            f12_q.shader_float16 == vk::TRUE
+        };
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
                 .iter().any(|k| name_up.contains(k)));
@@ -917,7 +963,7 @@ impl Vk {
         let mut fcoop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
-            .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
+            .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(fp16).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true)
             .shader_integer_dot_product(true);
         let mut f = features(&mut f11, &mut f12, &mut f13);
@@ -1037,7 +1083,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1080,8 +1126,8 @@ impl Vk {
         let amd = if v.0.amd_plain || v.0.amd_coherent { format!(", device-coherent memory {}", yn(v.0.amd_coherent)) } else { String::new() };
         let i8_s = match v.0.coop_i8 { 32 => "yes (16x16x32)", 16 => "yes (16x16x16)", _ => "no" };
         let igpu_s = if v.0.igpu { ", iGPU unified" } else { "" };
-        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s} e4m3 x e5m2 {}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
-            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.coop_f8), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
+        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, shaderFloat16 {}, shaderFloat64 {}, cooperative matrix f16 {} int8 {i8_s} e4m3 x e5m2 {}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
+            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.fp16), yn(v.0.fp64), yn(v.0.coop), yn(v.0.coop_f8), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
         if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
     }
@@ -1533,7 +1579,8 @@ impl Inner {
     /// The pipeline of kernel `name` with specialization constants `spec` (ids 0, 1, ...), created on first use.
     fn pipeline(&self, st: &mut State, name: &'static str, spec: &[u32]) -> anyhow::Result<vk::Pipeline> {
         if let Some(&p) = st.pipes.get(&(name, spec.to_vec())) { return Ok(p); }
-        let code: &[u8] = (if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) })
+        let code: &[u8] = (if self.fp16 { None } else { SPV_NOFP16.iter().find(|s| s.0 == name) })
+            .or_else(|| if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) })
             .or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;
@@ -1639,7 +1686,7 @@ impl Vk {
         }
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         let has_kv = kc != 0 || (kvt != 0 && v != 0);
-        self.run("rms_norm", &[self.0.llama, 0, 1, has_kv as u32], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &Ts(ts, self.0.fp64), &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt])
+        self.run("rms_norm", &[self.0.llama, 0, 1, has_kv as u32], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &Ts(ts, self.0.fp64 && self.0.fp16), &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt])
     }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
@@ -4298,6 +4345,41 @@ mod tests {
         eprintln!("gather vs sweep across the 32/128-key and 64-query tile boundaries: max |diff| {diff:e} (max |out| {mag:e})");
         assert!(mag > 1e-3, "attention output is too small to compare: max |out| {mag:e}");
         assert!(diff <= 5e-3 * mag.max(1e-3), "gather vs sweep across tile boundaries: max |diff| {diff:e} of max |out| {mag:e}");
+    }
+
+    #[test]
+    fn nofp16_spv_capabilities() {
+        const OP_CAPABILITY: u16 = 17;
+        const CAP_FLOAT16: u32 = 9;
+        const CAP_FLOAT64: u32 = 10;
+        const CAP_COOP_MAT_KHR: u32 = 6022;
+        let caps_of = |name: &str, bytes: &[u8]| -> Vec<u32> {
+            assert!(bytes.len() >= 20 && bytes.len() % 4 == 0, "{name}: invalid SPIR-V size");
+            let (mut caps, mut i) = (Vec::new(), 20);
+            while i < bytes.len() {
+                let w = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+                let (op, cnt) = ((w & 0xffff) as u16, (w >> 16) as usize);
+                assert!(cnt > 0 && i + cnt * 4 <= bytes.len(), "{name}: truncated instruction");
+                if op == OP_CAPABILITY && cnt >= 2 {
+                    caps.push(u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()));
+                }
+                i += cnt * 4;
+            }
+            caps
+        };
+        for (name, bytes) in SPV_NOFP16 {
+            let caps = caps_of(name, bytes);
+            assert!(!caps.contains(&CAP_FLOAT16), "{name}_nofp16 declares OpCapability Float16");
+            if SPV_NOFP64.iter().any(|s| s.0 == *name) {
+                assert!(!caps.contains(&CAP_FLOAT64), "{name}_nofp16 declares OpCapability Float64");
+            }
+        }
+        for (name, bytes) in SPV {
+            let caps = caps_of(name, bytes);
+            if caps.contains(&CAP_FLOAT16) && !caps.contains(&CAP_COOP_MAT_KHR) {
+                assert!(SPV_NOFP16.iter().any(|s| s.0 == *name), "non-coop Float16 kernel {name} missing from SPV_NOFP16");
+            }
+        }
     }
 
     #[test]
