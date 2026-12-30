@@ -125,6 +125,12 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
+fn decode_needs_attq(input: crate::backend::GemvInput, ty: GgmlType, backend: &str, out_gemm: bool, rotated: bool) -> bool {
+    // A zero result routes through mv instead of gemvq. CUDA's single-token BF16
+    // gemv can then select STRATA_SK and change the reduction order.
+    !out_gemm && !rotated && (input == crate::backend::GemvInput::Q8_32 || (ty == GgmlType::BF16 && backend == "cuda"))
+}
+
 use crate::gpu_arena::weights as arena;
 mod dense_stream;
 mod dense_stream_runtime;
@@ -7221,11 +7227,12 @@ impl<'a> GpuModel<'a> {
                     let out_gemm = vg && (nh * hd) % 64 == 0;
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), &kc[self.cur], &vc[self.cur], if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
+                    let attq = if !host && decode_needs_attq(g.gemv_input(o.ty), o.ty, g.name(), out_gemm, dense.is_some()) { p("attq") } else { 0 };
                     let aq = if host { 0 } else if paged {
                         g.attn_decode_q_paged(p("q"), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
-                            1.0 / (hd as f32).sqrt(), gq, nt, page_size, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)?
+                            1.0 / (hd as f32).sqrt(), gq, nt, page_size, attq, sel, sst, sink_addr, win)?
                     } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
-                                             1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
+                                             1.0 / (hd as f32).sqrt(), gq, nt, attq, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
                     } else if aq != 0 {
@@ -7694,6 +7701,31 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
+
+    #[test]
+    fn decode_attq_follows_projection_input() {
+        use crate::backend::GemvInput::{F32, Q8_32};
+        for backend in ["cuda", "hip", "vulkan", "metal"] {
+            for ty in [GgmlType::F32, GgmlType::F16, GgmlType::MXFP8] {
+                assert!(!super::decode_needs_attq(F32, ty, backend, false, false));
+            }
+            for ty in [GgmlType::Q4K, GgmlType::Q8_0] {
+                assert!(super::decode_needs_attq(Q8_32, ty, backend, false, false));
+                // A backend can consume float activations even for integer weights.
+                assert!(!super::decode_needs_attq(F32, ty, backend, false, false));
+            }
+            assert_eq!(super::decode_needs_attq(F32, GgmlType::BF16, backend, false, false), backend == "cuda");
+        }
+    }
+
+    #[test]
+    fn decode_attq_stays_off_for_gemm_and_rotation() {
+        use crate::backend::GemvInput::{F32, Q8_32};
+        for (input, ty) in [(Q8_32, GgmlType::Q4K), (F32, GgmlType::BF16)] {
+            assert!(!super::decode_needs_attq(input, ty, "cuda", true, false));
+            assert!(!super::decode_needs_attq(input, ty, "cuda", false, true));
+        }
+    }
 
     /// A registration thread that the system refuses (on Linux here for its stack) leaves none behind and no error; one that starts is
     /// told to stop and joined on drop.
