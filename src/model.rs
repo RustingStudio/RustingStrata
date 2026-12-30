@@ -127,7 +127,7 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
 mod cpu_kv;
 mod flash_attention;
 mod rollback;
-mod swa;
+pub(crate) mod swa;
 pub use cpu_kv::{CpuKvPrecision, KvBuf};
 
 pub enum LayerState {

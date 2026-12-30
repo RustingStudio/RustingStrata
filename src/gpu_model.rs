@@ -9683,18 +9683,30 @@ mod tests {
         let logits = gm.step(ids[35])?;
         compare("prefill-decode-vs-cpu", 36, &references[35], &logits);
         compare("prefill-decode-vs-decode", 36, &sequential[35], &logits);
+        let kv_width = model.cfg.n_head_kv * model.cfg.head_dim;
         for (il, (layer, cpu_layer)) in gm.layers.iter().zip(&cpu.layers).enumerate() {
             let super::Mixer::Attn { kc, vc, .. } = &layer.mixer else { unreachable!() };
-            let LayerState::Attn { k, v, .. } = cpu_layer else { unreachable!() };
-            let k_ref = k.row_to_f32(0, k.len());
-            let v_ref = v.row_to_f32(0, v.len());
-            for (name, buffer, reference) in [("K", &kc[gm.cur], &k_ref), ("V", &vc[gm.cur], &v_ref)] {
-                let actual = gm.gpu.get::<u16>(buffer, 0, reference.len())?;
+            let LayerState::Attn { k, v, window, .. } = cpu_layer else { unreachable!() };
+            let window = *window;
+            let start = if window > 0 { cpu.pos.saturating_sub(window) } else { 0 };
+            let expected_rows = cpu.pos - start;
+            assert_eq!(k.len(), expected_rows * kv_width, "{label} layer {il} K len");
+            assert_eq!(v.len(), expected_rows * kv_width, "{label} layer {il} V len");
+            if window > 0 {
+                assert!(cpu.pos > window, "{label} layer {il} expected SWA wraparound");
+            }
+            for (name, buffer, cpu_buf) in [("K", &kc[gm.cur], k), ("V", &vc[gm.cur], v)] {
+                let actual = gm.gpu.get::<u16>(buffer, 0, cpu.pos * kv_width)?;
                 let mut max_error = 0.0f32;
-                for (bits, &want) in actual.into_iter().zip(reference.iter()) {
-                    let got = half::f16::from_bits(bits).to_f32();
-                    assert!(got.is_finite());
-                    max_error = max_error.max((got - want).abs());
+                for pos in start..cpu.pos {
+                    let slot = crate::model::swa::ring_slot(pos, window);
+                    let reference = cpu_buf.row_to_f32(slot * kv_width, kv_width);
+                    let gpu_row = &actual[pos * kv_width..(pos + 1) * kv_width];
+                    for (&bits, &want) in gpu_row.iter().zip(reference.iter()) {
+                        let got = half::f16::from_bits(bits).to_f32();
+                        assert!(got.is_finite());
+                        max_error = max_error.max((got - want).abs());
+                    }
                 }
                 assert!(max_error < 0.015, "{label} layer {il} {name} max_error={max_error}");
             }
