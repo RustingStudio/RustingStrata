@@ -20,3 +20,4 @@ for n in attn_decode attn_decode_llama attn_prefill_dp attn_prefill_gather attn_
     case "$n" in hc_up_mix_q|ink_attn_verify_1p|ink_clip|ink_conv_clip_kv|kv_store|rms_norm) extra="-DNO_FP64" ;; esac
     "$glslc" --target-env=vulkan1.3 -O -DNO_FP16 $extra -o "$out/${n}_nofp16.spv" "$n.comp"
 done
+"$glslc" --target-env=vulkan1.3 -O -DF16_ACC -o "$out/gemm_f_mm_f16.spv" gemm_f_mm.comp
