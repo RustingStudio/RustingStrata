@@ -156,6 +156,9 @@ pub struct Weights<'a> {
     /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
     /// after the tensors that point into it, and `clear_baked` does not touch it.
     repacked: Vec<Box<[u8]>>,
+    /// The expert tensors `home_experts` moved, by their address in the file: the bytes and the buffer that owns them.
+    /// They stay until `self` drops, so a `Tensor` must not outlive it (`'static` only keeps `Weights` covariant).
+    homes: std::sync::RwLock<HashMap<usize, (&'static [u8], crate::backend::Buf)>>,
 }
 
 impl<'a> Weights<'a> {
@@ -174,6 +177,7 @@ impl<'a> Weights<'a> {
             baked: HashMap::new(),
             lora_baked: std::collections::HashSet::new(),
             repacked: Vec::new(),
+            homes: Default::default(),
         };
         // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
         for il in 0..c.n_layer {
@@ -304,18 +308,7 @@ impl<'a> Weights<'a> {
     /// `name` with the architecture's alias for a canonical suffix tried second.
     pub fn get(&self, name: &str) -> anyhow::Result<Tensor<'a>> {
         if let Some(t) = self.built.get(name) { return Ok(*t); }
-        let find_t = |g: &'a Gguf| -> Option<(&'a crate::gguf::TensorInfo, &'a Gguf)> {
-            if let Some(t) = g.tensors.get(name) {
-                return Some((t, g));
-            }
-            if let Some(t) = self.aliases.iter().find_map(|&(c, a)| g.tensors.get(&format!("{}{a}", name.strip_suffix(c)?))) {
-                return Some((t, g));
-            }
-            None
-        };
-        let (t, owner_g) = find_t(self.g)
-            .or_else(|| self.aux_g.and_then(find_t))
-            .with_context(|| format!("missing tensor {name}"))?;
+        let (t, owner_g) = self.find(name).with_context(|| format!("missing tensor {name}"))?;
         let ty = GgmlType::from_u32(t.ty).with_context(|| format!("tensor {name}"))?;
         let scale = t.name.strip_suffix(".weight")
             .and_then(|stem| owner_g.tensors.get(&format!("{stem}.scale")))
@@ -331,9 +324,66 @@ impl<'a> Weights<'a> {
             ty,
             cols: t.dims[0] as usize,
             rows: t.dims[1..].iter().product::<u64>() as usize,
-            data: owner_g.bytes(t),
+            data: self.home(owner_g.bytes(t)),
             scale,
         })
+    }
+
+    /// `name`, or its alias, in the model file or the auxiliary one.
+    fn find(&self, name: &str) -> Option<(&'a crate::gguf::TensorInfo, &'a Gguf)> {
+        let find_t = |g: &'a Gguf| g.tensors.get(name)
+            .or_else(|| self.aliases.iter().find_map(|&(c, a)| g.tensors.get(&format!("{}{a}", name.strip_suffix(c)?))))
+            .map(|t| (t, g));
+        find_t(self.g).or_else(|| self.aux_g.and_then(find_t))
+    }
+
+    /// Where `data`, a tensor's bytes in the file, is read from: its home if `home_experts` gave it one.
+    fn home(&self, data: &'a [u8]) -> &'a [u8] {
+        self.homes.read().unwrap().get(&(data.as_ptr() as usize)).map_or(data, |h| h.0)
+    }
+
+    /// `--arena` where the GPU copies from host memory in place (`Backend::alloc_host_mapped`, Vulkan on a discrete
+    /// card): the routed experts of `layers` move there, tensor by tensor, at most `cap` bytes and as long as
+    /// `Gguf::move_spare` of RAM stays free. Every later `get` returns the moved bytes, so staged experts and cache swaps
+    /// skip the staging buffer and the CPU experts read the same copy. The other tensors stay where the file is. A slice
+    /// taken before stays valid: the file still holds the same bytes there. Returns (bytes moved, bytes of all these
+    /// tensors that can move).
+    pub fn home_experts(&self, be: &dyn crate::backend::Backend, layers: impl Iterator<Item = usize>, cap: usize) -> (usize, usize) {
+        let (mut bytes, mut all, mut full) = (0usize, 0usize, false);
+        for il in layers {
+            let p = self.phys_layer.get(il).copied().unwrap_or(il);
+            for name in crate::expert_cache::MATS {
+                let names = [format!("blk.{il}.{name}"), format!("blk.{p}.{name}")];
+                // A tensor the loader built has no bytes in the file to give back.
+                if names.iter().any(|n| self.built.contains_key(n)) { continue; }
+                let Some((t, g)) = names.iter().find_map(|n| self.find(n)).filter(|(t, g)| g.can_move_out(t)) else { continue };
+                let src = g.bytes(t);
+                let (key, n) = (src.as_ptr() as usize, src.len());
+                all += n;
+                // Moved already, or by a load on a device that is gone (one that ran out of VRAM and is tried again), whose
+                // copies `be` cannot read: nothing of that load is left to read them, so they go first.
+                let there = self.homes.read().unwrap().get(&key).map(|h| be.in_host_mapped(h.0));
+                match there {
+                    Some(true) => { bytes += n; continue; }
+                    Some(false) => { self.homes.write().unwrap().remove(&key); }
+                    None => {}
+                }
+                if full { continue; }
+                full = bytes + n > cap || crate::memory::available_ram().is_none_or(|r| (r as usize) < n + g.move_spare(t));
+                let home = if full { None } else { be.alloc_host_mapped(n).unwrap_or_else(|e| { crate::say!("arena: {e:#}"); None }) };
+                let Some((b, at)) = home else { full = true; continue };
+                // SAFETY: `n` bytes of a live allocation nothing else uses yet. After the copy they are only read, and
+                // `b` stays in `homes` as long as `self`.
+                if let Err(e) = g.move_out(t, unsafe { std::slice::from_raw_parts_mut(at, n) }) {
+                    crate::say!("arena: {e:#}");
+                    full = true;
+                    continue;
+                }
+                self.homes.write().unwrap().insert(key, (unsafe { std::slice::from_raw_parts(at, n) }, b));
+                bytes += n;
+            }
+        }
+        (bytes, all)
     }
 
     pub fn layer(&self, il: usize, suffix: &str) -> anyhow::Result<Tensor<'a>> {

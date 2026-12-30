@@ -2274,21 +2274,33 @@ impl<'a> GpuModel<'a> {
             crate::say!("--chunk dynamic: the {} MB left after the margin and the attention buffers hold no arena with a prefill buffer; this load runs a fixed chunk", arena_bytes >> 20);
         }
         let want = prefill::Scratch::slab_bytes(m, pf_max).saturating_sub(pf_slab_rest);
+        let cache_range = range.start..range.end + (mtp && c.eagle3.is_none()) as usize;
+        let arena_fits = arena_bytes > pf_slab_rest + (64 << 20);
+        // `--arena`: with all experts in host memory the GPU copies from, those a prompt's buffer pushes out come back
+        // from there, and no RAM is set aside for them (the host K/V caches have their memory already). Not where the
+        // arena holds every expert at rest, and not under `--fixed-experts`: then the very same experts must come back.
+        let in_place = want > 0 && arena_fits && std::env::var_os("STRATA_FIXED_EXPERTS").is_none()
+            && crate::expert_cache::full_cache_bytes(m)? > arena_bytes - pf_slab_rest && {
+            home_experts(m, &*gpu, cache_range.clone());
+            crate::expert_cache::experts_in_place(m, &*gpu, cache_range.clone())
+        };
         let ram = crate::memory::available_ram().unwrap_or(0) as usize;
         let share = (crate::memory::total_ram().unwrap_or(0) / 4) as usize;
         let evict = want.min(ram.saturating_sub(2 << 30)).min(share);
-        if want > 0 && evict == 0 && arena_bytes > pf_slab_rest + (64 << 20) {
+        let no_ram = want > 0 && evict == 0 && !in_place;
+        if no_ram && arena_fits {
             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
         }
-        if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0) {
+        if arena_fits && !no_ram {
             match { let _strict = crate::backend::strict_margin(); gpu.zeros::<u8>(arena_bytes) } {
-                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
+                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, cache_range.clone(), Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
                     Ok(mut c) => {
                         c.uncap();
-                        if evict > 0 && evict < want {
+                        if !in_place && evict > 0 && evict < want {
                             crate::say!("--chunk dynamic: {} MB of RAM for the experts the prefill buffer pushes out ({} needed; past it a long prompt reads them from the model)", evict >> 20, want >> 20);
                         }
-                        let kept = want > 0 && evict > 0 && c.reserve_evicted(evict);
+                        if in_place { c.set_in_place(); }
+                        let kept = in_place || want > 0 && evict > 0 && c.reserve_evicted(evict);
                         if want > 0 && !kept {
                             c.unpin_mapped(&*gpu);
                             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
@@ -2302,7 +2314,7 @@ impl<'a> GpuModel<'a> {
                             pf_arena = Some(a);
                             crate::say!("--chunk dynamic: arena {arena_mb} MB of VRAM (expert pool {slot_mb} MB; {} MB kept outside it for the attention buffers of a deep pass), {}; VRAM {} MB free",
                                 held >> 20,
-                                if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
+                                if in_place { "no host cache needed".to_string() } else if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
                                 else { "no room to grow the buffer, so no host cache".to_string() },
                                 (&*gpu).mem_info()?.0 >> 20);
                         }
@@ -2656,8 +2668,14 @@ impl<'a> GpuModel<'a> {
         let cache = pin_guard.cache.take();
         let pinned_host = std::mem::take(&mut pin_guard.pinned_host);
         drop(pin_guard);
-        crate::weights::trim_working_set();
         let mut cache = cache;
+        // Last, so that every buffer of the load has its room first: the K/V caches of STRATA_KV_HOST take the same host
+        // memory, at their full size.
+        if let Some(ca) = cache.as_ref().filter(|ca| !ca.mapped() && !ca.fully_resident()) {
+            let (bytes, all) = home_experts(m, &*gpu, (0..ca.layers_len()).filter(|&il| ca.layer(il).is_some()));
+            if bytes < all { crate::say!("arena: only {} of {} MB of experts fit in host memory the GPU copies from", bytes >> 20, all >> 20); }
+        }
+        crate::weights::trim_working_set();
         if let Some(c) = &mut cache { let _ = c.pin_evicted(&*gpu); }
         if let Some(stream) = &mut dense_stream {
             let was_pinned = stream.host_pinned;
@@ -7529,6 +7547,59 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The routed experts in host memory the GPU copies from (`--arena` on Vulkan) give every logit the bits of the
+    /// mapped file: a model with a third of its experts in VRAM, with none, two and all of its nine expert tensors moved
+    /// (host memory that runs out part way), and `--arena` as the engine loads it.
+    #[test]
+    fn arena_keeps_every_bit() {
+        let open = || crate::vulkan::Vk::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>);
+        if !open().is_ok_and(|b| matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_)))) { eprintln!("SKIP: no host memory a Vulkan device copies from in place"); return; }
+        let dir = std::env::temp_dir().join(format!("strata_moe_arena_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3moe_sized(&path, 3, 32);
+        let prompt: Vec<u32> = (0..600u32).map(|i| (i * i + 3 * i) % 8).collect();
+        // `slots`: a third of the experts in VRAM, else none.
+        let run = |gm: &mut GpuModel, slots: bool| -> Vec<u32> {
+            if slots {
+                let ca = gm.cache.as_mut().unwrap();
+                let third = ca.slot_bytes_total() / 3;
+                assert!(ca.resize(gm.m, &*gm.gpu, third).unwrap() && ca.resident_count() > 0 && !ca.fully_resident());
+            }
+            let swaps = gm.cache.as_ref().unwrap().swaps;
+            let mut out = gm.prefill(&prompt).unwrap();
+            for t in 0..64 { out.extend(gm.step(t * t % 8).unwrap()); }
+            eprintln!("arena_keeps_every_bit: {} decode swaps", gm.cache.as_ref().unwrap().swaps - swaps);
+            assert!(out.iter().all(|v| v.is_finite()));
+            out.iter().map(|v| v.to_bits()).collect()
+        };
+        let g = Gguf::open(&path).unwrap();
+        let one = g.bytes(&g.tensors["blk.0.ffn_up_exps.weight"]).len();
+        let mut want = vec![];
+        for (cap, moved) in [(None, 0), (Some(one - 1), 0), (Some(one * 5 / 2), 2), (Some(usize::MAX), 9)] {
+            let m = Model::load(&g).unwrap();
+            let bk = open().unwrap();
+            if let Some(cap) = cap { assert_eq!(m.w.home_experts(&*bk, 0..3, cap), (moved * one, 9 * one)); }
+            let mut gm = GpuModel::load(&m, bk, 1024, 256, 0, 0).unwrap();
+            let got = run(&mut gm, true);
+            if cap.is_none() { want = got; } else { assert!(got == want, "{moved} tensors moved: the logits differ"); }
+        }
+        let ga = Gguf::open_with_moe_options(&path, crate::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+        let mut logits = vec![];
+        for g in [&g, &ga] {
+            let m = Model::load(g).unwrap();
+            let mut gm = GpuModel::load(&m, open().unwrap(), 1024, 256, usize::MAX / 2, 0).unwrap();
+            let up = m.w.layer(1, "ffn_up_exps.weight").unwrap().data;
+            let file = g.bytes(&g.tensors["blk.1.ffn_up_exps.weight"]);
+            if cfg!(target_os = "linux") { assert_eq!(up.as_ptr() != file.as_ptr(), g.moe.arena, "--arena moves the experts, nothing else does"); }
+            assert!(up == file);
+            logits.push(run(&mut gm, false));
+        }
+        assert!(logits[0] == logits[1], "--arena: the logits differ from the mapped file's");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// `step_greedy` past `ctx` reports the "context full" error `step` does, rather than forwarding past the end of
     /// a KV that has no room left to grow into.
     #[test]
@@ -9090,6 +9161,15 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// `--arena` on a discrete Vulkan card: the routed experts of `layers` move to host memory the GPU copies from
+/// (`Weights::home_experts`, whose bytes it returns). Does nothing on other backends, and for layers that are there already.
+fn home_experts(m: &Model, gpu: &dyn Backend, layers: impl Iterator<Item = usize>) -> (usize, usize) {
+    let layers: Vec<usize> = layers.collect();
+    if !m.w.g.moe.arena || !matches!(gpu.alloc_host_mapped(1 << 20), Ok(Some(_))) { return (0, 0); }
+    if crate::expert_cache::experts_in_place(m, gpu, layers.iter().copied()) { return (0, 0); }
+    m.w.home_experts(gpu, layers.into_iter(), usize::MAX)
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
