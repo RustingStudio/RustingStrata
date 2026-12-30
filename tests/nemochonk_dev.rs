@@ -793,9 +793,11 @@ fn host_mapped_copy_is_there_once_its_signal_is_up() {
 /// Down experts stored by column give the bits of the same weights by row, for a decode token's picks and a prompt chunk's tiles.
 #[test]
 fn down_experts_by_column_match_rows() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
-    if !g.moe_f8_cols_ok() { return eprintln!("SKIP: no 8-bit float cooperative matrices"); }
+    for (bk, gpu) in common::backends_except(&["cuda"]) { down_columns_match_rows(bk, &*gpu); }
+}
+
+fn down_columns_match_rows(bk: &str, g: &dyn Backend) {
+    if !g.moe_f8_cols_ok() { return eprintln!("SKIP {bk}: no 8-bit float matrix cores"); }
     let (rows, cols, bank) = (768usize, 4096usize, 5usize);
     let (rb, groups) = (cols / 32 * 17, cols / 32);
     let mut s = 5u64;
@@ -821,7 +823,7 @@ fn down_experts_by_column_match_rows() {
     let (yr, yc) = (g.zeros::<f32>(2 * n * rows).unwrap(), g.zeros::<f32>(2 * n * rows).unwrap());
     let same = |len: usize, what: &str| {
         let (a, b): (Vec<f32>, Vec<f32>) = (g.get(&yr, 0, len).unwrap(), g.get(&yc, 0, len).unwrap());
-        assert!(a.iter().any(|v| *v != 0.0) && a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: the values differ");
+        assert!(a.iter().any(|v| *v != 0.0) && a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{bk}, {what}: the values differ");
     };
     for k in [1usize, 4, 10, 20] {
         let ids = common::up(g, &(0..k).map(|j| (j * 3 % bank) as i32).collect::<Vec<_>>());

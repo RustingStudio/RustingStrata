@@ -115,8 +115,8 @@ impl<'a> NemoModel<'a> {
             _repacked: packs.boxes,
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
+        if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &head.layer.ffn { self.pins.extend(pin_experts(&[*up_exps, *down_exps])); }
         self.mtp = Some(head);
-        self.pins.extend(pin_experts(g));
         Ok(())
     }
 

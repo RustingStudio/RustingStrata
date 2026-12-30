@@ -324,7 +324,11 @@ fn mxfp4_experts_match_tiles() {
 fn mxfp4_devroute_wide_shapes() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("NEMO_TEST_WIDE").is_none() {
-        for mode in ["all", "tight", "columns"] { if mode == "columns" && !columns_ok() { eprintln!("SKIP: {} reads no experts by column", bk()); continue; } child("mxfp4_devroute_wide_shapes", "NEMO_TEST_WIDE", mode, "wide shapes"); }
+        for mode in ["all", "tight", "columns", "pinned"] {
+            if mode == "pinned" && bk() != "hip" { continue; }
+            if mode == "columns" && !columns_ok() { eprintln!("SKIP: {} reads no experts by column", bk()); continue; }
+            child("mxfp4_devroute_wide_shapes", "NEMO_TEST_WIDE", mode, "wide shapes");
+        }
         return;
     }
     if !route_ok() { return; }
@@ -341,8 +345,11 @@ fn mxfp4_devroute_wide_shapes() {
     build_wide(&path, false);
     let tight = mode != "all";
     // The tight runs use the host-visible arena (`--arena`), so the decode admission copies experts from their arena
-    // homes (`dtod`) instead of through the staging ring.
-    let g = if tight {
+    // homes (`dtod`) instead of through the staging ring. `pinned` (HIP): from the registered pages of the file, the down experts by
+    // column in memory of their own.
+    // SAFETY: as above.
+    if mode == "pinned" { unsafe { std::env::set_var("STRATA_MLOCK_EXPERTS", "1") } }
+    let g = if tight && mode != "pinned" {
         Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap()
     } else { Gguf::open(&path).unwrap() };
     let (plain, exps) = sizes(&g);
@@ -380,7 +387,7 @@ fn mxfp4_devroute_wide_shapes() {
     if tight { assert!(cpu > 0 && cpu < all, "wide shapes: {layers} layers, {cpu} of {all} picks on the CPU"); }
     let by_col = rusting_strata::deepseek::mat::BY_COL.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     eprintln!("wide shapes ({mode}): runs by column {by_col:?}");
-    assert_eq!(by_col[1] > 0 && by_col[2] > 0, mode == "columns" && cfg!(all(target_arch = "x86_64", target_feature = "avx2")));
+    assert_eq!(by_col[1] > 0 && by_col[2] > 0, matches!(mode.as_str(), "columns" | "pinned") && cfg!(all(target_arch = "x86_64", target_feature = "avx2")));
     // An expert of the CPU worker rounds differently from the tiles, which moves these logits by up to 0.6 % at this prompt.
     for (i, (a, b)) in dev.iter().zip(&tiles).enumerate() {
         let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
