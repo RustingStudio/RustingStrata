@@ -11,7 +11,7 @@
 //! so a run says exactly which kernel is missing instead of computing silently wrong numbers.
 
 use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, MOE_GATE_X, SAME_X};
-use crate::cuda::{AMAX_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, rpw_from, gemv_block_from, tuned};
+use crate::cuda::{AMAX_PARTS, TOPK_MAX_K, TOPK_MAX_ROWS, TOPK_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, rpw_from, gemv_block_from, tuned};
 use crate::quant::GgmlType;
 use anyhow::{Context, bail};
 use std::any::Any;
@@ -132,7 +132,7 @@ pub struct Gpu {
     gemmi_r: bool,
     gemmi_r_runs: std::sync::atomic::AtomicUsize,
     dp4a: bool,
-    /// `argmax_rows` partials.
+    /// Scratch of `argmax_rows` (its partials) and `topk_rows` (its output, then its partials).
     am: Buf,
     /// Scratch of the multi-block QSA selection (`qsa_sel_*` in kernels.cu): `QSEL_ROW` ints for each of `QSEL_ROWS`
     /// rows. Made zeroed with the backend, because a step cannot allocate while its graph records, and the kernels
@@ -618,7 +618,8 @@ impl Gpu {
             fns.insert(name, f);
         }
         // argmax_part writes an int2 (8 bytes) per partial: AMAX_PARTS per row, up to 64 rows.
-        let am_buf = alloc_raw(&hip, None, 64 * AMAX_PARTS * 8)?;
+        // `topk_rows` puts rows * k pairs of 8 bytes there, then TOPK_PARTS times as many partials.
+        let am_buf = alloc_raw(&hip, None, (64 * AMAX_PARTS * 8).max(TOPK_MAX_ROWS * TOPK_MAX_K * (1 + TOPK_PARTS) * 8))?;
         let qsel = alloc_raw(&hip, None, QSEL_ROWS * QSEL_ROW * 4)?;
         hip.check(unsafe { (hip.memset_async)(qsel.addr() as *mut c_void, 0, qsel.len(), stream) }, "hipMemsetAsync(qsel)")?;
         // Pinned ring for large host-to-device copies.
@@ -1874,6 +1875,26 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
+        if k == 0 || k > n || k > TOPK_MAX_K || rows == 0 || rows > TOPK_MAX_ROWS || n > i32::MAX as usize {
+            return Ok(None);
+        }
+        let n_out = rows * k;
+        let out = self.ptr(&self.am);
+        let part = out + (n_out * 8) as u64;
+        launch!(self, "topk_part", cfg((TOPK_PARTS as u32, rows as u32), 256, 0), x, n as i32, k as i32, part);
+        launch!(self, "topk_rows", cfg((rows as u32, 1), 256, 0), part, n as i32, k as i32, TOPK_PARTS as i32, out);
+        let mut raw = [[0i32; 2]; TOPK_MAX_ROWS * TOPK_MAX_K];
+        let dst = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n_out * 8) };
+        self.dtoh(&self.am, 0, dst)?;
+        let mut res = Vec::with_capacity(n_out);
+        for &[vb, idx] in &raw[..n_out] {
+            if idx < 0 || idx as usize >= n { return Ok(None); }
+            res.push((idx as u32, f32::from_bits(vb as u32)));
+        }
+        Ok(Some(res))
+    }
+
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
         launch!(self, "l2_norm", cfg((rows as u32, 1), 128, 0), x, n as i32, per as i32, stride as i32, eps);
         Ok(())
@@ -2767,6 +2788,72 @@ mod tests {
         g.sync().unwrap();
         let got: Vec<i32> = g.get(&bo, 0, rows).unwrap();
         assert_eq!(got, want);
+    }
+
+    /// `topk_rows` against a `total_cmp` sort, bit for bit (NaN included): every row count, the k around the kernel's
+    /// two register sizes (16 and 32), lengths below one block and the real vocabulary, ties, and rows whose largest
+    /// values all land on one thread.
+    #[test]
+    fn topk_rows_matches_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let check = |what: &str, x: &[f32], n: usize, rows: usize, ks: &[usize]| {
+            let bx = g.alloc(4 * x.len()).unwrap();
+            g.put(x, &bx, 0).unwrap();
+            let sorted: Vec<Vec<u32>> = x.chunks_exact(n).map(|row| {
+                let mut i: Vec<u32> = (0..n as u32).collect();
+                i.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+                i.truncate(TOPK_MAX_K);
+                i
+            }).collect();
+            for &k in ks {
+                let got: Vec<(u32, u32)> = g.topk_rows(bx.addr(), n, rows, k).unwrap().expect("within the bounds")
+                    .into_iter().map(|(i, v)| (i, v.to_bits())).collect();
+                let want: Vec<(u32, u32)> = (0..rows).flat_map(|r| sorted[r][..k].iter().map(move |&i| (r, i)))
+                    .map(|(r, i)| (i, x[r * n + i as usize].to_bits())).collect();
+                assert_eq!(got, want, "{what}: {rows} rows of {n}, k {k}");
+            }
+        };
+        let mut st = 77u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); st >> 8 };
+        let ks = [1usize, 10, 16, 17, 20, 32];
+        for rows in 1..=TOPK_MAX_ROWS {
+            let n = 1000 + rows;
+            let x: Vec<f32> = (0..rows * n).map(|_| rnd() as f32 / 1e6 - 8.0).collect();
+            check("random", &x, n, rows, &ks);
+            // Values 0..16: nearly every row ties at each rank.
+            let x: Vec<f32> = (0..rows * n).map(|_| (rnd() % 16) as f32).collect();
+            check("ties", &x, n, rows, &ks);
+        }
+        for n in [32usize, 33, 255, 257, 8192] {
+            let x: Vec<f32> = (0..3 * n).map(|_| rnd() as f32 / 1e6 - 8.0).collect();
+            check("short", &x, n, 3, &ks);
+        }
+        check("k = n", &[3.0, 1.0, 2.0], 3, 1, &[3]);
+        let (n, rows) = (248_320usize, TOPK_MAX_ROWS);
+        let mut x: Vec<f32> = (0..rows * n).map(|_| rnd() as f32 / 1e6 - 8.0).collect();
+        // Row 0: 31 values on thread 0 of block 0 (it reads every 32 * 256th), and the last index.
+        for m in 0..31 { x[m * 8192] = 100.0 + (m * 7 % 31) as f32; }
+        x[n - 1] = 99.0;
+        x[n + 500] = 50.0; x[n + 100] = 50.0; x[n + 90_000] = 50.0;
+        check("vocabulary", &x, n, rows, &ks);
+        // NaN of both signs, infinities and signed zeros come back as total_cmp orders them; the sampler refuses them.
+        let mut x: Vec<f32> = (0..2 * n).map(|_| rnd() as f32 / 1e6 - 8.0).collect();
+        for (i, v) in [(5, f32::NAN), (700, f32::NAN), (9, f32::INFINITY), (11, f32::NEG_INFINITY), (12, f32::from_bits(0xffff_ffff))] { x[i] = v; }
+        for (i, v) in x[n..].iter_mut().enumerate() { *v = [f32::NEG_INFINITY, -0.0, 0.0, f32::from_bits(0xffff_ffff)][i % 4]; }
+        check("non-finite", &x, n, 2, &ks);
+        check("lowest NaN", &[f32::from_bits(0xffff_ffff); 40], 40, 1, &ks);
+    }
+
+    #[test]
+    fn topk_rows_outside_its_bounds_is_none() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let b = g.alloc(4 * 64 * (TOPK_MAX_ROWS + 1)).unwrap();
+        for (n, rows, k) in [(64, 1, 0), (64, 0, 1), (0, 1, 1), (8, 1, 9), (64, 1, TOPK_MAX_K + 1), (64, TOPK_MAX_ROWS + 1, 1), (i32::MAX as usize + 1, 1, 1)] {
+            assert!(g.topk_rows(b.addr(), n, rows, k).unwrap().is_none(), "{rows} rows of {n}, k {k}");
+        }
+        assert_eq!(g.topk_rows(b.addr(), 64, TOPK_MAX_ROWS, TOPK_MAX_K).unwrap().unwrap().len(), TOPK_MAX_ROWS * TOPK_MAX_K);
     }
 
     /// `--backend hip` reaches this backend through `backend::open`, the path the CLI takes.

@@ -426,9 +426,9 @@ type Lazy = std::sync::Mutex<Option<CudaSlice<u8>>>;
 struct Graph(CudaGraph);
 
 pub(crate) const AMAX_PARTS: usize = 64;
-const TOPK_PARTS: usize = 32;
-const TOPK_MAX_ROWS: usize = 16;
-const TOPK_MAX_K: usize = 32;
+pub(crate) const TOPK_PARTS: usize = 32;
+pub(crate) const TOPK_MAX_ROWS: usize = 16;
+pub(crate) const TOPK_MAX_K: usize = 32;
 unsafe impl Send for Graph {}
 
 /// `--llama-numerics`: quantize activations like llama.cpp's CPU q8_K (one scale per 256) for every integer matmul,

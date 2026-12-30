@@ -4059,6 +4059,8 @@ impl<'a> GpuModel<'a> {
             self.verify_run(toks)?;
             let t = self.tail();
             let mut tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
+            // Without a top-k nothing has waited for the step yet, and `finish` and `after_forward` read what it wrote.
+            if tk.is_none() { t.gpu.sync()?; }
             if t.finish(toks.len(), gq_min(self.pos, toks.len()), None)? {
                 tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
             }
