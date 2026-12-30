@@ -155,8 +155,10 @@ impl NemoModel<'_> {
         self.rows = hs;
         self.route_end();
         if std::env::var_os("STRATA_DS_PROF").is_some() {
+            let (hits, total) = prof_hits_delta();
+            prof_refused();
             eprintln!("PROF {nt} at {p0}: {:.1} ms (admission {:.1}), {} GPU round trips [experts chosen on the card], experts in VRAM {} of {}, admitted {}, CPU worker {:.1} ms so far", t0.elapsed().as_secs_f64() * 1e3,
-                ADMIT_NS.swap(0, Relaxed) as f64 / 1e6, crate::deepseek::mat::TRIPS.swap(0, Relaxed), HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed), WORKER_NS.load(Relaxed) as f64 / 1e6);
+                ADMIT_NS.swap(0, Relaxed) as f64 / 1e6, crate::deepseek::mat::TRIPS.swap(0, Relaxed), hits, total, ADMITS.swap(0, Relaxed), WORKER_NS.load(Relaxed) as f64 / 1e6);
         }
         Some(logits)
     }

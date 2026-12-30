@@ -7431,7 +7431,7 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
         Runner::Own(_) => {
             s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2);
-            s.experts = rusting_strata::nemochonk::forward::expert_hits_opt().map(|(h, t)| (h, t - h));
+            s.experts = rusting_strata::nemochonk::forward::expert_hits_opt().map(|(h, t)| (h, t.saturating_sub(h)));
         }
         _ => {}
     }
@@ -7583,7 +7583,7 @@ fn format_done_line(key_name: &str, last: &serve::Last, experts: &str, drafts: &
 
 /// The done line's expert suffix from two `expert_hits` snapshots: empty when nothing was routed in between.
 fn hit_rate_suffix(before: (u64, u64), after: (u64, u64)) -> String {
-    if after.1 > before.1 { format!(", expert hit rate {:.1}%", 100.0 * (after.0 - before.0) as f64 / (after.1 - before.1) as f64) } else { String::new() }
+    if after.1 > before.1 { format!(", expert hit rate {:.1}%", 100.0 * after.0.saturating_sub(before.0) as f64 / (after.1 - before.1) as f64) } else { String::new() }
 }
 
 fn llama_timings(l: &serve::Last, drafts: Option<(usize, usize)>) -> serde_json::Value {
