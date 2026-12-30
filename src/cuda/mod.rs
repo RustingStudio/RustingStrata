@@ -204,6 +204,7 @@ pub struct Gpu {
     graphs_full: AtomicBool,
     /// Set while `graph` is recording `f` on the stream.
     capturing: AtomicBool,
+    blas: std::sync::OnceLock<Option<blas::DenseBlas>>,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// one while the GPU works (expert streaming in prefill). Head offset and the regions queued copies still read.
     ring: std::sync::Mutex<UploadRing<PinnedHostSlice<u8>, CudaEvent>>,
@@ -1136,6 +1137,8 @@ macro_rules! launch {
     }};
 }
 
+mod blas;
+
 /// rms_norm_rope's block: 128 threads for a head of 128 or less (the threads past n held 0 for block_sum, so the bits
 /// are the same), else 256.
 fn nr_block(n: usize) -> u32 { if n <= 128 { 128 } else { 256 } }
@@ -1264,7 +1267,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1426,6 +1429,13 @@ impl Gpu {
         // Without SAME_X x may hold new rows: the f16 copy of an earlier gemmm_* must not serve a later SAME_X GEMM
         // (an int8 or tile-list GEMM converts nothing, so its x would match the old key).
         if !same { *self.xk.lock().unwrap() = None; }
+        // The q8 lock also serializes submission to the shared cuBLAS scratch on the main stream.
+        if nd >= 1024 && tiles == 0 && !batched && !moe_gate && n0 == usize::MAX
+            && self.try_blas(ty, rows, cols, wd, nd, x, x_stride, y, y_stride, act, w_scale)?
+        {
+            if !same { q8.1 = None; }
+            return Ok(());
+        }
         // The int8 path loads q8 rows 16 bytes at a time: their stride (cols * 11 / 8) is aligned only for cols % 128 == 0.
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would land on different streams): when
         // the cached q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel. Volta and Turing have no int8 tensor-core mma: there the
@@ -2011,6 +2021,7 @@ impl Backend for Gpu {
             graphs: Default::default(),
             graphs_full: Default::default(),
             capturing: Default::default(),
+            blas: Default::default(),
             ring,
             marks: Default::default(), host_events: Default::default(), timeline: Default::default(),
             done,
@@ -2563,7 +2574,10 @@ impl Backend for Gpu {
     }
 
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
+        // Short attention heads leave most of a 512-thread block idle. Past n the
+        // reduction only sees zeros, so trimming whole warps preserves its order.
+        let block = if n <= 256 && rows >= 256 { nr_block(n) } else { 512 };
+        launch!(self, "rms_norm", cfg((rows as u32, 1), block, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
         Ok(())
     }
 

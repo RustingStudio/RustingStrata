@@ -5438,3 +5438,89 @@ fn gemm_f16_acc_reports_error() {
     }
     assert!(tested > 0 && differed > 0, "expected f16_acc path to run and differ from FP32 ({tested} tested, {differed} differed)");
 }
+
+/// Exact FP16 inputs make the CUDA prefill result independent of reduction order.
+/// Run with STRATA_CUDA_BLAS=1 to cover the optional path as well as the short fallback.
+#[test]
+fn cuda_dense_prefill_strides_and_activations() {
+    let (rows, cols) = (264, 512);
+    let (xs, ys) = (cols + 4, rows + 8);
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" { continue; }
+        let gpu = &*gpu;
+        let mut data = vec![0u8; rows * cols * 2];
+        for r in 0..rows {
+            let at = 2 * (r * cols + (r * 7) % cols);
+            data[at..at + 2].copy_from_slice(&0x3f80u16.to_le_bytes()); // BF16 1
+        }
+        let w = gpu.upload(&Tensor { ty: GgmlType::BF16, cols, rows, data: &data, scale: 0.5 }).unwrap();
+        for n in [1023, 1024, 1025] {
+            let input: Vec<f32> = (0..n * xs).map(|i| (i % 31) as f32 - 15.0).collect();
+            let x = up(gpu, &input);
+            for act in [0, 1, 2] {
+                let y = up(gpu, &vec![1.0f32; n * ys]);
+                gpu.gemm_dense(&w, n, x.addr(), xs, y.addr(), ys, act).unwrap();
+                let got = down::<f32>(gpu, &y);
+                for i in 0..n {
+                    for r in 0..rows {
+                        let v = 0.5 * input[i * xs + (r * 7) % cols];
+                        let want = match act { 0 => v, 1 => v / (1.0 + (-1.0f32).exp()), _ => v + 1.0 };
+                        assert!((got[i * ys + r] - want).abs() < 1e-5, "n={n} act={act} token={i} row={r}");
+                    }
+                    assert!(got[i * ys + rows..(i + 1) * ys].iter().all(|&v| v == 1.0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cuda_prompt_rms_norm_matches_short_calls() {
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" { continue; }
+        let gpu = &*gpu;
+        for n in [64, 96, 128, 160, 256, 320] {
+            let input = xs(n * 256);
+            let w = up(gpu, &xs(n));
+            let full = up(gpu, &input);
+            let split = up(gpu, &input);
+            gpu.rms_norm(full.addr(), n, w.addr(), full.addr(), n, n, 256, 1e-6).unwrap();
+            for offset in [0, 128] {
+                let p = split.addr() + (4 * n * offset) as u64;
+                gpu.rms_norm(p, n, w.addr(), p, n, n, 128, 1e-6).unwrap();
+            }
+            let a = down::<f32>(gpu, &full);
+            let b = down::<f32>(gpu, &split);
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "width {n}");
+        }
+    }
+}
+
+/// With 128 MiB scratch the SwiGLU product spans two tiles. Check both ends of
+/// every sampled token and the boundary, including the short last tile.
+#[test]
+fn cuda_dense_prefill_q8_tiled_swiglu() {
+    if std::env::var("STRATA_CUDA_BLAS").as_deref() != Ok("1") { return; }
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" { continue; }
+        let gpu = &*gpu;
+        let (n, rows, cols) = (2048, 14344, 512);
+        let mut data = vec![0u8; rows * cols / 32 * 34];
+        for r in 0..rows {
+            let at = r * (cols / 32) * 34;
+            data[at..at + 2].copy_from_slice(&0x3c00u16.to_le_bytes()); // FP16 1
+            data[at + 2] = (1 + r % 5) as u8;
+        }
+        let w = gpu.upload(&Tensor { ty: GgmlType::Q8_0, cols, rows, data: &data, scale: 1.0 }).unwrap();
+        let x = up(gpu, &vec![1.0f32; n * cols]);
+        let y = gpu.zeros::<f32>(n * rows).unwrap();
+        gpu.gemm_dense(&w, n, x.addr(), cols, y.addr(), rows, 0).unwrap();
+        gpu.gemm_dense(&w, n, x.addr(), cols, y.addr(), rows, SAME_X | 1).unwrap();
+        for token in [0, 1, n - 1] {
+            for (r, got) in gpu.get::<f32>(&y, token * rows, rows).unwrap().into_iter().enumerate() {
+                let v = (1 + r % 5) as f32;
+                assert!((got - v * v / (1.0 + (-v).exp())).abs() < 1e-4, "{token} {r} {got}");
+            }
+        }
+    }
+}
