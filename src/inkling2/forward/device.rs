@@ -348,7 +348,7 @@ fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt:
 /// `k_row`/`v_row` are the bytes one cell's K (or V) row takes in the active KV format, so the pool is laid out like
 /// `DSlot` (value offset `(pos * nkv + kh) * hd + col`). Step B drives it per layer.
 fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<crate::kv_runtime::KvRuntime> {
-    if !crate::kv_stream::enabled() { return None; }
+    if !crate::kv_stream::enabled() || be.name() == "metal" { return None; }
     // The paged kernels implement modes 0..3 (f16/q8/q4/q2); turbo modes and q5 are not paged.
     if crate::cuda::kv_k_mode() >= 4 || crate::cuda::kv_v_mode() >= 4 { return None; }
     if crate::cuda::llama_numerics() { return None; }

@@ -1799,7 +1799,7 @@ impl<'a> GpuModel<'a> {
         // DFlash (its own draft machinery over the main model's states) and a draft without an MTP head do not.
         let mtp_ok = k == 0 || (c.n_nextn > 0 && c.dflash.is_none());
         let grow_moe = std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0");
-        let mut paged_kv = kv_stream && ns == 1 && !grow && mtp_ok && !host_kv && !unsupported_kv && !crate::cuda::llama_numerics()
+        let mut paged_kv = kv_stream && gpu.name() != "metal" && ns == 1 && !grow && mtp_ok && !host_kv && !unsupported_kv && !crate::cuda::llama_numerics()
             && c.arch != "minicpm5_moe" && !grow_moe;
         // The in-file MTP head (il == n_layer) can ride the pool as logical layer n_pl too — opt-in
         // (--kv-stream-mtp, STRATA_KV_STREAM_MTP): its KV then shares the pool's slots, the ping-pong ring banks
@@ -1812,11 +1812,11 @@ impl<'a> GpuModel<'a> {
             && k > 0 && c.n_nextn > 0 && range.end == c.n_layer
             && c.eagle3.is_none() && !crate::host_attn::on_host(c.n_layer);
         if kv_stream && !paged_kv {
-            let why = if ns > 1 { format!("--parallel {ns} slots") }
+            let why = if gpu.name() == "metal" { "Metal".to_string() } else if ns > 1 { format!("--parallel {ns} slots") }
                 else if k > 0 { "a draft model".to_string() } else if host_kv { "host-KV layers".to_string() }
                 else if crate::cuda::llama_numerics() { "--llama-numerics".to_string() }
                 else if c.arch == "minicpm5_moe" { "MiniCPM5".to_string() }
-                else if grow_moe { "STRATA_KV_GROW_MOE".to_string() }
+                else if grow { "dynamic KV growth".to_string() } else if grow_moe { "STRATA_KV_GROW_MOE".to_string() }
                 else { "unsupported KV modes (turbo/q5)".to_string() };
             crate::say!("gpu_model: --kv-stream is not used here ({why}); the contiguous caches are");
         }
@@ -2823,7 +2823,6 @@ impl<'a> GpuModel<'a> {
             Some(rt) => (0..rt.pool.layout.n_layers).map(|_| gpu.alloc(rt.pool.layout.n_pages * 4)).collect::<anyhow::Result<Vec<_>>>()?,
             None => Vec::new(),
         };
-        crate::weights::trim_working_set();
         let cache = pin_guard.cache.take();
         let pinned_host = std::mem::take(&mut pin_guard.pinned_host);
         drop(pin_guard);
