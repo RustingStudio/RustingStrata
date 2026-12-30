@@ -8,8 +8,6 @@ step and no ggml, and it has a chat page and an OpenAI-compatible server.
 
 ## Supported models
 
-**Sampling and greedy decoding**
-
 [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),
 [Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb), [MiniCPM5](docs/MODELS.md#minicpm5-15b-a25b),
@@ -17,11 +15,8 @@ step and no ggml, and it has a chat page and an OpenAI-compatible server.
 [SenseNova-Loop](docs/MODELS.md#sensenova-loop), [Recursive Flint](docs/MODELS.md#recursive-flint),
 [Inkling 2 Mini](docs/MODELS.md#inkling-2-mini-iq4_nl-176-gb),
 [NemoChonk Nano](docs/MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb),
-[SparkV1.1 50M](docs/MODELS.md#sparkv11-50m-chat), [Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m)
-and [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0).
-
-**Greedy decoding only**
-
+[SparkV1.1 50M](docs/MODELS.md#sparkv11-50m-chat), [Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m),
+[Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0),
 [Gemma 4](docs/MODELS.md#gemma-4-26b-a4b-ud-q4_k_xl-17-gb),
 [DeepSeek-V4.1-Flash](docs/MODELS.md#deepseek-v41-flash-iq2_xxs-249-gb),
 [GLM-5.3-Flash](docs/MODELS.md#glm-53-flash-ud-q2_k_xl-119-gb),
@@ -30,7 +25,7 @@ and [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0).
 [GigaChat 4](docs/MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb),
 [Raon-1 mini](docs/MODELS.md#raon-1-mini),
 [Nemotron-Labs-Cascade-3-30B-A3B](docs/MODELS.md#nemotron-labs-cascade-3-30b-a3b),
-[Muse Glimmer 1.5](docs/MODELS.md#muse-glimmer-15-30b).
+and [Muse Glimmer 1.5](docs/MODELS.md#muse-glimmer-15-30b).
 
 See the [model table](docs/MODELS.md#architectures) for GPU support, decoding options and limits per model.
 
