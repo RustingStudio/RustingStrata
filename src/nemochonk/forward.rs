@@ -998,6 +998,11 @@ impl<'a> NemoModel<'a> {
         self.rows.clear();
         if let Some(h) = &mut self.mtp { h.reset(); }
         *self.uses.lock().unwrap() = Default::default();
+        // The experts get the room of the rows back; with `--fixed-experts` none would come, and the next context takes it.
+        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() {
+            let mut d = d.lock().unwrap();
+            if d.follows_text() { d.tier_grow(false); }
+        }
     }
 
     /// Snapshot the state after `toks` for `restore` (see `Checkpoint`): the recurrent states come from where they
@@ -1686,9 +1691,22 @@ impl<'a> NemoModel<'a> {
     fn reseed_experts(&mut self) {
         // Copies still planned for a slot must not land on what it takes now.
         self.flush_route();
-        // Tokens on the device route choose who leaves by lookups of their own (`Dev::note_device_picks`), in which the experts
-        // copied here would count as never used and go first.
-        if self.can_route(1) { self.uses = Default::default(); return; }
+        // Tokens on the device route choose who leaves by lookups of their own (`Dev::note_device_picks`): the prompt's count there, and
+        // the experts it used come as the reply misses them. HIP counts the decode tokens' only (`Dev::follows_text`).
+        if self.can_route(1) {
+            let (uses, nt) = std::mem::take(&mut *self.uses.lock().unwrap());
+            let follows = crate::deepseek::mat::dev::get().is_some_and(|d| d.lock().unwrap().follows_text());
+            if nt == 0.0 || !follows || !self.admits() { return; }
+            let (ne, mut picks) = (self.cfg.n_expert, vec![]);
+            for il in 0..uses.len() / ne {
+                let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layer_at(il).ffn else { continue };
+                for e in (0..ne).filter(|e| uses[il * ne + e] > 0.0) {
+                    for m in [up_exps, down_exps] { picks.push((m.expert_host(e, ne).data.as_ptr() as usize, uses[il * ne + e])); }
+                }
+            }
+            if let Some(d) = crate::deepseek::mat::dev::get() { d.lock().unwrap().note_prompt_picks(&picks, nt); }
+            return;
+        }
         let max: usize = std::env::var("STRATA_NEMO_RESEED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
         let (uses, nt) = std::mem::take(&mut *self.uses.lock().unwrap());
         if self.cold.active() || self.fixed || max == 0 || nt < 64.0 || std::env::var_os("STRATA_NEMO_NOADMIT").is_some() { return; }
@@ -1758,6 +1776,8 @@ impl<'a> NemoModel<'a> {
         let (n, nt) = (self.cfg.n_embd, toks.len());
         let p0 = self.toks.len();
         self.toks.extend_from_slice(toks);
+        // Room on the card that this process gave back, once the driver counts it.
+        if let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_catch_up(); }
         // The step the card has started already.
         if nt == 1 && want && let Some(a) = self.ahead.take_if(|a| a.p0 == p0) {
             let mut emb = vec![0f32; n];
@@ -3464,7 +3484,7 @@ impl<'a> NemoModel<'a> {
             let mut side = |n: usize| (0..2 * most).map(|_| place(n, &d)).collect::<Option<Vec<u64>>>();
             side(ub).and_then(|u| Some(u.into_iter().zip(side(db)?).collect()))
         } else { (0..2 * most).map(|_| Some((place(ub, &d)?, place(db, &d)?))).collect() };
-        let back = |d: &mut dev::Dev| { unsafe { d.restore(&[]) }; };
+        let back = |d: &mut dev::Dev| { unsafe { d.restore(&[], false, false) }; };
         let Some(places) = places else { drop(spare); back(&mut d); return None };
         let end = d.tier_give_back(usize::MAX);
         // Per layer: the kept experts' slots, the others' places in the staging half of the layer, filled from the arena.
@@ -3539,14 +3559,16 @@ impl<'a> NemoModel<'a> {
 
     /// The end of a prompt, when decode resumes: the prompt's buffers are freed (`drop_chunk`; those of a chunk without a
     /// loan stay, `chunk_stays`), the lent slots get their experts back, then the budget's room that is left takes the experts the prompt
-    /// routed most tokens to (`Dev::restore`).
+    /// routed most tokens to (`Dev::restore`). Before tokens on the device route the prompt's experts come first.
     fn lend_end(&mut self) {
         let l = self.lend.lock().unwrap().take();
         if l.is_some() || self.cdev.is_some() && !self.chunk_stays { self.drop_chunk(); }
         let Some(l) = l else { return };
         let Some(dv) = crate::deepseek::mat::dev::get() else { return };
         let t = std::time::Instant::now();
+        let route = self.admits() && self.can_route(1);
         let mut d = dv.lock().unwrap();
+        let fill_first = route && d.follows_text();
         let Lend { spare, moe, uses, .. } = l;
         let mut order: Vec<(u32, usize, usize)> = vec![];
         for (il, m) in moe.iter().enumerate() {
@@ -3566,7 +3588,7 @@ impl<'a> NemoModel<'a> {
         let _ = d.parts[0].be.sync();
         drop(spare);
         // SAFETY: the lent and the listed matrices are this model's, whose file stays mapped while it lives.
-        let mut n = unsafe { d.restore(&fill) };
+        let mut n = unsafe { d.restore(&fill, self.held, fill_first) };
         // Experts of several sizes leave gaps that some no longer fit in. A settled placement is then packed anew: all of it
         // out of the arena and in again, one after the other.
         if self.held {
@@ -3575,7 +3597,7 @@ impl<'a> NemoModel<'a> {
             if ms.iter().any(|m| !d.resident(m)) {
                 d.lend(&ms);
                 d.lent_free();
-                n += unsafe { d.restore(&fill) };
+                n += unsafe { d.restore(&fill, self.held, false) };
             }
         }
         drop(d);
@@ -3643,7 +3665,7 @@ impl<'a> NemoModel<'a> {
         let Some((freed, gone)) = self.away.take() else { return };
         let mut d = dv.lock().unwrap();
         // SAFETY: the matrices are this model's, whose file stays mapped while it lives.
-        unsafe { if d.tier_portion() > 0 { d.restore(&[]); } else { d.unrelease(freed, &gone); } }
+        unsafe { if d.tier_portion() > 0 { d.restore(&[], self.held, false); } else { d.unrelease(freed, &gone); } }
     }
 
     /// The latent sums of a MoE layer: normed, projected back up, and the shared expert's rows added.

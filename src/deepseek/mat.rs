@@ -247,10 +247,13 @@ pub(crate) mod dev {
         gdn: std::collections::HashMap<usize, Buf>,
         /// Use counts of expert matrices that missed, keyed like `ex` and halved with the slots' counts (see `admit`).
         seen: std::collections::HashMap<usize, f32>,
-        /// Device-route cache policy after Basalt's Mistral5 tier (`ExpertTier`): lookups per expert matrix (capped
-        /// at 15; every lookup counts, hits too) with the tick of the last lookup, miss counts that earn a slot at 2
-        /// (then start over), and the token count driving their halving (lookup counts 256, miss counts 128 tokens).
-        looks: KeyMap<(u16, u64)>,
+        /// Device-route cache policy after Basalt's Mistral5 tier (`ExpertTier`): lookups per expert matrix (every lookup counts, hits and
+        /// a prompt's too) with the tick of the last lookup.
+        looks: KeyMap<(f64, u64)>,
+        /// What a pick counts now: it grows instead of the counts before it shrinking (`note_device_picks`). Stays 1 where
+        /// the cache does not follow the text (`follows_text`).
+        look: f64,
+        /// HIP: miss counts that earn a slot at 2 and then start over (`miss_earns_slot`), halved every 128 tokens.
         miss_n: KeyMap<u16>,
         dev_tick: u64,
         dev_tok0: u64,
@@ -261,11 +264,16 @@ pub(crate) mod dev {
         /// by `restore`. While some are lent, a miss takes no free room.
         lent: Vec<(u32, usize, GpuTensor, u64, f32)>,
         lending: bool,
+        /// The arena could not take all its room back yet: some of what this process freed was still to come (`tier_grow`).
+        tier_short: bool,
         /// The first GPU's free bytes and heap usage when it was opened (`room_left`).
         free0: usize,
         used0: usize,
-        /// Absolute ceiling for the first GPU's weight budget (`STRATA_DS_GPU_EXPERTS`): what the expert arena is sized to.
+        /// Absolute ceiling for the first GPU's weight budget (`STRATA_DS_GPU_EXPERTS`).
         cache_limit: usize,
+        /// The weight budget was set by hand (`STRATA_DS_GPU_EXPERTS`, `STRATA_DS_GPU_FRACTION`): `cache_limit` then binds the
+        /// arena of a card whose prompts borrow it, which else takes all the room there is.
+        by_hand: bool,
         /// Host pages registered with the first GPU (`HostPins`).
         pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
         /// Allocation-time `Part.bytes` charge for each non-arena `Part.ts` slot id `(d << SHIFT) | at`.
@@ -473,9 +481,12 @@ pub(crate) mod dev {
     /// search does not rescan the resident list for every candidate.
     #[derive(Default)]
     pub struct TierVictims { shapes: Vec<((u32, usize, usize), TierList)>, tick: u64, len: usize, built: bool }
-    /// Positions of one shape sorted by `(lookups << 96) | (tick << 32) | position`, taken from the front.
+    /// Positions of one shape sorted by `(lookups << 64) | (tick << 24) | position` (the lookups as the bits of a positive f64, which
+    /// sort as it does), taken from the front.
     #[derive(Default)]
     struct TierList { rows: Vec<u128>, at: usize }
+    /// The lookups a missed expert must have over the one that leaves for it (`Dev::admit_basalt`).
+    const LEAD: f64 = 3.0;
     /// Multiply-only hasher for the `usize` keys of the tier policy's lookup maps (the victim index looks up every
     /// resident matrix once a token; SipHash made that scan the largest part of the admission).
     #[derive(Default)]
@@ -790,7 +801,8 @@ pub(crate) mod dev {
                 total -= p.budget;
             }
         }
-        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, cache_limit, ..Default::default() })
+        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, cache_limit,
+            by_hand: gb.is_some() || std::env::var_os("STRATA_DS_GPU_FRACTION").is_some(), ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
@@ -842,16 +854,18 @@ pub(crate) mod dev {
         }
         /// Bind portions at the range's end while the card has room for them beside `leave` bytes. The room is this
         /// process's count, which sees a free at once, and the kernel driver's, which sees it a moment later: where only
-        /// the second lacks it, it is waited for (`FREE_SETTLE` in all).
-        fn grow(&mut self, be: &dyn Backend, leave: usize) {
+        /// the second lacks it, `wait` waits for what this process freed itself (`Count::settled`).
+        fn grow(&mut self, be: &dyn Backend, leave: usize, wait: bool) {
+            let t = std::time::Instant::now();
             let r = self.range.clone();
             let (free0, used0, keep) = (self.free0, self.used0, self.keep);
             let (from, done) = crate::gpu_arena::grow_portions(
                 &*r,
-                be,
-                |b| b.mem_used().map_or(usize::MAX, |u| Dev::room_from_usage(free0, used0, u, keep)),
+                || be.mem_used().map_or(usize::MAX, |u| Dev::room_from_usage(free0, used0, u, keep)),
+                &crate::gpu_arena::Count { free: || be.free_now(), returning: || rows::returning(be, t) },
                 leave,
                 keep,
+                wait,
             );
             if let Err(e) = done { crate::detail!("expert cache: the arena stays at {} MiB: {e:#}", r.bound() >> 20); }
             if r.bound() > from { self.give(r.addr() + from as u64, r.bound() - from); }
@@ -1190,9 +1204,8 @@ pub(crate) mod dev {
             Some((now, self.tensor(id).ptr))
         }
         /// Give the expert cache of a single Vulkan or HIP card its arena (`SlotArena`) for slots of `unit` bytes, when it
-        /// has none yet: as large as the cache may get (the requested weight budget less what the budget already
-        /// counts; where prompts borrow nothing, the budget that leaves the reserve of their buffers), less what must stay
-        /// free for the session's rows. The budget becomes what the arena holds. False
+        /// has none yet: an address range as large as the cache may get (`arena_limit`), bound as far as the card has room
+        /// (on Vulkan beside a decode step's buffers). The budget becomes what the arena holds. False
         /// where the cache keeps one buffer per matrix (another backend, more than one GPU, no room, no memory in
         /// portions, `Backend::portions`); prompts borrow nothing from it then.
         pub fn tier_open(&mut self, unit: usize) -> bool {
@@ -1201,13 +1214,14 @@ pub(crate) mod dev {
             self.reclaim();
             let unit = unit.next_multiple_of(SLOT_ALIGN);
             let keep = self.room_kept();
-            let want = self.arena_limit(TIER_LENDS.load(std::sync::atomic::Ordering::Relaxed)).saturating_sub(self.parts[0].bytes).min(self.room_left().saturating_sub(5 << 29)) / unit * unit;
+            let want = self.arena_limit(TIER_LENDS.load(std::sync::atomic::Ordering::Relaxed)) / unit * unit;
             if want < unit { return false; }
             let be = &*self.parts[0].be;
             let range = be.portions(want, PORTION, false).unwrap_or_else(|e| { crate::detail!("expert cache: no address range: {e:#}"); None });
             let Some(range) = range else { return false };
+            let leave = if self.follows_text() { DECODE_ROOM } else { 0 };
             let mut a = SlotArena::new(range, self.free0, self.used0, keep);
-            a.grow(be, 0);
+            a.grow(be, leave, true);
             if a.free_bytes() < unit { return false; }
             crate::detail!("expert cache: an arena of {} MiB in portions of {} MiB, {} MiB bound, for slots of {} KiB", want >> 20, PORTION >> 20, a.free_bytes() >> 20, unit >> 10);
             let p = &mut self.parts[0];
@@ -1221,14 +1235,36 @@ pub(crate) mod dev {
         pub fn tier_portion(&self) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).range.portion()) }
         /// Give up to `want` bytes of free portions at the arena's end back to the driver (`SlotArena::give_back`).
         pub fn tier_give_back(&mut self, want: usize) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).give_back(want)) }
-        /// Bind what the arena gave back again, as far as the card has room beside a decode step's buffers.
-        fn tier_grow(&mut self) {
-            if let (Some(t), Some(p)) = (tier(), self.parts.first()) { t.lock().unwrap_or_else(|e| e.into_inner()).grow(&*p.be, DECODE_ROOM); }
-        }
-        /// `tier_grow` where the card has the room now, without a wait for memory that other programs still hold; nothing while a
-        /// prompt borrows, whose buffers take that room.
+        /// Whether the expert cache of the device route follows the text and fills the card: a prompt's lookups count, the
+        /// counts fade within some hundred tokens, and the arena takes all the room there is. HIP counts and sizes as its
+        /// device route was written: whole lookups halved every 256 tokens, a slot after two misses, within the budget.
+        pub fn follows_text(&self) -> bool { self.parts.first().is_none_or(|p| p.be.name() != "hip") }
+        /// At a prompt's start, the room that other programs gave back goes to the experts again. On HIP only where the
+        /// card has it now, without a wait for memory that they still hold.
         pub fn tier_regrow(&mut self) {
-            if tier().is_some() && !self.lending && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(); }
+            if self.follows_text() || tier().is_some() && !self.lending && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(false); }
+        }
+        /// Bind what the arena gave back again, as far as the card has room beside a decode step's buffers; nothing while a
+        /// prompt borrows, whose buffers take that room. Without `wait` it takes what is there; what this process freed and the
+        /// driver does not count yet comes with `tier_catch_up`. HIP has no account of that and always waits.
+        pub fn tier_grow(&mut self, wait: bool) {
+            if self.lending { return; }
+            let (Some(t), Some(p)) = (tier(), self.parts.first()) else { return };
+            let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+            // Asked before: with nothing on its way the arena has all it can get now.
+            let more = p.be.returning() > 0;
+            t.grow(&*p.be, DECODE_ROOM, wait || p.be.name() == "hip");
+            self.tier_short = more && t.range.bound() < t.range.len();
+        }
+        /// Between two tokens: the room the driver has counted as free since the arena last grew.
+        pub fn tier_catch_up(&mut self) { if self.tier_short { self.tier_grow(false); } }
+        /// `slot_or_alloc`, once more with the room that has come since where the arena is full.
+        fn slot_or_grow(&mut self, n: usize) -> Option<Buf> {
+            slot_or_alloc(&*self.parts[0].be, n).ok().or_else(|| {
+                if !self.tier_short { return None; }
+                self.tier_grow(false);
+                slot_or_alloc(&*self.parts[0].be, n).ok()
+            })
         }
         /// A free slot of `n` bytes in the arena, the lowest.
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
@@ -1289,63 +1325,64 @@ pub(crate) mod dev {
             out
         }
         /// Put the lent slots back (`lend`): each expert matrix is copied in again from host memory, into a free slot, with its last use and use count. Then `fill` (file address,
-        /// bytes, type, rows, cols, scale of expert matrices, most wanted first) takes the budget's room that is left.
-        /// Returns the bytes copied in.
+        /// bytes, type, rows, cols, scale of expert matrices, most wanted first) takes the budget's room that is left; with `fill_first` it goes
+        /// before the lent ones, which take what it leaves.
+        /// The driver counts the prompt's memory as free while the first ones are copied; `wait` waits for all of it before, so
+        /// that the same experts come back each time. Returns the bytes copied in.
         /// SAFETY: every file address (lent or in `fill`) must still be mapped: the caller lends only matrices of a
         /// model that restores, or drops the lent slots (`forget_lent`), before it unmaps its file.
-        pub unsafe fn restore(&mut self, fill: &[(usize, usize, GgmlType, usize, usize, f32)]) -> usize {
+        pub unsafe fn restore(&mut self, fill: &[(usize, usize, GgmlType, usize, usize, f32)], wait: bool, fill_first: bool) -> usize {
             self.reclaim();
             self.lending = false;
             if self.parts.is_empty() { self.lent.clear(); return 0; }
             let _ = self.parts[0].be.sync();
-            self.tier_grow();
+            self.tier_grow(wait);
             let mut lent = std::mem::take(&mut self.lent);
-            let lent_bytes: usize = lent.iter().map(|x| x.2.bytes()).sum();
-            let mut left = self.parts[0].budget.saturating_sub(self.parts[0].bytes + lent_bytes);
-            if tier().is_some() {
-                // The prompt's K/V rows may hold some of the room the arena had: the experts used last come back
-                // first, and the fill takes what is left after them.
-                lent.sort_by(|a, b| b.3.cmp(&a.3));
-                left = left.min(self.tier_free().saturating_sub(lent_bytes));
-            }
-            let mut more = vec![];
-            for &x in fill {
-                if x.1 > left { break; }
-                if self.ex.contains_key(&x.0) || lent.iter().any(|l| l.1 == x.0) { continue; }
-                left -= x.1;
-                more.push(x);
-            }
+            // The prompt's K/V rows may hold some of the room the arena had: the experts used last come back
+            // first, and the fill takes what is left after them.
+            if tier().is_some() { lent.sort_by(|a, b| b.3.cmp(&a.3)); }
             // SAFETY: the caller keeps the file mapped (above).
             let slice = |k: usize, n: usize| unsafe { std::slice::from_raw_parts(k as *const u8, n) };
-            let ms: Vec<&[u8]> = lent.iter().map(|x| slice(x.1, x.2.bytes())).chain(more.iter().map(|x| slice(x.0, x.1))).collect();
-            let mut done = 0;
-            for (x, m) in lent.into_iter().zip(ms.iter()) {
-                let (i, k, t, now, uses) = x;
-                // `lent_free` gave its slot back.
-                let Ok(b) = slot_or_alloc(&*self.parts[0].be, m.len()) else { continue };
-                let t = GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale);
-                if self.parts[0].be.htod(m, t.buf(), 0).is_err() { continue; }
-                let p = &mut self.parts[0];
-                p.ts[(i & (1 << SHIFT) - 1) as usize] = t;
-                p.bytes += m.len();
-                self.slot_charges.insert(i, m.len());
-                self.ex.insert(k, self.exs.len());
-                self.exs.push((i, k, now, uses));
-                done += m.len();
+            // What comes in, in order: a lent expert (its place in `lent`) or another one of `fill`.
+            let at: std::collections::HashMap<usize, usize> = lent.iter().enumerate().map(|(i, l)| (l.1, i)).collect();
+            let mut lent: Vec<_> = lent.into_iter().map(Some).collect();
+            let wanted: Vec<_> = fill.iter().map(|x| at.get(&x.0).copied().ok_or(x)).collect();
+            let all = (0..lent.len()).map(Ok);
+            let order: Vec<_> = if fill_first { wanted.into_iter().chain(all).collect() } else { all.chain(wanted).collect() };
+            let (mut done, mut new, mut full) = (0, vec![], false);
+            for w in order {
+                let (k, n) = match w {
+                    Ok(i) => { let Some(l) = &lent[i] else { continue }; (l.1, l.2.bytes()) }
+                    Err(x) => (x.0, x.1),
+                };
+                if (fill_first || w.is_err()) && self.parts[0].bytes + n > self.parts[0].budget || w.is_err() && (full || self.ex.contains_key(&k)) { continue; }
+                // `lent_free` gave a lent expert's slot back.
+                let Some(b) = self.slot_or_grow(n) else { full |= w.is_err(); continue };
+                if self.parts[0].be.htod(slice(k, n), &b, 0).is_err() { full |= w.is_err(); continue; }
+                self.parts[0].bytes += n;
+                done += n;
+                match w {
+                    Ok(i) => {
+                        let (id, _, t, now, uses) = lent[i].take().unwrap();
+                        self.parts[0].ts[(id & (1 << SHIFT) - 1) as usize] = GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale);
+                        self.slot_charges.insert(id, n);
+                        self.ex.insert(k, self.exs.len());
+                        self.exs.push((id, k, now, uses));
+                    }
+                    Err(x) => new.push((k, n, GpuTensor::new(x.2, x.3, x.4, b).with_scale(x.5))),
+                }
             }
-            let n_lent = ms.len() - more.len();
-            for (x, m) in more.iter().zip(&ms[n_lent..]) {
-                let p = &self.parts[0];
-                let Ok(b) = slot_or_alloc(&*p.be, m.len()) else { break };
-                if p.be.htod(m, &b, 0).is_err() { break; }
-                let p = &mut self.parts[0];
-                p.ts.push(GpuTensor::new(x.2, x.3, x.4, b).with_scale(x.5));
-                p.bytes += m.len();
-                let id = p.ts.len() as u32 - 1;
-                self.slot_charges.insert(id, m.len());
-                self.ex.insert(x.0, self.exs.len());
-                self.exs.push((id, x.0, self.now, 0.0));
-                done += m.len();
+            // The others get the numbers of the lent ones that stay out: else every prompt would use up some.
+            let mut free = lent.into_iter().flatten().map(|l| l.0);
+            for (k, n, t) in new {
+                let ts = &mut self.parts[0].ts;
+                let id = match free.next() {
+                    Some(id) => { ts[(id & (1 << SHIFT) - 1) as usize] = t; id }
+                    None => { ts.push(t); ts.len() as u32 - 1 }
+                };
+                self.slot_charges.insert(id, n);
+                self.ex.insert(k, self.exs.len());
+                self.exs.push((id, k, self.now, 0.0));
             }
             let _ = self.parts[0].be.sync();
             if done > 0 { self.res_gen += 1; self.placed_lru = None; }
@@ -1371,9 +1408,22 @@ pub(crate) mod dev {
                 None => p.be.mem_info().map_or(0, |m| m.0.saturating_sub(keep)),
             }
         }
-        /// The weight bytes an arena may bring the first GPU to: where prompts borrow from it (`lends`) the reserve too,
-        /// else the budget, which leaves the reserve free.
-        fn arena_limit(&self, lends: bool) -> usize { if lends { self.cache_limit } else { self.parts[0].budget } }
+        /// The bytes of the largest arena. Where prompts borrow from it (`lends`) all the room of the card (`room_left`),
+        /// within a budget set by hand: the rows and buffers that need some of it later take it from the experts
+        /// (`make_room`, `lend`). Else what the budget has beside the weights, and 2.5 GiB of the room stay for the rows. On
+        /// HIP the budget, with the reserve where prompts borrow, and never those 2.5 GiB (`follows_text`).
+        fn arena_limit(&self, lends: bool) -> usize {
+            let (p, room) = (&self.parts[0], self.room_left());
+            if !self.follows_text() {
+                let limit = if lends { self.cache_limit } else { p.budget };
+                return limit.saturating_sub(p.bytes).min(room.saturating_sub(5 << 29));
+            }
+            match (lends, self.by_hand) {
+                (true, false) => room,
+                (true, true) => room.min(self.cache_limit.saturating_sub(p.bytes)),
+                (false, _) => room.saturating_sub(5 << 29).min(p.budget.saturating_sub(p.bytes)),
+            }
+        }
         /// Before the first weight is up, on a single card: raise the weight budget to `weights` bytes by at most `give` of
         /// the reserve, for plain weights that do not fit beside the whole of it.
         pub fn reserve_give(&mut self, weights: usize, give: usize) {
@@ -1455,7 +1505,7 @@ pub(crate) mod dev {
             if !self.lent.is_empty() { self.res_gen += 1; }
             self.lent.clear();
             self.lending = false;
-            self.tier_grow();
+            self.tier_grow(false);
         }
         /// Free the least recently used expert slots of GPU `d` (on the device route the least looked up, as its
         /// admission picks victims) until `bytes` are freed or none is left, for state
@@ -1471,7 +1521,7 @@ pub(crate) mod dev {
             // The device route counts its lookups in `looks` and leaves the slots' last use alone: there the order
             // is `tier_victims`', fewest lookups first, then the one looked up longest ago.
             let route = self.dev_tick > 0;
-            let mut blocks: std::collections::HashMap<(u64, usize), ((u16, u64, u64), Vec<usize>)> = chunks.iter().map(|&c| (c, ((0, 0, 0), vec![]))).collect();
+            let mut blocks: std::collections::HashMap<(u64, usize), ((u64, u64, u64), Vec<usize>)> = chunks.iter().map(|&c| (c, ((0, 0, 0), vec![]))).collect();
             let mut held = std::collections::HashSet::new();
             for e in self.exs.iter().filter(|e| gpu_of(e.0) == d) {
                 let t = self.tensor(e.0);
@@ -1480,7 +1530,7 @@ pub(crate) mod dev {
                     (t.ptr, charge)
                 });
                 if self.pinned.contains(&e.1) { held.insert(block); continue; }
-                let (lk, stamp) = if route { self.looks_of(e.1) } else { (0, 0) };
+                let (lk, stamp) = if route { let (l, s) = self.looks_of(e.1); (l.to_bits(), s) } else { (0, 0) };
                 let b = blocks.entry(block).or_default();
                 b.0 = b.0.max((lk, stamp, e.2));
                 b.1.push(e.1);
@@ -1750,34 +1800,61 @@ pub(crate) mod dev {
             self.admit_tracked(cands).map(|x| x.0)
         }
         /// Count one token's device-side picks (all of them, hits and misses; each pick's up and down matrix) and
-        /// advance the token count: the lookup counts halve every 256 tokens and the miss counts every 128, as
-        /// Basalt's Mistral5 tier does. Marks the tick the token started at, so this token's picks are not victims.
+        /// advance the token count: the lookup counts fade by a tenth every 8 tokens, so they follow the text within some 80 tokens
+        /// (Basalt's Mistral5 tier halves them every 256). Marks the tick the token started at, so this token's picks are not victims.
         pub fn note_device_picks(&mut self, picks: &[usize], tokens: u64) {
             let t0 = self.dev_tokens;
             self.dev_tokens = t0 + tokens;
-            if t0 / 256 != self.dev_tokens / 256 { for v in self.looks.values_mut() { v.0 >>= 1; } }
-            if t0 / 128 != self.dev_tokens / 128 { for v in self.miss_n.values_mut() { *v >>= 1; } }
+            let follows = self.follows_text();
+            if self.look == 0.0 { self.look = 1.0; }
+            if follows {
+                for _ in t0 / 8..self.dev_tokens / 8 { self.look /= 0.9; }
+                if self.look > 1e100 { for v in self.looks.values_mut() { v.0 /= self.look; } self.look = 1.0; }
+            } else {
+                if t0 / 256 != self.dev_tokens / 256 { for v in self.looks.values_mut() { v.0 = (v.0 / 2.0).floor(); } }
+                if t0 / 128 != self.dev_tokens / 128 { for v in self.miss_n.values_mut() { *v >>= 1; } }
+            }
             self.dev_tok0 = self.dev_tick;
             for &ptr in picks {
                 if ptr == 0 { continue; }
                 self.dev_tick += 1;
-                let e = self.looks.entry(ptr).or_insert((0, self.dev_tick));
-                if e.0 < 15 { e.0 += 1; }
+                let e = self.looks.entry(ptr).or_insert((0.0, self.dev_tick));
+                e.0 += self.look;
+                if !follows { e.0 = e.0.min(15.0); }
                 e.1 = self.dev_tick;
             }
         }
-        /// One CPU miss of the expert whose up matrix is at `ptr`: true when its miss count reaches the threshold (2,
+        /// Count what a prompt of `tokens` tokens chose, (matrix, how often), as if the device route had run them: the counts before it fade over
+        /// its length, and its own picks count what they would have come to, spread evenly over it.
+        pub fn note_prompt_picks(&mut self, picks: &[(usize, f32)], tokens: f32) {
+            let left = 0.9f64.powf(tokens as f64 / 8.0);
+            let now = self.look.max(1.0) / left;
+            if now < 1e100 { self.look = now; } else {
+                let f = left / self.look.max(1.0);
+                for v in self.looks.values_mut() { v.0 *= f; }
+                self.look = 1.0;
+            }
+            // A pick every token adds up to 8 / (1 - 0.9).
+            let each = self.look * 80.0 * (1.0 - left) / tokens as f64;
+            for &(ptr, n) in picks {
+                self.dev_tick += 1;
+                let e = self.looks.entry(ptr).or_insert((0.0, 0));
+                e.0 += each * n as f64;
+                e.1 = self.dev_tick;
+            }
+        }
+        /// HIP: one CPU miss of the expert whose up matrix is at `ptr`: true when its miss count reaches the threshold (2,
         /// after which the count starts over), the condition that earns a VRAM slot.
         pub fn miss_earns_slot(&mut self, ptr: usize) -> bool {
             let c = self.miss_n.entry(ptr).or_insert(0);
             *c += 1;
             if *c >= 2 { *c = 0; true } else { false }
         }
-        fn looks_of(&self, key: usize) -> (u16, u64) { self.looks.get(&key).copied().unwrap_or((0, 0)) }
-        /// Basalt's Mistral5 admission for the device route: of the candidates whose miss count earned a slot
+        fn looks_of(&self, key: usize) -> (f64, u64) { self.looks.get(&key).copied().unwrap_or((0.0, 0)) }
+        /// Basalt's Mistral5 admission for the device route: of the candidates that may have a slot
         /// (`earn`), the one with the most lookups takes the slot of the same matrix shape whose expert has the fewest
         /// lookups (the one looked up longest ago on ties, and not picked in this token), when the candidate has at
-        /// least two more lookups than that victim (a victim with no lookups yet warms at once). Returns the candidate index and the evicted keys, as `admit_tracked`.
+        /// least `LEAD` lookups (HIP: two) more than that victim (one without any leaves at once). Returns the candidate index and the evicted keys, as `admit_tracked`.
         pub fn admit_basalt(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]], earn: &[bool], victims: &mut TierVictims) -> Option<(usize, Vec<usize>)> {
             self.admit_basalt_mode(cands, earn, false, victims).map(|(i, e, _)| (i, e))
         }
@@ -1801,7 +1878,7 @@ pub(crate) mod dev {
                 if stamp > out.tick { continue; }
                 let t = self.tensor(e.0);
                 let shape = (t.ty as u32, t.rows, t.cols);
-                let key = ((lk as u128) << 96) | ((stamp as u128) << 32) | p as u128;
+                let key = ((lk.to_bits() as u128) << 64) | ((stamp as u128) << 24) | p as u128;
                 let i = match out.shapes.iter().position(|(s, _)| *s == shape) {
                     Some(i) => i,
                     None => { out.shapes.push((shape, TierList::default())); out.shapes.len() - 1 }
@@ -1815,7 +1892,7 @@ pub(crate) mod dev {
             let tick = self.dev_tok0;
             if !victims.built || victims.tick != tick || victims.len != self.exs.len() { self.tier_victims(victims); }
             let mut order: Vec<usize> = (0..cands.len()).filter(|&i| earn[i]).collect();
-            order.sort_by_key(|&i| std::cmp::Reverse(self.looks_of(cands[i][0].0.as_ptr() as usize).0));
+            order.sort_by(|&a, &b| self.looks_of(cands[b][0].0.as_ptr() as usize).0.total_cmp(&self.looks_of(cands[a][0].0.as_ptr() as usize).0));
             for i in order {
                 let cand_looks = self.looks_of(cands[i][0].0.as_ptr() as usize).0;
                 let mut chosen: Vec<(usize, &[u8], f32)> = vec![];
@@ -1826,11 +1903,11 @@ pub(crate) mod dev {
                 for &(data, ty, rows, cols, scale) in cands[i].iter() {
                     if self.ex.contains_key(&(data.as_ptr() as usize)) { continue; }
                     let shape = (ty as u32, rows, cols);
-                    let bound = cand_looks.saturating_sub(2);
+                    let bound = (cand_looks - if self.follows_text() { LEAD * self.look } else { 2.0 }).max(0.0);
                     let extra = take.iter().find(|(s, _)| *s == shape).map_or(0, |(_, n)| *n);
                     let Some(l) = victims.shapes.iter().find(|(s, _)| *s == shape).map(|(_, l)| l) else { ok = false; break; };
                     let Some(&entry) = l.rows.get(l.at + extra) else { ok = false; break; };
-                    let (lk, p) = ((entry >> 96) as u16, (entry as u32) as usize);
+                    let (lk, p) = (f64::from_bits((entry >> 64) as u64), entry as usize & 0xff_ffff);
                     let id = self.exs[p].0;
                     if lk > bound || data.len() > self.tensor(id).bytes() { ok = false; break; }
                     match take.iter_mut().find(|(s, _)| *s == shape) {

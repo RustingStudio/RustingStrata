@@ -372,6 +372,29 @@ pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> 
 /// RX 9070 XT). Memory asked for before that can land in system memory without an error.
 pub const FREE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// The VRAM this process freed that the driver does not count as free yet. The driver's free bytes and this process's own
+/// use have one sum whatever the process takes or frees, since its own use falls at once. What the sum lacks against its
+/// value before the free is still to come, and what other programs held by then is not in it.
+#[derive(Default)]
+pub struct Returning(std::sync::Mutex<Option<(std::time::Instant, usize)>>);
+
+impl Returning {
+    /// Called before a free, with the sum of the driver's free bytes and this process's use. While an earlier free is still
+    /// to come, the sum before that one stays.
+    pub fn free(&self, sum: impl Fn() -> usize) {
+        let (mut last, now) = (self.0.lock().unwrap(), sum());
+        let before = last.filter(|x| x.0.elapsed() < FREE_SETTLE && x.1 > now).map_or(now, |x| x.1);
+        *last = Some((std::time::Instant::now(), before));
+    }
+    /// The bytes still to come. None any more `FREE_SETTLE` after the last free: another program took them.
+    pub fn out(&self, sum: impl Fn() -> usize) -> usize {
+        let mut last = self.0.lock().unwrap();
+        let out = last.filter(|x| x.0.elapsed() < FREE_SETTLE).map_or(0, |x| x.1.saturating_sub(sum()));
+        if out == 0 { *last = None; }
+        out
+    }
+}
+
 /// An address range with memory bound under it from its start, in portions (`Backend::portions`).
 /// An address past `bound` has no memory. The range and its memory go when the last clone drops.
 pub trait Portions: Send + Sync {
@@ -476,6 +499,8 @@ pub trait Backend: Send {
     fn freed_recent(&self) -> usize { 0 }
     /// Free device memory as the kernel driver counts it now, memory freed a moment ago still in use; None when unknown.
     fn free_now(&self) -> Option<usize> { None }
+    /// The VRAM this process freed that `free_now` does not count yet (`Returning`).
+    fn returning(&self) -> usize { 0 }
     /// Dump and reset per-kernel GPU profiling timestamps if enabled (`STRATA_VK_PROF=1`).
     fn dump_prof(&self) {}
     /// Wait for all queued device work.

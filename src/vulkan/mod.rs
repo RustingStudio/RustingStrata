@@ -414,6 +414,7 @@ struct Inner {
     /// Device-local bytes freed in the last second: RADV's budget counts them as used until the kernel releases them
     /// (up to half a second later, measured on gfx1201), so `mem_info` adds them back, as the HIP backend does.
     freed: crate::hip::RecentFrees,
+    back: crate::backend::Returning,
     /// Buffers whose memory is bound in portions (`Range`) work on the compute queue.
     sparse: bool,
     /// `--vram-margin` in bytes (`Backend::set_vram_margin`): device-local VRAM `alloc` keeps free. 0: no floor.
@@ -633,6 +634,7 @@ impl Drop for Mem {
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
         if self.host != 0 { st.hosts.remove(&self.host); crate::weights::driver_memory(self.host, 0); }
+        self.vk.frees(self.device_bytes);
         // Host buffers are mapped in `buf` (`device_bytes` 0): unmapping precedes the free.
         if self.device_bytes == 0 { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
@@ -755,13 +757,11 @@ impl crate::backend::Portions for Range {
                 bytes += size;
             }
         }
-        let before = self.vk.free_now();
+        if self.host { bytes = 0; }
+        self.vk.frees(bytes);
         for m in out { unsafe { self.vk.dev.free_memory(m, None) } }
-        if self.host { return err; }
-        let t = std::time::Instant::now();
         // Other processes may take some of it meanwhile, so most of it is enough.
-        let want = before + bytes - (bytes / 8).min(64 << 20);
-        while self.vk.free_now() < want && t.elapsed() < crate::backend::FREE_SETTLE { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        while bytes > 0 && self.vk.returning() > (bytes / 8).min(64 << 20) { std::thread::sleep(std::time::Duration::from_millis(1)); }
         err
     }
 }
@@ -773,6 +773,7 @@ impl Drop for Range {
         st.bufs.remove(&self.addr);
         let mems = std::mem::take(self.mems.get_mut().unwrap_or_else(|e| e.into_inner()));
         let bytes = if self.host { 0 } else { Self::end(&mems) };
+        self.vk.frees(bytes);
         unsafe {
             self.vk.dev.destroy_buffer(self.buf, None);
             for m in mems { self.vk.dev.free_memory(m.2, None) }
@@ -1182,7 +1183,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, radv_wg512: drv.driver_id == vk::DriverId::MESA_RADV && limits.max_compute_work_group_invocations >= 512 && limits.max_compute_work_group_size[0] >= 512, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), back: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, radv_wg512: drv.driver_id == vk::DriverId::MESA_RADV && limits.max_compute_work_group_invocations >= 512 && limits.max_compute_work_group_size[0] >= 512, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1316,6 +1317,19 @@ impl Inner {
     fn free_now(&self) -> usize {
         self.drm.as_deref().and_then(drm_free).unwrap_or_else(|| self.budget_free(&device_local_heaps(&self.mem)))
     }
+
+    /// This process's use of the device-local heaps by `VK_EXT_memory_budget`.
+    fn mem_used(&self) -> usize {
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
+        let _ = p;
+        device_local_heaps(&self.mem).iter().map(|&h| b.heap_usage[h] as usize).sum()
+    }
+    /// Before `bytes` of device memory are freed (`Returning`). Small scratch, freed more often, is within what others move.
+    fn frees(&self, bytes: usize) { if bytes >= 1 << 20 && self.budget && !self.igpu { self.back.free(|| self.free_now() + self.mem_used()); } }
+    /// What of it the driver does not count as free yet.
+    fn returning(&self) -> usize { self.back.out(|| self.free_now() + self.mem_used()) }
 
     /// The `VK_EXT_memory_budget` budget of `heaps` less their usage.
     fn budget_free(&self, heaps: &[usize]) -> usize {
@@ -2608,13 +2622,9 @@ impl Backend for Vk {
     fn free_now(&self) -> Option<usize> { (self.0.budget && !self.0.igpu).then(|| self.0.free_now()) }
     /// `VK_EXT_memory_budget`'s usage of the device-local heaps (not on an iGPU).
     fn mem_used(&self) -> Option<usize> {
-        if !self.0.budget || self.0.igpu { return None; }
-        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
-        unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
-        let _ = p;
-        Some(device_local_heaps(&self.0.mem).iter().map(|&h| b.heap_usage[h] as usize).sum())
+        (self.0.budget && !self.0.igpu).then(|| self.0.mem_used())
     }
+    fn returning(&self) -> usize { self.0.returning() }
     fn is_uma(&self) -> bool { self.0.igpu }
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
     fn dump_prof(&self) {

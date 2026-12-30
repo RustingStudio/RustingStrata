@@ -3,11 +3,13 @@
 //! mailbox Qwen4 uses for its CPU experts: the router (`ink_route`) and the latent run
 //! on the card, a lookup shader fills the picks' slots and weights from the layer's expert table and raises the CPU
 //! worker's mailbox on a miss, the card's experts run as one GEMV a side over the table, and the combine waits for
-//! the worker's sum only when a pick missed. Missed experts are admitted to the cache between tokens with the policy
-//! of Basalt's Mistral5 tier (`Dev::note_device_picks`, `Dev::admit_basalt`: lookup counts of every pick, capped and
-//! halved every 256 tokens, two-miss admission, a margin of two lookups over the victim, the victim with the fewest
-//! lookups and the oldest lookup among equals); since slots are shared across layers by shape, an admission can evict
-//! an expert of another layer, so the tables of every touched layer are patched.
+//! the worker's sum only when a pick missed. Missed experts are admitted to the cache between tokens in the manner
+//! of Basalt's Mistral5 tier (`Dev::note_device_picks`, `Dev::admit_basalt`: lookup counts of every pick, the victim with
+//! the fewest lookups and the oldest lookup among equals), but the counts follow the text: those of a prompt go in too
+//! (`Dev::note_prompt_picks`), and all fade by a tenth every 8 tokens. The first miss may take a slot, from a victim with
+//! three lookups less, and only in a layer that missed `ADMIT_FROM` experts. Since slots are shared across layers by
+//! shape, an admission can evict an expert of another layer, so the tables of every touched layer are patched. On HIP
+//! the counts and the two misses that earn a slot stay as before (`Dev::follows_text`).
 use super::{NemoConfig, RELU_CLAMP};
 use crate::backend::{Buf, LOGITS_NEAR};
 use crate::deepseek::mat::{Mat, dev::{Dev, DeferredCopy, TierVictims}};
@@ -15,6 +17,8 @@ use crate::quant::GgmlType;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::mpsc;
 
+/// The missed experts a token from which a layer admits: fewer are done on the CPU before the card needs their sum.
+const ADMIT_FROM: u64 = 4;
 /// Mailbox word offsets (shared with `nemo_moe_route.comp`, `nemo_moe_combine.comp` and the worker), as in the
 /// Qwen4 worker's `Mailbox`: flags on separate cache lines, then k ids, k weight bits, k slots, then the latent and
 /// the CPU sum (each `nl` words).
@@ -593,7 +597,7 @@ impl DevRoute {
         // SAFETY: the mirror of the counters, which the card has written.
         let counts = if beside { &counted[..] } else { unsafe { std::slice::from_raw_parts(self.miss_host_ptr as *const u32, l * ne) } };
         // Basalt's Mistral5 tier policy: every pick of the token (hits too) counts as a lookup for the victim choice
-        // and the admission margin, entries halve every 256 tokens.
+        // and the admission margin.
         {
             let (lay, k) = (self.layout, self.k);
             let mut ptrs = Vec::with_capacity(l * k * 2);
@@ -621,7 +625,10 @@ impl DevRoute {
             let base = m * ne;
             let miss_list: Vec<usize> = (0..ne).filter(|&e| counts[base + e] > 0).collect();
             if miss_list.is_empty() { continue; }
-            for &e in &miss_list { misses += counts[base + e] as u64; }
+            let missed: u64 = miss_list.iter().map(|&e| counts[base + e] as u64).sum();
+            misses += missed;
+            // The CPU is through with a few experts before the card needs them: only a layer that misses more waits, so only its experts move.
+            let many = missed >= ADMIT_FROM * self.rows as u64;
             let mut cands: Vec<[(&[u8], GgmlType, usize, usize, f32); 2]> = vec![];
             let mut earn: Vec<bool> = vec![];
             let mut cand_e: Vec<usize> = vec![];
@@ -641,7 +648,7 @@ impl DevRoute {
                     }
                 }
                 cand_e.push(e);
-                earn.push(d.miss_earns_slot(up.ptr));
+                earn.push(if d.follows_text() { many } else { d.miss_earns_slot(up.ptr) });
                 cands.push([(upm.data, upm.ty, upm.rows, upm.cols, upm.scale), (dnm.data, dnm.ty, dnm.rows, dnm.cols, dnm.scale)]);
             }
             while claims < 128 && !cands.is_empty() {
