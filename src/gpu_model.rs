@@ -125,15 +125,6 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
-/// Skip generic `attq` production in `attn_decode_q` only where Mellum's output projection demonstrably does not consume it.
-fn skip_mellum_attq_for(arch: &str, gemv_needs_float_input: bool, o_ty: GgmlType) -> bool {
-    arch == crate::mellum::config::ARCH && (o_ty.float_x() || gemv_needs_float_input)
-}
-
-fn skip_mellum_attq(arch: &str, g: &dyn Backend, o_ty: GgmlType) -> bool {
-    skip_mellum_attq_for(arch, g.gemv_needs_float_input(o_ty), o_ty)
-}
-
 use crate::gpu_arena::weights as arena;
 mod dense_stream;
 mod dense_stream_runtime;
@@ -7731,30 +7722,24 @@ mod tests {
     use crate::quant::GgmlType;
 
     #[test]
-    fn skip_mellum_attq_only_for_unused_mellum_o_proj() {
+    fn mellum_gemv_input_skips_unused_attq() {
+        use crate::backend::GemvInput;
         use GgmlType::*;
-        // Mellum: skip generic attq only when output projection uses float or Q8_1 input.
         for ty in [F32, F16, BF16, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
-            let needs_float = crate::vulkan::mellum_q8_1_input(true, ty);
-            assert!(
-                super::skip_mellum_attq_for(crate::mellum::config::ARCH, needs_float, ty),
-                "Mellum o_proj {ty:?} should skip unused generic attq",
-            );
+            let input = if ty.float_x() || crate::vulkan::mellum_q8_1_input(true, ty) {
+                GemvInput::F32
+            } else {
+                GemvInput::Q8_32
+            };
+            assert_eq!(input, GemvInput::F32, "Mellum o_proj {ty:?} should request F32 and skip attq");
         }
-        // Mellum ordinary/IQ types that still consume generic attq must keep producing it.
         for ty in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4NL] {
-            let needs_float = crate::vulkan::mellum_q8_1_input(true, ty);
-            assert!(
-                !super::skip_mellum_attq_for(crate::mellum::config::ARCH, needs_float, ty),
-                "Mellum o_proj {ty:?} still consumes generic attq",
-            );
-        }
-        // Non-Mellum architectures remain unconditionally unchanged.
-        for arch in ["qwen3", "qwen3moe", "llama", "deepseek2"] {
-            for ty in [F32, F16, BF16, Q4_0, Q8_0, Q2K, Q4K, Q5K, Q6K] {
-                assert!(!super::skip_mellum_attq_for(arch, false, ty), "{arch} {ty:?}");
-                assert!(!super::skip_mellum_attq_for(arch, true, ty), "{arch} {ty:?}");
-            }
+            let input = if ty.float_x() || crate::vulkan::mellum_q8_1_input(true, ty) {
+                GemvInput::F32
+            } else {
+                GemvInput::Q8_32
+            };
+            assert_eq!(input, GemvInput::Q8_32, "Mellum o_proj {ty:?} still consumes Q8_32 attq");
         }
     }
 

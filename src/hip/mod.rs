@@ -1492,7 +1492,13 @@ fn host_malloc_buf(hip: &Arc<ffi::Hip>, bytes: usize, flags: u32) -> anyhow::Res
 
 impl Backend for Gpu {
     fn set_mellum_projections(&mut self) { self.mellum_projections = true; }
-    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && mmvq_q8_1(ty) }
+    fn gemv_input(&self, ty: GgmlType) -> crate::backend::GemvInput {
+        if ty.float_x() || (self.mellum_projections && mmvq_q8_1(ty)) {
+            crate::backend::GemvInput::F32
+        } else {
+            crate::backend::GemvInput::Q8_32
+        }
+    }
 
     fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
                     x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {

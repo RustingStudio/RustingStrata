@@ -596,6 +596,11 @@ struct State {
     shared: bool,
     /// Batch-scoped `Q8_1` scratch state in `Vk.1` (`self.1`), cleared on entry, exit, error, and writes.
     batch_q8_1: BatchQ8_1State,
+    /// Shared `Vk.1` scratch has been written inside the active `batch`; a later `quant_xq` into `Vk.1` in the same
+    /// batch must emit a compute barrier first so earlier in-flight GEMVs finish reading it (from upstream #701).
+    batch_xq_used: bool,
+    #[cfg(test)]
+    batch_xq_prebarriers: usize,
     #[cfg(test)]
     quant_q8_1_dispatches: usize,
     #[cfg(test)]
@@ -1437,6 +1442,25 @@ impl Inner {
         Ok(c)
     }
 
+    /// Compute-only barrier (`COMPUTE_SHADER` -> `COMPUTE_SHADER`) to finish earlier GEMV reads of shared `Vk.1`
+    /// scratch before a subsequent batched `quant_xq` overwrites it (reused from upstream #701).
+    fn barrier_compute(&self, cb: vk::CommandBuffer) {
+        let m = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        unsafe {
+            self.dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[m],
+                &[],
+                &[],
+            );
+        }
+    }
+
     /// Orders everything recorded so far before what follows (`HOST`: also before host reads).
     fn barrier(&self, cb: vk::CommandBuffer, host: bool) {
         let all = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
@@ -1836,7 +1860,7 @@ impl Vk {
         let d = &self.0.dev;
         let writes_scratch = quant_xq_writes_scratch(name, &pc, self.1.addr());
         if st.batch && writes_scratch && st.batch_xq_used {
-            // Earlier batched GEMV(s) may still be reading the shared Vk.1 scratch buffer.
+            // Earlier batched GEMV(s) may still be reading the shared Vk.1 scratch buffer (upstream #701).
             self.0.barrier_compute(cb);
             #[cfg(test)]
             { st.batch_xq_prebarriers += 1; }
@@ -2007,7 +2031,7 @@ impl Vk {
 
     fn quant_projection(&self, ty: GgmlType, x: u64, xs: usize, cols: usize, nt: usize) -> anyhow::Result<()> {
         let out = self.1.addr();
-        if self.gemv_needs_float_input(ty) {
+        if mellum_q8_1_input(self.6, ty) {
             let key = BatchQ8_1Key::new(x, xs, nt, cols, BATCH_XQ_FMT_Q8_1);
             {
                 let st = self.0.st();
@@ -2447,7 +2471,13 @@ pub(crate) fn vk_q8_mode(mellum: bool, ty: GgmlType) -> u32 {
 #[allow(unused_variables)]
 impl Backend for Vk {
     fn set_mellum_projections(&mut self) { self.6 = true; }
-    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { mellum_q8_1_input(self.6, ty) }
+    fn gemv_input(&self, ty: GgmlType) -> crate::backend::GemvInput {
+        if ty.float_x() || mellum_q8_1_input(self.6, ty) {
+            crate::backend::GemvInput::F32
+        } else {
+            crate::backend::GemvInput::Q8_32
+        }
+    }
 
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
@@ -2737,6 +2767,7 @@ impl Backend for Vk {
                     st.batch = self.prev;
                     if !self.prev { st.batch_xq_used = false; }
                     st.batch_q8_1.clear();
+                    if !self.prev { st.batch_xq_used = false; }
                 }
             }
         }
@@ -2753,6 +2784,7 @@ impl Backend for Vk {
         st.batch = prev;
         if !prev { st.batch_xq_used = false; }
         st.batch_q8_1.clear();
+        if !prev { st.batch_xq_used = false; }
         guard.active = false;
         if !prev {
             let cb = self.0.cb(&mut st)?;
@@ -3046,7 +3078,7 @@ impl Backend for Vk {
             self.invalidate_batch_q8_1_overlap(y, f32_span_bytes(nt, y_stride.max(w.rows), w.rows));
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(xs as u32), &(y_stride.max(w.rows) as u32), &nc, &(w.rows as u32), &w.scale]);
         }
-        let xq = if xq != 0 && !self.gemv_needs_float_input(w.ty) { xq } else {
+        let xq = if xq != 0 && !mellum_q8_1_input(self.6, w.ty) { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
             self.quant_projection(w.ty, x, x_stride.max(w.cols), w.cols, nt)?;
             self.1.addr()
@@ -3063,7 +3095,7 @@ impl Backend for Vk {
         }
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 && !self.gemv_needs_float_input(a.ty) { xq } else {
+        let xq = if xq != 0 && !mellum_q8_1_input(self.6, a.ty) { xq } else {
             ensure!(nt * a.cols * 9 / 8 <= XQ, "gemvq2: {nt} x {} inputs do not fit the quantized-x buffer", a.cols);
             self.quant_projection(a.ty, x, x_stride, a.cols, nt)?;
             self.1.addr()
@@ -3102,7 +3134,7 @@ impl Backend for Vk {
         ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 && !self.gemv_needs_float_input(w.ty) { xq } else {
+        let xq = if xq != 0 && !mellum_q8_1_input(self.6, w.ty) { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv_rows: {nt} x {} do not fit quantized-x buffer", w.cols);
             self.quant_projection(w.ty, x, x_stride.max(w.cols), w.cols, nt)?;
             self.1.addr()
@@ -4257,7 +4289,7 @@ impl Backend for Vk {
         Ok(())
     }
     fn moe_down_needs_float_input(&self, ty: GgmlType, cols: usize, tokens: usize) -> bool {
-        self.gemv_needs_float_input(ty) || self.mellum_q45_down_float_gemv(ty, cols, tokens)
+        mellum_q8_1_input(self.6, ty) || self.mellum_q45_down_float_gemv(ty, cols, tokens)
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
@@ -4366,7 +4398,7 @@ impl Vk {
             return self.run("moe_gemv_f", &spec, [grid_x, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
                 &(x_stride as u32), &(rows as u32), &nc, &(xg as u32), &(rpw as u32)]);
         }
-        let xq = if xq != 0 && !self.gemv_needs_float_input(ty) { xq } else {
+        let xq = if xq != 0 && !mellum_q8_1_input(self.6, ty) { xq } else {
             ensure!(input_rows * cols * 9 / 8 <= XQ, "moe_gemv: {input_rows} x {cols} inputs do not fit the quantized-x buffer");
             self.quant_projection(ty, x, x_stride, cols, input_rows)?;
             self.1.addr()
@@ -7272,7 +7304,7 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
             if mellum { vk.set_mellum_projections(); }
             let gpu = &vk as &dyn Backend;
             assert_eq!(gpu.moe_down_needs_float_input(ty, cols, tokens), float);
-            assert!(!gpu.gemv_needs_float_input(ty));
+            assert_eq!(gpu.gemv_input(ty), crate::backend::GemvInput::Q8_32);
 
             let routes = tokens * TOP_K;
             let row_bytes = cols / 32 * ty.block_bytes();
@@ -8102,6 +8134,29 @@ fn mellum_vulkan_batch_q8_1_reuse_and_invalidation() -> anyhow::Result<()> {
     })?;
     assert_eq!(q8_count() - c0, 2, "shared Vulkan handles must disable batch Q8_1 reuse");
     Ok(())
+}
+
+/// Whether a `quant_xq` dispatch targets the backend-private shared `Vk.1` scratch buffer (`pc[8..16]`).
+fn quant_xq_writes_scratch(name: &str, pc: &[u8], scratch_addr: u64) -> bool {
+    name == "quant_xq"
+        && pc.len() >= 16
+        && u64::from_le_bytes(pc[8..16].try_into().unwrap()) == scratch_addr
+}
+
+#[test]
+fn quant_xq_scratch_target_matches_only_shared_scratch() {
+    const SCRATCH: u64 = 0x1234_5678_9abc_def0;
+    const OTHER: u64 = 0x0fed_cba9_8765_4321;
+    let mut pc_scratch = [0u8; 24];
+    pc_scratch[8..16].copy_from_slice(&SCRATCH.to_le_bytes());
+    let mut pc_other = [0u8; 24];
+    pc_other[8..16].copy_from_slice(&OTHER.to_le_bytes());
+    assert!(quant_xq_writes_scratch("quant_xq", &pc_scratch, SCRATCH));
+    assert!(!quant_xq_writes_scratch("quant_xq", &pc_other, SCRATCH));
+    assert!(!quant_xq_writes_scratch("quant_xq", &pc_scratch[..12], SCRATCH));
+    assert!(!quant_xq_writes_scratch("swiglu_q", &pc_scratch, SCRATCH));
+    assert!(!quant_xq_writes_scratch("gemv_q", &pc_scratch, SCRATCH));
+    assert!(!quant_xq_writes_scratch("gemv_f", &pc_scratch, SCRATCH));
 }
 
 #[test]

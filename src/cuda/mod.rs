@@ -2050,7 +2050,13 @@ fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
 
 impl Backend for Gpu {
     fn set_mellum_projections(&mut self) { self.mellum_projections = true; }
-    fn gemv_needs_float_input(&self, ty: GgmlType) -> bool { self.mellum_projections && mmvq_q8_1(ty) }
+    fn gemv_input(&self, ty: GgmlType) -> crate::backend::GemvInput {
+        if ty.float_x() || (self.mellum_projections && mmvq_q8_1(ty)) {
+            crate::backend::GemvInput::F32
+        } else {
+            crate::backend::GemvInput::Q8_32
+        }
+    }
 
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
