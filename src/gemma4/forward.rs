@@ -397,7 +397,7 @@ impl<'a> Gemma4Model<'a> {
         let on_cpu = || {
             let mut tp = std::time::Instant::now();
             if cpu_sel.is_empty() { return vec![]; }
-            let dv = cpu_experts(&cpu_sel.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), &moe_in, nf, n);
+            let dv = cpu_experts(&cpu_sel.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), &[&moe_in], &vec![0; cpu_sel.len()], nf, n);
             lap(5, &mut tp);
             dv
         };
@@ -555,6 +555,32 @@ impl<'a> Gemma4Model<'a> {
         self.step_opt(tok, true)
     }
 
+    /// Feed the tokens `toks` (the current one and its drafts, at most 4) in one step and return the logits after each.
+    /// `rewind` drops the ones a caller rejects. Resident: one forward of all rows; else a token at a time.
+    pub fn step_rows(&mut self, toks: &[u32]) -> Vec<Vec<f32>> {
+        let Some(mut g) = self.gpu.take() else { return toks.iter().map(|&t| self.step(t)).collect() };
+        let x: Vec<f32> = toks.iter().flat_map(|&t| self.embed(t)).collect();
+        let r = g.step(self, &x, self.toks.len(), true);
+        self.gpu = Some(g);
+        self.toks.extend_from_slice(toks);
+        r.unwrap_or_else(|e| panic!("resident decode: {e:#}")).chunks_exact(self.cfg.n_vocab).map(<[f32]>::to_vec).collect()
+    }
+
+    /// Drop the last `n` tokens: the next one takes the first dropped position, over the cache rows of the old.
+    pub fn rewind(&mut self, n: usize) {
+        let keep = self.toks.len().checked_sub(n).expect("rewind past the first token");
+        self.toks.truncate(keep);
+        for (il, c) in self.cache.iter_mut().enumerate() {
+            let w = self.cfg.n_kv[il] * self.cfg.hd(il);
+            c.k.truncate(keep * w);
+            c.v.truncate(keep * w);
+        }
+    }
+
+    /// Resident decode: routed picks found in a VRAM slot, picks computed on the CPU, and steps that ran again after
+    /// a combine gave up waiting for the CPU. None on the host forward.
+    pub fn resident_stats(&self) -> Option<[usize; 3]> { self.gpu.as_ref().map(gpu::GpuG4::stats) }
+
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         self.prefill_seq(&toks.iter().map(|&t| (t, None)).collect::<Vec<_>>())
     }
@@ -647,9 +673,9 @@ impl<'a> Gemma4Model<'a> {
     }
 }
 
-/// The outputs (`n` floats each, back to back) of the experts `sel` (gate_up, down) on `x`, on the CPU: integer dots
-/// on Q8_K activations where the types have them, as llama.cpp's CPU path.
-fn cpu_experts(sel: &[(Mat, Mat)], x: &[f32], nf: usize, n: usize) -> Vec<f32> {
+/// The outputs (`n` floats each, back to back) of the experts `sel` (gate_up, down), expert i on `xs[row[i]]`, on the
+/// CPU: integer dots on Q8_K activations where the types have them, as llama.cpp's CPU path.
+fn cpu_experts(sel: &[(Mat, Mat)], xs: &[&[f32]], row: &[usize], nf: usize, n: usize) -> Vec<f32> {
     let act = |g: &[f32], w: usize, o: &mut [f32]| for j in 0..w { o[j] = gelu(g[j]) * g[w + j]; };
     let k = sel.len();
     for (g, d) in sel { g.prefetch_expert(0, 1); d.prefetch_expert(0, 1); }
@@ -657,9 +683,9 @@ fn cpu_experts(sel: &[(Mat, Mat)], x: &[f32], nf: usize, n: usize) -> Vec<f32> {
     let (Some(dgu), Some(ddn)) = (int_dot(sel[0].0.ty), int_dot(sel[0].1.ty)) else {
         // An expert type with no integer kernel (BF16 experts of a UD-Q8_K_XL file): each expert through
         // Mat::matvec, which takes every type.
-        return sel.iter().flat_map(|(g, d)| {
+        return sel.iter().zip(row).flat_map(|((g, d), &t)| {
             let mut gu = vec![0f32; 2 * nf];
-            g.matvec(x, &mut gu);
+            g.matvec(xs[t], &mut gu);
             let mut a = vec![0f32; nf];
             act(&gu, nf, &mut a);
             let mut o = vec![0f32; n];
@@ -667,13 +693,13 @@ fn cpu_experts(sel: &[(Mat, Mat)], x: &[f32], nf: usize, n: usize) -> Vec<f32> {
             o
         }).collect();
     };
-    let xq = quantize_q8k(x);
+    let xq: Vec<_> = xs.iter().map(|x| quantize_q8k(x)).collect();
     let mut gu = vec![0f32; k * 2 * nf];
     gu.par_chunks_mut(16).enumerate().for_each(|(c, ys)| for (j, v) in ys.iter_mut().enumerate() {
         let i = c * 16 + j;
         let (m, r) = (&sel[i / (2 * nf)].0, i % (2 * nf));
         let rb = m.data.len() / m.rows;
-        *v = dgu(&m.data[r * rb..(r + 1) * rb], &xq);
+        *v = dgu(&m.data[r * rb..(r + 1) * rb], &xq[row[i / (2 * nf)]]);
     });
     let aq: Vec<_> = gu.chunks_exact(2 * nf).map(|g| {
         let mut a = vec![0f32; nf];

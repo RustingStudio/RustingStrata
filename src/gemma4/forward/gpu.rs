@@ -47,17 +47,30 @@ impl HostExperts for G4Host {
         let Some(l) = &self.layers[il] else { return vec![] };
         [&l.gate_up, &l.down].iter().flat_map(|t| experts.iter().map(|&e| { let d = t.expert_host(e, self.n_expert).data; (d.as_ptr() as usize, d.len()) })).collect()
     }
-    fn one(&mut self, il: usize, h: &[f32], sel: &[(usize, f32)]) -> &[f32] {
+    fn one(&mut self, il: usize, h: &[f32], sel: &[(usize, f32)]) -> &[f32] { self.sums(il, &[h], &[sel]) }
+    fn many(&mut self, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, f32)>]) -> Option<&[f32]> {
+        let hs: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
+        let sels: Vec<&[(usize, f32)]> = sels.iter().map(|s| s.as_slice()).collect();
+        Some(self.sums(il, &hs, &sels))
+    }
+}
+
+impl G4Host {
+    /// The weighted expert sum of each row of `hs` over its `sels`, a row of `n` each: the experts of all rows in one
+    /// parallel pass, with the bits of a pass per row.
+    fn sums(&mut self, il: usize, hs: &[&[f32]], sels: &[&[(usize, f32)]]) -> &[f32] {
         let (n, ne) = (self.n, self.n_expert);
         self.y.clear();
-        self.y.resize(n, 0.0);
+        self.y.resize(hs.len() * n, 0.0);
         let Some(l) = &self.layers[il] else { return &self.y };
-        if sel.is_empty() { return &self.y; }
-        let mats: Vec<(Mat, Mat)> = sel.iter().map(|&(e, _)| (l.gate_up.expert_host(e, ne), l.down.expert_host(e, ne))).collect();
-        let dv = super::cpu_experts(&mats, h, self.nf, n);
-        for (d, &(e, w)) in dv.chunks_exact(n).zip(sel) {
+        let picks: Vec<(usize, usize, f32)> = sels.iter().enumerate().flat_map(|(t, s)| s.iter().map(move |&(e, w)| (t, e, w))).collect();
+        if picks.is_empty() { return &self.y; }
+        let mats: Vec<(Mat, Mat)> = picks.iter().map(|&(_, e, _)| (l.gate_up.expert_host(e, ne), l.down.expert_host(e, ne))).collect();
+        let rows: Vec<usize> = picks.iter().map(|p| p.0).collect();
+        let dv = super::cpu_experts(&mats, hs, &rows, self.nf, n);
+        for (d, &(t, e, w)) in dv.chunks_exact(n).zip(&picks) {
             let sc = w * l.down_scale[e];
-            self.y.iter_mut().zip(d).for_each(|(y, d)| *y += sc * d);
+            self.y[t * n..(t + 1) * n].iter_mut().zip(d).for_each(|(y, d)| *y += sc * d);
         }
         &self.y
     }
@@ -105,9 +118,9 @@ pub struct GpuG4 {
     out_norm: Buf,
     out: GpuTensor,
     ones: Buf,
-    /// i32 [position, 0]
+    /// i32 [position, sequence] a row of the step
     step: Buf,
-    /// i32 [cache row of the position, sequence] for the sliding-window layers
+    /// i32 [cache row of the position, sequence] a row, for the sliding-window layers
     step_row: Buf,
     /// Leading absolute positions dropped from every sliding-window cache (a multiple of `SWA_DROP_STEP`).
     drop: usize,
@@ -131,6 +144,8 @@ pub struct GpuG4 {
     hits: usize,
     misses: usize,
     tokens: usize,
+    /// Steps run again because a combine gave up waiting for the CPU worker.
+    reruns: usize,
     adapt_every: usize,
     adapt_swaps: usize,
     /// Time spent in `adapt` (the swaps' copies), for the end-of-run line.
@@ -139,6 +154,9 @@ pub struct GpuG4 {
     /// The prefill's scratch and expert staging; None with `STRATA_G4_CHUNK=1`.
     pf: Option<prefill::Pf>,
 }
+
+/// Most rows one step takes (the current token and its drafts): what `gemvn` takes on every backend.
+pub(super) const STEP_ROWS: usize = 4;
 
 /// Rows a sliding-window cache is compacted in, so every row's position keeps its alignment.
 const SWA_DROP_STEP: usize = prefill::SWA_KEY_STEP;
@@ -151,12 +169,12 @@ fn swa_cap_for(window: usize, chunk_max: usize, ctx: usize) -> usize {
 
 /// The number of leading positions to discard for a forward of `t` tokens at `p0`: `drop` when they all fit in
 /// `cap` rows, else the front rounded up to `SWA_DROP_STEP`. Errors when the rows needed would pass the window of
-/// the forward's first query.
+/// the forward's first query, or when a rewind went back to a query whose window starts before the dropped rows.
 fn swa_plan(drop: usize, p0: usize, t: usize, cap: usize, window: usize) -> Result<usize> {
-    ensure!(p0 >= drop, "SWA cache: position {p0} is before the {drop} dropped rows");
+    let k_lo = (p0 + 1).saturating_sub(window);
+    ensure!(drop <= k_lo, "SWA cache: position {p0} needs rows from {k_lo} on, but the first {drop} are dropped");
     if p0 + t - drop <= cap { return Ok(drop); }
     let to = (p0 + t - cap).div_ceil(SWA_DROP_STEP) * SWA_DROP_STEP;
-    let k_lo = (p0 + 1).saturating_sub(window);
     ensure!(to <= k_lo, "SWA cache: no room for positions up to {} (cap {cap}, window {window}, drop {drop}, would drop {to})", p0 + t);
     Ok(to)
 }
@@ -220,7 +238,7 @@ impl GpuG4 {
         // The largest prefill chunk `prefill_seq` can pass; the sliding-window ring must hold it beside the window.
         let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         let swa_compact = has_swa && std::env::var_os("STRATA_G4_SWA_FULL").is_none();
-        let swa_cap = if swa_compact { swa_cap_for(cfg.window, chunk.max(1).min(ctx), ctx) } else { 0 };
+        let swa_cap = if swa_compact { swa_cap_for(cfg.window, chunk.max(STEP_ROWS).min(ctx), ctx) } else { 0 };
         let (n, nf) = (cfg.n_embd, cfg.n_ff_exp);
         let be_ref: &dyn Backend = be.as_ref();
         let mut layers = vec![];
@@ -280,7 +298,9 @@ impl GpuG4 {
         let nh = cfg.n_head;
         let hd_max = cfg.hd_swa.max(cfg.hd_full);
         let nkv_max = *cfg.n_kv.iter().max().unwrap();
-        let z = |n: usize| be_ref.zeros::<f32>(n);
+        // the scratch holds a row a token of the step
+        let z = |n: usize| be_ref.zeros::<f32>(STEP_ROWS * n);
+        let zi = |n: usize| be_ref.zeros::<i32>(STEP_ROWS * n);
         let nff = cfg.n_ff.iter().copied().max().unwrap();
         let k = cfg.n_used.max(1);
         let ty = exps.iter().flatten().next().map_or(String::new(), |l| format!("{:?}", l.gate_up.ty));
@@ -290,8 +310,8 @@ impl GpuG4 {
             out_norm: up_v(be_ref, &m.out_norm)?,
             out: up_t(be_ref, &m.tok_embd)?,
             ones: up_v(be_ref, &vec![1.0; hd_max])?,
-            step: be_ref.zeros::<i32>(2)?,
-            step_row: be_ref.zeros::<i32>(2)?,
+            step: zi(2)?,
+            step_row: zi(2)?,
             drop: 0,
             swa_cap,
             swa_compact,
@@ -299,10 +319,10 @@ impl GpuG4 {
             q: z(nh * hd_max)?, q2: z(nh * hd_max)?, k: z(nkv_max * hd_max)?, k2: z(nkv_max * hd_max)?, v: z(nkv_max * hd_max)?, v2: z(nkv_max * hd_max)?,
             ao: z(nh * hd_max)?, part: z(nh * crate::backend::ATT_SPLITS * (hd_max + 2))?,
             g: z(nff)?, u: z(nff)?, mlp: z(n)?, m1: z(n)?, m2: z(n)?,
-            rt: z(n)?, logits_r: z(cfg.n_expert.max(1))?, ids: be_ref.zeros::<i32>(k)?, wts: z(k)?, slots: be_ref.zeros::<i32>(k)?, wh: z(k)?, mi: z(n)?,
+            rt: z(n)?, logits_r: z(cfg.n_expert.max(1))?, ids: zi(k)?, wts: z(k)?, slots: zi(k)?, wh: z(k)?, mi: z(n)?,
             gu: z(k * 2 * nf.max(1))?, ye: z(k * n)?, moe: z(n)?,
             logits: z(cfg.n_vocab)?,
-            layers, ctx, n_run, cache: None, src, worker: None, hits: 0, misses: 0, tokens: 0,
+            layers, ctx, n_run, cache: None, src, worker: None, hits: 0, misses: 0, tokens: 0, reruns: 0,
             adapt_every: std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1),
             adapt_swaps: std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
             adapt_time: Default::default(), adapt_max: Default::default(), pf: None,
@@ -376,18 +396,25 @@ impl GpuG4 {
         Ok(())
     }
 
-    /// One token at position `pos` (the host forward's `x` is its scaled embedding). The logits when `want`.
+    /// Routed picks found in a slot, picks computed on the CPU, and steps run again, since the load.
+    pub fn stats(&self) -> [usize; 3] { [self.hits, self.misses, self.reruns] }
+
+    /// The tokens at positions `pos..` (`x`: their scaled embeddings, a row each, at most `STEP_ROWS`), each attending
+    /// to the ones before it. The logits of every row when `want`. A caller that rejects the last rows goes on from
+    /// an earlier position: their K/V rows are written over, and the caches keep the window of the first row.
     pub fn step(&mut self, m: &Gemma4Model, x: &[f32], pos: usize, want: bool) -> Result<Vec<f32>> {
-        ensure!(pos < self.ctx, "resident decode: position {pos} is past the {} reserved for the K/V cache", self.ctx);
-        // Once, before the retry loop: a retried token must not shift the cache twice.
-        self.compact_swa(pos, 1, m.cfg.window)?;
+        let t = x.len() / m.cfg.n_embd;
+        ensure!((1..=STEP_ROWS).contains(&t), "resident decode: {t} rows in a step (1 to {STEP_ROWS})");
+        ensure!(pos + t <= self.ctx, "resident decode: position {} is past the {} reserved for the K/V cache", pos + t - 1, self.ctx);
+        // Once, before the retry loop: a retried step must not shift the cache twice.
+        self.compact_swa(pos, t, m.cfg.window)?;
         let dump = std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let mut last = None;
         let logits = loop {
             let seq = self.worker.as_mut().map_or(0, |w| w.begin());
             let logits = self.run(m, x, pos, want, seq)?;
             // A Vulkan combine gave up waiting for the CPU worker (a cold drive) and the rest of the submission was
-            // skipped. A token runs again whole from its embedding: its K/V stores write the same rows.
+            // skipped. A step runs again whole from its embeddings: its K/V stores write the same rows.
             if !self.be.stalled() { break logits; }
             ensure!(!dump, "a MoE combine gave up waiting for the CPU worker in a STRATA_G4_DUMP run");
             let w = self.worker.as_ref().context("a MoE combine gave up waiting, but there is no CPU worker")?;
@@ -395,9 +422,11 @@ impl GpuG4 {
             ensure!(last != Some(il), "moe_combine: the GPU does not see the CPU expert worker's answers. On an AMD RX 9000 \
                 (RDNA4) GPU set radv_device_coherent_memory=true in the environment");
             last = Some(il);
+            self.reruns += 1;
             w.wait_done(il)?;
         };
-        self.tokens += 1;
+        // Every row counts, rejected ones too: a step reads the experts of its drafts whether they are kept or not.
+        self.tokens += t;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
             for il in 0..self.n_run {
                 let r = w.routing(il);
@@ -406,8 +435,8 @@ impl GpuG4 {
                 self.misses += r.len() - hit;
                 cache.record(il, &r.iter().map(|p| p.0).collect::<Vec<_>>());
             }
-            // Between tokens, with the queue idle: the slots a swap overwrites are read by nothing.
-            if self.tokens % self.adapt_every == 0 {
+            // Between steps, with the queue idle: the slots a swap overwrites are read by nothing.
+            if (self.tokens - t) / self.adapt_every < self.tokens / self.adapt_every {
                 let t = std::time::Instant::now();
                 cache.adapt(&self.src, self.be.as_ref(), self.adapt_swaps)?;
                 self.adapt_time += t.elapsed();
@@ -420,19 +449,23 @@ impl GpuG4 {
     fn run(&self, m: &Gemma4Model, x: &[f32], pos: usize, want: bool, seq: u32) -> Result<Vec<f32>> {
         let cfg = &m.cfg;
         let (n, nf, eps, nh, nk) = (cfg.n_embd, cfg.n_ff_exp, cfg.eps, cfg.n_head, cfg.n_used);
+        let t = x.len() / n;
         let be = self.be.as_ref();
-        be.put(&[pos as i32, seq as i32], &self.step, 0)?;
-        be.put(&[(pos - self.drop) as i32, seq as i32], &self.step_row, 0)?;
+        let steps = |p0: usize| (p0..p0 + t).flat_map(|p| [p as i32, seq as i32]).collect::<Vec<_>>();
+        be.put(&steps(pos), &self.step, 0)?;
+        be.put(&steps(pos - self.drop), &self.step_row, 0)?;
         be.put(x, &self.x, 0)?;
         let rot = m.rope_freqs.iter().take_while(|&&f| f == 1.0).count();
-        let gq = { let t = att_gqa_min(); if pos + 1 < t as usize { i32::MAX } else { 0 } };
+        // as `gq_min` of `gpu_model`: rows on both sides of the switch leave the choice to the kernels
+        let gq = { let g = att_gqa_min(); if pos + t < g as usize { i32::MAX } else if pos + 1 >= g as usize { 0 } else { g } };
         let a = |b: &Buf| b.addr();
         let step = a(&self.step);
         let step_row = a(&self.step_row);
+        let mv = |w: &GpuTensor, x: &Buf, y: &Buf| if t == 1 { be.gemv(w, a(x), a(y)) } else { be.gemvn(w, a(x), w.cols, a(y), w.rows, t) };
         // test aid: STRATA_G4_DUMP writes the host forward's trace points from the card, one sync each
         let dump = std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let tr = |name: &str, il: usize, b: &Buf, n: usize| -> Result<()> {
-            if dump { be.sync()?; m.tr(name, il as i32, &be.get::<f32>(b, 0, n)?); }
+            if dump { be.sync()?; m.tr(name, il as i32, &be.get::<f32>(b, 0, t * n)?); }
             Ok(())
         };
         for il in 0..self.n_run {
@@ -441,45 +474,45 @@ impl GpuG4 {
             let (base, hi, n_rot) = if swa { (cfg.base_swa, hd / 2, hd) } else { (cfg.base_full, rot, hd) };
             let ml = &m.layers[il];
             // attention
-            be.rms_norm(a(&self.x), n, a(&l.attn_norm), a(&self.xn), n, n, 1, eps)?;
-            be.gemv(&l.wq, a(&self.xn), a(&self.q))?;
-            be.gemv(&l.wk, a(&self.xn), a(&self.k))?;
+            be.rms_norm(a(&self.x), n, a(&l.attn_norm), a(&self.xn), n, n, t, eps)?;
+            mv(&l.wq, &self.xn, &self.q)?;
+            mv(&l.wk, &self.xn, &self.k)?;
             match &l.wv {
-                Some(wv) => be.gemv(wv, a(&self.xn), a(&self.v))?,
-                None => be.dtod(&self.k, 0, &self.v, 0, 4 * nkv * hd)?,
+                Some(wv) => mv(wv, &self.xn, &self.v)?,
+                None => be.dtod(&self.k, 0, &self.v, 0, 4 * t * nkv * hd)?,
             }
-            be.rms_norm(a(&self.q), hd, a(&l.q_norm), a(&self.q2), hd, hd, nh, eps)?;
-            be.rms_norm(a(&self.k), hd, a(&l.k_norm), a(&self.k2), hd, hd, nkv, eps)?;
-            be.rms_norm(a(&self.v), hd, a(&self.ones), a(&self.v2), hd, hd, nkv, eps)?;
-            be.rope_pairs(a(&self.q2), hd, nh, nh, n_rot, step, base, 0, hi)?;
-            be.rope_pairs(a(&self.k2), hd, nkv, nkv, n_rot, step, base, 0, hi)?;
+            be.rms_norm(a(&self.q), hd, a(&l.q_norm), a(&self.q2), hd, hd, t * nh, eps)?;
+            be.rms_norm(a(&self.k), hd, a(&l.k_norm), a(&self.k2), hd, hd, t * nkv, eps)?;
+            be.rms_norm(a(&self.v), hd, a(&self.ones), a(&self.v2), hd, hd, t * nkv, eps)?;
+            be.rope_pairs(a(&self.q2), hd, t * nh, nh, n_rot, step, base, 0, hi)?;
+            be.rope_pairs(a(&self.k2), hd, t * nkv, nkv, n_rot, step, base, 0, hi)?;
             // A compacted sliding layer stores and attends in cache rows (`step_row`); `STRATA_G4_SWA_FULL` and a
             // layout without a ring keep the absolute step, where no row has been dropped.
             let compacted = swa && self.swa_compact;
             let (store_step, att_step) = if compacted { (step_row, step_row) } else { (step, step) };
-            be.kv_store(a(&self.k2), a(&self.v2), a(&l.kc), a(&l.vc), nkv * hd, 1, store_step, hd)?;
+            be.kv_store(a(&self.k2), a(&self.v2), a(&l.kc), a(&l.vc), nkv * hd, t, store_step, hd)?;
             let win = if swa { cfg.window } else { 0 };
-            be.attn_decode_gq(a(&self.q2), a(&l.kc), a(&l.vc), 0, a(&self.ao), a(&self.part), att_step, nh, nkv, hd, 1.0, gq, 1, 0, win)?;
-            be.gemv(&l.wo, a(&self.ao), a(&self.tmp))?;
-            be.rms_norm(a(&self.tmp), n, a(&l.post_attn_norm), a(&self.tmp2), n, n, 1, eps)?;
-            be.add(a(&self.x), a(&self.tmp2), n)?;
+            be.attn_decode_gq(a(&self.q2), a(&l.kc), a(&l.vc), 0, a(&self.ao), a(&self.part), att_step, nh, nkv, hd, 1.0, gq, t, 0, win)?;
+            mv(&l.wo, &self.ao, &self.tmp)?;
+            be.rms_norm(a(&self.tmp), n, a(&l.post_attn_norm), a(&self.tmp2), n, n, t, eps)?;
+            be.add(a(&self.x), a(&self.tmp2), t * n)?;
             tr("attn_out", il, &self.x, n)?;
             // dense FFN
             let nff = cfg.n_ff[il];
-            be.rms_norm(a(&self.x), n, a(&l.ffn_norm), a(&self.xn), n, n, 1, eps)?;
-            be.gemv(&l.gate, a(&self.xn), a(&self.g))?;
-            be.gemv(&l.up, a(&self.xn), a(&self.u))?;
-            be.geglu(a(&self.g), nff, a(&self.u), nff, nff, 1)?;
-            be.gemv(&l.down, a(&self.g), a(&self.mlp))?;
+            be.rms_norm(a(&self.x), n, a(&l.ffn_norm), a(&self.xn), n, n, t, eps)?;
+            mv(&l.gate, &self.xn, &self.g)?;
+            mv(&l.up, &self.xn, &self.u)?;
+            be.geglu(a(&self.g), nff, a(&self.u), nff, nff, t)?;
+            mv(&l.down, &self.g, &self.mlp)?;
             match &l.moe {
-                None => be.rms_norm(a(&self.mlp), n, a(&l.post_ffw_norm), a(&self.tmp2), n, n, 1, eps)?,
+                None => be.rms_norm(a(&self.mlp), n, a(&l.post_ffw_norm), a(&self.tmp2), n, n, t, eps)?,
                 Some(mo) => {
-                    be.rms_norm(a(&self.mlp), n, a(&mo.post_ffw_norm_1), a(&self.m1), n, n, 1, eps)?;
-                    be.rms_norm(a(&self.x), n, a(&mo.router_w), a(&self.rt), n, n, 1, eps)?;
-                    be.gemv(&mo.router, a(&self.rt), a(&self.logits_r))?;
+                    be.rms_norm(a(&self.mlp), n, a(&mo.post_ffw_norm_1), a(&self.m1), n, n, t, eps)?;
+                    be.rms_norm(a(&self.x), n, a(&mo.router_w), a(&self.rt), n, n, t, eps)?;
+                    mv(&mo.router, &self.rt, &self.logits_r)?;
                     tr("ffn_moe_logits", il, &self.logits_r, cfg.n_expert)?;
                     // The route copies `mi` to the CPU worker when an expert missed.
-                    be.rms_norm(a(&self.x), n, a(&mo.pre_ffw_norm_2), a(&self.mi), n, n, 1, eps)?;
+                    be.rms_norm(a(&self.x), n, a(&mo.pre_ffw_norm_2), a(&self.mi), n, n, t, eps)?;
                     let cache = self.cache.as_ref().context("expert layer without slots")?;
                     let lx = cache.layer(il).context("expert layer without slots")?;
                     let (mb, h_off, y_off) = match &self.worker {
@@ -487,32 +520,33 @@ impl GpuG4 {
                         None => (0, 0, 0),
                     };
                     be.moe_route(a(&self.logits_r), cfg.n_expert, nk, 0.0, lx.table_dev.addr(), a(&self.ids), a(&self.wts), a(&self.slots),
-                        a(&self.wh), a(&self.mi), mb, n, h_off, step, 1, 0, false, 0, 0)?;
+                        a(&self.wh), a(&self.mi), mb, n, h_off, step, t, 0, false, 0, 0)?;
                     // The weights of the slots' experts times their down scale (the worker scales its own).
-                    be.gather_mul(a(&self.wh), a(&self.ids), a(&mo.down_scale), nk)?;
+                    be.gather_mul(a(&self.wh), a(&self.ids), a(&mo.down_scale), t * nk)?;
                     let [(wg, sg), _, (wd, sd)] = cache.mat_addrs(lx);
                     let [mg, _, md] = lx.mats;
-                    be.moe_gemv(mg.ty, 2 * nf, mg.cols, wg, sg, a(&self.slots), nk, a(&self.mi), n, nk, a(&self.gu), None, 0)?;
-                    be.geglu(a(&self.gu), 2 * nf, a(&self.gu) + 4 * nf as u64, 2 * nf, nf, nk)?;
-                    be.moe_gemv(md.ty, md.rows, md.cols, wd, sd, a(&self.slots), nk, a(&self.gu), 2 * nf, 1, a(&self.ye), None, 0)?;
+                    be.moe_gemv(mg.ty, 2 * nf, mg.cols, wg, sg, a(&self.slots), t * nk, a(&self.mi), n, nk, a(&self.gu), None, 0)?;
+                    be.geglu(a(&self.gu), 2 * nf, a(&self.gu) + 4 * nf as u64, 2 * nf, nf, t * nk)?;
+                    // a row picks an expert once, so at most t slots share one
+                    be.moe_gemv_dup(md.ty, md.rows, md.cols, wd, sd, a(&self.slots), t * nk, a(&self.gu), 2 * nf, 1, a(&self.ye), None, 0, t)?;
                     be.memset(&self.moe)?;
-                    be.moe_combine(a(&self.moe), a(&self.ye), a(&self.wh), nk, 0, 0, mb, y_off, step, a(&self.slots), n, 1)?;
-                    be.rms_norm(a(&self.moe), n, a(&mo.post_ffw_norm_2), a(&self.m2), n, n, 1, eps)?;
+                    be.moe_combine(a(&self.moe), a(&self.ye), a(&self.wh), nk, 0, 0, mb, y_off, step, a(&self.slots), n, t)?;
+                    be.rms_norm(a(&self.moe), n, a(&mo.post_ffw_norm_2), a(&self.m2), n, n, t, eps)?;
                     tr("ffn_mlp", il, &self.m1, n)?;
                     tr("ffn_moe", il, &self.m2, n)?;
-                    be.add(a(&self.m1), a(&self.m2), n)?;
-                    be.rms_norm(a(&self.m1), n, a(&l.post_ffw_norm), a(&self.tmp2), n, n, 1, eps)?;
+                    be.add(a(&self.m1), a(&self.m2), t * n)?;
+                    be.rms_norm(a(&self.m1), n, a(&l.post_ffw_norm), a(&self.tmp2), n, n, t, eps)?;
                 }
             }
-            be.add_scale(a(&self.x), a(&self.tmp2), n, ml.out_scale)?;
+            be.add_scale(a(&self.x), a(&self.tmp2), t * n, ml.out_scale)?;
             tr("l_out", il, &self.x, n)?;
         }
         if !want { be.sync()?; return Ok(vec![]); }
-        be.rms_norm(a(&self.x), n, a(&self.out_norm), a(&self.xn), n, n, 1, eps)?;
-        be.gemv(&self.out, a(&self.xn), a(&self.logits))?;
-        if cfg.softcap > 0.0 { be.softcap(a(&self.logits), cfg.n_vocab, cfg.softcap)?; }
+        be.rms_norm(a(&self.x), n, a(&self.out_norm), a(&self.xn), n, n, t, eps)?;
+        mv(&self.out, &self.xn, &self.logits)?;
+        if cfg.softcap > 0.0 { be.softcap(a(&self.logits), t * cfg.n_vocab, cfg.softcap)?; }
         be.sync()?;
-        be.get::<f32>(&self.logits, 0, cfg.n_vocab)
+        be.get::<f32>(&self.logits, 0, t * cfg.n_vocab)
     }
 }
 
@@ -570,6 +604,12 @@ mod tests {
         assert!(swa_plan(0, 100, 1, 1408, 1024).is_ok());
         assert!(swa_plan(0, 0, 1409, 1408, 1024).is_err());
         assert_eq!(swa_plan(0, 1500, 1, 1408, 1024).unwrap(), 128);
+        // three rows that compact at their first one, then a rewind to any of them: the window is still there
+        assert_eq!(swa_plan(0, 1406, 3, 1408, 1024).unwrap(), 128);
+        for p in 1407..1409 { assert_eq!(swa_plan(128, p, 3, 1408, 1024).unwrap(), 128); }
+        // a rewind past the dropped rows' window is refused, not run on a shorter window
+        assert_eq!(swa_plan(128, 1151, 1, 1408, 1024).unwrap(), 128);
+        assert!(swa_plan(128, 1150, 1, 1408, 1024).is_err());
     }
 
     /// K/V rows of a quantized cache are a whole number of storage words per position (compaction copies rows whole;
