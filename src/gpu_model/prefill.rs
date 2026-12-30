@@ -201,9 +201,15 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (xn, lo, hg) = (take(hd), take(c.hc_rank), take(hd));
         let pt = if ple_rows == 0 { chunk } else { ple_rows.min(chunk).max(crate::cpu_worker::TMAX.min(chunk)).max(1) };
+        // ple_prep finishes before hc_read uses lo and hg. Start the PLE slice there.
+        // After key normalization xn is free for the gate output. Once the gate has
+        // consumed pk, the conv norm can overwrite it. ple_conv needs only pg and pn.
+        let hc_end = at;
+        at = lo;
         let mut take_p = |n: usize| { let o = at; at += n * pt; o };
-        (pk, pq, pg, pn, pv) = (take_p(hd), take_p(hd), take_p(hd), take_p(hd), take_p(ne));
-        at = at.max(total);
+        (pk, pq, pv) = (take_p(hd), take_p(hd), take_p(ne));
+        (pg, pn) = (xn, pk);
+        at = at.max(hc_end).max(total);
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
         total = at;

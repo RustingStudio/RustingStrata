@@ -3368,6 +3368,10 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    // Both rms_norm and hc_write_norm can emit the GEMV input directly.
+    // Quantizing streams independently requires whole 32-value blocks.
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 }
+
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }
         launch!(self, "hc_mix_q", cfg((n.div_ceil(256) as u32, nt as u32), 32, 0), xn, g, out, n as i32, hc as i32, xq, nt as i32);

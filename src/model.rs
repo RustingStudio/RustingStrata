@@ -1237,7 +1237,14 @@ impl<'a> Model<'a> {
     /// every older one read as EOS. Advances `prev` (the last two tokens, -1 before the start).
     /// ponytail: image tokens are not mapped to `ple.image_token_id` (text only).
     pub fn ple_rows(&self, prev: &mut [i64; 2], token: u32) -> Vec<u64> {
-        let Some(p) = &self.ple else { return Vec::new() };
+        let mut rows = Vec::new();
+        self.ple_append_rows(prev, token, &mut rows);
+        rows
+    }
+
+    fn ple_append_rows(&self, prev: &mut [i64; 2], token: u32, rows: &mut Vec<u64>) {
+        let Some(p) = &self.ple else { return };
+        rows.reserve(p.vocab.len());
         let mut ctx = [token as i64; PLE_NGRAM];
         let mut cut = false;
         for s in 1..PLE_NGRAM {
@@ -1246,13 +1253,11 @@ impl<'a> Model<'a> {
             ctx[s] = if cut { p.eos } else { t };
         }
         *prev = [token as i64, prev[0]];
-        let mut rows = Vec::with_capacity(p.vocab.len());
         for n in 2..=PLE_NGRAM {
             let mut m = (ctx[0] as u64).wrapping_mul(p.mult[0]);
             for j in 1..n { m ^= (ctx[j] as u64).wrapping_mul(p.mult[j]); }
             for h in (n - 2) * p.heads_per_ngram..(n - 1) * p.heads_per_ngram { rows.push(m % p.vocab[h] + p.off[h]); }
         }
-        rows
     }
 
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
@@ -1269,7 +1274,8 @@ impl<'a> Model<'a> {
     pub(crate) fn ple_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
         use rayon::prelude::*;
         if let [t] = tokens { return self.ple_embed(prev, *t); }
-        let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
+        let mut rows = Vec::with_capacity(tokens.len() * self.ple.as_ref().map_or(0, |p| p.vocab.len()));
+        for &t in tokens { self.ple_append_rows(prev, t, &mut rows); }
         let d = self.cfg.n_embd_ple;
         let mut pe = vec![0f32; rows.len() * d];
         let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
@@ -1281,11 +1287,26 @@ impl<'a> Model<'a> {
     /// the caller's is not advanced), for `weights::Prefetch`. Empty without a mapped table: `DirectRows` reads
     /// past the page cache.
     pub fn ple_pages(&self, mut prev: [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
-        if !self.ple.as_ref().is_some_and(|p| p.direct.is_none()) { return Vec::new() }
+        self.ple_pages_advance(&mut prev, tokens)
+    }
+
+    // Hash each token once, carrying the two-token history across batches.
+    fn ple_pages_advance(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
+        let Some(p) = self.ple.as_ref().filter(|p| p.direct.is_none()) else { return Vec::new() };
         let Ok(table) = self.w.get("per_layer_token_embd.weight") else { return Vec::new() };
         let (base, rb) = (table.data.as_ptr() as usize, table.row_bytes());
-        let mut pages: Vec<usize> = tokens.iter().flat_map(|&tk| self.ple_rows(&mut prev, tk))
-            .flat_map(|r| { let a = base + r as usize * rb; [a & !4095, (a + rb - 1) & !4095] }).collect();
+        let mut rows = Vec::with_capacity(p.vocab.len());
+        let mut pages = Vec::with_capacity(tokens.len() * p.vocab.len());
+        for &tk in tokens {
+            rows.clear();
+            self.ple_append_rows(prev, tk, &mut rows);
+            for &r in &rows {
+                let a = base + r as usize * rb;
+                let (first, last) = (a & !4095, (a + rb - 1) & !4095);
+                pages.push(first);
+                if first != last { pages.push(last); }
+            }
+        }
         pages.sort_unstable();
         pages.dedup();
         pages.into_iter().map(|a| (a, 4096)).collect()
@@ -1295,11 +1316,7 @@ impl<'a> Model<'a> {
     /// continuing from the history the one before left (as `ple_batch` does on the chunks). Lazy, so the first
     /// batch can be queued before the rest is hashed.
     pub fn ple_page_batches<'s>(&'s self, mut prev: [i64; 2], tokens: &'s [u32]) -> impl Iterator<Item = Vec<(usize, usize)>> + 's {
-        tokens.chunks(PLE_AHEAD_BATCH).map(move |ch| {
-            let pages = self.ple_pages(prev, ch);
-            for &tk in ch { self.ple_rows(&mut prev, tk); }
-            pages
-        })
+        tokens.chunks(PLE_AHEAD_BATCH).map(move |ch| self.ple_pages_advance(&mut prev, ch))
     }
 
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
@@ -2119,6 +2136,10 @@ mod tests {
         let mut prev = [-1i64; 2];
         let pe = m.ple_batch(&mut prev, &tokens[..PLE_AHEAD_BATCH]);
         assert_eq!(pe.len(), PLE_AHEAD_BATCH * m.cfg.n_embd);
+        let mut single = [-1; 2];
+        let expected: Vec<_> = tokens[..PLE_AHEAD_BATCH].iter().flat_map(|&t| m.ple_embed(&mut single, t)).collect();
+        assert_eq!(pe, expected);
+        assert_eq!(single, prev);
         let mut ref_prev = [-1i64; 2];
         let first: Vec<u64> = tokens[..PLE_AHEAD_BATCH].iter().flat_map(|&t| m.ple_rows(&mut ref_prev, t)).collect();
         assert_eq!(prev, ref_prev, "ple_batch leaves the same history");

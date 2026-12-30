@@ -5620,8 +5620,8 @@ impl<'a> GpuModel<'a> {
         match &hr.inject {
             Some(inj) if a.gemm => {
                 g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, if xq_done { crate::backend::SAME_X } else { 0 })?;
-                // a.xn is still the rows `down` quantized: HIP and Vulkan int8 GEMMs keep them (CUDA's launches stay as they were).
-                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, if matches!(g.name(), "hip" | "vulkan") { crate::backend::SAME_X } else { 0 })?;
+                // The injection reads the same normalized rows as down. Reuse the packed input.
+                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, if matches!(g.name(), "hip" | "vulkan" | "cuda") { crate::backend::SAME_X } else { 0 })?;
             }
             Some(inj) if g.gemvq2_silu(&hr.down, inj, a.xn, xq, a.lo, a.inj, 1.0 / hc as f32, nt)? => silu_done = true,
             Some(inj) => {
@@ -7786,6 +7786,8 @@ mod tests {
                 let mut take = |n: usize| { let o = off; off += n; o };
                 let (xn, lo, hg, h, pk, pq, pg, pn, pv) = (take(d * nt), take(m.cfg.hc_rank * nt), take(d * nt), take(d * nt),
                     take(d * pt), take(d * pt), take(d * pt), take(d * pt), take(ne * pt));
+                // Compare the shared prefill buffers with a reference using distinct storage.
+                let (pg, pn) = if tile == 0 { (pg, pn) } else { (xn, pk) };
                 let slab = g.zeros::<f32>(off).unwrap();
                 let sb = slab.addr();
                 let a = super::HcAt { xn: sb + 4 * xn as u64, xnq: 0, lo: sb + 4 * lo as u64, hg: sb + 4 * hg as u64, inj: 0,
@@ -7796,7 +7798,7 @@ mod tests {
                 (g.get::<f32>(&xb, 0, nt * d).unwrap(), g.get::<f32>(&ring, 0, 16 * d).unwrap())
             };
             let (xw, rw) = run(0);
-            for tile in [1024usize, 333, 1] {
+            for tile in [nt, 1024usize, 333, 1] {
                 let (xt, rt) = run(tile);
                 assert!(bits(&xw) == bits(&xt), "PLE tiled in {tile} rows differs from the untiled block");
                 assert!(bits(&rw) == bits(&rt), "PLE ring after tiling in {tile} rows differs");

@@ -2939,6 +2939,27 @@ fn hc_fused_kernels_match_unfused_bits() {
     }
 }
 
+#[test]
+fn hc_injection_same_x_matches_fresh_quantization() {
+    let (nt, cols, rank, hc) = (65, 8192, 256, 4);
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let upload = |rows, seed| {
+            let data = random_tensor(GgmlType::Q8_0, rows, cols, seed);
+            gpu.upload(&Tensor { ty: GgmlType::Q8_0, rows, cols, data: &data, scale: 1.0 }).unwrap()
+        };
+        let (proj, inj) = (upload(rank, 31), upload(hc, 47));
+        let x = up(gpu, &xs(nt * cols));
+        let lo = gpu.zeros::<f32>(nt * rank).unwrap();
+        let a = gpu.zeros::<f32>(nt * hc).unwrap();
+        let b = gpu.zeros::<f32>(nt * hc).unwrap();
+        gpu.gemm_dense(&proj, nt, x.addr(), cols, lo.addr(), rank, 0).unwrap();
+        gpu.gemm_dense(&inj, nt, x.addr(), cols, a.addr(), hc, SAME_X).unwrap();
+        gpu.gemm_dense(&inj, nt, x.addr(), cols, b.addr(), hc, 0).unwrap();
+        assert_eq!(down::<f32>(gpu, &a), down::<f32>(gpu, &b), "{bk} injection");
+    }
+}
+
 /// `hc_up_mix_q` (the `up` GEMV of a hyper-connection read and `hc_mix_q` in one launch) gives the bits of the GEMV
 /// then `hc_mix_q`, the mixed rows and their quantized copy, for 1 and 3 tokens and a tensor scale other than 1.
 #[test]
