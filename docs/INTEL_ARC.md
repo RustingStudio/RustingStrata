@@ -19,6 +19,10 @@ Native subgroup sums change floating-point reduction order. Enable them with `ST
   `gemmi_dp` / `gemm_f_dp`.
 - deltanet runs at subgroup size 16 with 2 chunks per lane (SIMD32 spills registers); `gemv_q` splits short matrices over
   several subgroups.
+- `gemm_f_xmx` (opt-in, `STRATA_VK_XMX=1`): the f16 GEMM (the MoE expert matrices of the float-path types) runs on the XMX matrix
+  units through `VK_KHR_cooperative_matrix` (8 x 8 x 16 f16, f32 accumulate, subgroup size 8). It takes `gemm_f_mm`'s push
+  constants and tile lists. The hardware sums 16 products per operation, so the bits differ from `gemm_f_mm`'s fma order;
+  it is therefore off by default and never used with `--llama-numerics`.
 
 ## Environment flags
 
@@ -26,6 +30,7 @@ Native subgroup sums change floating-point reduction order. Enable them with `ST
 |---|---|
 | `STRATA_VK_NO_FP64=1` | run the `_nofp64` kernels on a device that has FP64 (to test them) |
 | `STRATA_VK_MM=0/1` | `gemmi_mm` / `gemm_f_mm` off / on (on by default on Intel) |
+| `STRATA_VK_XMX=1` | `gemm_f_xmx` on the XMX units (opt-in; Intel, 8x8x16 cooperative matrix) |
 
 Profiling: `STRATA_NO_GRAPH=1 STRATA_VK_PROF=1` prints per-kernel times; `STRATA_VK_TRACE=file` writes every dispatch
 of each flush (label, microseconds, gap before it, host wall clock per flush); `STRATA_VK_HOSTTIME=1` prints the time
