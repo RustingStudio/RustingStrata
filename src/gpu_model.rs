@@ -6817,10 +6817,13 @@ impl<'a> GpuModel<'a> {
     /// a split model's other parts follow through `next`.
     pub fn set_decode_only(&mut self, on: bool) {
         self.keep_decode_set = on;
-        // Fewer, larger swaps than a benchmark run: the reply's hot set is learned in a few steps, while 64 swaps
-        // every 8 tokens spend more on uploads and page-cache churn than the extra hits return.
-        if std::env::var_os("STRATA_ADAPT_EVERY").is_none() { self.adapt_every = 16; }
-        if std::env::var_os("STRATA_ADAPT_SWAPS").is_none() { self.adapt_swaps = 16; }
+        // Fewer swaps than a benchmark run while an upload is a host copy that may fault pages in: there 64 swaps every
+        // 8 tokens spend more on uploads and page-cache churn than the extra hits return. Locked pages do not fault, and
+        // the default cadence decodes faster.
+        if !self.m.w.g.experts_locked() {
+            if std::env::var_os("STRATA_ADAPT_EVERY").is_none() { self.adapt_every = 16; }
+            if std::env::var_os("STRATA_ADAPT_SWAPS").is_none() { self.adapt_swaps = 16; }
+        }
         if let Some(n) = self.next.as_mut() { n.set_decode_only(on); }
     }
 
