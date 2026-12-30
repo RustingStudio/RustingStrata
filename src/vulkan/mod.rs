@@ -4261,7 +4261,7 @@ impl Backend for Vk {
         Ok(())
     }
     fn moe_down_needs_float_input(&self, ty: GgmlType, cols: usize, tokens: usize) -> bool {
-        mellum_q8_1_input(self.6, ty) || self.mellum_q45_down_float_gemv(ty, cols, tokens)
+        self.gemv_input(ty) != crate::backend::GemvInput::Q8_32 || self.mellum_q45_down_float_gemv(ty, cols, tokens)
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
