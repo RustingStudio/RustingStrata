@@ -48,6 +48,9 @@ fn restore_continues_as_afresh() {
     // filled first, the cache leaves only the restore to compare.
     unsafe { std::env::set_var("STRATA_NEMO_NOADMIT", "1") };
     let arena = std::env::var_os("STRATA_NEMO_ARENA").is_some();
+    // With it a short chunk splits the experts it misses between the card and the CPU by the times it measured, so the
+    // same chunk read twice rounds differently as well: all of them on the card.
+    if arena { unsafe { std::env::set_var("STRATA_NEMO_CPUMIN", "0") }; }
     let g = Gguf::open_with_moe_options(std::path::Path::new(&p), rusting_strata::gguf::MoeOptions { arena, ..Default::default() }).unwrap();
     rusting_strata::nemochonk::chat::gpu_defaults();
     let mut m = NemoModel::new(&g).unwrap();

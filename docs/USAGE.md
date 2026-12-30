@@ -186,7 +186,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
-| `--ple-rows MODE` | `auto` | Where the n-gram table's rows are read: `ram`, `disk` (the table takes no RAM) or `auto`. See [Page cache](#page-cache). |
+| `--ple-rows MODE` | `auto` | Where the n-gram table's rows are read: `ram`, `disk` (uncached by default) or `auto`. See [Page cache](#page-cache). |
 | `--preset FILE` | none | Reads flags from a file. See [Presets](#presets). |
 | `--verbose` | off | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
 
@@ -210,7 +210,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--ctx-checkpoints N`, `--checkpoint-min-step N` | 8, 4096 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
-| `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. NemoChonk on Vulkan: [the experts alone, as many as fit](MODELS.md#vulkan-execution). |
+| `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. On a discrete Vulkan card the experts of a main-engine MoE that is not all in VRAM (Qwen4, Qwen3.6 and the like, not the [models outside it](#models-outside-the-main-engine)) then move to host memory the GPU copies from directly. That memory stays taken while the model is loaded; on RADV the GTT size limits it, half of the RAM by default (`ttm.pages_limit`), and experts without room stay where they were. NemoChonk on Vulkan: [the experts alone](MODELS.md#vulkan-execution). On HIP, main-engine MoE models [hold expert pages in the mapped file](HIP.md#experts-outside-vram). |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
@@ -226,7 +226,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   then also keep a reserve for their K/V cache and prompt scratch, and Inkling 2's pool leaves the margin on top of its
   K/V room, so a given margin loads fewer experts than the same run without the flag. `--vram-margin 256` keeps more
   experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of memory. The floor is untested on CUDA.
-- `--arena` drops the file from the page cache. Before a later run that maps the model, `cat` the file to `/dev/null`.
+- `--arena` drops the file from the page cache, except where it takes the experts alone. Before a later run that maps the model, `cat` the file to `/dev/null`.
 - `--tail-skip R`: a token ranks its picked experts from 0 by routed weight. An expert outside VRAM at rank R or lower
   is not computed. With Qwen3.6's 8 picks a token, `--tail-skip 6` drops at most the last two.
 - On a GTX 1660 SUPER with 1.7 GB of Qwen3.6-35B-A3B's experts in VRAM, `--tail-skip 6` decodes 6% faster and changes
@@ -240,6 +240,11 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 |---|---|---|
 | `--kv TYPE` | CPU: `f32`; GPU: `f16` | CPU: `f16` or `f32`. GPU: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
 | `--k TYPE`, `--v TYPE` | from `--kv` | CUDA/Vulkan: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. CPU accepts only matching `f16` or `f32`. |
+| `--kv-stream` | off | Pages the KV cache between host RAM and a VRAM-resident pool, so a context far larger than VRAM runs. See [KV_STREAM.md](KV_STREAM.md). |
+| `--kv-resident-mib N` | `0` (auto-size) | VRAM MiB the paged pool keeps resident for prefill. A nonzero value also turns `--kv-stream` on. |
+| `--kv-resident-mib-decode N` | `0` (auto-size) | VRAM MiB kept resident for decode. The pool grows to the larger of the two budgets; prefill keeps the smaller active cap. |
+| `--kv-stream-mtp` | off | Pages the MTP draft head's KV into the pool too (it keeps its contiguous cache by default — faster at 450K+ context). Also turns `--kv-stream` on. See [KV_STREAM.md](KV_STREAM.md). |
+
 
 - On CPU, the default `--kv f32` preserves the legacy F32 history. Explicit `--kv f16` allocates 16-bit
   `half::f16` K/V storage with F32 accumulation and can cause normal rounding differences. GPU-only quantized or
@@ -317,6 +322,19 @@ that prompt, in tok/s:
 The third row also sets `--chunk 2048`, which halves Qwen4's prefill buffers (1141 to 611 MB): that VRAM holds the
 extra experts. Qwen4's sparse attention gains at every depth. Qwen3.6's dense attention loses 8% after a short prompt
 and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention layers every token.
+
+#### Paged KV streaming
+
+`--kv-stream`, or a nonzero `--kv-resident-mib` / `--kv-resident-mib-decode`, moves the full-attention
+layers' KV cache into a VRAM-resident pool backed by pinned host RAM: 256-token pages move between the
+two over the copy engine on a side queue that overlaps compute, and the two budgets size the pool for
+prefill and for decode. f16/q8/q4/q2 caches, QSA models and `--mtp` compose; the turbo modes are not
+paged yet, and a run that cannot use the pool says so and keeps the contiguous caches. Both model
+families page: `gpu_model`'s dense/MoE layers and Inkling 2's full-attention layers (whose clip, decode and
+prefill kernels exist on Vulkan, HIP and CUDA). On an RX 9070
+XT (gfx1201), prefill beats the Vulkan backend at 64K and 128K contexts by +17–55% and +40–56%
+respectively, and a long-running serve decodes 51% faster than the stock path. The mechanism, the
+fallbacks, what is not paged and every measured number: [KV_STREAM.md](KV_STREAM.md).
 
 ### Sampling
 
@@ -404,12 +422,14 @@ flags work with the Qwen-family models only.
   prompt does not use stays with the experts (6180 slots resident against 6060 with `--chunk 2048` on a 16 GB card). A
   prompt longer than the buffer hands the coldest experts to a host buffer, page-locked where the backend registers it
   for writes, and the pools take that VRAM back after it. The buffer costs up to a quarter of the RAM, and that cap is
-  also how far the chunk grows (`STRATA_CHUNK_MIN`/`STRATA_CHUNK_MAX` bound it). A fixed chunk reserves its scratch at
+  also how far the chunk grows (`STRATA_CHUNK_MIN`/`STRATA_CHUNK_MAX` bound it). With `--arena` on a discrete Vulkan card
+  and all experts in the host memory it copies from, there is no such buffer: they come back from there (not with
+  `--fixed-experts`). A fixed chunk reserves its scratch at
   the load and keeps no host copy. With `--vram-margin` set, the arena leaves the margin plus the scratch made after it
   free (QSA buffers, the int8 activation rows of the largest chunk), on every backend. A dense model, a LoRA, `--parallel` above 1, a multi-stream model,
   `STRATA_MAP_EXPERTS`, `STRATA_KV_GROW_MOE` other than `0`, and a load with no RAM for that host buffer keep a fixed
   4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
-- NemoChonk Nano takes `--chunk` too, with 1024 tokens as its default. With `STRATA_NEMO_FAST=1` on Vulkan or HIP the default
+- NemoChonk Nano takes `--chunk` too, with 1024 tokens as its default. With `STRATA_NEMO_FAST=1` on CUDA, Vulkan or HIP the default
   is 8192, halved down to 1024 where the VRAM is short, and `dynamic` takes the largest chunk that fits each prompt, up to
   `STRATA_CHUNK_MAX`. Elsewhere `dynamic` runs 1024 and says so. See [MODELS.md](MODELS.md#vulkan-fast-mode-prompts).
   If adding a second GPU moves recurrent layers to the CPU, check the device order. The GPU path needs all recurrent
@@ -417,7 +437,8 @@ flags work with the Qwen-family models only.
   plain weights there while the budget and state reserve allow. Compare the same prompt with one card and look for
   CPU fallback warnings. A smaller `--ctx` or `--chunk` can also leave more space for state and scratch.
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
-  have one and which need `--mtp-model`.
+  have one and which need `--mtp-model`. Gemma 4 takes its drafter only from `--mtp-model`
+  ([details](MODELS.md#draft-with-the-mtp-file)).
 - Drafts pay most when the experts are in VRAM. With experts on the CPU it depends on the model and the card.
   Qwen4-35B-A3B UD-Q2_K_XL with 8 to 10% of its experts in VRAM (GTX 1660 SUPER, 1.8.8) decoded 15% faster with
   `--mtp 1` than without drafts, 7% faster with `--mtp 2` and 3% slower with `--mtp 3`. Qwen3.8-Flash-Next IQ2_XS on a
@@ -778,7 +799,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 - `--ple-rows` sets where the rows of an n-gram table come from (Qwen4's last shard, Qwen3.8 Flash-Next's table).
   `auto` is the rule above. `ram` reads the table into the page cache in the background at load, when the model and the
   table fit with 4 GiB to spare; if not, the log says so and rows are read as they are needed. `disk` reads each row
-  from the drive with `O_DIRECT` (Linux), so the table takes no RAM and the RAM stays with other programs.
+  from the drive with `O_DIRECT` (Linux), bypassing the page cache. By default the engine keeps no rows in RAM.
+  To cache recently read rows, set `STRATA_PLE_CACHE_MB` to a budget in MiB per direct-read table, for example
+  `STRATA_PLE_CACHE_MB=32`. The cache includes its metadata in the budget. Zero disables it.
   Qwen4-35B-A3B UD-IQ2_XXS (11.5 GB table) on a GTX 1660 SUPER with a Ryzen 7 5700X, 32 GB of RAM and a PCIe 4.0 NVMe
   drive, `--ctx 65536 --kv q8 --chunk 2048 --mtp 1`, two runs each against `ram` with the table already read in: a
   28K-token prompt prefilled about 6% slower (400 against 424 tok/s) and decode was 2-3% slower (59 against 60.5 tok/s
@@ -801,6 +824,8 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 
 | Variable | What it does |
 |---|---|
+| `STRATA_VK_F16_ACC=1` | Experimental FP16 partial sums for Vulkan `gemm_f_mm`. This can change logits. Disabled with `--llama-numerics` or without shaderFloat16. |
+| `STRATA_CUDA_BLAS=1` | Try cuBLAS on Ampere and newer for dense prefill chunks of at least 1024 tokens (BF16) or 2048 tokens (Q4_0, Q4_K, Q5_K, Q6_K, Q8_0). Uses FP16 inputs and FP32 accumulation, which can change greedy tokens. Reserves 128 MiB of scratch per active CUDA backend plus cuBLAS overhead. Falls back to native kernels if cuBLAS or scratch is unavailable. Leave unset for parity. Disabled with `--llama-numerics`, `STRATA_MMQ` or kernel profiling. |
 | `STRATA_KPREFILL=1` | Reuse packed tiles and batch short tails in supported CPU K-quant prefill kernels. |
 | `STRATA_Q8O=1` | Try Q8_0 activation kernels for CPU experts. This can change greedy tokens. Leave it unset for parity checks. |
 | `STRATA_VK_ATTN_ADAPTIVE=1` | Size Vulkan prefill attention slices from measured GPU timings. |

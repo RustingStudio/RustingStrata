@@ -860,8 +860,22 @@ impl<'a> Model<'a> {
         self.loras = loras;
         // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
         // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
-        // to the quantized product instead; the reference path and the GPU upload keep the baked tensors.
-        if !self.fast_matvec { return self.w.bake_lora(&self.loras); }
+        // to the quantized product instead; `output.weight` also stays unbaked to avoid multi-GB F32 vocab copies.
+        if !self.fast_matvec {
+            self.w.bake_lora(&self.loras)?;
+            for lora in &self.loras {
+                let Some(e) = lora.entries.get("output.weight") else { continue };
+                let Ok(base) = self.w.get("output.weight") else { crate::say!("lora: target output.weight not found, skipping"); continue };
+                if e.n_expert != 1 || base.cols != e.in_dim || base.rows != e.out_dim {
+                    crate::say!("lora: target output.weight is {}x{}, adapter is {}x{} with {} experts; skipping", base.rows, base.cols, e.out_dim, e.in_dim, e.n_expert);
+                    continue;
+                }
+                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
+                self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
+                    .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
+            }
+            return Ok(());
+        }
         for lora in &self.loras {
             for (name, e) in &lora.entries {
                 if name.ends_with("ffn_down_exps.weight") { continue; }
@@ -1223,7 +1237,14 @@ impl<'a> Model<'a> {
     /// every older one read as EOS. Advances `prev` (the last two tokens, -1 before the start).
     /// ponytail: image tokens are not mapped to `ple.image_token_id` (text only).
     pub fn ple_rows(&self, prev: &mut [i64; 2], token: u32) -> Vec<u64> {
-        let Some(p) = &self.ple else { return Vec::new() };
+        let mut rows = Vec::new();
+        self.ple_append_rows(prev, token, &mut rows);
+        rows
+    }
+
+    fn ple_append_rows(&self, prev: &mut [i64; 2], token: u32, rows: &mut Vec<u64>) {
+        let Some(p) = &self.ple else { return };
+        rows.reserve(p.vocab.len());
         let mut ctx = [token as i64; PLE_NGRAM];
         let mut cut = false;
         for s in 1..PLE_NGRAM {
@@ -1232,13 +1253,11 @@ impl<'a> Model<'a> {
             ctx[s] = if cut { p.eos } else { t };
         }
         *prev = [token as i64, prev[0]];
-        let mut rows = Vec::with_capacity(p.vocab.len());
         for n in 2..=PLE_NGRAM {
             let mut m = (ctx[0] as u64).wrapping_mul(p.mult[0]);
             for j in 1..n { m ^= (ctx[j] as u64).wrapping_mul(p.mult[j]); }
             for h in (n - 2) * p.heads_per_ngram..(n - 1) * p.heads_per_ngram { rows.push(m % p.vocab[h] + p.off[h]); }
         }
-        rows
     }
 
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
@@ -1255,7 +1274,8 @@ impl<'a> Model<'a> {
     pub(crate) fn ple_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
         use rayon::prelude::*;
         if let [t] = tokens { return self.ple_embed(prev, *t); }
-        let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
+        let mut rows = Vec::with_capacity(tokens.len() * self.ple.as_ref().map_or(0, |p| p.vocab.len()));
+        for &t in tokens { self.ple_append_rows(prev, t, &mut rows); }
         let d = self.cfg.n_embd_ple;
         let mut pe = vec![0f32; rows.len() * d];
         let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
@@ -1267,11 +1287,26 @@ impl<'a> Model<'a> {
     /// the caller's is not advanced), for `weights::Prefetch`. Empty without a mapped table: `DirectRows` reads
     /// past the page cache.
     pub fn ple_pages(&self, mut prev: [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
-        if !self.ple.as_ref().is_some_and(|p| p.direct.is_none()) { return Vec::new() }
+        self.ple_pages_advance(&mut prev, tokens)
+    }
+
+    // Hash each token once, carrying the two-token history across batches.
+    fn ple_pages_advance(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
+        let Some(p) = self.ple.as_ref().filter(|p| p.direct.is_none()) else { return Vec::new() };
         let Ok(table) = self.w.get("per_layer_token_embd.weight") else { return Vec::new() };
         let (base, rb) = (table.data.as_ptr() as usize, table.row_bytes());
-        let mut pages: Vec<usize> = tokens.iter().flat_map(|&tk| self.ple_rows(&mut prev, tk))
-            .flat_map(|r| { let a = base + r as usize * rb; [a & !4095, (a + rb - 1) & !4095] }).collect();
+        let mut rows = Vec::with_capacity(p.vocab.len());
+        let mut pages = Vec::with_capacity(tokens.len() * p.vocab.len());
+        for &tk in tokens {
+            rows.clear();
+            self.ple_append_rows(prev, tk, &mut rows);
+            for &r in &rows {
+                let a = base + r as usize * rb;
+                let (first, last) = (a & !4095, (a + rb - 1) & !4095);
+                pages.push(first);
+                if first != last { pages.push(last); }
+            }
+        }
         pages.sort_unstable();
         pages.dedup();
         pages.into_iter().map(|a| (a, 4096)).collect()
@@ -1281,11 +1316,7 @@ impl<'a> Model<'a> {
     /// continuing from the history the one before left (as `ple_batch` does on the chunks). Lazy, so the first
     /// batch can be queued before the rest is hashed.
     pub fn ple_page_batches<'s>(&'s self, mut prev: [i64; 2], tokens: &'s [u32]) -> impl Iterator<Item = Vec<(usize, usize)>> + 's {
-        tokens.chunks(PLE_AHEAD_BATCH).map(move |ch| {
-            let pages = self.ple_pages(prev, ch);
-            for &tk in ch { self.ple_rows(&mut prev, tk); }
-            pages
-        })
+        tokens.chunks(PLE_AHEAD_BATCH).map(move |ch| self.ple_pages_advance(&mut prev, ch))
     }
 
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
@@ -2105,6 +2136,10 @@ mod tests {
         let mut prev = [-1i64; 2];
         let pe = m.ple_batch(&mut prev, &tokens[..PLE_AHEAD_BATCH]);
         assert_eq!(pe.len(), PLE_AHEAD_BATCH * m.cfg.n_embd);
+        let mut single = [-1; 2];
+        let expected: Vec<_> = tokens[..PLE_AHEAD_BATCH].iter().flat_map(|&t| m.ple_embed(&mut single, t)).collect();
+        assert_eq!(pe, expected);
+        assert_eq!(single, prev);
         let mut ref_prev = [-1i64; 2];
         let first: Vec<u64> = tokens[..PLE_AHEAD_BATCH].iter().flat_map(|&t| m.ple_rows(&mut ref_prev, t)).collect();
         assert_eq!(prev, ref_prev, "ple_batch leaves the same history");
@@ -2861,6 +2896,61 @@ mod tests {
             let d = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);
             assert!(want.iter().any(|w| w.abs() > 1e-3) && d < 1e-4, "delta off by {d}: {got:?} vs {want:?}");
         }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// CPU `output.weight` LoRA is never baked (even when `fast_matvec = false`) and is applied at runtime via `lora_rt`.
+    #[test]
+    fn cpu_output_weight_runtime_lora() {
+        let path = std::env::temp_dir().join(format!("strata_output_rt_lora_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let (in_dim, rank, out_dim) = (64usize, 3usize, 8usize);
+        let scale = 0.75f32;
+        let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect();
+        let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.04).collect();
+        let adapter = adapter_file("output_rt_lora", "output.weight", in_dim as u64, rank as u64, out_dim as u64, &a, &b);
+        let spec = [(adapter.display().to_string(), scale)];
+        let mult = scale * 2.0 / rank as f32; // `adapter_file` writes `adapter.lora.alpha = 2.0`
+
+        for fast_matvec in [false, true] {
+            let plain = Model::load_with_matvec(&g, None, &[], fast_matvec).unwrap();
+            let m = Model::load_with_matvec(&g, None, &spec, fast_matvec).unwrap();
+
+            assert!(!m.w.lora_baked.contains("output.weight"), "fast_matvec={fast_matvec}: output.weight must not be baked");
+            let out_ptr = m.w.get("output.weight").unwrap().data.as_ptr() as usize;
+            let rt_entries = m.lora_rt.get(&out_ptr).expect("output.weight must be registered in lora_rt");
+            assert_eq!(rt_entries.len(), 1, "fast_matvec={fast_matvec}: expected one runtime LoRA entry for output.weight");
+
+            let norm = plain.w.get("output_norm.weight").unwrap().to_f32();
+            let (mut st_plain, mut st_lora) = (State::new(&plain.cfg), State::new(&m.cfg));
+            for &tok in &[1u32, 3] {
+                let (base_logits, hid) = plain.step_h(&mut st_plain, tok);
+                let got_logits = m.step(&mut st_lora, tok);
+                assert_eq!(got_logits.len(), out_dim);
+
+                let mut h = vec![0f32; in_dim];
+                ops::rms_norm(&hid, &norm, plain.cfg.eps, &mut h);
+                let mut delta = vec![0f32; out_dim];
+                for r in 0..rank {
+                    let ah: f32 = (0..in_dim).map(|i| a[r * in_dim + i] * h[i]).sum();
+                    for o in 0..out_dim {
+                        delta[o] += mult * b[o * rank + r] * ah;
+                    }
+                }
+                assert!(delta.iter().any(|d| d.abs() > 1e-3), "fast_matvec={fast_matvec} tok={tok}: expected non-trivial LoRA delta");
+
+                for o in 0..out_dim {
+                    let want = base_logits[o] + delta[o];
+                    let got = got_logits[o];
+                    assert!(got.is_finite() && want.is_finite(), "fast_matvec={fast_matvec} tok={tok} o={o}: non-finite logits got={got} want={want}");
+                    let err = (got - want).abs();
+                    assert!(err < 1e-5, "fast_matvec={fast_matvec} tok={tok} o={o}: err={err} got={got} want={want}");
+                }
+            }
+        }
+        drop(g);
+        std::fs::remove_file(&adapter).ok();
         std::fs::remove_file(&path).ok();
     }
 

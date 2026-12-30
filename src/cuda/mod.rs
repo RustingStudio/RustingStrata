@@ -20,13 +20,20 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
-pub(crate) const KERNELS: [&str; 105] = [
+pub(crate) const KERNELS: [&str; 127] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
-    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
+    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_rope_tab", "to_f16", "swiglu_f16", "add_norm_f16", "vit_v_tiles", "vit_attn_tc_80", "vit_attn_tc_128",
+    // The paged KV streaming entries (kernels.cu's PAGED instantiations): the pool store, the two attention kernels
+    // of the stream, and the Inkling 2 half. Every one is compiled unconditionally, so all of them load.
+    "kv_store_paged", "ink_clip_paged", "ink_attn_paged",
+    "ink_attn_prefill_paged_32", "ink_attn_prefill_paged_64", "ink_attn_prefill_paged_128",
+    "attn_decode_paged_64", "attn_decode_paged_128", "attn_decode_paged_256", "attn_decode_paged_512",
+    "attn_decode_gqa_paged_64", "attn_decode_gqa_paged_128", "attn_decode_gqa_paged_256", "attn_decode_gqa_paged_512",
+    "attn_prefill_paged_64", "attn_prefill_paged_128", "attn_prefill_paged_256",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -197,11 +204,14 @@ pub struct Gpu {
     graphs_full: AtomicBool,
     /// Set while `graph` is recording `f` on the stream.
     capturing: AtomicBool,
+    blas: std::sync::OnceLock<Option<blas::DenseBlas>>,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// one while the GPU works (expert streaming in prefill). Head offset and the regions queued copies still read.
-    ring: std::sync::Mutex<(PinnedHostSlice<u8>, usize, VecDeque<(usize, usize, CudaEvent)>)>,
+    ring: std::sync::Mutex<UploadRing<PinnedHostSlice<u8>, CudaEvent>>,
     /// Events behind `side_mark`/`main_mark` (the last 64) and how many were made.
     marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
+    host_events: Arc<std::sync::Mutex<(Vec<CudaEvent>, usize)>>,
+    timeline: Arc<()>,
     /// Recorded by `wait`.
     done: CudaEvent,
     /// Host wait policy for `Gpu::wait` (`STRATA_CUDA_WAIT=spin|blocking|adaptive`, default `spin`).
@@ -221,6 +231,149 @@ pub struct Gpu {
 }
 
 const RING: usize = 64 << 20;
+
+/// Ring-buffer occupancy for asynchronous `htod` staging.
+/// Ensures no host range is overwritten before its transfer is confirmed complete, even if
+/// event synchronization or post-submission event recording fails.
+pub(crate) struct RingState<E> {
+    head: usize,
+    busy: VecDeque<(usize, usize, E)>,
+    poisoned: bool,
+}
+
+impl<E> RingState<E> {
+    pub(crate) fn new() -> Self { Self { head: 0, busy: VecDeque::new(), poisoned: false } }
+
+    #[cfg(test)]
+    pub(crate) fn is_poisoned(&self) -> bool { self.poisoned }
+
+    pub(crate) fn step<Err>(
+        &mut self,
+        cap: usize,
+        len: usize,
+        mut wait_event: impl FnMut(&E) -> Result<(), Err>,
+        mut submit: impl FnMut(usize) -> Result<(), Err>,
+        mut record_event: impl FnMut() -> Result<E, Err>,
+        mut sync_stream: impl FnMut() -> Result<(), Err>,
+    ) -> Result<(), Option<Err>> {
+        if self.poisoned { return Err(None); }
+        if self.head + len > cap { self.head = 0; }
+        let (a, b) = (self.head, self.head + len);
+        while self.busy.iter().any(|&(s, e, _)| s < b && a < e) {
+            // Confirm completion before popping so a failed wait never drops an active range.
+            wait_event(&self.busy.front().unwrap().2).map_err(Some)?;
+            self.busy.pop_front();
+        }
+        submit(a).map_err(Some)?;
+        match record_event() {
+            Ok(ev) => {
+                self.busy.push_back((a, b, ev));
+                self.head = b;
+                Ok(())
+            }
+            Err(e) => {
+                // `submit` already queued DMA from `[a..b]`. Establish completion before returning
+                // so that range cannot be reused in flight; fail closed if completion is unconfirmed.
+                if sync_stream().is_err() {
+                    self.poisoned = true;
+                }
+                Err(Some(e))
+            }
+        }
+    }
+
+    /// Combine the results of synchronizing all CUDA streams (`side`, `copy`, `stream`) and
+    /// fail closed if the upload ring was permanently poisoned by an earlier unconfirmed transfer.
+    pub(crate) fn check_sync<Err>(
+        &self,
+        side: Result<(), Err>,
+        copy: Result<(), Err>,
+        main: Result<(), Err>,
+    ) -> Result<(), Option<Err>> {
+        side.map_err(Some)?;
+        copy.map_err(Some)?;
+        main.map_err(Some)?;
+        if self.poisoned { return Err(None); }
+        Ok(())
+    }
+}
+
+/// Pinned upload ring paired with its occupancy tracker.
+/// Holds the pinned backing in `ManuallyDrop` so teardown must confirm completion of all
+/// queued raw DMA transfers before freeing it, or retain the backing if completion cannot
+/// be established.
+struct UploadRing<P, E> {
+    pin: Option<std::mem::ManuallyDrop<P>>,
+    state: RingState<E>,
+}
+
+impl<P, E> UploadRing<P, E> {
+    fn new(pin: P) -> Self {
+        Self { pin: Some(std::mem::ManuallyDrop::new(pin)), state: RingState::new() }
+    }
+
+    fn backing_mut(&mut self) -> Option<(&mut P, &mut RingState<E>)> {
+        self.pin.as_deref_mut().map(|p| (p, &mut self.state))
+    }
+
+    fn state(&self) -> &RingState<E> { &self.state }
+
+    /// Drain any queued raw transfers before releasing the pinned backing.
+    /// Returns `true` if the backing was safely released (or already absent), or `false` if
+    /// completion could not be established and the pinned backing was retained to prevent
+    /// freeing host memory while a GPU DMA may still read it.
+    fn teardown<Err>(
+        &mut self,
+        mut wait_event: impl FnMut(&E) -> Result<(), Err>,
+        mut sync_all: impl FnMut() -> Result<(), Err>,
+    ) -> bool {
+        let Some(mut pin) = self.pin.take() else { return true };
+        let drained = if !self.state.poisoned && self.state.busy.is_empty() {
+            true
+        } else if !self.state.poisoned {
+            let mut events_ok = true;
+            while let Some(front) = self.state.busy.front() {
+                if wait_event(&front.2).is_ok() {
+                    self.state.busy.pop_front();
+                } else {
+                    events_ok = false;
+                    break;
+                }
+            }
+            if events_ok {
+                true
+            } else if sync_all().is_ok() {
+                self.state.busy.clear();
+                true
+            } else {
+                self.state.poisoned = true;
+                false
+            }
+        } else if sync_all().is_ok() {
+            self.state.busy.clear();
+            true
+        } else {
+            false
+        };
+        if drained {
+            // SAFETY: every raw DMA transfer reading from `pin` has been confirmed complete.
+            unsafe { std::mem::ManuallyDrop::drop(&mut pin); }
+        }
+        drained
+    }
+}
+
+impl<P, E> Drop for UploadRing<P, E> {
+    fn drop(&mut self) {
+        if let Some(mut pin) = self.pin.take() {
+            // Only release automatically when no raw DMA can be in flight; otherwise retain
+            // the backing (callers with live streams must drain through `teardown()` first).
+            if !self.state.poisoned && self.state.busy.is_empty() {
+                unsafe { std::mem::ManuallyDrop::drop(&mut pin); }
+            }
+        }
+    }
+}
 
 /// Smaller copies take the driver's pageable path (staged before the call returns).
 const RING_MIN: usize = 256 << 10;
@@ -283,9 +436,9 @@ type Lazy = std::sync::Mutex<Option<CudaSlice<u8>>>;
 struct Graph(CudaGraph);
 
 pub(crate) const AMAX_PARTS: usize = 64;
-const TOPK_PARTS: usize = 32;
-const TOPK_MAX_ROWS: usize = 16;
-const TOPK_MAX_K: usize = 32;
+pub(crate) const TOPK_PARTS: usize = 32;
+pub(crate) const TOPK_MAX_ROWS: usize = 16;
+pub(crate) const TOPK_MAX_K: usize = 32;
 unsafe impl Send for Graph {}
 
 /// `--llama-numerics`: quantize activations like llama.cpp's CPU q8_K (one scale per 256) for every integer matmul,
@@ -656,6 +809,17 @@ fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> Stri
 /// This is the CUDA launch gate only: `Gpu::mmq` stays the pure type policy shared with Vulkan and the tests.
 fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 
+/// Make the quantized rows' buffer `need` bytes long, the old one beside the new, which holds no rows yet. With --vram-margin,
+/// the smaller buffer goes back to the stream's pool before the floor check and the new allocation (which may reuse it in
+/// stream order): holding both while growing (a short prompt, then a full chunk) needs old + new above the margin, more than
+/// the lazy scratch reserve leaves. No sync, so this also holds inside a graph capture.
+fn grow_q8<B>(q8: &mut (B, Option<[u64; 4]>), need: usize, margin: bool, len: impl Fn(&B) -> usize, alloc: impl Fn(usize) -> anyhow::Result<B>) -> anyhow::Result<()> {
+    if len(&q8.0) >= need { return Ok(()); }
+    if margin && len(&q8.0) >= 1 << 20 { *q8 = (alloc(1)?, None); }
+    *q8 = (alloc(need)?, None);
+    Ok(())
+}
+
 /// The dynamic shared memory a launch of kernel `name` can request, with its family for the startup log: the fixed
 /// maximum of the attention prefill (`attn_prefill_smem`, the only place that knows the tile layout) and of the
 /// decode GQA kernels (8 query slices per head group plus the cp.async K/V chunks at head_dim 128/256, `attn`),
@@ -674,7 +838,8 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
     let need = match family {
         // One entry point, hd 256, G up to 16 (32 KiB at 16).
         "attn_prefill_gather" => attn_prefill_gather_smem(16, 256),
-        "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].parse::<usize>().ok()?),
+        // The paged instantiation shares the tile layout, so its name carries a `paged_` infix before the head_dim.
+        "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].trim_start_matches("paged_").parse::<usize>().ok()?),
         "ink_attn_prefill_128_wm" => INK_WM_SMEM,
         "attn_decode_gqa*" => {
             let hd = name["attn_decode_gqa".len()..].trim_start_matches('4');
@@ -779,6 +944,7 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
         .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
         .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
+        .chain(["gemm_x16", "vit_attn_x16"].into_iter().filter(move |_| sm80).map(String::from))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
         .chain(["kv_to_h", "q_to_h", "att_softmax", "att_scale", "blas_scatter", "x_gather_h", "x_gather_hg", "x_to_h", "blas_scatter_d"].map(String::from))
@@ -971,6 +1137,8 @@ macro_rules! launch {
     }};
 }
 
+mod blas;
+
 /// rms_norm_rope's block: 128 threads for a head of 128 or less (the threads past n held 0 for block_sum, so the bits
 /// are the same), else 256.
 fn nr_block(n: usize) -> u32 { if n <= 128 { 128 } else { 256 } }
@@ -1029,6 +1197,8 @@ impl Gpu {
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
         let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
+        let hc = chain && std::env::var("STRATA_DS_PREFILL_RESIDENT").as_deref() == Ok("1");
+        let src = if hc { format!("{src}\n{}", include_str!("ds_hc.cu")) } else { src };
         let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
@@ -1045,7 +1215,8 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_kv_rows".to_string(), "nemo_attn_tc".to_string(), "nemo_read".to_string(), "nemo_write".to_string(), "nemo_kv".to_string(), "nemo_attn".to_string(), "nemo_attn_chunk".to_string(),
+            "nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
             "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
@@ -1053,7 +1224,7 @@ impl Gpu {
             // Turing (64 KB) runs head_dim 256 prefill attention at 16 keys; Pascal (48 KB, default numerics) runs it
             // at 32 queries / 16 keys (FA_BQ_FOR / FA_BK_FOR in kernels.cu).
             let need = match need {
-                Some((fam, _)) if n == "attn_prefill_256" && (turing || (pascal && !llama_numerics())) => {
+                Some((fam, _)) if (n == "attn_prefill_256" || n == "attn_prefill_paged_256") && (turing || (pascal && !llama_numerics())) => {
                     Some((fam, attn_prefill_geom(256, pascal, turing, llama_numerics()).3))
                 }
                 x => x,
@@ -1082,6 +1253,15 @@ impl Gpu {
         if chain {
             fns.insert("ds_transpose".to_string(), module.load_function("ds_transpose").context("kernel ds_transpose")?);
         }
+        if hc {
+            for k in DS_HC { fns.insert(k.to_string(), module.load_function(k).with_context(|| format!("kernel {k}"))?); }
+        }
+        if maj >= 8 && !llama_numerics() && std::env::var("STRATA_NEMO_WY").as_deref() == Ok("1") {
+            let wy = ctx.load_module(ptx(include_str!("nemo_wy.cu"), arch, (maj, min))?)?;
+            for k in ["k_gdp_wy_prep_c16", "k_gdp_wy_scan_c16", "nemo_relu_q8", "nemo_scores_tiled"] {
+                fns.insert(k.to_string(), wy.load_function(k).with_context(|| format!("kernel {k}"))?);
+            }
+        }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
@@ -1089,11 +1269,11 @@ impl Gpu {
         }
         let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
-        let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
+        let ring = std::sync::Mutex::new(UploadRing::new(unsafe { ctx.alloc_pinned::<u8>(RING)? }));
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1219,7 +1399,7 @@ impl Gpu {
         ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128)
     }
 
-    fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+    fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32, relu: Option<f32>) -> anyhow::Result<()> {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         if n_tiles == 0 { return Ok(()); }
@@ -1255,6 +1435,13 @@ impl Gpu {
         // Without SAME_X x may hold new rows: the f16 copy of an earlier gemmm_* must not serve a later SAME_X GEMM
         // (an int8 or tile-list GEMM converts nothing, so its x would match the old key).
         if !same { *self.xk.lock().unwrap() = None; }
+        // The q8 lock also serializes submission to the shared cuBLAS scratch on the main stream.
+        if nd >= 1024 && tiles == 0 && !batched && !moe_gate && n0 == usize::MAX
+            && self.try_blas(ty, rows, cols, wd, nd, x, x_stride, y, y_stride, act, w_scale)?
+        {
+            if !same { q8.1 = None; }
+            return Ok(());
+        }
         // The int8 path loads q8 rows 16 bytes at a time: their stride (cols * 11 / 8) is aligned only for cols % 128 == 0.
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would land on different streams): when
         // the cached q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel. Volta and Turing have no int8 tensor-core mma: there the
@@ -1323,7 +1510,15 @@ impl Gpu {
         }
         // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
         if !same { q8.1 = None; }
-        let xq = self.q8_x(q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        let xq = if let Some(lim) = relu {
+            // q8.1 stays invalid: x still holds the pre-activation rows.
+            self.q8_room(q8, self.q8_need(ty, cols, n_x).unwrap())?;
+            let ptr = self.ptr(&q8.0);
+            launch!(self, "nemo_relu_q8", cfg((n_x as u32, 1), 256, 0), x, ptr, cols as i32, lim);
+            ptr
+        } else {
+            self.q8_x(q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x")
+        };
         // A step of a batch of requests: at most 64 rows of x, no tile list.
         if self.i8_gemm && batched && tiles == 0 && xrow == 0 && nd <= 64 {
             let pb = nd.next_power_of_two().max(8);
@@ -1356,25 +1551,22 @@ impl Gpu {
         Ok(())
     }
 
+    /// Bytes of `n_x` quantized input rows of the int8 GEMM (rows x (cols + scales)); `None` when `ty` or `cols` selects the f16 path.
+    fn q8_need(&self, ty: GgmlType, cols: usize, n_x: usize) -> Option<usize> {
+        ((self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128)).then(|| n_x * (cols + cols / 8 + cols / 4))
+    }
+
+    fn q8_room(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), need: usize) -> anyhow::Result<()> {
+        grow_q8(q8, need, self.margin.load(Relaxed) > 0, |b| b.len(), |n| { self.check_floor(n)?; Ok(self.stream.alloc_zeros::<u8>(n)?) })
+    }
+
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !(self.int8_mma || self.dp4a_gemm) || !self.mmq_on(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        let Some(need) = self.q8_need(ty, cols, n_x) else { return Ok(None) };
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
-        let need = n_x * (cols + cols / 8 + cols / 4);
-        if q8.0.len() < need {
-            // With --vram-margin, the smaller buffer goes back to the stream's pool before the floor check and the
-            // new allocation (which may reuse it in stream order): holding both while growing (a short prompt, then
-            // a full chunk) needs old + new above the margin, more than the lazy scratch reserve leaves. No sync, so
-            // this also holds inside a graph capture.
-            if self.margin.load(Relaxed) > 0 && q8.0.len() >= 1 << 20 {
-                q8.0 = self.stream.alloc_zeros::<u8>(1)?;
-                q8.1 = None;
-            }
-            self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
-            q8.0 = self.stream.alloc_zeros::<u8>(need)?;
-        }
+        self.q8_room(q8, need)?;
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
@@ -1565,6 +1757,25 @@ pub(crate) fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (
 }
 
 impl Gpu {
+    /// `mla_attn` of a prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
+    fn mla_tc(nt: usize, nh: usize, hd: usize, vd: usize, qp: u64) -> bool {
+        (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none()
+    }
+
+    /// The splits of an `mla_attn` with `hb` heads a block, and the buffer of their partial rows. The caller
+    /// holds its lock until the launches are queued.
+    fn mla_split(&self, nt: usize, nh: usize, hb: usize, vd: usize, nmax: usize) -> anyhow::Result<(usize, u64, std::sync::MutexGuard<'_, Option<Buf>>)> {
+        // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
+        let blocks = nt * nh / hb;
+        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
+        // Every split writes its whole partial row, so the reused buffer needs no clearing.
+        let mut part = self.mla_part.lock().unwrap();
+        let need = nt * nh * nsp * (vd + 2) * 4;
+        if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
+        let pa = if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 };
+        Ok((nsp, pa, part))
+    }
+
     /// `ink_attn_pick` for this device (`STRATA_DS_ATTN_OLD=1` keeps the scalar kernel for a measurement window; the
     /// flags are cached in `flags` at `Gpu` creation).
     pub(crate) fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
@@ -1617,20 +1828,27 @@ impl Gpu {
             return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?);
         }
         let mut g = self.ring.lock().unwrap();
-        let (pin, head, busy) = &mut *g;
+        let Some((pin, state)) = g.backing_mut() else {
+            anyhow::bail!("htod: upload ring backing unavailable");
+        };
         let base = pin.as_mut_ptr()?;
         for (i, c) in src.chunks(RING).enumerate() {
-            if *head + c.len() > RING { *head = 0; }
-            let (a, b) = (*head, *head + c.len());
-            while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
-            unsafe {
-                let p = base.add(a);
-                // One thread writes this memory at a fraction of the bus's speed.
-                crate::crew::copy(c, p);
-                result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
-            }
-            busy.push_back((a, b, st.record_event(None)?));
-            *head = b;
+            state.step(
+                RING,
+                c.len(),
+                |ev| ev.synchronize(),
+                |a| unsafe {
+                    let p = base.add(a);
+                    // One thread writes this memory at a fraction of the bus's speed.
+                    crate::crew::copy(c, p);
+                    result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())
+                },
+                || st.record_event(None),
+                || st.synchronize(),
+            ).map_err(|e| match e {
+                Some(err) => anyhow::Error::from(err),
+                None => anyhow::anyhow!("htod: upload ring has an unconfirmed async transfer"),
+            })?;
         }
         Ok(())
     }
@@ -1765,13 +1983,20 @@ impl DeviceTimer for CudaTimer {
     }
 }
 
+/// The kernels of `ds_hc.cu`, compiled with `STRATA_DS_PREFILL_CHAIN=1` and `STRATA_DS_PREFILL_RESIDENT=1`.
+const DS_HC: [&str; 3] = ["ds_hc_collapse", "ds_hc_rms", "ds_hc_post"];
+fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(rows > 0 && n > 0 && rows <= (i32::MAX as usize / 4) / n, "ds_hc: {rows} rows of {n}");
+    Ok(())
+}
+
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
-        let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
+        let ring = std::sync::Mutex::new(UploadRing::new(unsafe { self.ctx.alloc_pinned::<u8>(RING)? }));
         let wait_policy = self.wait_policy;
         let done = self.ctx.new_event(wait_policy.event_flags())?;
         let g = Gpu {
@@ -1810,8 +2035,9 @@ impl Backend for Gpu {
             graphs: Default::default(),
             graphs_full: Default::default(),
             capturing: Default::default(),
+            blas: Default::default(),
             ring,
-            marks: Default::default(),
+            marks: Default::default(), host_events: Default::default(), timeline: Default::default(),
             done,
             wait_policy,
             lag: Default::default(),
@@ -1898,6 +2124,26 @@ impl Backend for Gpu {
             reg.swap_remove(i);
         }
     }
+    fn kick_signal(&self) -> anyhow::Result<Option<crate::backend::HostSignal>> {
+        self.ctx.bind_to_thread()?;
+        let mut events = self.host_events.lock().unwrap();
+        let slot = events.1 % 8;
+        if slot == events.0.len() { events.0.push(self.ctx.new_event(None)?); }
+        events.0[slot].record(&self.stream)?;
+        events.1 += 1;
+        Ok(Some(crate::backend::HostSignal { timeline: self.timeline.clone(), value: (events.1 as u64).try_into()? }))
+    }
+
+    fn signal_waiter(&self) -> Option<crate::backend::SignalWaiter> {
+        let (timeline, events) = (self.timeline.clone(), self.host_events.clone());
+        Some(Arc::new(move |signal| {
+            anyhow::ensure!(Arc::ptr_eq(&timeline, &signal.timeline), "CUDA signal belongs to another stream");
+            // A reused slot is a later point on the same stream and covers this copy too.
+            events.lock().unwrap().0[(signal.value() as usize - 1) % 8].synchronize()?;
+            Ok(())
+        }))
+    }
+
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
     fn main_mark(&self) -> anyhow::Result<usize> { self.mark(&self.stream) }
     fn main_waits(&self, side_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.stream, side_mark) }
@@ -1968,9 +2214,13 @@ impl Backend for Gpu {
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
     // The copy queues too: a copy still queued there must not write into a buffer that is dropped next.
     fn sync_freed(&self) -> anyhow::Result<()> {
-        self.side.synchronize()?;
-        self.copy.synchronize()?;
-        Ok(self.stream.synchronize()?)
+        let side = self.side.synchronize();
+        let copy = self.copy.synchronize();
+        let main = self.stream.synchronize();
+        self.ring.lock().unwrap().state().check_sync(side, copy, main).map_err(|e| match e {
+            Some(err) => anyhow::Error::from(err),
+            None => anyhow::anyhow!("CUDA upload ring poisoned after unconfirmed async transfer"),
+        })
     }
 
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> {
@@ -2209,11 +2459,11 @@ impl Backend for Gpu {
 
     /// Tensor-core GEMM (see `GemmTile` in kernels.cu); integer weight types quantize x to int8 first.
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
+        self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32, None)
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale, None)
     }
 
     fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) }
@@ -2228,6 +2478,10 @@ impl Backend for Gpu {
         let mut q8 = self.q8.lock().unwrap();
         self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
         Ok(())
+    }
+
+    fn reserve_gemm_x(&self, w: &GpuTensor, n: usize) -> anyhow::Result<()> {
+        self.q8_need(w.ty, w.cols, n).map_or(Ok(()), |need| self.q8_room(&mut self.q8.lock().unwrap(), need))
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
@@ -2334,7 +2588,10 @@ impl Backend for Gpu {
     }
 
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
+        // Short attention heads leave most of a 512-thread block idle. Past n the
+        // reduction only sees zeros, so trimming whole warps preserves its order.
+        let block = if n <= 256 && rows >= 256 { nr_block(n) } else { 512 };
+        launch!(self, "rms_norm", cfg((rows as u32, 1), block, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
         Ok(())
     }
 
@@ -2449,8 +2706,94 @@ impl Backend for Gpu {
         self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
     }
 
+    fn nemo_indexed_decode(&self, nh: usize, hd: usize) -> bool { self.int8_mma && (nh, hd) == (16, 256) }
+
+    fn nemo_kv_rows(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, wi: u64, wo: u64, hk: [u64; 3],
+                    nt: usize, hd: usize, id: usize, ih: usize, eps: f32, ws: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(hd <= 256 && id <= 256 && ih <= 256 && nt <= 65535, "unsupported NemoChonk cache shape");
+        launch!(self, "nemo_kv_rows", cfg((nt as u32, 1), 256, 0), k, v, ik, nw, nb, kc, vc, ic, wi, wo, hk[0], hk[1], hk[2],
+            hd as i32, id as i32, ih as i32, eps, ws);
+        Ok(())
+    }
+
+    fn attn_sel_split(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, part: u64, nt: usize, nh: usize, nkv: usize,
+                      hd: usize, ns: usize, scale: f32, chunk: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(nkv == 1 && self.nemo_indexed_decode(nh, hd) && chunk > 0 && ns > chunk, "unsupported split attention shape");
+        let splits = ns.div_ceil(chunk);
+        launch!(self, "nemo_attn_tc", cfg((nt as u32, splits as u32), 128, 0), q, kc, vc, idx, cnt, part, ns as i32, scale, chunk as i32);
+        launch!(self, "mla_combine", cfg(((nt*nh) as u32, 1), 128, 0), part, out, hd as i32, splits as i32);
+        Ok(())
+    }
+
+    fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_read", cfg((1, 1), 256, 0), x, w, norm, o, n as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_write", Self::grid(n), x, mix, wr, u, n as i32);
+        Ok(())
+    }
+
+    fn nemo_read_rows(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(rows <= 65535, "nemo_read_rows: {rows} tokens in one launch");
+        launch!(self, "nemo_read", cfg((1, rows as u32), 256, 0), x, w, norm, o, n as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_write_rows(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(rows <= 65535, "nemo_write_rows: {rows} tokens in one launch");
+        launch!(self, "nemo_write", cfg((n.div_ceil(256) as u32, rows as u32), 256, 0), x, mix, wr, u, n as i32);
+        Ok(())
+    }
+
+    fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
+        launch!(self, "nemo_kv", cfg((1, 1), 256, 0), k, v, ik, nw, nb, kc, vc, ic, pos as i32, hd as i32, id as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
+        launch!(self, "nemo_attn", cfg((nh as u32, 1), 256, 0), q, kc, vc, o, n as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
+        launch!(self, "nemo_attn_chunk", cfg((nh as u32, nt as u32), 256, 0), q, kc, vc, o, p0 as i32, nh as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_wy(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                   scratch: u64, h: usize, nt: usize, eps: f32, dmin: Option<f32>) -> anyhow::Result<bool> {
+        if !(128..=65535).contains(&nt) || h != 24 || !self.fns.contains_key("k_gdp_wy_prep_c16")
+            || self.nb.load(Relaxed) != usize::MAX { return Ok(false); }
+        let blocks = nt.div_ceil(16);
+        // Each (block, head) needs 36,880 bytes, including the last partial block.
+        if blocks * 36880 > nt * 704 * 4 { return Ok(false); }
+        launch!(self, "k_gdp_wy_prep_c16", cfg((blocks as u32, h as u32), 192, 0),
+            mixed, al, be, a, dtb, scratch, 0i32, nt as i32, h as i32, dmin.unwrap_or(f32::NEG_INFINITY), 1.0 / 128f32.sqrt());
+        launch!(self, "k_gdp_wy_scan_c16", cfg((h as u32, 8), 128, 0),
+            scratch, s, o, gt, 0i32, nt as i32, blocks as i32, h as i32);
+        launch!(self, "nemo_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, 64i32, eps);
+        Ok(true)
+    }
+
+    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64, mid: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(mid == 0, "nemo_gdp_ring: CUDA does not keep the state after the first token");
+        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, nt, ch, scale, eps, dmin)
+    }
+
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
-        launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        // With at most 2048 keys the selection kernel never reads scores.
+        if nk > 2048 && nt >= 32 && self.fns.contains_key("nemo_scores_tiled") {
+            launch!(self, "nemo_scores_tiled", cfg((nk.div_ceil(64) as u32, nt.div_ceil(32) as u32), 128, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        } else if nk > 2048 {
+            launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt.div_ceil(4) as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        }
         launch!(self, "nemo_select", cfg((nt as u32, 1), 256, 0), scratch, ids, nt as i32, nk as i32);
         Ok(())
     }
@@ -2484,7 +2827,7 @@ impl Backend for Gpu {
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && r == 3 && (4..=64).contains(&dv) && dv % 4 == 0 && ch == h * (4 * dk + 3 * dv)
             && (1..=65535).contains(&nt), "unsupported Nano scan shape");
-        launch!(self, "nemo_scan", cfg(((h * dv / 4) as u32, 1), 32, 0), mixed, al, be, gt, dtb, a, s, o,
+        launch!(self, "nemo_scan", cfg(((h * dv / 4) as u32, 1), if nt >= 16 { 128 } else { 32 }, 0), mixed, al, be, gt, dtb, a, s, o,
             h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or_default(), dmin.is_some() as i32);
         launch!(self, "nemo_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
         Ok(())
@@ -2502,6 +2845,14 @@ impl Backend for Gpu {
         launch!(self, "nemo_iq", cfg(((rows / 16) as u32, ntiles as u32), 128, 0),
             kind, tiles, ids, q, out, rows as i32, (cols / 256) as i32, blocks);
         Ok(())
+    }
+
+    fn nemo_down(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, n: usize, y: u64, lim: f32) -> anyhow::Result<()> {
+        if self.fns.contains_key("nemo_relu_q8") && self.int8_x(ty, cols) && self.nb.load(Relaxed) >= BESIDE {
+            return self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, cols, n, 0, y, rows, 0, 1.0, Some(lim));
+        }
+        self.relu_sqr(x, n * cols, lim)?;
+        self.gemm(ty, rows, cols, tiles, n_tiles, x, cols, n, 0, y, rows, 0)
     }
 
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
@@ -2543,6 +2894,26 @@ impl Backend for Gpu {
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
+    }
+    fn ds_hc(&self) -> bool { DS_HC.iter().all(|k| self.fns.contains_key(*k)) }
+    fn ds_hc_collapse(&self, xs: u64, c: u64, y: u64, rows: usize, n: usize) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        launch!(self, "ds_hc_collapse", Self::grid(rows * n), xs, c, y, rows as i32, n as i32);
+        Ok(())
+    }
+    fn ds_hc_rms(&self, x: u64, w: u64, y: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        // A warp a row, four warps a block.
+        launch!(self, "ds_hc_rms", cfg((rows.div_ceil(4) as u32, 1), 128, 0), x, w, y, rows as i32, n as i32, eps);
+        Ok(())
+    }
+    fn ds_hc_post(&self, xs: u64, f: u64, c: u64, rows: usize, n: usize) -> anyhow::Result<()> {
+        ds_hc_shape(rows, n)?;
+        launch!(self, "ds_hc_post", Self::grid(rows * n), xs, f, c, rows as i32, n as i32);
+        Ok(())
+    }
+    fn mla_reserve(&self, nt: usize, nh: usize, hd: usize, vd: usize, nmax: usize) -> anyhow::Result<()> {
+        self.mla_split(nt, nh, if Self::mla_tc(nt, nh, hd, vd, 0) { 32 } else { 4 }, vd, nmax).map(|_| ())
     }
     fn ds_prefill_chain(&self) -> bool { self.fns.contains_key("ds_transpose") }
     fn ds_transpose(&self, x: u64, y: u64, outer: usize, inner: usize, width: usize) -> anyhow::Result<()> {
@@ -2823,26 +3194,22 @@ impl Backend for Gpu {
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
+        if nkv == 1 && self.nemo_indexed_decode(nh, hd) {
+            launch!(self, "nemo_attn_tc", cfg((nt as u32, 1), 128, 0), q, kc, vc, idx, cnt, out, ns as i32, scale, ns as i32);
+            return Ok(());
+        }
         launch!(self, "attn_sel", cfg((nt as u32, nkv as u32), (per * 32) as u32, (((per + 64) * hd + per * 32 + 32) * 4) as u32),
             q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale);
         Ok(())
     }
 
     fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
-        // A prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
-        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none();
+        let tc = Self::mla_tc(nt, nh, hd, vd, qp);
         anyhow::ensure!(tc || (qp == 0 && qsc == 1.0), "mla_attn: split or scaled queries need the tensor-core kernel");
         let hb = if tc { 32 } else { 4 };
         let smem = if tc { 4 * 32 * (hd + 8) + 4 * (32 * 33 + 32 * 20 + 64) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem as usize, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
-        // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
-        let blocks = nt * nh / hb;
-        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
-        // Every split writes its whole partial row, so the reused buffer needs no clearing.
-        let mut part = self.mla_part.lock().unwrap();
-        let need = nt * nh * nsp * (vd + 2) * 4;
-        if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
-        let pa = if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 };
+        let (nsp, pa, _part) = self.mla_split(nt, nh, hb, vd, nmax)?;
         let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
         if tc {
             launch!(self, "mla_attn_tc", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
@@ -2876,8 +3243,8 @@ impl Backend for Gpu {
                 q, k, v, out, n as i32, nh as i32, hd as i32, scale);
             return Ok(());
         }
-        // Within the 48 KiB a block gets without an opt-in: hd up to 117.
-        let smem = (64 * hd + 32 * (hd + 1) + 1024) * 4;
+        // Within the 48 KiB a block gets without an opt-in: hd up to 175.
+        let smem = (32 * hd + 32 * (hd + 1) + 1024) * 4;
         anyhow::ensure!(hd > 0 && smem <= 48 << 10, "vit_attn: head dim {hd} not supported");
         launch!(self, "vit_attn", cfg((n.div_ceil(32) as u32, nh as u32), 128, smem as u32),
             q, k, v, out, n as i32, nh as i32, hd as i32, scale);
@@ -2896,6 +3263,50 @@ impl Backend for Gpu {
 
     fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
         launch!(self, "vit_rope", cfg((n as u32, 1), 256, 0), x, nh as i32, hd as i32, m as i32, mx as i32, base);
+        Ok(())
+    }
+
+    fn gemm_x16_ok(&self, w: &GpuTensor) -> bool { self.int8_mma && w.ty == GgmlType::F16 && w.ptr % 16 == 0 && w.cols % 64 == 0 }
+
+    fn gemm_x16(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.gemm_x16_ok(w) && x % 16 == 0 && xs % 8 == 0, "gemm_x16: {} {} x {}, stride {xs}", w.ty.name(), w.rows, w.cols);
+        launch!(self, "gemm_x16", cfg((w.rows.div_ceil(128) as u32, n.div_ceil(128) as u32), 256, 0), w.ptr, x, y, n as i32, xs as i32, ys as i32, w.rows as i32, w.cols as i32, w.scale);
+        Ok(())
+    }
+
+    fn vit_x16_ok(&self, hd: usize) -> bool { hd == 128 && self.int8_mma }
+
+    fn vit_attn_x16(&self, q: u64, k: u64, v: u64, out: u64, half: bool, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.vit_x16_ok(hd), "vit_attn_x16: head dim {hd} or this device");
+        launch!(self, "vit_attn_x16", cfg((n.div_ceil(128) as u32, nh as u32), 256, 0), q, k, v, out, n as i32, nh as i32, scale * std::f32::consts::LOG2_E, half as i32);
+        Ok(())
+    }
+
+    fn add_norm_f16(&self, x: u64, y: u64, w: u64, out: u64, n: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 4096, "add_norm_f16: rows of {n}");
+        launch!(self, "add_norm_f16", cfg((rows as u32, 1), 256, 0), x, y, w, out, n as i32, eps);
+        Ok(())
+    }
+
+    fn vit_v_tiles(&self, v: u64, vs: usize, out: u64, n: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128, "vit_v_tiles: head dim {hd}");
+        launch!(self, "vit_v_tiles", cfg((16 * n.div_ceil(64) as u32, nh as u32), 256, 0), v, vs as i32, out, n as i32, nh as i32);
+        Ok(())
+    }
+
+    fn to_f16(&self, x: u64, out: u64, rest: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "to_f16", Self::grid(n / 2), x, out, rest, (n / 2) as i32);
+        Ok(())
+    }
+
+    fn swiglu_f16(&self, x: u64, out: u64, rest: u64, n: usize, rows: usize, s: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n % 512 == 0 && rows <= 65535, "swiglu_f16: {rows} rows of {n}");
+        launch!(self, "swiglu_f16", cfg(((n / 512) as u32, rows as u32), 256, 0), x, out, rest, n as i32, s);
+        Ok(())
+    }
+
+    fn vit_rope_tab(&self, x: u64, xs: usize, tab: u64, out: u64, n: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        launch!(self, "vit_rope_tab", cfg((n as u32, 1), 256, 0), x, xs as i32, tab, out, nh as i32, hd as i32);
         Ok(())
     }
 
@@ -2957,6 +3368,10 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    // Both rms_norm and hc_write_norm can emit the GEMV input directly.
+    // Quantizing streams independently requires whole 32-value blocks.
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 }
+
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }
         launch!(self, "hc_mix_q", cfg((n.div_ceil(256) as u32, nt as u32), 32, 0), xn, g, out, n as i32, hc as i32, xq, nt as i32);
@@ -2997,6 +3412,110 @@ impl Backend for Gpu {
         } else {
             launch!(self, "kv_store", Self::grid(n * t), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
         }
+        Ok(())
+    }
+
+    /// `kv_store` into the layer's paged pool: each written token's cell resolves through the page table (written
+    /// pages are resident by `prepare`). TurboQuant needs `kv_store_turbo`'s 128-thread block with the group's row
+    /// resolved, which is not in the paged store yet, so the modes are refused here as everywhere else.
+    fn kv_store_paged(&self, k: u64, v: u64, pool_k: u64, pool_v: u64, page_table: u64, n: usize, t: usize, step: u64, hd: usize, page_size: usize) -> anyhow::Result<()> {
+        anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "paged KV store: the turbo modes are not implemented");
+        launch!(self, "kv_store_paged", Self::grid(n * t), k, v, pool_k, pool_v, n as i32, (n * t) as i32, step, hd as i32, page_table, page_size as i32);
+        Ok(())
+    }
+
+    /// `attn_decode_q` over the paged KV pool: the layer's pool K/V bases, the ring slot bases and the page table,
+    /// each key position resolved by the PAGED instantiation of `attn_decode_t` (as `ink_attn_paged` does for
+    /// Inkling 2). The two-launch shape, the splits and `attn_merge` are `attn`'s; `kvt` stays null (one sequence),
+    /// and the f16 GQA kernels' cp.async staging is not in the paged instantiation, so no extra shared memory is
+    /// requested for it.
+    fn attn_decode_q_paged(&self, q: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64, page_table: u64,
+                           qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32,
+                           gq_min: i32, nt: usize, page_size: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
+        anyhow::ensure!([64, 128, 256, 512].contains(&hd), "attention head_dim {hd} unsupported (64, 128, 256 or 512)");
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "paged decode attention: turbo KV (mode >= 4) is not supported yet");
+        anyhow::ensure!(!llama_numerics(), "paged KV: --llama-numerics is not supported");
+        let xq = if llama_numerics() { 0 } else { xq };
+        let group = nh / nkv;  // query heads per KV head, served by one block
+        let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
+        let pz = (nh * ATT_SPLITS * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
+        // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
+        if gq_min != 0 {
+            launch!(self, &format!("attn_decode_paged_{hd}"), cfg(((nh * nt) as u32, ATT_SPLITS_1 as u32), 256, (8 * hd * 4) as u32),
+                q, pool_k, pool_v, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, 0u64,
+                ring_k, ring_v, page_table, page_size as i32);
+        }
+        if gq_min != i32::MAX {
+            launch!(self, &format!("attn_decode_gqa_paged_{hd}"), cfg(((nh / g * nt) as u32, ATT_SPLITS as u32), 256, (8 * hd * 4) as u32),
+                q, pool_k, pool_v, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, 0u64,
+                ring_k, ring_v, page_table, page_size as i32);
+        }
+        launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+            part, qg, out, hd as i32, ATT_SPLITS as i32, step, ATT_SPLITS_1 as i32, gq_min, xq, sink);
+        Ok(xq)
+    }
+
+    /// `attn_prefill_m` over the paged KV pool: each key's row resolved through the page table by the PAGED
+    /// instantiation of `attn_prefill_t`. The shared-memory math and the QSA mask, sink and window are
+    /// `attn_prefill_m`'s; llama numerics are not paged (the host gate rejects them).
+    fn attn_prefill_m_paged(&self, q: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64, page_table: u64,
+                            qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32,
+                            page_size: usize, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "paged prefill attention: turbo KV (mode >= 4) is not supported yet");
+        anyhow::ensure!(!llama_numerics(), "paged prefill attention: --llama-numerics is not supported");
+        let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, false);
+        let stat = self.f(&format!("attn_prefill_paged_{hd}")).shared_size_bytes().unwrap_or(0).max(0) as usize;
+        anyhow::ensure!(stat + smem <= self.max_smem as usize,
+                        "attn_prefill_paged_{hd}: {stat} B static + {smem} B dynamic shared memory, {} B allowed on this device", self.max_smem);
+        let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
+        launch!(self, &format!("attn_prefill_paged_{hd}"), cfg((t.div_ceil(bq) as u32, nh as u32), threads, smem as u32),
+            q, pool_k, pool_v, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32,
+            ts, ring_k, ring_v, page_table, page_size as i32);
+        Ok(())
+    }
+
+    /// Paged clip + store for Inkling 2: `ink_clip`'s clip with the K/V cell resolved through the page table. The
+    /// turbo modes are not in the paged store (both K and V modes are checked: `kv_mode()` is the symmetric view).
+    fn ink_clip_paged(&self, x: u64, scale: u64, w: usize, rows: usize, nt: usize, thr: f32, eps: f32, mul: f32,
+                      dst: u64, page_table: u64, pos0: usize, log_alpha: f32, log_floor: f32, which: u32, page_size: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(w <= 128, "ink_clip_paged: w={w} > 128");
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "ink_clip_paged: turbo KV (mode >= 4) is not supported yet");
+        anyhow::ensure!(!(self.kv_k_mode > 0 || self.kv_v_mode > 0) || dst == 0 || w % 32 == 0, "ink_clip_paged: quantized KV requires w % 32 == 0 (got {w})");
+        let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
+        launch!(self, "ink_clip_paged", cfg((rows as u32, nt as u32), 128, 0),
+            x, scale, w as i32, thr, eps, mul, dst, page_table, pos0 as i32, log_alpha, fl, which as i32, 0u64, page_size as i32);
+        Ok(())
+    }
+
+    /// Paged decode attention for Inkling 2: `ink_attn`'s two-launch shape with the K/V rows resolved through the
+    /// page table. `k_row`/`v_row` are the mode's bytes per row (the kernel steps between physical rows by them).
+    fn ink_attn_paged(&self, q: u64, r: u64, sink: u64, gate: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64,
+                      page_table: u64, bias: u64, sc: u64, out: u64, rows: usize, pos: usize, nh: usize, nkv: usize,
+                      hd: usize, nr: usize, ext: usize, page_size: usize, k_row: usize, v_row: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "ink_attn_paged: the turbo KV modes are not implemented");
+        let chunks = rows.div_ceil(64) as u32;
+        launch!(self, "ink_attn_paged", cfg((nh as u32, chunks), 128, 0),
+            q, r, sink, pool_k, pool_v, ring_k, ring_v, page_table, bias, sc,
+            rows as i32, pos as i32, nkv as i32, hd as i32, nr as i32, ext as i32,
+            page_size as i32, k_row as i32, v_row as i32);
+        launch!(self, "ink_attn_merge", cfg((nh as u32, 1), 128, 0), sc, gate, out, chunks as i32, hd as i32);
+        Ok(())
+    }
+
+    /// Paged causal prefill attention for Inkling 2: `ink_attn_prefill`'s online softmax, rel-pos bias and
+    /// gate-sigmoid output over the paged pool. No sliding window (the host keeps the SWA layers contiguous), so
+    /// there is no `kc_new`/`vc_new` staging; the turbo modes are not in the paged kernel.
+    fn ink_attn_prefill_paged(&self, q: u64, r: u64, sink: u64, gate: u64, pool_k: u64, pool_v: u64, ring_k: u64,
+                              ring_v: u64, page_table: u64, bias: u64, out: u64, pos: usize, nt: usize, nh: usize,
+                              nkv: usize, hd: usize, nr: usize, ext: usize, page_size: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(matches!(hd, 32 | 64 | 128), "ink_attn_prefill_paged: unsupported hd={hd}");
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "ink_attn_prefill_paged: the turbo KV modes are not implemented");
+        let kn = match hd { 32 => "ink_attn_prefill_paged_32", 64 => "ink_attn_prefill_paged_64", _ => "ink_attn_prefill_paged_128" };
+        launch!(self, kn, cfg((nt.div_ceil(4) as u32, nh as u32), 128, 0),
+            q, r, sink, gate, pool_k, pool_v, ring_k, ring_v, page_table, bias, out,
+            pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, page_size as i32);
         Ok(())
     }
 
@@ -3065,6 +3584,20 @@ impl Backend for Gpu {
         let shared = |&(p, n): &(usize, usize)| start >= p && start + data.len() <= p + n;
         self.pinned.lock().unwrap().iter().any(own) || SHARED_HOST.lock().unwrap().iter().any(shared)
             || PINNED_FILE.lock().unwrap().iter().any(|&(s, e)| start >= s && start + data.len() <= e)
+    }
+
+    fn pin_weights(&self, rows: &[&[u8]]) -> anyhow::Result<Option<Box<dyn crate::backend::PinnedWeights>>> {
+        let n = rows.iter().map(|r| r.len()).sum();
+        let mut buf = unsafe { self.ctx.alloc_pinned_with_flags::<u8>(n, sys::CU_MEMHOSTALLOC_PORTABLE)? };
+        let dst = buf.as_mut_slice()?;
+        let mut off = 0;
+        for r in rows {
+            dst[off..off + r.len()].copy_from_slice(r);
+            off += r.len();
+        }
+        let p = dst.as_ptr() as usize;
+        SHARED_HOST.lock().unwrap().push((p, n));
+        Ok(Some(Box::new(CudaWeights(buf, p))))
     }
 
     fn alloc_shared_host(&self, n: usize) -> anyhow::Result<Option<Box<dyn crate::backend::SharedHost>>> {
@@ -3197,6 +3730,250 @@ mod tests {
         assert_eq!(WaitPolicy::Spin.event_flags(), None);
         assert_eq!(WaitPolicy::Blocking.event_flags(), Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC));
         assert_eq!(WaitPolicy::Adaptive.event_flags(), Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC));
+    }
+
+    #[test]
+    fn upload_ring_guards_in_flight_range_on_wait_and_post_submit_errors() {
+        // 1. Wait error keeps the busy range registered until synchronization actually succeeds.
+        let mut ring = RingState::new();
+        assert_eq!(ring.step(64, 40, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(1usize), || Ok(())), Ok(()));
+        let mut submitted = 0usize;
+        assert_eq!(
+            ring.step(64, 40, |_| Err("wait err"), |_| { submitted += 1; Ok(()) }, || Ok(2), || Ok(())),
+            Err(Some("wait err"))
+        );
+        assert_eq!(submitted, 0, "failed event wait must not submit over an active range");
+        assert_eq!(ring.busy.len(), 1, "active range must remain tracked after failed wait");
+        let mut waited = vec![];
+        assert_eq!(
+            ring.step(64, 40, |&id| { waited.push(id); Ok::<(), &str>(()) }, |_| { submitted += 1; Ok(()) }, || Ok(2), || Ok(())),
+            Ok(())
+        );
+        assert_eq!(waited, vec![1]);
+        assert_eq!(submitted, 1);
+
+        // 2. Post-submission `record_event` failure synchronizes the stream before returning,
+        // allowing safe reuse on retry once completion is established.
+        let mut ring = RingState::new();
+        let in_flight = std::cell::Cell::new(false);
+        let mut synced = 0usize;
+        let r = ring.step(
+            64, 32,
+            |_| Ok::<(), &str>(()),
+            |_| { assert!(!in_flight.get(), "reused ring while DMA in flight"); in_flight.set(true); Ok(()) },
+            || Err("event err"),
+            || { synced += 1; in_flight.set(false); Ok(()) },
+        );
+        assert_eq!(r, Err(Some("event err")));
+        assert_eq!(synced, 1);
+        assert!(!in_flight.get() && !ring.poisoned);
+        assert_eq!(ring.check_sync::<&str>(Ok(()), Ok(()), Ok(())), Ok(()));
+        assert_eq!(
+            ring.step(64, 32, |_| Ok::<(), &str>(()), |_| { assert!(!in_flight.get()); Ok(()) }, || Ok(1usize), || Ok(())),
+            Ok(())
+        );
+
+        // 3. Post-submission `record_event` failure whose completion sync also fails poisons
+        // the ring fail-closed so no later call can overwrite the uncertain range and
+        // `sync_freed` (`check_sync`) propagates the poisoning even if later stream syncs succeed.
+        let mut ring = RingState::new();
+        let mut submits = 0usize;
+        let r = ring.step(
+            64, 32,
+            |_| Ok::<(), &str>(()),
+            |_| { submits += 1; Ok(()) },
+            || Err("event err"),
+            || Err("sync err"),
+        );
+        assert_eq!(r, Err(Some("event err")));
+        assert!(ring.poisoned && submits == 1);
+        assert_eq!(ring.check_sync::<&str>(Ok(()), Ok(()), Ok(())), Err(None));
+        assert_eq!(ring.check_sync::<&str>(Err("side"), Ok(()), Ok(())), Err(Some("side")));
+        assert_eq!(ring.check_sync::<&str>(Ok(()), Err("copy"), Ok(())), Err(Some("copy")));
+        assert_eq!(ring.check_sync::<&str>(Ok(()), Ok(()), Err("main")), Err(Some("main")));
+        let r2 = ring.step(
+            64, 32,
+            |_| Ok::<(), &str>(()),
+            |_| { submits += 1; Ok(()) },
+            || Ok(1usize),
+            || Ok(()),
+        );
+        assert_eq!(r2, Err(None));
+        assert_eq!(submits, 1, "poisoned ring must reject all subsequent uploads");
+    }
+
+    #[test]
+    fn upload_ring_teardown_drains_or_retains_backing_safely() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}};
+
+        struct TrackedPin(Arc<AtomicBool>);
+        impl Drop for TrackedPin {
+            fn drop(&mut self) { self.0.store(true, SeqCst); }
+        }
+
+        // 1. Idle ring releases its backing cleanly without invoking waits or stream syncs.
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut ring = UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone()));
+            let mut syncs = 0usize;
+            assert!(ring.teardown(|_| -> Result<(), &str> { panic!("no busy events") }, || -> Result<(), &str> { syncs += 1; Ok(()) }));
+            assert!(dropped.load(SeqCst));
+            assert_eq!(syncs, 0);
+        }
+
+        // 2. Idle ring dropped directly (e.g., partial Gpu::new failure) also frees its backing.
+        let dropped = Arc::new(AtomicBool::new(false));
+        drop(UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone())));
+        assert!(dropped.load(SeqCst));
+
+        // 3. Active unpoisoned transfers: teardown waits for every tracked event before freeing.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut ring = UploadRing::new(TrackedPin(dropped.clone()));
+        {
+            let (_, st) = ring.backing_mut().unwrap();
+            assert_eq!(st.step(64, 16, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(11usize), || Ok(())), Ok(()));
+            assert_eq!(st.step(64, 16, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(22usize), || Ok(())), Ok(()));
+        }
+        let mut waited = vec![];
+        let mut syncs = 0usize;
+        assert!(ring.teardown(
+            |&ev| {
+                assert!(!dropped.load(SeqCst), "backing freed before event {ev} completed");
+                waited.push(ev);
+                Ok::<(), &str>(())
+            },
+            || -> Result<(), &str> { syncs += 1; Ok(()) },
+        ));
+        assert_eq!(waited, vec![11, 22]);
+        assert_eq!(syncs, 0);
+        assert!(dropped.load(SeqCst));
+
+        // 4. Active transfer whose event wait fails falls back to full-device sync_all:
+        //    (a) if sync_all succeeds, backing is released after confirmation.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut ring = UploadRing::new(TrackedPin(dropped.clone()));
+        ring.backing_mut().unwrap().1.step(64, 16, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(1usize), || Ok(())).unwrap();
+        let mut syncs = 0usize;
+        assert!(ring.teardown(
+            |_| Err("event wait err"),
+            || -> Result<(), &str> {
+                assert!(!dropped.load(SeqCst), "backing freed before sync_all completed");
+                syncs += 1;
+                Ok(())
+            },
+        ));
+        assert_eq!(syncs, 1);
+        assert!(dropped.load(SeqCst));
+
+        //    (b) if sync_all also fails, backing is retained even after UploadRing drops.
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut ring = UploadRing::new(TrackedPin(dropped.clone()));
+            ring.backing_mut().unwrap().1.step(64, 16, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(1usize), || Ok(())).unwrap();
+            assert!(!ring.teardown(|_| Err("event wait err"), || Err("sync_all err")));
+            assert!(ring.state().is_poisoned());
+            assert!(!dropped.load(SeqCst), "backing must be retained when completion is unconfirmed");
+        }
+        assert!(!dropped.load(SeqCst), "Drop must not free retained backing after failed teardown");
+
+        // 5. Poisoned ring (failed record_event + failed sync_stream) followed by backend unload:
+        //    (a) teardown sync_all fails -> backing is retained across unload.
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut ring = UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone()));
+            let r = ring.backing_mut().unwrap().1.step(
+                64, 32, |_| Ok::<(), &str>(()), |_| Ok(()), || Err("record_event err"), || Err("sync_stream err"),
+            );
+            assert_eq!(r, Err(Some("record_event err")));
+            assert!(ring.state().is_poisoned());
+            let mut syncs = 0usize;
+            assert!(!ring.teardown(
+                |_| -> Result<(), &str> { panic!("poisoned ring must drain via sync_all") },
+                || { syncs += 1; Err("teardown sync_all err") },
+            ));
+            assert_eq!(syncs, 1);
+            assert!(!dropped.load(SeqCst));
+        }
+        assert!(!dropped.load(SeqCst), "poisoned ring with failed unload sync must retain backing");
+
+        //    (b) healthy driver later confirms drain via sync_all on teardown -> backing is released.
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut ring = UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone()));
+            let r = ring.backing_mut().unwrap().1.step(
+                64, 32, |_| Ok::<(), &str>(()), |_| Ok(()), || Err("record_event err"), || Err("sync_stream err"),
+            );
+            assert_eq!(r, Err(Some("record_event err")));
+            assert!(ring.state().is_poisoned());
+            // During runtime, sync_freed still reports the ring poisoned to trigger caller quarantine.
+            assert_eq!(ring.state().check_sync::<&str>(Ok(()), Ok(()), Ok(())), Err(None));
+            // On unload, a confirmed full-device sync_all establishes completion and releases the backing.
+            let mut syncs = 0usize;
+            assert!(ring.teardown(
+                |_| -> Result<(), &str> { panic!("poisoned ring must drain via sync_all") },
+                || -> Result<(), &str> {
+                    assert!(!dropped.load(SeqCst), "backing freed before confirmed drain");
+                    syncs += 1;
+                    Ok(())
+                },
+            ));
+            assert_eq!(syncs, 1);
+            assert!(dropped.load(SeqCst));
+        }
+
+        // 6. Fail-safe Drop without teardown() retains backing whenever busy or poisoned.
+        for poison in [false, true] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            {
+                let mut ring = UploadRing::<TrackedPin, usize>::new(TrackedPin(dropped.clone()));
+                if poison {
+                    let _ = ring.backing_mut().unwrap().1.step(
+                        64, 32, |_| Ok::<(), &str>(()), |_| Ok(()), || Err("event"), || Err("sync"),
+                    );
+                } else {
+                    ring.backing_mut().unwrap().1.step(
+                        64, 32, |_| Ok::<(), &str>(()), |_| Ok(()), || Ok(1usize), || Ok(()),
+                    ).unwrap();
+                }
+            }
+            assert!(!dropped.load(SeqCst), "poison={poison}: direct Drop without confirmed drain must retain backing");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU 0"]
+    fn cuda_upload_ring_teardown_and_sync_freed_smoke() {
+        let len = 1usize << 20; // 1 MiB > RING_MIN (256 KiB), exercises the pinned upload ring
+        let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        // Cycle 1: submit ring uploads on main and side streams, verify exact bytes, leave an
+        // async ring transfer queued in `busy`, and drop `Gpu` to exercise `UploadRing::teardown`.
+        {
+            let gpu = Gpu::new(0).expect("open CUDA GPU 0");
+            let g: &dyn Backend = &gpu;
+            let dst = g.alloc(len).expect("alloc 1 MiB");
+            g.htod(&payload, &dst, 0).expect("ring htod");
+            g.sync().expect("sync main");
+            let mut got = vec![0u8; len];
+            g.dtoh(&dst, 0, &mut got).expect("dtoh main");
+            assert_eq!(got, payload);
+            g.htod_side(&payload, &dst, 0).expect("ring htod_side");
+            g.sync_freed().expect("sync_freed after side upload");
+            // Queue one more large upload without waiting so `Gpu::drop` drains a non-empty `busy`.
+            g.htod(&payload, &dst, 0).expect("queued ring htod before drop");
+            drop(dst);
+            drop(gpu);
+        }
+        // Cycle 2: reopen GPU 0 in the same process and confirm clean ring allocation and transfer.
+        {
+            let gpu = Gpu::new(0).expect("reopen CUDA GPU 0");
+            let g: &dyn Backend = &gpu;
+            let dst = g.alloc(len).expect("alloc 1 MiB cycle 2");
+            g.htod(&payload, &dst, 0).expect("ring htod cycle 2");
+            g.sync_freed().expect("sync_freed cycle 2");
+            let mut got = vec![0u8; len];
+            g.dtoh(&dst, 0, &mut got).expect("dtoh cycle 2");
+            assert_eq!(got, payload);
+        }
     }
 
     #[test]
@@ -3449,6 +4226,18 @@ mod tests {
     fn nvrtc_compiles_trivial_kernel_for_sm70() {
         if !super::nvrtc::present() || super::nvrtc::version().is_none_or(|v| v.0 != 12) { return; }
         super::nvrtc::cubin(SRC, "sm_70").expect("NVRTC 12.x must compile for sm_70 without a GPU");
+    }
+
+    /// The hyper-connection kernels of the resident DeepSeek prefill, on their own and without a device.
+    #[test]
+    fn nvrtc_compiles_ds_hc() {
+        if !super::nvrtc::present() { return; }
+        // NVRTC 13 dropped sm_70.
+        let volta = super::nvrtc::version().is_some_and(|v| v.0 == 12);
+        for arch in ["sm_70", "sm_75", "sm_86"].into_iter().skip(usize::from(!volta)) {
+            let code = super::nvrtc::cubin(include_str!("ds_hc.cu"), arch).unwrap_or_else(|e| panic!("{arch} must compile: {e:#}"));
+            for k in super::DS_HC { assert!(code.windows(k.len()).any(|w| w == k.as_bytes()), "{arch}: {k}"); }
+        }
     }
 
     /// M1-T2..M1-T6, CPU-only (no device, no model, no `STRATA_MODEL`): the full generated source must produce a
@@ -3739,6 +4528,28 @@ mod tests {
         assert!(!super::kv_legacy_symmetric(10, 10));
     }
 
+    /// The quantized rows' buffer: large enough already, it keeps its rows. Grown, it holds none, whoever asked. The old buffer
+    /// lives until the new one is there, with a margin only a byte of it. Refused, the old one and its rows stay.
+    #[test]
+    fn a_grown_input_buffer_holds_no_rows() {
+        use std::cell::RefCell;
+        let (key, asked) = (Some([1, 2, 3, 4]), RefCell::new(vec![]));
+        let alloc = |n: usize| { asked.borrow_mut().push(n); anyhow::ensure!(n < 9 << 20, "refused"); Ok(vec![0u8; n]) };
+        let mut q8 = (vec![0u8; 2 << 20], key);
+        super::grow_q8(&mut q8, 2 << 20, true, Vec::len, alloc).unwrap();
+        assert!(q8.1 == key && asked.borrow().is_empty());
+        super::grow_q8(&mut q8, 3 << 20, false, Vec::len, alloc).unwrap();
+        assert_eq!((q8.0.len(), q8.1, asked.take()), (3 << 20, None, vec![3 << 20]));
+        q8.1 = key;
+        assert!(super::grow_q8(&mut q8, 9 << 20, false, Vec::len, alloc).is_err());
+        assert_eq!((q8.0.len(), q8.1, asked.take()), (3 << 20, key, vec![9 << 20]));
+        super::grow_q8(&mut q8, 4 << 20, true, Vec::len, alloc).unwrap();
+        assert_eq!((q8.0.len(), q8.1, asked.take()), (4 << 20, None, vec![1, 4 << 20]));
+        q8.1 = key;
+        assert!(super::grow_q8(&mut q8, 9 << 20, true, Vec::len, alloc).is_err());
+        assert_eq!((q8.0.len(), q8.1), (1, None));
+    }
+
     /// M1-T5, CPU-only: the int8 prefill GEMM needs int8 tensor cores, which Volta (7.x) lacks; every sm_80+ part
     /// keeps it.
     #[test]
@@ -3756,8 +4567,8 @@ mod tests {
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 620 + extra);
-        assert_eq!(sm70.len(), 545 + extra);
+        assert_eq!(sm80.len(), 644 + extra);
+        assert_eq!(sm70.len(), 567 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
@@ -3775,7 +4586,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 595 + extra);
+        assert_eq!(tu11x.len(), 617 + extra);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -3790,6 +4601,11 @@ mod tests {
         assert_eq!(super::dyn_shmem_need("attn_prefill_64"), Some(("attn_prefill_*", super::attn_prefill_smem(64))));
         assert_eq!(super::dyn_shmem_need("attn_prefill_128"), Some(("attn_prefill_*", super::attn_prefill_smem(128))));
         assert_eq!(super::dyn_shmem_need("attn_prefill_256"), Some(("attn_prefill_*", super::attn_prefill_smem(256))));
+        // The paged instantiation carries a `paged_` infix before the head_dim and shares the tile layout, so it
+        // parses to the same figure and opts in to the same ceiling.
+        assert_eq!(super::dyn_shmem_need("attn_prefill_paged_64"), Some(("attn_prefill_*", super::attn_prefill_smem(64))));
+        assert_eq!(super::dyn_shmem_need("attn_prefill_paged_128"), Some(("attn_prefill_*", super::attn_prefill_smem(128))));
+        assert_eq!(super::dyn_shmem_need("attn_prefill_paged_256"), Some(("attn_prefill_*", super::attn_prefill_smem(256))));
         // attn_prefill_gather: G * hd queries, four warp partials, G * 32 scores and weights, three G words.
         assert_eq!(super::dyn_shmem_need("attn_prefill_gather"), Some(("attn_prefill_gather", super::attn_prefill_gather_smem(16, 256))));
         assert_eq!(super::dyn_shmem_need("ink_attn_prefill_128_wm"), Some(("ink_attn_prefill_128_wm", super::INK_WM_SMEM)));
@@ -4176,6 +4992,14 @@ mod tests {
 /// Ranges of every live `CudaSharedHost`: portable pinned memory, so every device's `htod` may DMA from it directly.
 static SHARED_HOST: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
+struct CudaWeights(PinnedHostSlice<u8>, usize);
+impl crate::backend::PinnedWeights for CudaWeights {
+    fn bytes(&self) -> &[u8] { self.0.as_slice().expect("pinned weights") }
+}
+impl Drop for CudaWeights {
+    fn drop(&mut self) { SHARED_HOST.lock().unwrap().retain(|&(p, _)| p != self.1); }
+}
+
 struct CudaSharedHost(PinnedHostSlice<f32>, usize);
 
 impl crate::backend::SharedHost for CudaSharedHost {
@@ -4275,6 +5099,24 @@ static LIVE_GPUS: AtomicUsize = AtomicUsize::new(0);
 impl Drop for Gpu {
     fn drop(&mut self) {
         if *KPROF { kprof_dump(); }
+        let released = self.ring.get_mut().unwrap_or_else(|e| e.into_inner()).teardown(
+            |ev| {
+                self.ctx.bind_to_thread()?;
+                ev.synchronize()
+            },
+            || {
+                self.ctx.bind_to_thread()?;
+                let side = self.side.synchronize();
+                let copy = self.copy.synchronize();
+                let main = self.stream.synchronize();
+                side?;
+                copy?;
+                main
+            },
+        );
+        if !released {
+            crate::say!("warning: retaining {} MiB CUDA upload ring on drop after unconfirmed DMA drain", RING >> 20);
+        }
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
             for (p, len, kind) in pinned {

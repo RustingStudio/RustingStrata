@@ -5,6 +5,11 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef NO_FP16
+#define U16_TO_F32(v) unpackHalf2x16(uint(v)).x
+#else
+#define U16_TO_F32(v) float(uint16BitsToHalf(v))
+#endif
 
 // 1 on devices whose physical subgroup is 64 lanes, split into two logical 32-lane warps. Set on every pipeline.
 layout(constant_id = 14) const bool W64 = false;
@@ -134,15 +139,26 @@ layout(constant_id = 0) const bool LLAMA_Q8 = false;
 layout(constant_id = 15) const uint KV_MODE = 0u;   // K cache: 0 f16, 1 q8, 2 q4, 3 q2, 4 turbo4, 5 turbo3, 6 turbo2, 7 q5
 layout(constant_id = 16) const uint VKV_MODE = 0u;  // V cache: same encoding
 #include "tq.glsl"
+// Paged KV row resolution (the PAGED kernels): the logical position i -> its physical row index + whether its page
+// streams (a ring-slot page, read from the ring base) or is resident (a pool page, read from the K/V base). Table 0:
+// the contiguous cache, phys = i. The same resolution ink_attn_paged's paged_phys does, including the absent-page
+// guard: an entry at the i32 minimum marker clamps to ring page 0, so a stray entry cannot form a wild pointer.
+void kv_resolve(uint i, uint64_t table, uint page_size, out uint phys, out bool ring) {
+    if (table == 0) { phys = i; ring = false; return; }
+    int slot = I32(uint64_t(table)).v[i / page_size];
+    uint sp = slot >= 0 ? uint(slot) : (slot < -2147483647 ? 0u : uint(-1 - slot));
+    phys = sp * page_size + i % page_size;
+    ring = slot < 0;
+}
 // Store x at value offset e; with quantized KV the 32 lanes of the subgroup hold one 32-value block.
 void kv_put(U16 c, uint e, uint hd, float x, uint mode) {
     if (mode == 0u) { c.v[e] = uint16_t(f2h(x)); return; }
     if (mode == 3u) {
         uint16_t mnh = uint16_t(f2h(warp_min(x)));
-        float mn = float(uint16BitsToHalf(mnh)), mx = warp_max(x);
+        float mn = U16_TO_F32(mnh), mx = warp_max(x);
         float d_raw = rcp_d(max(0.0, mx - mn), 3.0);
         uint16_t dh = uint16_t(f2h(d_raw));
-        float d = float(uint16BitsToHalf(dh)), y = d == 0.0 ? 0.0 : rcp_d(x - mn, d), qf = trunc(y);
+        float d = U16_TO_F32(dh), y = d == 0.0 ? 0.0 : rcp_d(x - mn, d), qf = trunc(y);
         if (abs(y - qf) >= 0.5) qf += sign(y);
         uint uq = uint(clamp(int(qf), 0, 3));
         uint packed = uq
@@ -197,7 +213,7 @@ void kv_put(U16 c, uint e, uint hd, float x, uint mode) {
 }
 // The cache value at offset off. q8/q4/q2: dequantized and rounded once to f16, as ldkv in kernels.cu.
 float ldkv(U16 c, uint off, uint hd, uint mode) {
-    if (mode == 0u) return float(uint16BitsToHalf(c.v[off]));
+    if (mode == 0u) return U16_TO_F32(c.v[off]);
     if (mode == 3u) {
         uint w = off % hd, r = off / hd * (3u * hd / 8u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
         float d = unpackHalf2x16(uint(c.v[(r + hd / 4u) / 2u + w / 32u])).x;
@@ -255,6 +271,9 @@ uint ldkv2(U16 c, uint off, uint hd, uint mode) {
 }
 // q8/q4/q2 values off .. off + 3 (off % 4 == 0) as two f16 pair words using packed FP16 arithmetic.
 uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
+#ifdef NO_FP16
+    return uvec2(ldkv2(c, off, hd, mode), ldkv2(c, off + 2u, hd, mode));
+#else
     if (mode == 3u) {
         uint w = off % hd, r = off / hd * (3u * hd / 8u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
         precise f16vec2 d2 = f16vec2(uint16BitsToHalf(c.v[(r + hd / 4u) / 2u + w / 32u]));
@@ -281,6 +300,7 @@ uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
     float16_t d = uint16BitsToHalf(c.v[(r + hd) / 2 + w / 32]);
     precise f16vec2 m = f16vec2(1152.0hf), a = (unpackFloat2x16(lo | 0x64006400u) - m) * d, z = (unpackFloat2x16(hi | 0x64006400u) - m) * d;
     return uvec2(packFloat2x16(a), packFloat2x16(z));
+#endif
 }
 
 #ifdef NO_FP64

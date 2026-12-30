@@ -10,7 +10,7 @@ layout(local_size_x = 32) in;
 // projection; o is [nt][h * dv].
 // A state row (dk = 128 floats) lives in 8 lanes, 16 floats each (element sub + 8 m); a workgroup is one wave of 4 rows of
 // one head. The arrays have constant bounds to stay in registers.
-layout(push_constant) uniform P { F32 mixed; F32 rec; F32 gt; F32 state; F32 o; uint h; uint dv; uint nt; uint ch; float scale; } p;
+layout(push_constant) uniform P { F32 mixed; F32 rec; F32 gt; F32 state; F32 o; F32 mid; uint h; uint dv; uint nt; uint ch; float scale; uint mid_on; } p;
 const uint DK = 128, EPL = 16;
 // The ring of R tokens' inputs in shared memory: the head's q and 3 keys (512), its record (16), the 4 rows' 3 values and
 // gate (16). Token t + R loads into registers while token t runs and goes to the ring one token later, so a load has two
@@ -74,6 +74,9 @@ void main() {
     for (uint t = 0; t < nt; t += 2u) {
         In a = load(min(t + R, nt - 1u), hd, j0, lane);
         step(t, sub, rw, hd, j);
+        if (p.mid_on != 0u && t == 0u) {
+            [[unroll]] for (uint m = 0; m < EPL; m++) p.mid.v[row * DK + sub + 8u * m] = st[m];
+        }
         barrier();
         put(b, (t + R - 1u) % R, lane);
         barrier();

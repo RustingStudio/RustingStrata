@@ -2076,8 +2076,18 @@ mod progress_tests {
     use std::io::Read;
     use std::time::Duration;
 
-    // `term`'s counters are server-wide, so these tests run one at a time.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Other tests also update the process-wide prefill counters. A lock shared only by the
+    // progress tests cannot keep those writes out of the interval between samples.
+    fn run_in_isolation() -> bool {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var("STRATA_TEST_PROGRESS").as_deref() == Ok(name) { return false; }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"]).env("STRATA_TEST_PROGRESS", name).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        true
+    }
 
     /// Runs `f` as the prompt phase of a 100-token prompt with 40 tokens cached, and returns the `prompt_progress`
     /// chunks it wrote.
@@ -2100,7 +2110,7 @@ mod progress_tests {
 
     #[test]
     fn prompt_progress_ends_at_total() {
-        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if run_in_isolation() { return; }
         let (r, chunks) = progress_of(|| {
             crate::term::reused(40);
             for _ in 0..2 {
@@ -2118,7 +2128,7 @@ mod progress_tests {
 
     #[test]
     fn failed_prefill_keeps_the_count_it_really_read() {
-        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if run_in_isolation() { return; }
         let (r, chunks) = progress_of(|| {
             crate::term::reused(40);
             std::thread::sleep(Duration::from_millis(150));
@@ -2134,7 +2144,7 @@ mod progress_tests {
 
     #[test]
     fn failure_before_anything_was_read_writes_no_progress() {
-        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if run_in_isolation() { return; }
         let (r, chunks) = progress_of(|| anyhow::bail!("cache lookup failed"));
         assert!(r.is_err());
         assert!(chunks.is_empty(), "{chunks:?}");

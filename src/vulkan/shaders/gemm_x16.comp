@@ -1,0 +1,68 @@
+#version 460
+// The dense GEMM of an f16 matrix on rows of x that are f16 too (`to_f16`): y[m] = W x[m], products of f16 cooperative
+// matrices summed in f32. gemm_h reads x as floats once a tile of 128 matrix rows, which for a wide matrix is most of what
+// it waits for; here a tile is 256 positions x 256 matrix rows, x is half as large and nothing is converted. Row m of x is at m * xs halves (a
+// multiple of 8), of y at m * ys floats (a multiple of 4); rows a multiple of 8, cols = 64 nk.
+// Workgroup: 512 invocations; subgroup w has 64 x 64 of it (4 x 4 products of 16 x 16 x 16 a step), K steps of 32; step
+// kb + 1 is loaded into registers while kb's products run.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(push_constant) uniform P { UV4 w; UV4 x; UV4 y; uint nd; uint xs; uint ys; uint rows; uint nk; float sc; } p;
+// PS: a staged row in uvec4 (8 halves), padded by one against bank conflicts.
+const uint BM = 256, BN = 256, KS = 32, PS = KS / 8 + 1;
+shared uvec4 xa[BM * PS], wb[BN * PS];
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, w = WARP, n0 = gl_WorkGroupID.x * BN, m0 = gl_WorkGroupID.y * BM;
+    uint cnt = min(BM, p.nd - m0), nr = min(BN, p.rows - n0), steps = 2 * p.nk;
+    // Invocation (r, h) stages values 16 h .. 16 h + 15 of a step in row r of x and of W.
+    uint r = tid >> 1, h = 2 * (tid & 1), cols = p.nk * 64;
+    bool xok = r < cnt, wok = r < nr;
+    uint xo = (m0 + min(r, cnt - 1)) * (p.xs / 8) + h, wo = (n0 + min(r, nr - 1)) * (cols / 8) + h;
+    uint bm = (w >> 2) * 64, bn = (w & 3) * 64;
+    ACC c[4][4];
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) c[i][j] = ACC(0.0);
+    uvec4 xv[2], wv[2];
+#define LOAD(kb) { [[unroll]] for (uint i = 0; i < 2; i++) { xv[i] = p.x.v[xo + KS / 8 * (kb) + i]; wv[i] = p.w.v[wo + KS / 8 * (kb) + i]; } }
+    LOAD(0u)
+    for (uint kb = 0; kb < steps; kb++) {
+        [[unroll]] for (uint i = 0; i < 2; i++) {
+            xa[r * PS + h + i] = xok ? xv[i] : uvec4(0);
+            wb[r * PS + h + i] = wok ? wv[i] : uvec4(0);
+        }
+        barrier();
+        if (kb + 1 < steps) LOAD(kb + 1)
+        if (bm < cnt && bn < nr) [[unroll]] for (uint k = 0; k < KS / 16; k++) {
+            MB b[4];
+            [[unroll]] for (uint j = 0; j < 4; j++) coopMatLoad(b[j], wb, (bn + 16 * j) * PS + 2 * k, PS, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                MA a;
+                coopMatLoad(a, xa, (bm + 16 * i) * PS + 2 * k, PS, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0; j < 4; j++) c[i][j] = coopMatMulAdd(a, b[j], c[i][j]);
+            }
+        }
+        barrier();
+    }
+    if (bm >= cnt || bn >= nr) return;
+    // A 16 x 16 sum goes through the subgroup's part of the (now free) staging, then 8 adjacent floats of a row at once.
+    uint lane = LANE, rr = lane >> 1, cc = 8 * (lane & 1), so = w * 64;
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) {
+        coopMatStore(c[i][j], xa, so, 4, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        vec4 v0 = uintBitsToFloat(xa[so + rr * 4 + cc / 4]) * p.sc, v1 = uintBitsToFloat(xa[so + rr * 4 + cc / 4 + 1]) * p.sc;
+        subgroupBarrier();
+        uint m = bm + 16 * i + rr, n = bn + 16 * j + cc;
+        if (m >= cnt || n >= nr) continue;
+        uint at = (m0 + m) * (p.ys / 4) + (n0 + n) / 4;
+        p.y.v[at] = floatBitsToUint(v0);
+        p.y.v[at + 1] = floatBitsToUint(v1);
+    }
+}

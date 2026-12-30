@@ -201,9 +201,15 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (xn, lo, hg) = (take(hd), take(c.hc_rank), take(hd));
         let pt = if ple_rows == 0 { chunk } else { ple_rows.min(chunk).max(crate::cpu_worker::TMAX.min(chunk)).max(1) };
+        // ple_prep finishes before hc_read uses lo and hg. Start the PLE slice there.
+        // After key normalization xn is free for the gate output. Once the gate has
+        // consumed pk, the conv norm can overwrite it. ple_conv needs only pg and pn.
+        let hc_end = at;
+        at = lo;
         let mut take_p = |n: usize| { let o = at; at += n * pt; o };
-        (pk, pq, pg, pn, pv) = (take_p(hd), take_p(hd), take_p(hd), take_p(hd), take_p(ne));
-        at = at.max(total);
+        (pk, pq, pv) = (take_p(hd), take_p(hd), take_p(ne));
+        (pg, pn) = (xn, pk);
+        at = at.max(hc_end).max(total);
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
         total = at;
@@ -435,6 +441,7 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
+        s.add_output_lora(h, 1, s.logits.addr())?;
         let logits = g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)?;
         // Chunked prefill rotates the dense head in place, unlike decode.
         self.last_head = Some(("h", 0));
@@ -617,7 +624,9 @@ impl GpuModel<'_> {
         while let Some(q) = p {
             let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() {
+                    super::finish_cache_update(&*q.gpu, cache.settle(q.m, &*q.gpu, keep))?;
+                }
             }
             p = q.next.as_deref_mut();
         }
@@ -730,12 +739,12 @@ impl GpuModel<'_> {
             self.restore_state()?;
             hit
         } else if ckn > stashed {
-            // As the stash below: the state the slot holds (a history this prompt does not continue, unless it is a
-            // kept reply on the stash) is parked for its own conversation, then the checkpoint's state is taken back.
+            // The state the slot holds is parked for its own conversation (a kept reply too: the stash it sits on is
+            // past this checkpoint and goes below), then the checkpoint's state is taken back.
             // Parking may drop the oldest checkpoints to fit `cache_ram`: the chosen one may have moved or gone, so
             // it is found again by its position, owner and tokens; without it the prompt goes on from the stash, or
             // starts over.
-            if !self.reply_on_stash() { self.park()?; }
+            self.park_conversation()?;
             match self.checkpoints.iter().position(|c| !c.sys && c.owner == own && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
                 Some(i) => { self.restore_checkpoint(i)?; ckn }
                 None if stashed > 0 => { self.unstash()?; stashed }
@@ -895,6 +904,23 @@ impl GpuModel<'_> {
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
+        // Paged KV: this chunk's placement (the written cells' pages resident for every layer, victims written back,
+        // saved pages reloaded); each Attn layer's attended pages stream + its table uploads in its branch below
+        // (a QSA layer's selection is not known until its turn). Image/batch rows keep contiguous caches (the runtime
+        // is single-sequence). Before the self borrows below; its sync lands the previous chunk's attention (a ring
+        // slot must not refill while it reads).
+        let (pos0, nt0) = (self.pos, toks.len());
+        let kv_prof = std::env::var_os("STRATA_KV_PROF").is_some() && self.kvrt.is_some();
+        let mut stream_ms = 0.0f64;
+        if self.kvrt.is_some() {
+            anyhow::ensure!(rows.is_none(), "paged KV: image/batch-row prefill is not supported yet");
+            let t0 = std::time::Instant::now();
+            let hpos = self.mtp.as_ref().filter(|_| self.kv_pl.get(self.m.cfg.n_layer).is_some_and(|x| x.is_some())).map(|h| h.pos);
+            let place0 = hpos.map_or(pos0, |hp| hp.min(pos0));
+            self.kv_stream_ubatch(place0, pos0 + nt0 - place0)?;
+            stream_ms = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_compute = std::time::Instant::now();
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
@@ -1249,6 +1275,19 @@ impl GpuModel<'_> {
                     let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
+                    // The paged pool's bases + this layer's page table when its KV lives in it (table 0: contiguous).
+                    // The MTP head layer (il == n_layer) is outside kv_pl: its KV stays contiguous.
+                    let kv_pl = self.kv_pl.get(il).copied().flatten();
+                    let pl = kv_pl.unwrap_or(0);
+                    let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), kv_pl) {
+                        (Some(rt), Some(pl)) => {
+                            let lay = &rt.pool.layout;
+                            (lay.pool_k_base[pl], lay.pool_v_base[pl], lay.ring_k_base[pl], lay.ring_v_base[pl],
+                             self.ptables[pl].addr(), lay.page_size)
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64, 0u64, 0usize),
+                    };
+                    let paged = table != 0;
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
@@ -1257,7 +1296,19 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    if paged {
+                        // The store runs before the QSA block below: that block's indexer scratch aliases this
+                        // layer's k/v scratch (region c, free only after the store), so the store must read kk/vv
+                        // first. Its table is fresh: the placement-only table (the written pages' current slots,
+                        // uploaded here); the layer's attention reads the full table re-uploaded after its
+                        // selection streams (below).
+                        let pos_end = if il >= c.n_layer { self.mtp.as_ref().map_or(self.pos, |h| h.pos) + t } else { self.pos + t };
+                        let place = self.kvrt.as_ref().unwrap().placement_table(pos_end);
+                        self.gpu.put(&place, &self.ptables[pl], 0)?;
+                        g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
+                    } else {
+                        g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    }
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
                     // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
@@ -1266,7 +1317,8 @@ impl GpuModel<'_> {
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
                     // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask.
-                    let gather = gather && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
+                    // The gather kernel reads the contiguous caches, so a paged layer keeps the mask path.
+                    let gather = gather && !paged && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
                     let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
@@ -1297,26 +1349,64 @@ impl GpuModel<'_> {
                         _ => (0, 0, (0, 0)),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let (kca, vca) = match &self.kv_stage {
-                        Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            // K and V may have types of their own (`--k`, `--v`), so rows of different sizes.
-                            let rows = (self.pos + t) * kv;
-                            g.dtod(&kc[self.cur], 0, sk, 0, (g.kv_words(rows, hd) * 2).min(sk.len()))?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, (g.kv_words_v(rows, hd) * 2).min(sv.len()))?;
-                            (sk.addr(), sv.addr())
+                    if paged {
+                        // This layer's attended non-resident pages stream into the shared ring slab here, and its full
+                        // page table (the placement the store ran on, plus this layer's streamed pages) re-uploads to
+                        // its own buffer for the attention below. A QSA row attends its selected blocks (the mask read
+                        // back from the device; every bit set is a dense row, cells clamped to the context); rows
+                        // without a mask yet (or a dense layer) attend every cell so far. The window tail and the
+                        // chunk's own cells always attend.
+                        let n_kv = self.pos + t;
+                        let mut attended: Vec<usize> = Vec::new();
+                        if qm != 0 {
+                            let b = self.qsa.as_ref().unwrap();
+                            let mut raw = vec![0u8; 4 * t * mw];
+                            self.gpu.dtoh(&b.mask, 0, &mut raw)?;
+                            for r in 0..t {
+                                for w in 0..mw {
+                                    let at = 4 * (r * mw + w);
+                                    let mut word = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+                                    while word != 0 {
+                                        let blk = w * 32 + word.trailing_zeros() as usize;
+                                        word &= word - 1;
+                                        attended.extend((4 * blk..(4 * blk + 4).min(n_kv)).map(|c| c as usize));
+                                    }
+                                }
+                            }
+                        } else {
+                            attended.extend(0..n_kv);
                         }
-                        _ => (kc[self.cur].addr(), vc[self.cur].addr()),
-                    };
-                    if qsel.0 != 0 {
-                        // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
-                        // table, not this slot's cache, and rows never take the gather gate).
-                        g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
-                                              1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
-                        gather_layers += 1;
-                    } else if rows.is_none() {
-                        g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        attended.extend(self.pos..self.pos + t);
+                        // The window's tail. `win` can exceed the context so far (the first chunk of a layer whose
+                        // window is wider than the prompt): subtracting naively underflows usize — a panic in a debug
+                        // build, and a wrapped start that yields an empty range in release, silently dropping the tail.
+                        // Saturating gives the window's intended meaning there: it covers everything so far.
+                        if win > 0 { attended.extend((n_kv.saturating_sub(win))..n_kv); }
+                        self.paged_table_for(pl, &attended, n_kv)?;
+                        g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
+                            at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
                     } else {
-                        g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                        let (kca, vca) = match &self.kv_stage {
+                            Some((sk, sv)) if crate::host_attn::on_host(il) => {
+                                // K and V may have types of their own (`--k`, `--v`), so rows of different sizes.
+                                let rows = (self.pos + t) * kv;
+                                g.dtod(&kc[self.cur], 0, sk, 0, (g.kv_words(rows, hd) * 2).min(sk.len()))?;
+                                g.dtod(&vc[self.cur], 0, sv, 0, (g.kv_words_v(rows, hd) * 2).min(sv.len()))?;
+                                (sk.addr(), sv.addr())
+                            }
+                            _ => (kc[self.cur].addr(), vc[self.cur].addr()),
+                        };
+                        if qsel.0 != 0 {
+                            // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
+                            // table, not this slot's cache, and rows never take the gather gate).
+                            g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
+                                                  1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                            gather_layers += 1;
+                        } else if rows.is_none() {
+                            g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        } else {
+                            g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                        }
                     }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
@@ -1413,6 +1503,7 @@ impl GpuModel<'_> {
                     }
                     let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                     let cache = self.cache.as_mut().unwrap();
+                    anyhow::ensure!(!cache.poisoned(), "expert cache is poisoned; cannot run MoE forward");
                     cache.record_prompt(il, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
                     let mut off = vec![0usize; c.n_expert + 1];
@@ -1717,6 +1808,9 @@ impl GpuModel<'_> {
             }
             g.kick()?;
         }
+        if kv_prof {
+            crate::say!("KVPROF chunk at {pos0} +{nt0} tok: stream {stream_ms:.2} ms, layers {:.2} ms", t_compute.elapsed().as_secs_f64() * 1e3);
+        }
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
         }
@@ -1943,6 +2037,7 @@ impl GpuModel<'_> {
             else { for (j, &r) in heads.iter().enumerate() { g.rms_norm(at(r * ne), ne, on, at(l.a + j * ne), ne, ne, 1, eps)?; } }
             let hx = tl.dense_head(at(l.a), nr)?;
             g.gemm_dense(tl.output.as_ref().unwrap(), nr, hx, ne, bt.logits.addr(), nvoc, BATCHED)?;
+            tl.add_output_lora(hx, nr, bt.logits.addr())?;
             g.argmax_rows(bt.logits.addr(), nvoc, nr, bt.amax.addr())?;
             let am = g.get::<i32>(&bt.amax, 0, nr)?;
             heads.iter().zip(am).enumerate()
@@ -2717,6 +2812,25 @@ mod tests {
         assert_eq!(on[..6], off[..6], "the alternating turns are served the same with checkpoints on: {on:?}");
         assert_eq!(on[6], 4, "the last turn resumes from the checkpoint at 4 of its own conversation");
         assert_eq!(left, [4]);
+    }
+
+    /// A kept reply, then a prompt that branches off inside the history and resumes from a checkpoint: the reply's
+    /// state is parked first, so the conversation can return to it.
+    #[test]
+    fn a_checkpoint_resume_parks_the_kept_reply() {
+        let path = write_tiny_mtp_gguf("pc_ck_reply", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+        (gm.short, gm.cache_ram, gm.ck_max, gm.ck_step) = (1, 8 << 20, 8, 1);
+        gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7], 2, 6).unwrap();
+        gm.prefill(&[13]).unwrap();
+        gm.save_reply_state(0).unwrap();
+        (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (vec![1, 2, 3, 4, 5, 6, 7, 13], gm.owner, true);
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 19, 20], 2, 5).unwrap();
+        assert_eq!(reused, 4, "the branch resumes from the checkpoint at 4");
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7, 13, 14, 15], 2, 9).unwrap();
+        assert_eq!(reused, 8, "back on the first conversation: the kept reply's state");
     }
 
     #[test]

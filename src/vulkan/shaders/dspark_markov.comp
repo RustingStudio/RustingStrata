@@ -49,12 +49,12 @@ void main() {
                 uint blk = k >> 5u, sub = k & 31u;
                 uint off = blk * 34u;
                 uint16_t dh = uint16_t(uint(row_ptr.v[off]) | (uint(row_ptr.v[off + 1u]) << 8u));
-                float d = float(uint16BitsToHalf(dh));
+                float d = U16_TO_F32(dh);
                 int q = int(int8_t(row_ptr.v[off + 2u + sub]));
                 val = d * float(q);
             } else if (p.w1_ty == 1u) {
                 U16 row_ptr = U16(uint64_t(p.w1) + uint64_t(prev_tok) * uint64_t(p.r) * 2ul);
-                val = float(uint16BitsToHalf(row_ptr.v[k]));
+                val = U16_TO_F32(row_ptr.v[k]);
             } else {
                 F32 row_ptr = F32(uint64_t(p.w1) + uint64_t(prev_tok) * uint64_t(p.r) * 4ul);
                 val = row_ptr.v[k];

@@ -24,6 +24,27 @@ fn check(name: &str, ty: GgmlType) {
 #[test] fn q6_k() { check("Q6_K", GgmlType::Q6K) }
 #[test] fn tq1_0() { check("TQ1_0", GgmlType::TQ1_0) }
 #[test] fn tq2_0() { check("TQ2_0", GgmlType::TQ2_0) }
+/// The rounding repack of `STRATA_NEMO_FP8` against the bytes of papillon's converter (tools/gen_mxfp8_rounded.py), on edge
+/// cases and random blocks. `STRATA_MXFP8_ROUNDED`: a directory with a larger set of the same files.
+#[test]
+fn mxfp8_rounding_matches_the_converter() {
+    use rusting_strata::quant::bf16_blocks_to_mxfp8_rounded as rounded;
+    let dirs = [Some(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures").to_string()), std::env::var("STRATA_MXFP8_ROUNDED").ok()];
+    for dir in dirs.into_iter().flatten() {
+        let (raw, want) = (std::fs::read(format!("{dir}/mxfp8_rounded.raw")).unwrap(), std::fs::read(format!("{dir}/mxfp8_rounded.mxfp8")).unwrap());
+        assert_eq!(raw.len() / 64 * 33, want.len());
+        let mut got = vec![0u8; want.len()];
+        let t = std::time::Instant::now();
+        assert!(rounded(&raw, &mut got));
+        eprintln!("{} blocks, {:.2} GB/s of BF16 on one thread", raw.len() / 64, raw.len() as f64 / t.elapsed().as_secs_f64() / 1e9);
+        for (i, (g, w)) in got.chunks(33).zip(want.chunks(33)).enumerate() { assert_eq!(g, w, "block {i}: {:02x?}", &raw[64 * i..64 * i + 64]); }
+    }
+    for bad in [0x7F80u16, 0xFF80, 0x7FC0, 0xFFFF] {
+        let mut b = [0u8; 64];
+        b[10..12].copy_from_slice(&bad.to_le_bytes());
+        assert!(!rounded(&b, &mut [0u8; 33]), "{bad:#x}");
+    }
+}
 #[test] fn rejects_unknown() { assert!(GgmlType::from_u32(24).is_err()); } // I8 is not supported
 #[test]
 fn names_the_gyro_l_types() {
@@ -174,7 +195,7 @@ fn nvfp4_and_f8_e4m3_blocks() {
     assert!(GgmlType::NVFP4.gpu("vulkan") && GgmlType::NVFP4.gpu("cuda"));
     assert!(GgmlType::F8E4M3.gpu("vulkan") && GgmlType::F8E4M3.gpu("cuda"));
     assert!(GgmlType::MXFP4.gpu("vulkan") && GgmlType::MXFP4.gpu("hip") && GgmlType::MXFP4.gpu("cuda"));
-    assert!(GgmlType::MXFP8.gpu("vulkan") && !GgmlType::MXFP8.gpu("cuda") && !GgmlType::MXFP8.gpu("hip"));
+    assert!(GgmlType::MXFP8.gpu("vulkan") && GgmlType::MXFP8.gpu("hip") && !GgmlType::MXFP8.gpu("cuda"));
     assert!(GgmlType::MXFP8.float_x() && GgmlType::MXFP8.block_elems() == 32 && GgmlType::MXFP8.block_bytes() == 33);
 
     assert_eq!(ue4m3(0), 0.0);

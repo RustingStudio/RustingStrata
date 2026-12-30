@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Touch a device buffer's cache lines so they stay in the GPU's large cache (prefetching exposed weights while the CPU
+// worker is busy). The conditional store keeps the loads alive.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(push_constant) uniform P { UV4 src; U32 sink; uint nvec; } p;
+void main() {
+    uint tid = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x, stride = gl_NumWorkGroups.x * 256u;
+    uint acc = 0u;
+    for (uint i = tid; i < p.nvec; i += stride) { uvec4 v = p.src.v[i]; acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+    if (acc == 0x9e3779b9u) p.sink.v[0] = acc;
+}

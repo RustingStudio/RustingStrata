@@ -258,7 +258,7 @@ details.think.live summary span { background: linear-gradient(90deg, var(--muted
 .col > .meta > span:first-of-type { color: var(--ink); }
 .col .mhead { display: none; }
 .col > .meta > .act:last-child { margin-left: auto; }
-.body.plain { white-space: pre-wrap; }
+.body.plain, .body > .stream { white-space: pre-wrap; }
 mark { background: var(--accent-soft); color: var(--accent); }
 .choose { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; animation: rise var(--fast) var(--ease); }
 .choose .drop, .tools .drop { flex: none; }
@@ -1742,11 +1742,24 @@ function body(node, m, live) {
   }
   const s = getSelection();
   if (live && !s.isCollapsed && node.contains(s.anchorNode) && !d?.contains(s.anchorNode)) return;
+  // Keep the live reply in one text node. Parse markdown once when the stream ends.
+  if (live) {
+    let line = node.querySelector(':scope > .stream');
+    if (!line) {
+      for (const c of [...node.childNodes]) if (c !== d) c.remove();
+      line = el('div', 'stream caret');
+      line.append(document.createTextNode(''));
+      node.append(line);
+    }
+    const text = line.firstChild;
+    if (m.content.length > text.length) text.appendData(m.content.slice(text.length));
+    return;
+  }
   const a = document.createElement('template');
   a.innerHTML = md(m.content);
   for (const c of [...node.childNodes]) if (c !== d) c.remove();
   node.append(a.content);
-  const cut = !live && cutNote(m);
+  const cut = cutNote(m);
   if (cut) {
     const p = el('div', 'cut'), tx = el('span'), b = act('sliders', 'max tokens', 'Open run settings to raise max tokens');
     tx.textContent = cut;
@@ -1755,9 +1768,7 @@ function body(node, m, live) {
     node.append(p);
   }
   node.classList.remove('caret');
-  if (!live) return;
-  const lastEl = node.lastElementChild;
-  (lastEl && !lastEl.matches('details') ? (lastEl.matches('ul, ol') ? lastEl.lastElementChild : lastEl.matches('.code') ? lastEl.querySelector('code') : lastEl) : node).classList.add('caret');
+
 }
 // `‹ 2/3 ›` over the siblings of a node; null when it has none. `pick(node)` switches (default: the active path, and a
 // reply's versions get "compare"); `false` draws nothing.
@@ -1981,6 +1992,16 @@ async function reply(cont, round = 0, set = runSet(), sum) {
   busy = new AbortController();
   $('send').innerHTML = ic('stop') + 'stop';
   let usage = null, tr = 0, t1 = 0, n = 0, err = null, finish = 'abort';
+  let paintTimer = null;
+  function paint() {
+    paintTimer = null;
+    if (chat !== cur || !b.isConnected) return;
+    body(b, m, true);
+    const s = (performance.now() - (tr || t1)) / 1000;
+    live = { rate: s > .5 ? n / s : 0 }; sbar();
+    status(t1 ? `writing… ${n} tokens` : 'thinking…');
+    if (stick) $('chat').scrollTop = $('chat').scrollHeight;
+  }
   const t0 = performance.now();
   try {
     const r = await fetch('/v1/chat/completions', { method: 'POST', headers: headers(), signal: busy.signal, body: JSON.stringify({
@@ -2013,16 +2034,11 @@ async function reply(cont, round = 0, set = runSet(), sum) {
           if (!t1) { t1 = performance.now(); if (tr) m.thinkS = (t1 - tr) / 1000; }
           m.content += d.content; n++;
         }
-        if (chat === cur && b.isConnected) {
-          body(b, m, true);
-          const s = (performance.now() - (tr || t1)) / 1000;
-          live = { rate: s > .5 ? n / s : 0 }; sbar();
-          status(t1 ? `writing… ${n} tokens` : 'thinking…');
-          if (stick) $('chat').scrollTop = $('chat').scrollHeight;
-        }
+        if (paintTimer === null) paintTimer = setTimeout(paint, 60);
       }
     }
   } catch (e) { if (e.name !== 'AbortError') err = e.message; }
+  clearTimeout(paintTimer);
   busy = null; live = null;
   $('send').innerHTML = ic('send') + 'send';
   const why = err === 'no model loaded' ? 'No model is loaded. Pick one in the list at the top.' : err === 'Failed to fetch' ? 'The server is not reachable. Is rustingstrata still running?' : 'The server answered: ' + err;
@@ -2884,6 +2900,17 @@ function selftest() {
       const bad = { ...c, msgs: [{ role: 'assistant', content: '', calls: 'x' }] }, md = chatMd(migrate(structuredClone(c)));
       return swap([], () => merge(v1([c])) === 1 && path(chats[0])[2].role === 'tool' && path(chats[0])[1].calls[0].id === 'c1') && md.includes('**tool a__x:**\n\n~~~\nr\n~~~') && !md.includes('**model:**\n\n\n')
         && swap([], () => { try { merge(v1([bad])); return false; } catch { return true; } });
+    }],
+    ['live text stays in one node until markdown is complete', () => {
+      const n = el('div'), m = { content: '**start' };
+      body(n, m, true);
+      const text = n.firstChild.firstChild;
+      for (let i = 0; i < 100; i++) { m.content += ' x'; body(n, m, true); }
+      m.content += '**';
+      body(n, m, true);
+      if (text !== n.firstChild.firstChild || text.nextSibling || text.data !== m.content || n.querySelector('strong')) return false;
+      body(n, m, false);
+      return !n.querySelector('.stream') && n.querySelector('strong')?.textContent === m.content.slice(2, -2);
     }],
     ['thinking card is kept between tokens', () => {
       const n = el('div'), m = { think: 'a', content: '' };

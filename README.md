@@ -22,7 +22,7 @@ Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.
 and [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0).
 The GGUF types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.9.1.
+Version 1.9.2.
 
 ## Numbers
 
@@ -189,6 +189,8 @@ high utilization; it trips only near the floor or on detected spill, pagefile gr
   [benchmark history](docs/README.md#benchmark-history).
 - [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
   AMD notes, the HIP backend.
+- [KV_STREAM.md](docs/KV_STREAM.md): `--kv-stream` — the KV cache paged between host RAM and VRAM, the two
+  resident budgets, and the measured results on an RX 9070 XT.
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
 
 ## Development

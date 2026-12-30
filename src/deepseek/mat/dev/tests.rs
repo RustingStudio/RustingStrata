@@ -138,7 +138,7 @@ fn measured_reserves_cover_the_measured_points() {
     }
     // The formula's shape: fixed + per_chunk_token * chunk + per_ctx_token * ctx.
     assert_eq!(super::reserve_for("", 0, 0), 0);
-    // NemoChonk's on-card prompt buffers are in `reserve_vulkan_for` (Vulkan and HIP): nothing in the general reserve.
+    // NemoChonk's on-card prompt buffers are in `reserve_vulkan_for` (Vulkan, HIP and CUDA): nothing in the general reserve.
     assert_eq!(super::reserve_for(crate::nemochonk::ARCH, 65536, 4096), 0);
     assert_eq!(super::card_prompt_reserve(1 << 18, 1024), 1280 * mib + (272 << 10) * 1024 + (13 << 10) * (1 << 18));
     assert_eq!(super::card_prompt_reserve(65536, 16384), 1280 * mib + (272 << 10) * 16384 + (13 << 10) * 65536);
@@ -153,9 +153,12 @@ fn dev_set_reserve_reaches_the_budget() {
     super::dev_set_reserve(768 * mib);
     assert_eq!(reserve(), 768 * mib);
     assert_eq!(capped_budget(8 << 30, 8 << 30, 512 * mib, reserve()), (8 << 30) - 512 * mib - 768 * mib);
-    // The on-card prompt part counts on a Vulkan or HIP device, not on CUDA.
+    // All three GPU backends can keep prompt chunks on the device.
     super::dev_set_reserve_vulkan(256 * mib);
-    assert_eq!([reserve_on("vulkan"), reserve_on("cuda"), reserve_on("hip")], [1024 * mib, 768 * mib, 1024 * mib]);
+    assert_eq!([reserve_on("vulkan"), reserve_on("cuda"), reserve_on("hip")], [1024 * mib; 3]);
+    super::dev_set_reserve_vulkan(1280 * mib);
+    assert_eq!(reserve_on("cuda"), (768 + 1280 - 512) * mib);
+    assert_eq!(reserve_on("vulkan"), (768 + 1280) * mib);
     super::dev_set_reserve(0);
     super::dev_set_reserve_vulkan(0);
     assert_eq!(reserve_on("vulkan"), 0);
@@ -198,7 +201,7 @@ fn prompt_rows_count_only_what_the_card_caches_grow_by() {
     // A first prompt: every range up to its last row, rounded up to the driver's granule; the host's do not count.
     assert_eq!(d.rows_growth(&rows(20000)), (20000 * 1024usize).next_multiple_of(step) + (20000 * 512usize).next_multiple_of(step));
     // A follow-up turn: what has memory is in the heap's usage.
-    assert!(d.rows_ensure(&rows(20000), 1 << 20, 0).unwrap());
+    assert!(d.rows_ensure(&rows(20000), 1 << 20, 0, &mut |_| panic!("nothing to settle")).unwrap());
     assert_eq!(d.rows_growth(&rows(20000)), 0);
     // The narrower rows still fit in their last step.
     assert_eq!(d.rows_growth(&rows(20000 + step / 1024)), step);
@@ -461,6 +464,87 @@ fn split_replay_restores_payloads_and_decode_uploads() {
     assert!(uploads(&lazy) > uploads(&main));
     eprintln!("split stub moved {moved} changed_dispatch {changed} pending {pending} decode uploads main {} lazy {} fixed {}", uploads(&main), uploads(&lazy), uploads(&fixed));
 }
+
+/// `cuda_grouped_chunks` (tests/deepseek_synthetic.rs) on the CPU, with the experts its model visits, recorded from a
+/// CPU run (bit e: expert e): every case must evict, restore slots and end in another state when the resident chunks
+/// leave no visit record. Otherwise the GPU comparison would pass without testing the replay.
+#[test]
+fn grouped_gpu_cases_evict_and_need_the_visit_record() {
+    const NE: usize = 64;
+    const PRIME: [u64; 2] = [0x29bb35be4228a286, 0x56f2d101812b0d84];
+    // The priming prompt's last token, which runs as a decode step.
+    const PRIME_LAST: [[usize; 2]; 2] = [[44, 49], [8, 60]];
+    const FULL: [[u64; 2]; 8] = [[0x29bb35be4328a286, 0x56f6d501812b0d9e], [0x25f33577447dbae7, 0x102c0400c0222510],
+        [0x16f237d7c43002af, 0x102c0480c0002012], [0xb6a05346c1810b9f, 0x10200481d008201b], [0x750287eea9911b92, 0x102204819008205a],
+        [0x354204094b916810, 0x50230481900a2158], [0x31cf05b14f967814, 0x1022140190000158], [0x21f735d249316086, 0x902f9383912c0d58]];
+    // (group, prompt tokens, full chunks, the short last chunk's experts)
+    let cases: [(usize, usize, usize, Option<[u64; 2]>); 7] = [(2, 1025, 2, None), (4, 2049, 4, None), (8, 4097, 8, None),
+        (2, 1300, 2, Some([0x16f237d7c42002ae, 0x102c040080002012])), (2, 1700, 3, Some([0x06205342c1810b9e, 0x1020048090082011])),
+        (4, 1700, 3, Some([0x06205342c1810b9e, 0x1020048090082011])), (8, 4300, 8, Some([0x21e335744541a286, 0x10249402d0080550]))];
+    let ids = |m: u64| (0..NE).filter(|e| m >> e & 1 == 1).collect::<Vec<_>>();
+    // A slot is reused only by its own shape: gate and up 256 x 512, down 512 x 256 in the model, 1 x 2 and 2 x 1 here.
+    const EX: usize = 8;
+    let data = vec![0u8; 6 * NE * EX];
+    let stack = |i: usize| {
+        let (rows, cols) = if i % 3 < 2 { (NE, 2) } else { (2 * NE, 1) };
+        Mat { data: &data[i * NE * EX..(i + 1) * NE * EX], ty: GgmlType::F32, rows, cols, cpu: false, gpu: None, scale: 1.0 }
+    };
+    let layers = [[stack(0), stack(1), stack(2)], [stack(3), stack(4), stack(5)]];
+    let visit = |d: &mut Dev, il: usize, ids: &[usize]| {
+        let (before, mut victims) = (d.now, (ids.len() >= 8).then(Victims::default));
+        for &e in ids {
+            for t in layers[il] {
+                let m = t.expert_host(e, NE);
+                d.group = Some((layers[il][0].data.as_ptr() as usize, 3 * NE * EX));
+                d.expert_before(m.data, m.ty, m.rows, m.cols, 1.0, true, before, victims.as_mut(), false).unwrap();
+            }
+        }
+    };
+    // Both parts of the GPU test's budget: 48 slots on the part with more plain weights, a few more on the other.
+    let make = || {
+        let mut d = Dev::default();
+        for (device, slots) in [52, 48].into_iter().enumerate() {
+            let empty = || Buf::new(0, 0, ());
+            d.parts.push(Part { index: device, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(), stage: empty(),
+                bytes: 0, budget: EX * slots, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+                free_ts: Default::default(), arena: vec![], dense: None });
+        }
+        for (il, l) in layers.iter().enumerate() { d.aff.insert(l[0].data.as_ptr() as usize, il); }
+        for il in 0..2 { visit(&mut d, il, &ids(PRIME[il])); }
+        for il in 0..2 { visit(&mut d, il, &PRIME_LAST[il]); }
+        assert_eq!((d.exs.len(), d.parts.iter().map(|p| p.budget - p.bytes).sum::<usize>()), (100, 0), "the priming prompt fills both parts");
+        d
+    };
+    for (group, len, full, short) in cases {
+        let order: Vec<Vec<usize>> = FULL[..full].iter().chain(&short).flatten().map(|&m| ids(m)).collect();
+        let chunks = order.len() / 2;
+        let mut plain = make();
+        let filled: u64 = plain.parts.iter().map(|p| p.fills).sum();
+        for (i, ids) in order.iter().enumerate() { visit(&mut plain, i % 2, ids); }
+        let evicted = plain.parts.iter().map(|p| p.fills).sum::<u64>() - filled;
+        // The grouped schedule, then the replay with `record`.
+        let grouped = |record: &[Vec<usize>]| {
+            let mut d = make();
+            let saved = Snapshot { slots: d.exs.clone(), now: d.now, lookups: d.lookups };
+            for at in (0..chunks).step_by(group) {
+                for il in 0..2 { for c in at..(at + group).min(chunks) { visit(&mut d, il, &order[2 * c + il]); } }
+            }
+            assert!(replay_order(&mut d, saved, &layers, NE, record));
+            let changed = d.pending.len();
+            materialize(&mut d, &layers, NE);
+            (changed, d.pending.len(), d.exs.clone())
+        };
+        let resident_unrecorded: Vec<Vec<usize>> = order.iter().enumerate().map(|(i, v)| if i < 2 * full { vec![] } else { v.clone() }).collect();
+        let (good, bad) = (grouped(&order), grouped(&resident_unrecorded));
+        eprintln!("group {group}, {len} tokens: {evicted} evictions, restored {} and {} without the record", good.0, bad.0);
+        assert!(evicted > 0 && good.0 > 0 && bad.0 > 0, "group {group}, {len} tokens");
+        assert_eq!((good.1, bad.1), (0, 0));
+        assert_eq!(good.2, plain.exs, "the replay ends as the chunk-by-chunk schedule does");
+        let held = |slots: &[(u32, usize, u64, f32)]| slots.iter().map(|s| s.1).collect::<Vec<_>>();
+        assert_ne!(held(&good.2), held(&bad.2), "the slots differ, not only their ages");
+    }
+}
+
 #[test]
 fn replay_hit_ages_the_slot_without_exposing_pending_bytes() {
     let mut d = Dev::default();
@@ -1090,6 +1174,89 @@ fn the_reserve_of_a_prompt_chunk_gives_way_to_plain_weights_and_stays_without_a_
     assert!(d.chunk_fits(room - 4096, 512, 2048) && !d.chunk_fits(room - 4096, 512, 2049));
 }
 #[test]
+fn what_other_programs_take_of_the_reserve_costs_as_many_experts_and_no_more() {
+    use crate::expert_cache::tests::{vulkan_portions_stub, OTHERS};
+    // A card full with 40 experts of 16 MiB, four a portion, and rows of 2.5 GiB, the room an arena leaves them: nothing is
+    // left but what stays free.
+    let (mib, unit, n, ctx, full_rows) = (1usize << 20, 16usize << 20, 40usize, 4096usize, 2560usize);
+    let data: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; unit]).collect();
+    let full = || {
+        OTHERS.set(0);
+        tier_set(None);
+        tier_plan(0, false);
+        let size = Dev::default().room_kept() + full_rows * mib + n * unit;
+        let mut d = Dev { free0: size, cache_limit: n * unit, ..Default::default() };
+        d.parts.push(test_part(vulkan_portions_stub(size), n * unit));
+        assert!(d.tier_open(unit));
+        for (i, m) in data.iter().enumerate() {
+            assert!(d.upload_expert(0, m, GgmlType::F32, 1, unit / 4, 1.0).is_some());
+            d.ex.insert(m.as_ptr() as usize, i);
+            d.exs.push((i as u32, m.as_ptr() as usize, i as u64, 1.0));
+        }
+        assert!(d.rows_ensure(&[(7, mib, false, full_rows)], ctx, 0, &mut |_| Some(())).unwrap());
+        assert_eq!((d.room_left(), d.exs.len()), (0, n));
+        d
+    };
+    // `rows` more MiB of rows.
+    let grow = |d: &mut Dev, rows: usize| d.rows_ensure(&[(7, mib, false, full_rows + rows)], ctx, 0, &mut |_| Some(()));
+    let bound = || tier().unwrap().lock().unwrap().range.bound() / PORTION;
+    // Alone on the card, 4 MiB of rows take one portion.
+    let mut d = full();
+    assert!(grow(&mut d, 4).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 4, 9));
+    // Another program holds 100 MiB of what stays free: they come back too, with the second portion.
+    let mut d = full();
+    OTHERS.set(100 * mib);
+    assert!(grow(&mut d, 4).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 8, 8));
+    // The next rows find 24 MiB there and take one portion for the rest.
+    assert!(grow(&mut d, 28).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 8, 8));
+    assert!(grow(&mut d, 68).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 12, 7));
+    // The buffers of a prompt chunk where the placement is settled, two portions of the arena free: one goes for them,
+    // and no expert leaves for what another program holds.
+    let mut d = full();
+    d.forget_rows(&[7]);
+    let held = big_alloc(&*d.parts[0].be, full_rows * mib - DECODE_ROOM).unwrap();
+    d.evict_to_arena(8 * unit);
+    OTHERS.set(100 * mib);
+    assert!(d.chunk_ensure(32 * mib, true, &mut |_| panic!("no expert may leave")));
+    assert_eq!((d.exs.len(), bound()), (n - 8, 10));
+    OTHERS.set(0);
+    assert!(d.chunk_ensure(32 * mib, true, &mut |_| Some(())));
+    assert_eq!((d.exs.len(), bound()), (n - 8, 9));
+    // The card has 320 MiB now. 400 MiB find no room beside a settled placement; else they and a decode step's 256 MiB take six
+    // portions of the experts.
+    assert!(!d.chunk_ensure(400 * mib, true, &mut |_| panic!("no expert may leave")));
+    assert_eq!((d.room_left() / mib, d.exs.len(), bound()), (320, n - 8, 9));
+    assert!(d.chunk_ensure(400 * mib, false, &mut |_| Some(())));
+    assert_eq!((d.room_left() / mib, d.exs.len(), bound()), (704, n - 28, 3));
+    drop(held);
+    // Seven portions leave for 400 MiB. The arena takes back what the card has beside a decode step's buffers once the
+    // other program is gone, not before, and then no more.
+    let mut d = full();
+    OTHERS.set(400 * mib);
+    assert!(grow(&mut d, 4).unwrap());
+    assert_eq!((d.exs.len(), bound()), (n - 28, 3));
+    let t = std::time::Instant::now();
+    d.tier_regrow();
+    assert!(bound() == 3 && t.elapsed() < crate::backend::FREE_SETTLE / 2, "no wait for the other program");
+    OTHERS.set(0);
+    for _ in 0..2 { d.tier_regrow(); assert_eq!(bound(), 5); }
+    assert!(d.expert_fits(0, unit));
+    // Too little with the whole cache gone: the error's limit is what fits, and the experts' room comes back as far as it is there.
+    let mut d = full();
+    OTHERS.set(400 * mib);
+    let e = grow(&mut d, 344).unwrap_err();
+    assert_eq!(e.downcast_ref::<NoRoom>().unwrap().fits, full_rows + n * unit / mib - 400);
+    assert_eq!((d.rows_cap(7, mib), d.exs.len()), (full_rows, 0));
+    assert!(grow(&mut d, n * unit / mib - 400).unwrap());
+    OTHERS.set(0);
+    drop(d);
+    tier_set(None);
+}
+#[test]
 fn a_card_without_memory_in_portions_keeps_one_buffer_a_matrix_and_lends_nothing() {
     // The Vulkan backend's name, room for the arena, a planned slot size, but no `Backend::portions`.
     let unit = 1usize << 20;
@@ -1106,7 +1273,7 @@ fn a_card_without_memory_in_portions_keeps_one_buffer_a_matrix_and_lends_nothing
     // What the arena's steps do without one: nothing, and the buffers grow where they are used.
     assert_eq!((d.compact(), d.tier_give_back(usize::MAX), d.tier_free(), d.tier_portion()), (0, 0, 0, 0));
     let rows = [(7, 1024, false, 100)];
-    assert!(!d.rows_ensure(&rows, 8192, unit).unwrap());
+    assert!(!d.rows_ensure(&rows, 8192, unit, &mut |_| panic!("nothing to settle")).unwrap());
     assert!(d.rows_short(&rows) && d.rows_renew(&rows).is_some());
     assert_eq!((d.rows_cap(7, 1024), d.rows_room(0, 7, 0, 100, 1024)), (4096, Some(0)));
 }
@@ -1126,7 +1293,9 @@ fn a_prompt_gets_the_arenas_last_portions_and_they_come_back_as_far_as_the_card_
     assert_eq!(d.parts[0].bytes, 4 * unit);
     d.lent_free();
     assert_eq!(d.tier_free(), 4 * unit);
+    let gen0 = d.res_gen;
     assert_eq!(d.compact(), 2 * unit, "experts 7 and 5 move into the holes at 1 and 3 MiB");
+    assert_ne!(d.res_gen, gen0, "the route's tables are rebuilt after a move");
     // The driver does not get what a buffer needs by itself, and the buffer does not go into the arena.
     assert!(big_alloc(&*d.parts[0].be, room0 + unit).is_err());
     // The four experts that stay end at 4 MiB: the portions from 4.5 MiB on go, and the driver has their room.
@@ -1159,37 +1328,67 @@ fn rows_grow_in_place_into_portions_the_least_used_experts_left() {
     let (unit, portion) = (1usize << 20, 3usize << 19);
     let data: Vec<Vec<u8>> = (1..=8u8).map(|i| vec![i; unit]).collect();
     let (mut d, mem) = portions_dev(portion, 0, &data);
-    d.now = 1000;
-    for i in [1usize, 4, 6] { let at = d.ex[&(data[i].as_ptr() as usize)]; d.now += 1; d.exs[at].2 = d.now; }
-    let (key, per, ctx) = (7usize, 1024usize, 8192usize);
+    d.note_device_picks(&[1, 4, 6].map(|i: usize| data[i].as_ptr() as usize), 1);
+    let (key, per, ctx, mut settled) = (7usize, 1024usize, 8192usize, 0);
     let step = d.parts[0].be.bind_granule();
     let rows = |n: usize| [(key, per, false, n)];
-    let budget = d.parts[0].budget;
+    let (budget, gen0) = (d.parts[0].budget, d.res_gen);
     // The first row takes one step, for which one portion, the short one, and one expert leave the full card.
-    assert!(d.rows_ensure(&rows(100), ctx, 0).unwrap());
+    assert!(d.rows_ensure(&rows(100), ctx, 0, &mut |_| { settled += 1; Some(()) }).unwrap());
     let at = d.rows_addr(key).unwrap();
     d.kv.get_mut(&key).unwrap().1 = 100;
-    assert_eq!((d.rows_cap(key, per) * per, d.parts[0].budget, in_tier(at)), (step, budget, false));
+    assert_eq!((settled, d.rows_cap(key, per) * per, d.parts[0].budget, in_tier(at)), (1, step, budget, false));
     assert_eq!(resident_checked(&d, &mem, &data, &[&d.kv[&key].0]), [1, 2, 3, 4, 5, 6, 7]);
+    assert_ne!(d.res_gen, gen0);
     // Inside a token nothing is bound: a row past the memory is refused, the rows stay.
     assert_eq!(d.rows_room(0, key, 100, 300, per), None);
     // 4 MiB in one piece: the rows stay where they are, and the experts looked up last are the last to leave.
-    assert!(d.rows_ensure(&rows(4096), ctx, 0).unwrap());
-    assert_eq!((d.rows_addr(key), d.rows_cap(key, per), d.rows_held(key)), (Some(at), 4096, 100));
+    assert!(d.rows_ensure(&rows(4096), ctx, 0, &mut |_| { settled += 1; Some(()) }).unwrap());
+    assert_eq!((settled, d.rows_addr(key), d.rows_cap(key, per), d.rows_held(key)), (2, Some(at), 4096, 100));
     assert_eq!(resident_checked(&d, &mem, &data, &[&d.kv[&key].0]), [1, 4, 6]);
-    d.rows_ensure(&rows(4096), ctx, 0).unwrap();
+    d.rows_ensure(&rows(4096), ctx, 0, &mut |_| panic!("nothing to settle")).unwrap();
     // While a prompt borrows, nothing leaves.
     d.lending = true;
-    assert!(d.rows_ensure(&rows(8192), ctx, 0).is_err());
+    assert!(d.rows_ensure(&rows(8192), ctx, 0, &mut |_| panic!("no settling while a prompt borrows")).is_err());
     assert_eq!(d.ex.len(), 3);
     d.lending = false;
     // The attention's scratch is secured the same way.
-    d.rows_ensure(&rows(4096), ctx, unit).unwrap();
+    d.rows_ensure(&rows(4096), ctx, unit, &mut |_| Some(())).unwrap();
     let scr = d.parts[0].scr.lock().unwrap().clone();
     assert_eq!((scr.len(), in_tier(scr.addr())), (unit, false));
     resident_checked(&d, &mem, &data, &[&d.kv[&key].0, &scr]);
-    assert!(d.rows_ensure(&rows(ctx + 1), ctx, 0).unwrap_err().to_string().contains("is full"));
+    assert!(d.rows_ensure(&rows(ctx + 1), ctx, 0, &mut |_| Some(())).unwrap_err().to_string().contains("is full"));
     drop((d, scr));
+    tier_set(None);
+}
+/// The second of two caches gets no address range: neither keeps one, both move as they grow, and what they hold stays.
+#[test]
+fn rows_without_an_address_range_grow_by_moving() {
+    use crate::expert_cache::tests::RANGES;
+    let data: Vec<Vec<u8>> = (1..=2u8).map(|i| vec![i; 1 << 20]).collect();
+    let (mut d, _mem) = portions_dev(1 << 20, 64 << 20, &data);
+    let (per, ctx) = (1024usize, 1usize << 16);
+    let rows = |n: usize| [(7, per, false, n), (8, per, false, n)];
+    let ensure = |d: &mut Dev, n: usize| d.rows_ensure(&rows(n), ctx, 0, &mut |_| panic!("nothing to settle"));
+    RANGES.set(1);
+    assert!(!ensure(&mut d, 100).unwrap());
+    RANGES.set(usize::MAX);
+    assert!(d.ranges.is_empty() && d.rows_short(&rows(100)));
+    for key in [7, 8] {
+        assert_eq!(d.rows_room(0, key, 0, 100, per), Some(0));
+        d.kv.get_mut(&key).unwrap().1 = 100;
+    }
+    // Ranges are to be had again, but would come without the rows that are there.
+    assert!(!ensure(&mut d, 200).unwrap());
+    assert_eq!((d.rows_held(7), d.rows_held(8), d.ranges.len()), (100, 100, 0));
+    // The next conversation has them, and without one for more rows beside these the error stays.
+    d.forget_rows(&[7, 8]);
+    assert!(ensure(&mut d, 100).unwrap());
+    assert_eq!(d.ranges.len(), 2);
+    RANGES.set(0);
+    assert!(d.rows_ensure(&[(7, per, false, 100), (9, per, false, 100)], ctx, 0, &mut |_| Some(())).is_err());
+    RANGES.set(usize::MAX);
+    drop(d);
     tier_set(None);
 }
 #[test]
@@ -1199,11 +1398,11 @@ fn rows_the_card_has_no_room_for_leave_everything_as_it_was() {
     let (mut d, _mem) = portions_dev(portion, DECODE_ROOM + unit, &data);
     let (per, ctx) = (1024usize, 1usize << 20);
     let step = d.parts[0].be.bind_granule();
-    assert!(d.rows_ensure(&[(7, per, false, 100)], ctx, 0).unwrap());
+    assert!(d.rows_ensure(&[(7, per, false, 100)], ctx, 0, &mut |_| Some(())).unwrap());
     d.kv.get_mut(&7).unwrap().1 = 100;
     let (at, budget, room) = (d.rows_addr(7), d.parts[0].budget, d.room_left());
     // More than the card has with the whole cache gone: the error says what is missing and what to lower.
-    let e = d.rows_ensure(&[(7, per, false, 200_000), (8, per, false, 200_000)], ctx, unit).unwrap_err();
+    let e = d.rows_ensure(&[(7, per, false, 200_000), (8, per, false, 200_000)], ctx, unit, &mut |_| Some(())).unwrap_err();
     let fits = e.downcast_ref::<NoRoom>().unwrap().fits;
     let e = e.to_string();
     assert!(e.contains("200000 tokens") && e.contains("MiB more") && e.contains("264 MiB are free") && e.contains("smaller --ctx"), "{e}");
@@ -1213,12 +1412,12 @@ fn rows_the_card_has_no_room_for_leave_everything_as_it_was() {
     // The error's limit is exact: one token more fails with the same limit, that many run.
     assert!(fits * per % step == 0 && fits > 100, "{fits}");
     let both = |n: usize| [(7, per, false, n), (8, per, false, n)];
-    let e = d.rows_ensure(&both(fits + 1), ctx, unit).unwrap_err();
+    let e = d.rows_ensure(&both(fits + 1), ctx, unit, &mut |_| Some(())).unwrap_err();
     assert_eq!(e.downcast_ref::<NoRoom>().unwrap().fits, fits);
     // The next context that fits runs.
-    assert!(d.rows_ensure(&[(7, per, false, 2000), (8, per, false, 2000)], ctx, 0).unwrap());
+    assert!(d.rows_ensure(&[(7, per, false, 2000), (8, per, false, 2000)], ctx, 0, &mut |_| Some(())).unwrap());
     assert_eq!((d.rows_addr(7), d.rows_held(7)), (at, 100));
-    assert!(d.rows_ensure(&both(fits), ctx, unit).unwrap());
+    assert!(d.rows_ensure(&both(fits), ctx, unit, &mut |_| Some(())).unwrap());
     drop(d);
     tier_set(None);
 }
@@ -1314,4 +1513,18 @@ fn uploaded_f16_batch_projects_the_first_column() -> anyhow::Result<()> {
         for (r, value) in out.into_iter().enumerate() { assert_eq!(value, r as f32 / 64.0, "{kind} row {r}"); }
     }
     Ok(())
+}
+
+#[test]
+fn stage_range_only_joins_adjacent_bytes_in_the_same_block() {
+    let a: Vec<u8> = (0..100).collect();
+    let mut copies = vec![];
+    stage_range(&mut copies, &a[..10], 0, Some(&a));
+    stage_range(&mut copies, &a[10..20], 10, Some(&a));
+    stage_range(&mut copies, &a[20..30], 20, Some(&a));
+    stage_range(&mut copies, &a[40..50], 30, Some(&a)); // promoted expert
+    stage_range(&mut copies, &a[50..60], 48, Some(&a)); // alignment padding
+    stage_range(&mut copies, &a[60..70], 58, Some(&a[..60])); // outside block
+    stage_range(&mut copies, &a[70..80], 68, None);
+    assert_eq!(copies, [(&a[..30], 0), (&a[40..50], 30), (&a[50..60], 48), (&a[60..70], 58), (&a[70..80], 68)]);
 }

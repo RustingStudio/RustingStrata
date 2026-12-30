@@ -98,7 +98,9 @@ struct Engine {
     #[arg(long)]
     fast_cpu: bool,
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
-    /// NemoChonk on Vulkan: the experts alone, as many as fit, in RAM the GPU copies from directly.
+    /// Qwen4 and the other MoE models of the main engine on a discrete Vulkan card: the experts, as many as fit, then
+    /// move to RAM the GPU copies from directly.
+    /// NemoChonk on Vulkan and main-engine MoE models on HIP keep as many experts as fit in RAM.
     #[arg(long)]
     arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
@@ -341,7 +343,23 @@ struct Engine {
     /// The VRAM it frees holds expert slots (docs/USAGE.md, "KV cache in host RAM"). Overrides `STRATA_KV_HOST`.
     #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
     kv_host: Option<String>,
-    /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
+    /// Page and stream the KV cache between host RAM and VRAM: a fixed VRAM-resident pool pages in from pinned
+    /// host RAM over the copy engine, so a context far larger than VRAM runs without OOM. Off by default; a nonzero
+    /// `--kv-resident-mib` also turns it on. The two budgets size the resident pool (0 = auto-size from free VRAM).
+    #[arg(long)]
+    kv_stream: bool,
+    /// VRAM MiB the paged KV pool keeps resident for prefill (used with `--kv-stream`; 0 = auto-size).
+    #[arg(long, default_value_t = 0)]
+    kv_resident_mib: usize,
+    /// VRAM MiB the paged KV pool keeps resident for decode (used with `--kv-stream`; 0 = auto-size).
+    #[arg(long, default_value_t = 0)]
+    kv_resident_mib_decode: usize,
+    /// Page the MTP draft head's KV into the paged pool too (used with `--kv-stream`; the flag also turns it on).
+    /// Off by default: the graphed contiguous head decodes faster at 450K+ context. The pool saves the head's
+    /// full-context cache (~512 MB at ctx 524288 q8 hd 256) for the expert cache instead.
+    #[arg(long)]
+    kv_stream_mtp: bool,
+    /// GPU backend (cuda, vulkan, hip or metal). Defaults to Metal on macOS, otherwise CUDA then Vulkan.
     #[arg(long)]
     backend: Option<String>,
     /// GPU index, or several separated by commas (such as 0,1) to split the layers over those GPUs in proportion to
@@ -499,6 +517,25 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     validate_gpu_kv(&k, &v)?;
     set_kv_env(&k, &v);
     Ok(())
+}
+
+/// Publish the paged-KV streaming config to the backends (read by the HIP paged path in Phase 2). The first three
+/// are set only when `--kv-stream` is on; the two MiB budgets size the VRAM-resident pool (0 = auto-size from free
+/// VRAM). `STRATA_KV_STREAM_MTP` pages the MTP draft head's KV into the pool too (opt-in `--kv-stream-mtp`).
+fn set_kv_stream_env(stream: bool, mib: usize, mib_decode: usize, mtp: bool) {
+    unsafe {
+        if stream {
+            std::env::set_var("STRATA_KV_STREAM", "1");
+            std::env::set_var("STRATA_KV_RESIDENT_MIB", mib.to_string());
+            std::env::set_var("STRATA_KV_RESIDENT_MIB_DECODE", mib_decode.to_string());
+            if mtp { std::env::set_var("STRATA_KV_STREAM_MTP", "1"); } else { std::env::remove_var("STRATA_KV_STREAM_MTP"); }
+        } else {
+            std::env::remove_var("STRATA_KV_STREAM");
+            std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+            std::env::remove_var("STRATA_KV_RESIDENT_MIB_DECODE");
+            std::env::remove_var("STRATA_KV_STREAM_MTP");
+        }
+    }
 }
 
 /// Flags of the other commands that `calibrate` hands to every measurement, so it tunes the run that is used later.
@@ -870,12 +907,21 @@ impl Engine {
         self.open_model_with_defer(path, false)
     }
 
-    /// Whether `--arena` moves the experts of the model at `path` from the file to host memory the GPU copies from
-    /// (`nemochonk::forward::expert_homes`): NemoChonk on a card whose backend has such memory.
+    /// Whether `--arena` leaves the file of the model at `path` mapped, because the model takes care of its experts: NemoChonk moves them to
+    /// host memory the GPU copies from (`nemochonk::forward::expert_homes`) on a card whose backend has such memory, and on HIP the MoE models
+    /// of the main engine hold them in the file (`weights::HeldPages`).
     fn arena_moves(&self, path: &Path) -> bool {
-        if !self.arena || std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") || Gguf::arch(path).as_deref() != Some(rusting_strata::nemochonk::ARCH) { return false; }
-        let kind = self.backend.clone().or_else(|| std::env::var("STRATA_DS_BACKEND").ok());
-        self.device.first().and_then(|&d| backend::open(kind.as_deref(), d).ok()).is_some_and(|b| matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_))))
+        if !self.arena { return false; }
+        let nemo = Gguf::arch(path).as_deref() == Some(rusting_strata::nemochonk::ARCH);
+        let kind = if nemo {
+            if std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return false; }
+            self.backend.clone().or_else(|| std::env::var("STRATA_DS_BACKEND").ok())
+        } else {
+            if !self.gpu || self.backend.as_deref() != Some("hip") || !Gguf::head(path).is_ok_and(|g| rusting_strata::config::is_main_moe(&g)) { return false; }
+            self.backend.clone()
+        };
+        self.device.first().and_then(|&d| backend::open(kind.as_deref(), d).ok())
+            .is_some_and(|b| if nemo { matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_))) } else { b.copies_from_file() })
     }
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
@@ -963,6 +1009,11 @@ impl Engine {
     fn apply_calibrated_avx_vnni(&self, model: &Path) {
         if std::env::var_os("STRATA_CALIB_CHILD").is_some() || std::env::var_os("STRATA_NO_AVXVNNI").is_some() {
             return;
+        }
+        // An explicit `--backend` names the calibration file without opening the device: with no file there, this
+        // startup probe costs no backend open (and no kernel compile).
+        if let Some(name) = self.backend.as_deref().filter(|_| self.gpu) {
+            if !calibration_path(model, name, &self.device).exists() { return; }
         }
         let backend = if self.gpu {
             self.device.first().and_then(|&d| backend::open(self.backend.as_deref(), d).ok()).map(|b| b.name().to_string())
@@ -1089,6 +1140,11 @@ impl Engine {
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };
+        // An explicit `--backend` names the file without opening the device: with no file there, this startup probe
+        // costs no backend open (and no kernel compile).
+        if let Some(name) = self.backend.as_deref() {
+            if !calibration_path(model, name, &self.device).exists() { return; }
+        }
         let Ok(b) = backend::open(self.backend.as_deref(), d) else { return };
         let path = calibration_path(model, b.name(), &self.device);
         let v = read_calibration(model, &path, b.name(), true);
@@ -1247,6 +1303,10 @@ impl Engine {
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
+        set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
+        if self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0 || self.kv_stream_mtp {
+            set_kv_stream_env(true, self.kv_resident_mib, self.kv_resident_mib_decode, self.kv_stream_mtp);  // omitted flags leave STRATA_KV_STREAM* from the environment intact
+        }
         let bk = self.open_runner_backends(use_gpu)?;
         let default_kv = if bk.is_some() { "f16" } else { "f32" };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
@@ -1576,6 +1636,10 @@ impl Engine {
     }
     /// The head file to open for NemoChonk: `--mtp-model` only, since `own_warn` says `--draft-model` is ignored.
     fn nemo_head_path(&self) -> Option<&Path> { self.mtp_model.as_deref() }
+    /// The Gemma 4 drafter opened from `--mtp-model` and the drafts a step: `--mtp`, or 1.
+    fn g4_mtp<'a>(&self, aux: &'a Option<Gguf>) -> rusting_strata::gemma4::Mtp<'a> { aux.as_ref().map(|d| (d, self.mtp.unwrap_or(1))) }
+    /// The file `g4_mtp` takes: none with `--mtp 0`.
+    fn g4_mtp_path(&self) -> Option<&Path> { self.mtp_model.as_deref().filter(|_| self.mtp != Some(0)) }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -1633,6 +1697,13 @@ impl Engine {
                 say!("warning: '{arch}' drafts only with an MTP head: there is none in the file or next to it, so --mtp is ignored");
             }
             if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with the MTP head: --draft-model and --spec-type are ignored"); }
+            return;
+        }
+        // Gemma 4 drafts with the drafter of `--mtp-model`, up to three tokens a step.
+        if arch == "gemma4" {
+            if self.mtp.is_some_and(|n| n > 3) { say!("warning: '{arch}' models draft at most three MTP tokens a step: --mtp counts as 3"); }
+            if self.mtp_model.is_none() && mtp { say!("warning: '{arch}' drafts only with a drafter file (--mtp-model): --mtp is ignored"); }
+            if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with --mtp-model: --draft-model and --spec-type are ignored"); }
             return;
         }
         // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
@@ -3446,12 +3517,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let aux_g = open_mtp_gguf(engine.g4_mtp_path())?;
+                let mtp = engine.g4_mtp(&aux_g);
                 let _live = term::Live::start();
-                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n, engine.sampler()); }
+                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n, engine.sampler(), mtp); }
                 let mmproj = engine.mmproj_for(&model);
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 let input = load_images(mmproj, &image)?;
-                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n, engine.sampler());
+                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n, engine.sampler(), mtp);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for muse-glimmer");
@@ -3507,12 +3580,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::kolibri::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
-                anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 let aux_g = open_mtp_gguf(engine.nemo_head_path())?;
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), engine.nemo_head(&g, &aux_g));
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), engine.nemo_head(&g, &aux_g), &image, engine.mmproj_for(&model).as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -4034,10 +4106,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                     Some(load_images(mmproj, &image)?)
                 };
+                let aux_g = open_mtp_gguf(engine.g4_mtp_path())?;
+                let mtp = engine.g4_mtp(&aux_g);
                 let _live = term::Live::start();
                 return match &input {
-                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings)), engine.sampler()),
-                    None => rusting_strata::gemma4::chat(&g, system, n, think, None, engine.sampler()),
+                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings)), engine.sampler(), mtp),
+                    None => rusting_strata::gemma4::chat(&g, system, n, think, None, engine.sampler(), mtp),
                 };
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
@@ -4087,12 +4161,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::kolibri::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
-                anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
                 let aux_g = open_mtp_gguf(engine.nemo_head_path())?;
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, engine.nemo_head(&g, &aux_g));
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, engine.nemo_head(&g, &aux_g), &image, engine.mmproj_for(&model).as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -4974,7 +5047,8 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
     // Use the engine's own defaults so the bench measures the same configuration as chat and generate.
     rusting_strata::gemma4::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(g)?;
+    let aux_g = open_mtp_gguf(engine.g4_mtp_path())?;
+    let mut m = rusting_strata::gemma4::forward::Gemma4Model::with_mtp(g, engine.g4_mtp(&aux_g))?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
@@ -4983,17 +5057,21 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
+        let d0 = m.drafts();
         for _ in 0..reps {
             m.reset();
             let t = Instant::now();
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| Ok(m.step(t)), logits, &eos, tg)?;
+            let mut k = 0;
+            rusting_strata::gemma4::greedy_run(&mut m, &mut None, logits, &eos, tg, &mut |_| { k += 1; true });
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
-        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
+        let d1 = m.drafts();
+        let acc = if d1.0 > d0.0 { format!(" | drafts accepted {}/{}", d1.1 - d0.1, d1.0 - d0.0) } else { String::new() };
+        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s{acc}", prefill.text(), decode_stat.text());
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
@@ -5007,7 +5085,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
         // The chunk bench_sample applied through STRATA_G4_CHUNK, not the old token-at-a-time placeholder.
         chunk: gemma_bench_chunk(std::env::var("STRATA_G4_CHUNK").ok().as_deref()),
         kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
-        mtp: 0,
+        mtp: m.mtp(),
         tg,
         reps,
     };
@@ -7251,15 +7329,19 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     engine.vision_gpu()?;
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
-    let _own = own.then(OwnState::new);
+    let _own = own.then(|| OwnState::new(arch));
     #[cfg(feature = "cvec")]
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
-        aux_g = if arch == rusting_strata::nemochonk::ARCH { open_mtp_gguf(engine.nemo_head_path())? } else { None };
+        aux_g = match arch {
+            rusting_strata::nemochonk::ARCH => open_mtp_gguf(engine.nemo_head_path())?,
+            "gemma4" => open_mtp_gguf(engine.g4_mtp_path())?,
+            _ => None,
+        };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
-            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref(), engine.sampler(), engine.seed)?,
+            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref(), engine.g4_mtp(&aux_g), engine.sampler(), engine.seed)?,
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
             "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
@@ -7267,7 +7349,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, engine.nemo_head(&g, &aux_g))?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, engine.nemo_head(&g, &aux_g), mmproj.as_deref())?,
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
@@ -7386,29 +7468,33 @@ fn checkpoint_profiles(g: &GpuModel) {
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
-        Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
+        Runner::Own(_) => {
+            s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2);
+            s.experts = rusting_strata::nemochonk::forward::expert_hits_opt().map(|(h, t)| (h, t.saturating_sub(h)));
+        }
         _ => {}
     }
 }
 
 /// What a model outside the main engine leaves in the process: the GPUs of `deepseek::mat` and the `STRATA_*`
 /// defaults its architecture set. Dropping it frees the GPUs and puts the variables back, so the next model (of any
-/// architecture) starts clean.
-struct OwnState(Vec<(&'static str, Option<std::ffi::OsString>)>);
+/// architecture) starts clean. The flag marks nemochonk, whose expert counters start clean with it.
+struct OwnState(bool, Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl OwnState {
     /// Called before a model of its own forward opens the GPUs (`Engine::own_margin` has set its `--vram-margin`);
     /// remembers the environment to restore on drop.
-    fn new() -> OwnState {
-        OwnState(["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
+    fn new(arch: &str) -> OwnState {
+        OwnState(arch == rusting_strata::nemochonk::ARCH, ["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
     }
 }
 
 impl Drop for OwnState {
     fn drop(&mut self) {
+        if self.0 { rusting_strata::nemochonk::forward::reset(); }
         // `dev_free` clears the margin too.
         rusting_strata::deepseek::mat::dev_free();
-        for (k, v) in &self.0 {
+        for (k, v) in &self.1 {
             unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
         }
     }
@@ -7532,6 +7618,11 @@ fn format_done_line(key_name: &str, last: &serve::Last, experts: &str, drafts: &
         decode {decode_tps:.1} tok/s, prefill {prefill_tps:.1} tok/s{experts}{drafts}, finish={}",
         last.model, last.prompt_tokens, last.cached_tokens, last.completion_tokens, last.finish
     )
+}
+
+/// The done line's expert suffix from two `expert_hits` snapshots: empty when nothing was routed in between.
+fn hit_rate_suffix(before: (u64, u64), after: (u64, u64)) -> String {
+    if after.1 > before.1 { format!(", expert hit rate {:.1}%", 100.0 * after.0.saturating_sub(before.0) as f64 / (after.1 - before.1) as f64) } else { String::new() }
 }
 
 fn llama_timings(l: &serve::Last, drafts: Option<(usize, usize)>) -> serde_json::Value {
@@ -7998,6 +8089,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
                 let t = Instant::now();
+                let hits0 = rusting_strata::nemochonk::forward::expert_hits();
                 let res = chat(&mut w, &req);
                 let total_ms = t.elapsed().as_secs_f64() * 1e3;
                 let mut st = s.stats.lock().unwrap();
@@ -8010,9 +8102,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                             st.add_drafts(kind, proposed as u64, accepted as u64);
                         }
                         let drafts = serve::format_drafts_suffix(d.drafts);
+                        let experts = hit_rate_suffix(hits0, rusting_strata::nemochonk::forward::expert_hits());
                         let last = serve::Last { at: created, model: name.into(), system_tokens: 0, cached_tokens: d.cached, prompt_tokens: d.prompt,
                             completion_tokens: d.completion, prefill_ms: d.prefill_s * 1e3, decode_ms: (total_ms - d.prefill_s * 1e3).max(0.0), finish: d.finish.into() };
-                        log(&last, "", &drafts);
+                        log(&last, &experts, &drafts);
                         st.record(last);
                         Ok(())
                     }
@@ -9570,7 +9663,7 @@ mod bench_tests {
     fn own_state_restores_the_environment() {
         // Safety: no other test reads this variable.
         unsafe { std::env::remove_var("STRATA_GLM_PREFETCH") };
-        let st = super::OwnState::new();
+        let st = super::OwnState::new("glm5-next");
         unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
         drop(st);
         assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
@@ -10275,6 +10368,14 @@ mod calibrate_cli_tests {
         let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
         assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
         assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
+    }
+
+    #[test]
+    fn hit_rate_suffix_reports_the_delta_and_stays_empty_without_routing() {
+        assert_eq!(hit_rate_suffix((0, 0), (25, 100)), ", expert hit rate 25.0%");
+        assert_eq!(hit_rate_suffix((10, 40), (30, 80)), ", expert hit rate 50.0%");
+        assert_eq!(hit_rate_suffix((7, 9), (7, 9)), "");
+        assert_eq!(hit_rate_suffix((9, 9), (0, 0)), "");
     }
 }
 

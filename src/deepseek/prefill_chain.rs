@@ -44,6 +44,11 @@ impl Plan {
     }
 }
 
+/// Bytes of a chunk's two activations (`Plan`): wq_b, wo_a and wo_b; the heads, the words of a key row, the value width.
+pub(super) fn activations([q, _, out]: [&Mat; 3], [nh, w, vd]: [usize; 3]) -> usize {
+    4 * NT * (q.cols.max(nh * w).max(out.cols).max(out.rows) + (nh * vd).max(out.cols))
+}
+
 fn supported(parts: usize, all_capable: bool) -> bool {
     parts != 0 && all_capable
 }
@@ -51,7 +56,7 @@ fn supported(parts: usize, all_capable: bool) -> bool {
 // All sections contain a multiple of NT words. Keep the original contiguous
 // layout if it fits. Otherwise borrow the idle input buffer for the three
 // read-only tables, under the same Dev lock through the final readback.
-fn layout(bytes: [usize; 5], capacity: usize, input: usize) -> (usize, bool, [usize; 3]) {
+pub(super) fn layout(bytes: [usize; 5], capacity: usize, input: usize) -> (usize, bool, [usize; 3]) {
     let [a, b, idx, cnt, cs] = bytes;
     let tables = idx + cnt + cs;
     let separate = a + b + tables > capacity && tables <= input;
@@ -69,32 +74,40 @@ fn reserve(scr: &mut Buf, need: usize, alloc: impl FnOnce(usize) -> Option<Buf>)
     Some(())
 }
 
+/// Grow a part's scratch to `need` bytes, giving the old one back first (`reserve`).
+pub(super) fn grow(p: &Part, scr: &mut Buf, need: usize) -> Option<()> {
+    let replacing = scr.len() != 0;
+    reserve(scr, need, |n| {
+        // A stream-ordered free must reach the allocator before the VRAM margin check.
+        if replacing { p.be.sync_freed().ok()?; }
+        p.be.alloc(n).ok()
+    })
+}
+
 impl Dev {
     pub(in crate::deepseek) fn chain_enabled(&self) -> bool {
         supported(self.parts.len(), self.parts.iter().all(|p| p.be.ds_prefill_chain()))
     }
 
+    /// With `dest` the output stays there, for a kernel queued after it, and the result is empty.
     pub(in crate::deepseek) fn prefill_chain(&mut self, d: usize, key: usize, sent: usize,
         kv: &[u16], idx: &[u32], ns: usize, cnt: &[i32], qr: &[f32], q: Mat,
         groups: &[Mat], out: Mat, cs: &[f32], nr: usize, nh: usize, hd: usize,
-        w: usize, vd: usize) -> Option<Vec<f32>> {
+        w: usize, vd: usize, dest: Option<&Buf>) -> Option<Vec<f32>> {
         if !self.chain_enabled() || d >= self.parts.len() ||
             std::iter::once(&q).chain(groups).chain([&out]).any(|m| self.part_of(m) != Some(d)) { return None; }
         let dims = |m: &Mat| (m.rows, m.cols);
         let plan = Plan::new(nh, hd, w, vd, nr, cs.len(), qr.len(), dims(&q),
             &groups.iter().map(dims).collect::<Vec<_>>(), dims(&out), kv.len(), idx, ns, cnt)?;
+        // Checked before any upload or launch: a refusal here leaves nothing queued.
+        if dest.is_some_and(|dest| dest.len() < 4 * plan.output) { return None; }
         let k = self.rows_on(d, key, sent, bytes_of(kv), 2 * w)?;
         let p = &self.parts[d];
         let (owned, ts) = self.tensors(p, &[&[q], groups, &[out]])?;
         let be = &p.be;
         let mut scr = p.scr.lock().unwrap();
         let (need, separate, offsets) = layout(plan.bytes, scr.len(), p.x.len());
-        let replacing = scr.len() != 0;
-        reserve(&mut scr, need, |n| {
-            // A stream-ordered free must reach the allocator before the VRAM margin check.
-            if replacing { be.sync_freed().ok()?; }
-            be.alloc(n).ok()
-        })?;
+        grow(p, &mut scr, need)?;
         let buf = scr.clone();
         drop(scr);
         let (a, b) = (buf.addr(), buf.addr() + plan.bytes[0] as u64);
@@ -116,6 +129,10 @@ impl Dev {
             be.gemm_dense(&ts[g + 1], NT, b + x, plan.width, a + y, plan.r, 0).ok()?;
         }
         be.ds_transpose(a, b, og, NT, plan.r).ok()?;
+        if let Some(dest) = dest {
+            be.gemm_dense(&ts[og + 1], NT, b, out.cols, dest.addr(), out.rows, 0).ok()?;
+            return Some(vec![]);
+        }
         be.gemm_dense(&ts[og + 1], NT, b, out.cols, a, out.rows, 0).ok()?;
         trip();
         let result = be.get(&buf, 0, plan.output).ok();

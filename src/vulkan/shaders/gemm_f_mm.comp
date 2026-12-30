@@ -3,6 +3,7 @@
 // gemm_f_dp with a small per-invocation tile, after llama.cpp's mul_mm (see gemmi_mm.comp): a 128 position x 64 row workgroup
 // tile of 512 invocations, each computing 4 positions x 4 rows. Same push constants, grid, tile lists and activations, and per
 // output the same f16 products summed with fma in k order as gemm_f_dp: the same bits. No subgroup operation.
+// Built with -DF16_ACC (gemm_f_mm_f16.spv) it keeps per-kb-step partial sums in f16vec2 (opt-in STRATA_VK_F16_ACC=1).
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
 #include "common.glsl"
@@ -13,7 +14,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v
 layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
 const uint XM = 128, BK = 64, PW = T == 22 ? 32u : 33u;  // smem pitch (32 for IQ2_S to fit 32 KB LDS)
 shared uint xh[XM * PW], wh[32 * 64];
+#ifdef NO_FP16
+uint h2(float a, float b) { return packHalf2x16(vec2(a, b)); }
+#else
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+#endif
 // W step kb as halves: invocation decodes values 8 j .. 8 j + 7 of row tid / 8 (512 invocations: 64 rows x 8 parts).
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
     uint sb = kb / 4, part = kb % 4, r = tid / 8, j = tid % 8;
@@ -58,6 +63,20 @@ void main() {
         barrier();
         if (kb + 1 < p.nk) ldw(wt, n0, kb + 1, tid, wv);
         if (ty * 4 < cnt) {
+#ifdef F16_ACC
+            f16vec2 pacc[4][4];
+            [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) pacc[i][j] = f16vec2(0.0hf);
+            [[dont_unroll]] for (uint k = 0; k < BK / 2; k++) {
+                f16vec2 xv[4], wf[4];
+                [[unroll]] for (uint i = 0; i < 4; i++) xv[i] = unpackFloat2x16(xh[(ty * 4 + i) * PW + k]);
+                uint wbase = (k << 6) + (tx ^ (k >> 2));
+                [[unroll]] for (uint j = 0; j < 4; j++) wf[j] = unpackFloat2x16(wh[wbase + j * 16]);
+                [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++)
+                    pacc[i][j] = fma(xv[i], wf[j], pacc[i][j]);
+            }
+            [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++)
+                acc[i][j] += float(pacc[i][j].x) + float(pacc[i][j].y);
+#else
             [[dont_unroll]] for (uint k = 0; k < BK / 2; k++) {
                 vec2 xv[4], wf[4];
                 [[unroll]] for (uint i = 0; i < 4; i++) xv[i] = unpackHalf2x16(xh[(ty * 4 + i) * PW + k]);
@@ -66,6 +85,7 @@ void main() {
                 [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++)
                     acc[i][j] = fma(xv[i].y, wf[j].y, fma(xv[i].x, wf[j].x, acc[i][j]));
             }
+#endif
         }
         barrier();
         if (kb + 1 < p.nk) stw(tid, wv);

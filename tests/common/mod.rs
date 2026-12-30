@@ -103,12 +103,51 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     } else {
         eprintln!("SKIP: hip (filtered)");
     }
+    #[cfg(target_os = "macos")]
+    if wanted("metal") {
+        match rusting_strata::metal::Metal::new(0) {
+            Ok(g) => v.push(("metal", Box::new(g))),
+            Err(e) if is_metal_init_skip(&e) => eprintln!("SKIP: metal: {e:#}"),
+            Err(e) => panic!("{e:#}"),
+        }
+    } else {
+        eprintln!("SKIP: metal (filtered)");
+    }
     if let Some(sel) = sel {
-        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip")) {
+        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip" | "metal")) {
             eprintln!("SKIP: {name} (filtered)");
         }
     }
     v
+}
+
+#[cfg(target_os = "macos")]
+fn is_metal_init_skip(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        let s = c.to_string().to_ascii_lowercase();
+        s.contains("no metal device")
+            || s.contains("mtlcreatesystemdefaultdevice")
+            || s.contains("does not report unified memory")
+    })
+}
+
+/// Open Metal with an explicit `force_xq` override (no process-wide env mutation), honoring `STRATA_TEST_BACKENDS`
+/// and skipping genuine missing/non-unified Metal device errors while panicking on real init/compile errors.
+#[cfg(target_os = "macos")]
+pub fn metal_with_xq(force_xq: bool) -> Option<rusting_strata::metal::Metal> {
+    let sel = selected_backends();
+    if !sel.as_ref().is_none_or(|s| s.iter().any(|n| n == "metal")) {
+        eprintln!("SKIP: metal (filtered)");
+        return None;
+    }
+    match rusting_strata::metal::Metal::new_with_xq(0, force_xq) {
+        Ok(g) => Some(g),
+        Err(e) if is_metal_init_skip(&e) => {
+            eprintln!("SKIP: metal: {e:#}");
+            None
+        }
+        Err(e) => panic!("{e:#}"),
+    }
 }
 
 /// `Vk::new(0)`, one at a time: with every test thread creating a Vulkan device at once, the NVIDIA driver failed some
@@ -117,6 +156,20 @@ pub fn vk_new() -> anyhow::Result<rusting_strata::vulkan::Vk> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     rusting_strata::vulkan::Vk::new(0)
+}
+
+/// The backend the paged KV tests run on: `STRATA_TEST_BACKEND=hip` selects HIP when it opens, else Vulkan. The
+/// paged suites verify the page-table addressing + streaming coordination, which both backends implement.
+pub fn paged_backend_new() -> anyhow::Result<Box<dyn Backend>> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    match std::env::var("STRATA_TEST_BACKEND").as_deref() {
+        Ok("cuda") => return rusting_strata::cuda::Gpu::new(0).map(|g| Box::new(g) as Box<dyn Backend>),
+        Ok("hip") => return rusting_strata::hip::Gpu::new(0).map(|g| Box::new(g) as Box<dyn Backend>),
+        Ok("vulkan") | Err(_) => {}
+        Ok(other) => anyhow::bail!("unknown STRATA_TEST_BACKEND={other}"),
+    }
+    vk_new().map(|v| Box::new(v) as Box<dyn Backend>)
 }
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.

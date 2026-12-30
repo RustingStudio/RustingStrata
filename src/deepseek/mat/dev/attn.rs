@@ -135,9 +135,10 @@ impl Dev {
         trip();
         be.get(&b, o[5] / 4, nt * nh * vd).ok()
     }
-    /// The scratch `idx_attn` takes for a decode step of `nt` tokens over at most `keys` keys, its queries and output in it.
+    /// The scratch `idx_attn` takes for a decode step of `nt` tokens over at most `keys` keys: its queries and output, which
+    /// are in it when they come from the host, and the partial sums of the split attention.
     pub fn attn_scratch(nt: usize, keys: usize, nh: usize, hd: usize, ih: usize, top: usize) -> usize {
-        idx_room(nt, keys, ih, top) + 2 * (4 * nt * nh * hd).next_multiple_of(16) + (4 * nt * ih * 128).next_multiple_of(16)
+        idx_room(nt, keys, ih, top) + 2 * (4 * nt * nh * hd).next_multiple_of(16) + (4 * nt * ih * 128).next_multiple_of(16) + split_bytes(nt, nh, hd, top)
     }
     /// Lightning-indexer scores (`Backend::idx_score`) of `nt` queries over the keys `ik` (f32 rows of `hd`, kept
     /// on the card under `key` as in `rows_on_card`): [t][key].
@@ -180,11 +181,24 @@ impl Dev {
         if ih == 0 || out == 0 { return None; }
         self.idx_attn(ikey, kvkey, p0, Keys::Card(src), Rows::Dev { addr: q, nt }, out, nh, hd, ih, id, top).map(|_| ())
     }
+    /// Only the K, V and indexer-key rows of `idx_attn_card`: rows no query of which is ever read. None where the card lacks
+    /// rows before `p0` that `src` has not either.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_rows_card(&mut self, ikey: usize, kvkey: usize, p0: usize, nt: usize, src: &KvSrc, hd: usize, id: usize) -> Option<()> {
+        if self.rows_held(ikey).min(self.rows_held(kvkey)) < p0 && (src.ik.len() < p0 * id || src.k.len() < p0 * hd || src.v.len() < p0 * hd) { return None; }
+        let nk = p0 + nt;
+        let ic = self.rows_up(ikey, p0, p0, nk, src.ik, id, false)? + (4 * p0 * id) as u64;
+        let kc = self.rows_up(kvkey, p0, p0, nk, src.k, hd, true)? + (2 * p0 * hd) as u64;
+        let vc = self.rows_up(v_key(kvkey), p0, p0, nk, src.v, hd, true)? + (2 * p0 * hd) as u64;
+        self.parts[0].be.nemo_kv_rows(src.k_at, src.v_at, src.ik_at, src.nw, src.nb, kc, vc, ic, 0, 0, src.host.unwrap_or([0; 3]), nt, hd, id, 0, src.eps, 1.0).ok()?;
+        for key in [ikey, kvkey, v_key(kvkey)] { if let Some(x) = self.kv.get_mut(&key) { x.1 = nk; } }
+        Some(())
+    }
     #[allow(clippy::too_many_arguments)]
     fn idx_attn(&mut self, ikey: usize, kvkey: usize, p0: usize, keys: Keys, q: Rows, out_at: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
         let be = &self.parts.first()?.be;
         // HIP has no `nemo_kv_rows` yet, so its keys come from the host (`Keys::Host`).
-        let ok_be = be.name() == "vulkan" || (be.name() == "hip" && matches!(keys, Keys::Host { .. }));
+        let ok_be = matches!(be.name(), "vulkan" | "cuda") || (be.name() == "hip" && matches!(keys, Keys::Host { .. }));
         if !ok_be || (ih, id, top) != (4, 128, 2048) { return None; }
         let nt = match (&keys, &q) { (Keys::Host { w, .. }, _) => w.len() / ih, (Keys::Card(_), Rows::Dev { nt, .. }) => *nt, _ => return None };
         let nk = p0 + nt;
@@ -217,7 +231,10 @@ impl Dev {
         // queries only when they come from there.
         let qo = if matches!(q, Rows::Host(_)) { 4 * piece * row } else { 0 };
         let iqb = if let Keys::Host { iq, .. } = &keys { 4 * iq.len() } else { 0 };
-        let (b, o) = sections(p, &[iqb, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo])?;
+        // A decode token's attention goes in chunks of keys side by side (`Backend::attn_sel_split`, Basalt's
+        // decode split): one query as one workgroup leaves most of the card idle.
+        let split = if nt <= SPLIT_ROWS { SPLIT_CHUNK } else { 0 };
+        let (b, o) = sections(p, &[iqb, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo, split_bytes(nt, nh, hd, top)])?;
         let a = |i: usize| b.addr() + o[i] as u64;
         let iqa = match &keys {
             Keys::Host { iq, w, .. } => {
@@ -251,7 +268,9 @@ impl Dev {
                 Rows::Dev { addr, .. } => (addr + (4 * t0 * row) as u64, out_at + (4 * t0 * row) as u64),
             };
             let (ia, ca, scale) = (a(2) + (4 * t0 * top) as u64, a(3) + (4 * t0) as u64, 1.0 / (hd as f32).sqrt());
-            p.be.attn_sel(qa, ka, va, ia, ca, oa, m, nh, 1, hd, top, scale).ok()?;
+            if split == 0 || p.be.attn_sel_split(qa, ka, va, ia, ca, oa, a(7), m, nh, 1, hd, top, scale, split).is_err() {
+                p.be.attn_sel(qa, ka, va, ia, ca, oa, m, nh, 1, hd, top, scale).ok()?;
+            }
             if let Rows::Host(_) = q {
                 trip();
                 out.extend(p.be.get::<f32>(&b, o[6] / 4, m * row).ok()?);

@@ -35,7 +35,11 @@ int iq4_lut(uint nib) {
 }
 uint ld16(U8 w, uint o) { return uint(U16(uint64_t(w)).v[o >> 1]); }
 uint ld32(U8 w, uint o) { return ld16(w, o) | (ld16(w, o + 2u) << 16u); }
+#ifdef NO_FP16
+float ldh(U8 w, uint o) { return unpackHalf2x16(ld16(w, o)).x; }
+#else
 float ldh(U8 w, uint o) { return float(uint16BitsToFloat16(uint16_t(ld16(w, o)))); }
+#endif
 uvec2 ld8(U8 w, uint o) {
     uint64_t a = uint64_t(w) + uint64_t(o);
     uint64_t b4 = a & ~3ul;

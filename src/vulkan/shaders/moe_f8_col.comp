@@ -1,0 +1,4 @@
+#version 460
+// moe_f8 with the weights by column.
+#define WCOL
+#include "moe_f8.glsl"

@@ -70,7 +70,16 @@ pub struct Gemma4Model<'a> {
     cvec_kv_on: bool,
     /// `STRATA_G4_RESIDENT`: the layers run on the card (see `gpu`).
     gpu: Option<gpu::GpuG4>,
+    /// Drafts a step takes from the MTP drafter at most; 0 without one.
+    mtp: usize,
+    /// Drafts checked and accepted.
+    drafts: (usize, usize),
 }
+
+/// The least probability, the product of the drafter's, of a run of drafts worth checking. Checking one more row costs about
+/// a third of a one-row step. Over 1730 rounds on nine prompts, first drafts given 0.3 to 0.5 were right 25% of the
+/// time, 0.5 to 0.8 43%, and 0.9 and up 93%; by those counts the speed is flat between 0.5 and 0.8.
+const MTP_MIN_P: f32 = 0.7;
 
 fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (0.797_884_6 * x * (1.0 + 0.044715 * x * x)).tanh())
@@ -107,7 +116,10 @@ pub static PROF: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic
 fn lap(i: usize, t: &mut std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); *t = std::time::Instant::now(); }
 
 impl<'a> Gemma4Model<'a> {
-    pub fn new(g: &'a Gguf) -> Result<Self> {
+    pub fn new(g: &'a Gguf) -> Result<Self> { Self::with_mtp(g, None) }
+
+    /// `new` with an MTP drafter file and the drafts to take from it a step, which the resident decode uses.
+    pub fn with_mtp(g: &'a Gguf, mtp: Option<(&Gguf, usize)>) -> Result<Self> {
         let cfg = Gemma4Config::from_gguf(g)?;
         let mut layers = vec![];
         for il in 0..cfg.n_layer {
@@ -145,6 +157,8 @@ impl<'a> Gemma4Model<'a> {
         let n = cfg.n_layer;
         let mut model = Gemma4Model {
             gpu: None,
+            mtp: 0,
+            drafts: (0, 0),
             tok_embd: Mat::load(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             rope_freqs: vec_f32(g, "rope_freqs.weight")?,
@@ -167,7 +181,12 @@ impl<'a> Gemma4Model<'a> {
             cfg,
         };
         let ctx = crate::ctx_limit(model.cfg.n_ctx_train);
-        model.gpu = gpu::GpuG4::open(&model, ctx)?;
+        let mtp = mtp.filter(|m| m.1 > 0);
+        model.gpu = gpu::GpuG4::open(&model, ctx, mtp.map(|m| m.0))?;
+        if let Some((_, k)) = mtp {
+            if model.gpu.is_some() { model.mtp = k.min(gpu::STEP_ROWS - 1); }
+            else { crate::say!("warning: Gemma 4 drafts only in the resident decode (STRATA_G4_RESIDENT=1): --mtp is ignored"); }
+        }
         Ok(model)
     }
 
@@ -397,7 +416,7 @@ impl<'a> Gemma4Model<'a> {
         let on_cpu = || {
             let mut tp = std::time::Instant::now();
             if cpu_sel.is_empty() { return vec![]; }
-            let dv = cpu_experts(&cpu_sel.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), &moe_in, nf, n);
+            let dv = cpu_experts(&cpu_sel.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), &[&moe_in], &vec![0; cpu_sel.len()], nf, n);
             lap(5, &mut tp);
             dv
         };
@@ -555,6 +574,88 @@ impl<'a> Gemma4Model<'a> {
         self.step_opt(tok, true)
     }
 
+    /// Feed the tokens `toks` (the current one and its drafts, at most 4) in one step and return the logits after each.
+    /// `rewind` drops the ones a caller rejects. Resident: one forward of all rows; else a token at a time.
+    pub fn step_rows(&mut self, toks: &[u32]) -> Vec<Vec<f32>> {
+        let Some(mut g) = self.gpu.take() else { return toks.iter().map(|&t| self.step(t)).collect() };
+        let x: Vec<f32> = toks.iter().flat_map(|&t| self.embed(t)).collect();
+        let r = g.step(self, &x, self.toks.len(), gpu::Want::Logits);
+        self.gpu = Some(g);
+        self.toks.extend_from_slice(toks);
+        r.unwrap_or_else(|e| panic!("resident decode: {e:#}")).0.chunks_exact(self.cfg.n_vocab).map(<[f32]>::to_vec).collect()
+    }
+
+    /// Drop the last `n` tokens: the next one takes the first dropped position, over the cache rows of the old.
+    pub fn rewind(&mut self, n: usize) {
+        let keep = self.toks.len().checked_sub(n).expect("rewind past the first token");
+        self.toks.truncate(keep);
+        for (il, c) in self.cache.iter_mut().enumerate() {
+            let w = self.cfg.n_kv[il] * self.cfg.hd(il);
+            c.k.truncate(keep * w);
+            c.v.truncate(keep * w);
+        }
+    }
+
+    /// Feed `next` and return the greedy tokens after it, at least one and at most `room`. With an MTP drafter the step
+    /// also checks its drafts, and the accepted ones come before the token the target adds. The model has then been fed
+    /// all but the last of them.
+    pub fn greedy_step(&mut self, next: u32, room: usize) -> Vec<u32> {
+        if self.gpu.is_none() || std::env::var_os("STRATA_G4_LOGITS_DUMP").is_some() { return vec![crate::ops::argmax(&self.step(next)) as u32]; }
+        let mut row = vec![next];
+        let mut run = 1f32;
+        row.extend(self.draft(next, self.mtp.min(room.max(1) - 1), &mut |_, p| { run *= p; run >= MTP_MIN_P }).iter().map(|t| t[0].0));
+        if run < MTP_MIN_P { row.pop(); }
+        let mut g = self.gpu.take().unwrap();
+        let x: Vec<f32> = row.iter().flat_map(|&t| self.embed(t)).collect();
+        let r = g.step(self, &x, self.toks.len(), gpu::Want::Argmax);
+        self.gpu = Some(g);
+        let mut ids = r.unwrap_or_else(|e| panic!("resident decode: {e:#}")).1;
+        let ok = row[1..].iter().zip(&ids).take_while(|(d, t)| d == t).count();
+        self.drafts.0 += row.len() - 1;
+        self.drafts.1 += ok;
+        self.toks.extend_from_slice(&row[..=ok]);
+        ids.truncate(ok + 1);
+        ids
+    }
+
+    /// Up to `k` drafts after `next`, which the model has not been fed: the drafter's top 10 (id, logit) for each.
+    /// `go(i, p)` is asked after draft i, whose probability is p. Empty without a drafter, before the first step, and
+    /// when the context has no room.
+    pub fn draft(&self, next: u32, k: usize, go: &mut dyn FnMut(usize, f32) -> bool) -> Vec<Vec<(u32, f32)>> {
+        let Some(g) = &self.gpu else { return vec![] };
+        let k = k.min(g.ctx().saturating_sub(self.toks.len() + 1));
+        g.draft(self, next, self.toks.len(), k, go).unwrap_or_else(|e| panic!("MTP drafter: {e:#}"))
+    }
+
+    /// One draft of the token after `next`, which the model has not been fed: the drafter's best when it gives it at
+    /// least `MTP_MIN_P`, as a `greedy_step` run weighs one, else none.
+    pub fn draft_one(&self, next: u32) -> Option<u32> {
+        if self.mtp == 0 { return None; }
+        let top = self.draft(next, 1, &mut |_, _| true).into_iter().next()?;
+        (gpu::draft_prob(&top) >= MTP_MIN_P).then_some(top[0].0)
+    }
+
+    /// The probability the drafter gives the first of a draft's candidates.
+    pub fn draft_prob(top: &[(u32, f32)]) -> f32 { gpu::draft_prob(top) }
+
+    /// Drafts a step at most.
+    pub fn mtp(&self) -> usize { self.mtp }
+
+    /// Take at most `k` drafts a step from the drafter the model was loaded with.
+    pub fn set_mtp(&mut self, k: usize) {
+        if self.gpu.as_ref().is_some_and(|g| g.has_mtp()) { self.mtp = k.min(gpu::STEP_ROWS - 1); }
+    }
+
+    /// Drafts checked and accepted so far.
+    pub fn drafts(&self) -> (usize, usize) { self.drafts }
+
+    /// Count a draft as checked, and accepted when the token taken was it (a sampled run checks its drafts itself).
+    pub fn note_draft(&mut self, accepted: bool) { self.drafts.0 += 1; self.drafts.1 += usize::from(accepted); }
+
+    /// Resident decode: routed picks found in a VRAM slot, picks computed on the CPU, and steps that ran again after
+    /// a combine gave up waiting for the CPU. None on the host forward.
+    pub fn resident_stats(&self) -> Option<[usize; 3]> { self.gpu.as_ref().map(gpu::GpuG4::stats) }
+
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         self.prefill_seq(&toks.iter().map(|&t| (t, None)).collect::<Vec<_>>())
     }
@@ -605,9 +706,9 @@ impl<'a> Gemma4Model<'a> {
         let pos = self.toks.len();
         self.toks.push(tok);
         if let Some(mut g) = self.gpu.take() {
-            let r = g.step(self, &x, pos, want);
+            let r = g.step(self, &x, pos, if want { gpu::Want::Logits } else { gpu::Want::Nothing });
             self.gpu = Some(g);
-            return r.unwrap_or_else(|e| panic!("resident decode: {e:#}"));
+            return r.unwrap_or_else(|e| panic!("resident decode: {e:#}")).0;
         }
         self.tr("inp_scaled", -1, &x);
         let pl = self.ple_inputs(&[ple_id], &x);
@@ -647,9 +748,9 @@ impl<'a> Gemma4Model<'a> {
     }
 }
 
-/// The outputs (`n` floats each, back to back) of the experts `sel` (gate_up, down) on `x`, on the CPU: integer dots
-/// on Q8_K activations where the types have them, as llama.cpp's CPU path.
-fn cpu_experts(sel: &[(Mat, Mat)], x: &[f32], nf: usize, n: usize) -> Vec<f32> {
+/// The outputs (`n` floats each, back to back) of the experts `sel` (gate_up, down), expert i on `xs[row[i]]`, on the
+/// CPU: integer dots on Q8_K activations where the types have them, as llama.cpp's CPU path.
+fn cpu_experts(sel: &[(Mat, Mat)], xs: &[&[f32]], row: &[usize], nf: usize, n: usize) -> Vec<f32> {
     let act = |g: &[f32], w: usize, o: &mut [f32]| for j in 0..w { o[j] = gelu(g[j]) * g[w + j]; };
     let k = sel.len();
     for (g, d) in sel { g.prefetch_expert(0, 1); d.prefetch_expert(0, 1); }
@@ -657,9 +758,9 @@ fn cpu_experts(sel: &[(Mat, Mat)], x: &[f32], nf: usize, n: usize) -> Vec<f32> {
     let (Some(dgu), Some(ddn)) = (int_dot(sel[0].0.ty), int_dot(sel[0].1.ty)) else {
         // An expert type with no integer kernel (BF16 experts of a UD-Q8_K_XL file): each expert through
         // Mat::matvec, which takes every type.
-        return sel.iter().flat_map(|(g, d)| {
+        return sel.iter().zip(row).flat_map(|((g, d), &t)| {
             let mut gu = vec![0f32; 2 * nf];
-            g.matvec(x, &mut gu);
+            g.matvec(xs[t], &mut gu);
             let mut a = vec![0f32; nf];
             act(&gu, nf, &mut a);
             let mut o = vec![0f32; n];
@@ -667,13 +768,13 @@ fn cpu_experts(sel: &[(Mat, Mat)], x: &[f32], nf: usize, n: usize) -> Vec<f32> {
             o
         }).collect();
     };
-    let xq = quantize_q8k(x);
+    let xq: Vec<_> = xs.iter().map(|x| quantize_q8k(x)).collect();
     let mut gu = vec![0f32; k * 2 * nf];
     gu.par_chunks_mut(16).enumerate().for_each(|(c, ys)| for (j, v) in ys.iter_mut().enumerate() {
         let i = c * 16 + j;
         let (m, r) = (&sel[i / (2 * nf)].0, i % (2 * nf));
         let rb = m.data.len() / m.rows;
-        *v = dgu(&m.data[r * rb..(r + 1) * rb], &xq);
+        *v = dgu(&m.data[r * rb..(r + 1) * rb], &xq[row[i / (2 * nf)]]);
     });
     let aq: Vec<_> = gu.chunks_exact(2 * nf).map(|g| {
         let mut a = vec![0f32; nf];

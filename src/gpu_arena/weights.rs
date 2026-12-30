@@ -164,11 +164,11 @@ impl WeightArena {
         Some((chunks.len(), chunks.iter().map(|(_, used)| used).sum()))
     }
 
-    /// `Backend::upload`, except that a tensor that fits goes in a slice of the current chunk on HIP. A type the
-    /// backend converts (F16 to F32) and a tensor of at least half a chunk fall back to `Backend::upload`.
-    pub(crate) fn upload(&self, gpu: &dyn Backend, t: &Tensor) -> anyhow::Result<GpuTensor> {
-        if !self.on || !Self::can_pack(t.ty, t.data.len()) {
-            let gt = gpu.upload(t)?;
+    /// `Backend::upload_with_use`, except that a tensor that fits goes in a slice of the current chunk on HIP. A type
+    /// the backend converts (F16 to F32) and a tensor of at least half a chunk fall back to `Backend::upload_with_use`.
+    pub(crate) fn upload_with_use(&self, gpu: &dyn Backend, t: &Tensor, usage: crate::backend::WeightUse) -> anyhow::Result<GpuTensor> {
+        if !self.on || gpu.weight_storage_type(t.ty, usage) != t.ty || t.data.len() >= CHUNK / 2 {
+            let gt = gpu.upload_with_use(t, usage)?;
             self.record_owned(gt.buf(), gpu.name());
             return Ok(gt);
         }

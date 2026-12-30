@@ -11,6 +11,7 @@ use std::sync::{LazyLock, Mutex};
 pub(crate) mod dev {
     mod prefill_chain { include!("prefill_chain.rs"); }
     mod moves { include!("moves.rs"); }
+    pub(in crate::deepseek) mod resident { include!("resident.rs"); }
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
@@ -31,6 +32,11 @@ pub(crate) mod dev {
     pub const STAGED: u32 = u32::MAX;
     /// Queries a piece of `Dev::idx_attn` that come from the host: its scratch grows with them.
     pub const PIECE: usize = 2048;
+    /// `Dev::idx_attn` splits the keys of at most this many queries (`Backend::attn_sel_split`).
+    const SPLIT_ROWS: usize = 4;
+    /// Keys a workgroup of the split attention. RX 9070 XT, one query over 2048 keys: 107 us unsplit, 41 in chunks of 32,
+    /// 30 of 64 (Basalt's), 13 of 128, 14 of 256.
+    const SPLIT_CHUNK: usize = 128;
     /// A slot of `swiglu_chunk`'s streamed experts: three of them, so one uploads while one computes.
     pub(crate) const SLOT: usize = 64 << 20;
     /// Floats in each of the two activation scratch buffers of a GPU.
@@ -57,6 +63,21 @@ pub(crate) mod dev {
     /// The key of the V rows whose K rows are under `key`.
     pub fn v_key(key: usize) -> usize { key | 1 << (usize::BITS - 1) }
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
+    /// Join adjacent source and destination ranges within the same pinned layer.
+    /// A skipped or promoted expert leaves a hole, so start a fresh copy there.
+    fn stage_range<'a>(copies: &mut Vec<(&'a [u8], usize)>, src: &'a [u8], dst: usize, packed: Option<&'a [u8]>) {
+        if let Some(block) = packed
+            && let Some((prev, off)) = copies.last_mut()
+            && *off + prev.len() == dst
+            && prev.as_ptr_range().end == src.as_ptr()
+            && let Some(start) = (prev.as_ptr() as usize).checked_sub(block.as_ptr() as usize)
+            && let Some(span) = block.get(start..).and_then(|b| b.get(..prev.len() + src.len())) {
+            *prev = span;
+            return;
+        }
+        copies.push((src, dst));
+    }
+
     /// The most pairs a unit of `relu2_core` runs at once.
     const MAX_PAIRS: usize = 8192;
     /// `relu2_core`'s sections of the part's scratch: the tables of `ints` tile words, `np` pairs and `nt` tokens of `k`
@@ -81,6 +102,10 @@ pub(crate) mod dev {
         let nk = keys.max(1);
         let block = ((32usize << 20) / nk).max(1).min(nt);
         [4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk].iter().map(|s| s.next_multiple_of(16)).sum()
+    }
+    /// The partial sums `idx_attn` keeps of an attention split in chunks of keys (`Backend::attn_sel_split`); 0 where it is not.
+    fn split_bytes(nt: usize, nh: usize, hd: usize, top: usize) -> usize {
+        if nt <= SPLIT_ROWS { (4 * nt * nh * top.div_ceil(SPLIT_CHUNK) * (hd + 2)).next_multiple_of(16) } else { 0 }
     }
     pub(crate) struct Part {
         // Logical slot in Dev::parts. May differ from the physical --device index.
@@ -193,6 +218,9 @@ pub(crate) mod dev {
         now: u64,
         cur: usize,
         lookups: u64,
+        /// Bumped whenever the resident expert set (or a view of it) changes: a device table keyed to it knows when
+        /// it has to be rebuilt (`Nemochonk`'s `DevRoute`).
+        pub res_gen: u64,
         /// Local patch (multi-GPU): the stacked expert tensor (base address, bytes) of the expert being looked up.
         group: Option<(usize, usize)>,
         /// Scratch of `nemo_gdp_chunk`, `nemo_moe_chunk_in` and `nemo_attn_chunk` (grows to the largest chunk).
@@ -211,10 +239,20 @@ pub(crate) mod dev {
         kv: std::collections::HashMap<usize, (Buf, usize)>,
         /// The address ranges of rows that grow in place (`rows_ensure`).
         ranges: std::collections::HashMap<usize, std::sync::Arc<dyn crate::backend::Portions>>,
+        /// Rows the backend had no address range for: they move as they grow, until they are forgotten.
+        moving: std::collections::HashSet<usize>,
         /// `gdn_prompt` states on the first GPU: caller key -> [s | conv] (f32).
         gdn: std::collections::HashMap<usize, Buf>,
         /// Use counts of expert matrices that missed, keyed like `ex` and halved with the slots' counts (see `admit`).
         seen: std::collections::HashMap<usize, f32>,
+        /// Device-route cache policy after Basalt's Mistral5 tier (`ExpertTier`): lookups per expert matrix (capped
+        /// at 15; every lookup counts, hits too) with the tick of the last lookup, miss counts that earn a slot at 2
+        /// (then start over), and the token count driving their halving (lookup counts 256, miss counts 128 tokens).
+        looks: KeyMap<(u16, u64)>,
+        miss_n: KeyMap<u16>,
+        dev_tick: u64,
+        dev_tok0: u64,
+        dev_tokens: u64,
         /// Entries that are views of slots someone else owns (`pin`): never evicted or released here.
         pinned: std::collections::HashSet<usize>,
         /// Expert slots lent to a prompt (`lend`): (tensor id, file address, the slot, last use, uses) each, put back
@@ -231,6 +269,17 @@ pub(crate) mod dev {
         #[cfg(test)]
         arena_override: Option<bool>,
     }
+    /// A planned copy of `Dev::admit_basalt_delayed`: from the expert's host memory at `src`, which the card copies
+    /// from in place (`Backend::copies_in_place`), into the slot at `dst` (`len` bytes), replacing the matrix whose key is `old` (its expert's layer is the one whose reads must finish first).
+    #[derive(Clone, Copy)]
+    pub struct DeferredCopy { pub src: usize, pub dst: u64, pub len: usize, pub old: usize }
+    impl DeferredCopy {
+        /// The expert's bytes and the slot's address, as `Backend::htod_side_many` takes them.
+        pub fn bytes(&self) -> (&[u8], u64) {
+            // SAFETY: a matrix of the model that planned the copy, in host memory it keeps while it lives (`expert_homes`).
+            (unsafe { std::slice::from_raw_parts(self.src as *const u8, self.len) }, self.dst)
+        }
+    }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
     /// when no caller gave one.
@@ -238,7 +287,7 @@ pub(crate) mod dev {
     /// VRAM each device keeps free beyond the weight budget and the margin for the buffers the budget does not cover
     /// (K/V, state, prompt scratch; in bytes). One value for every device; 0 until the architecture's entry sets one.
     static RESERVE: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
-    /// The part of the reserve that only a Vulkan or HIP device keeps (`set_reserve_vulkan`).
+    /// The on-card prompt reserve (`set_reserve_vulkan`).
     static RESERVE_VK: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
     /// Whether `DEV` is open: None before the first `get` and after `free`.
     static OPEN: Mutex<Option<bool>> = Mutex::new(None);
@@ -293,11 +342,19 @@ pub(crate) mod dev {
     /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
     /// default) leaves the budget as the fraction alone sizes it.
     pub fn set_reserve(bytes: usize) { *RESERVE.lock().unwrap() = bytes; }
-    /// `set_reserve` for the buffers of NemoChonk's on-card prompt path, which Vulkan and HIP allocate: a CUDA device
-    /// does not keep these bytes free.
+    /// Additional reserve for the on-card NemoChonk prompt buffers on Vulkan, HIP and CUDA.
     pub fn set_reserve_vulkan(bytes: usize) { *RESERVE_VK.lock().unwrap() = bytes; }
     /// The reserve of a device of backend `name`.
-    fn reserve_on(name: &str) -> usize { reserve() + if matches!(name, "vulkan" | "hip") { *RESERVE_VK.lock().unwrap() } else { 0 } }
+    fn reserve_on(name: &str) -> usize {
+        let prompt = *RESERVE_VK.lock().unwrap();
+        // CUDA reports free device memory directly. The Vulkan estimate
+        // includes an extra 650 MiB for non-resident heap space.
+        reserve() + match name {
+            "cuda" if prompt >= 1280 << 20 => prompt - (512 << 20),
+            "cuda" | "vulkan" | "hip" => prompt,
+            _ => 0,
+        }
+    }
     /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
     /// bytes stay free for everything allocated after the weights.
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
@@ -400,6 +457,28 @@ pub(crate) mod dev {
     struct Victims {
         heaps: std::collections::HashMap<(u32, usize, usize), std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>>>,
     }
+    /// Victim search of the tier admission (`Dev::admit_basalt_mode`): for each matrix shape the resident matrices
+    /// whose last lookup is not newer than the token's start, sorted by (lookups, lookup tick, position), with a
+    /// cursor over the ones already taken. Built once per lookup tick for the whole batch of one token, so the
+    /// search does not rescan the resident list for every candidate.
+    #[derive(Default)]
+    pub struct TierVictims { shapes: Vec<((u32, usize, usize), TierList)>, tick: u64, len: usize, built: bool }
+    /// Positions of one shape sorted by `(lookups << 96) | (tick << 32) | position`, taken from the front.
+    #[derive(Default)]
+    struct TierList { rows: Vec<u128>, at: usize }
+    /// Multiply-only hasher for the `usize` keys of the tier policy's lookup maps (the victim index looks up every
+    /// resident matrix once a token; SipHash made that scan the largest part of the admission).
+    #[derive(Default)]
+    struct KeyHasher(u64);
+    impl std::hash::Hasher for KeyHasher {
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes { self.0 = (self.0 ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
+        }
+        fn write_usize(&mut self, v: usize) { self.0 = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
+        fn write_u64(&mut self, v: u64) { self.write_usize(v as usize); }
+        fn finish(&self) -> u64 { self.0 ^ (self.0 >> 32) }
+    }
+    type KeyMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherDefault<KeyHasher>>;
     impl Victims {
         fn oldest(&mut self, shape: (u32, usize, usize), slots: &[(u32, usize, u64, f32)],
                   cutoff: u64, matches: impl Fn(u32, usize) -> bool) -> Option<usize> {
@@ -708,8 +787,10 @@ pub(crate) mod dev {
     /// The calls run one at a time under the `Dev` lock, and each reads its results back before returning.
     fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) } }
     /// Whether `relu2_core` runs experts of these matrices on 8-bit float cooperative matrices (`moe_f8`).
+    /// `down` may lie by column.
     fn moe_f8(be: &dyn Backend, up: &Mat, down: &Mat) -> bool {
-        up.ty == GgmlType::MXFP4 && down.ty == GgmlType::MXFP4 && up.cols % 64 == 0 && down.cols % 64 == 0 && up.rows % 8 == 0 && down.rows % 8 == 0
+        let dn = down.ty == GgmlType::MXFP4 || down.ty == GgmlType::MXFP4Cols && down.rows % 128 == 0 && be.moe_f8_cols_ok();
+        up.ty == GgmlType::MXFP4 && dn && up.cols % 64 == 0 && down.cols % 64 == 0 && up.rows % 8 == 0 && down.rows % 8 == 0
             && be.moe_f8_ok()
     }
     pub(crate) fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
@@ -943,7 +1024,7 @@ pub(crate) mod dev {
         fn upload_to(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
             self.reclaim();
             let p = &mut self.parts[d];
-            let t = p.be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?;
+            let t = p.be.upload_with_use(&Tensor { ty, cols, rows, data, scale }, crate::backend::WeightUse::Matrix).ok()?;
             p.bytes += data.len();
             p.ts.push(t);
             if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
@@ -973,21 +1054,32 @@ pub(crate) mod dev {
             }
             if d == 0 && crate::backend::upload_type(ty) == ty && let Some(t) = tier() {
                 self.reclaim();
-                let b = tier_slot(&t, data.len(), None)?;
+                let Some(b) = tier_slot(&t, data.len(), None) else { refuse(0); return None };
                 let p = &mut self.parts[0];
-                p.be.htod(data, &b, 0).ok()?;
+                if p.be.htod(data, &b, 0).is_err() { refuse(2); return None; }
                 p.bytes += data.len();
                 p.ts.push(GpuTensor::new(ty, rows, cols, b).with_scale(scale));
                 crate::weights::cold(data);
                 return Some(p.ts.len() as u32 - 1);
             }
-            if !self.arena_on_part(d) || crate::backend::upload_type(ty) != ty { return self.upload_on(d, data, ty, rows, cols, scale); }
+            if !self.arena_on_part(d) || crate::backend::upload_type(ty) != ty {
+                let id = self.upload_on(d, data, ty, rows, cols, scale);
+                if id.is_none() { refuse(1); }
+                return id;
+            }
             self.reclaim();
             let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
             if !p.arena.last().is_some_and(|(b, used)| used + len <= b.len()) {
-                let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
-                let b = p.be.alloc(n).ok()?;
+                let Some(n) = chunk_size(p.budget.saturating_sub(p.bytes), len) else { refuse(0); return None };
+                let b = match p.be.alloc(n) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        refuse(1);
+                        REFUSED_SAID.call_once(|| crate::say!("nemochonk: an expert fill was refused: {e:#}"));
+                        return None;
+                    }
+                };
                 p.bytes += n;
                 p.arena.push((b, 0));
             }
@@ -995,7 +1087,7 @@ pub(crate) mod dev {
             // The slice keeps the chunk alive: it is freed once `release` dropped the chunk and every slice of it.
             let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
             *used += len;
-            p.be.htod(data, &view, 0).ok()?;
+            if p.be.htod(data, &view, 0).is_err() { refuse(2); return None; }
             p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
             crate::weights::cold(data);
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
@@ -1048,6 +1140,12 @@ pub(crate) mod dev {
             self.uploaded.insert(key, id);
             Some(id)
         }
+        /// The device address and bytes of a matrix in VRAM on the first GPU, for `Backend::prefetch`.
+        pub fn mat_ptr(&self, m: &Mat) -> Option<(u64, usize)> {
+            if self.part_of(m) != Some(0) || m.gpu == Some(STAGED) { return None; }
+            let t = self.tensor(m.gpu?);
+            Some((t.ptr, m.data.len().min(t.bytes())))
+        }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
         pub fn slot_of(&self, data: &[u8]) -> Option<(u64, u64)> {
             let &p = self.ex.get(&(data.as_ptr() as usize))?;
@@ -1091,6 +1189,11 @@ pub(crate) mod dev {
         fn tier_grow(&mut self) {
             if let (Some(t), Some(p)) = (tier(), self.parts.first()) { t.lock().unwrap_or_else(|e| e.into_inner()).grow(&*p.be, DECODE_ROOM); }
         }
+        /// `tier_grow` where the card has the room now, without a wait for memory that other programs still hold; nothing while a
+        /// prompt borrows, whose buffers take that room.
+        pub fn tier_regrow(&mut self) {
+            if tier().is_some() && !self.lending && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(); }
+        }
         /// A free slot of `n` bytes in the arena, the lowest.
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
         /// Give the lent slots' VRAM back to the arena (`lend`); `restore` takes slots for them again.
@@ -1119,6 +1222,7 @@ pub(crate) mod dev {
                 p.ts[at] = GpuTensor::new(ty, rows, cols, b).with_scale(scale);
                 moved += n;
             }
+            if moved > 0 { self.res_gen += 1; }
             moved
         }
         /// Lend the VRAM slots of the expert matrices `ms` (those that have one, on the first GPU) to a prompt, which
@@ -1144,6 +1248,7 @@ pub(crate) mod dev {
                 self.parts[0].bytes -= m.len();
                 self.lent.push((i, k, t, now, uses));
             }
+            if !out.is_empty() { self.res_gen += 1; self.placed_lru = None; }
             out
         }
         /// Put the lent slots back (`lend`): each expert matrix is copied in again from host memory, into a free slot, with its last use and use count. Then `fill` (file address,
@@ -1203,6 +1308,7 @@ pub(crate) mod dev {
                 done += m.len();
             }
             let _ = self.parts[0].be.sync();
+            if done > 0 { self.res_gen += 1; self.placed_lru = None; }
             done
         }
         /// `room_left` from the free bytes and heap usage at open and the heap usage now: `free` already lacks the usage
@@ -1239,16 +1345,29 @@ pub(crate) mod dev {
         pub fn reserve_take(&mut self, bytes: usize) {
             if let [p] = &mut self.parts[..] { p.budget = p.budget.saturating_sub(bytes).max(p.bytes); }
         }
-        /// Whether the card has room for a prompt chunk's buffers: `rows` bytes, and its scratch (`prepare_nemo_chunk`
-        /// of `floats` f32 and `scr` bytes) beyond what of it is there.
+        /// Whether the card has room for a prompt chunk's buffers (`chunk_need`).
         pub fn chunk_fits(&self, rows: usize, floats: usize, scr: usize) -> bool {
-            let Some(p) = self.parts.first() else { return false };
+            let need = self.chunk_need(rows, floats, scr);
+            !self.parts.is_empty() && need <= self.room_for(need)
+        }
+        /// The bytes a prompt chunk's buffers take on: `rows`, and its scratch (`prepare_nemo_chunk` of `floats` f32 and
+        /// `scr` bytes) beyond what of it is there.
+        pub fn chunk_need(&self, rows: usize, floats: usize, scr: usize) -> usize {
+            let Some(p) = self.parts.first() else { return 0 };
             let grows = |need: usize, held: usize| if held < need { (need, held) } else { (0, 0) };
             let (a, a0) = grows(4 * floats, self.nemo_scratch.lock().unwrap().as_ref().map_or(0, |b| b.len()));
             let (b, b0) = grows(scr, p.scr.lock().unwrap().len());
             // Held buffers are freed before their larger ones come: only the rest has to be free.
-            let need = (rows + a + b).saturating_sub(a0 + b0);
-            need <= self.room_for(need)
+            (rows + a + b).saturating_sub(a0 + b0)
+        }
+        /// Room in the full expert cache's card for `need` bytes of a prompt chunk's buffers (`chunk_need`) beside a decode
+        /// step's, as `rows_ensure` makes it for rows; none is asked for where the buffers are there. With `keep` no expert
+        /// leaves for it, only free portions of the arena.
+        pub fn chunk_ensure(&mut self, need: usize, keep: bool, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> bool {
+            let all = need + DECODE_ROOM;
+            let short = |d: &Dev| { let (own, card) = d.lacks(all); own.max(card) + d.tier_portion() > d.tier_free() };
+            if tier().is_none() || keep && short(self) { return need <= self.room_for(need); }
+            need == 0 || self.make_room(all, &[], all, settle).is_ok()
         }
         /// The bytes of the part's scratch a NemoChonk prompt chunk of `nt` tokens takes: the more of what the indexer
         /// needs for `keys` keys and, for `experts` = (up matrix, down matrix, experts, picks a token), what the routed
@@ -1276,6 +1395,14 @@ pub(crate) mod dev {
             sections(p, &[scr])?;
             Some(att)
         }
+        /// The bytes `relu2_core` has yet to allocate for the slots of streamed experts.
+        pub fn stream_slots_missing(&self) -> usize { self.parts.first().map_or(0, |p| if p.slots.lock().unwrap().len() < 3 * SLOT { 3 * SLOT } else { 0 }) }
+        /// Free those slots, after the work that reads them.
+        pub fn free_stream_slots(&self) {
+            let Some(p) = self.parts.first() else { return };
+            let mut b = p.slots.lock().unwrap();
+            if b.len() > 0 && p.be.sync().is_ok() { *b = Buf::new(0, 0, ()); }
+        }
         /// Free a prompt's scratch (`prepare_nemo_chunk`) before the expert cache takes its room back.
         pub fn finish_nemo_chunk(&self) {
             let Some(p) = self.parts.first() else { return };
@@ -1285,11 +1412,13 @@ pub(crate) mod dev {
         }
         /// Drop the lent slots without copying them back (their model goes away).
         pub fn forget_lent(&mut self) {
+            if !self.lent.is_empty() { self.res_gen += 1; }
             self.lent.clear();
             self.lending = false;
             self.tier_grow();
         }
-        /// Free the least recently used expert slots of GPU `d` until `bytes` are freed or none is left, for state
+        /// Free the least recently used expert slots of GPU `d` (on the device route the least looked up, as its
+        /// admission picks victims) until `bytes` are freed or none is left, for state
         /// that is allocated after the cache filled. The budget falls by the same amount, so the cache does not take
         /// the room back. Returns the bytes freed.
         pub fn release(&mut self, d: usize, bytes: usize) -> usize {
@@ -1299,14 +1428,18 @@ pub(crate) mod dev {
             // pinned slot stays: that slot keeps it alive, so dropping it would free nothing.
             let chunks: Vec<(u64, usize)> = self.parts[d].arena.iter().map(|(b, _)| (b.addr(), b.len())).collect();
             let in_chunk = |ptr: u64| chunks.iter().copied().find(|&(a, n)| a <= ptr && ptr < a + n as u64);
-            let mut blocks: std::collections::HashMap<(u64, usize), (u64, Vec<usize>)> = chunks.iter().map(|&c| (c, (0, vec![]))).collect();
+            // The device route counts its lookups in `looks` and leaves the slots' last use alone: there the order
+            // is `tier_victims`', fewest lookups first, then the one looked up longest ago.
+            let route = self.dev_tick > 0;
+            let mut blocks: std::collections::HashMap<(u64, usize), ((u16, u64, u64), Vec<usize>)> = chunks.iter().map(|&c| (c, ((0, 0, 0), vec![]))).collect();
             let mut held = std::collections::HashSet::new();
             for e in self.exs.iter().filter(|e| gpu_of(e.0) == d) {
                 let t = self.tensor(e.0);
                 let block = in_chunk(t.ptr).unwrap_or((t.ptr, t.bytes()));
                 if self.pinned.contains(&e.1) { held.insert(block); continue; }
+                let (lk, stamp) = if route { self.looks_of(e.1) } else { (0, 0) };
                 let b = blocks.entry(block).or_default();
-                b.0 = b.0.max(e.2);
+                b.0 = b.0.max((lk, stamp, e.2));
                 b.1.push(e.1);
             }
             blocks.retain(|k, _| !held.contains(k));
@@ -1331,7 +1464,31 @@ pub(crate) mod dev {
             let p = &mut self.parts[d];
             p.bytes -= freed;
             p.budget = p.budget.saturating_sub(freed);
+            if freed > 0 { self.res_gen += 1; }
             freed
+        }
+        /// The end of a `release` that was for a while: the first GPU gets `bytes` of its budget back, and the expert matrices
+        /// `gone` (last use, then file address, bytes, type, rows, cols, scale; most wanted first) come back in, where they still fit.
+        /// Returns the bytes copied in.
+        /// SAFETY: as `restore`: the file addresses must still be mapped.
+        #[allow(clippy::type_complexity)]
+        pub unsafe fn unrelease(&mut self, bytes: usize, gone: &[(u64, (usize, usize, GgmlType, usize, usize, f32))]) -> usize {
+            let Some(p) = self.parts.first_mut() else { return 0 };
+            p.budget += bytes;
+            let mut done = 0;
+            for &(at, (k, n, ty, rows, cols, scale)) in gone {
+                if self.ex.contains_key(&k) { continue; }
+                if !self.expert_fits(0, n) { break; }
+                // SAFETY: the caller keeps the file mapped (above).
+                let data = unsafe { std::slice::from_raw_parts(k as *const u8, n) };
+                let Some(id) = self.upload_expert(0, data, ty, rows, cols, scale) else { break };
+                self.ex.insert(k, self.exs.len());
+                self.exs.push((id, k, at, 0.0));
+                done += n;
+            }
+            let _ = self.parts[0].be.sync();
+            if done > 0 { self.placed_lru = None; }
+            done
         }
         /// VRAM copy of one routed expert: uploaded on first use while under a GPU's STRATA_DS_GPU_EXPERTS share (GB), then the
         /// least recently used slot of the same shape is overwritten. Slots touched in the last 96 lookups are kept (the
@@ -1480,6 +1637,7 @@ pub(crate) mod dev {
                 self.ex.insert(k, self.exs.len());
                 self.exs.push((i, k, now, 1.0));
                 self.placed_touch(self.exs.len() - 1, true);
+                self.res_gen += 1;
                 return Some(i);
             }
             if !evict || self.parts.iter().all(|p| p.budget == 0) || data.len() > STAGE || std::env::var_os("STRATA_DS_NOEVICT").is_some() { return None; }
@@ -1509,9 +1667,11 @@ pub(crate) mod dev {
             self.ex.insert(k, p);
             self.placed_touch(p, false);
             self.exs[p] = (i, k, now, 1.0);
+            self.res_gen += 1;
             Some(i)
         }
         fn refill(&mut self, i: u32, data: &[u8], scale: f32) -> bool {
+            self.res_gen += 1;
             if !Self::copy_slot(&mut self.parts[gpu_of(i)], i, data, scale) {
                 // `htod` may have modified `i` before failing; keep `i` pending so neither lookups nor `Held::of` trust stale bytes.
                 self.pending.insert(i);
@@ -1535,6 +1695,134 @@ pub(crate) mod dev {
         /// The victim's slots were not touched in the last 96 lookups and the caller has synchronised the queue, so no
         /// kernel still reads them. Returns the index of the candidate that now is resident.
         pub fn admit(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]]) -> Option<usize> {
+            self.admit_tracked(cands).map(|x| x.0)
+        }
+        /// Count one token's device-side picks (all of them, hits and misses; each pick's up and down matrix) and
+        /// advance the token count: the lookup counts halve every 256 tokens and the miss counts every 128, as
+        /// Basalt's Mistral5 tier does. Marks the tick the token started at, so this token's picks are not victims.
+        pub fn note_device_picks(&mut self, picks: &[usize], tokens: u64) {
+            let t0 = self.dev_tokens;
+            self.dev_tokens = t0 + tokens;
+            if t0 / 256 != self.dev_tokens / 256 { for v in self.looks.values_mut() { v.0 >>= 1; } }
+            if t0 / 128 != self.dev_tokens / 128 { for v in self.miss_n.values_mut() { *v >>= 1; } }
+            self.dev_tok0 = self.dev_tick;
+            for &ptr in picks {
+                if ptr == 0 { continue; }
+                self.dev_tick += 1;
+                let e = self.looks.entry(ptr).or_insert((0, self.dev_tick));
+                if e.0 < 15 { e.0 += 1; }
+                e.1 = self.dev_tick;
+            }
+        }
+        /// One CPU miss of the expert whose up matrix is at `ptr`: true when its miss count reaches the threshold (2,
+        /// after which the count starts over), the condition that earns a VRAM slot.
+        pub fn miss_earns_slot(&mut self, ptr: usize) -> bool {
+            let c = self.miss_n.entry(ptr).or_insert(0);
+            *c += 1;
+            if *c >= 2 { *c = 0; true } else { false }
+        }
+        fn looks_of(&self, key: usize) -> (u16, u64) { self.looks.get(&key).copied().unwrap_or((0, 0)) }
+        /// Basalt's Mistral5 admission for the device route: of the candidates whose miss count earned a slot
+        /// (`earn`), the one with the most lookups takes the slot of the same matrix shape whose expert has the fewest
+        /// lookups (the one looked up longest ago on ties, and not picked in this token), when the candidate has at
+        /// least two more lookups than that victim (a victim with no lookups yet warms at once). Returns the candidate index and the evicted keys, as `admit_tracked`.
+        pub fn admit_basalt(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]], earn: &[bool], victims: &mut TierVictims) -> Option<(usize, Vec<usize>)> {
+            self.admit_basalt_mode(cands, earn, false, victims).map(|(i, e, _)| (i, e))
+        }
+        /// `admit_basalt` with the expert copies planned instead of queued: the caller schedules each copy in the next
+        /// token behind its victim owner's layer event and patches the tables one token later (Basalt's window
+        /// schedule). Requires every copied matrix to have an arena home.
+        pub fn admit_basalt_delayed(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]], earn: &[bool], victims: &mut TierVictims) -> Option<(usize, Vec<usize>, Vec<DeferredCopy>)> {
+            self.admit_basalt_mode(cands, earn, true, victims)
+        }
+        /// Fill `out` with the tier policy's victim lists for the current lookup tick. `note_device_picks` has already
+        /// counted this token's picks, so the matrices picked now are out by their newer lookup tick.
+        fn tier_victims(&self, out: &mut TierVictims) {
+            out.shapes.clear();
+            out.tick = self.dev_tok0;
+            out.len = self.exs.len();
+            out.built = true;
+            let pinned = !self.pinned.is_empty();
+            for (p, e) in self.exs.iter().enumerate() {
+                if pinned && self.pinned.contains(&e.1) { continue; }
+                let (lk, stamp) = self.looks_of(e.1);
+                if stamp > out.tick { continue; }
+                let t = self.tensor(e.0);
+                let shape = (t.ty as u32, t.rows, t.cols);
+                let key = ((lk as u128) << 96) | ((stamp as u128) << 32) | p as u128;
+                let i = match out.shapes.iter().position(|(s, _)| *s == shape) {
+                    Some(i) => i,
+                    None => { out.shapes.push((shape, TierList::default())); out.shapes.len() - 1 }
+                };
+                out.shapes[i].1.rows.push(key);
+            }
+            for (_, l) in &mut out.shapes { l.rows.sort_unstable(); l.at = 0; }
+        }
+        fn admit_basalt_mode(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]], earn: &[bool], delayed: bool, victims: &mut TierVictims) -> Option<(usize, Vec<usize>, Vec<DeferredCopy>)> {
+            self.reclaim();
+            let tick = self.dev_tok0;
+            if !victims.built || victims.tick != tick || victims.len != self.exs.len() { self.tier_victims(victims); }
+            let mut order: Vec<usize> = (0..cands.len()).filter(|&i| earn[i]).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(self.looks_of(cands[i][0].0.as_ptr() as usize).0));
+            for i in order {
+                let cand_looks = self.looks_of(cands[i][0].0.as_ptr() as usize).0;
+                let mut chosen: Vec<(usize, &[u8], f32)> = vec![];
+                let mut ok = true;
+                // The best victim of each matrix is the head of its shape's list; take the slots (advance the
+                // cursors) only when the whole candidate fits.
+                let mut take: Vec<((u32, usize, usize), usize)> = vec![];
+                for &(data, ty, rows, cols, scale) in cands[i].iter() {
+                    if self.ex.contains_key(&(data.as_ptr() as usize)) { continue; }
+                    let shape = (ty as u32, rows, cols);
+                    let bound = cand_looks.saturating_sub(2);
+                    let extra = take.iter().find(|(s, _)| *s == shape).map_or(0, |(_, n)| *n);
+                    let Some(l) = victims.shapes.iter().find(|(s, _)| *s == shape).map(|(_, l)| l) else { ok = false; break; };
+                    let Some(&entry) = l.rows.get(l.at + extra) else { ok = false; break; };
+                    let (lk, p) = ((entry >> 96) as u16, (entry as u32) as usize);
+                    let id = self.exs[p].0;
+                    if lk > bound || data.len() > self.tensor(id).bytes() { ok = false; break; }
+                    match take.iter_mut().find(|(s, _)| *s == shape) {
+                        Some((_, n)) => *n += 1,
+                        None => take.push((shape, 1)),
+                    }
+                    chosen.push((p, data, scale));
+                }
+                if !ok || chosen.is_empty() { continue; }
+                if delayed && chosen.iter().any(|&(_, data, _)| !self.homed(data)) { continue; }
+                for (shape, n) in take { if let Some((_, l)) = victims.shapes.iter_mut().find(|(s, _)| *s == shape) { l.at += n; } }
+                let now = self.now;
+                let mut evicted = vec![];
+                let mut copies = vec![];
+                let mut failed = false;
+                for (p, data, scale) in chosen {
+                    let (id, old, _, _) = self.exs[p];
+                    let (ptr, bytes) = { let t = self.tensor(id); (t.ptr, t.bytes()) };
+                    if data.len() > bytes { failed = true; break; }
+                    if delayed {
+                        copies.push(DeferredCopy { src: data.as_ptr() as usize, dst: ptr, len: data.len(), old });
+                    } else if self.parts[gpu_of(id)].be.htod(data, &Buf::new(ptr, data.len(), ()), 0).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    self.parts[gpu_of(id)].ts[(id & (1 << SHIFT) - 1) as usize].scale = scale;
+                    self.ex.remove(&old);
+                    let k = data.as_ptr() as usize;
+                    self.ex.insert(k, p);
+                    self.exs[p] = (id, k, now, 0.0);
+                    self.placed_lru = None;
+                    evicted.push(old);
+                    self.res_gen += 1;
+                }
+                if failed || evicted.is_empty() { victims.built = false; continue; }
+                return Some((i, evicted, copies));
+            }
+            None
+        }
+        /// Whether the first GPU copies `data` from host memory in place (`Backend::copies_in_place`, `--arena`).
+        pub(crate) fn homed(&self, data: &[u8]) -> bool { self.parts.first().is_some_and(|p| p.be.copies_in_place(data)) }
+        /// `admit`, also returning the file or arena addresses of the experts whose slots it overwrote (a device table
+        /// of the resident experts patches those entries).
+        pub fn admit_tracked(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]]) -> Option<(usize, Vec<usize>)> {
             self.reclaim();
             let mut best: Option<(usize, f32)> = None;
             for (i, c) in cands.iter().enumerate() {
@@ -1565,10 +1853,11 @@ pub(crate) mod dev {
                 gpu = Some(d);
                 plan.push((p, data));
             }
+            let mut evicted = vec![];
             for (p, data) in plan {
                 let (id, old, _, c) = self.exs[p];
-                let (be, t) = (&self.parts[gpu_of(id)].be, self.tensor(id));
-                if data.len() > t.bytes() || be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() { return None; }
+                let (ptr, bytes) = { let t = self.tensor(id); (t.ptr, t.bytes()) };
+                if data.len() > bytes || self.parts[gpu_of(id)].be.htod(data, &Buf::new(ptr, data.len(), ()), 0).is_err() { return None; }
                 let scale = cands[i].iter().find(|m| std::ptr::eq(m.0, data)).unwrap().4;
                 self.parts[gpu_of(id)].ts[(id & (1 << SHIFT) - 1) as usize].scale = scale;
                 self.ex.remove(&old);
@@ -1577,8 +1866,10 @@ pub(crate) mod dev {
                 self.ex.insert(k, p);
                 self.placed_lru = None;
                 self.exs[p] = (id, k, now, self.seen.remove(&k).unwrap_or(count));
+                evicted.push(old);
             }
-            Some(i)
+            self.res_gen += 1;
+            Some((i, evicted))
         }
         /// Refill the expert cache from use counts: every expert of the model as its two matrices `(data, type, rows, cols,
         /// scale)` and how often a decode token is expected to use it. The most used ones that are not in VRAM take the
@@ -1642,6 +1933,7 @@ pub(crate) mod dev {
             self.exs.push((i, k, self.now, 0.0));
             self.placed_lru = None;
             self.pinned.insert(k);
+            self.res_gen += 1;
         }
         /// Drop the `pin` of the matrix at `data`.
         pub fn unpin(&mut self, data: &[u8]) {
@@ -1652,6 +1944,7 @@ pub(crate) mod dev {
             let (i, ..) = self.exs.swap_remove(p);
             if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
             { let Part { ts, free_ts, .. } = &mut self.parts[gpu_of(i)]; give_ts(ts, free_ts, (i & (1 << SHIFT) - 1) as usize) }
+            self.res_gen += 1;
         }
         pub fn gemv(&self, i: u32, x: &[f32], y: &mut [f32], staged: Option<(&[u8], GgmlType, usize, usize, f32)>) {
             let p = &self.parts[if i == STAGED { 0 } else { gpu_of(i) }];
@@ -1671,6 +1964,7 @@ pub(crate) mod dev {
         /// job reads x) and writes its rows after job i-1's. Staged experts are uploaded once each into a temporary
         /// buffer, so a layer with both resident and staged experts still batches.
         pub fn batch_mats(&self, ms: &[Mat], x: &[f32], xs: usize) -> Option<Vec<f32>> {
+            if ms.iter().any(|m| m.ty == GgmlType::MXFP4Cols) { return None; }
             let on: Vec<usize> = ms.iter().map(|m| self.part_of(m)).collect::<Option<_>>()?;
             let first = *on.first()?;
             if on.iter().all(|&d| d == first) { return self.batch_on(first, ms, x, xs); }
@@ -2278,20 +2572,20 @@ pub(crate) mod dev {
         /// None when a matrix is on another GPU or scaled, the shapes differ, or a launch fails.
         #[allow(clippy::too_many_arguments)]
         pub fn relu2_stream(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], sums: &[usize], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
-            self.relu2_core(ups, downs, pairs, Some(sums), Rows::Host(x), k, lim, None, None)
+            self.relu2_core(ups, downs, pairs, Some(sums), Rows::Host(x), k, lim, None, None, None)
         }
         /// `relu2_chunk` on device rows: the activations are `nt` rows at `x` on the first GPU, the sums go to `out`
         /// (`nt` rows of the latent width), queued without a readback.
         #[allow(clippy::too_many_arguments)]
-        pub fn relu2_stream_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
-            self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), None).map(|_| ())
+        pub fn relu2_stream_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf, packed: Option<&[u8]>) -> Option<()> {
+            self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), None, packed).map(|_| ())
         }
         /// `relu2_stream_dev` with each expert's (up, down) weights at the device addresses `at` on the first GPU (its VRAM
         /// slot or a prompt's staging), the matrices `ups` and `downs` giving only their shapes: nothing is staged here.
         #[allow(clippy::too_many_arguments)]
         pub fn relu2_stream_at(&self, ups: &[Mat], downs: &[Mat], at: &[(u64, u64)], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
             if at.len() != ups.len() { return None; }
-            self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), Some(at)).map(|_| ())
+            self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), Some(at), None).map(|_| ())
         }
         /// NemoChonk's routed experts of a prompt chunk: expert i is `ups[i]`, the squared ReLU (clamped at `lim`) and
         /// `downs[i]`, applied to the token rows `pairs[i]` = (token, slot, weight) of `x`. Returns, per token, the
@@ -2302,7 +2596,7 @@ pub(crate) mod dev {
             use crate::backend::GEMM_BM;
             let t0 = std::time::Instant::now();
             let d = self.part_of(ups.first()?)?;
-            if ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
+            if ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0 || m.ty == GgmlType::MXFP4Cols) { return None; }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
             let (n, nt, np) = (ups.len(), x.len() / ups[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
             let sides = [ups, downs];
@@ -2385,7 +2679,7 @@ pub(crate) mod dev {
         /// `relu2_chunk` with the activations on the host or at a device address (`Rows`), the sums read back or left
         /// in `out`. `sums`: as `relu2_stream`, None one sum.
         #[allow(clippy::too_many_arguments)]
-        fn relu2_core(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], sums: Option<&[usize]>, x: Rows, k: usize, lim: f32, out: Option<&Buf>, at: Option<&[(u64, u64)]>) -> Option<Vec<f32>> {
+        fn relu2_core(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], sums: Option<&[usize]>, x: Rows, k: usize, lim: f32, out: Option<&Buf>, at: Option<&[(u64, u64)]>, packed: Option<&[u8]>) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
             let t0 = std::time::Instant::now();
             let ne = ups.len();
@@ -2441,7 +2735,7 @@ pub(crate) mod dev {
                         if m.gpu != Some(STAGED) { at_of[2 * i + side] = self.tensor(m.gpu?).ptr; continue; }
                         let at = (group[u]? % 3) * SLOT + off;
                         at_of[2 * i + side] = slots.as_ref()?.addr() + at as u64;
-                        copies[group[u]?].push((m.data, at));
+                        stage_range(&mut copies[group[u]?], m.data, at, packed);
                         off += m.data.len().next_multiple_of(256);
                     }
                 }
@@ -2450,6 +2744,9 @@ pub(crate) mod dev {
             // MXFP4 experts on 8-bit float cooperative matrices (`moe_f8`) where the device has them, the rows as two
             // E4M3 parts (hi + lo); elsewhere the int8 GEMM (`gemm`).
             let f8 = moe_f8(&*p.be, &ups[0], &downs[0]);
+            // Weights by column: only the f8 kernels named after them take the downs.
+            let by_col = dt == GgmlType::MXFP4Cols;
+            if ut == GgmlType::MXFP4Cols || by_col && !f8 { return None; }
             // Device tables: per unit its up tiles, then its down tiles [weights, first pair | pairs << 32] (pairs counted
             // from the unit's first); per pair its token; per unit and (token, slot) the router weight and the pair in the
             // unit (weight 0: another unit's). With `moe_f8` an expert of at least 512 pairs takes tiles of 256 rows
@@ -2519,12 +2816,20 @@ pub(crate) mod dev {
                     p.be.moe_f8(ia(4 * t0), nb, true, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
                     p.be.moe_f8(ia(4 * (t0 + nb)), nn - nb, false, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
                     p.be.quant_f8(ya(2), nf, true, 0, nf, pn, ya(6), 2 * nf, ya(7)).ok()?;
-                    p.be.moe_f8(ia(4 * (t0 + nn)), nb, true, dr, dc, ya(6), 2 * nf, ya(7), 0, ya(3) + 4 * (p0 * nl) as u64, nl, None).ok()?;
-                    p.be.moe_f8(ia(4 * (t0 + nn + nb)), nn - nb, false, dr, dc, ya(6), 2 * nf, ya(7), 0, ya(3) + 4 * (p0 * nl) as u64, nl, None).ok()?;
+                    for (at, n, big) in [(t0 + nn, nb, true), (t0 + nn + nb, nn - nb, false)] {
+                        let (tiles, y) = (ia(4 * at), ya(3) + 4 * (p0 * nl) as u64);
+                        if by_col { p.be.moe_f8_cols(tiles, n, big, dr, dc, ya(6), 2 * nf, ya(7), 0, y, nl).ok()?; }
+                        else { p.be.moe_f8(tiles, n, big, dr, dc, ya(6), 2 * nf, ya(7), 0, y, nl, None).ok()?; }
+                    }
+                    if by_col { BY_COL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                 } else {
-                    p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, 0).ok()?;
-                    p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
-                    p.be.gemm(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), nf, pn, 0, ya(3) + 4 * (p0 * nl) as u64, nl, 0).ok()?;
+                    // Every unit gathers from the same x. Keep its quantized rows separate
+                    // from the down projection's scratch until the last staged group.
+                    let flags = if p.be.name() == "cuda" && nu > 1 {
+                        crate::backend::MOE_GATE_X | if t0 == 0 { 0 } else { crate::backend::SAME_X }
+                    } else { 0 };
+                    p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, flags).ok()?;
+                    p.be.nemo_down(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), pn, ya(3) + 4 * (p0 * nl) as u64, lim).ok()?;
                 }
                 Some(())
             };
@@ -2734,23 +3039,24 @@ pub(crate) mod dev {
         /// `nt` tokens (1, or 2 with room in `g.work`) through a NemoChonk recurrent layer in one round trip:
         /// `nemo_gdp_dev` on the host rows `x`, read back.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_step(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, snap: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
+        pub fn nemo_gdp_step(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
             let yo = x.len() + nt * (2 * h * (dk + r * (dk + dv)) + h + r * h + 2 * h * dv);
             if (yo + nt * o.rows) * 4 > g.work.len() { return None; }
             p.be.put(x, &g.work, 0).ok()?;
-            self.nemo_gdp_dev(g, ms, o, g.work.addr(), g.work.addr() + 4 * yo as u64, x.len() / nt, nt, snap, h, dk, dv, r, eps, conv_eps, dmin)?;
+            self.nemo_gdp_dev(g, ms, o, g.work.addr(), g.work.addr() + 4 * yo as u64, x.len() / nt, nt, snap, scan && nt == 1, h, dk, dv, r, eps, conv_eps, dmin)?;
             trip();
             p.be.get(&g.work, yo, nt * o.rows).ok()
         }
         /// A NemoChonk recurrent layer on `nt` (1 to 4) tokens, queued without a readback: the six projections `ms` = q, k,
         /// v, alpha, beta, gate of the rows of `n_in` floats at device address `x` (each weight read once for all rows),
         /// then token by token the conv and the delta-net core with the gate and the norm, then the output projection `o`
-        /// into the rows at `y`. `snap` keeps a copy of the state after the first token (`nemo_gdp_restore`). Scratch is
+        /// into the rows at `y`. `snap` keeps a copy of the state after the first token (`nemo_gdp_restore`). `scan`: the prompt
+        /// chunk's kernels where they take it, else token by token. Scratch is
         /// the part of `g.work` after its first `nt * n_in` floats. None unless all seven matrices are in VRAM on the
         /// first GPU.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<()> {
+        pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<()> {
             let p = self.parts.first()?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -2758,13 +3064,32 @@ pub(crate) mod dev {
             let ch = h * (dk + r * (dk + dv));
             // work: (x's place), qkv, conv out, alpha, beta, gate, read, (y's place), each `nt` rows.
             let sizes = [n_in, ch, ch, h, r * h, h * dv, h * dv];
-            if nt * sizes.iter().sum::<usize>() > g.work.len() / 4 { return None; }
+            let used = nt * sizes.iter().sum::<usize>();
+            // The prompt chunk's kernels at nt = 1 or 2: nemo_gdp runs one workgroup per head with a state row per invocation,
+            // uncoalesced, and took ~165 us a layer; the scan spreads the rows over h * dv / 4 waves. Its records per token
+            // and head go to the end of `g.work`, where `nemo_gdp_new`'s caller leaves them room.
+            let scan = scan && (nt == 1) != snap && p.be.name() == "vulkan" && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3;
+            if used + if scan { 16 * nt * h } else { 0 } > g.work.len() / 4 { return None; }
             let at = |i: usize| g.work.addr() + 4 * (nt * sizes[..i].iter().sum::<usize>()) as u64;
             let (qkv, mixed, al, be, gt, rd) = (at(1), at(2), at(3), at(4), at(5), at(6));
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             let mv = |t: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| if nt == 1 { p.be.gemv(t, x, y) } else { p.be.gemvn(t, x, xs, y, ys, nt) };
-            for (t, (y, ys)) in ts.iter().zip(outs) { mv(t, x, n_in, y, ys).ok()?; }
-            for t in 0..nt {
+            let six = || -> anyhow::Result<()> { for (t, (y, ys)) in ts.iter().zip(outs) { mv(t, x, n_in, y, ys)?; } Ok(()) };
+            if scan { p.be.batch(&mut || six()) } else { six() }.ok()?;
+            if scan {
+                p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+                // The states after the first token: the conv's from its old one, the delta net's from within the scan.
+                let mut mid = 0;
+                if snap {
+                    let (c, s) = g.snap.as_ref()?;
+                    p.be.dtod(&g.conv, 0, c, 0, g.conv.len()).ok()?;
+                    p.be.nemo_conv_state(qkv, c.addr(), ch, 1).ok()?;
+                    mid = s.addr();
+                }
+                p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+                let rec = g.work.addr() + (g.work.len() / 4 - 16 * nt * h) as u64 * 4;
+                p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, mid, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            } else { for t in 0..nt {
                 let row = |a: u64, n: usize| a + 4 * (t * n) as u64;
                 p.be.conv_silu(row(qkv, ch), g.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 4, 0, conv_eps).ok()?;
                 p.be.nemo_gdp(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), row(rd, h * dv), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
@@ -2773,7 +3098,7 @@ pub(crate) mod dev {
                     p.be.dtod(&g.conv, 0, c, 0, g.conv.len()).ok()?;
                     p.be.dtod(&g.state, 0, s, 0, g.state.len()).ok()?;
                 }
-            }
+            } }
             mv(&ts[6], rd, h * dv, y, o.rows).ok()?;
             drop(owned);
             Some(())
@@ -2822,6 +3147,18 @@ pub(crate) mod dev {
                                   q: &[f32], iq: &[f32], iw: &[f32], nt: usize, n: usize) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
             let be = &*p.be;
+            // Keep the score matrix bounded even when the projections were computed in one large batch.
+            if nt > 1024 && n >= nt && n <= 32768 && k.len() == n*256 && v.len() == n*256 && ik.len() == n*128
+                && q.len() == nt*4096 && iq.len() == nt*512 && iw.len() == nt*4 {
+                let mut out = Vec::with_capacity(q.len());
+                for i in (0..nt).step_by(512) {
+                    let end = (i + 512).min(nt);
+                    let keys = n - nt + end;
+                    out.extend(self.nemo_sparse(cache, &k[..keys*256], &v[..keys*256], &ik[..keys*128],
+                        &q[i*4096..end*4096], &iq[i*512..end*512], &iw[i*4..end*4], end-i, keys)?);
+                }
+                return Some(out);
+            }
             // Bound temporary memory and use the CPU path for larger shapes.
             if !matches!(be.name(), "cuda" | "vulkan") || n > 32768 || nt == 0 || nt > n
                 || nt > 1024 || nt * n > 16 * 1024 * 1024
@@ -2871,11 +3208,23 @@ pub(crate) mod dev {
             let [qkv, mixed, al, be, gt, rd, rec] = at;
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             for (i, (yo, st)) in outs.iter().enumerate() {
-                if nt <= 4 { p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, 0).ok()?; }
+                if nt <= 4 {
+                    p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt).ok()?;
+                } else {
+                    // All six projections read the same normalized input.
+                    let flags = if i == 0 { 0 } else { crate::backend::SAME_X };
+                    p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, flags).ok()?;
+                }
             }
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            // conv_state was the last reader of qkv. Reuse it for the blocked scan.
+            let blocked = (dk, dv, r) == (128, 64, 3) && p.be.nemo_gdp_wy(
+                mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd,
+                qkv, h, nt, eps, dmin).expect("nemochonk: blocked prompt scan");
+            if !blocked {
+                p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, 0, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            }
             if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
             // All seven matrices are resident: `owned` holds no staged copy the launches would read.
             drop(owned);
@@ -2888,9 +3237,7 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_attn_chunk(&self, q: &[f32], kc: &[f32], vc: &[f32], p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
-            // CUDA currently uses host attention. Avoid uploading Q and the full
-            // prefix K/V only to hit the unsupported backend method.
-            if p.be.name() == "cuda" { return None; }
+            if p.be.name() == "cuda" && !crate::nemochonk::forward::fast() { return None; }
             let n = p0 + nt;
             if nt == 0 || nh == 0 || hd == 0 || n > 2048 || hd > 256 || q.len() != nt * nh * hd
                 || kc.len() < n * hd || vc.len() < n * hd { return None; }
@@ -2967,11 +3314,25 @@ pub(crate) mod dev {
             trip();
             p.be.get(&b, o[3] / 4, nt * down.rows).ok()
         }
+        /// Rows `from..to` of NemoChonk's caches on the card, read back as f32: the K and V rows of `hd` under `kvkey`
+        /// (f16, as `kv_rows_f16`), the indexer keys of `id` under `ikey`. One trip. None unless both hold them.
+        pub fn kv_rows_back(&self, ikey: usize, kvkey: usize, from: usize, to: usize, hd: usize, id: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let ((ib, fi), (kb, fk), (vb, _)) = (self.kv.get(&ikey)?, self.kv.get(&kvkey)?, self.kv.get(&v_key(kvkey))?);
+            if to > *fi || to > *fk || from > to { return None; }
+            let be = &self.parts.first()?.be;
+            let n = to - from;
+            let f = |x: Vec<u16>| x.into_iter().map(|h| half::f16::from_bits(h).to_f32()).collect::<Vec<f32>>();
+            trip();
+            let k = f(be.get::<u16>(kb, from * hd, n * hd).ok()?);
+            let v = f(be.get::<u16>(vb, from * hd, n * hd).ok()?);
+            Some((k, v, be.get::<f32>(ib, from * id, n * id).ok()?))
+        }
 
         /// `rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows).
         /// One upload and one readback for all jobs. None when the batch does not fit the scratch buffers.
         /// ponytail: None too when the weights are on different GPUs; batch per GPU if a multi-GPU prompt waits here.
         pub fn rows_many(&self, jobs: &[(Mat, usize)], x: &[f32]) -> Option<Vec<f32>> {
+            if jobs.iter().any(|j| j.0.ty == GgmlType::MXFP4Cols) { return None; }
             let d = self.part_of(&jobs.first()?.0)?;
             if jobs.iter().any(|j| self.part_of(&j.0) != Some(d)) { return None; }
             let p = &self.parts[d];
@@ -3166,6 +3527,7 @@ pub fn situ_experts_split(gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], beta
 
 /// W x[t] for each row of `xs` (all rows of one matrix). Batches on the GPU when the weight is resident.
 pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
+    if m.ty == GgmlType::MXFP4Cols { return m.by_column(xs); }
     // A host matrix does not take the device lock: its rows run while another thread holds the device.
     if let Some(y) = dev::get().filter(|_| m.gpu.is_some()).and_then(|d| d.lock().unwrap().rows(m, xs)) { return y; }
     matvec_rows_refused(m, xs)
@@ -3274,9 +3636,19 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 /// Expert cache lookups since the last PROF print: [hit, miss].
 /// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Runs over weights by column (`GgmlType::MXFP4Cols`), for tests: units of a prompt chunk on the card, expert calls of a decode
+/// token on the card, experts of its CPU worker, matrices of the other CPU paths.
+pub static BY_COL: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Expert fills the budget approved but the card refused, by reason: [no room in the budget for a chunk, an
+/// allocation refused (the `--vram-margin` floor, or the driver), a failed host-to-device copy]. A miss that finds
+/// no room takes no slot and is not one of these: a refusal means the budget and the card disagreed.
+pub static EX_REFUSED: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+fn refuse(i: usize) { EX_REFUSED[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+/// The first refusal is said once: it is a failure mode, not how a full cache behaves.
+static REFUSED_SAID: std::sync::Once = std::sync::Once::new();
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
 /// Expert-budget bytes not yet used (0 without a GPU).
 pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
@@ -3401,11 +3773,11 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     };
     fixed + per_chunk_token * chunk + per_ctx_token * ctx
 }
-/// `dev::set_reserve_vulkan`: the reserve only a Vulkan or HIP device keeps, on top of `dev_set_reserve`'s.
+/// `dev::set_reserve_vulkan`: the on-card prompt reserve, on top of `dev_set_reserve`'s.
 pub fn dev_set_reserve_vulkan(bytes: usize) { dev::set_reserve_vulkan(bytes) }
-/// The reserve of the buffers only the Vulkan and HIP backends allocate, from the context (`--ctx`; without it the caller caps
+/// The reserve for the on-card prompt buffers, from the context (`--ctx`; without it the caller caps
 /// the trained one at 65536) and the prompt chunk: NemoChonk's prompt path keeps its K/V and indexer rows and its chunk
-/// scratch on the card there; CUDA has neither. 0 for the others. `lends`: prompts can borrow the expert cache
+/// scratch on the card there. 0 for the others. `lends`: prompts can borrow the expert cache
 /// (`--arena`), which leaves less to reserve (`nemochonk::forward::reserved_chunk`).
 pub fn reserve_vulkan_for(arch: &str, ctx: usize, lends: bool) -> usize {
     if arch != crate::nemochonk::ARCH || !crate::nemochonk::forward::fast() { return 0; }
@@ -3587,9 +3959,19 @@ impl<'a> Mat<'a> {
         }
     }
 
+    /// W x[t] of a matrix stored by column, always from its host copy: the card's GEMV and GEMM do not read it.
+    fn by_column(&self, xs: &[&[f32]]) -> Vec<f32> {
+        BY_COL[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        return crate::cpu_moe::mxfp4_cols::matvec(self.data, self.rows, self.cols, self.scale, xs);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        unreachable!("{} rows by column without AVX2", xs.len());
+    }
+
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(y.len(), self.rows);
+        if self.ty == GgmlType::MXFP4Cols { return y.copy_from_slice(&self.by_column(&[x])); }
         if let (Some(i), Some(d)) = (self.gpu, dev::get()) {
             return d.lock().unwrap().gemv(i, x, y, (i == dev::STAGED).then_some((self.data, self.ty, self.rows, self.cols, self.scale)));
         }

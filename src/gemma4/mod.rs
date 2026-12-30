@@ -128,13 +128,17 @@ pub fn gpu_defaults() {
     }
 }
 
-/// `rustingstrata generate` for gemma4: raw prompt (BOS prepended, no template), sampled with `sampler`.
+/// The MTP drafter file and the drafts to take from it a step (`--mtp-model`, `--mtp`).
+pub type Mtp<'a> = Option<(&'a Gguf, usize)>;
+
+/// `rustingstrata generate` for gemma4: raw prompt (BOS prepended, no template), sampled with `sampler`, drafting
+/// with the MTP file when one is loaded.
 /// STRATA_G4_FORCE=<file of comma-separated ids> teacher-forces those tokens, STRATA_G4_TOP5 prints top-5 log-probs per step.
-pub fn generate(g: &Gguf, prompt: &str, n: usize, sampler: crate::ops::Sampler) -> anyhow::Result<()> {
+pub fn generate(g: &Gguf, prompt: &str, n: usize, sampler: crate::ops::Sampler, mtp: Mtp) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let seq = prompt_seq(&tok, prompt, None)?;
-    let mut m = forward::Gemma4Model::new(g)?;
+    let mut m = forward::Gemma4Model::with_mtp(g, mtp)?;
     let logits = feed(&mut m, &seq)?;
     decode(&tok, &mut m, logits, n, &mut sampler.clone())
 }
@@ -149,12 +153,13 @@ pub fn generate_image(
     embeddings: &[Vec<Vec<f32>>],
     n: usize,
     sampler: crate::ops::Sampler,
+    mtp: Mtp,
 ) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let seq = prompt_seq(&tok, prompt, Some((grids, embeddings)))?;
     if std::env::var_os("STRATA_G4_TRACE").is_some() { crate::say!("prompt ids {} tokens", seq.len()); }
-    let mut m = forward::Gemma4Model::new(g)?;
+    let mut m = forward::Gemma4Model::with_mtp(g, mtp)?;
     let logits = feed(&mut m, &seq)?;
     decode(&tok, &mut m, logits, n, &mut sampler.clone())
 }
@@ -288,11 +293,12 @@ pub fn chat(
     think: bool,
     images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
     sampler: crate::ops::Sampler,
+    mtp: Mtp,
 ) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
-    let mut m = forward::Gemma4Model::new(g)?;
+    let mut m = forward::Gemma4Model::with_mtp(g, mtp)?;
     let stop = stop_ids(&tok);
     let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
     let mut msgs: Vec<(String, String)> = system.into_iter().map(|s| ("system".to_string(), s)).collect();
@@ -338,12 +344,12 @@ pub fn chat(
 /// The chat of `rustingstrata serve` for gemma4 (see `serve::Own`): one request at a time, JSON or SSE.
 /// `sampler` is the server's default, each request's own fields override it; prompt + reply limited
 /// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
-/// `mmproj` when given.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, sampler: crate::ops::Sampler, seed: Option<u64>) -> anyhow::Result<crate::serve::Own<'a>> {
+/// `mmproj` when given. With `mtp` a reply drafts, except under a grammar.
+pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, mtp: Mtp, sampler: crate::ops::Sampler, seed: Option<u64>) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     use std::io::Write;
     gpu_defaults();
-    let mut m = forward::Gemma4Model::new(g)?;
+    let mut m = forward::Gemma4Model::with_mtp(g, mtp)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
     let stop = stop_ids(tok);
@@ -438,12 +444,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let stream = q.stream;
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
+        let d0 = m.drafts();
         // `decode_turn` finishes with "stop" when the callback ends the reply.
         let (out, done) = decode_turn(&tok, &mut m, &stop, &mut smp, logits, n, &mut |t| {
             let t = hold.push(t);
             (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
         });
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done,
+                                       drafts: crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::Mtp, false), d0, m.drafts()) };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if stream {
@@ -468,8 +476,52 @@ fn stop_ids(tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
     e
 }
 
-/// One reply: `smp` picks each token (a grammar `smp.limit` masks the logits); the raw-argmax fast path keeps a
-/// greedy run identical to before sampling existed.
+fn decode_greedy(
+    tok: &crate::tokenizer::Tokenizer,
+    m: &mut forward::Gemma4Model,
+    stop: &[u32],
+    lim: &mut Option<crate::grammar::Constraint>,
+    logits: Vec<f32>,
+    n: usize,
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> (Vec<u32>, &'static str) {
+    let (mut out, mut shown) = (vec![], 0);
+    let done = greedy_run(m, lim, logits, stop, n, &mut |next| {
+        out.push(next);
+        crate::term::decoded(1);
+        let s = tok.decode(&out).unwrap_or_default();
+        if s.ends_with('\u{FFFD}') || s.len() <= shown || !s.is_char_boundary(shown) { return true; }
+        let ok = emit(&s[shown..]);
+        shown = s.len();
+        ok
+    });
+    (out, done)
+}
+
+/// Hand `emit` up to `n` greedy tokens from `logits` on, until one of `stop` or until it returns false ("stop"), else
+/// "length". The model has then been fed the tokens a loop of single steps would have fed it: every token handed out,
+/// but not the last one when `emit` or `n` ended the run. A grammar (`lim`) sees every token's logits and gets no drafts.
+pub fn greedy_run(m: &mut forward::Gemma4Model, lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, stop: &[u32], n: usize,
+                  emit: &mut dyn FnMut(u32) -> bool) -> &'static str {
+    if n == 0 { return "length"; }
+    let mut run = vec![crate::grammar::greedy(lim, &mut logits)];
+    let mut left = n;
+    loop {
+        for (i, &next) in run.iter().enumerate() {
+            if stop.contains(&next) || !emit(next) { m.rewind(run.len() - 1 - i); return "stop"; }
+            left -= 1;
+            if left == 0 { return "length"; }
+        }
+        let next = run[run.len() - 1];
+        run = if lim.is_some() { vec![crate::grammar::greedy(lim, &mut m.step(next))] } else { m.greedy_step(next, left) };
+    }
+}
+
+/// One reply: `smp` picks each token (its grammar `limit`, when any, masks the logits and gets no drafts). The
+/// raw-argmax fast path keeps a greedy run identical to before sampling existed, drafting in batches like `greedy_run`.
+/// A sampled run drafts one token a step and feeds it beside the next one: when the sampler picks the draft the step
+/// is saved, and when it does not the draft is rewound and the picked token takes its place. A draft still being
+/// checked when the reply ends is not part of it.
 fn decode_turn(
     tok: &crate::tokenizer::Tokenizer,
     m: &mut forward::Gemma4Model,
@@ -479,14 +531,13 @@ fn decode_turn(
     n: usize,
     emit: &mut dyn FnMut(&str) -> bool,
 ) -> (Vec<u32>, &'static str) {
-    let pure_greedy = smp.is_raw_greedy();
+    if smp.is_raw_greedy() {
+        return decode_greedy(tok, m, stop, &mut smp.limit, logits, n, emit);
+    }
+    let mut carry: Option<(u32, Vec<f32>)> = None;
     let (mut out, mut shown, mut done) = (vec![], 0, "length");
     for i in 0..n {
-        let next = if pure_greedy {
-            crate::grammar::greedy(&mut smp.limit, &mut logits)
-        } else {
-            smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32
-        };
+        let next = smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32;
         if stop.contains(&next) { done = "stop"; break; }
         out.push(next);
         crate::term::decoded(1);
@@ -496,45 +547,73 @@ fn decode_turn(
             shown = s.len();
             if !ok { done = "stop"; break; }
         }
-        if i + 1 < n { logits = m.step(next); }
+        if i + 1 < n {
+            match carry.take() {
+                // The sampler took the draft: its logits are the next ones, and the model has already fed it.
+                Some((d, after)) if d == next => { m.note_draft(true); logits = after; }
+                // The reply takes another token: the draft goes back and `next` is fed in its place.
+                Some(_) => { m.note_draft(false); m.rewind(1); logits = m.step(next); }
+                None => {
+                    let mut row = vec![next];
+                    // A grammar sees every token's logits, so it gets no drafts, as in `greedy_run`.
+                    if smp.limit.is_none() && let Some(d) = m.draft_one(next) { row.push(d); }
+                    if row.len() > 1 {
+                        let mut rows = m.step_rows(&row);
+                        let after = rows.pop().unwrap_or_default();
+                        logits = rows.swap_remove(0);
+                        carry = Some((row[1], after));
+                    } else {
+                        logits = m.step(next);
+                    }
+                }
+            }
+        }
     }
+    if carry.is_some() { m.rewind(1); }
     (out, done)
 }
 
-fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut logits: Vec<f32>, n: usize, smp: &mut crate::ops::Sampler) -> anyhow::Result<()> {
+fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, logits: Vec<f32>, n: usize, smp: &mut crate::ops::Sampler) -> anyhow::Result<()> {
     use std::io::Write;
     let eos = tok.eos_ids();
     forward::PROF.iter().for_each(|a| a.store(0, std::sync::atomic::Ordering::Relaxed));
     let t_dec = std::time::Instant::now();
     let (mut out, mut shown) = (vec![], 0);
-    let pure_greedy = smp.is_raw_greedy();
+    let top5 = std::env::var_os("STRATA_G4_TOP5").or_else(|| std::env::var_os("STRATA_TOP5")).is_some();
     let forced: Vec<u32> = std::env::var("STRATA_G4_FORCE").or_else(|_| std::env::var("STRATA_FORCE")).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-    for i in 0..n {
-        let mut next = if pure_greedy {
-            logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32
-        } else {
-            smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32
-        };
-        if std::env::var_os("STRATA_G4_TOP5").or_else(|| std::env::var_os("STRATA_TOP5")).is_some() {
-            let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
-            let mut idx: Vec<usize> = (0..logits.len()).collect();
-            idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
-            let t: Vec<String> = idx[..5].iter().map(|&k| format!("{k}:{:.4}", logits[k] as f64 - lz)).collect();
-            crate::say!("TOP5 {i} {}", t.join(" "));
+    // The test aids look at or replace the token of every step, so they take no drafts.
+    if !top5 && forced.is_empty() {
+        decode_turn(tok, m, &eos, smp, logits, n, &mut |s| { print!("{s}"); std::io::stdout().flush().is_ok() });
+    } else {
+        let mut logits = logits;
+        for i in 0..n {
+            let mut next = if smp.is_raw_greedy() {
+                logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32
+            } else {
+                smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32
+            };
+            if top5 {
+                let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
+                let mut idx: Vec<usize> = (0..logits.len()).collect();
+                idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+                let t: Vec<String> = idx[..5].iter().map(|&k| format!("{k}:{:.4}", logits[k] as f64 - lz)).collect();
+                crate::say!("TOP5 {i} {}", t.join(" "));
+            }
+            if let Some(&f) = forced.get(i) { next = f; }
+            if eos.contains(&next) { break; }
+            out.push(next);
+            let s = tok.decode(&out)?;
+            if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
+                print!("{}", &s[shown..]);
+                std::io::stdout().flush()?;
+                shown = s.len();
+            }
+            if i + 1 < n { logits = m.step(next); }
         }
-        if let Some(&f) = forced.get(i) { next = f; }
-        if eos.contains(&next) { break; }
-        out.push(next);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
-            std::io::stdout().flush()?;
-            shown = s.len();
-        }
-        if i + 1 < n { logits = m.step(next); }
     }
     println!();
+    if m.drafts().0 > 0 { crate::say!("MTP drafts accepted {}/{}", m.drafts().1, m.drafts().0); }
     if std::env::var_os("STRATA_G4_PROF").is_some() {
         let p: Vec<f64> = forward::PROF.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect();
         crate::say!("PROF decode {:.1} ms/token over {n} tokens", t_dec.elapsed().as_secs_f64() * 1e3 / n as f64);

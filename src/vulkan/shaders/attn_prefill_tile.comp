@@ -19,6 +19,7 @@ shared uint sqmask[32u];
 shared uint tile_any;
 
 uvec2 ld_tile_k(U16 c, uint row, uint kvd, uint kvo, uint col, uint q4_row_stride, uint q4_head_off) {
+#ifndef NO_FP16
     if (KV_MODE == 2u) {
         uint base16 = row * q4_row_stride + q4_head_off;
         uint b = uint(c.v[base16 + (col >> 2u)]);
@@ -28,16 +29,25 @@ uvec2 ld_tile_k(U16 c, uint row, uint kvd, uint kvo, uint col, uint q4_row_strid
         f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
         return uvec2(packFloat2x16(a), packFloat2x16(z));
     }
+#endif
     uint off = row * kvd + kvo + col;
     if (KV_MODE == 0u) return uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u]);
     if (!TQ_K) return ldkv4(c, off, HD, KV_MODE);
+#ifdef NO_FP16
+    return uvec2(
+        packHalf2x16(vec2(ldkv_k(c, off, HD), ldkv_k(c, off + 1u, HD))),
+        packHalf2x16(vec2(ldkv_k(c, off + 2u, HD), ldkv_k(c, off + 3u, HD)))
+    );
+#else
     return uvec2(
         packFloat2x16(f16vec2(float16_t(ldkv_k(c, off, HD)), float16_t(ldkv_k(c, off + 1u, HD)))),
         packFloat2x16(f16vec2(float16_t(ldkv_k(c, off + 2u, HD)), float16_t(ldkv_k(c, off + 3u, HD))))
     );
+#endif
 }
 
 uvec2 ld_tile_v(U16 c, uint row, uint kvd, uint kvo, uint col, uint q4_row_stride, uint q4_head_off) {
+#ifndef NO_FP16
     if (VKV_MODE == 2u) {
         uint base16 = row * q4_row_stride + q4_head_off;
         uint b = uint(c.v[base16 + (col >> 2u)]);
@@ -47,13 +57,21 @@ uvec2 ld_tile_v(U16 c, uint row, uint kvd, uint kvo, uint col, uint q4_row_strid
         f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
         return uvec2(packFloat2x16(a), packFloat2x16(z));
     }
+#endif
     uint off = row * kvd + kvo + col;
     if (VKV_MODE == 0u) return uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u]);
     if (!TQ_V) return ldkv4(c, off, HD, VKV_MODE);
+#ifdef NO_FP16
+    return uvec2(
+        packHalf2x16(vec2(ldkv_v(c, off, HD), ldkv_v(c, off + 1u, HD))),
+        packHalf2x16(vec2(ldkv_v(c, off + 2u, HD), ldkv_v(c, off + 3u, HD)))
+    );
+#else
     return uvec2(
         packFloat2x16(f16vec2(float16_t(ldkv_v(c, off, HD)), float16_t(ldkv_v(c, off + 1u, HD)))),
         packFloat2x16(f16vec2(float16_t(ldkv_v(c, off + 2u, HD)), float16_t(ldkv_v(c, off + 3u, HD))))
     );
+#endif
 }
 
 void main() {

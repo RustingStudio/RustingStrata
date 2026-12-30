@@ -107,16 +107,34 @@ pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend
         Some("cuda") => Ok(Box::new(crate::cuda::Gpu::new(device)?)),
         Some("vulkan") => Ok(Box::new(crate::vulkan::Vk::new(device)?)),
         Some("hip") => Ok(Box::new(crate::hip::Gpu::new(device)?)),
-        Some(k) => anyhow::bail!("unknown backend {k:?} (cuda, vulkan or hip)"),
-        None => match crate::cuda::Gpu::new(device) {
-            Ok(g) => Ok(Box::new(g)),
-            Err(c) if format!("{c}") == "CUDA init" => {
-                let v = crate::vulkan::Vk::new(device).map_err(|v| anyhow::anyhow!("no GPU backend loads: CUDA: {c:#}; Vulkan: {v:#}"))?;
-                crate::say!("CUDA unavailable ({c:#}), using Vulkan");
-                Ok(Box::new(v))
+        Some("metal") => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Box::new(crate::metal::Metal::new(device)?))
             }
-            Err(c) => Err(c),
-        },
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = device;
+                anyhow::bail!("metal backend is only supported on macOS")
+            }
+        }
+        Some(k) => anyhow::bail!("unknown backend {k:?} (cuda, vulkan, hip or metal)"),
+        None => {
+            #[cfg(target_os = "macos")]
+            {
+                return Ok(Box::new(crate::metal::Metal::new(device)?));
+            }
+            #[cfg(not(target_os = "macos"))]
+            match crate::cuda::Gpu::new(device) {
+                Ok(g) => Ok(Box::new(g)),
+                Err(c) if format!("{c}") == "CUDA init" => {
+                    let v = crate::vulkan::Vk::new(device).map_err(|v| anyhow::anyhow!("no GPU backend loads: CUDA: {c:#}; Vulkan: {v:#}"))?;
+                    crate::say!("CUDA unavailable ({c:#}), using Vulkan");
+                    Ok(Box::new(v))
+                }
+                Err(c) => Err(c),
+            }
+        }
     }
 }
 
@@ -168,6 +186,24 @@ pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, s
     Ok(())
 }
 
+/// Activation representation consumed by a backend's integer-quantized GEMV path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GemvInput {
+    F32,
+    Q8_32,
+}
+
+/// Intended role of an uploaded tensor, used by backends to decide native storage precision (e.g. native F16 matrices on Metal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeightUse {
+    Matrix,
+    Embedding,
+    Norm,
+    Bias,
+    Expert,
+    Other,
+}
+
 /// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
 /// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
 /// `n` F16 values of `data` as f32, converted on every core (the chunks are independent, so the result is the same as
@@ -204,6 +240,11 @@ pub trait PrefillRead {
 /// of a `--device` split). Freed on drop.
 pub trait SharedHost: Send {
     fn f32s(&mut self) -> &mut [f32];
+}
+
+/// Immutable host storage registered for direct weight uploads.
+pub trait PinnedWeights: Send + Sync {
+    fn bytes(&self) -> &[u8];
 }
 
 pub trait DeviceTimer {
@@ -243,6 +284,22 @@ impl AsyncCopyCapability {
     pub fn has_copy_queue_overlap(self) -> bool {
         matches!(self, Self::DedicatedCopyQueue)
     }
+}
+
+/// Optional GPU<->CPU event synchronization for backends whose command buffers signal and wait
+/// asynchronously on per-layer MoE mailbox handoffs without spinning on the GPU.
+pub trait MoeSync: Send + Sync {
+    /// Compute the strictly monotonic 64-bit event value for generation `ev_gen` and 0-based active MoE layer `ord`.
+    fn make_ev_64(&self, ev_gen: u64, ord: u32) -> u64 {
+        (ev_gen << 16) | (u64::from(ord) + 1)
+    }
+    /// Wait until the GPU has signaled `val` (or `stop` becomes true, or the signaled value reaches `abort_val`).
+    /// Returns `true` when `val` was reached without aborting or stopping.
+    fn wait_gpu(&self, val: u64, abort_val: u64, stop: &std::sync::atomic::AtomicBool) -> bool;
+    /// Signal the GPU that the CPU side for `val` has finished (or had no misses).
+    fn signal_gpu(&self, val: u64);
+    /// Detach this synchronization pair on worker drop, releasing any pending waits.
+    fn detach(&self);
 }
 
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -328,8 +385,16 @@ pub trait Portions: Send + Sync {
 }
 
 pub trait Backend: Send {
-    /// "cuda", "vulkan" or "hip".
+    /// "cuda", "vulkan", "hip" or "metal".
     fn name(&self) -> &'static str;
+    /// Activation representation expected by `gemvq`/`moe_gemv` when `xq == 0` for weight type `ty`.
+    fn gemv_input(&self, ty: GgmlType) -> GemvInput {
+        if ty.float_x() { GemvInput::F32 } else { GemvInput::Q8_32 }
+    }
+    /// Target device storage type for a tensor of type `ty` and semantic role `usage`.
+    fn weight_storage_type(&self, ty: GgmlType, _usage: WeightUse) -> GgmlType {
+        upload_type(ty)
+    }
     /// The GPU's name as the driver reports it.
     fn device(&self) -> String;
     /// Create a lightweight handle sharing the same underlying GPU device/context for an auxiliary draft model.
@@ -363,6 +428,9 @@ pub trait Backend: Send {
     /// place, without the staging buffer: a home for experts outside VRAM (`--arena`). Not zeroed. Its bytes must not
     /// change while a copy from it may be queued. Ok(None): the backend has no such memory (the default) or no room.
     fn alloc_host_mapped(&self, _bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> { Ok(None) }
+    /// Whether all of `data` lies in `alloc_host_mapped` memory of this device, so that `htod` and `htod_side_many`
+    /// copy it in place.
+    fn in_host_mapped(&self, _data: &[u8]) -> bool { false }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: &Buf, _vc: &Buf, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
@@ -428,6 +496,9 @@ pub trait Backend: Send {
     /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
     /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
     fn pin_cold_only(&self) -> bool { false }
+    /// Whether `--arena` keeps the experts in the mapped file, held in RAM and registered with the card (`weights::HeldPages`), so that a
+    /// copy reads them there: HIP on a card with its own memory.
+    fn copies_from_file(&self) -> bool { false }
     /// `pin_host` for a thread of its own, so the load does not wait for the expert pages' registration
     /// (`STRATA_MLOCK_EXPERTS`): a `htod` from pages registered meanwhile goes through the staging buffer until then.
     /// None where the backend registers on the loading thread only.
@@ -437,6 +508,14 @@ pub trait Backend: Send {
     fn htod_side_many(&self, copies: &[(&[u8], u64)]) -> anyhow::Result<()> {
         for &(s, d) in copies { self.htod_side(s, &Buf::new(d, s.len(), ()), 0)?; }
         Ok(())
+    }
+    /// Whether `data` lies in `alloc_host_mapped` memory, which the card copies from in place (`htod`, `htod_side_many`).
+    fn copies_in_place(&self, _data: &[u8]) -> bool { false }
+    /// `htod_side_many` after the main queue's mark `after`; returns the mark of the copies' end for `main_waits`.
+    fn stage_many(&self, copies: &[(&[u8], u64)], after: usize) -> anyhow::Result<usize> {
+        self.side_waits(after)?;
+        self.htod_side_many(copies)?;
+        self.side_mark()
     }
     /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
     fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
@@ -526,6 +605,8 @@ pub trait Backend: Send {
     /// Zeroed host memory of `words` u32 that kernels read and write at the `Buf` address. The host pointer is
     /// valid while the `Buf` lives.
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)>;
+    /// Register an optional async GPU<->CPU event pair covering the host mailbox `[mb_addr, mb_addr + bytes)`.
+    fn moe_sync_for(&self, _mb_addr: u64, _bytes: usize) -> Option<std::sync::Arc<dyn MoeSync>> { None }
     /// Host memory of `bytes` that `dtod`, `get` and `put` reach, for state the device copies in and out rarely (the
     /// saved state of each `--parallel` slot), so that it takes RAM instead of VRAM. `None` where the backend has
     /// none; the caller then allocates VRAM.
@@ -537,8 +618,8 @@ pub trait Backend: Send {
     /// shared-memory limit have nothing to check.
     fn preflight(&self, _types: &[GgmlType], _verbose: bool) -> anyhow::Result<()> { Ok(()) }
 
-    fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
-        let gt = match upload_type(t.ty) {
+    fn upload_with_use(&self, t: &Tensor, usage: WeightUse) -> anyhow::Result<GpuTensor> {
+        let gt = match self.weight_storage_type(t.ty, usage) {
             GgmlType::F32 if t.ty == GgmlType::F16 => {
                 let f = f16_to_f32(t.data, t.rows * t.cols);
                 let b = self.alloc(4 * f.len())?;
@@ -554,6 +635,10 @@ pub trait Backend: Send {
             }
         };
         Ok(gt.with_scale(t.scale))
+    }
+
+    fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
+        self.upload_with_use(t, WeightUse::Other)
     }
 
     fn upload_raw(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
@@ -581,8 +666,12 @@ pub trait Backend: Send {
     /// backend's own buffers are now, without growing one. The launch can still fail. False where that is not known.
     fn rows_ready(&self, _ty: GgmlType, _cols: usize, _n: usize) -> bool { false }
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Only the memory `gemm_dense` keeps for `n` quantized rows of `w`'s input, where it quantizes them.
+    fn reserve_gemm_x(&self, _w: &GpuTensor, _n: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
+    /// Touch `bytes` at device address `addr` (16-byte aligned) to pull them into the card's cache; `sink`: 4 bytes of scratch.
+    fn prefetch(&self, _addr: u64, _bytes: usize, _sink: u64) -> anyhow::Result<()> { Ok(()) }
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each
     /// weight block is read once for all nt.
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
@@ -734,10 +823,17 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }
-    /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
-    /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`.
+    /// Optional Nano prompt scan. The caller lends the spent convolution input
+    /// as workspace (nt * h * 704 floats). False leaves state and output untouched.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_gdp_ring(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64,
+    fn nemo_gdp_wy(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                   _scratch: u64, _h: usize, _nt: usize, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<bool> { Ok(false) }
+
+    /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
+    /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`. `mid` (0: none): the state
+    /// after the first token goes there, for a draft that may be taken back.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_ring(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64, _mid: u64,
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
     }
@@ -768,6 +864,9 @@ pub trait Backend: Send {
     fn nemo_attend(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
     }
+    /// Can an indexed decode step append cache rows and attend without a host fallback?
+    fn nemo_indexed_decode(&self, _nh: usize, _hd: usize) -> bool { false }
+
     /// NemoChonk attention layer, `nt` tokens of a prompt chunk: token t's K and V rows (`hd` floats at `k`, `v` + t hd)
     /// into the f16 caches `kc`, `vc` (row t, as `nemo_kv` rounds them) and its indexer key (`id` floats, layer-normed
     /// with `nw`, `nb`) into the f32 cache `ic`; with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`
@@ -795,6 +894,43 @@ pub trait Backend: Send {
     }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
+
+    /// Nano expert down projection. The intermediate x is disposable.
+    fn nemo_down(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, n: usize, y: u64, lim: f32) -> anyhow::Result<()> {
+        self.relu_sqr(x, n * cols, lim)?;
+        self.gemm(ty, rows, cols, tiles, n_tiles, x, cols, n, 0, y, rows, 0)
+    }
+    /// Whether NemoChonk's decode token with the experts chosen on the card runs here (`nemo_moe_route`,
+    /// `nemo_experts_1_f8_dev`, `nemo_moe_combine`).
+    fn nemo_dev_route_ok(&self) -> bool { false }
+    /// NemoChonk's router of a decode token, or of a token and its draft (`rows`, at most 2; every buffer holds them one after
+    /// another), and the lookup of its picks, in one launch: the top `k` of `n_expert` experts
+    /// as `ink_route` picks them (`ids`, `wts`), each with its resident flag from `res` (`slots`, -1 for the CPU) and its
+    /// weight for the card's sum (`wh`, 0 for the CPU's picks). The picks go into the layer's mailbox `mb` too; when one
+    /// missed, the latent `lat` (`nl` floats) goes there at word `h_off`, `miss` (n_expert counters) counts it, and REQ is
+    /// raised with `seq`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_route(&self, _logits: u64, _bias: u64, _res: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _lat: u64, _mb: u64, _miss: u64,
+                      _k: usize, _n_expert: usize, _nl: usize, _h_off: usize, _seq: u32, _rows: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_route not implemented", self.name())
+    }
+    /// NemoChonk's routed experts of a decode token with the picks on the device: k picks (workgroup y), the expert id
+    /// at `ids[j]`, its address from the layer's table `tab[2 * id + side]` (side 0 in the up table, 1 the down one),
+    /// skipped when `slots[j] < 0` (CPU). `x`: the E4M3 rows of `quant_f8` (hi then lo, `2 * cols` bytes a row), pick j's own when
+    /// `per_slot`, else row 0, with its scale at `s`. `act` writes the clamped squared ReLU (`lim`) as halves into `y` (`k` x
+    /// `rows`), else floats.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_1_f8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64,
+                             _side: u32, _act: bool, _per_slot: bool, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_experts_1_f8_dev not implemented", self.name())
+    }
+    /// NemoChonk's MoE combine of a decode token with the picks on the device: `x` = `rms_norm` (weights `rnorm`, `eps`) of
+    /// sum_j `wh[j]` * `ye[j]` plus the CPU worker's sum from `mb` (`y_off` words on) when a pick has `slots[j] < 0`; waits for the worker's DONE
+    /// (`seq`) only then, raising the error word when the worker aborted (`abort` word).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_combine(&self, _x: u64, _ye: u64, _wh: u64, _slots: u64, _mb: u64, _abort: u64, _k: usize, _nl: usize, _y_off: usize, _seq: u32, _rows: usize, _rnorm: u64, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_combine not implemented", self.name())
+    }
     /// Hy4 flash attention with compressed KV (512+64), rotated queries (192+64)
     /// and one sink per head. idx holds nt+1 absolute offsets followed by row
     /// numbers, between 1 and 2048 per token. Output is [nt, nh, 512].
@@ -823,6 +959,21 @@ pub trait Backend: Send {
     fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: moe_f8 not implemented", self.name())
     }
+    /// Whether `moe_f8_cols` and `nemo_down_cols` run.
+    fn moe_f8_cols_ok(&self) -> bool { false }
+    /// `moe_f8` without the activation for weights stored by column (`GgmlType::MXFP4Cols`), `rows` a multiple of 128: the
+    /// same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_f8_cols(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_f8_cols not implemented", self.name())
+    }
+    /// The down side (`side` 1, an x row a pick, no activation) of `nemo_experts_1_f8_dev` for weights stored by column
+    /// (`GgmlType::MXFP4Cols`), at most 4096 columns: the columns of a zero in x are not read: the
+    /// same bits.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_down_cols not implemented", self.name())
+    }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
@@ -830,9 +981,19 @@ pub trait Backend: Send {
     /// Batched ds_rope reads one coefficient row per token. ds_transpose swaps
     /// the first two axes of an [outer, inner, width] array of 32-bit words.
     fn ds_prefill_chain(&self) -> bool { false }
+    /// Make the buffer that `mla_attn` keeps for such a call, if it needs one.
+    fn mla_reserve(&self, _nt: usize, _nh: usize, _hd: usize, _vd: usize, _nmax: usize) -> anyhow::Result<()> { Ok(()) }
     fn ds_transpose(&self, _x: u64, _y: u64, _outer: usize, _inner: usize, _width: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: ds_transpose not implemented", self.name())
     }
+    /// Whether the kernels of DeepSeek-V4.1's hyper-connections (`ops::hc_collapse`, `rms_norm`, `rms_norm_w` and
+    /// `hc_post`, to the bit) are loaded: `rows` tokens of four streams of `n` at `xs`, 24 coefficients a token at `c`.
+    fn ds_hc(&self) -> bool { false }
+    fn ds_hc_collapse(&self, _xs: u64, _c: u64, _y: u64, _rows: usize, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_hc_collapse not implemented", self.name()) }
+    /// `w` (0: none) scales the columns after the norm.
+    fn ds_hc_rms(&self, _x: u64, _w: u64, _y: u64, _rows: usize, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: ds_hc_rms not implemented", self.name()) }
+    /// In place: `xs` takes the streams mixed with the sublayer's output `f`.
+    fn ds_hc_post(&self, _xs: u64, _f: u64, _c: u64, _rows: usize, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_hc_post not implemented", self.name()) }
     /// Beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) as in `situ`, directly quantized as `quant_xq` into `xq`.
     fn situ_q(&self, _y: u64, _n: usize, _rows: usize, _scale: u64, _beta: f32, _lb: f32, _xq: u64) -> anyhow::Result<()> { anyhow::bail!("{}: situ_q not implemented", self.name()) }
     /// `x[i] = cap * tanh(x[i] / cap)` for `i < n`.
@@ -928,6 +1089,20 @@ pub trait Backend: Send {
     ) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Paged clip + store: the paged half of `ink_clip`. Clips + scales the K/V value (the block-sum norm + the
+    /// log-alpha position scaling), writes the clipped value back in place, then stores it quantized into the paged
+    /// pool at the row the page table resolves for the cell `pos0 + tok` (the written cells' pages are resident by
+    /// `prepare`), as `(phys * rows + row) * w + t` with `phys = slot * page_size + within` ‒ the same offset the
+    /// paged attention kernels read, so `kv_put` writes the bytes `ldkv` reads back. `dst` is the layer's pool K (or
+    /// V) base, `which` the K (0) or V (1) cache format, `page_table` the I32 page table. Supports KV_MODE 0/1/2/3;
+    /// the turbo modes are not in yet.
+    fn ink_clip_paged(
+        &self, _x: u64, _scale: u64, _w: usize, _rows: usize, _nt: usize,
+        _thr: f32, _eps: f32, _mul: f32, _dst: u64, _page_table: u64,
+        _pos0: usize, _log_alpha: f32, _log_floor: f32, _which: u32, _page_size: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV clip+store not implemented", self.name())
+    }
     /// Attention of one token over `rows` key and value rows (`nkv * hd` wide in active KV format; the token's own row is `at`, the
     /// row before it `at - 1` modulo `rows`). Logit: q.k / sqrt(hd) + r.bias[distance] (distance < `ext`) - sink, a
     /// softmax with one more logit of 0, times sigmoid(gate). `hd` divides 128. `sc`: `nh * rows.div_ceil(64) * (hd + 2)`
@@ -936,6 +1111,17 @@ pub trait Backend: Send {
     /// Graph-capturable `ink_attn`: reads `pos` from device `i32` pointer `pos_ptr`, sets `rows = min(pos + 1, ring)` and `at = pos % ring`,
     /// dispatching `max_rows.div_ceil(64)` chunks.
     fn ink_attn_pos(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _k: u64, _v: u64, _bias: u64, _sc: u64, _out: u64, _max_rows: usize, _ring: usize, _pos_ptr: u64, _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize) -> anyhow::Result<()> { anyhow::bail!("{}: Inkling 2 device decode not implemented", self.name()) }
+    /// Paged decode attention over the paged KV pool: one query token per head over `rows` key positions whose K/V rows
+    /// are resolved through `page_table` (`page_table[logical / page_size]`: >= 0 a device-pool slot, `< 0` `-1 - ring`
+    /// a ring-slot page) instead of a contiguous ring. `pool_k`/`pool_v`/`ring_k`/`ring_v` are the layer's pool and ring
+    /// slot bases, `k_row`/`v_row` the mode's bytes per K/V row. Partials land in `sc` as `ink_attn`'s
+    /// (`nh * rows.div_ceil(64) * (hd + 2)` floats); like `ink_attn`, the wrapper combines them with `gate` into `out`
+    /// via `ink_attn_merge`. The decode half of the paged KV stream.
+    fn ink_attn_paged(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64,
+                      _page_table: u64, _bias: u64, _sc: u64, _out: u64, _rows: usize, _pos: usize, _nh: usize, _nkv: usize,
+                      _hd: usize, _nr: usize, _ext: usize, _page_size: usize, _k_row: usize, _v_row: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV decode attention not implemented", self.name())
+    }
     /// Batched causal Inkling 2 attention over `nt` query tokens starting at position `pos` (`hd` 32/64/128).
     /// When `kc_new != 0`, keys/values for `kp >= pos` read row `kp - pos` of `kc_new`/`vc_new` so SWA history `< pos` in `kc`/`vc` is preserved.
     /// `q`/`gate`/`out`: `[nt][nh][hd]`, `r`: `[nt][nh][nr]`, `sink`: `[nt][nh]`, `bias`: `[ext][nr]`.
@@ -1008,6 +1194,18 @@ pub trait Backend: Send {
     ) -> anyhow::Result<()> {
         anyhow::bail!("{}: ink_mix_norm_q not implemented", self.name())
     }
+    /// Paged causal prefill attention over the paged KV pool: `nt` query tokens at positions `pos .. pos + nt - 1`,
+    /// each attending to keys 0 .. its own position, with the K/V rows resolved through `page_table`
+    /// (`page_table[key / page_size]`: >= 0 a device-pool slot, `< 0` `-1 - ring` a ring-slot page) instead of a
+    /// contiguous cache. `pool_k`/`pool_v`/`ring_k`/`ring_v` are the layer's pool and ring slot bases. The online
+    /// softmax (virtual sink logit 0), rel-pos bias and gate-sigmoid output as `ink_attn_prefill`'s. The prefill half
+    /// of the paged KV stream.
+    fn ink_attn_prefill_paged(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _pool_k: u64, _pool_v: u64,
+                              _ring_k: u64, _ring_v: u64, _page_table: u64, _bias: u64, _out: u64, _pos: usize,
+                              _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize,
+                              _page_size: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV prefill attention not implemented", self.name())
+    }
     /// `acc[c] = (cpu ? cpu[c] : 0) + sum over e < ne of wts[e] * d[e * n + c]`.
     fn ink_ffn_sum(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, cpu: u64) -> anyhow::Result<()> {
         self.ink_ffn_sum_n(acc, d, wts, ne, n, 1, cpu)
@@ -1025,6 +1223,13 @@ pub trait Backend: Send {
     /// one key (each sees its own position): with `cnt[t]` 0 its output is undefined (Vulkan's one-K/V-head kernel
     /// writes 0, the general one divides by a zero sum).
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
+    /// `attn_sel` for a few queries (decode), the key lists split in chunks of `chunk` keys that run side by side and are
+    /// merged after (Basalt's decode attention): `part` is scratch of `attn_sel_split_bytes`. Errors (nothing queued)
+    /// where the backend lacks it for the shape; `attn_sel` then does it unsplit.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_sel_split(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _part: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32, _chunk: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: split attention over key lists not implemented", self.name())
+    }
     /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores
     /// up to each query's own position (j <= nk - nt + t) are defined.
@@ -1044,6 +1249,32 @@ pub trait Backend: Send {
     /// `ops::rope_vision` of Qwen3-VL tokens in 2x2 merge order (`m` the merge size, `mx` merged blocks a row), x
     /// [n][nh][hd]. n <= 65535.
     fn vit_rope(&self, _x: u64, _n: usize, _nh: usize, _hd: usize, _m: usize, _mx: usize, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope not implemented", self.name()) }
+    /// Whether `gemm_x16` takes `w` (an F16 matrix).
+    fn gemm_x16_ok(&self, _w: &GpuTensor) -> bool { false }
+    /// The floats x[0, n) rounded to f16 at `out`, for `gemm_x16`; with `rest` (not 0) also what the rounding leaves of them, times
+    /// 2048, as f16 there, for a second product where f16 is not enough. n even, |x| < 65504.
+    fn to_f16(&self, _x: u64, _out: u64, _rest: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: to_f16 not implemented", self.name()) }
+    /// y[m] = W x[m] for m < n like `gemm_dense` of an F16 matrix, the rows of x f16 too, `xs` halves apart: several products with
+    /// one x, and matrices of thousands of rows, read x many times.
+    fn gemm_x16(&self, _w: &GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize) -> anyhow::Result<()> { anyhow::bail!("{}: gemm_x16 not implemented", self.name()) }
+    /// For `rows` rows of 2n floats side by side, a gate and its input: out = silu(x[0, n)) * x[n, 2n) * s, n values a row, with
+    /// `rest` as `to_f16`. n a multiple of 512.
+    fn swiglu_f16(&self, _x: u64, _out: u64, _rest: u64, _n: usize, _rows: usize, _s: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_f16 not implemented", self.name()) }
+    /// The neighbouring pairs (2i, 2i + 1) of every head of row t of `x` (f32 `[nh][hd]`, rows `xs` apart) turned by that row's
+    /// angles, `tab` f32 `[n][hd / 2][cos, sin]`, into `out` `[n][nh][hd]` as f16: a 2-D RoPE whose angles the host worked out.
+    /// n <= 65535.
+    fn vit_rope_tab(&self, _x: u64, _xs: usize, _tab: u64, _out: u64, _n: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope_tab not implemented", self.name()) }
+    /// For `rows` rows of n side by side: x += y, then out = x / sqrt(mean(x^2) + eps) * w as f16 (the end of one part of a
+    /// block and the norm of the next, for `gemm_x16`). n a multiple of 8, at most 4096.
+    fn add_norm_f16(&self, _x: u64, _y: u64, _w: u64, _out: u64, _n: usize, _rows: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: add_norm_f16 not implemented", self.name()) }
+    /// The V of `vit_attn_x16` from f32 `[nh][hd]`, rows `vs` apart: f16 in tiles of 64 keys, each transposed,
+    /// `[n / 64][nh][hd][64]`, the last one filled up with zeros.
+    fn vit_v_tiles(&self, _v: u64, _vs: usize, _out: u64, _n: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: vit_v_tiles not implemented", self.name()) }
+    /// Whether `vit_attn_x16` takes heads of `hd`.
+    fn vit_x16_ok(&self, _hd: usize) -> bool { false }
+    /// `vit_attn` for thousands of rows: `q` and `k` in f16, `v` as `vit_v_tiles` leaves it; the output is f32, with `half` f16.
+    #[allow(clippy::too_many_arguments)]
+    fn vit_attn_x16(&self, _q: u64, _k: u64, _v: u64, _out: u64, _half: bool, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_attn_x16 not implemented", self.name()) }
     fn vit_attn(&self, _q: u64, _k: u64, _v: u64, _out: u64, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vision attention not implemented", self.name()) }
     /// Whether `ink_slots` and `ink_ffn_sum_mb` exist here.
     fn ink_pool(&self) -> bool { false }
@@ -1276,6 +1507,32 @@ pub trait Backend: Send {
         nh: usize, nkv: usize, hd: usize, scale: f32, bs: usize, xq: u64, win: usize, _splits: usize) -> anyhow::Result<u64> {
         self.attn_decode_q(q, kc, vc, 0, out, scratch, step_full, nh, nkv, hd, scale, i32::MAX, bs, xq, 0, 0, 0, win)
     }
+    /// `kv_store` into the layer's paged pool: each written token's cell resolves through `page_table` (the written
+    /// pages are resident by `prepare`, so their entries are pool slots) and the K/V rows land at the pool's physical
+    /// rows, position-major like the contiguous cache. `pool_k`/`pool_v` the layer's K/V pool bases. Supports
+    /// KV_MODE 0..3; the turbo modes are not in yet (written pages never stream, so no ring side).
+    fn kv_store_paged(&self, _k: u64, _v: u64, _pool_k: u64, _pool_v: u64, _page_table: u64, _n: usize, _t: usize,
+                      _step: u64, _hd: usize, _page_size: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV store not implemented", self.name())
+    }
+    /// `attn_decode_q` over the paged KV pool: `pool_k`/`pool_v` the layer's K/V pool bases, a streamed page's rows
+    /// read from the ring slot bases `ring_k`/`ring_v`, and each key position resolves through `page_table`
+    /// (`page_table[key / page_size]`: >= 0 a pool slot, < 0 `-1 - ring` a ring-slot page). The query rows, gate,
+    /// partials, QSA cell lists, sink and window are as `attn_decode_q`'s; `attn_merge` combines the partials as there.
+    fn attn_decode_q_paged(&self, _q: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64, _page_table: u64,
+                           _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize,
+                           _scale: f32, _gq_min: i32, _nt: usize, _page_size: usize, _xq: u64, _sel: u64,
+                           _sst: usize, _sink: u64, _win: usize) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: paged decode attention not implemented", self.name())
+    }
+    /// `attn_prefill_m` over the paged KV pool: `nt` query tokens at positions `step[0] .. step[0] + t - 1`, each
+    /// attending its causal keys through `page_table` (as `attn_decode_q_paged` resolves them). The QSA mask
+    /// (`qm`/`mw`), sink and window are as `attn_prefill_m`'s.
+    fn attn_prefill_m_paged(&self, _q: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64, _page_table: u64,
+                            _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize,
+                            _scale: f32, _page_size: usize, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged prefill attention not implemented", self.name())
+    }
     /// Whether `rms_norm_rope_qk_rows` and `attn_rows` exist here (`GpuModel::step_batch` needs them).
     fn kv_rows(&self) -> bool { false }
     /// `rms_norm_rope_qk` for `nt` tokens of different sequences: token t is at position `step[2t]` and stores its K
@@ -1323,6 +1580,9 @@ pub trait Backend: Send {
     /// Whether `moe_route` takes a host share and `host_register` can make host memory readable by kernels.
     fn host_share(&self) -> bool { false }
 
+    /// Pack immutable weights into one pinned block, in the supplied order.
+    fn pin_weights(&self, _rows: &[&[u8]]) -> anyhow::Result<Option<Box<dyn PinnedWeights>>> { Ok(None) }
+
     /// Whether this range is already registered for direct host-to-device DMA.
     fn host_is_pinned(&self, _data: &[u8]) -> bool { false }
 
@@ -1354,6 +1614,15 @@ pub trait Backend: Send {
                  _ids: u64, _gate: u64, _wts: u64, _mult: f32, _tmp: u64, _group: usize, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("{}: lora_rows not implemented", self.name())
     }
+    /// Whether `lora_rows_subset` runs here (indexed output rows of `B`, for shortlisted vocabulary heads).
+    fn supports_lora_rows_subset(&self) -> bool { false }
+    /// Like `lora_rows`, but `B` has `b_rows` rows per expert and only output rows `row_ids[0..n_out]` are added into
+    /// `y` (rows `n_out` apart).
+    #[allow(clippy::too_many_arguments)]
+    fn lora_rows_subset(&self, _a: u64, _b: u64, _rank: usize, _n: usize, _b_rows: usize, _nexp: usize, _x: u64, _xq: u64, _rows: usize,
+                        _ids: u64, _gate: u64, _wts: u64, _mult: f32, _tmp: u64, _group: usize, _row_ids: u64, _n_out: usize, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: lora_rows_subset not implemented", self.name())
+    }
 
     /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).
     fn moe_prefetch_supported(&self) -> bool { false }
@@ -1375,6 +1644,14 @@ pub trait Backend: Send {
     fn dense_prefetch(&self, mb: u64, slots: u64, kt: usize, step: u64, ranges: u64, nr: usize) -> anyhow::Result<()> {
         let _ = (mb, slots, kt, step, ranges, nr);
         Ok(())
+    }
+
+    /// Fused MoE gate + up GEMV and SwiGLU into `ge` when the backend supports it without `xq` output.
+    /// Returning `Ok(false)` falls back to `moe_gemv` + `swiglu`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gate_up_swiglu(&self, _ty: GgmlType, _rows: usize, _cols: usize, _wg: u64, _wu: u64, _stride: usize,
+                          _ids: u64, _n_slots: usize, _x: u64, _x_stride: usize, _xg: usize, _ge: u64) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     /// `moe_gemv` of the down experts (`k` slots per token, x pre-quantized at `xq` when not 0) into `ye`, then

@@ -1,0 +1,58 @@
+#version 460
+// gemv_f of an MXFP8 matrix (blocks of 33 bytes: an E8M0 scale 2^(e - 127), then 32 E4M3; a block starts at any
+// byte): y[t * ys + row] = sc * W[row] . x[t * xs ..] for t < nt (constant 5). Subgroup g takes rows
+// R g .. R g + R - 1 (R constant 7), lane l blocks l, l + 32, ... of all of them, so x is read once for the R rows.
+// A block is read as the 9 aligned words around it; each value word goes to two f16 pairs by bit moves alone (an E4M3
+// is an f16 times 2^8, subnormals included), the 32 products are summed and scaled by the block's power of two
+// once. E4M3 0x7F / 0xFF read as 0, as deq8 has it.
+layout(local_size_x_id = 6) in;
+#include "common.glsl"
+
+layout(push_constant) uniform P { uint64_t w; F32 x; F32 y; uint xs; uint ys; uint cols; uint rows; float sc; } p;
+layout(constant_id = 5) const uint NT = 1;
+layout(constant_id = 7) const uint R = 2;
+
+// Four E4M3 of u (bytes 0 to 3) as f16 times 2^-8, times x.
+float dot4(uint u, vec4 xv) {
+    uint t = u & 0x7F7F7F7Fu, bad = (t + 0x01010101u) & 0x80808080u;
+    t ^= bad - (bad >> 7);  // 0x7F -> 0
+    vec2 a = unpackHalf2x16(((t << 7) & 0x3F803F80u) | ((u << 8) & 0x80008000u));  // bytes 0 and 2
+    vec2 b = unpackHalf2x16(((t >> 1) & 0x3F803F80u) | (u & 0x80008000u));         // bytes 1 and 3
+    return a.x * xv.x + b.x * xv.y + a.y * xv.z + b.y * xv.w;
+}
+
+void main() {
+    uint lane = LANE, row0 = (gl_WorkGroupID.x * NWARPS + WARP) * R;
+    if (row0 >= p.rows) return;
+    uint nb = p.cols >> 5, rb = nb * 33;
+    float acc[R][NT];
+    [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = 0.0;
+    for (uint b = lane; b < nb; b += 32) {
+        uint wd[R][9], c[R];
+        float d[R];
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint64_t a = p.w + uint64_t(min(row0 + r, p.rows - 1)) * rb + 33 * b;
+            uint sh = uint(a) & 3u;
+            U32 q = U32(a - sh);
+            [[unroll]] for (uint i = 0; i < 9; i++) wd[r][i] = q.v[i];
+            c[r] = 8 * sh + 8;  // bits ahead of the first value
+            d[r] = uintBitsToFloat(((wd[r][0] >> (8 * sh)) & 255u) << 23);
+            if (d[r] == 0.0) d[r] = uintBitsToFloat(0x00400000u);  // e = 0: 2^-127
+        }
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            // One 64-bit pointer for the block's 32 x: constant offsets from it, which merge into 16-byte loads.
+            F32 xp = F32(uint64_t(p.x) + 4 * uint64_t(t * p.xs + 32 * b));
+            float s[R];
+            [[unroll]] for (uint r = 0; r < R; r++) s[r] = 0.0;
+            [[unroll]] for (uint k = 0; k < 8; k++) {
+                vec4 xv = vec4(xp.v[4 * k], xp.v[4 * k + 1], xp.v[4 * k + 2], xp.v[4 * k + 3]);
+                [[unroll]] for (uint r = 0; r < R; r++) s[r] += dot4(uint(packUint2x32(uvec2(wd[r][k], wd[r][k + 1])) >> c[r]), xv);
+            }
+            [[unroll]] for (uint r = 0; r < R; r++) acc[r][t] += s[r] * d[r];
+        }
+    }
+    [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) {
+        float a = warp_sum(acc[r][t]);
+        if (lane == 0 && row0 + r < p.rows) p.y.v[t * p.ys + row0 + r] = a * (256.0 * p.sc);
+    }
+}

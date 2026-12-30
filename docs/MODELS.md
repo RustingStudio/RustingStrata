@@ -260,7 +260,41 @@ STRATA_G4_RESIDENT=1 rustingstrata chat --model <file>.gguf --vram-margin 512 --
   for the first pairs and huge afterwards. Only device 0 is used. `--pin` is not applied to the Gemma worker.
 - With a control vector loaded the switch is ignored and the model runs as it does without it; a line in the log says so.
 - Backends: Vulkan and HIP were run on an RX 9070 XT. The new CUDA kernels compile with NVRTC 12.9 for sm_70, sm_75
-  and sm_80 (`cargo test --lib cuda::tests::nvrtc`) and were never run on an NVIDIA card. `serve` was not tried.
+  and sm_80 (`cargo test --lib cuda::tests::nvrtc`) and were never run on an NVIDIA card.
+- `serve` uses the switch too, one request at a time as without it.
+
+#### Draft with the MTP file
+
+```bash
+STRATA_G4_RESIDENT=1 rustingstrata serve --model gemma-4-26B-A4B-it-UD-Q4_K_M.gguf \
+  --mtp-model mtp-gemma-4-26B-A4B-it-Q8_0.gguf --mtp 2
+```
+
+`--mtp-model` names the drafter, a separate 0.46 GB file (architecture `gemma4-assistant`). `generate`, `chat`, `serve` and
+`bench` use it, in the resident decode only; without `STRATA_G4_RESIDENT=1` it is ignored with a warning.
+
+- `--mtp N` drafts up to N tokens a step, at most 3. `--mtp-model` alone means 1, `--mtp 0` does not load the file.
+  The file is not looked for next to the model.
+- The model checks the drafts together with the token before them, and a draft that is its own greedy choice costs no
+  step. The text is the one without drafts as long as the experts sit in the same place; the drafter takes the room of
+  about 120 experts, and an expert that moves between card and CPU can flip a near tie.
+- A run of drafts the drafter gives less than 0.7 is not checked.
+- Fewer experts in VRAM also slow the prompt: 512 tokens were read 8-10% slower with the drafter loaded.
+- A reply under a grammar takes no drafts. Images work. `timings` carry `draft_n` and `draft_n_accepted`.
+- The drafts attend to the target's own KV cache, so the drafter adds no cache.
+
+Decode on an RX 9070 XT (16 GB), UD-Q4_K_M, `--vram-margin` 3072, 320 tokens a reply (about 1000 for the code edit),
+median of three runs in tok/s:
+
+| | Vulkan: none | 1 draft | 2 drafts | HIP: none | 1 draft | 2 drafts |
+|---|---|---|---|---|---|---|
+| English prose | 66.7 | 85.1 | 87.2 | 64.0 | 78.3 | 82.7 |
+| German prose | 70.5 | 83.4 | 92.2 | 71.5 | 78.5 | 87.2 |
+| Code | 62.9 | 81.9 | 94.5 | 59.2 | 74.4 | 88.5 |
+| Reasoning | 67.3 | 92.2 | 108.0 | 66.1 | 87.1 | 101.3 |
+| Code edit | 75.0 | 112.1 | 135.4 | 76.8 | 106.4 | 127.1 |
+
+#### Speed and accuracy
 
 Measured on an RX 9070 XT (16 GB) with `--vram-margin 512` and the UD-Q4_K_M file, on Vulkan and HIP:
 
@@ -386,7 +420,7 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
-- Text only: there is no vision; a request with images is refused.
+- Images: with a projector (`--mmproj`), see [VISION.md](VISION.md).
 - `--mtp 1` drafts with the MTP head in the main file (block `blk.40`). A file without one takes
   `mtp-<model file name>` from its folder, or the only MTP head there; `--mtp-model PATH` names another head file and
   wins over both. Without either flag nothing is drafted. The head drafts one token a step (an attention layer and a
@@ -395,8 +429,8 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
   so any sampler and grammar work. On Vulkan and HIP the check runs on the GPU streams (`dev.rs`), and a rejected draft
   goes back to a copy of the recurrent state on the card and feeds one token. `timings` carry `draft_n` and
   `draft_n_accepted`.
-  - A guess the head gives less than `STRATA_NEMO_MTP_MIN_P` (default 0.7) is not checked: a failed check costs most of
-    a step. `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
+  - A guess the head gives less than `STRATA_NEMO_MTP_MIN_P` is not checked, since a failed check costs most of a step
+    (default 0.7). Where the card chooses the experts itself (see [below](#vulkan-fast-mode-decode)) a check costs less, and the default is 0.3. `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
   - `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one at a time as well and prints the logits' relative
     error and argmax of both.
 - After a prompt the expert cache takes the experts the prompt used most, before the first reply token (0.1 to 0.9 s
@@ -431,30 +465,59 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
 - The UD-IQ2_XXS GGUF was tested on an RTX 3060 with CUDA and Vulkan. The Q4_K_M file was run on an RX 9070 XT with Vulkan and HIP.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
-  matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and
-  Vulkan only (CUDA and HIP have no MXFP8 kernels); `STRATA_NEMO_NOFP8=1` turns it off.
+  matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. On the CPU,
+  Vulkan and HIP (CUDA has no MXFP8 kernels); `STRATA_NEMO_NOFP8=1` turns it off.
+- The published BF16 weights are off that grid. `STRATA_NEMO_FP8=1` rounds the matrices for which the original
+  checkpoint gives FP8 block scales (attention, indexer queries, shared experts, dense FFN, MTP projection), with the same
+  scales. `STRATA_NEMO_FP8=2` also rounds the projections of the recurrent layers and the output head, for which it gives
+  none: an approximation. The load prints the bytes saved. On 3 x 4096 wikitext tokens perplexity against BF16 stayed within
+  0.005 (7.758); the top token agreed in 97.6 % (`1`) and 96.1 % (`2`) of the positions, 99.0 % without rounding.
 
 On CUDA, `STRATA_NEMO_CUDA_MOE=1` runs the clamped squared ReLU between the expert projections on the GPU.
 It also enables grouped GPU experts for prompt chunks. GPU rounding can change the selected tokens.
 The default keeps the original routing and activation behavior and skips unsupported GPU work.
 CUDA attention stays on the host by default.
 
-Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA, Vulkan or HIP. On Vulkan a prompt then runs on the card from
-end to end, on HIP most of it does, see [below](#vulkan-fast-mode-prompts). Both favor prompt experts used
+Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA, Vulkan or HIP. CUDA and Vulkan can keep the prompt
+streams on the card. For HIP and Vulkan details see [below](#vulkan-fast-mode-prompts). Fast mode favors prompt experts used
 more than four times when filling the GPU cache. A prompt chunk's experts run in one call instead of
 192 MB groups: the ones not in VRAM stream through three 64 MB slots, with the
 same results. During decode, resident experts use grouped
-matrix-vector products when their addresses fit the kernel. CUDA also enables expert fusion and
-keeps the recurrent state on the GPU when its weights fit. `STRATA_NEMO_NOGDP=1` keeps that state on
-the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
+matrix-vector products when their addresses fit the kernel. CUDA keeps prompt chunks of up to 8192 tokens on the GPU when the weights and scratch fit.
+On Ampere and newer cards it uses tensor cores for the 16 query heads and splits long-context decode
+attention across groups of 128 keys. The CPU can start work on missing experts during the GPU mixer.
+For CUDA chunks of at least 2048 tokens the engine requests the next layer's missing expert pages
+in the background unless the weights are preloaded or in the arena. Set `STRATA_DS_NOPREFETCH=1` to skip this.
+Use `--chunk 1024` to leave more room for cached experts on smaller cards. `STRATA_NEMO_NOGDP=1` keeps
+the recurrent state on the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
+
+On Ampere and newer CUDA devices, add `STRATA_NEMO_WY=1` to fast mode to process the recurrent
+scan in 16-token blocks. The scan uses BF16 tensor cores with FP32 state and reuses the convolution
+input buffer for scratch. Chunks shorter than 128 tokens keep the direct scan. This option also
+combines squared ReLU and Q8 packing for eligible expert down projections. With `STRATA_CUDA_BLAS=1`
+the dense IQ3_S and IQ3_XXS projections can use cuBLAS from 2048 tokens, with 128 MiB of scratch
+plus library overhead. These options change rounding and can change greedy tokens.
+`--llama-numerics` disables both.
+
+For a long-running single-GPU CUDA process, `STRATA_NEMO_PIN_MIB` sets an optional budget in MiB
+for a pinned copy of off-card experts. Leave it unset for short runs. In fast mode the first grouped
+prompt pays the copy cost after routing has populated the GPU cache. The engine packs complete layers
+up to the budget, checking for 3 GiB of available system RAM beyond each allocation. The driver can
+refuse an allocation. Pinned pages stay in RAM until the model is dropped.
+
+Once any layer is packed, the engine keeps the current GPU placement and stops promoting or reseeding
+experts. An expert removed to make room for a growing context can still fall back to the file.
+Packed layers group adjacent uploads and default to `STRATA_NEMO_CPUMIN=0` for prefill. CPU decode can
+also read the pinned copy. This can change token choices and slow decode when later prompts use
+different experts. Do not combine this option with a host arena.
 
 Past 2,048 keys, fast mode can run Nano's indexer and sparse attention on the GPU.
 Each query scores only the keys it can see. The best 2,048 positions are kept in sequence order,
 with earlier positions winning ties. Each attention layer keeps a GPU copy of its key, value and
-indexer rows. Decode uploads only new rows until the buffer grows. The host still holds the full cache.
+indexer rows. When decode updates the cache on the GPU, the host reads back new rows as needed.
 The GPU path handles Nano's 16 attention heads of width 256 and four index heads of width 128,
 up to 32,768 keys, 1,024 queries per chunk and 16,777,216 query-key pairs per chunk. Larger shapes
-or insufficient device memory use CPU attention. On Vulkan and HIP these limits apply only
+or insufficient device memory use CPU attention. On CUDA, Vulkan and HIP these limits apply only
 outside the [prompt path on the card](#vulkan-fast-mode-prompts), and on Vulkan chunks of 16 queries or more are scored on
 cooperative matrices. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
 
@@ -480,7 +543,8 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
-  a longer context reads the caches back. Fast mode can still offload sparse attention as above.
+  a longer context reads the caches back. In fast mode it holds for any context: the attention reads the rows the prompt
+  keeps on the card, the recurrent layers use the prompt's kernels, and dense layers stay on the card.
 - The expert cache follows the text: the most used expert that missed takes the slots of a less used one, at most one
   a layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it.
 
@@ -499,6 +563,11 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   recently used experts, and the others are copied in two layers ahead. When decode resumes, the cache takes its slots
   back. `RADV_EXPERIMENTAL=transfer_queue` lets those copies run beside the compute. This needs a driver with sparse
   buffers; without them, or without `--arena`, experts stream through the three slots.
+- A short chunk needs only some of those experts. There the cache stays as it is, each layer copies the experts its router
+  picked, and meanwhile the CPU runs those that few tokens use. Which of the two ways is faster is estimated from the
+  chunks before: the share of experts they used, the copy rate and the times taken. The CPU's part
+  follows measured times, so a short prompt read twice can round differently and flip near ties; with `--fixed-experts` all of
+  these experts run on the card.
 - `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what is
   new, also when the client leaves the thinking out of the history.
 - A prompt is read in chunks of 8192 tokens. Where the card has no room for one, the chunk is halved for that prompt,
@@ -518,13 +587,29 @@ experts run on the int8 GEMM. At pp 8192 on an RX 9070 XT prefill rose from 207 
 keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
 allocation, and the experts then ran on the CPU (about 70 tok/s).
 
+#### Vulkan fast mode decode
+
+Where the card can choose a token's experts itself, a token, or a token and its MTP draft together, is one submission
+instead of a round trip a layer. The card routes, runs the experts in VRAM and waits only where one is missing; the CPU runs those meanwhile, on as many threads as `--threads`
+says, pinned with `--pin`. An answer that takes long, as from a cold drive, delays the token and changes nothing.
+
+- The expert cache then counts every lookup, forgets slowly, and gives the slot of the least used expert to one that was missed
+  twice and is used more. The copies run beside the next token with `--arena` and a transfer queue
+  (`RADV_EXPERIMENTAL=transfer_queue`). The refill after a prompt (`STRATA_NEMO_RESEED`) is off.
+- With `--arena` and every expert in that host memory, the second matrix of each expert is stored by column at load. Most of
+  its inputs are zero, and their columns are not read. The values are the same.
+- It needs MXFP4 experts, the dense matrices in VRAM, and a card with 8-bit float cooperative matrices and conditional rendering
+  (RDNA4 on RADV). Elsewhere the host chooses the experts, and `--verbose` says at the start what is missing.
+
 The results round differently from the default path's and can flip near ties.
 
 | Variable | Default | Effect |
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
-| `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on Vulkan and HIP as described above |
+| `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on CUDA, Vulkan and HIP as described above |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
+| `STRATA_NEMO_WY` | unset | `1` enables the optional blocked recurrent scan and fused Q8 packing on Ampere and newer CUDA devices |
+| `STRATA_NEMO_PIN_MIB` | unset | CUDA fast mode, one GPU. Maximum MiB of pinned off-card expert weights after the first grouped prompt. Keeps GPU placement stable while active. |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
@@ -532,8 +617,9 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
-| `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8 |
-| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
+| `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8; goes before `STRATA_NEMO_FP8` |
+| `STRATA_NEMO_FP8` | unset | Round BF16 matrices off the FP8 grid to MXFP8 at load: `1` those the original checkpoint has FP8 scales for, `2` also the recurrent projections and the output head |
+| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all. Unset, in Vulkan fast mode with `--arena`, the CPU takes those with at most 24 tokens, but no more than it gets through while the card copies the others, and none with `--fixed-experts` |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
 
@@ -797,6 +883,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | Name | What it does |
 |---|---|
 | `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
+| `STRATA_NEMO_FP8` | `1` or `2` rounds NemoChonk Nano's BF16 matrices to MXFP8 at load |
 | `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano; goes before `--chunk` |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
