@@ -130,6 +130,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("qsa_select", include_bytes!("spv/qsa_select.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox.spv")),
+    ("rope_table", include_bytes!("spv/rope_table.spv")),
     ("router_topk", include_bytes!("spv/router_topk.spv")),
     ("ssm_gates", include_bytes!("spv/ssm_gates.spv")),
     ("situ", include_bytes!("spv/situ.spv")),
@@ -244,12 +245,14 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("ink_conv_clip_kv", include_bytes!("spv/ink_conv_clip_kv_nofp64.spv")),
     ("ink_mix_norm_q", include_bytes!("spv/ink_mix_norm_q_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
+    ("moe_route", include_bytes!("spv/moe_route_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),
     ("qsa_pool", include_bytes!("spv/qsa_pool_nofp64.spv")),
     ("quant_q8", include_bytes!("spv/quant_q8_nofp64.spv")),
     ("quant_xq", include_bytes!("spv/quant_xq_nofp64.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm_nofp64.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox_nofp64.spv")),
+    ("router_topk", include_bytes!("spv/router_topk_nofp64.spv")),
     ("situ_q", include_bytes!("spv/situ_q_nofp64.spv")),
     ("swiglu_q", include_bytes!("spv/quant_xq_nofp64.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope_nofp64.spv")),
@@ -258,7 +261,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
 /// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>);
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 5]>)>, Mutex<(Buf, Option<[u64; 5]>)>, Mutex<Option<Buf>>, bool);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -356,6 +359,79 @@ const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
 /// Bytes of the quantized-x scratch buffer.
 const XQ: usize = 4 << 20;
 
+const BATCH_XQ_FMT_Q8_1: u8 = 1;
+
+/// Key for batch-scoped reuse of the private `Vk.1` (`XQ`) scratch buffer after a `Q8_1` `quant_xq` write.
+/// Valid only inside an active `Vk::batch`, outside graph recording, and without shared Vulkan handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchQ8_1Key {
+    src_x: u64,
+    eff_stride: usize,
+    input_rows: usize,
+    cols: usize,
+    format: u8,
+}
+
+impl BatchQ8_1Key {
+    fn new(src_x: u64, x_stride: usize, input_rows: usize, cols: usize, format: u8) -> Self {
+        Self {
+            src_x,
+            eff_stride: if input_rows <= 1 { 0 } else { x_stride },
+            input_rows,
+            cols,
+            format,
+        }
+    }
+
+    fn src_bytes(self) -> u64 {
+        f32_span_bytes(self.input_rows, self.eff_stride, self.cols)
+    }
+}
+
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 { return false; }
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
+}
+
+fn f32_span_bytes(rows: usize, stride: usize, cols: usize) -> u64 {
+    if rows == 0 || cols == 0 { return 0; }
+    let eff_stride = if rows <= 1 { 0 } else { stride };
+    let elems = (rows - 1).saturating_mul(eff_stride).saturating_add(cols);
+    (elems as u64).saturating_mul(4)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BatchQ8_1State {
+    entry: Option<(u64, BatchQ8_1Key)>,
+}
+
+impl BatchQ8_1State {
+    fn clear(&mut self) { self.entry = None; }
+
+    fn is_hit(&self, in_batch: bool, recording_graph: bool, shared: bool, scratch_addr: u64, key: BatchQ8_1Key) -> bool {
+        in_batch && !recording_graph && !shared && key.format == BATCH_XQ_FMT_Q8_1 && self.entry == Some((scratch_addr, key))
+    }
+
+    fn record(&mut self, in_batch: bool, recording_graph: bool, shared: bool, scratch_addr: u64, key: BatchQ8_1Key) {
+        if in_batch && !recording_graph && !shared && key.format == BATCH_XQ_FMT_Q8_1 {
+            self.entry = Some((scratch_addr, key));
+        } else {
+            self.entry = None;
+        }
+    }
+
+    fn invalidate_if_overlaps(&mut self, dst_addr: u64, dst_bytes: u64) {
+        let Some((scratch_addr, key)) = self.entry else { return; };
+        if ranges_overlap(dst_addr, dst_bytes, key.src_x, key.src_bytes())
+            || ranges_overlap(dst_addr, dst_bytes, scratch_addr, XQ as u64)
+        {
+            self.entry = None;
+        }
+    }
+}
+
 struct Inner {
     timeline: Arc<()>,
     _entry: ash::Entry,
@@ -387,6 +463,12 @@ struct Inner {
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
     rdna2: bool,
+    /// Intel GPU (vendor ID 0x8086), cached from physical device properties.
+    intel: bool,
+    /// PCI vendor ID cached from physical device properties.
+    vendor_id: u32,
+    /// Intel proprietary Windows driver (conservative float fallback for non-Xe2).
+    intel_win_prop: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Whether compute pipelines may request an explicit subgroup size.
@@ -413,7 +495,8 @@ struct Inner {
     /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
     /// moe_gemv_q: rows-per-warp numerator (`rpw = (moe_rpw_num / cols).clamp(1, 32)`) for multi-token `max_nm > 1`
-    /// dispatches (default 8192; 0 falls back to 1). Cached at init to avoid per-dispatch env lookups.
+    /// dispatches (default 8192; 0 falls back to 1). Also reused by Mellum `moe_gemv_f` tiling (`clamp(1, 8)` when
+    /// `xg == 1 && cols < 2048`; 0 disables tiling). Cached at init to avoid per-dispatch env lookups.
     moe_rpw_num: usize,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
@@ -501,13 +584,26 @@ struct State {
     graphs: HashMap<u64, vk::CommandBuffer>,
     /// The graph being recorded; ops go there instead of `cur`.
     rec: Option<vk::CommandBuffer>,
-    /// Inside `batch`: dispatches get no barrier after them (except `quant_xq`, read by the GEMV after it).
+    /// Inside `batch`: dispatches get no barrier after them (except `quant_xq`, read by the GEMV after it). Repeated
+    /// immutable Q8_1 projections in the same batch may reuse `Vk.1` via `batch_q8_1`.
     batch: bool,
     /// Shared `Vk.1` scratch has been written inside the active `batch`; a later `quant_xq` into `Vk.1` in the same
     /// batch must emit a compute barrier first so earlier in-flight GEMVs finish reading it.
     batch_xq_used: bool,
     #[cfg(test)]
     batch_xq_prebarriers: usize,
+    /// Set once `Vk::share()` clones this handle; disables batch-scoped `Vk.1` reuse conservatively.
+    shared: bool,
+    /// Batch-scoped `Q8_1` scratch state in `Vk.1` (`self.1`), cleared on entry, exit, error, and writes.
+    batch_q8_1: BatchQ8_1State,
+    #[cfg(test)]
+    quant_q8_1_dispatches: usize,
+    #[cfg(test)]
+    quant_q8_dispatches: usize,
+    #[cfg(test)]
+    gemm_q8_cache_hits: usize,
+    #[cfg(test)]
+    gemm_f_fallbacks: usize,
     /// Inside `beside` (with a transfer queue): staged copies go to `tcur` on the transfer queue, after the compute
     /// submit `bwait` (the work before `beside`).
     beside: bool,
@@ -571,6 +667,7 @@ struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, 
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
+        st.batch_q8_1.clear();
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
         if self.host != 0 { st.hosts.remove(&self.host); crate::weights::driver_memory(self.host, 0); }
@@ -1082,14 +1179,16 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, beside: false, tpool, tcur: None,
+        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, shared: false, batch_q8_1: BatchQ8_1State::default(), #[cfg(test)] quant_q8_1_dispatches: 0, #[cfg(test)] quant_q8_dispatches: 0, #[cfg(test)] gemm_q8_cache_hits: 0, #[cfg(test)] gemm_f_fallbacks: 0, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
-        let intel = dev_props.vendor_id == 0x8086;
+        let vendor_id = dev_props.vendor_id;
+        let intel = vendor_id == 0x8086;
+        let intel_win_prop = intel && drv.driver_id == vk::DriverId::INTEL_PROPRIETARY_WINDOWS;
         let fuse_down = !intel;
         let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
         let gemv_wgs = if intel { 128 } else { 0 };
@@ -1107,7 +1206,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, intel, vendor_id, intel_win_prop, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1128,6 +1227,7 @@ impl Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            false,
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -1554,6 +1654,7 @@ impl Inner {
     /// Submit and wait for everything queued.
     fn flush(&self, st: &mut State) -> anyhow::Result<()> {
         ensure!(st.rec.is_none(), "a host copy or sync while recording a graph");
+        st.batch_q8_1.clear();
         self.tsubmit(st)?;
         self.submit(st, None, true)
     }
@@ -1727,6 +1828,9 @@ impl Vk {
         for a in args { a.put(&mut pc) }
         assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
         let mut st = self.0.st();
+        if !matches!(name, "gemv_q" | "gemv_f" | "moe_gemv_q" | "moe_gemv_f") {
+            st.batch_q8_1.clear();
+        }
         let p = self.0.pipeline(&mut st, name, spec)?;
         let cb = self.0.cb(&mut st)?;
         let d = &self.0.dev;
@@ -1790,6 +1894,7 @@ impl Vk {
         for a in args { a.put(&mut pc) }
         assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         let p = self.0.pipeline(&mut st, name, spec)?;
         let cb = self.0.cb(&mut st)?;
         let d = &self.0.dev;
@@ -1820,6 +1925,7 @@ impl Vk {
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
         let mut owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes }, host: 0 };
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         st.bufs.insert(addr, (buf, bytes, heap));
         let mut ptr = std::ptr::null_mut();
         if host {
@@ -1885,6 +1991,48 @@ impl Vk {
         ensure!(dv % (sgs as usize / l) == 0 && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
         Ok((nc, sgs, rows))
     }
+    /// The reference Vulkan Q8_0 GEMV dequantizes when integer dot is unavailable.
+    /// For single activations on Intel, MMVQ starts at width 2048.
+    fn mellum_q8_float_gemv(&self, ty: GgmlType, cols: usize, nt: usize) -> bool {
+        vk_kquant_float_gemv(self.6, self.0.dp4, self.0.vendor_id, self.0.intel_win_prop, ty, cols, nt)
+    }
+
+    fn intel_short_single_gemv(&self, cols: usize, tokens: usize) -> bool {
+        tokens == 1 && cols < 2048 && self.0.intel
+    }
+
+    fn mellum_q45_down_float_gemv(&self, ty: GgmlType, cols: usize, tokens: usize) -> bool {
+        self.6 && matches!(ty, GgmlType::Q4_0 | GgmlType::Q5_0) && self.intel_short_single_gemv(cols, tokens)
+    }
+
+    fn quant_projection(&self, ty: GgmlType, x: u64, xs: usize, cols: usize, nt: usize) -> anyhow::Result<()> {
+        let out = self.1.addr();
+        if mellum_q8_1_input(self.6, ty) {
+            let key = BatchQ8_1Key::new(x, xs, nt, cols, BATCH_XQ_FMT_Q8_1);
+            {
+                let st = self.0.st();
+                if st.batch_q8_1.is_hit(st.batch, st.rec.is_some(), st.shared, out, key) {
+                    return Ok(());
+                }
+            }
+            self.run("quant_xq", &[0, 1], [cols.div_ceil(256), nt, 1],
+                &[&x, &out, &0u64, &(xs as u32), &(cols as u32)])?;
+            let mut st = self.0.st();
+            #[cfg(test)]
+            { st.quant_q8_1_dispatches += 1; }
+            let (batch, rec, shared) = (st.batch, st.rec.is_some(), st.shared);
+            st.batch_q8_1.record(batch, rec, shared, out, key);
+            Ok(())
+        } else {
+            self.quant_xq(x, xs, cols, nt, out)
+        }
+    }
+
+    fn invalidate_batch_q8_1_overlap(&self, dst_addr: u64, dst_bytes: u64) {
+        if !self.6 { return; }
+        self.0.st().batch_q8_1.invalidate_if_overlaps(dst_addr, dst_bytes);
+    }
+
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {
         let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
         let t = self.2.addr();
@@ -1893,7 +2041,7 @@ impl Vk {
 }
 
 impl Vk {
-    fn q8_mutex(&self, n_x: usize, cols: usize) -> &Mutex<(Buf, Option<[u64; 4]>)> {
+    fn q8_mutex(&self, n_x: usize, cols: usize) -> &Mutex<(Buf, Option<[u64; 5]>)> {
         let need = n_x * (cols + cols / 8 + cols / 4);
         if n_x <= crate::cpu_worker::TMAX && need <= (1 << 20) { &self.4 } else { &self.3 }
     }
@@ -1905,12 +2053,22 @@ impl Vk {
             || (self.0.coop_i8 == 0 && self.0.dp4 && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
     }
 
+    /// Shared `(mode, cache_key)` builder for `q8_x` and `gemm_raw` so both always agree.
+    fn q8_cache_key(&self, ty: GgmlType, x: u64, x_stride: usize, n_x: usize, cols: usize) -> (u32, Option<[u64; 5]>) {
+        let mode = vk_q8_mode(self.6, ty);
+        (mode, Some([x, x_stride as u64, n_x as u64, cols as u64, mode as u64]))
+    }
+
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
-    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 5]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         if !self.mmq_ty(ty) || !cols.is_multiple_of(128) { return Ok(None); }
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
-        if q8.1 == key { return Ok(Some(q8.0.addr())); }
+        let (mode, key) = self.q8_cache_key(ty, x, x_stride, n_x, cols);
+        if q8.1 == key {
+            #[cfg(test)]
+            { self.0.st().gemm_q8_cache_hits += 1; }
+            return Ok(Some(q8.0.addr()));
+        }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
             if self.0.margin.load(std::sync::atomic::Ordering::Relaxed) > 0 && q8.0.len() >= 1 << 20 {
@@ -1920,7 +2078,9 @@ impl Vk {
             q8.0 = self.alloc(need)?;
         }  // dropping the old buffer waits for work that uses it
         let xq = q8.0.addr();
-        self.run("quant_q8", &[self.0.llama], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
+        self.run("quant_q8", &[self.0.llama, (mode != 0) as u32, (mode == 2) as u32], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
+        #[cfg(test)]
+        { self.0.st().quant_q8_dispatches += 1; }
         q8.1 = key;
         Ok(Some(xq))
     }
@@ -1953,12 +2113,15 @@ impl Vk {
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);  // as on CUDA
+        let (_, key) = self.q8_cache_key(ty, x, x_stride, n_x, cols);  // as on CUDA
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
         let int8 = self.mmq_ty(ty) && cols.is_multiple_of(128);
-        let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
+        let batch_miss_fallback = int8 && !reuse && self.0.st().batch;
+        #[cfg(test)]
+        if batch_miss_fallback { self.0.st().gemm_f_fallbacks += 1; }
+        let f = !int8 || batch_miss_fallback || (self.0.coop_i8 == 0 && !self.0.dp4);
         let r2 = self.0.rdna2 && !self.0.mm && std::env::var_os("STRATA_VK_NO_R2_GEMM").is_none();
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
@@ -2132,8 +2295,15 @@ fn down_split(rows: usize, cols: usize, k: usize) -> usize {
     split
 }
 
-/// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
-fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
+/// Specialization of the router top-k kernels (R = 8 up to 256 experts, 16 otherwise; PRECISE = 1 for Mellum FP64/df).
+fn topk_spec(n: usize, precise: bool) -> &'static [u32] {
+    match (n <= 256, precise) {
+        (true, false) => &[0, 8],
+        (false, false) => &[],
+        (true, true) => &[0, 8, 1],
+        (false, true) => &[0, 16, 1],
+    }
+}
 
 /// GPU span of a flush in timestamp ticks: from the first dispatch's start to the last one's end. 0 for a flush with no dispatches.
 fn flush_span(t: &[u64], n: usize) -> u64 {
@@ -2174,8 +2344,117 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
     Some(total.saturating_sub(dec(dev.join("mem_info_vram_used"))?))
 }
 
+/// Matches pinned llama.cpp `ggml_vk_should_use_mmvq` (7b923e60, ggml-vulkan.cpp:8274-8362)
+/// for Mellum `Q8_0` and K-quants (`Q2_K`..`Q6_K`). Returns `true` when the float GEMV path
+/// should be selected instead of `Q8_1` integer-dot MMVQ.
+///
+/// Intentionally retained conservative differences (no device-architecture enum cached in `Inner`):
+/// - Pre-Turing NVIDIA `Q8_0` and AMD GCN `Q8_0` fall back to float at `cols <= 4096` / `>= 2048`.
+/// - Intel Xe2 on Windows proprietary driver falls back to float (perf-only heuristic).
+pub(crate) fn vk_kquant_float_gemv(
+    mellum: bool,
+    dp4: bool,
+    vendor_id: u32,
+    intel_win_prop: bool,
+    ty: GgmlType,
+    cols: usize,
+    tokens: usize,
+) -> bool {
+    if !mellum_q8_1_input(mellum, ty) {
+        return false;
+    }
+    if !dp4 {
+        return true;
+    }
+    use GgmlType::*;
+    const VK_VENDOR_NVIDIA: u32 = 0x10DE;
+    const VK_VENDOR_AMD: u32 = 0x1002;
+    const VK_VENDOR_INTEL: u32 = 0x8086;
+    const VK_VENDOR_ARM: u32 = 0x13B5;
+    const VK_VENDOR_QUALCOMM: u32 = 0x5143;
+
+    if vendor_id == VK_VENDOR_ARM || vendor_id == VK_VENDOR_QUALCOMM {
+        return true;
+    }
+    if ty == Q6K && vendor_id != VK_VENDOR_INTEL {
+        return true;
+    }
+    if tokens > 1 {
+        return false;
+    }
+    match vendor_id {
+        VK_VENDOR_NVIDIA => match ty {
+            Q2K | Q3K => false,
+            Q8_0 | Q4K | Q5K => cols <= 4096,
+            _ => false,
+        },
+        VK_VENDOR_AMD => match ty {
+            _ if cols < 2048 => true,
+            Q8_0 => true,
+            _ => false,
+        },
+        VK_VENDOR_INTEL => {
+            if intel_win_prop {
+                return true;
+            }
+            cols < 2048
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn mellum_q8_1_input(mellum: bool, ty: GgmlType) -> bool {
+    mellum && (ty == GgmlType::Q8_0 || crate::cuda::kquant_mmvq(ty))
+}
+
+/// Conservative `moe_gemv_f` dispatch policy informed by RS-VK-03:
+/// - `SpecId 5 = VEC_X` (aligned vec4 activation loads, matching #710).
+/// - `SpecId 6 = local_size_x_id` (32 on wave32 untiled, 64 on wave64 untiled or iGPU tiled, 256 on dGPU/wave64 tiled).
+/// - `SpecId 7 = TILED`: enabled only for Mellum-eligible per-route, narrow-column projections
+///   (`xg == 1 && cols < 2048 && moe_rpw_num > 0`), reusing #427's `moe_rpw_num` (`STRATA_VK_MOE_RPW_NUM`, default 8192).
+///   Untiled dispatches keep `TILED = false` so the outer row loop is dead-code eliminated (avoiding BF16 register spills on Xe).
+fn moe_gemv_f_dispatch(
+    mellum: bool, moe_rpw_num: usize, wave64: bool, igpu: bool,
+    rows: usize, cols: usize, xg: usize, x: u64, x_stride: usize,
+) -> (bool, u32, bool, usize, usize) {
+    let vec_x = x % 16 == 0 && x_stride % 4 == 0;
+    let tile = mellum && xg == 1 && cols < 2048 && moe_rpw_num > 0;
+    let (wgs, rpw, tiled) = if tile {
+        let wgs = if wave64 { 256u32 } else if igpu { 64 } else { 256 };
+        let rpw = (moe_rpw_num / cols).clamp(1, 8);
+        (wgs, rpw, true)
+    } else {
+        let wgs = if wave64 { 64u32 } else { 32 };
+        (wgs, 1usize, false)
+    };
+    let wpb = (wgs / 32) as usize;
+    (vec_x, wgs, tiled, rpw, rows.div_ceil(wpb * rpw))
+}
+
+/// Vulkan `quant_q8` activation mode and cache-key discriminator:
+/// - `0`: Generic (`Q8_1 = false`, `Q8_1_SUM32 = false`)
+/// - `1`: Q8_1 with per-16 sums (`Q8_1 = true`, `Q8_1_SUM32 = false`: `Q2_K` only — `MIN && KS == 16`)
+/// - `2`: Q8_1 with binary16 `sum32 * d` (`Q8_1 = true`, `Q8_1_SUM32 = true`: `Q4_K`, `Q5_K`, and non-`MIN` `Q8_0`, `Q3_K`, `Q6_K`)
+///
+/// Non-`MIN` formats never read `xsum`, and `xq`/`xd` are bit-identical between modes `1` and `2`,
+/// so consolidating them under mode `2` eliminates unnecessary cache misses and F16 GEMM fallbacks
+/// in mixed-quant `SAME_X` batches while preserving separate per-16 sums for `Q2_K`.
+pub(crate) fn vk_q8_mode(mellum: bool, ty: GgmlType) -> u32 {
+    if !mellum_q8_1_input(mellum, ty) { return 0; }
+    if ty == GgmlType::Q2K { 1 } else { 2 }
+}
+
 #[allow(unused_variables)]
 impl Backend for Vk {
+    fn set_mellum_projections(&mut self) { self.6 = true; }
+    fn gemv_input(&self, ty: GgmlType) -> crate::backend::GemvInput {
+        if ty.float_x() || mellum_q8_1_input(self.6, ty) {
+            crate::backend::GemvInput::F32
+        } else {
+            crate::backend::GemvInput::Q8_32
+        }
+    }
+
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
     fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && self.mmq_ty(ty) }
@@ -2184,6 +2463,11 @@ impl Backend for Vk {
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
     }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
+        {
+            let mut st = self.0.st();
+            st.shared = true;
+            st.batch_q8_1.clear();
+        }
         let v = Vk(
             self.0.clone(),
             self.1.clone(),
@@ -2191,6 +2475,7 @@ impl Backend for Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            self.6,
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         Ok(Box::new(v))
@@ -2252,6 +2537,7 @@ impl Backend for Vk {
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         if st.step_pos.is_some_and(|(a, _)| dst.addr() + off as u64 == a) { st.step_pos = None; }
         // A small copy goes inline into the open command buffer, with no staging round trip and no wait: the next
         // submit (a graph replay or a flush) carries it.
@@ -2353,6 +2639,7 @@ impl Backend for Vk {
         ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
         if bytes == 0 { return Ok(()); }
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         let (s, so) = st.find(src.addr() + src_off as u64, bytes)?;
         let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
         let cb = self.0.cb(&mut st)?;
@@ -2369,6 +2656,7 @@ impl Backend for Vk {
         let tail = len % 4;
         {
             let mut st = self.0.st();
+            st.batch_q8_1.clear();
             let (b, o) = st.find(dst.addr(), len)?;
             ensure!(o % 4 == 0, "memset: offset {o} is not 4-byte aligned");
             if len >= 4 {
@@ -2454,11 +2742,13 @@ impl Backend for Vk {
                     let mut st = self.inner.st();
                     st.batch = self.prev;
                     if !self.prev { st.batch_xq_used = false; }
+                    st.batch_q8_1.clear();
                 }
             }
         }
         let prev = {
             let mut st = self.0.st();
+            st.batch_q8_1.clear();
             let prev = std::mem::replace(&mut st.batch, true);
             if !prev { st.batch_xq_used = false; }
             prev
@@ -2468,6 +2758,7 @@ impl Backend for Vk {
         let mut st = self.0.st();
         st.batch = prev;
         st.batch_xq_used = false;
+        st.batch_q8_1.clear();
         guard.active = false;
         let cb = self.0.cb(&mut st)?;
         self.0.barrier(cb, false);
@@ -2538,6 +2829,7 @@ impl Backend for Vk {
             return Ok(());
         }
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         ensure!(!st.beside, "htod_side_many inside beside");
         let mut runs: Vec<((vk::Buffer, vk::Buffer), Vec<vk::BufferCopy>)> = vec![];
         let mut bytes = 0;
@@ -2657,6 +2949,7 @@ impl Backend for Vk {
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut st = self.0.st();
+        st.batch_q8_1.clear();
         if let Some(&g) = st.graphs.get(&key) { return self.0.enqueue_cb(&mut st, Some(g)); }
         if std::env::var_os("STRATA_NO_GRAPH").is_some() { drop(st); return f(); }
         let c = unsafe { self.0.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(st.gpool)
@@ -2669,6 +2962,7 @@ impl Backend for Vk {
         let r = f();
         let mut st = self.0.st();
         st.rec = None;
+        st.batch_q8_1.clear();
         self.0.end_cond(&mut st, c);
         unsafe { self.0.dev.end_command_buffer(c) }?;
         if let Err(e) = r { unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) }; return Err(e); }
@@ -2746,37 +3040,42 @@ impl Backend for Vk {
             let spec = [&spec[..], &[32 * wpb as u32, r as u32]].concat();
             return self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
         }
-        if w.ty.float_x() {
+        if w.ty.float_x() || self.mellum_q8_float_gemv(w.ty, w.cols, nt) {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
+            let xs = x_stride.max(w.cols);
             spec.push(32 * wpb as u32);
             // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
-            if x % 16 == 0 && x_stride % 4 == 0 { spec.push(1); }
-            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+            if x % 16 == 0 && xs % 4 == 0 { spec.push(1); }
+            self.invalidate_batch_q8_1_overlap(y, f32_span_bytes(nt, y_stride.max(w.rows), w.rows));
+            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(xs as u32), &(y_stride.max(w.rows) as u32), &nc, &(w.rows as u32), &w.scale]);
         }
-        let xq = if xq != 0 { xq } else {
+        let xq = if xq != 0 && !mellum_q8_1_input(self.6, w.ty) { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
-            self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
+            self.quant_projection(w.ty, x, x_stride.max(w.cols), w.cols, nt)?;
             self.1.addr()
         };
         let split = self.gemv_split(w.rows, w.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.invalidate_batch_q8_1_overlap(y, f32_span_bytes(nt, y_stride.max(w.rows), w.rows));
         self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
-        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
+        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || self.mellum_q8_float_gemv(a.ty, a.cols, nt) {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
         }
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 { xq } else {
+        let xq = if xq != 0 && !mellum_q8_1_input(self.6, a.ty) { xq } else {
             ensure!(nt * a.cols * 9 / 8 <= XQ, "gemvq2: {nt} x {} inputs do not fit the quantized-x buffer", a.cols);
-            self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
+            self.quant_projection(a.ty, x, x_stride, a.cols, nt)?;
             self.1.addr()
         };
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.invalidate_batch_q8_1_overlap(ya, f32_span_bytes(nt, a.rows, a.rows));
+        self.invalidate_batch_q8_1_overlap(yb, f32_span_bytes(nt, b.rows, b.rows));
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &0.0f32])
     }
@@ -2793,6 +3092,8 @@ impl Backend for Vk {
         };
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.invalidate_batch_q8_1_overlap(ya, f32_span_bytes(nt, a.rows, a.rows));
+        self.invalidate_batch_q8_1_overlap(yb, f32_span_bytes(nt, b.rows, b.rows));
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &sc])?;
         Ok(true)
@@ -2805,18 +3106,19 @@ impl Backend for Vk {
         ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 { xq } else {
+        let xq = if xq != 0 && !mellum_q8_1_input(self.6, w.ty) { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv_rows: {nt} x {} do not fit quantized-x buffer", w.cols);
-            self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
+            self.quant_projection(w.ty, x, x_stride.max(w.cols), w.cols, nt)?;
             self.1.addr()
         };
+        self.invalidate_batch_q8_1_overlap(y, f32_span_bytes(nt, n_rows, n_rows));
         self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
-        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
+        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1), false)
     }
     fn moe_gemv_dup(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
-        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, max_dup)
+        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, max_dup, false)
     }
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()> {
         self.run("dequant", &self.wspec(w.ty), [rows, 1, 1], &[&w.ptr, &out, &gemv_cols(0, w.ty, w.cols)?, &w.scale])
@@ -2902,6 +3204,10 @@ impl Backend for Vk {
     }
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
         self.run("l2_norm", &[], [rows, 1, 1], &[&x, &(n as u32), &(per as u32), &(stride as u32), &eps])
+    }
+    fn rope_table(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, fr: u64, gain: f32) -> anyhow::Result<()> {
+        ensure!(per > 0 && heads % per == 0 && n_rot > 0 && n_rot <= stride && n_rot % 2 == 0, "invalid prepared RoPE shape");
+        self.run("rope_table", &[], [heads / per, 1, 1], &[&x, &step, &fr, &(stride as u32), &(per as u32), &(n_rot as u32), &gain])
     }
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
@@ -3928,13 +4234,23 @@ impl Backend for Vk {
     }
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
-        self.run("router_topk", topk_spec(n), [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
+        self.run("router_topk", topk_spec(n, false), [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
+    }
+    fn router_topk_fp64(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize) -> anyhow::Result<()> {
+        ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
+        self.run("router_topk", topk_spec(n, true), [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &0u32])
     }
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
         let _ = (hid, hmin);
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
         ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        self.run("moe_route", topk_spec(n), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
+        self.run("moe_route", topk_spec(n, false), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
+    }
+    fn moe_route_fp64(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        let _ = (hid, hmin);
+        debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
+        ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
+        self.run("moe_route", topk_spec(n, true), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &0u32])
     }
     fn moe_indirect_supported(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { !self.0.gfx11 && !self.0.igpu }
@@ -3944,10 +4260,14 @@ impl Backend for Vk {
         if mb != 0 { self.0.skip_rest(&mut self.0.st())?; }
         Ok(())
     }
+    fn moe_down_needs_float_input(&self, ty: GgmlType, cols: usize, tokens: usize) -> bool {
+        self.gemv_input(ty) != crate::backend::GemvInput::Q8_32 || self.mellum_q45_down_float_gemv(ty, cols, tokens)
+    }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
-            self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
+        let float_down = self.mellum_q45_down_float_gemv(ty, cols, t);
+        if float_down || t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+            self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t, float_down)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
         // Rows per workgroup as moe_gemv's rows per subgroup: each subgroup takes a slot.
@@ -4032,27 +4352,42 @@ impl Vk {
         }
         None
     }
-    fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
+    fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, tokens: usize, float_down: bool) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
-        let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
+        let (nc, ws, input_rows) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
-        if ty.float_x() {
+        let y_bytes = f32_span_bytes(k, rows, rows);
+        // The reference indexed GEMV selects MMVQ using the token dimension (src1->ne[2]).
+        // Down projections have one distinct activation row per routed expert.
+        if float_down || ty.float_x() || self.mellum_q8_float_gemv(ty, cols, tokens) {
             let z = if pair.is_some() { 2 } else { 1 };
-            let mut vec_spec = [1; 6];
-            vec_spec[..ws.len()].copy_from_slice(&ws);
-            // Every activation row must start at a 16-byte boundary. Omit VEC_X for the scalar pipeline.
-            let spec = if x % 16 == 0 && x_stride % 4 == 0 { &vec_spec[..] } else { &ws[..] };
-            return self.run("moe_gemv_f", spec, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
-                &(x_stride as u32), &(rows as u32), &nc, &(xg as u32)]);
+            let (vec_x, wgs, tiled, rpw, grid_x) = moe_gemv_f_dispatch(
+                self.6, self.0.moe_rpw_num, self.0.wave64, self.0.igpu, rows, cols, xg, x, x_stride,
+            );
+            // Keep upstream #710's exact spec keys for non-tiled wave32 dispatches so scalar/vec4
+            // pipelines share the generic key without duplicating defaults.
+            let spec = if tiled {
+                [&ws[..], &[vec_x as u32, wgs, 1]].concat()
+            } else if self.0.wave64 {
+                [&ws[..], &[vec_x as u32, wgs]].concat()
+            } else if vec_x {
+                [&ws[..], &[1]].concat()
+            } else {
+                ws.to_vec()
+            };
+            self.invalidate_batch_q8_1_overlap(y, y_bytes);
+            if pair.is_some() { self.invalidate_batch_q8_1_overlap(y.wrapping_add(y2 as u64), y_bytes); }
+            return self.run("moe_gemv_f", &spec, [grid_x, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
+                &(x_stride as u32), &(rows as u32), &nc, &(xg as u32), &(rpw as u32)]);
         }
-        let xq = if xq != 0 { xq } else {
-            ensure!(ntok * cols * 9 / 8 <= XQ, "moe_gemv: {ntok} x {cols} inputs do not fit the quantized-x buffer");
-            self.quant_xq(x, x_stride, cols, ntok, self.1.addr())?;
+        let xq = if xq != 0 && !mellum_q8_1_input(self.6, ty) { xq } else {
+            ensure!(input_rows * cols * 9 / 8 <= XQ, "moe_gemv: {input_rows} x {cols} inputs do not fit the quantized-x buffer");
+            self.quant_projection(ty, x, x_stride, cols, input_rows)?;
             self.1.addr()
         };
         // Two tokens (an MTP verify step) share an expert in about one MoE call of five: the one-slot kernel reads it twice (the
         // second read comes from the L2) and is faster than the deduplicating variant, which costs registers and two barriers.
-        let max_nm = match max_dup.min(17) {
+        let max_nm = match tokens.min(17) {
             0..=2 => 1u32,
             3..=4 => 4,
             5..=8 => 8,
@@ -4065,8 +4400,10 @@ impl Vk {
             (4096 / cols).max(1)
         };
         let z = if pair.is_some() { 2 } else { 1 };
+        self.invalidate_batch_q8_1_overlap(y, y_bytes);
+        if pair.is_some() { self.invalidate_batch_q8_1_overlap(y.wrapping_add(y2 as u64), y_bytes); }
         self.run("moe_gemv_q", &spec, [rows.div_ceil(8 * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
-            &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
+            &(rows as u32), &nc, &(xg as u32), &(input_rows as u32), &(rpw as u32)])
     }
 }
 
@@ -5317,8 +5654,8 @@ mod tests {
             vk.memset(&y_ref).unwrap();
             vk.memset(&y_got).unwrap();
             // Reference: max_dup = 1 (no dedup, single-slot path) vs max_dup = 4 (ballot dedup + preload2 + rpw > 1)
-            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_ref.addr(), None, xq_b.addr(), 1).unwrap();
-            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_got.addr(), None, xq_b.addr(), 4).unwrap();
+            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_ref.addr(), None, xq_b.addr(), 1, false).unwrap();
+            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_got.addr(), None, xq_b.addr(), 4, false).unwrap();
             assert_eq!(read_f32(&vk, &y_got, ids.len() * rows), read_f32(&vk, &y_ref, ids.len() * rows),
                 "moe_gemv_q mismatch ty={:?} {}x{} xg={}", ty, rows, cols, xg);
         }
@@ -6863,4 +7200,1082 @@ fn vulkan_batch_quant_xq_scratch_ordering() {
         }
         gpu.graph_clear().unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires Intel Vulkan hardware with signed integer dot products"]
+fn mellum_vulkan_expert_down_dispatch() -> anyhow::Result<()> {
+    const TOP_K: usize = 8;
+    const ROWS: usize = 4;
+    for (mellum, cols, tokens, kernel) in [
+        (true, 896, 1, "moe_gemv_f"),
+        (true, 896, 2, "moe_gemv_q"),
+        (true, 2304, 1, "moe_gemv_q"),
+        (true, 2304, 2, "moe_gemv_q"),
+        (false, 896, 1, "moe_gemv_q"),
+    ] {
+        for resident in [TOP_K, 3] {
+            let mut vk = Vk::new(0)?;
+            let vendor = unsafe { vk.0.instance.get_physical_device_properties(vk.0.pd) }.vendor_id;
+            ensure!(vendor == 0x8086 && vk.0.dp4, "requires Intel Vulkan with signed integer dot products");
+            if mellum { vk.set_mellum_projections(); }
+            let gpu = &vk as &dyn Backend;
+            let routes = tokens * TOP_K;
+            let stride = ROWS * (cols / 32) * 34;
+            let mut weights = vec![1u8; TOP_K * stride];
+            for block in weights.chunks_exact_mut(34) {
+                block[..2].copy_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
+            }
+            let input: Vec<_> = (0..routes).flat_map(|i| std::iter::repeat_n((i + 1) as f32, cols)).collect();
+            let slots: Vec<_> = (0..routes).map(|i| {
+                let expert = i % TOP_K;
+                if expert < resident { expert as i32 } else { -1 }
+            }).collect();
+            let weights_buf = gpu.zeros::<u8>(weights.len())?;
+            let input_buf = gpu.zeros::<f32>(input.len())?;
+            let slots_buf = gpu.zeros::<i32>(routes)?;
+            let expert_out = gpu.zeros::<f32>(routes * ROWS)?;
+            let output = gpu.zeros::<f32>(tokens * ROWS)?;
+            let routing_weights = gpu.zeros::<f32>(routes)?;
+            let step = gpu.zeros::<i32>(2)?;
+            gpu.put(&weights, &weights_buf, 0)?;
+            gpu.put(&input, &input_buf, 0)?;
+            gpu.put(&slots, &slots_buf, 0)?;
+            gpu.put(&[1.0f32 / TOP_K as f32; TOP_K].repeat(tokens), &routing_weights, 0)?;
+
+            // A fresh device's kernel cache identifies the pipeline recorded by the real dispatch.
+            // Missing slots take the explicit-handoff path, where the GPU combine has no CPU mailbox.
+            vk.moe_down_combine(GgmlType::Q8_0, ROWS, cols, weights_buf.addr(), stride, slots_buf.addr(), TOP_K,
+                input_buf.addr(), expert_out.addr(), 0, output.addr(), routing_weights.addr(), 0, 0, 0, 0, step.addr(), tokens)?;
+            let pipeline_names: Vec<_> = vk.0.st().pipes.keys()
+                .filter_map(|(name, _)| matches!(*name, "moe_gemv_f" | "moe_gemv_q" | "moe_down_combine").then_some(*name))
+                .collect();
+            assert_eq!(pipeline_names, [kernel], "{cols} columns, {tokens} tokens, {resident} resident, Mellum={mellum}");
+            let actual = gpu.get::<f32>(&expert_out, 0, routes * ROWS)?;
+            for (i, rows) in actual.chunks_exact(ROWS).enumerate() {
+                let expected = if slots[i] < 0 { 0.0 } else { ((i + 1) * cols) as f32 };
+                assert!(rows.iter().all(|&x| (x - expected).abs() <= 0.001 * expected), "route {i}: {rows:?} vs {expected}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
+    use crate::backend::INDIRECT_STRIDE_FLAG;
+
+    const TOP_K: usize = 8;
+    const ROWS: usize = 133;
+    const WEIGHT_OFFSET: usize = 32;
+    let mut max_error = 0.0f32;
+    let mut cases = 0;
+    for ty in [GgmlType::Q4_0, GgmlType::Q5_0] {
+        let code_count = if ty == GgmlType::Q4_0 { 16 } else { 32 };
+        for (mellum, cols, tokens, float) in [
+            (true, 896, 1, true),
+            (true, 896, 2, false),
+            (true, 2304, 1, false),
+            (true, 2304, 2, false),
+            (false, 896, 1, false),
+        ] {
+            let mut vk = Vk::new(0)?;
+            let vendor = unsafe { vk.0.instance.get_physical_device_properties(vk.0.pd) }.vendor_id;
+            ensure!(vendor == 0x8086 && vk.0.dp4, "requires Intel Vulkan with signed integer dot products");
+            if mellum { vk.set_mellum_projections(); }
+            let gpu = &vk as &dyn Backend;
+            assert_eq!(gpu.moe_down_needs_float_input(ty, cols, tokens), float);
+            assert_eq!(gpu.gemv_input(ty), crate::backend::GemvInput::Q8_32);
+
+            let routes = tokens * TOP_K;
+            let row_bytes = cols / 32 * ty.block_bytes();
+            let slot_stride = (WEIGHT_OFFSET + ROWS * row_bytes).next_multiple_of(32);
+            let mut weights = vec![0u8; TOP_K * slot_stride];
+            let mut dequantized = vec![vec![0.0f32; cols]; TOP_K * ROWS];
+            for (expert, slot) in weights.chunks_exact_mut(slot_stride).enumerate() {
+                let matrix = &mut slot[WEIGHT_OFFSET..][..ROWS * row_bytes];
+                for (row, bytes) in matrix.chunks_exact_mut(row_bytes).enumerate() {
+                    for (b, block) in bytes.chunks_exact_mut(ty.block_bytes()).enumerate() {
+                        let scale = (1 + (expert + row + b) % 7) as f32 / 64.0;
+                        block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+                        let codes: [u8; 32] = std::array::from_fn(|j| ((j * 13 + b * 7 + row * 5 + expert * 3) % code_count) as u8);
+                        let codes_start = if code_count == 32 {
+                            let hi = codes.iter().enumerate().fold(0u32, |hi, (j, &q)| hi | (u32::from(q >> 4) << j));
+                            block[2..6].copy_from_slice(&hi.to_le_bytes());
+                            6
+                        } else {
+                            2
+                        };
+                        for j in 0..16 {
+                            block[codes_start + j] = (codes[j] & 15) | ((codes[j + 16] & 15) << 4);
+                        }
+                    }
+                    // GGUF block dequantization followed by an independent f64 dot is the floating reference.
+                    crate::quant::dequant_row(ty, bytes, &mut dequantized[expert * ROWS + row]);
+                }
+            }
+            let input: Vec<f32> = (0..routes * cols).map(|i| {
+                let route = i / cols;
+                let b = i % cols / 32;
+                let j = i % 32;
+                if j == 0 { return 127.0 / 64.0; }
+                let q = ((j * 19 + b * 3 + route * 17) % 251) as f32 - 125.0;
+                // Integer control cases are exactly Q8-representable. Float cases distinguish raw from quantized input.
+                (q + if float { 0.25 } else { 0.0 }) / 64.0
+            }).collect();
+            let weights_buf = gpu.zeros::<u8>(weights.len())?;
+            let input_buf = gpu.zeros::<f32>(input.len())?;
+            let address_buf = gpu.zeros::<u64>(TOP_K)?;
+            let routing_weights = gpu.zeros::<f32>(routes)?;
+            let step = gpu.zeros::<i32>(2)?;
+            gpu.put(&weights, &weights_buf, 0)?;
+            gpu.put(&input, &input_buf, 0)?;
+            let addresses: Vec<_> = (0..TOP_K).rev().map(|e| weights_buf.addr() + (e * slot_stride) as u64).collect();
+            gpu.put(&addresses, &address_buf, 0)?;
+            gpu.put(&[1.0f32 / TOP_K as f32; TOP_K].repeat(tokens), &routing_weights, 0)?;
+            let poison_q = if float { Some(gpu.zeros::<u8>(routes * cols * 9 / 8)?) } else { None };
+
+            for indirect in [false, true] {
+                let (w, stride) = if indirect {
+                    (address_buf.addr(), INDIRECT_STRIDE_FLAG | WEIGHT_OFFSET)
+                } else {
+                    (weights_buf.addr() + WEIGHT_OFFSET as u64, slot_stride)
+                };
+                for resident in [TOP_K, 3] {
+                    let slots: Vec<i32> = (0..routes).map(|i| {
+                        let expert = (i + i / TOP_K * 3) % TOP_K;
+                        if expert >= resident { -1 }
+                        else if indirect { (TOP_K - 1 - expert) as i32 }
+                        else { expert as i32 }
+                    }).collect();
+                    let slots_buf = gpu.zeros::<i32>(routes)?;
+                    let expert_out = gpu.zeros::<f32>(routes * ROWS)?;
+                    let output = gpu.zeros::<f32>(tokens * ROWS)?;
+                    gpu.put(&slots, &slots_buf, 0)?;
+                    vk.moe_down_combine(ty, ROWS, cols, w, stride, slots_buf.addr(), TOP_K, input_buf.addr(), expert_out.addr(),
+                        poison_q.as_ref().map_or(0, Buf::addr), output.addr(), routing_weights.addr(), 0, 0, 0, 0, step.addr(), tokens)?;
+                    let pipes: Vec<_> = vk.0.st().pipes.keys()
+                        .filter(|(name, _)| matches!(*name, "moe_gemv_f" | "moe_gemv_q" | "moe_down_combine"))
+                        .cloned().collect();
+                    let names: Vec<_> = pipes.iter().map(|(name, _)| *name).collect();
+                    let case = (ty, cols, tokens, mellum, indirect, resident);
+                    assert_eq!(names, [if float { "moe_gemv_f" } else { "moe_gemv_q" }], "{case:?}");
+                    if float {
+                        let (_, expected_wgs, expected_tiled, _, _) = moe_gemv_f_dispatch(
+                            mellum, vk.0.moe_rpw_num, vk.0.wave64, vk.0.igpu, ROWS, cols, 1, input_buf.addr(), cols,
+                        );
+                        assert_eq!(&pipes[0].1[5..], &[1, expected_wgs, expected_tiled as u32], "{case:?} unexpected moe_gemv_f spec");
+                    }
+                    let actual = gpu.get::<f32>(&expert_out, 0, routes * ROWS)?;
+                    let combined = gpu.get::<f32>(&output, 0, tokens * ROWS)?;
+                    let mut expected_sum = vec![0.0; combined.len()];
+                    for (route, actual) in actual.chunks_exact(ROWS).enumerate() {
+                        let token = route / TOP_K;
+                        let expert = (route + token * 3) % TOP_K;
+                        for (row, &got) in actual.iter().enumerate() {
+                            let w = &dequantized[expert * ROWS + row];
+                            let x = &input[route * cols..][..cols];
+                            let expected = if slots[route] < 0 { 0.0 } else {
+                                w.iter().zip(x).map(|(&w, &x)| f64::from(w) * f64::from(x)).sum::<f64>() as f32
+                            };
+                            let error = (got - expected).abs();
+                            max_error = max_error.max(error);
+                            assert!(error <= 1e-4, "{case:?} route {route} row {row}: {got} vs {expected}");
+                            expected_sum[token * ROWS + row] += expected / TOP_K as f32;
+                        }
+                    }
+                    for (got, expected) in combined.into_iter().zip(expected_sum) {
+                        assert!((got - expected).abs() <= 1e-4, "{case:?} combined: {got} vs {expected}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    // Unaligned float activation (x % 16 != 0) must fall back to scalar loads (VEC_X = 0) with identical dots.
+    {
+        let mut vk = Vk::new(0)?;
+        vk.set_mellum_projections();
+        let gpu = &vk as &dyn Backend;
+        let (ty, cols) = (GgmlType::Q4_0, 896usize);
+        let row_bytes = cols / 32 * ty.block_bytes();
+        let slot_stride = (ROWS * row_bytes).next_multiple_of(32);
+        let mut weights = vec![0u8; TOP_K * slot_stride];
+        let mut deq = vec![0.0f32; cols];
+        for (expert, slot) in weights.chunks_exact_mut(slot_stride).enumerate() {
+            for (row, bytes) in slot[..ROWS * row_bytes].chunks_exact_mut(row_bytes).enumerate() {
+                for (b, block) in bytes.chunks_exact_mut(ty.block_bytes()).enumerate() {
+                    let scale = (1 + (expert + row + b) % 5) as f32 / 64.0;
+                    block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+                    for j in 0..16 { block[2 + j] = (((j + b + row + expert) & 15) | (((j * 3 + expert) & 15) << 4)) as u8; }
+                }
+            }
+        }
+        let mut padded_in = vec![0.0f32; 1 + TOP_K * cols];
+        for (i, dst) in padded_in[1..].iter_mut().enumerate() { *dst = ((i % 29) as f32 - 14.0) / 16.0; }
+        let weights_buf = gpu.zeros::<u8>(weights.len())?;
+        let input_buf = gpu.zeros::<f32>(padded_in.len())?;
+        let slots_buf = gpu.zeros::<i32>(TOP_K)?;
+        let expert_out = gpu.zeros::<f32>(TOP_K * ROWS)?;
+        let output = gpu.zeros::<f32>(ROWS)?;
+        let routing_weights = gpu.zeros::<f32>(TOP_K)?;
+        let step = gpu.zeros::<i32>(2)?;
+        gpu.put(&weights, &weights_buf, 0)?;
+        gpu.put(&padded_in, &input_buf, 0)?;
+        gpu.put(&(0..TOP_K as i32).collect::<Vec<_>>(), &slots_buf, 0)?;
+        gpu.put(&[1.0f32 / TOP_K as f32; TOP_K], &routing_weights, 0)?;
+        vk.moe_down_combine(ty, ROWS, cols, weights_buf.addr(), slot_stride, slots_buf.addr(), TOP_K,
+            input_buf.addr() + 4, expert_out.addr(), 0, output.addr(), routing_weights.addr(), 0, 0, 0, 0, step.addr(), 1)?;
+        let pipes: Vec<_> = vk.0.st().pipes.keys()
+            .filter(|(name, _)| matches!(*name, "moe_gemv_f" | "moe_gemv_q" | "moe_down_combine"))
+            .cloned().collect();
+        assert_eq!(pipes.len(), 1);
+        assert_eq!(pipes[0].0, "moe_gemv_f");
+        let (_, expected_wgs, expected_tiled, _, _) = moe_gemv_f_dispatch(
+            true, vk.0.moe_rpw_num, vk.0.wave64, vk.0.igpu, ROWS, cols, 1, input_buf.addr() + 4, cols,
+        );
+        assert_eq!(&pipes[0].1[5..], &[0, expected_wgs, expected_tiled as u32], "unaligned x must disable vec4 loads");
+        let actual = gpu.get::<f32>(&expert_out, 0, TOP_K * ROWS)?;
+        for expert in 0..TOP_K {
+            let x = &padded_in[1 + expert * cols..][..cols];
+            for row in 0..ROWS {
+                let bytes = &weights[expert * slot_stride + row * row_bytes..][..row_bytes];
+                crate::quant::dequant_row(ty, bytes, &mut deq);
+                let expected = deq.iter().zip(x).map(|(&w, &x)| f64::from(w) * f64::from(x)).sum::<f64>() as f32;
+                let error = (actual[expert * ROWS + row] - expected).abs();
+                max_error = max_error.max(error);
+                assert!(error <= 1e-4, "unaligned expert {expert} row {row}: {} vs {expected}", actual[expert * ROWS + row]);
+            }
+        }
+        cases += 1;
+    }
+    eprintln!("Mellum Q4_0/Q5_0 Vulkan expert downs: {cases} cases, max dot error {max_error}");
+    Ok(())
+}
+
+#[test]
+fn mellum_vulkan_moe_gemv_f_dispatch_policy() {
+    // Narrow per-route down (xg == 1, cols < 2048): tiled on Mellum with #427's moe_rpw_num.
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  2304, 896,  1, 16, 896), (true,  64,  true,  8, 144));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, false, 2304, 896,  1, 16, 896), (true,  256, true,  8, 36));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, true,  false, 2304, 896,  1, 16, 896), (true,  256, true,  8, 36));
+    // Unaligned activation address or stride disables VEC_X while preserving conservative tiling.
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  2304, 896,  1, 20, 896), (false, 64,  true,  8, 144));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  2304, 896,  1, 16, 897), (false, 64,  true,  8, 144));
+    // Shared activations (xg > 1) and wide projections (cols >= 2048) stay untiled (TILED = false, rpw = 1).
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  640,  2560, 10, 16, 2560), (true, 32, false, 1, 640));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  512,  2048, 8,  16, 2048), (true, 32, false, 1, 512));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  2048, 2048, 1,  16, 2048), (true, 32, false, 1, 2048));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, true,  false, 640,  2560, 10, 16, 2560), (true, 64, false, 1, 320));
+    // STRATA_VK_MOE_RPW_NUM=0 disables tiling cleanly.
+    assert_eq!(moe_gemv_f_dispatch(true, 0,    false, true,  2304, 896,  1, 16, 896), (true, 32, false, 1, 2304));
+    // Non-Mellum keeps untiled execution with wave64-safe workgroup size.
+    assert_eq!(moe_gemv_f_dispatch(false, 8192, false, true, 2304, 896,  1, 16, 896), (true, 32, false, 1, 2304));
+    assert_eq!(moe_gemv_f_dispatch(false, 8192, true,  false, 2304, 896, 1, 16, 896), (true, 64, false, 1, 1152));
+}
+
+#[test]
+fn mellum_vulkan_kquant_q8_1_dispatch() {
+    use GgmlType::*;
+    for ty in [Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
+        assert!(mellum_q8_1_input(true, ty));
+        assert!(!mellum_q8_1_input(false, ty));
+    }
+    for ty in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4NL] {
+        assert!(!mellum_q8_1_input(true, ty));
+        assert!(!mellum_q8_1_input(false, ty));
+        assert_eq!(vk_q8_mode(true, ty), 0);
+    }
+    // Q2_K keeps per-16 sums (mode 1); Q4_K/Q5_K and non-MIN formats (Q8_0, Q3_K, Q6_K) share f16(sum32 * d) (mode 2).
+    assert_eq!(vk_q8_mode(true, Q2K), 1);
+    assert_eq!(vk_q8_mode(false, Q2K), 0);
+    for ty in [Q8_0, Q3K, Q4K, Q5K, Q6K] {
+        assert_eq!(vk_q8_mode(true, ty), 2);
+        assert_eq!(vk_q8_mode(false, ty), 0);
+    }
+}
+
+#[test]
+fn mellum_vulkan_vendor_mmvq_dispatch() {
+    use GgmlType::*;
+    const NV: u32 = 0x10DE;
+    const AMD: u32 = 0x1002;
+    const INTEL: u32 = 0x8086;
+    const ARM: u32 = 0x13B5;
+
+    // Non-Mellum and ordinary Q4/Q5 never take this predicate.
+    assert!(!vk_kquant_float_gemv(false, false, INTEL, true, Q2K, 2304, 1));
+    assert!(!vk_kquant_float_gemv(true, false, INTEL, false, Q4_0, 896, 1));
+
+    // No signed integer dot -> float fallback on every vendor.
+    for v in [NV, AMD, INTEL, ARM] {
+        for ty in [Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
+            assert!(vk_kquant_float_gemv(true, false, v, false, ty, 2304, 1));
+            assert!(vk_kquant_float_gemv(true, false, v, false, ty, 2304, 4));
+        }
+    }
+
+    // Width 2304, single token (t = 1) with dp4.
+    assert!(!vk_kquant_float_gemv(true, true, NV, false, Q2K, 2304, 1));
+    assert!(!vk_kquant_float_gemv(true, true, NV, false, Q3K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q4K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q5K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q6K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q8_0, 2304, 1));
+
+    assert!(!vk_kquant_float_gemv(true, true, AMD, false, Q2K, 2304, 1));
+    assert!(!vk_kquant_float_gemv(true, true, AMD, false, Q4K, 2304, 1));
+    assert!(!vk_kquant_float_gemv(true, true, AMD, false, Q5K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, AMD, false, Q6K, 2304, 1));
+    assert!(vk_kquant_float_gemv(true, true, AMD, false, Q8_0, 2304, 1));
+
+    for ty in [Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
+        assert!(!vk_kquant_float_gemv(true, true, INTEL, false, ty, 2304, 1));
+        assert!(vk_kquant_float_gemv(true, true, INTEL, false, ty, 896, 1));
+        assert!(vk_kquant_float_gemv(true, true, INTEL, true, ty, 2304, 1));
+    }
+
+    // Batched (t > 1): MMVQ for all except non-Intel Q6_K and ARM.
+    for ty in [Q8_0, Q2K, Q3K, Q4K, Q5K] {
+        assert!(!vk_kquant_float_gemv(true, true, NV, false, ty, 2304, 2));
+        assert!(!vk_kquant_float_gemv(true, true, AMD, false, ty, 2304, 2));
+        assert!(!vk_kquant_float_gemv(true, true, INTEL, true, ty, 2304, 2));
+    }
+    assert!(vk_kquant_float_gemv(true, true, NV, false, Q6K, 2304, 2));
+    assert!(vk_kquant_float_gemv(true, true, AMD, false, Q6K, 2304, 2));
+    assert!(!vk_kquant_float_gemv(true, true, INTEL, false, Q6K, 2304, 2));
+    assert!(vk_kquant_float_gemv(true, true, ARM, false, Q2K, 2304, 2));
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_gemv_f_vec4_and_unaligned() -> anyhow::Result<()> {
+    const ROWS: usize = 64;
+    let mut max_error = 0.0f32;
+    for (cols, nt, unaligned) in [
+        (2304usize, 1usize, false),
+        (2304, 4, false),
+        (896, 1, false),
+        (896, 4, false),
+        (2304, 1, true),
+        (896, 4, true),
+    ] {
+        let mut vk = Vk::new(0)?;
+        vk.set_mellum_projections();
+        let gpu = &vk as &dyn Backend;
+        let x_off = usize::from(unaligned);
+        let weights: Vec<f32> = (0..ROWS * cols).map(|i| ((i * 17 + cols) % 31) as f32 / 16.0 - 1.0).collect();
+        let input: Vec<f32> = (0..x_off + nt * cols).map(|i| ((i * 13 + nt) % 29) as f32 / 16.0 - 0.875).collect();
+        let w_buf = gpu.zeros::<f32>(weights.len())?;
+        let x_buf = gpu.zeros::<f32>(input.len())?;
+        let y_buf = gpu.zeros::<f32>(nt * ROWS)?;
+        gpu.put(&weights, &w_buf, 0)?;
+        gpu.put(&input, &x_buf, 0)?;
+        let w = GpuTensor::new(GgmlType::F32, ROWS, cols, w_buf);
+        gpu.gemvq(&w, x_buf.addr() + (4 * x_off) as u64, cols, 0, y_buf.addr(), ROWS, nt)?;
+        let pipes: Vec<_> = vk.0.st().pipes.keys()
+            .filter(|(name, _)| *name == "gemv_f")
+            .cloned().collect();
+        assert_eq!(pipes.len(), 1, "cols={cols} nt={nt} unaligned={unaligned}");
+        let want_spec: &[u32] = if unaligned { &[nt as u32, 32] } else { &[nt as u32, 32, 1] };
+        assert_eq!(&pipes[0].1[5..], want_spec, "cols={cols} nt={nt} unaligned={unaligned}");
+        let actual = gpu.get::<f32>(&y_buf, 0, nt * ROWS)?;
+        for t in 0..nt {
+            let x = &input[x_off + t * cols..][..cols];
+            for r in 0..ROWS {
+                let wr = &weights[r * cols..][..cols];
+                let expected = wr.iter().zip(x).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>() as f32;
+                let err = (actual[t * ROWS + r] - expected).abs();
+                max_error = max_error.max(err);
+                assert!(err <= 1e-4, "cols={cols} nt={nt} unaligned={unaligned} t={t} r={r}: {} vs {expected}", actual[t * ROWS + r]);
+            }
+        }
+    }
+    eprintln!("Mellum gemv_f vec4/unaligned: max dot error {max_error}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_q8_1_activation() -> anyhow::Result<()> {
+    let mut vk = Vk::new(0)?;
+    vk.set_mellum_projections();
+    let gpu = &vk as &dyn Backend;
+    for cols in [896usize, 2304] {
+        let x: Vec<f32> = (0..2 * cols).map(|i| {
+            let magnitude = 2.713_f32 + (i / 32 % 7) as f32 * 0.193;
+            match i % 32 {
+                0 => -magnitude,
+                j => (j as f32 - 16.125) * magnitude / 19.0,
+            }
+        }).collect();
+        let src = gpu.zeros::<f32>(x.len())?;
+        gpu.put(&x, &src, 0)?;
+        vk.quant_projection(GgmlType::Q8_0, src.addr(), cols, cols, 2)?;
+        let codes = gpu.get::<u8>(&vk.1, 0, x.len())?;
+        let scales = gpu.get::<f32>(&vk.1, x.len() / 4, x.len() / 32)?;
+        for (i, v) in x.chunks_exact(32).enumerate() {
+            let d = v[0].abs() / 127.0;
+            assert_eq!(scales[i].to_bits(), half::f16::from_f32(d).to_f32().to_bits());
+            let want: Vec<_> = v.iter().map(|&value| (value * (1.0 / d)).round() as i8 as u8).collect();
+            assert_eq!(&codes[i * 32..][..32], want, "width {cols}, block {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_rope_tables() -> anyhow::Result<()> {
+    use crate::ops::RopeFreq;
+    let vk = Vk::new(0)?;
+    let gpu = &vk as &dyn Backend;
+    let tables = [
+        RopeFreq::neox(128, 500000.0),
+        RopeFreq::yarn(128, 500000.0, 8192, 16.0, 32.0, 1.0, 1.2772589),
+    ];
+    let x: Vec<f32> = (0..3 * 2 * 128).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
+    for table in &tables {
+        let split: Vec<f32> = table.inv_freq.iter().flat_map(|&f| { let hi = f as f32; [hi, (f - hi as f64) as f32] }).collect();
+        let df = gpu.zeros::<f32>(split.len())?;
+        gpu.put(&split, &df, 0)?;
+        for pos in [0usize, 1, 127, 1023, 1024, 8191, 8192, 32768, 131071] {
+            let dx = gpu.zeros::<f32>(x.len())?;
+            gpu.put(&x, &dx, 0)?;
+            let step = gpu.zeros::<i32>(2)?;
+            gpu.put(&[pos as i32, 0], &step, 0)?;
+            gpu.rope_table(dx.addr(), 128, 6, 2, 128, step.addr(), df.addr(), table.gain)?;
+            gpu.sync()?;
+            let got = gpu.get::<f32>(&dx, 0, x.len())?;
+            let mut want = x.clone();
+            for (h, chunk) in want.chunks_exact_mut(128).enumerate() {
+                table.apply(chunk, pos + h / 2);
+            }
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 2e-5, "gain={} pos={pos} max_err={err}", table.gain);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_router_parity() -> anyhow::Result<()> {
+    let vk = Vk::new(0)?;
+    let gpu = &vk as &dyn Backend;
+    eprintln!("Vulkan fp64={}", vk.0.fp64);
+
+    let expected_logits: [&[u32]; 2] = [
+        &[
+            0x40c4525a, 0xc07d4c86, 0x40241f89, 0xc08364e4, 0xbffacf77, 0xbf8da14d,
+            0x3fca4fd4, 0xc0b31839, 0x405157e6, 0xbe87f914, 0xbf1c4c50, 0xc0d27a90,
+            0x4092c01b, 0x3f8aae7f, 0x3f5b34cf, 0xc04dff43, 0xbf6d89ab,
+        ],
+        &[
+            0xc030414e, 0x421d87a9, 0x41083fdc, 0xc181a4ae, 0x420acbf6, 0xc2825fcc,
+            0x413611f7, 0x424309e1, 0xc26f66ee, 0x42795123, 0xc1836a46, 0x4238d9e1,
+            0xc20c69d0, 0x3dbd7900, 0xc1c60aba, 0x42274cc5, 0xc1020620,
+        ],
+    ];
+    // Hardware exp2 in expf_ vs AVX2 polynomial exp_nonpositive on CPU accounts for 1-5 ULP
+    // (11 ULP near exp(-70) subnormals); ties and all--inf inputs must match bit-for-bit.
+    let mut cases: Vec<(String, Vec<f32>, f32, u32, f32)> = Vec::new();
+    for (idx, bits) in expected_logits.iter().enumerate() {
+        let logits: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+        let (ulp_tol, abs_tol) = if idx == 0 { (4, 1e-7) } else { (12, 1e-12) };
+        cases.push((format!("pinned_{idx}_s0"), logits.clone(), 0.0, ulp_tol, abs_tol));
+        cases.push((format!("pinned_{idx}_s0.7"), logits.clone(), 0.7, ulp_tol, abs_tol));
+        cases.push((format!("pinned_{idx}_s1"), logits, 1.0, ulp_tol, abs_tol));
+    }
+    cases.push(("ties_64".into(), vec![0.0; 64], 0.0, 0, 0.0));
+    let mut near_ties = vec![-10.0f32; 64];
+    for i in 0..16 { near_ties[i * 4] = 1.0; }
+    near_ties[12] = f32::from_bits(1.0f32.to_bits() + 1);
+    near_ties[28] = f32::from_bits(1.0f32.to_bits() - 1);
+    cases.push(("near_ties_64".into(), near_ties, 0.0, 0, 0.0));
+    cases.push(("neg_inf_17".into(), vec![f32::NEG_INFINITY; 17], 0.0, 0, 0.0));
+
+    let mut seed = 0x12345678u32;
+    for r in 0..16 {
+        let logits: Vec<f32> = (0..64).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) as i32 - 32768) as f32 / 1024.0
+        }).collect();
+        cases.push((format!("rand64_{r}"), logits, if r % 2 == 0 { 0.0 } else { 0.7 }, 6, 1e-7));
+    }
+
+    for (name, logits, scale, ulp_tol, abs_tol) in &cases {
+        let n = logits.len();
+        let k = 8usize;
+        let cpu_route = crate::mellum::cpu::route_logits(logits.clone(), k, *scale);
+        let cpu_ids: Vec<i32> = cpu_route.iter().map(|&(id, _)| id as i32).collect();
+        let cpu_wts: Vec<f32> = cpu_route.iter().map(|&(_, w)| w).collect();
+
+        let dp = gpu.zeros::<f32>(n)?;
+        gpu.put(logits, &dp, 0)?;
+        let dids = gpu.zeros::<i32>(k)?;
+        let dwts = gpu.zeros::<f32>(k)?;
+        gpu.router_topk_fp64(dp.addr(), n, k, *scale, dids.addr(), dwts.addr(), 1)?;
+
+        let dtable = gpu.zeros::<i32>(n)?;
+        gpu.put(&(0..n as i32).collect::<Vec<_>>(), &dtable, 0)?;
+        let dids_dec = gpu.zeros::<i32>(k)?;
+        let dwts_dec = gpu.zeros::<f32>(k)?;
+        let dslots = gpu.zeros::<i32>(k)?;
+        let dwh = gpu.zeros::<f32>(k)?;
+        let dh = gpu.zeros::<f32>(16)?;
+        let dstep = gpu.zeros::<i32>(2)?;
+        gpu.moe_route_fp64(dp.addr(), n, k, *scale, dtable.addr(), dids_dec.addr(), dwts_dec.addr(), dslots.addr(), dwh.addr(), dh.addr(), 0, 16, 0, dstep.addr(), 1, 0, 0, 0)?;
+        gpu.sync()?;
+
+        let pf_ids = gpu.get::<i32>(&dids, 0, k)?;
+        let pf_wts = gpu.get::<f32>(&dwts, 0, k)?;
+        let dec_ids = gpu.get::<i32>(&dids_dec, 0, k)?;
+        let dec_wts = gpu.get::<f32>(&dwts_dec, 0, k)?;
+
+        assert_eq!(pf_ids, dec_ids, "{name}: prefill vs decode ids");
+        assert_eq!(pf_wts.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), dec_wts.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "{name}: prefill vs decode wts");
+        assert_eq!(pf_ids, cpu_ids, "{name}: cpu vs gpu ids");
+        let max_ulp = pf_wts.iter().zip(&cpu_wts).map(|(a, b)| a.to_bits().abs_diff(b.to_bits())).max().unwrap_or(0);
+        let max_abs = pf_wts.iter().zip(&cpu_wts).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("ALIGNED {name}: id_ok=true max_ulp={max_ulp} max_abs={max_abs:.3e}");
+        if max_ulp > *ulp_tol {
+            for (i, ((id, g), c)) in pf_ids.iter().zip(&pf_wts).zip(&cpu_wts).enumerate() {
+                eprintln!("  [{i}] id={id} gpu={g:.9} ({:#010x}) cpu={c:.9} ({:#010x}) ulp={}", g.to_bits(), c.to_bits(), g.to_bits().abs_diff(c.to_bits()));
+            }
+        }
+        assert!(max_ulp <= *ulp_tol && max_abs <= *abs_tol, "{name}: max_ulp={max_ulp} (tol {ulp_tol}), max_abs={max_abs:.3e} (tol {abs_tol:.3e})");
+    }
+    Ok(())
+}
+
+#[test]
+fn mellum_vulkan_batch_q8_1_reuse_contract() {
+    const SCRATCH: u64 = 0x1_0000_0000;
+    const SRC_A: u64 = 0x2_0000_0000;
+    const SRC_B: u64 = 0x2_0010_0000;
+    let mut state = BatchQ8_1State::default();
+
+    // Outside batch: never records and never hits.
+    let k1 = BatchQ8_1Key::new(SRC_A, 2304, 1, 2304, BATCH_XQ_FMT_Q8_1);
+    state.record(false, false, false, SCRATCH, k1);
+    assert_eq!(state, BatchQ8_1State::default());
+    assert!(!state.is_hit(false, false, false, SCRATCH, k1));
+
+    // Inside batch: same key hits, and single-row stride normalizes (0 == 2304).
+    state.record(true, false, false, SCRATCH, k1);
+    assert!(state.is_hit(true, false, false, SCRATCH, k1));
+    assert!(state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 0, 1, 2304, BATCH_XQ_FMT_Q8_1)));
+    assert!(state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 4608, 1, 2304, BATCH_XQ_FMT_Q8_1)));
+
+    // Different-key misses: source, input rows, cols, format, scratch address.
+    assert!(!state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_B, 2304, 1, 2304, BATCH_XQ_FMT_Q8_1)));
+    assert!(!state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 2304, 2, 2304, BATCH_XQ_FMT_Q8_1)));
+    assert!(!state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 2304, 1, 2560, BATCH_XQ_FMT_Q8_1)));
+    assert!(!state.is_hit(true, false, false, SCRATCH, BatchQ8_1Key::new(SRC_A, 2304, 1, 2304, 0)));
+    assert!(!state.is_hit(true, false, false, SCRATCH + 4096, k1));
+
+    // Logical token vs expert rows: gate/up (k=8, xg=8 -> input_rows=1) must miss against down (k=8, xg=1 -> input_rows=8).
+    let k_expert_down = BatchQ8_1Key::new(SRC_A, 2304, 8, 2304, BATCH_XQ_FMT_Q8_1);
+    assert!(!state.is_hit(true, false, false, SCRATCH, k_expert_down));
+
+    // Graph recording and shared Vulkan handles conservatively disable reuse.
+    assert!(!state.is_hit(true, true, false, SCRATCH, k1));
+    assert!(!state.is_hit(true, false, true, SCRATCH, k1));
+    let mut rec_state = BatchQ8_1State::default();
+    rec_state.record(true, true, false, SCRATCH, k1);
+    assert_eq!(rec_state, BatchQ8_1State::default());
+    rec_state.record(true, false, true, SCRATCH, k1);
+    assert_eq!(rec_state, BatchQ8_1State::default());
+
+    // Multi-row effective stride discriminates packed vs strided layouts.
+    let k_packed = BatchQ8_1Key::new(SRC_A, 2304, 4, 2304, BATCH_XQ_FMT_Q8_1);
+    let k_strided = BatchQ8_1Key::new(SRC_A, 4608, 4, 2304, BATCH_XQ_FMT_Q8_1);
+    state.record(true, false, false, SCRATCH, k_strided);
+    assert!(state.is_hit(true, false, false, SCRATCH, k_strided));
+    assert!(!state.is_hit(true, false, false, SCRATCH, k_packed));
+    assert_eq!(k_strided.src_bytes(), ((3 * 4608 + 2304) * 4) as u64);
+
+    // Output-overlap invalidation: disjoint writes preserve state; source or scratch overlaps clear it.
+    state.invalidate_if_overlaps(SRC_A - 4096, 4096);
+    assert!(state.is_hit(true, false, false, SCRATCH, k_strided));
+    state.invalidate_if_overlaps(SRC_A + k_strided.src_bytes(), 4096);
+    assert!(state.is_hit(true, false, false, SCRATCH, k_strided));
+    state.invalidate_if_overlaps(SCRATCH + XQ as u64, 4096);
+    assert!(state.is_hit(true, false, false, SCRATCH, k_strided));
+
+    // Overlapping last row of strided source clears state.
+    state.invalidate_if_overlaps(SRC_A + k_strided.src_bytes() - 4, 64);
+    assert_eq!(state, BatchQ8_1State::default());
+
+    // Overlapping scratch clears state.
+    state.record(true, false, false, SCRATCH, k1);
+    state.invalidate_if_overlaps(SCRATCH + (XQ as u64) - 16, 32);
+    assert_eq!(state, BatchQ8_1State::default());
+
+    // Batch exit / error clears state.
+    state.record(true, false, false, SCRATCH, k1);
+    state.clear();
+    assert!(!state.is_hit(true, false, false, SCRATCH, k1));
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_batch_q8_1_reuse_and_invalidation() -> anyhow::Result<()> {
+    const COLS: usize = 2304;
+    const COLS2: usize = 2560;
+    const ROWS: usize = 32;
+    const TOP_K: usize = 8;
+
+    let make_q2k = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 256;
+        let row_bytes = blocks * GgmlType::Q2K.block_bytes();
+        let mut out = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let blk = &mut out[r * row_bytes + b * 84..][..84];
+                for s in 0..16 { blk[s] = (((r + b + s + seed) % 7 + 1) | (((r + b * 3 + s + seed) % 5 + 1) << 4)) as u8; }
+                for q in 0..64 { blk[16 + q] = ((r * 13 + b * 7 + q * 5 + seed) & 0xFF) as u8; }
+                let d = half::f16::from_f32((1 + (r + b + seed) % 5) as f32 / 64.0).to_bits().to_le_bytes();
+                let dm = half::f16::from_f32((1 + (r * 3 + b + seed) % 4) as f32 / 128.0).to_bits().to_le_bytes();
+                blk[80..82].copy_from_slice(&d);
+                blk[82..84].copy_from_slice(&dm);
+            }
+        }
+        out
+    };
+    let make_q3k = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 256;
+        let row_bytes = blocks * GgmlType::Q3K.block_bytes();
+        let mut out = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let blk = &mut out[r * row_bytes + b * 110..][..110];
+                for i in 0..32 { blk[i] = ((r * 11 + b * 5 + i + seed) & 0xFF) as u8; }
+                for i in 0..64 { blk[32 + i] = ((r * 7 + b * 13 + i * 3 + seed) & 0xFF) as u8; }
+                for i in 0..12 { blk[96 + i] = ((r * 3 + b + i * 9 + seed) & 0xFF) as u8; }
+                let d = half::f16::from_f32((1 + (r + b * 2 + seed) % 5) as f32 / 64.0).to_bits().to_le_bytes();
+                blk[108..110].copy_from_slice(&d);
+            }
+        }
+        out
+    };
+    let make_q4_0 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 32;
+        let row_bytes = blocks * GgmlType::Q4_0.block_bytes();
+        let mut out = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let blk = &mut out[r * row_bytes + b * 18..][..18];
+                let d = half::f16::from_f32((1 + (r + b + seed) % 5) as f32 / 64.0).to_bits().to_le_bytes();
+                blk[0..2].copy_from_slice(&d);
+                for j in 0..16 { blk[2 + j] = (((j + b + r + seed) & 15) | (((j * 3 + seed) & 15) << 4)) as u8; }
+            }
+        }
+        out
+    };
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+    let mut vk = Vk::new(0)?;
+    vk.set_mellum_projections();
+    if vk.mellum_q8_float_gemv(GgmlType::Q2K, COLS, 1) || vk.mellum_q8_float_gemv(GgmlType::Q3K, COLS, 1) {
+        eprintln!("SKIP: Vulkan device uses float fallback for Mellum Q2K/Q3K at cols={COLS}");
+        return Ok(());
+    }
+    let gpu = &vk as &dyn Backend;
+    let q8_count = || vk.0.st().quant_q8_1_dispatches;
+
+    let upload_tensor = |ty: GgmlType, rows: usize, cols: usize, raw: &[u8]| -> anyhow::Result<GpuTensor> {
+        let b = gpu.zeros::<u8>(raw.len())?;
+        gpu.put(raw, &b, 0)?;
+        Ok(GpuTensor::new(ty, rows, cols, b))
+    };
+    let w_q = upload_tensor(GgmlType::Q2K, ROWS, COLS, &make_q2k(ROWS, COLS, 1))?;
+    let w_k = upload_tensor(GgmlType::Q2K, ROWS, COLS, &make_q2k(ROWS, COLS, 2))?;
+    let w_v = upload_tensor(GgmlType::Q3K, ROWS, COLS, &make_q3k(ROWS, COLS, 3))?;
+    let w_cols2 = upload_tensor(GgmlType::Q2K, ROWS, COLS2, &make_q2k(ROWS, COLS2, 4))?;
+    let w_q4_0 = upload_tensor(GgmlType::Q4_0, ROWS, COLS, &make_q4_0(ROWS, COLS, 5))?;
+    let f32_w_data: Vec<f32> = (0..ROWS * COLS).map(|i| ((i * 17 + 3) % 31) as f32 / 32.0 - 0.5).collect();
+    let f32_w_buf = gpu.zeros::<f32>(f32_w_data.len())?;
+    gpu.put(&f32_w_data, &f32_w_buf, 0)?;
+    let w_f32 = GpuTensor::new(GgmlType::F32, ROWS, COLS, f32_w_buf);
+
+    let x_data: Vec<f32> = (0..TOP_K * COLS2).map(|i| ((i * 13 + 5) % 29) as f32 / 16.0 - 0.875).collect();
+    let x2_data: Vec<f32> = (0..2 * COLS).map(|i| ((i * 19 + 11) % 31) as f32 / 16.0 - 0.9375).collect();
+    let delta_data: Vec<f32> = (0..COLS).map(|i| ((i * 7 + 1) % 17) as f32 / 32.0 - 0.25).collect();
+    let x_buf = gpu.zeros::<f32>(x_data.len())?;
+    let x2_buf = gpu.zeros::<f32>(x2_data.len())?;
+    let x_mut = gpu.zeros::<f32>(COLS)?;
+    let delta_buf = gpu.zeros::<f32>(COLS)?;
+    gpu.put(&x_data, &x_buf, 0)?;
+    gpu.put(&x2_data, &x2_buf, 0)?;
+    gpu.put(&delta_data, &delta_buf, 0)?;
+
+    let (yq_ref, yk_ref, yv_ref, yf_ref) = (gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?);
+    let (yq_got, yk_got, yv_got, yf_got) = (gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?, gpu.zeros::<f32>(2 * ROWS)?);
+
+    // 1. Same-key Q/K/V reuse inside batch: mv2(Q, K) + mv(V) runs quant_xq(Q8_1) once and matches unbatched bits.
+    let c0 = q8_count();
+    gpu.gemvq2(&w_q, &w_k, x_buf.addr(), COLS, 0, yq_ref.addr(), yk_ref.addr(), 1)?;
+    gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    assert_eq!(q8_count() - c0, 2, "unbatched Q/K/V must quantize twice");
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq2(&w_q, &w_k, x_buf.addr(), COLS, 0, yq_got.addr(), yk_got.addr(), 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 1, "batched immutable Q/K/V must quantize once");
+    assert_eq!(bits(&gpu.get::<f32>(&yq_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yq_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yk_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yk_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // 2. Mixed float (gemv_f) + Q8_1 consumers in the same batch keep reuse intact.
+    gpu.gemvq(&w_f32, x_buf.addr(), COLS, 0, yf_ref.addr(), ROWS, 1)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_f32, x_buf.addr(), COLS, 0, yf_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 1, "intervening float gemv_f with disjoint output must preserve Q8_1 reuse");
+    assert_eq!(bits(&gpu.get::<f32>(&yq_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yq_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yf_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yf_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // 3. Different-key misses: source address, effective stride (nt=2), input_rows, cols, and format (generic Q4_0).
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x2_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "different source address must miss");
+
+    gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_ref.addr(), ROWS, 2)?;
+    gpu.gemvq(&w_v, x_buf.addr(), 2 * COLS, 0, yv_ref.addr(), ROWS, 2)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 2)?;
+        gpu.gemvq(&w_v, x_buf.addr(), 2 * COLS, 0, yv_got.addr(), ROWS, 2)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "different effective stride for nt=2 must miss");
+    assert_eq!(bits(&gpu.get::<f32>(&yq_got, 0, 2 * ROWS)?), bits(&gpu.get::<f32>(&yq_ref, 0, 2 * ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, 2 * ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, 2 * ROWS)?));
+
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 2)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "different input_rows must miss");
+
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_cols2, x_buf.addr(), COLS2, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "different cols must miss");
+
+    let xq_generic = gpu.zeros::<u8>(COLS * 9 / 8)?;
+    gpu.quant_xq(x_buf.addr(), COLS, COLS, 1, xq_generic.addr())?;
+    gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_ref.addr(), ROWS, 1)?;
+    gpu.gemvq(&w_q4_0, x_buf.addr(), COLS, xq_generic.addr(), yk_ref.addr(), ROWS, 1)?;
+    gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.quant_xq(x_buf.addr(), COLS, COLS, 1, xq_generic.addr())?;
+        gpu.gemvq(&w_q4_0, x_buf.addr(), COLS, xq_generic.addr(), yk_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "generic quant_xq format write must invalidate Q8_1 scratch");
+    assert_eq!(bits(&gpu.get::<f32>(&yq_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yq_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yk_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yk_ref, 0, ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // 4. Batch error and nested batch clean up/restore batch flag and reuse state.
+    let c0 = q8_count();
+    let err = gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        anyhow::bail!("injected batch error")
+    });
+    assert!(err.is_err());
+    assert!(!vk.0.st().batch && vk.0.st().batch_q8_1 == BatchQ8_1State::default());
+    assert_eq!(q8_count() - c0, 1);
+    gpu.batch(&mut || gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1))?;
+    assert_eq!(q8_count() - c0, 2, "subsequent batch must not reuse state from failed batch");
+
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.batch(&mut || {
+            gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+        })?;
+        assert!(vk.0.st().batch && vk.0.st().batch_q8_1 == BatchQ8_1State::default());
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert!(!vk.0.st().batch && vk.0.st().batch_q8_1 == BatchQ8_1State::default());
+    assert_eq!(q8_count() - c0, 3, "nested batch entry and exit must clear reuse state");
+
+    // 5. Source overwrite (non-GEMV op and in-place GEMV output) and scratch overwrite invalidate reuse.
+    gpu.put(&x_data[..COLS], &x_mut, 0)?;
+    gpu.add(x_mut.addr(), delta_buf.addr(), COLS)?;
+    gpu.gemvq(&w_v, x_mut.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    gpu.put(&x_data[..COLS], &x_mut, 0)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_mut.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.add(x_mut.addr(), delta_buf.addr(), COLS)?;
+        gpu.gemvq(&w_v, x_mut.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "intervening source mutation must invalidate Q8_1 reuse");
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // In-place GEMV output aliasing source x_mut.
+    gpu.put(&x_data[..COLS], &x_mut, 0)?;
+    gpu.gemvq(&w_q, x_mut.addr(), COLS, 0, x_mut.addr(), ROWS, 1)?;
+    gpu.gemvq(&w_v, x_mut.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    gpu.put(&x_data[..COLS], &x_mut, 0)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_mut.addr(), COLS, 0, x_mut.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_mut.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "GEMV output overlapping source must invalidate Q8_1 reuse");
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // Float GEMV output overwriting private Vk.1 scratch.
+    gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_ref.addr(), ROWS, 1)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        vk.quant_projection(GgmlType::Q2K, x_buf.addr(), COLS, COLS, 1)?;
+        gpu.gemvq(&w_f32, x_buf.addr(), COLS, 0, vk.1.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "write overlapping Vk.1 scratch must invalidate Q8_1 reuse");
+    assert_eq!(bits(&gpu.get::<f32>(&yv_got, 0, ROWS)?), bits(&gpu.get::<f32>(&yv_ref, 0, ROWS)?));
+
+    // 6. Routed MoE gate/up reuse vs logical token count vs expert rows.
+    let stride_q2k = (ROWS * (COLS / 256) * GgmlType::Q2K.block_bytes()).next_multiple_of(32);
+    let stride_q3k = (ROWS * (COLS / 256) * GgmlType::Q3K.block_bytes()).next_multiple_of(32);
+    let mut mg_raw = vec![0u8; TOP_K * stride_q2k];
+    let mut mu_raw = vec![0u8; TOP_K * stride_q3k];
+    for e in 0..TOP_K {
+        let g = make_q2k(ROWS, COLS, 10 + e);
+        let u = make_q3k(ROWS, COLS, 20 + e);
+        mg_raw[e * stride_q2k..][..g.len()].copy_from_slice(&g);
+        mu_raw[e * stride_q3k..][..u.len()].copy_from_slice(&u);
+    }
+    let mg_buf = gpu.zeros::<u8>(mg_raw.len())?;
+    let mu_buf = gpu.zeros::<u8>(mu_raw.len())?;
+    let ids_buf = gpu.zeros::<i32>(TOP_K)?;
+    gpu.put(&mg_raw, &mg_buf, 0)?;
+    gpu.put(&mu_raw, &mu_buf, 0)?;
+    gpu.put(&(0..TOP_K as i32).collect::<Vec<_>>(), &ids_buf, 0)?;
+    let (ye_g_ref, ye_u_ref, ye_d_ref) = (gpu.zeros::<f32>(TOP_K * ROWS)?, gpu.zeros::<f32>(TOP_K * ROWS)?, gpu.zeros::<f32>(TOP_K * ROWS)?);
+    let (ye_g_got, ye_u_got, ye_d_got) = (gpu.zeros::<f32>(TOP_K * ROWS)?, gpu.zeros::<f32>(TOP_K * ROWS)?, gpu.zeros::<f32>(TOP_K * ROWS)?);
+
+    gpu.moe_gemv(GgmlType::Q2K, ROWS, COLS, mg_buf.addr(), stride_q2k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_g_ref.addr(), None, 0)?;
+    gpu.moe_gemv(GgmlType::Q3K, ROWS, COLS, mu_buf.addr(), stride_q3k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_u_ref.addr(), None, 0)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.moe_gemv(GgmlType::Q2K, ROWS, COLS, mg_buf.addr(), stride_q2k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_g_got.addr(), None, 0)?;
+        gpu.moe_gemv(GgmlType::Q3K, ROWS, COLS, mu_buf.addr(), stride_q3k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_u_got.addr(), None, 0)
+    })?;
+    assert_eq!(q8_count() - c0, 1, "batched routed gate/up (input_rows=1) must quantize once");
+    assert_eq!(bits(&gpu.get::<f32>(&ye_g_got, 0, TOP_K * ROWS)?), bits(&gpu.get::<f32>(&ye_g_ref, 0, TOP_K * ROWS)?));
+    assert_eq!(bits(&gpu.get::<f32>(&ye_u_got, 0, TOP_K * ROWS)?), bits(&gpu.get::<f32>(&ye_u_ref, 0, TOP_K * ROWS)?));
+
+    // Gate (k=8, xg=8 -> input_rows=1, tokens=1) followed by down-style (k=8, xg=1 -> input_rows=8, tokens=1): MUST miss!
+    vk.moe_gemv_nm(GgmlType::Q3K, ROWS, COLS, mu_buf.addr(), stride_q3k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, 1, ye_d_ref.addr(), None, 0, 1, false)?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        vk.moe_gemv_nm(GgmlType::Q2K, ROWS, COLS, mg_buf.addr(), stride_q2k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, TOP_K, ye_g_got.addr(), None, 0, 1, false)?;
+        vk.moe_gemv_nm(GgmlType::Q3K, ROWS, COLS, mu_buf.addr(), stride_q3k, ids_buf.addr(), TOP_K, x_buf.addr(), COLS, 1, ye_d_got.addr(), None, 0, 1, false)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "expert-row input (input_rows=8, tokens=1) must not reuse token-row Q8_1 (input_rows=1, tokens=1)");
+    assert_eq!(bits(&gpu.get::<f32>(&ye_d_got, 0, TOP_K * ROWS)?), bits(&gpu.get::<f32>(&ye_d_ref, 0, TOP_K * ROWS)?));
+
+    // 7. Graph recording and shared Vulkan handles conservatively disable reuse.
+    if std::env::var_os("STRATA_NO_GRAPH").is_none() {
+        let c0 = q8_count();
+        gpu.graph(0x644_0001, &mut || {
+            gpu.batch(&mut || {
+                gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+                gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+            })
+        })?;
+        assert_eq!(q8_count() - c0, 2, "graph recording must disable batch Q8_1 reuse");
+        gpu.graph_clear()?;
+    }
+    let _shared = gpu.share()?;
+    let c0 = q8_count();
+    gpu.batch(&mut || {
+        gpu.gemvq(&w_q, x_buf.addr(), COLS, 0, yq_got.addr(), ROWS, 1)?;
+        gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
+    })?;
+    assert_eq!(q8_count() - c0, 2, "shared Vulkan handles must disable batch Q8_1 reuse");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_q8_1_sum32_cache_mode_reuse() -> anyhow::Result<()> {
+    use crate::backend::SAME_X;
+    let mut vk = match Vk::new(0) {
+        Ok(v) => v,
+        Err(e) if format!("{e}") == "Vulkan init" => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !(vk.0.coop_i8 != 0 || vk.0.dp4) {
+        return Ok(());
+    }
+    vk.set_mellum_projections();
+    let gpu: &dyn Backend = &vk;
+
+    const ROWS: usize = 64;
+    const COLS: usize = 256;
+    const NT: usize = 128;
+
+    let make_tensor = |ty: GgmlType, seed: u8| -> anyhow::Result<GpuTensor> {
+        let bb = ty.block_bytes();
+        let nb = COLS / ty.block_elems();
+        let mut raw = vec![0u8; ROWS * nb * bb];
+        for (idx, chunk) in raw.chunks_exact_mut(bb).enumerate() {
+            let s = seed.wrapping_add((idx * 17) as u8);
+            match ty {
+                GgmlType::Q8_0 => {
+                    chunk[..2].copy_from_slice(&half::f16::from_f32(0.05).to_le_bytes());
+                    for (j, b) in chunk[2..].iter_mut().enumerate() {
+                        *b = ((s as usize + j * 13) % 127) as u8;
+                    }
+                }
+                GgmlType::Q2K => {
+                    chunk[80..82].copy_from_slice(&half::f16::from_f32(0.08).to_le_bytes());
+                    chunk[82..84].copy_from_slice(&half::f16::from_f32(0.03).to_le_bytes());
+                    for (j, b) in chunk[..80].iter_mut().enumerate() {
+                        *b = if j < 16 { 0x32 } else { s.wrapping_add((j * 29) as u8) };
+                    }
+                }
+                GgmlType::Q3K => {
+                    for (j, b) in chunk[..108].iter_mut().enumerate() {
+                        *b = if j >= 96 { 0x25 } else { s.wrapping_add((j * 31) as u8) };
+                    }
+                    chunk[108..110].copy_from_slice(&half::f16::from_f32(0.06).to_le_bytes());
+                }
+                GgmlType::Q4K | GgmlType::Q5K => {
+                    chunk[..2].copy_from_slice(&half::f16::from_f32(0.07).to_le_bytes());
+                    chunk[2..4].copy_from_slice(&half::f16::from_f32(0.04).to_le_bytes());
+                    for (j, b) in chunk[4..].iter_mut().enumerate() {
+                        *b = if j < 12 { 0x15 } else { s.wrapping_add((j * 19) as u8) };
+                    }
+                }
+                GgmlType::Q6K => {
+                    for (j, b) in chunk[..208].iter_mut().enumerate() {
+                        *b = if j >= 192 { 0x05 } else { s.wrapping_add((j * 23) as u8) };
+                    }
+                    chunk[208..210].copy_from_slice(&half::f16::from_f32(0.05).to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        let buf = gpu.zeros::<u8>(raw.len())?;
+        gpu.put(&raw, &buf, 0)?;
+        Ok(GpuTensor::new(ty, ROWS, COLS, buf))
+    };
+
+    let w_q4k = make_tensor(GgmlType::Q4K, 1)?;
+    let w_q5k = make_tensor(GgmlType::Q5K, 2)?;
+    let w_q6k = make_tensor(GgmlType::Q6K, 3)?;
+    let w_q3k = make_tensor(GgmlType::Q3K, 4)?;
+    let w_q80 = make_tensor(GgmlType::Q8_0, 5)?;
+    let w_q2k = make_tensor(GgmlType::Q2K, 6)?;
+
+    let x_data: Vec<f32> = (0..NT * COLS).map(|i| (((i * 37) % 199) as f32 - 99.0) * 0.015).collect();
+    let x_buf = gpu.zeros::<f32>(x_data.len())?;
+    gpu.put(&x_data, &x_buf, 0)?;
+    let y_a = gpu.zeros::<f32>(NT * ROWS)?;
+    let y_b = gpu.zeros::<f32>(NT * ROWS)?;
+    let y_ref = gpu.zeros::<f32>(NT * ROWS)?;
+
+    let q8_row_bytes = NT * (COLS + COLS / 8 + COLS / 4);
+    let xq_mode1 = gpu.zeros::<u8>(q8_row_bytes)?;
+    let xq_mode2 = gpu.zeros::<u8>(q8_row_bytes)?;
+    vk.run("quant_q8", &[vk.0.llama, 1, 0], [NT, 1, 1], &[&x_buf.addr(), &xq_mode1.addr(), &(COLS as u32), &(COLS as u32)])?;
+    vk.run("quant_q8", &[vk.0.llama, 1, 1], [NT, 1, 1], &[&x_buf.addr(), &xq_mode2.addr(), &(COLS as u32), &(COLS as u32)])?;
+
+    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let counts = || {
+        let st = vk.0.st();
+        (st.quant_q8_dispatches, st.gemm_q8_cache_hits, st.gemm_f_fallbacks)
+    };
+
+    // 1. Compatible mixed-format SAME_X reuse (unbatched and batched): Q4_K + {Q5_K, Q6_K, Q3_K, Q8_0}.
+    for (name, w2) in [("Q5_K", &w_q5k), ("Q6_K", &w_q6k), ("Q3_K", &w_q3k), ("Q8_0", &w_q80)] {
+        gpu.gemm_dense(w2, NT, x_buf.addr(), COLS, y_ref.addr(), ROWS, 0)?;
+        let ref_bits = bits(gpu.get::<f32>(&y_ref, 0, NT * ROWS)?);
+
+        vk.q8_mutex(NT, COLS).lock().unwrap().1 = None;
+        let (q0, h0, f0) = counts();
+        gpu.gemm_dense(&w_q4k, NT, x_buf.addr(), COLS, y_a.addr(), ROWS, 0)?;
+        gpu.gemm_dense(w2, NT, x_buf.addr(), COLS, y_b.addr(), ROWS, SAME_X)?;
+        let (q1, h1, f1) = counts();
+        assert_eq!((q1 - q0, h1 - h0, f1 - f0), (1, 1, 0), "Q4_K+{name} unbatched must reuse mode 2 cache");
+        assert_eq!(bits(gpu.get::<f32>(&y_b, 0, NT * ROWS)?), ref_bits, "Q4_K+{name} unbatched must be bit-exact");
+
+        // Inside Vk::batch: pre-quantize with Q4_K, then SAME_X consume with w2 without F16 fallback.
+        vk.q8_mutex(NT, COLS).lock().unwrap().1 = None;
+        let (q0, h0, f0) = counts();
+        gpu.prequant_gemm_x(&w_q4k, NT, x_buf.addr(), COLS)?;
+        gpu.batch(&mut || {
+            gpu.gemm_dense(&w_q4k, NT, x_buf.addr(), COLS, y_a.addr(), ROWS, SAME_X)?;
+            gpu.gemm_dense(w2, NT, x_buf.addr(), COLS, y_b.addr(), ROWS, SAME_X)
+        })?;
+        let (q1, h1, f1) = counts();
+        assert_eq!((q1 - q0, h1 - h0, f1 - f0), (1, 2, 0), "Q4_K+{name} batched must have 0 F16 fallback");
+        assert_eq!(bits(gpu.get::<f32>(&y_b, 0, NT * ROWS)?), ref_bits, "Q4_K+{name} batched must be bit-exact");
+
+        // Verify non-MIN formats produce identical output bits with mode 1 (per-16) vs mode 2 (SUM32) q8 buffers.
+        if !matches!(w2.ty, GgmlType::Q5K) {
+            let kernel = if vk.0.coop_i8 == 32 { "gemmi" } else if vk.0.coop_i8 == 16 { "gemmi_16" } else if vk.0.mm { "gemmi_mm" } else { "gemmi_dp" };
+            let spec = vk.wspec(w2.ty);
+            let grid = [ROWS.div_ceil(64), NT.div_ceil(128), 1];
+            let nk = (COLS / 64) as u32;
+            let y1 = gpu.zeros::<f32>(NT * ROWS)?;
+            let y2 = gpu.zeros::<f32>(NT * ROWS)?;
+            vk.run(kernel, &spec, grid, &[&0u64, &w2.ptr, &xq_mode1.addr(), &0u64, &y1.addr(), &(NT as u32), &(ROWS as u32), &(ROWS as u32), &nk, &0i32, &1.0f32])?;
+            vk.run(kernel, &spec, grid, &[&0u64, &w2.ptr, &xq_mode2.addr(), &0u64, &y2.addr(), &(NT as u32), &(ROWS as u32), &(ROWS as u32), &nk, &0i32, &1.0f32])?;
+            assert_eq!(bits(gpu.get::<f32>(&y1, 0, NT * ROWS)?), bits(gpu.get::<f32>(&y2, 0, NT * ROWS)?), "{name}: mode 1 vs mode 2 must be bit-exact");
+        }
+    }
+
+    // 2. Q4_K + Q2_K isolation: incompatible xsum layout MUST miss and never reuse SUM32 for Q2_K.
+    gpu.gemm_dense(&w_q2k, NT, x_buf.addr(), COLS, y_ref.addr(), ROWS, 0)?;
+    let q2k_ref = bits(gpu.get::<f32>(&y_ref, 0, NT * ROWS)?);
+
+    vk.q8_mutex(NT, COLS).lock().unwrap().1 = None;
+    let (q0, h0, f0) = counts();
+    gpu.gemm_dense(&w_q4k, NT, x_buf.addr(), COLS, y_a.addr(), ROWS, 0)?;
+    gpu.gemm_dense(&w_q2k, NT, x_buf.addr(), COLS, y_b.addr(), ROWS, SAME_X)?;
+    let (q1, h1, f1) = counts();
+    assert_eq!((q1 - q0, h1 - h0, f1 - f0), (2, 0, 0), "Q4_K+Q2_K must re-quantize (cache isolation)");
+    assert_eq!(bits(gpu.get::<f32>(&y_b, 0, NT * ROWS)?), q2k_ref, "Q2_K must keep exact per-16 sums");
+
+    // Inside Vk::batch, Q4_K (mode 2) cached followed by Q2_K (mode 1) must NOT reuse mode 2 buffer.
+    vk.q8_mutex(NT, COLS).lock().unwrap().1 = None;
+    let (q0, h0, f0) = counts();
+    gpu.prequant_gemm_x(&w_q4k, NT, x_buf.addr(), COLS)?;
+    gpu.batch(&mut || {
+        gpu.gemm_dense(&w_q4k, NT, x_buf.addr(), COLS, y_a.addr(), ROWS, SAME_X)?;
+        gpu.gemm_dense(&w_q2k, NT, x_buf.addr(), COLS, y_b.addr(), ROWS, SAME_X)
+    })?;
+    let (q1, h1, f1) = counts();
+    assert_eq!((q1 - q0, h1 - h0, f1 - f0), (1, 1, 1), "Q2_K in batch after Q4_K must miss and fall back rather than reuse SUM32");
+
+    // 3. Non-Mellum handle keeps mode 0 (Generic) for every type.
+    let vk_non = Vk::new(0)?;
+    for ty in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+        assert_eq!(vk_q8_mode(vk_non.6, ty), 0);
+    }
+    Ok(())
 }

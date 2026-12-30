@@ -77,6 +77,7 @@ impl GpuTensor {
 /// Safety: no padding bytes, and every bit pattern is a valid value.
 pub unsafe trait Plain: Copy + Default + 'static {}
 unsafe impl Plain for f32 {}
+unsafe impl Plain for f64 {}
 unsafe impl Plain for i32 {}
 unsafe impl Plain for u32 {}
 unsafe impl Plain for u16 {}
@@ -380,6 +381,8 @@ pub trait Portions: Send + Sync {
 }
 
 pub trait Backend: Send {
+    /// Configure projection arithmetic for the model that owns this backend.
+    fn set_mellum_projections(&mut self) {}
     /// "cuda", "vulkan", "hip" or "metal".
     fn name(&self) -> &'static str;
     /// Activation representation expected by `gemvq`/`moe_gemv` when `xq == 0` for weight type `ty`.
@@ -745,6 +748,10 @@ pub trait Backend: Send {
     /// `heads` rows of `stride` floats, `per` per token; token t is at position step[0] + t.
     fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rope_pairs(x, stride, heads, per, n_rot, step, base, 0, n_rot / 2)
+    }
+    /// NeoX rotation using a backend-specific device frequency table (CUDA/HIP f64, Vulkan interleaved f32 high/low) and the final gain.
+    fn rope_table(&self, _x: u64, _stride: usize, _heads: usize, _per: usize, _n_rot: usize, _step: u64, _fr: u64, _gain: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: prepared RoPE tables are unsupported", self.name())
     }
     /// `rope_neox` of pairs `lo..hi` only.
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()>;
@@ -1532,6 +1539,12 @@ pub trait Backend: Send {
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()>;
     /// Route `t` tokens (logit rows of n, ids / wts rows of k). `sigmoid` selects sigmoid scores instead of softmax.
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()>;
+    /// Mellum-aligned `router_topk`: FP64 (or double-float on Vulkan without shaderFloat64) softmax sum/reciprocal,
+    /// FP64 top-k weight accumulation, clamped IEEE division, `-inf` guard, and `scale != 0 && scale != 1` scaling.
+    fn router_topk_fp64(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize) -> anyhow::Result<()> {
+        let _ = (p, n, k, extra_scale, ids, wts, t);
+        anyhow::bail!("{}: FP64-accumulated Mellum router_topk is unsupported", self.name())
+    }
     /// MiniCPM5's biased selection and unbiased normalized weights for prefill rows.
     fn minicpm5_router_topk(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _ids: u64, _wts: u64, _t: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
@@ -1551,6 +1564,12 @@ pub trait Backend: Send {
     /// `hid`, `hmin`: the host share (see moe_route in kernels.cu); 0, 0 without one. Only CUDA takes it
     /// (`host_share`); the others leave every missed expert to the CPU.
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()>;
+    /// Mellum-aligned `moe_route` (see `router_topk_fp64`).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_fp64(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        let _ = (p, n, k, extra_scale, table, ids, wts, slots, wh, h, mb, nh, h_off, step, t, pid, hid, hmin);
+        anyhow::bail!("{}: FP64-accumulated Mellum moe_route is unsupported", self.name())
+    }
     /// `mb` = 0: no CPU part. Otherwise adds the CPU result at word `y_off` of the mailbox once its done flag is `seq`.
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()>;
     /// Whether `moe_route`/`moe_combine` accept `mb = 0`, i.e. a fully resident expert cache costs the CPU worker
@@ -1629,6 +1648,11 @@ pub trait Backend: Send {
     fn moe_gate_up_swiglu(&self, _ty: GgmlType, _rows: usize, _cols: usize, _wg: u64, _wu: u64, _stride: usize,
                           _ids: u64, _n_slots: usize, _x: u64, _x_stride: usize, _xg: usize, _ge: u64) -> anyhow::Result<bool> {
         Ok(false)
+    }
+
+    /// Whether the routed down projection needs the unquantized SwiGLU output for this token batch.
+    fn moe_down_needs_float_input(&self, ty: GgmlType, _cols: usize, _tokens: usize) -> bool {
+        self.gemv_input(ty) != GemvInput::Q8_32
     }
 
     /// `moe_gemv` of the down experts (`k` slots per token, x pre-quantized at `xq` when not 0) into `ye`, then

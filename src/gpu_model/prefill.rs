@@ -595,10 +595,10 @@ impl GpuModel<'_> {
     /// `rope_neox` of `t` tokens' heads at `x` (`per` a token, `stride` floats apart). Image rows (`pf_mrope`) turn
     /// each M-RoPE section by its own position: in each segment a section that moves turns token by token, one that
     /// stays turns the segment's rows as one token.
-    fn rope_chunk(&self, x: u64, stride: usize, t: usize, per: usize, rope: u64) -> anyhow::Result<()> {
+    fn rope_chunk(&self, il: usize, x: u64, stride: usize, t: usize, per: usize, rope: u64) -> anyhow::Result<()> {
         let c = &self.m.cfg;
         let (Some((segs, _)), Some(sec), Some(buf)) = (&self.pf_mrope, c.mrope_sections, &self.pf_mrope_buf) else {
-            return self.gpu.rope_neox(x, stride, t * per, per, c.n_rot, rope, c.rope_base);
+            return self.rope_layer(il, x, stride, t, per, rope);
         };
         crate::backend::rope_mrope_segments(&*self.gpu, x, stride, per, segs, buf.addr(), c.n_rot, c.rope_base, sec)
     }
@@ -780,6 +780,7 @@ impl GpuModel<'_> {
     fn prefill_slots_run(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         self.ensure_expert_caches_available()?;
+        anyhow::ensure!(self.mellum_rope.is_none(), "Mellum GPU requires single-slot execution");
         use crate::backend::ATT_SPLITS;
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
         anyhow::ensure!((1..=cap).contains(&jobs.len()), "prefill_slots: {} prompts, {cap} at most", jobs.len());
@@ -1237,8 +1238,8 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.gemm_dense(gate, t, hm, ne, at(l.a), nh * hd, SAME_X)?;
                     if c.rope_layer.get(il).copied().unwrap_or(true) {
-                        self.rope_chunk(at(l.b), hd, t, nh, rope)?;
-                        self.rope_chunk(kk, hd, t, nkv, rope)?;
+                        self.rope_chunk(il, at(l.b), hd, t, nh, rope)?;
+                        self.rope_chunk(il, kk, hd, t, nkv, rope)?;
                     }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
@@ -1285,11 +1286,11 @@ impl GpuModel<'_> {
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
-                    if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
+                    if use_rope { self.rope_chunk(il, at(l.b), hd, t, nh, rope)?; }
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
-                    if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
+                    if use_rope { self.rope_chunk(il, kk, hd, t, nkv, rope)?; }
                     if paged {
                         // The store runs before the QSA block below: that block's indexer scratch aliases this
                         // layer's k/v scratch (region c, free only after the store), so the store must read kk/vv
@@ -1324,7 +1325,7 @@ impl GpuModel<'_> {
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
-                                self.rope_chunk(iqn, dq, t, super::QSA_H, rope)?;
+                                self.rope_chunk(il, iqn, dq, t, super::QSA_H, rope)?;
                                 pp.mark(&**g, pf_prof::QSA_IDX)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
                                     let rows = super::QSA_ROWS.min(t - r0);
@@ -1463,14 +1464,23 @@ impl GpuModel<'_> {
                     let read = if cpu_enabled && fixed_cpu_frac != Some(0.0) {
                         g.begin_prefill_read(&pf.slab, 4 * l.h, t * ne)?
                     } else { None };
-                    // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
-                    g.batch(&mut || {
-                        g.gemm_dense(router, t, h, ne, at(l.rl), c.n_expert, 0)?;
-                        if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
-                        Ok(())
-                    })?;
+                    // Mellum routes prefill router projections through the FP32 GEMV path used by decode
+                    // instead of FP16-intermediate GEMM; all other models keep the shared GEMM batch.
+                    if self.mellum_rope.is_some() {
+                        crate::mellum::gpu::router_projection(&**g, router, t, h, ne, at(l.rl), c.n_expert)?;
+                        if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, 0)?; } }
+                    } else {
+                        // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
+                        g.batch(&mut || {
+                            g.gemm_dense(router, t, h, ne, at(l.rl), c.n_expert, 0)?;
+                            if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
+                            Ok(())
+                        })?;
+                    }
                     if let Some(bias) = bias {
                         g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
+                    } else if self.mellum_rope.is_some() {
+                        g.router_topk_fp64(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
                     } else {
                         g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
                     }
@@ -1922,6 +1932,7 @@ impl GpuModel<'_> {
     fn batch_rows(&mut self, rows: &[(usize, u32, bool)], all: bool) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
         self.ensure_expert_caches_available()?;
         anyhow::ensure!(self.stream.is_none(), "step_batch is not supported with dense layer streaming");
+        anyhow::ensure!(self.mellum_rope.is_none(), "Mellum GPU requires single-slot execution");
         let t = rows.len();
         // ponytail: the attention-only branch below has no dense rotation; no such file exists yet (Bonsai has GDN).
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");

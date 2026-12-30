@@ -41,7 +41,7 @@ pub struct Model<'a> {
     /// Precomputed F64 NeoX RoPE frequency profile for 1-D (non-M-RoPE) models.
     rope_default: Option<ops::RopeFreq>,
     /// Mellum-specific local SWA NeoX + global YaRN RoPE profiles.
-    mellum_rope: Option<mellum::MellumRope>,
+    pub(crate) mellum_rope: Option<mellum::MellumRope>,
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
@@ -127,7 +127,7 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
 mod cpu_kv;
 mod flash_attention;
 mod rollback;
-mod swa;
+pub(crate) mod swa;
 pub use cpu_kv::{CpuKvPrecision, KvBuf};
 
 pub enum LayerState {
