@@ -889,7 +889,13 @@ impl Vk {
             .unwrap_or_default() } else { vec![] };
         let shape = |k, ab, cr| props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (16, 16, k) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == ab && c.b_type == ab && c.c_type == cr && c.result_type == cr);
-        let coop = !wave64 && shape(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32)
+        let fp16 = std::env::var_os("STRATA_VK_NO_FP16").is_none() && {
+            let mut f12_q = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f_q = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_q);
+            unsafe { instance.get_physical_device_features2(pd, &mut f_q) };
+            f12_q.shader_float16 == vk::TRUE
+        };
+        let coop = fp16 && !wave64 && shape(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32)
             && std::env::var_os("STRATA_VK_NO_COOP").is_none() && std::env::var_os("STRATA_VK_NO_FP16").is_none();  // STRATA_VK_NO_COOP: run the kernels for devices without them
         let coop_i8 = if !coop || std::env::var_os("STRATA_VK_NO_COOP_I8").is_some() { 0 }
             else if shape(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
@@ -930,12 +936,6 @@ impl Vk {
             let mut f = vk::PhysicalDeviceFeatures2::default();
             unsafe { instance.get_physical_device_features2(pd, &mut f) };
             f.features.shader_float64 == vk::TRUE
-        };
-        let fp16 = std::env::var_os("STRATA_VK_NO_FP16").is_none() && {
-            let mut f12_q = vk::PhysicalDeviceVulkan12Features::default();
-            let mut f_q = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_q);
-            unsafe { instance.get_physical_device_features2(pd, &mut f_q) };
-            f12_q.shader_float16 == vk::TRUE
         };
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]

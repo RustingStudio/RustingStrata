@@ -4561,6 +4561,7 @@ fn gemma_attention_shapes_match_cpu() {
 /// key tiles.
 #[test]
 fn gemma_swa_prefill_shifted_matches_full_cache() {
+    let _lock = common::gpu_lock();
     for (bk, gpu_box) in common::backends() {
         let gpu: &dyn Backend = &*gpu_box;
         eprintln!("backend {bk}");
@@ -4629,6 +4630,7 @@ fn gemma_swa_prefill_shifted_matches_full_cache() {
 /// CPU window softmax, on both decode kernel entry points (`gq_min` 0 and `ATT_GQA_MIN`).
 #[test]
 fn gemma_swa_decode_compact_matches_full_cache() {
+    let _lock = common::gpu_lock();
     for (bk, gpu_box) in common::backends() {
         let gpu: &dyn Backend = &*gpu_box;
         eprintln!("backend {bk}");
