@@ -871,11 +871,26 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
     }
+    /// `nemo_conv_chunk`, `nemo_conv_state` and `nemo_gdp_ring` for one token in one launch, the same bits: projections `qkv`, conv state `conv`
+    /// and weights `w`, the rest as there. No scratch.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_token(&self, _qkv: u64, _conv: u64, _w: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                      _h: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_token not implemented", self.name())
+    }
+    /// Whether `nemo_gdp_token` runs, for heads of this shape.
+    fn nemo_gdp_token_ok(&self, _dk: usize, _dv: usize, _r: usize) -> bool { false }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// The stream write and the reads after it in one launch, the same bits: `add` (0: none) into `u` as `add` does, though `u` itself stays,
+    /// `nemo_write` with it, then `nemo_read` for each of `reads` (weights, norm, output), one or two.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_streams(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _add: u64, _reads: &[[u64; 3]], _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_streams not implemented", self.name()) }
+    /// Whether `nemo_streams` runs.
+    fn nemo_streams_ok(&self) -> bool { false }
     /// `nemo_read` on `rows` tokens: token r reads the streams at `x + r * 3n` and writes `o + r * n`.
     #[allow(clippy::too_many_arguments)]
     fn nemo_read_rows(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_rows not implemented", self.name()) }

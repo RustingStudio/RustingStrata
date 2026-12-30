@@ -3106,7 +3106,8 @@ pub(crate) mod dev {
         /// into the rows at `y`. `snap` keeps a copy of the state after the first token (`nemo_gdp_restore`). `scan`: the prompt
         /// chunk's kernels where they take it, else token by token. Scratch is
         /// the part of `g.work` after its first `nt * n_in` floats. None unless all seven matrices are in VRAM on the
-        /// first GPU. `beside`: see `Beside`; its steps are 0 before the projections, 1 the projections, 2 the conv and 3 its state.
+        /// first GPU. `beside`: see `Beside`; its steps are 0 before the projections, 1 the projections, 2 the conv and all up to the read
+        /// (`nemo_gdp_token`) and 3 the output projection, or without that kernel 2 the conv and 3 its state.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
             let p = self.parts.first()?;
@@ -3134,6 +3135,12 @@ pub(crate) mod dev {
             }).ok();
             if beside.is_some() { step(0, &|| Ok(()))?; }
             if scan || beside.is_some() { step(1, &six)?; } else { six().ok()?; }
+            if scan && nt == 1 && p.be.nemo_gdp_token_ok(dk, dv, r) {
+                step(2, &|| p.be.nemo_gdp_token(qkv, g.conv.addr(), g.conv_w.addr(), al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, 1.0 / (dk as f32).sqrt(), eps, dmin))?;
+                step(3, &|| p.be.gemv(&ts[6], rd, y))?;
+                drop(owned);
+                return Some(());
+            }
             if beside.is_some() && !scan { for i in 2..4 { step(i, &|| Ok(()))?; } }
             if scan {
                 step(2, &|| p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)))?;

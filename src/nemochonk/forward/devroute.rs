@@ -134,8 +134,11 @@ impl NemoModel<'_> {
     /// change both, and a step that is given up leaves them as they were.
     fn ahead_begin(&mut self, d: &mut Dev, p0: usize, card: bool) {
         let nd = self.ndev.as_ref().unwrap();
+        // The token's streams must not get a write that belongs to the step before, nor lose one of these layers when they are skipped.
+        nd.settle(d).expect("nemochonk: stream write");
         let id = self.route.as_mut().unwrap().wait_token(d, nd.xs.addr(), nd.n).expect("nemochonk: wait for a token");
         for il in 0..self.first_experts() { self.route_layer(d, nd, il, p0, 1, card, 0, false).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card")); }
+        nd.settle(d).expect("nemochonk: stream write");
         d.parts[0].be.nemo_token_end();
         self.ahead = Some(Ahead { p0, id, card });
         count(|r| r.ahead += 1);
@@ -179,6 +182,7 @@ impl NemoModel<'_> {
             m.tok_embd.row_into(tok as usize, &mut emb);
             m.ndev.as_ref().unwrap().embed(d, t, &emb).expect("nemochonk: embed");
         };
+        self.ndev.as_ref().unwrap().joins.store(nt == 1, Relaxed);
         if begun.is_none() { embed(self, &d); }
         let first = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
         // An MTP head reads the normed trunk row of every token.
@@ -195,6 +199,7 @@ impl NemoModel<'_> {
             }
             if !beside { rt.copy_miss(&d).expect("nemochonk: miss counters to the host"); }
             if want || all { nd.head_queue(&d, &self.out_w, nt, first, self.cfg.eps, || if beside { rt.report(&d, PICKS) } else { Some(()) }).expect("nemochonk: head"); }
+            nd.settle(&d).expect("nemochonk: stream write");
             // The next step's start goes with this one's end, one submission. Its best logits then come through the mailbox: waiting for
             // the queue would give up what was begun.
             let next = beside && nt == 1 && self.ahead_fits(&d, p0 + 1, card);
@@ -235,6 +240,7 @@ impl NemoModel<'_> {
             assert!(!resumed || il != from, "nemochonk: the card does not see what the CPU computed for the experts of layer {il}");
             (from, resumed) = (il, true);
         };
+        self.ndev.as_ref().unwrap().joins.store(false, Relaxed);
         if card { (self.kv_card, self.card_rows) = (true, p0 + nt); } else { self.dev_rows = p0 + nt; }
         self.rows = hs;
         // A step that took too long to report has its picks in the mailbox now.
@@ -295,6 +301,8 @@ impl NemoModel<'_> {
                         (false, _) => rt.experts(d, m, step, RELU_CLAMP),
                     }
                 })?;
+                // Where the combine gives up, the step goes on from it: no write may wait across it.
+                if step == 0 { nd.settle(d)?; }
                 // Behind the last read of the experts' slots.
                 if step == if gdp { 1 } else { 3 } { rt.issue_pending(d, m); }
             }

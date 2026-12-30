@@ -1,0 +1,23 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// attn_merge for the chunks of one short key list (`attn_sel_split`: a decode token), without gate, sink, rotation or quantized
+// output: workgroup (h, 0, t) = query head h of token t, out = (sum of split partials) / (sum of split sums), the same bits. attn_merge
+// loads one split after the other, each only when the one before has been added; here all NS go out together, and every wave
+// takes the maximum and the weights itself instead of through shared memory.
+layout(push_constant) uniform P { F32 part; F32 out_; uint hd; } p;
+layout(constant_id = 1) const uint NS = 16;
+void main() {
+    uint h = gl_WorkGroupID.x, nh = gl_NumWorkGroups.x, z = gl_WorkGroupID.z, tid = gl_LocalInvocationID.x, hd = p.hd;
+    uint pp = (z * nh + h) * NS * (hd + 2);
+    float mx[NS], sm[NS], x[NS], w[NS];
+    [[unroll]] for (uint s = 0; s < NS; s++) { mx[s] = p.part.v[pp + s * (hd + 2) + hd]; sm[s] = p.part.v[pp + s * (hd + 2) + hd + 1]; }
+    [[unroll]] for (uint s = 0; s < NS; s++) x[s] = p.part.v[pp + s * (hd + 2) + min(tid, hd - 1)];
+    float M = uintBitsToFloat(0xff800000u);
+    [[unroll]] for (uint s = 0; s < NS; s++) M = max(M, mx[s]);
+    precise float L = 0.0, o = 0.0;
+    [[unroll]] for (uint s = 0; s < NS; s++) w[s] = expf_(mx[s] - M);
+    [[unroll]] for (uint s = 0; s < NS; s++) L = fma(sm[s], w[s], L);
+    [[unroll]] for (uint s = 0; s < NS; s++) o = fma(x[s], w[s], o);
+    if (tid < hd) p.out_.v[(z * nh + h) * hd + tid] = fdiv(o, L);
+}

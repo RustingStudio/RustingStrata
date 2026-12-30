@@ -1342,7 +1342,7 @@ impl<'a> NemoModel<'a> {
             layers.push(DevLayer { attn_norm: nd::upload(d, &l.attn_norm)?, attn_hc: nd::hc_buf(d, &l.hc_attn.read, &l.hc_attn.write, &l.hc_attn.mix)?, ffn, kv });
         }
         let nt = if self.mtp.is_some() { nd::ROWS } else { 1 };
-        Some(nd::NemoDev {
+        Some(nd::NemoDev { unwritten: Default::default(), joins: Default::default(),
             n, xs: nd::zeros(d, 3 * n * nt)?, cur: nd::zeros(d, n * nt)?, fin: nd::zeros(d, 2 * n * nt)?, upd: nd::zeros(d, n * nt)?,
             hid: nd::zeros(d, self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).map(|l| match &l.ffn { Some((_, _, Ffn::Dense { up, .. } | Ffn::Moe { up_sh: up, .. })) => up.rows, _ => 1 }).max().unwrap_or(1) * nt)?,
             sums: nd::zeros(d, cfg.latent * nt)?, shared: nd::zeros(d, n * nt)?,

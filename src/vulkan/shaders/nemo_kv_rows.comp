@@ -23,8 +23,8 @@ uint h16(float x) {
     if (a < 0x38800000u) return s | uint(uintBitsToFloat(a) * 16777216.0);
     return s | ((a - 0x38000000u) >> 13);
 }
-shared float row[256];
-shared float stat[2];
+// The widest indexer key (`Vk::nemo_kv_rows`); 128 for NemoChonk.
+layout(constant_id = 1) const uint ID = 256;
 void main() {
     uint t = gl_WorkGroupID.x, l = gl_LocalInvocationID.x, hd = p.hd, id = p.id;
     bool host = uint64_t(p.hk) != 0;
@@ -36,25 +36,22 @@ void main() {
         if (host) { p.hk.v[a] = k0; p.hk.v[a + 1] = k1; p.hv.v[a] = v0; p.hv.v[a + 1] = v1; }
     }
     // The layer norm close to the host path's (`kv_extend`): sums in order and no fused multiply-add, so the keys round
-    // to the same f16 values but for a few in 100000 at a tie.
-    if (l < id) row[l] = p.ik.v[t * id + l];
-    barrier();
-    if (l == 0) {
+    // to the same f16 values but for a few in 100000 at a tie. Every invocation of the waves that write a key adds the row up itself,
+    // from registers: the loads go out together, and the chain waits for additions only. One lane adding from shared memory
+    // waited for that memory 256 times.
+    if (l < id) {
+        float row[ID];
+        [[unroll]] for (uint i = 0; i < ID; i++) row[i] = p.ik.v[t * id + min(i, id - 1)];
         precise float s = 0.0;
-        for (uint i = 0; i < id; i++) s += row[i];
+        [[unroll]] for (uint i = 0; i < ID; i++) if (i < id) s += row[i];
         float mean = float(double(s) / double(id));
         precise float v = 0.0;
-        for (uint i = 0; i < id; i++) { precise float d = row[i] - mean, d2 = d * d; v += d2; }
-        stat[0] = mean;
+        [[unroll]] for (uint i = 0; i < ID; i++) if (i < id) { precise float d = row[i] - mean, d2 = d * d; v += d2; }
         precise float ve = float(double(v) / double(id)) + p.eps;
         // Division by the width and the square root in double, rounded to float (closer to the host here than fdiv and
         // sqrt_); 1 / sqrt as `fdiv`.
-        float sq = float(sqrt(double(ve)));
-        stat[1] = fdiv(1.0, sq);
-    }
-    barrier();
-    if (l < id) {
-        precise float y0 = (row[l] - stat[0]) * stat[1], y1 = y0 * p.nw.v[l], y = y1 + p.nb.v[l];
+        float inv = fdiv(1.0, float(sqrt(double(ve))));
+        precise float y0 = (p.ik.v[t * id + l] - mean) * inv, y1 = y0 * p.nw.v[l], y = y1 + p.nb.v[l];
         y = r16(y);
         p.ic.v[t * id + l] = y;
         if (host) p.hi.v[t * id + l] = y;

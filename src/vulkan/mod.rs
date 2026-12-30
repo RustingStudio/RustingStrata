@@ -29,6 +29,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_decode", spv!("attn_decode.spv")),
     ("attn_decode_llama", spv!("attn_decode_llama.spv")),
     ("attn_merge", spv!("attn_merge.spv")),
+    ("attn_merge_split", spv!("attn_merge_split.spv")),
     ("attn_prefill_64", spv!("attn_prefill_64.spv")),
     ("attn_prefill_dp", spv!("attn_prefill_dp.spv")),
     ("attn_prefill_llama", spv!("attn_prefill_llama.spv")),
@@ -171,15 +172,18 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_gdp_scan", spv!("nemo_gdp_scan.spv")),
     ("nemo_gdp_gram", spv!("nemo_gdp_gram.spv")),
     ("nemo_gdp_ring", spv!("nemo_gdp_ring.spv")),
+    ("nemo_gdp_token", spv!("nemo_gdp_token.spv")),
     ("nemo_gdp_norm", spv!("nemo_gdp_norm.spv")),
     ("nemo_read", spv!("nemo_read.spv")),
     ("nemo_write", spv!("nemo_write.spv")),
+    ("nemo_streams", spv!("nemo_streams.spv")),
     ("nemo_kv", spv!("nemo_kv.spv")),
     ("nemo_kv_rows", spv!("nemo_kv_rows.spv")),
     ("nemo_attn", spv!("nemo_attn.spv")),
     ("nemo_scores", spv!("nemo_scores.spv")),
     ("idx_scores_cm", spv!("idx_scores_cm.spv")),
     ("nemo_select", spv!("nemo_select.spv")),
+    ("nemo_select_one", spv!("nemo_select_one.spv")),
     ("nemo_attend", spv!("nemo_attend.spv")),
     ("nemo_attn_chunk", spv!("nemo_attn_chunk.spv")),
     ("quant_f8_soft", spv!("quant_f8_soft.spv")),
@@ -455,8 +459,10 @@ struct Inner {
     /// moe_gemv_q: rows-per-warp numerator (`rpw = (moe_rpw_num / cols).clamp(1, 32)`) for multi-token `max_nm > 1`
     /// dispatches (default 8192; 0 falls back to 1). Cached at init to avoid per-dispatch env lookups.
     moe_rpw_num: usize,
-    /// Subgroup ballot in compute shaders (`nemo_down_tile`, `nemo_moe_route_wide`).
+    /// Subgroup ballot in compute shaders (`nemo_down_tile`, `nemo_moe_route_wide`, `nemo_select_one`).
     ballot: bool,
+    /// Workgroups of 512 invocations on RADV (`nemo_gdp_token`).
+    radv_wg512: bool,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
     /// Device has shaderFloat16; without it the `SPV_NOFP16` variants run when available.
@@ -1175,7 +1181,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, radv_wg512: drv.driver_id == vk::DriverId::MESA_RADV && limits.max_compute_work_group_invocations >= 512 && limits.max_compute_work_group_size[0] >= 512, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -3294,6 +3300,13 @@ impl Backend for Vk {
     fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
         self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
     }
+    fn nemo_streams_ok(&self) -> bool { true }
+    fn nemo_streams(&self, x: u64, mix: u64, wr: u64, u: u64, add: u64, reads: &[[u64; 3]], n: usize, eps: f32) -> anyhow::Result<()> {
+        ensure!(n > 0 && n <= 8192 && matches!(reads.len(), 1 | 2), "nemo_streams: streams of {n}, {} reads", reads.len());
+        let [a, b] = [reads[0], reads[reads.len() - 1]];
+        self.run("nemo_streams", &[0, n as u32, reads.len() as u32, (add != 0) as u32], [1, 1, 1],
+            &[&x, &mix, &wr, &u, &add, &a[0], &b[0], &a[1], &b[1], &a[2], &b[2], &(n as u32), &eps])
+    }
     fn nemo_read_rows(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
         ensure!(rows <= 65535, "nemo_read_rows: {rows} tokens in one launch");
         // The kernel holds a column of the streams in registers.
@@ -3314,7 +3327,8 @@ impl Backend for Vk {
                     nt: usize, hd: usize, id: usize, ih: usize, eps: f32, ws: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256 && ih <= 256 && hd % 2 == 0 && nt <= 65535, "nemo_kv_rows: {nt} rows of {hd} and {id} are over the kernel's limits");
         if nt == 0 { return Ok(()); }
-        self.run("nemo_kv_rows", &[], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &wi, &wo, &hk[0], &hk[1], &hk[2], &(hd as u32), &(id as u32), &(ih as u32), &eps, &ws])
+        ensure!(id > 0, "nemo_kv_rows: no indexer keys");
+        self.run("nemo_kv_rows", &[0, id as u32], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &wi, &wo, &hk[0], &hk[1], &hk[2], &(hd as u32), &(id as u32), &(ih as u32), &eps, &ws])
     }
     fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
@@ -3329,6 +3343,12 @@ impl Backend for Vk {
             self.run("idx_score_dec", &[], [nk.div_ceil(128), 1, 1], &[&q, &w, &k, &scratch, &(nk as u32)])?;
         } else if nt < 16 || !self.idx_scores_cm(q, Some((w, scale)), k, scratch, 0, nk - nt, nt, nk, 0)? {
             self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
+        }
+        // One query: the same picks from a kernel that keeps the row in registers. A few lengths of it, so that a growing context seldom
+        // needs a new pipeline. Past 65536 keys it gains nothing.
+        let spec = [0, nk.div_ceil(1024).next_power_of_two().max(8) as u32];
+        if nt == 1 && spec[1] <= 64 && self.0.ballot && self.lanes32_fit("nemo_select_one", &spec) {
+            return self.run("nemo_select_one", &spec, [1, 1, 1], &[&scratch, &ids, &(nk as u32)]);
         }
         self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }
@@ -3368,6 +3388,14 @@ impl Backend for Vk {
         self.run("nemo_gdp_gram", &[], [h, nt, 1], &[&mixed, &al, &be, &dtb, &a, &rec, &(h as u32), &(ch as u32), &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_ring", &[], [h * dv / 4, 1, 1], &[&mixed, &rec, &gt, &s, &o, &mid, &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &((mid != 0) as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
+    }
+    // Only where its sums are known to round as those of the kernels it stands for, which a token and its draft take together: the kernel adds
+    // them in the order RADV's compiler gives those (NVIDIA's rounds a few otherwise).
+    fn nemo_gdp_token_ok(&self, dk: usize, dv: usize, r: usize) -> bool { (dk, dv, r) == (128, 64, 3) && self.0.radv_wg512 && self.lanes32_fit("nemo_gdp_token", &[]) }
+    fn nemo_gdp_token(&self, qkv: u64, conv: u64, w: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                      h: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        self.run("nemo_gdp_token", &[], [h, 1, 1], &[&qkv, &conv, &w, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
+                 &(h as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
     }
     fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {
         self.run("hy4_attn", &[], [nh, nt, 1], &[&qn, &q, &kv, &sink, &idx, &out])
@@ -3759,6 +3787,9 @@ impl Backend for Vk {
         ensure!(nkv == 1 && nh == 16 && hd == 256 && chunk > 0 && chunk % 32 == 0 && nc <= 256 && nt <= 65535 && self.0.coop && self.0.vote
             && !ATTN_CM_REFUSED.load(std::sync::atomic::Ordering::Relaxed), "attn_sel_split: unsupported shape nh={nh} nkv={nkv} hd={hd} chunk={chunk}");
         self.run("attn_sel_cm", &[0, 1], [nt, nc, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale, &part, &(chunk as u32)])?;
+        if nc <= 32 && !crate::cuda::kv_turbo(self.0.kv_v_mode) {  // the same bits, all chunks loaded at once
+            return self.run("attn_merge_split", &[0, nc as u32], [nh, 1, nt], &[&part, &out, &(hd as u32)]);
+        }
         self.run("attn_merge", &[], [nh, 1, nt], &[&part, &0u64, &out, &idx, &(hd as u32), &(nc as u32), &(nc as u32), &i32::MIN, &0u64, &0u64])
     }
     fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {

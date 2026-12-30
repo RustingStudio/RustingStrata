@@ -32,6 +32,10 @@ pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Op
 
 pub(super) struct NemoDev {
     pub n: usize,
+    /// A write to one token's streams that goes out with the next read of them (`write`): the weights' mix and write, the update, a row added
+    /// to it. Only while `joins` is up, which a step on the card without a readback does.
+    pub unwritten: std::sync::Mutex<Option<[u64; 4]>>,
+    pub joins: std::sync::atomic::AtomicBool,
     /// The buffers below hold a row (or three streams, `xs`) for each of up to `ROWS` tokens.
     pub xs: Buf,
     pub cur: Buf,
@@ -165,8 +169,45 @@ impl NemoDev {
     /// Row `t` of a buffer of `n`-float rows.
     fn row(b: &Buf, t: usize, n: usize) -> u64 { b.addr() + 4 * (t * n) as u64 }
 
+    /// Queue the write of `nt` tokens' updates in `upd`, plus the rows at `add` (0: none), to their streams with `hc`'s weights. One token's, where
+    /// the backend has both in one kernel, only goes out with the next `read` of the streams, or with `settle`.
+    fn write(&self, d: &Dev, hc: &DevHc, nt: usize, add: u64) -> Option<()> {
+        self.settle(d)?;
+        let upd = Self::a(&self.upd);
+        if nt == 1 && self.joins.load(Relaxed) && be(d).nemo_streams_ok() {
+            *self.unwritten.lock().unwrap_or_else(|e| e.into_inner()) = Some([hc.mix(), hc.write(), upd, add]);
+            return Some(());
+        }
+        if add != 0 { be(d).add(upd, add, nt * self.n).ok()?; }
+        together(d, || { for t in 0..nt { be(d).nemo_write(Self::row(&self.xs, t, 3 * self.n), hc.mix(), hc.write(), Self::row(&self.upd, t, self.n), self.n).ok()?; } Some(()) })
+    }
+
+    /// Queue the write that waits for a read, if there is one: before what else needs the streams, and where what is queued after it may
+    /// run without what is queued before (a combine that gives up, the end of a step begun ahead of its token).
+    pub fn settle(&self, d: &Dev) -> Option<()> {
+        let Some([mix, wr, upd, add]) = self.unwritten.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Some(()) };
+        if add != 0 { be(d).add(upd, add, self.n).ok()?; }
+        be(d).nemo_write(Self::a(&self.xs), mix, wr, upd, self.n).ok()
+    }
+
+    /// Queue block inputs of `nt` tokens from their streams, none waiting for another, with the write before them: per input the weights, the
+    /// norm, where the first token's goes and the floats from one token's to the next.
+    fn read(&self, d: &Dev, reads: &[(u64, u64, u64, usize)], nt: usize, eps: f32) -> Option<()> {
+        let kept = self.unwritten.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some([mix, wr, upd, add]) = kept {
+            assert!(nt == 1, "nemochonk: a stream write kept for one token, read for {nt}");
+            let l: Vec<[u64; 3]> = reads.iter().map(|r| [r.0, r.1, r.2]).collect();
+            return be(d).nemo_streams(Self::a(&self.xs), mix, wr, upd, add, &l, self.n, eps).ok();
+        }
+        together(d, || {
+            for t in 0..nt { for &(w, norm, to, step) in reads { be(d).nemo_read(Self::row(&self.xs, t, 3 * self.n), w, norm, to + 4 * (t * step) as u64, self.n, eps).ok()?; } }
+            Some(())
+        })
+    }
+
     /// The embedding of token `t` into all three of its streams.
     pub fn embed(&self, d: &Dev, t: usize, emb: &[f32]) -> Option<()> {
+        self.settle(d)?;
         be(d).put(&emb.repeat(3), &self.xs, 3 * t * self.n).ok()
     }
 
@@ -231,7 +272,7 @@ impl NemoDev {
         let (p, h) = (&d.parts[0], Self::a(&self.hid));
         let (owned, ts) = d.tensors(p, &[&[*up_sh, *down_sh][..]])?;
         match step {
-            0 => if let Some(il) = il { self.ffn_reads(d, il, nt, eps)?; },
+            0 => if let Some(il) = il { self.ffn_read(d, il, nt, eps)?; },
             1 => Self::mv(d, &ts[0], Self::a(&self.fin), 2 * self.n, h, nt)?,
             2 => p.be.relu_sqr(h, nt * up_sh.rows, lim).ok()?,
             _ => Self::mv(d, &ts[1], h, up_sh.rows, Self::a(&self.shared), nt)?,
@@ -310,13 +351,10 @@ impl NemoDev {
     pub fn moe_tail(&self, d: &Dev, il: usize, lat_up: &Mat, nt: usize) -> Option<()> {
         let (f, nl) = (self.layers[il].ffn.as_ref()?, lat_up.cols);
         if !resident(d, &[lat_up]) || self.sums.len() < 4 * nt * nl { return None; }
-        let b = be(d);
         let (owned, ts) = d.tensors(&d.parts[0], &[&[*lat_up][..]])?;
         Self::mv(d, &ts[0], Self::a(&self.sums), nl, Self::a(&self.upd), nt)?;
-        b.add(Self::a(&self.upd), Self::a(&self.shared), nt * self.n).ok()?;
-        together(d, || { for t in 0..nt { b.nemo_write(Self::row(&self.xs, t, 3 * self.n), f.hc.mix(), f.hc.write(), Self::row(&self.upd, t, self.n), self.n).ok()?; } Some(()) })?;
         drop(owned);
-        Some(())
+        self.write(d, &f.hc, nt, Self::a(&self.shared))
     }
 
     /// The router inputs (`route_read`) and the mixer's block inputs of layer `il`, which read the same streams, side by side: the
@@ -324,22 +362,15 @@ impl NemoDev {
     pub fn block_in(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
         let (l, n) = (&self.layers[il], self.n);
         let (w, norm) = l.ffn.as_ref()?.route.as_ref()?;
-        together(d, || {
-            for t in 0..nt {
-                be(d).nemo_read(Self::row(&self.xs, t, 3 * n), Self::a(w), Self::a(norm), Self::row(&self.fin, 2 * t + 1, n), n, eps).ok()?;
-                be(d).nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?;
-            }
-            Some(())
-        })
+        self.read(d, &[(Self::a(w), Self::a(norm), Self::row(&self.fin, 1, n), 2 * n), (l.attn_hc.read(), Self::a(&l.attn_norm), Self::a(&self.cur), n)], nt, eps)
     }
 
     /// The mixer's block inputs (`read`: not there yet), then the mixer into `upd`, then the stream writes.
     fn mixer_io(&self, d: &Dev, il: usize, nt: usize, read: bool, eps: f32, run: &dyn Fn() -> Option<()>) -> Option<()> {
         let (l, n) = (&self.layers[il], self.n);
-        if read { together(d, || { for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?; } Some(()) })?; }
+        if read { self.read(d, &[(l.attn_hc.read(), Self::a(&l.attn_norm), Self::a(&self.cur), n)], nt, eps)?; }
         run()?;
-        together(d, || { for t in 0..nt { be(d).nemo_write(Self::row(&self.xs, t, 3 * n), l.attn_hc.mix(), l.attn_hc.write(), Self::row(&self.upd, t, n), n).ok()?; } Some(()) })?;
-        Some(())
+        self.write(d, &l.attn_hc, nt, 0)
     }
 
     /// The mixer's block inputs of layer `il`, read back: for an attention layer that runs from the host's caches.
@@ -415,7 +446,7 @@ impl NemoDev {
             let all = [*q, *k, *v, *idx_k, *idx_q, *idx_w];
             let (owned, ts) = d.tensors(p, &[&all[..]])?;
             let b = &*p.be;
-            if read { together(d, || { for t in 0..nt { b.nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?; } Some(()) })?; }
+            if read { self.read(d, &[(l.attn_hc.read(), Self::a(&l.attn_norm), Self::a(&self.cur), n)], nt, eps)?; }
             // The indexer query reads the layer-normed block input (in `upd` until the output lands there).
             step_beside(d, beside, 0, || {
                 b.vit_norm(cur, upd, Self::a(&kv.qw), Self::a(&kv.qb), nt, n, norm_eps).ok()?;
@@ -435,17 +466,13 @@ impl NemoDev {
         let (owned, ts) = d.tensors(p, &[&[*o][..]])?;
         Self::mv(d, &ts[0], Self::a(&self.att), nh * hd, upd, nt)?;
         drop(owned);
-        together(d, || { for t in 0..nt { p.be.nemo_write(Self::row(&self.xs, t, 3 * n), l.attn_hc.mix(), l.attn_hc.write(), Self::row(&self.upd, t, n), n).ok()?; } Some(()) })
+        self.write(d, &l.attn_hc, nt, 0)
     }
 
     /// The FFN's block inputs of layer `il` into their rows of `fin`, queued.
-    fn ffn_read(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> { together(d, || self.ffn_reads(d, il, nt, eps)) }
-
-    /// `ffn_read` inside a batch.
-    fn ffn_reads(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
-        let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
-        for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), f.hc.read(), Self::a(&f.norm), Self::row(&self.fin, 2 * t, n), n, eps).ok()?; }
-        Some(())
+    fn ffn_read(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        self.read(d, &[(f.hc.read(), Self::a(&f.norm), Self::a(&self.fin), 2 * self.n)], nt, eps)
     }
 
     /// The FFN's block inputs and router inputs of layer `il`, read back in one trip.
@@ -473,9 +500,8 @@ impl NemoDev {
         Self::mv(d, &ts[0], Self::a(&self.fin), 2 * self.n, Self::a(&self.hid), nt)?;
         b.relu_sqr(Self::a(&self.hid), nt * up.rows, super::RELU_CLAMP).ok()?;
         Self::mv(d, &ts[1], Self::a(&self.hid), up.rows, Self::a(&self.upd), nt)?;
-        for t in 0..nt { b.nemo_write(Self::row(&self.xs, t, 3 * self.n), f.hc.mix(), f.hc.write(), Self::row(&self.upd, t, self.n), self.n).ok()?; }
         drop(owned);
-        Some(())
+        self.write(d, &f.hc, nt, 0)
     }
 
     /// The FFN's outputs of layer `il` go up and into the streams (queued).
@@ -487,7 +513,7 @@ impl NemoDev {
     }
 
     /// The three streams of the first token (check runs).
-    pub fn streams(&self, d: &Dev) -> Option<Vec<f32>> { be(d).get::<f32>(&self.xs, 0, 3 * self.n).ok() }
+    pub fn streams(&self, d: &Dev) -> Option<Vec<f32>> { self.settle(d)?; be(d).get::<f32>(&self.xs, 0, 3 * self.n).ok() }
 
     /// The head on the streams of one token at device address `xs`.
     pub fn head_at(&self, d: &Dev, out_w: &Mat, xs: u64, eps: f32) -> Option<Vec<f32>> {
@@ -508,7 +534,7 @@ impl NemoDev {
         if !resident(d, &[out_w]) { return None; }
         let (p, n) = (&d.parts[0], self.n);
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
-        for t in 0..nt { p.be.nemo_read(Self::row(&self.xs, t, 3 * n), Self::a(&self.head_read), Self::a(&self.out_norm), Self::row(&self.cur, t, n), n, eps).ok()?; }
+        self.read(d, &[(Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), n)], nt, eps)?;
         let x = Self::row(&self.cur, from, n);
         together(d, || {
             beside()?;
