@@ -11776,6 +11776,13 @@ extern "C" __global__ void nemo_gdp_norm(float* o, const float* norm, int h, int
     if (j < dv) o[at] = res * (1.0f / sqrtf(ms + eps)) * norm[hd * dv + j];
 }
 
+// ---- NemoChonk: a decode token whose routed experts are chosen on the card ----
+// The HIP port of papillon's shaders quant_f8, nemo_moe_route, nemo_moe_f8_dev and nemo_moe_combine (the kernels follow Basalt, https://github.com/jesdga95/basalt). Where a shader
+// says fma the kernel says fmaf, and the lanes, warps and sums keep its order: that order is the result's bits. Weight
+// addresses come out of a table in memory, so they are cast to global pointers: a plain pointer would load flat.
+typedef const __attribute__((address_space(1))) u32* nemo_w32;
+typedef const __attribute__((address_space(1))) u8* nemo_w8;
+
 // v (|v| below 464) to E4M3, to nearest even; `back` is the value the code stands for. Anything larger, and NaN, gives
 // the NaN code 0x7F, as RADV's conversion does.
 __device__ __forceinline__ u32 nemo_to_e4m3(float v, float& back) {
@@ -11830,6 +11837,249 @@ extern "C" __global__ void quant_f8(const void* x, u32* q, float* s, const int* 
     }
 }
 
+// The router and the expert table lookup in one launch, one or two rows, a warp a row: ink_route's sigmoid top-k (its
+// order, ties and weights), then per pick the slot (1 in VRAM, else -1) and the card's weight, all of it copied to the CPU
+// worker's mailbox. When a pick of any row missed: the latents too, and the request word raised last.
+extern "C" __global__ void nemo_moe_route(const float* logits, const float* bias, const int* res, int* ids, float* wts,
+                                          int* slots, float* wh, const float* lat, u32* mb, u32* miss, int k, int n_expert,
+                                          int nl, int h_off, u32 seq, int rows, float exp_scale) {
+    const int R = 16;
+    __shared__ int sh_miss;
+    int lane = threadIdx.x & 31, row = threadIdx.x >> 5;
+    if (threadIdx.x == 0) sh_miss = 0;
+    __syncthreads();
+    if (row < rows) {
+        float p_arr[R], s_arr[R];
+        for (int r = 0; r < R; r++) {
+            int i = lane + 32 * r;
+            if (i < n_expert) {
+                float pr = sigmoid(logits[(size_t)row * n_expert + i]);
+                p_arr[r] = pr;
+                s_arr[r] = pr + (bias ? bias[i] : 0.0f);
+            } else {
+                p_arr[r] = 0.0f;
+                s_arr[r] = __int_as_float(0xff800000);
+            }
+        }
+        u32 taken = 0u;
+        float sum = 0.0f, mine = 0.0f;
+        int id = 0;
+        for (int j = 0; j < k; j++) {
+            u32 bk = 0u, bi = 0xffffffffu;
+            for (int r = 0; r < R; r++) {
+                int i = lane + 32 * r;
+                if (i < n_expert && ((taken >> r) & 1u) == 0u) {
+                    u32 key = ink_f2key(s_arr[r]);
+                    if (key > bk) { bk = key; bi = (u32)i; }
+                }
+            }
+            u32 mk = warp_max_u(bk);
+            bi = warp_min_u(bk == mk ? bi : 0xffffffffu);
+            u32 wlane = bi & 31u, wr = bi >> 5;
+            float wp = 0.0f;
+            if ((u32)lane == wlane) {
+                taken |= 1u << wr;
+                for (int r = 0; r < R; r++) if (r == (int)wr) wp = p_arr[r];
+            }
+            wp = __shfl_sync(0xffffffff, wp, (int)wlane);
+            if (lane == j) { id = (int)bi; mine = wp; }
+            sum += wp;
+        }
+        float scale = exp_scale / (sum + 1e-20f);
+        int kt = k * rows;
+        u32 missed = 0u;
+        if (lane < k) {
+            int gi = row * k + lane;
+            float wt = mine * scale;
+            int s = res[id] > 0 ? 1 : -1;
+            ids[gi] = id; wts[gi] = wt; slots[gi] = s; wh[gi] = s >= 0 ? wt : 0.0f;
+            mb[32 + gi] = (u32)id; mb[32 + kt + gi] = __float_as_uint(wt); mb[32 + 2 * kt + gi] = (u32)s;
+            if (s < 0) { missed = 1u; atomicAdd(miss + id, 1u); }
+        }
+        if (warp_max_u(missed)) {
+            if (lane == 0) sh_miss = 1;  // both rows write the same value
+            for (int i = lane; i < nl; i += 32) mb[h_off + row * nl + i] = __float_as_uint(lat[row * nl + i]);
+        }
+    }
+    __syncthreads();
+    bool any = sh_miss != 0;
+    if (threadIdx.x == 0) { mb[8] = 0u; mb[1] = (u32)rows; }
+    if (!any) return;  // nobody waits for this layer: no system fence
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile u32*)mb = seq;
+}
+
+// E2M1 code value times 2.
+__device__ __forceinline__ float nemo_fp4(u32 nib) {
+    u64 t = nib < 8u ? 0x0C08060403020100ull : 0xF4F8FAFCFDFEFF00ull;
+    return (float)(int)(signed char)(t >> (8u * (nib & 7u)));
+}
+
+// The end of an expert row, as moe_f8 has it: the clamped squared ReLU as a half (`act`), else the float.
+__device__ __forceinline__ void nemo_moe_out(void* y, size_t yi, float v, int act, float lim) {
+    if (act) {
+        if (lim > 0.0f) v = lim * tanhf(v / lim);
+        v = fmaxf(v, 0.0f);
+        ((u16*)y)[yi] = f2h(v * v);
+    } else {
+        ((float*)y)[yi] = v;
+    }
+}
+
+// Four E4M3 bytes of u as two half words: a holds bytes 0 and 2, b bytes 1 and 3, each the value times 2^-8 (0x7F and
+// 0xFF read as 0).
+__device__ __forceinline__ void nemo_e4m3x4(u32 u, u32& a, u32& b) {
+    u32 t = u & 0x7F7F7F7Fu, bad = (t + 0x01010101u) & 0x80808080u;
+    t ^= bad - (bad >> 7);
+    a = ((t << 7) & 0x3F803F80u) | ((u << 8) & 0x80008000u);
+    b = ((t >> 1) & 0x3F803F80u) | (u & 0x80008000u);
+}
+// Four MXFP4 codes of u (one a byte, the low nibbles when lo, else the high ones) in the same form, times 2^-14.
+__device__ __forceinline__ void nemo_codes4(u32 u, bool lo, u32& a, u32& b) {
+    if (lo) {
+        a = ((u << 9) & 0x0E000E00u) | ((u << 12) & 0x80008000u);
+        b = ((u << 1) & 0x0E000E00u) | ((u << 4) & 0x80008000u);
+    } else {
+        a = ((u << 5) & 0x0E000E00u) | ((u << 8) & 0x80008000u);
+        b = ((u >> 3) & 0x0E000E00u) | (u & 0x80008000u);
+    }
+}
+// x of 8 columns from their hi and lo words (0: columns 0 .. 3, 1: columns 16 .. 19), in the order the products are added.
+__device__ __forceinline__ void nemo_x8(const u32* h, const u32* l, float* x) {
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        u32 ha, hb, la, lb;
+        nemo_e4m3x4(h[i], ha, hb);
+        nemo_e4m3x4(l[i], la, lb);
+        float2 p = ink_h2f2(ha), q = ink_h2f2(la), r = ink_h2f2(hb), t = ink_h2f2(lb);
+        x[4 * i] = p.x + q.x; x[4 * i + 1] = p.y + q.y; x[4 * i + 2] = r.x + t.x; x[4 * i + 3] = r.y + t.y;
+    }
+}
+
+// Routed experts of one decode token with the picks on the card: pick j (block y) is expert ids[j], skipped when slots[j] < 0
+// (it runs on the CPU), its matrix at tab[2 id + side] (0 up, 1 down). A warp takes 4 rows at once, so x is decoded once for
+// them; its lanes cover 8 blocks of 32 values a step, 4 lanes a block, a lane the 8 values of one code word (the low
+// nibbles are columns 4q .., the high ones 16 + 4q ..). `split` warps take the same rows and share the column blocks.
+extern "C" __global__ void nemo_moe_f8_dev(const u64* tab, const int* ids, const int* slots, const u32* x, const float* s,
+                                           void* y, int rows, int cols, int side, int per_slot, int act, float lim, int split) {
+    const int R = 4, NW = 8;
+    __shared__ float red[NW * R];
+    int j = blockIdx.y;
+    if (slots[j] < 0) return;
+    u64 waddr = tab[2 * (size_t)ids[j] + side];
+    if (!waddr) return;
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nb = cols >> 5;
+    int rg = w / split, part = w % split;
+    int row0 = (blockIdx.x * (NW / split) + rg) * R;
+    bool rok = row0 < rows;
+    int xr = per_slot ? j : 0, xq = 4 * (lane & 3);
+    float acc[R] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (rok) {
+        const u32* xw = x + (size_t)xr * (cols / 2);
+        nemo_w8 wr = (nemo_w8)waddr + (size_t)row0 * nb * 17;
+        for (int cb = part * 8 + (lane >> 2); cb < nb; cb += 8 * split) {
+            int c = (32 * cb + xq) >> 2;
+            u32 h[2] = {xw[c], xw[c + 4]}, l[2] = {xw[cols / 4 + c], xw[cols / 4 + c + 4]};
+            float xv[8];
+            nemo_x8(h, l, xv);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                // The block's scale byte, then 16 code bytes, read as the aligned words around them.
+                nemo_w8 ab = wr + (r * nb + cb) * 17;
+                u32 sh = (u32)(u64)ab & 3u;
+                nemo_w32 qw = (nemo_w32)(ab - sh);
+                float d = mxfp4_scale((qw[0] >> (8u * sh)) & 0xFFu);
+                u32 ca = 1u + xq + sh, ci = ca >> 2;
+                u32 u = __funnelshift_r(qw[ci], qw[min(ci + 1u, 4u)], 8u * (ca & 3u));
+                float t = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    u32 a, b;
+                    nemo_codes4(u, i == 0, a, b);
+                    float2 pa = ink_h2f2(a), pb = ink_h2f2(b);
+                    t = fmaf(pa.x, xv[4 * i], t); t = fmaf(pa.y, xv[4 * i + 1], t);
+                    t = fmaf(pb.x, xv[4 * i + 2], t); t = fmaf(pb.y, xv[4 * i + 3], t);
+                }
+                acc[r] = fmaf(t, d, acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) { float v = warp_sum(acc[r]); if (lane == 0) red[w * R + r] = v; }
+    __syncthreads();
+    if (part != 0 || lane != 0 || !rok) return;
+    // x is E4M3 * 2^-8, a code E2M1 * 2^-14 and d 2^(e - 128): the product needs 2^23 more.
+    float sc = s[xr] * 8388608.0f;
+    for (int r = 0; r < R; r++) {
+        float v = 0.0f;
+        for (int sp = 0; sp < split; sp++) v += red[(rg * split + sp) * R + r];
+        nemo_moe_out(y, (size_t)j * rows + row0 + r, v * sc, act, lim);
+    }
+}
+
+// The MoE sum of a decode token, block = row: x = rms_norm(sum_j wh[j] ye[j], plus the CPU worker's sum from the mailbox when a
+// pick has slots[j] < 0) times rnorm. Only then it waits for the worker's done word, one thread polling. A queued kernel cannot be
+// skipped here, so where the shader gives up this one goes on waiting: after `ticks` of the 100 MHz clock, or when the
+// `abort` word is set, the first row with a miss leaves `seq` in the mailbox's word 8 and its number `nr` in `err`, and takes that back
+// once the answer is there (Gpu::wait_route). After `limit` ticks err becomes ~0: nobody will answer, and the row stays as it was.
+extern "C" __global__ void nemo_moe_combine(float* x, const float* ye, const float* wh, const int* slots, u32* mb,
+                                            const u32* abort, u32* err, int k, int nl, int y_off, u32 seq, u32 nr,
+                                            const float* rnorm, float eps, long long ticks, long long limit) {
+    __shared__ int sh_ok, sh_miss;
+    __shared__ float sy[1024];
+    int tid = threadIdx.x, row = blockIdx.x;
+    if (tid == 0) {
+        int m = 0, above = 0, ok = 1;
+        for (int j = 0; j < row * k; j++) above |= slots[j];
+#pragma unroll 8
+        for (int j = 0; j < k; j++) m |= slots[row * k + j];
+        m = m < 0;
+        if (m) {
+            const long long t0 = wall_clock64();
+            bool told = false;
+            for (u32 i = 1; ((volatile const u32*)mb)[16] != seq; i++) {
+                if ((i & 0xffu) == 0u) {
+                    const long long t = wall_clock64() - t0;
+                    if (!told && above >= 0 && (t > ticks || *(volatile const u32*)abort)) {
+                        ((volatile u32*)mb)[8] = seq;
+                        __threadfence_system();
+                        *(volatile u32*)err = nr;
+                        __threadfence_system();
+                        told = true;
+                    }
+                    if (t > limit || *(volatile const u32*)err == ~0u) { *(volatile u32*)err = ~0u; ok = 0; break; }
+                }
+                strata_nanosleep(100);
+            }
+            __threadfence_system();
+            if (told && ok) *(volatile u32*)err = 0u;
+        }
+        sh_ok = ok; sh_miss = m;
+    }
+    __syncthreads();
+    if (!sh_ok) return;
+    ye += (size_t)row * k * nl; wh += (size_t)row * k; y_off += row * nl;
+    bool miss = sh_miss != 0;
+    float ss = 0.0f;
+    for (int i = tid; i < nl; i += 256) {
+        float v = 0.0f;
+        // Eight picks' loads at once: one after the other, each behind the test of its weight, a launch took 10 us in place of 6.
+        for (int j0 = 0; j0 < k; j0 += 8) {
+            float w[8], e[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) { int at = min(j0 + j, k - 1); w[j] = j0 + j < k ? wh[at] : 0.0f; e[j] = ye[(size_t)at * nl + i]; }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int j = 0; j < 8; j++) v = w[j] != 0.0f ? fmaf(w[j], e[j], v) : v;
+        }
+        if (miss) v += __uint_as_float(((volatile const u32*)mb)[y_off + i]);
+        sy[i] = v;
+        ss += v * v;
+    }
+    float inv = 1.0f / sqrtf(block_sum(ss) / (float)nl + eps);
+    for (int i = tid; i < nl; i += 256) x[(size_t)row * nl + i] = sy[i] * inv * rnorm[i];
+}
 #endif
 
 // Hy4 compressed attention. idx[t]..idx[t+1] names the selected key rows,

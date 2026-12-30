@@ -611,11 +611,11 @@ says, pinned with `--pin`. An answer that takes long, as from a cold drive, dela
 
 - The expert cache then counts every lookup, forgets slowly, and gives the slot of the least used expert to one that was missed
   twice and is used more. The copies run beside the next token with `--arena` and a transfer queue
-  (`RADV_EXPERIMENTAL=transfer_queue`). The refill after a prompt (`STRATA_NEMO_RESEED`) is off.
+  (`RADV_EXPERIMENTAL=transfer_queue`), on HIP also with `STRATA_MLOCK_EXPERTS=1`. The refill after a prompt (`STRATA_NEMO_RESEED`) is off.
 - With `--arena` and every expert in that host memory, the second matrix of each expert is stored by column at load. Most of
   its inputs are zero, and their columns are not read. The values are the same.
 - It needs MXFP4 experts, the dense matrices in VRAM, and a card with 8-bit float cooperative matrices and conditional rendering
-  (RDNA4 on RADV). Elsewhere the host chooses the experts, and `--verbose` says at the start what is missing.
+  (RDNA4 on RADV), or HIP on gfx12, where a late answer holds the queued step instead of splitting it. Elsewhere the host chooses the experts, and `--verbose` says at the start what is missing.
 
 The results round differently from the default path's and can flip near ties.
 

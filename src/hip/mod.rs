@@ -156,6 +156,8 @@ pub struct Gpu {
     /// rows. Made zeroed with the backend, because a step cannot allocate while its graph records, and the kernels
     /// rely on the histograms in it being zero between calls (`qsa_sel_write` clears them again).
     qsel: Buf,
+    /// The device route's step on the kernels' stream (`RouteWait`).
+    route: RouteWait,
     /// Recorded graphs by `Backend::graph` key.
     graphs: Mutex<HashMap<u64, Graph>>,
     /// Set when a capture or instantiate on this device failed for want of memory: captures are then skipped here and
@@ -648,6 +650,7 @@ impl Gpu {
         let am_buf = alloc_raw(&hip, None, (64 * AMAX_PARTS * 8).max(TOPK_MAX_ROWS * TOPK_MAX_K * (1 + TOPK_PARTS) * 8))?;
         let qsel = alloc_raw(&hip, None, QSEL_ROWS * QSEL_ROW * 4)?;
         hip.check(unsafe { (hip.memset_async)(qsel.addr() as *mut c_void, 0, qsel.len(), stream) }, "hipMemsetAsync(qsel)")?;
+        let route = RouteWait::new(&hip)?;
         // Pinned ring for large host-to-device copies.
         let mut host: *mut c_void = std::ptr::null_mut();
         hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
@@ -670,7 +673,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, reads, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), staging_out: Default::default(), pieces: Default::default(), homes: Default::default(), signals, stage_marks, next_stage: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, wmma: wm, idx_wmma, gather_wmma, fp8_gemm, gemmi_r, gemmi_r_runs: Default::default(), dp4a, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, reads, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), staging_out: Default::default(), pieces: Default::default(), homes: Default::default(), signals, stage_marks, next_stage: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, wmma: wm, idx_wmma, gather_wmma, fp8_gemm, gemmi_r, gemmi_r_runs: Default::default(), dp4a, am: am_buf, qsel, route,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -710,6 +713,8 @@ impl Gpu {
     pub fn launch(&self, name: &str, c: LaunchConfig, args: &mut [&mut dyn Any]) -> anyhow::Result<()> {
         self.use_dev();
         let f = *self.fns.get(name).ok_or_else(|| anyhow::anyhow!("HIP kernel {name} is not loaded"))?;
+        // `copy_words` belongs to the transfer that launches it.
+        if name != "copy_words" && self.route.queued_already() { return Ok(()); }
         if *TRACE { eprintln!("hip launch {name} grid {:?} block {:?} smem {}", c.grid_dim, c.block_dim, c.shared_mem_bytes); }
         let mut params: Vec<*mut c_void> = args.iter_mut().map(|a| (*a as *mut dyn Any).cast::<c_void>()).collect();
         let kt = if *KPROF { self.wait()?; Some(std::time::Instant::now()) } else { None };
@@ -736,15 +741,69 @@ impl Gpu {
 
     fn wait(&self) -> anyhow::Result<()> {
         self.use_dev();
+        // A step of the device route first: its copies start as it runs.
+        if self.route.on() && !self.wait_route()? { return Ok(()); }
         self.hip.check(unsafe { (self.hip.stream_sync)(self.copyq) }, "hipStreamSynchronize(copy)")?;
         self.staging_out.store(false, std::sync::atomic::Ordering::Relaxed);
         self.wait_compute()
+    }
+
+    /// Wait for a step of the device route, and start its expert copies (`stage_many`) as the layers before them end. False: a combine
+    /// waits for a CPU that is late, and what was queued behind it has not run (`Backend::stalled`).
+    fn wait_route(&self) -> anyhow::Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let r = &self.route;
+        r.end.record(self.stream)?;
+        let mut idle = 0u32;
+        loop {
+            let done = r.end.done()?;
+            self.stage_due(done)?;
+            if done { break; }
+            // SAFETY: the word lives as long as `self`.
+            let nr = unsafe { r.err.1.read_volatile() };
+            anyhow::ensure!(nr != u32::MAX, "the CPU did not answer the card within {} s", ROUTE_LIMIT_TICKS / 100_000_000);
+            if nr != 0 && !(r.told.load(Relaxed) == nr && r.again.load(Relaxed)) {
+                if r.told.swap(nr, Relaxed) != nr {
+                    r.again.store(false, Relaxed);
+                    r.late.store(r.combines.lock().unwrap()[nr as usize - 1], Relaxed);
+                    r.stalled.store(true, Relaxed);
+                }
+                return Ok(false);
+            }
+            idle += 1;
+            if idle < 64 { std::hint::spin_loop(); } else { std::thread::yield_now(); }
+        }
+        r.on.store(false, Relaxed);
+        r.told.store(0, Relaxed);
+        r.combines.lock().unwrap().clear();
+        let puts = std::mem::take(&mut *r.puts.lock().unwrap());
+        if !puts.is_empty() {
+            // Table entries of slots that copies may still fill.
+            self.hip.check(unsafe { (self.hip.stream_sync)(self.copyq) }, "hipStreamSynchronize(copy)")?;
+            for (to, b) in puts { self.htod_on(self.stream, &b, &Buf::new(to, b.len(), ()), 0)?; }
+        }
+        Ok(true)
+    }
+
+    /// The expert copies of a running step whose compute mark the card has passed (`all`: every one).
+    fn stage_due(&self, all: bool) -> anyhow::Result<()> {
+        let mut due = self.route.copies.lock().unwrap();
+        while let Some((after, _)) = due.front() {
+            if !all && !self.marks[after % MARKS].done()? { break; }
+            let (_, list) = due.pop_front().unwrap();
+            // SAFETY: `stage_many`'s caller keeps the bytes until the copies ran.
+            let list: Vec<(&[u8], u64)> = list.into_iter().map(|(p, n, to)| (unsafe { std::slice::from_raw_parts(p as *const u8, n) }, to)).collect();
+            let m = self.stage_pinned(&list)?;
+            self.route.staged.store(m, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// `wait` without the `copy_beside` queue: its copies only fill the prefill staging, which the host never reads,
     /// so a read-back (the router's expert ids) need not wait for the next layer's early copies.
     fn wait_compute(&self) -> anyhow::Result<()> {
         self.use_dev();
+        if self.route.on() && !self.wait_route()? { return Ok(()); }
         self.hip.check(unsafe { (self.hip.stream_sync)(self.side) }, "hipStreamSynchronize(side)")?;
         self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "hipStreamSynchronize")
     }
@@ -764,7 +823,15 @@ impl Gpu {
     /// Whether a transfer of `n` bytes at device address `at` on the kernels' stream goes by `copy_words`: over 16 KB
     /// the runtime puts it on the copy engine, behind everything `stage_many` queued there.
     fn past_engine(&self, at: u64, n: usize) -> bool {
-        n > 16 << 10 && n % 4 == 0 && at % 16 == 0 && self.staging_out.load(std::sync::atomic::Ordering::Relaxed)
+        n > 16 << 10 && n % 4 == 0 && at % 16 == 0 && (self.staging_out.load(std::sync::atomic::Ordering::Relaxed) || self.route.on())
+    }
+
+    /// `memset`.
+    fn fill(&self, dst: &Buf) -> anyhow::Result<()> {
+        self.use_dev();
+        self.pieces.split(dst.addr(), dst.addr(), dst.len(), |o, n| {
+            self.hip.check(unsafe { (self.hip.memset_async)((dst.addr() + o as u64) as *mut c_void, 0, n, self.stream) }, "hipMemsetAsync")
+        })
     }
 
     fn copy_words(&self, from: u64, to: u64, bytes: usize) -> anyhow::Result<()> {
@@ -829,6 +896,10 @@ impl Gpu {
     fn htod_on(&self, stream: ffi::Stream, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         self.use_dev();
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        if self.route.late_now() {
+            self.route.puts.lock().unwrap().push((dst.addr() + off as u64, src.to_vec()));
+            return Ok(());
+        }
         // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
         // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging). A copy may only go
         // direct when its range lies wholly inside a registered range (the DMA reads it) or wholly outside every
@@ -1223,6 +1294,10 @@ impl Drop for PinnedHome {
 /// Pinned host allocation freed with the runtime that made it.
 struct PinnedHost { hip: Arc<ffi::Hip>, p: *mut c_void }
 
+// SAFETY: the word is read and written by volatile accesses, by the thread that waits for the card.
+unsafe impl Send for RouteWait {}
+unsafe impl Sync for RouteWait {}
+
 unsafe impl Send for PinnedHost {}
 unsafe impl Sync for PinnedHost {}
 
@@ -1269,6 +1344,83 @@ impl Event {
     }
     fn record(&self, stream: ffi::Stream) -> anyhow::Result<()> {
         self.hip.check(unsafe { (self.hip.event_record)(self.ev, stream) }, "hipEventRecord")
+    }
+    /// Whether the card has passed it.
+    fn done(&self) -> anyhow::Result<bool> {
+        const NOT_READY: i32 = 600; // hipErrorNotReady
+        let r = unsafe { (self.hip.event_query)(self.ev) };
+        if r == NOT_READY { return Ok(false); }
+        self.hip.check(r, "hipEventQuery").map(|_| true)
+    }
+}
+
+/// How long `nemo_moe_combine` waits for the CPU worker before it says so, and at most, in ticks of the 100 MHz clock: 0.45 s, 5 min.
+const ROUTE_TICKS: i64 = 45_000_000;
+const ROUTE_LIMIT_TICKS: i64 = 30_000_000_000;
+/// `RouteWait::staged`: no copy to wait for.
+const NO_MARK: usize = usize::MAX;
+
+/// A NemoChonk step whose experts the card chooses, from its first `nemo_moe_route` to the wait for its end. `Backend::stalled` promises that
+/// nothing behind a combine that gave up has run, and the caller then queues all of it again. HIP cannot skip a queued kernel, so here the
+/// combine goes on waiting and only says that the CPU is late: the wait returns early, and what the caller queues again is left out,
+/// since it is still queued (`queued_already`).
+struct RouteWait {
+    /// The number of a combine that waits for a late CPU, counted from 1 (0: none, ~0: it gave up for good), in host-mapped memory.
+    err: (Buf, *mut u32),
+    /// The end of the step's work.
+    end: Event,
+    /// A step is queued.
+    on: std::sync::atomic::AtomicBool,
+    /// The late combine's number once a wait saw it, the operation it is, whether the caller has not asked yet, and whether it queues again.
+    told: std::sync::atomic::AtomicU32,
+    late: std::sync::atomic::AtomicU64,
+    stalled: std::sync::atomic::AtomicBool,
+    again: std::sync::atomic::AtomicBool,
+    /// The operations queued so far (kernels, copies within the card, fills), those of the step's combines, and how many of the next
+    /// ones are queued already.
+    ops: std::sync::atomic::AtomicU64,
+    combines: Mutex<Vec<u64>>,
+    skip: std::sync::atomic::AtomicU64,
+    /// Expert copies of the step (address and bytes, destination) by the compute mark they follow. They start from `wait_route`: a wait
+    /// of the copy queue for the kernels' held the host inside the call until those were through.
+    copies: Mutex<VecDeque<(usize, Vec<(usize, usize, u64)>)>>,
+    /// The mark of the last copies, which the next step waits for on the card.
+    staged: std::sync::atomic::AtomicUsize,
+    /// The number of the last step.
+    seq: std::sync::atomic::AtomicU32,
+    /// Uploads made while a combine waits, for after the step.
+    puts: Mutex<Vec<(u64, Vec<u8>)>>,
+}
+
+impl RouteWait {
+    fn new(hip: &Arc<ffi::Hip>) -> anyhow::Result<RouteWait> {
+        let (mut p, mut d): (*mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut());
+        hip.check(unsafe { (hip.host_malloc)(&mut p, 64, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(route)")?;
+        let owner = PinnedHost { hip: hip.clone(), p };
+        hip.check(unsafe { (hip.host_device_ptr)(&mut d, p, 0) }, "hipHostGetDevicePointer(route)")?;
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, 64) };
+        Ok(RouteWait { err: (Buf::new(d as u64, 64, owner), p.cast()), end: Event::new(hip)?, on: Default::default(), told: Default::default(), late: Default::default(),
+            stalled: Default::default(), again: Default::default(), ops: Default::default(), combines: Default::default(), skip: Default::default(),
+            copies: Default::default(), staged: NO_MARK.into(), seq: Default::default(), puts: Default::default() })
+    }
+    fn on(&self) -> bool { self.on.load(std::sync::atomic::Ordering::Relaxed) }
+    /// A combine of the running step was late: what the host uploads now must not reach the kernels still queued.
+    fn late_now(&self) -> bool { self.on() && self.told.load(std::sync::atomic::Ordering::Relaxed) != 0 }
+    /// Counts an operation about to be queued; true: the one like it from before the stall still is, leave it out.
+    fn queued_already(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.skip.load(Relaxed);
+        if n == 0 { self.ops.fetch_add(1, Relaxed); return false; }
+        self.skip.store(n - 1, Relaxed);
+        self.again.store(true, Relaxed);
+        true
+    }
+    /// `Backend::stalled`: from here on the caller queues the operations from the late combine on again.
+    fn stalled(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.stalled.swap(false, Relaxed) { return false; }
+        self.skip.store(self.ops.load(Relaxed) - self.late.load(Relaxed), Relaxed);
+        true
     }
 }
 
@@ -1476,7 +1628,7 @@ fn kernel_names(wmma: bool, gemmi_r: bool) -> Vec<String> {
     if wmma && !gemmi_r { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_kv_rows", "nemo_score_dec", "attn_sel_split_wmma", "attn_sel_wmma", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm",
-              "quant_f8"].map(String::from));
+              "quant_f8", "nemo_moe_route", "nemo_moe_f8_dev", "nemo_moe_combine"].map(String::from));
     // `ink_attn_paged` / `ink_clip_paged` are in the shared `kernels.cu` but only the HIP backend wires them for now
     // (the paged KV stream targets this card), so they ride the HIP-only list rather than the shared `KERNELS` (whose
     // count the CUDA `kernel_names` tests pin).
@@ -1491,6 +1643,14 @@ fn kernel_names(wmma: bool, gemmi_r: bool) -> Vec<String> {
     }
     v.push("kv_store_paged".to_string());
     v
+}
+
+/// Warps that share the column blocks of four rows in `nemo_moe_f8_dev`, the rule of the Vulkan backend (`down_split`): the split sets the
+/// order of the sums, so another one gives other bits.
+fn down_split(rows: usize, cols: usize, k: usize) -> usize {
+    let mut split = 1;
+    while split < 8 && (rows / 4) * split * k < 4096 && cols / 32 >= 8 * split { split *= 2; }
+    split
 }
 
 /// The cards whose matrix cores take 8-bit floats (`STRATA_WMMA_F8` in `compat.h`).
@@ -1631,7 +1791,7 @@ impl Backend for Gpu {
         self.use_dev();
         self.check_floor(bytes)?;
         let b = alloc_raw(&self.hip, Some(&self.freed), bytes)?;
-        self.memset(&b)?;
+        self.fill(&b)?;
         Ok(b)
     }
 
@@ -1719,6 +1879,11 @@ impl Backend for Gpu {
             self.htod_side_many(copies)?;
             return self.side_mark();
         }
+        if self.route.on() {
+            // Nothing waits for these but the next step (`nemo_moe_route`) and `sync`.
+            self.route.copies.lock().unwrap().push_back((after, copies.iter().map(|&(s, d)| (s.as_ptr() as usize, s.len(), d)).collect()));
+            return Ok(after);
+        }
         self.wait_mark(self.copyq, after)?;
         self.stage_pinned(copies)
     }
@@ -1732,11 +1897,19 @@ impl Backend for Gpu {
                 let a = self.ring_region(&mut g, c.len())?;
                 self.copy_words(src.addr() + (off + i * RING) as u64, g._pin.addr() + a as u64, c.len())?;
                 self.wait_compute()?;
+                if self.route.on() {
+                    // A late step (`RouteWait`): the copy is still to come, and the caller reads again.
+                    let ev = Event::new(&self.hip)?;
+                    ev.record(self.stream)?;
+                    g.busy.push_back((a, a + c.len(), ev));
+                    return Ok(());
+                }
                 unsafe { std::ptr::copy_nonoverlapping(g.host.add(a), c.as_mut_ptr(), c.len()) };
             }
             return Ok(());
         }
         self.wait_compute()?;
+        if self.route.on() { return Ok(()); }
         let (to, from) = (dst.as_mut_ptr() as u64, src.addr() + off as u64);
         self.pieces.split(from, from, dst.len(), |o, n| {
             let r = unsafe { (self.hip.memcpy_async)((to + o as u64) as *mut c_void, (from + o as u64) as *const c_void, n, ffi::MEMCPY_D2H, self.reads) };
@@ -1755,6 +1928,7 @@ impl Backend for Gpu {
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
         self.use_dev();
         anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
+        if self.route.queued_already() { return Ok(()); }
         if (dst.addr() + dst_off as u64) % 16 == 0 && self.past_engine(src.addr() + src_off as u64, bytes) {
             return self.copy_words(src.addr() + src_off as u64, dst.addr() + dst_off as u64, bytes);
         }
@@ -1763,12 +1937,7 @@ impl Backend for Gpu {
 
     /// On the stream, so it is ordered against the copies and launches around it (the plain `hipMemset` goes to the
     /// null stream and can land after a copy that was queued for the same buffer).
-    fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
-        self.use_dev();
-        self.pieces.split(dst.addr(), dst.addr(), dst.len(), |o, n| {
-            self.hip.check(unsafe { (self.hip.memset_async)((dst.addr() + o as u64) as *mut c_void, 0, n, self.stream) }, "hipMemsetAsync")
-        })
-    }
+    fn memset(&self, dst: &Buf) -> anyhow::Result<()> { if self.route.queued_already() { Ok(()) } else { self.fill(dst) } }
 
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
         self.use_dev();
@@ -1801,6 +1970,8 @@ impl Backend for Gpu {
         let s = self.signals.clone();
         Some(Arc::new(move |signal| s.wait(signal)))
     }
+
+    fn stalled(&self) -> bool { self.route.stalled() }
 
     fn beside_overlaps(&self) -> bool { true }
 
@@ -2373,6 +2544,48 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// The kernels are plain arithmetic and gfx11 compiles them, but only gfx1201 has run them.
+    fn nemo_dev_route_ok(&self) -> bool { self.arch.starts_with("gfx12") && self.copies_from_file() }
+
+    fn nemo_moe_route(&self, logits: u64, bias: u64, res: u64, ids: u64, wts: u64, slots: u64, wh: u64, lat: u64, mb: u64, miss: u64,
+                      k: usize, n_expert: usize, nl: usize, h_off: usize, seq: u32, rows: usize, scale: f32) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        anyhow::ensure!((1..=2).contains(&rows) && n_expert <= 512 && k > 0 && k * rows <= 32, "nemo_moe_route: top {k} of {n_expert} experts, {rows} rows");
+        if self.route.seq.swap(seq, Relaxed) != seq {
+            // The tables name the slots the last step's copies fill.
+            let m = self.route.staged.swap(NO_MARK, Relaxed);
+            if m != NO_MARK { self.wait_mark(self.stream, m)?; }
+        }
+        self.route.on.store(true, Relaxed);
+        launch!(self, "nemo_moe_route", cfg((1, 1), 64, 0), logits, bias, res, ids, wts, slots, wh, lat, mb, miss,
+                k as i32, n_expert as i32, nl as i32, h_off as i32, seq, rows as i32, scale);
+        Ok(())
+    }
+
+    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
+                             side: u32, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535 && side <= 1, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
+        let split = down_split(rows, cols, k);
+        launch!(self, "nemo_moe_f8_dev", cfg((rows.div_ceil(8 / split * 4) as u32, k as u32), 256, 0), tab, ids, slots, x, s, y,
+                rows as i32, cols as i32, side as i32, per_slot as i32, act as i32, lim, split as i32);
+        Ok(())
+    }
+
+    fn nemo_moe_combine(&self, x: u64, ye: u64, wh: u64, slots: u64, mb: u64, abort: u64, k: usize, nl: usize, y_off: usize, seq: u32, rows: usize,
+                        rnorm: u64, eps: f32) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        anyhow::ensure!(k > 0 && k <= 32 && (1..=2).contains(&rows) && nl <= 1024 && rnorm != 0, "nemo_moe_combine: top {k}, {rows} rows of {nl}");
+        let nr = if self.route.skip.load(Relaxed) > 0 { 0 } else {
+            let mut c = self.route.combines.lock().unwrap();
+            c.push(self.route.ops.load(Relaxed));
+            self.route.on.store(true, Relaxed);
+            c.len() as u32
+        };
+        launch!(self, "nemo_moe_combine", cfg((rows as u32, 1), 256, 0), x, ye, wh, slots, mb, abort, self.route.err.0.addr(),
+                k as i32, nl as i32, y_off as i32, seq, nr, rnorm, eps, ROUTE_TICKS, ROUTE_LIMIT_TICKS);
+        Ok(())
+    }
+
     fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
         launch!(self, "nemo_kv", cfg((1, 1), 256, 0), k, v, ik, nw, nb, kc, vc, ic, pos as i32, hd as i32, id as i32, eps);
@@ -2434,8 +2647,12 @@ impl Backend for Gpu {
     #[allow(clippy::too_many_arguments)]
     fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64, mid: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
-        anyhow::ensure!(mid == 0, "nemo_gdp_ring: HIP does not keep the state after the first token");
-        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, nt, ch, scale, eps, dmin)
+        if mid == 0 || nt < 2 { return self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, nt, ch, scale, eps, dmin); }
+        // The first token by itself, its state copied to `mid`, then the others.
+        let (len, at) = (4 * h * dv * dk, |a: u64, n: usize| a + 4 * n as u64);
+        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, 1, ch, scale, eps, dmin)?;
+        self.dtod(&Buf::new(s, len, ()), 0, &Buf::new(mid, len, ()), 0, len)?;
+        self.nemo_gdp_scan(at(mixed, ch), at(al, h), at(be, r * h), at(gt, h * dv), dtb, a, norm, s, at(o, h * dv), h, dk, dv, r, nt - 1, ch, scale, eps, dmin)
     }
 
     fn hadamard(&self, x: u64, u: u64, s: u64, perm: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {

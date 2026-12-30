@@ -3068,7 +3068,7 @@ pub(crate) mod dev {
             // The prompt chunk's kernels at nt = 1 or 2: nemo_gdp runs one workgroup per head with a state row per invocation,
             // uncoalesced, and took ~165 us a layer; the scan spreads the rows over h * dv / 4 waves. Its records per token
             // and head go to the end of `g.work`, where `nemo_gdp_new`'s caller leaves them room.
-            let scan = scan && (nt == 1) != snap && p.be.name() == "vulkan" && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3;
+            let scan = scan && (nt == 1) != snap && matches!(p.be.name(), "vulkan" | "hip") && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3;
             if used + if scan { 16 * nt * h } else { 0 } > g.work.len() / 4 { return None; }
             let at = |i: usize| g.work.addr() + 4 * (nt * sizes[..i].iter().sum::<usize>()) as u64;
             let (qkv, mixed, al, be, gt, rd) = (at(1), at(2), at(3), at(4), at(5), at(6));
