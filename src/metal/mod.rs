@@ -2163,7 +2163,7 @@ impl Backend for Metal {
         self.dispatch_builtin("nemo", "nemo_gdp_norm_op", &[], nargs.as_bytes(), [h, nt, 1], [64, 1, 1], 0)
     }
 
-    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64,
+    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64, _mid: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, nt, ch, scale, eps, dmin)
     }
