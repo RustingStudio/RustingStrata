@@ -495,7 +495,8 @@ struct Inner {
     /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
     /// moe_gemv_q: rows-per-warp numerator (`rpw = (moe_rpw_num / cols).clamp(1, 32)`) for multi-token `max_nm > 1`
-    /// dispatches (default 8192; 0 falls back to 1). Cached at init to avoid per-dispatch env lookups.
+    /// dispatches (default 8192; 0 falls back to 1). Also reused by Mellum `moe_gemv_f` tiling (`clamp(1, 8)` when
+    /// `xg == 1 && cols < 2048`; 0 disables tiling). Cached at init to avoid per-dispatch env lookups.
     moe_rpw_num: usize,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
@@ -2383,6 +2384,30 @@ pub(crate) fn vk_kquant_float_gemv(
 
 pub(crate) fn mellum_q8_1_input(mellum: bool, ty: GgmlType) -> bool {
     mellum && (ty == GgmlType::Q8_0 || crate::cuda::kquant_mmvq(ty))
+}
+
+/// Conservative `moe_gemv_f` dispatch policy informed by RS-VK-03:
+/// - `SpecId 5 = VEC_X` (aligned vec4 activation loads, matching #710).
+/// - `SpecId 6 = local_size_x_id` (32 on wave32 untiled, 64 on wave64 untiled or iGPU tiled, 256 on dGPU/wave64 tiled).
+/// - `SpecId 7 = TILED`: enabled only for Mellum-eligible per-route, narrow-column projections
+///   (`xg == 1 && cols < 2048 && moe_rpw_num > 0`), reusing #427's `moe_rpw_num` (`STRATA_VK_MOE_RPW_NUM`, default 8192).
+///   Untiled dispatches keep `TILED = false` so the outer row loop is dead-code eliminated (avoiding BF16 register spills on Xe).
+fn moe_gemv_f_dispatch(
+    mellum: bool, moe_rpw_num: usize, wave64: bool, igpu: bool,
+    rows: usize, cols: usize, xg: usize, x: u64, x_stride: usize,
+) -> (bool, u32, bool, usize, usize) {
+    let vec_x = x % 16 == 0 && x_stride % 4 == 0;
+    let tile = mellum && xg == 1 && cols < 2048 && moe_rpw_num > 0;
+    let (wgs, rpw, tiled) = if tile {
+        let wgs = if wave64 { 256u32 } else if igpu { 64 } else { 256 };
+        let rpw = (moe_rpw_num / cols).clamp(1, 8);
+        (wgs, rpw, true)
+    } else {
+        let wgs = if wave64 { 64u32 } else { 32 };
+        (wgs, 1usize, false)
+    };
+    let wpb = (wgs / 32) as usize;
+    (vec_x, wgs, tiled, rpw, rows.div_ceil(wpb * rpw))
 }
 
 /// Vulkan `quant_q8` activation mode and cache-key discriminator:
@@ -4307,13 +4332,10 @@ impl Vk {
         // Down projections have one distinct activation row per routed expert.
         if float_down || ty.float_x() || self.mellum_q8_float_gemv(ty, cols, tokens) {
             let z = if pair.is_some() { 2 } else { 1 };
-            let (spec, rpw, grid_x) = if self.6 {
-                let rpw = (8192 / cols).clamp(1, 8);
-                let vec_x = x % 16 == 0 && x_stride % 4 == 0;
-                ([&ws[..], &[256u32, vec_x as u32]].concat(), rpw, rows.div_ceil(8 * rpw))
-            } else {
-                (ws.to_vec(), 1usize, rows)
-            };
+            let (vec_x, wgs, tiled, rpw, grid_x) = moe_gemv_f_dispatch(
+                self.6, self.0.moe_rpw_num, self.0.wave64, self.0.igpu, rows, cols, xg, x, x_stride,
+            );
+            let spec = [&ws[..], &[vec_x as u32, wgs, tiled as u32]].concat();
             self.invalidate_batch_q8_1_overlap(y, y_bytes);
             if pair.is_some() { self.invalidate_batch_q8_1_overlap(y.wrapping_add(y2 as u64), y_bytes); }
             return self.run("moe_gemv_f", &spec, [grid_x, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
@@ -7301,7 +7323,10 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
                     let case = (ty, cols, tokens, mellum, indirect, resident);
                     assert_eq!(names, [if float { "moe_gemv_f" } else { "moe_gemv_q" }], "{case:?}");
                     if float {
-                        assert_eq!(&pipes[0].1[5..], &[256, 1], "{case:?} expected tiled vec4 moe_gemv_f spec");
+                        let (_, expected_wgs, expected_tiled, _, _) = moe_gemv_f_dispatch(
+                            mellum, vk.0.moe_rpw_num, vk.0.wave64, vk.0.igpu, ROWS, cols, 1, input_buf.addr(), cols,
+                        );
+                        assert_eq!(&pipes[0].1[5..], &[1, expected_wgs, expected_tiled as u32], "{case:?} unexpected moe_gemv_f spec");
                     }
                     let actual = gpu.get::<f32>(&expert_out, 0, routes * ROWS)?;
                     let combined = gpu.get::<f32>(&output, 0, tokens * ROWS)?;
@@ -7368,7 +7393,10 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
             .cloned().collect();
         assert_eq!(pipes.len(), 1);
         assert_eq!(pipes[0].0, "moe_gemv_f");
-        assert_eq!(&pipes[0].1[5..], &[256, 0], "unaligned x must disable vec4 loads");
+        let (_, expected_wgs, expected_tiled, _, _) = moe_gemv_f_dispatch(
+            true, vk.0.moe_rpw_num, vk.0.wave64, vk.0.igpu, ROWS, cols, 1, input_buf.addr() + 4, cols,
+        );
+        assert_eq!(&pipes[0].1[5..], &[0, expected_wgs, expected_tiled as u32], "unaligned x must disable vec4 loads");
         let actual = gpu.get::<f32>(&expert_out, 0, TOP_K * ROWS)?;
         for expert in 0..TOP_K {
             let x = &padded_in[1 + expert * cols..][..cols];
@@ -7385,6 +7413,27 @@ fn mellum_vulkan_q45_expert_down_dispatch() -> anyhow::Result<()> {
     }
     eprintln!("Mellum Q4_0/Q5_0 Vulkan expert downs: {cases} cases, max dot error {max_error}");
     Ok(())
+}
+
+#[test]
+fn mellum_vulkan_moe_gemv_f_dispatch_policy() {
+    // Narrow per-route down (xg == 1, cols < 2048): tiled on Mellum with #427's moe_rpw_num.
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  2304, 896,  1, 16, 896), (true,  64,  true,  8, 144));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, false, 2304, 896,  1, 16, 896), (true,  256, true,  8, 36));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, true,  false, 2304, 896,  1, 16, 896), (true,  256, true,  8, 36));
+    // Unaligned activation address or stride disables VEC_X while preserving conservative tiling.
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  2304, 896,  1, 20, 896), (false, 64,  true,  8, 144));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  2304, 896,  1, 16, 897), (false, 64,  true,  8, 144));
+    // Shared activations (xg > 1) and wide projections (cols >= 2048) stay untiled (TILED = false, rpw = 1).
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  640,  2560, 10, 16, 2560), (true, 32, false, 1, 640));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  512,  2048, 8,  16, 2048), (true, 32, false, 1, 512));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, false, true,  2048, 2048, 1,  16, 2048), (true, 32, false, 1, 2048));
+    assert_eq!(moe_gemv_f_dispatch(true, 8192, true,  false, 640,  2560, 10, 16, 2560), (true, 64, false, 1, 320));
+    // STRATA_VK_MOE_RPW_NUM=0 disables tiling cleanly.
+    assert_eq!(moe_gemv_f_dispatch(true, 0,    false, true,  2304, 896,  1, 16, 896), (true, 32, false, 1, 2304));
+    // Non-Mellum keeps untiled execution with wave64-safe workgroup size.
+    assert_eq!(moe_gemv_f_dispatch(false, 8192, false, true, 2304, 896,  1, 16, 896), (true, 32, false, 1, 2304));
+    assert_eq!(moe_gemv_f_dispatch(false, 8192, true,  false, 2304, 896, 1, 16, 896), (true, 64, false, 1, 1152));
 }
 
 #[test]
