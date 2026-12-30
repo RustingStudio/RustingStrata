@@ -161,6 +161,13 @@ fn swa_plan(drop: usize, p0: usize, t: usize, cap: usize, window: usize) -> Resu
     Ok(to)
 }
 
+/// The lowest position the resident cache can serve a query at: the rows before `drop` are gone, and a
+/// sliding-window query at `p` reads keys from `p + 1 - window` on. `drop` is a multiple of the key step, so
+/// the floor is exactly `drop + window - 1`; with nothing dropped yet, every position is servable.
+fn serve_floor(drop: usize, window: usize) -> usize {
+    if drop == 0 { 0 } else { drop + window - 1 }
+}
+
 /// Move the first `used` rows of `b` (of `row` bytes each) down by `d` rows in pieces of `d` rows from the front,
 /// so no copy reads a row an earlier piece overwrote.
 fn swa_shift(be: &dyn Backend, b: &Buf, row: usize, d: usize, used: usize) -> Result<()> {
@@ -357,6 +364,9 @@ impl GpuG4 {
         Self::compact_swa_parts(&mut self.drop, &self.layers, self.be.as_ref(), self.swa_compact, self.swa_cap, p0, t, window)
     }
 
+    /// The lowest position the resident cache can serve a query at, see `serve_floor`.
+    pub(super) fn serve_floor(&self, window: usize) -> usize { serve_floor(self.drop, window) }
+
     #[allow(clippy::too_many_arguments)]
     fn compact_swa_parts(drop: &mut usize, layers: &[GLayer], be: &dyn Backend, swa_compact: bool, swa_cap: usize,
                          p0: usize, t: usize, window: usize) -> Result<()> {
@@ -533,6 +543,21 @@ impl Drop for GpuG4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The floor is exactly where a query's window stops reaching into the dropped rows: one position below it
+    /// the window starts at `drop - SWA_KEY_STEP`, one above it at `drop` itself.
+    #[test]
+    fn serve_floor_is_the_first_servable_position() {
+        assert_eq!(serve_floor(0, 1024), 0);
+        assert_eq!(serve_floor(256, 1024), 1279);
+        assert_eq!(serve_floor(128, 512), 639);
+        for &(drop, window) in &[(0usize, 1024usize), (256, 1024), (128, 512), (1152, 1024)] {
+            let floor = serve_floor(drop, window);
+            let k_lo = |p: usize| (p + 1).saturating_sub(window) / SWA_DROP_STEP * SWA_DROP_STEP;
+            assert!(k_lo(floor) >= drop, "floor {floor} serves below drop {drop}");
+            assert!(floor == 0 || k_lo(floor - 1) < drop, "floor {floor} is not the first servable position");
+        }
+    }
 
     /// The sliding-window compaction planner keeps the window of every forward's first query and never drops a row
     /// a later query needs, at the ring's size and over a long run of chunks and single tokens.
