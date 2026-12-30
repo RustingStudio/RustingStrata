@@ -812,7 +812,7 @@ fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 /// the smaller buffer goes back to the stream's pool before the floor check and the new allocation (which may reuse it in
 /// stream order): holding both while growing (a short prompt, then a full chunk) needs old + new above the margin, more than
 /// the lazy scratch reserve leaves. No sync, so this also holds inside a graph capture.
-fn grow_q8<B>(q8: &mut (B, Option<[u64; 4]>), need: usize, margin: bool, len: impl Fn(&B) -> usize, alloc: impl Fn(usize) -> anyhow::Result<B>) -> anyhow::Result<()> {
+fn grow_q8<B, K>(q8: &mut (B, Option<K>), need: usize, margin: bool, len: impl Fn(&B) -> usize, alloc: impl Fn(usize) -> anyhow::Result<B>) -> anyhow::Result<()> {
     if len(&q8.0) >= need { return Ok(()); }
     if margin && len(&q8.0) >= 1 << 20 { *q8 = (alloc(1)?, None); }
     *q8 = (alloc(need)?, None);
@@ -1613,7 +1613,7 @@ impl Gpu {
         ((self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128)).then(|| n_x * (cols + cols / 8 + cols / 4))
     }
 
-    fn q8_room(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), need: usize) -> anyhow::Result<()> {
+    fn q8_room(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 5]>), need: usize) -> anyhow::Result<()> {
         grow_q8(q8, need, self.margin.load(Relaxed) > 0, |b| b.len(), |n| { self.check_floor(n)?; Ok(self.stream.alloc_zeros::<u8>(n)?) })
     }
 

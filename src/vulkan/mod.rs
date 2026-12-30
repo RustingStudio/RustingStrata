@@ -596,11 +596,6 @@ struct State {
     shared: bool,
     /// Batch-scoped `Q8_1` scratch state in `Vk.1` (`self.1`), cleared on entry, exit, error, and writes.
     batch_q8_1: BatchQ8_1State,
-    /// Shared `Vk.1` scratch has been written inside the active `batch`; a later `quant_xq` into `Vk.1` in the same
-    /// batch must emit a compute barrier first so earlier in-flight GEMVs finish reading it (from upstream #701).
-    batch_xq_used: bool,
-    #[cfg(test)]
-    batch_xq_prebarriers: usize,
     #[cfg(test)]
     quant_q8_1_dispatches: usize,
     #[cfg(test)]
@@ -1472,24 +1467,6 @@ impl Inner {
         unsafe { self.dev.cmd_pipeline_barrier(cb, all, dst, vk::DependencyFlags::empty(), &[m], &[], &[]) }
     }
 
-    /// Compute-only barrier (`COMPUTE_SHADER` -> `COMPUTE_SHADER`) to finish earlier GEMV reads of shared `Vk.1`
-    /// scratch before a subsequent batched `quant_xq` overwrites it.
-    fn barrier_compute(&self, cb: vk::CommandBuffer) {
-        let m = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-        unsafe {
-            self.dev.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[m],
-                &[],
-                &[],
-            );
-        }
-    }
 
     /// Orders shader writes before a subsequent indirect compute dispatch (`DRAW_INDIRECT` + `COMPUTE_SHADER`).
     fn barrier_indirect(&self, cb: vk::CommandBuffer) {
@@ -8134,29 +8111,6 @@ fn mellum_vulkan_batch_q8_1_reuse_and_invalidation() -> anyhow::Result<()> {
     })?;
     assert_eq!(q8_count() - c0, 2, "shared Vulkan handles must disable batch Q8_1 reuse");
     Ok(())
-}
-
-/// Whether a `quant_xq` dispatch targets the backend-private shared `Vk.1` scratch buffer (`pc[8..16]`).
-fn quant_xq_writes_scratch(name: &str, pc: &[u8], scratch_addr: u64) -> bool {
-    name == "quant_xq"
-        && pc.len() >= 16
-        && u64::from_le_bytes(pc[8..16].try_into().unwrap()) == scratch_addr
-}
-
-#[test]
-fn quant_xq_scratch_target_matches_only_shared_scratch() {
-    const SCRATCH: u64 = 0x1234_5678_9abc_def0;
-    const OTHER: u64 = 0x0fed_cba9_8765_4321;
-    let mut pc_scratch = [0u8; 24];
-    pc_scratch[8..16].copy_from_slice(&SCRATCH.to_le_bytes());
-    let mut pc_other = [0u8; 24];
-    pc_other[8..16].copy_from_slice(&OTHER.to_le_bytes());
-    assert!(quant_xq_writes_scratch("quant_xq", &pc_scratch, SCRATCH));
-    assert!(!quant_xq_writes_scratch("quant_xq", &pc_other, SCRATCH));
-    assert!(!quant_xq_writes_scratch("quant_xq", &pc_scratch[..12], SCRATCH));
-    assert!(!quant_xq_writes_scratch("swiglu_q", &pc_scratch, SCRATCH));
-    assert!(!quant_xq_writes_scratch("gemv_q", &pc_scratch, SCRATCH));
-    assert!(!quant_xq_writes_scratch("gemv_f", &pc_scratch, SCRATCH));
 }
 
 #[test]

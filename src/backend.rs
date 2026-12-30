@@ -380,13 +380,6 @@ pub trait Portions: Send + Sync {
     fn unbind_from(&self, keep: usize) -> anyhow::Result<()>;
 }
 
-/// Activation representation consumed by a backend's integer-quantized GEMV path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GemvInput {
-    F32,
-    Q8_32,
-}
-
 pub trait Backend: Send {
     /// Configure projection arithmetic for the model that owns this backend.
     fn set_mellum_projections(&mut self) {}

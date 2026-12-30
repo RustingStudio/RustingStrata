@@ -4715,7 +4715,7 @@ mod tests {
     fn mellum_hip_kernel_registration_and_partial_gemv_dispatch() -> anyhow::Result<()> {
         use crate::quant::GgmlType;
         for wmma in [false, true] {
-            let names = super::kernel_names(wmma);
+            let names = super::kernel_names(wmma, false);
             assert!(names.contains(&"rope_table".to_string()), "wmma={wmma}");
             for (ty, suffix) in [(GgmlType::Q4_0, "q4_0"), (GgmlType::Q5_0, "q5_0"), (GgmlType::Q8_0, "q8_0")] {
                 for prefix in ["gemv", "moe_gemv"] {
