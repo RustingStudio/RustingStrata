@@ -212,7 +212,7 @@ fn spirv_is_fresh() {
     };
     assert!(st.success());
     let names = |d: &std::path::Path| { let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect(); v.sort(); v };
-    let committed = std::path::Path::new("src/vulkan/spv");
+    let committed = std::path::Path::new(env!("STRATA_SPV_DIR"));
     assert_eq!(names(&tmp), names(committed), "run tools/gen_spirv.sh");
     for n in names(&tmp) {
         assert!(std::fs::read(tmp.join(&n)).unwrap() == std::fs::read(committed.join(&n)).unwrap(), "{n:?} is stale: run tools/gen_spirv.sh");
