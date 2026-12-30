@@ -111,14 +111,15 @@ fn graph_records_once_and_replays() {
 fn host_mailbox_is_shared_with_kernels() {
     for (bk, g) in common::backends() {
         eprintln!("backend {bk}");
-        let (mb, host) = g.host_mailbox(4).unwrap();
         let ones = g.zeros::<f32>(4).unwrap();
         g.put(&[1.0f32; 4], &ones, 0).unwrap();
-        unsafe { host.cast::<f32>().write_volatile(2.0) };
-        g.add(mb.addr(), ones.addr(), 4).unwrap(); // the kernel reads and writes host memory
-        g.sync().unwrap();
-        let got: Vec<f32> = (0..4).map(|i| unsafe { host.cast::<f32>().add(i).read_volatile() }).collect();
-        assert_eq!(got, [3.0, 1.0, 1.0, 1.0]);
+        for (mb, host) in [g.host_mailbox(4).unwrap(), g.host_mailbox_read(4).unwrap()] {
+            unsafe { host.cast::<f32>().write_volatile(2.0) };
+            g.add(mb.addr(), ones.addr(), 4).unwrap(); // the kernel reads and writes host memory
+            g.sync().unwrap();
+            let got: Vec<f32> = (0..4).map(|i| unsafe { host.cast::<f32>().add(i).read_volatile() }).collect();
+            assert_eq!(got, [3.0, 1.0, 1.0, 1.0]);
+        }
     }
 }
 

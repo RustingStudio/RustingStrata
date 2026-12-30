@@ -652,6 +652,8 @@ pub trait Backend: Send {
     /// Zeroed host memory of `words` u32 that kernels read and write at the `Buf` address. The host pointer is
     /// valid while the `Buf` lives.
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)>;
+    /// `host_mailbox` that the host reads far more of than the kernels do, one of whose invocations polls at a time.
+    fn host_mailbox_read(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> { self.host_mailbox(words) }
     /// Register an optional async GPU<->CPU event pair covering the host mailbox `[mb_addr, mb_addr + bytes)`.
     fn moe_sync_for(&self, _mb_addr: u64, _bytes: usize) -> Option<std::sync::Arc<dyn MoeSync>> { None }
     /// Host memory of `bytes` that `dtod`, `get` and `put` reach, for state the device copies in and out rarely (the

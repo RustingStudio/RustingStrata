@@ -358,6 +358,12 @@ const BAR: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(7), 
 /// BAR (and holds its own writes from the host), so the mailbox is memory the GPU does not cache (flags 0x40, 0x80).
 const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xc7), vk::MemoryPropertyFlags::from_raw(0xc6),
     vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
+/// The CPU expert mailbox with VK_AMD_device_coherent_memory: host memory (cached for the host if possible) that the
+/// GPU does not cache, so its polls of the worker's DONE word still see the host's write. The worker reads each
+/// request's routing and activation from its own cache instead of through the BAR; the
+/// GPU's writes of them are posted PCIe writes, its DONE polls and result reads PCIe reads.
+const MAILBOX_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xce), vk::MemoryPropertyFlags::from_raw(0xc6),
+    vk::MemoryPropertyFlags::from_raw(0xc7)];
 
 // Allocation and initial fill must cover the same last word, even for a one-byte buffer.
 fn buffer_size(bytes: usize) -> u64 { bytes.max(1).next_multiple_of(4) as u64 }
@@ -2910,6 +2916,11 @@ impl Backend for Vk {
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
         let flags = if self.0.amd_coherent { BAR_AMD } else if self.0.host_mailbox { HOST } else { BAR };
         let (b, p) = self.buf(4 * words.max(1), flags)?;
+        Ok((b, p.cast()))
+    }
+    fn host_mailbox_read(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+        if !self.0.amd_coherent { return self.host_mailbox(words); }
+        let (b, p) = self.buf(4 * words.max(1), MAILBOX_AMD)?;
         Ok((b, p.cast()))
     }
     fn preflight(&self, types: &[GgmlType], verbose: bool) -> anyhow::Result<()> { Vk::preflight(self, types, verbose) }

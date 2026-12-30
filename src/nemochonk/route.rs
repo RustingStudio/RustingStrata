@@ -144,7 +144,7 @@ pub(super) struct DevRoute {
     tabs: Buf,
     tab_layer: usize,
     tab_res: usize,
-    /// Layer mailboxes (host-mapped, `MAILBOX_AMD` on AMD) with a global abort word after them.
+    /// Layer mailboxes (`Backend::host_mailbox_read`) with a global abort word after them.
     mbox: Buf,
     mbox_host: usize,
     layout: Layout,
@@ -262,7 +262,7 @@ impl DevRoute {
         let miss = alloc(4 * ne * nl_count)?;
         let (miss_host, miss_host_ptr) = be.alloc_host_mapped(4 * ne * nl_count).ok().flatten()?;
         let miss_host_ptr = miss_host_ptr as usize;
-        let (mbox, mbox_host) = be.host_mailbox(layout.words).ok()?;
+        let (mbox, mbox_host) = be.host_mailbox_read(layout.words).ok()?;
         let (tx, rx) = mpsc::channel::<u32>();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let busy_ns = std::sync::Arc::new(AtomicU64::new(0));

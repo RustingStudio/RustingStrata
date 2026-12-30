@@ -97,6 +97,26 @@ pub fn image_ids(hash: u64, n: usize) -> std::ops::Range<u32> {
     first..first + n as u32
 }
 
+/// Reads the embedding table (a part of the mapped file) into the page cache in the background, once the experts are in host memory and
+/// again as a prompt begins: moving the experts pushes it out, and the rest of the load takes back pages that were read ahead and not used
+/// yet. A token's first use then waited for the drive, up to 10 ms while the card had nothing to do. So the pages are mapped as well. They
+/// stay reclaimable. Not when they would take more than half of the RAM still available.
+fn warm_embeddings(b: &[u8]) {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    /// 0 no thread, 1 one is reading, 2 it has to look once more: pages may have gone behind it.
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    if crate::memory::available_ram().is_none_or(|r| (r as usize) < 2 * b.len()) { return; }
+    if STATE.swap(2, Relaxed) != 0 { return; }
+    let (p, n, step) = (b.as_ptr() as usize, b.len(), 2 << 20);
+    // The thread holds no borrow: a range unmapped in the meantime fails without a fault.
+    std::thread::spawn(move || loop {
+        STATE.store(1, Relaxed);
+        // Every read queued first, then waited for.
+        for read in [crate::weights::will_need, crate::weights::populate] { for a in (0..n).step_by(step) { read(p + a, step.min(n - a)); } }
+        if STATE.compare_exchange(1, 0, Relaxed, Relaxed).is_ok() { break; }
+    });
+}
+
 /// What goes into the model for a token: a row of the embedding table, or for a pseudo token of an image a row of the encoder's output.
 struct Embd<'a> {
     table: Mat<'a>,
@@ -886,6 +906,8 @@ impl<'a> NemoModel<'a> {
         let turn = arena == 0 && cols.is_some() && lends(crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "hip"), false)
             && crate::deepseek::mat::dev::get().is_some_and(|d| { let d = d.lock().unwrap(); d.parts.len() == 1 && d.parts[0].be.moe_f8_cols_ok() });
         let homes = if arena > 0 || turn { expert_homes(g, &mut layers, if turn { usize::MAX } else { arena }, cols, turn) } else { vec![] };
+        let embd = Mat::load_host(g, "token_embd.weight")?;
+        if !homes.is_empty() { warm_embeddings(embd.data); }
         // On the card's prompt path the expert cache's slots go in an arena (`Dev::tier_open`): the attention's rows take room
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
         let moe: Vec<_> = layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((up_exps, down_exps)), _ => None }).collect();
@@ -920,7 +942,7 @@ impl<'a> NemoModel<'a> {
         let packs = packs.into_inner();
         packs.report("nemochonk");
         Ok(NemoModel {
-            tok_embd: Embd { table: Mat::load_host(g, "token_embd.weight")?, images: Default::default() },
+            tok_embd: Embd { table: embd, images: Default::default() },
             away: None,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w,
@@ -1538,10 +1560,18 @@ impl<'a> NemoModel<'a> {
     /// `step`, but where the card picks the logits within `range` of the best only those come back (`Logits::Best`), and the whole
     /// row stays there for `last_row`. Without a `range`, or with an MTP head, this is `step`. `more`: another step follows unless the
     /// reply ends; its start may be queued ahead of its token, and `ahead_end` gives it up when none comes.
-    pub fn step_best(&mut self, tok: u32, range: Option<f32>, more: bool) -> Result<Logits> {
+    pub fn step_best(&mut self, tok: u32, range: Option<f32>, more: bool) -> Result<Logits> { self.step_best_while(tok, range, more, &mut || ()) }
+
+    /// `step_best`, with work of the host that the step does not need, as the output of `tok`: it runs once, while the card has the step if
+    /// that was begun ahead of its token, else before it.
+    pub fn step_best_while(&mut self, tok: u32, range: Option<f32>, more: bool, work: &mut dyn FnMut()) -> Result<Logits> {
+        let mut ran = false;
+        let mut once = || if !std::mem::replace(&mut ran, true) { work() };
         self.best_range = range.filter(|_| self.mtp.is_none() && std::env::var_os("STRATA_NEMO_CHECK_DEV").is_none());
         self.more = more && self.best_range.is_some();
-        let l = self.step(tok);
+        // No head has rows to take, and nothing is checked beside it (`forward`).
+        let l = if self.best_range.is_some() { self.forward_impl(&[tok], true, None, &mut once) } else { once(); self.step(tok) };
+        once();
         self.more = false;
         let (best, range) = (self.best.take(), self.best_range.take());
         Ok(match (l?, best) {
@@ -1581,6 +1611,7 @@ impl<'a> NemoModel<'a> {
     /// the rest of the prompt where the card has no room for it (`fit_chunk`).
     /// An error when the card has no room for the rows of a chunk: the model holds the chunks before it (`toks`).
     pub fn prefill(&mut self, toks: &[u32]) -> Result<Vec<f32>> {
+        if !self._homes.is_empty() { warm_embeddings(self.tok_embd.table.data); }
         self.flush_route();
         let card = card_prompt() && !self.dumping() && !self.force_host;
         let asked = chunk_asked();
@@ -1754,24 +1785,25 @@ impl<'a> NemoModel<'a> {
     }
 
     fn forward_inner(&mut self, toks: &[u32], want: bool) -> Result<Vec<f32>> {
-        self.forward_impl(toks, want, None)
+        self.forward_impl(toks, want, None, &mut || ())
     }
 
     /// `forward_inner` of a token and its draft, keeping the recurrent state after the first: on the device when it runs there
     /// (`rec_restore`), else in `mid`.
     fn forward_pair(&mut self, toks: &[u32], want: bool, mid: &mut Vec<Rec>) -> Result<Vec<f32>> {
-        self.forward_impl(toks, want, Some(mid))
+        self.forward_impl(toks, want, Some(mid), &mut || ())
     }
 
     /// `forward_at`; an error leaves `toks` as they were, like everything else.
-    fn forward_impl(&mut self, toks: &[u32], want: bool, mid: Option<&mut Vec<Rec>>) -> Result<Vec<f32>> {
+    fn forward_impl(&mut self, toks: &[u32], want: bool, mid: Option<&mut Vec<Rec>>, work: &mut dyn FnMut()) -> Result<Vec<f32>> {
         let p0 = self.toks.len();
-        let out = self.forward_at(toks, want, mid);
+        let out = self.forward_at(toks, want, mid, work);
         if out.is_err() { self.toks.truncate(p0); }
         out
     }
 
-    fn forward_at(&mut self, toks: &[u32], want: bool, mut mid: Option<&mut Vec<Rec>>) -> Result<Vec<f32>> {
+    /// `work`: see `step_best_while`.
+    fn forward_at(&mut self, toks: &[u32], want: bool, mut mid: Option<&mut Vec<Rec>>, work: &mut dyn FnMut()) -> Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let (n, nt) = (self.cfg.n_embd, toks.len());
         let p0 = self.toks.len();
@@ -1783,9 +1815,10 @@ impl<'a> NemoModel<'a> {
             let mut emb = vec![0f32; n];
             self.tok_embd.row_into(toks[0] as usize, &mut emb);
             let on = self.can_route(1) && self.route.as_ref().is_some_and(|rt| rt.token(&crate::deepseek::mat::dev::get().unwrap().lock().unwrap(), a.id, &emb));
-            if on { return Ok(self.forward_route(toks, want, p0, a.card, Some(a.id), t0).expect("nemochonk: a step begun ahead of its token")); }
+            if on { return Ok(self.forward_route(toks, want, p0, a.card, Some(a.id), t0, work).expect("nemochonk: a step begun ahead of its token")); }
             self.ahead = Some(a);
         }
+        work();
         self.ahead_end();
         let dump = self.dumping();
         // One token with no dump: the recurrent layers run on the GPU. Anything else reads the host state.
@@ -1819,7 +1852,7 @@ impl<'a> NemoModel<'a> {
             if !long { self.kv_to_device(p0); }
             // An attention that needs nothing of the host: the experts can be chosen on the card. The other ways use the expert
             // cache too, and find it settled.
-            if route && (card || self.kv_dev) && let Some(l) = self.forward_route(toks, want, p0, card, None, t0) { return Ok(l); }
+            if route && (card || self.kv_dev) && let Some(l) = self.forward_route(toks, want, p0, card, None, t0, work) { return Ok(l); }
             self.flush_route();
             return Ok(self.forward_dev(toks, want, p0, card, t0));
         }

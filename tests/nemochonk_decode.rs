@@ -551,8 +551,8 @@ fn devroute_draft_pairs_match_single_tokens() {
         // Off the route the experts run on kernels that round otherwise, further apart without 8-bit float matrices.
         assert!(sorted[far.len() / 2] <= if tiles_round_alike() { 0.005 } else { 0.01 } && flipped.len() <= if route && !tight { 0 } else { far.len() / 50 }, "{mode}: the pairs differ from {what}");
         let same = drafts.iter().zip(&drafted).filter(|(a, b)| a == b).count();
-        // The head's two best tokens are now and then as close as its rounding, more often where many experts change between the card and
-        // the CPU, which round differently.
+        // The head's two best tokens are now and then as close as its rounding. More often in the wide shapes: there the card adds up an
+        // expert's second step in other groups for the picks of two tokens than for those of one (`down_split`).
         assert!(same + if cpu > all / 10 { 8 } else { 3 } >= drafts.len(), "{mode}: {same} of {} drafts as with {what}", drafts.len());
     }
     drop(m);
@@ -832,7 +832,11 @@ fn steps_begun_before_their_token_match() {
         m.prefill(&toks(n, 5)).unwrap();
         let (mut kept, mut i, mut went_back) = (None, 0, false);
         while i < feed.len() {
-            match m.step_best(feed[i], Some(2.0), true).unwrap() {
+            // What the host does beside a step runs once, whatever becomes of the step, and leaves it alone.
+            let mut ran = 0;
+            let best = m.step_best_while(feed[i], Some(2.0), true, &mut || { ran += 1; if i % 4 == 1 { ms(3); } }).unwrap();
+            assert_eq!(ran, 1, "prompt {n}, token {i}");
+            match best {
                 Logits::Row(l) => assert!(l == want[i], "prompt {n}, token {i}: the row"),
                 Logits::Best(b, floor) => {
                     let mut near: Vec<(u32, f32)> = want[i].iter().enumerate().filter(|x| *x.1 >= floor).map(|(t, &x)| (t as u32, x)).collect();

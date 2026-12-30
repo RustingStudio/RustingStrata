@@ -172,8 +172,8 @@ impl NemoModel<'_> {
 
     /// A step of `toks` at `p0` whose experts are chosen on the card. `card`: past the indexer's `top_k` keys, with the attention
     /// over the card's caches. `begun`: the wait of a step whose start the card has already, its token given (`ahead_begin`). None, and nothing
-    /// done, where the route could not be set up.
-    pub(super) fn forward_route(&mut self, toks: &[u32], want: bool, p0: usize, card: bool, mut begun: Option<u32>, t0: std::time::Instant) -> Option<Vec<f32>> {
+    /// done, where the route could not be set up. `work` (`step_best_while`) runs once the card has the step.
+    pub(super) fn forward_route(&mut self, toks: &[u32], want: bool, p0: usize, card: bool, mut begun: Option<u32>, t0: std::time::Instant, work: &mut dyn FnMut()) -> Option<Vec<f32>> {
         let nt = toks.len();
         let seq = self.route_begin(nt)?;
         let mut d = dev::get().unwrap().lock().unwrap();
@@ -211,6 +211,7 @@ impl NemoModel<'_> {
                 self.ahead_begin(&mut d, p0 + 1, card);
                 d.parts[0].be.step_turn().expect("nemochonk: next step");
             } else if beside { d.parts[0].be.kick().expect("nemochonk: kick"); }
+            work();
             if beside && self.route.as_ref().unwrap().wait_report(&d, PICKS, true) {
                 self.route_admit(&mut d, true);
                 admitted = true;

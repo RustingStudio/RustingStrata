@@ -277,6 +277,8 @@ pub struct Steer {
     /// The prompt ends inside a thinking block (an assistant message last with reasoning and no text): the reply
     /// starts in the reasoning.
     pub think_open: bool,
+    /// The text may end the reply (stop strings): no token is read before its text is out, so the next request goes on from the end.
+    stops: bool,
 }
 
 impl Steer {
@@ -287,6 +289,7 @@ impl Steer {
     /// `new` with the request's `thinking_budget` (else `budget`) and `tool_choice`.
     pub fn for_request(tok: &Tokenizer, q: &crate::serve::ChatRequest, budget: usize) -> Result<Self> {
         let mut s = Steer::new(tok, q.thinking_budget.unwrap_or(budget));
+        s.stops = !q.stop.is_empty();
         let calls = tok.token_id(CALLS);
         if !q.tool_calls || q.tools.is_empty() { s.ban = calls; }
         if !q.tool_calls || !q.tool_required || q.tools.is_empty() { return Ok(s); }
@@ -397,10 +400,23 @@ fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &m
         if eos.contains(&next) { return (out, true, None); }
         out.push(next);
         crate::term::decoded(1);
-        let was = parts.part;
-        if !parts.push(tok, next, &mut piece) { return (out, false, None); }
-        steer.took(next, was, parts.part, smp);
-        if i + 1 < n { match feed(m, next, i + 2 < n, carry, smp.best_range()) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
+        // The text goes out while the card runs the next step, which needs only the token. It goes first where no step follows, where it may
+        // end the reply, and with an MTP head, which checks drafts of what comes after it.
+        let mut emit = |parts: &mut Parts, steer: &mut Steer, smp: &mut Sampler| {
+            let was = parts.part;
+            let goes_on = parts.push(tok, next, &mut piece);
+            if goes_on { steer.took(next, was, parts.part, smp); }
+            goes_on
+        };
+        let first = i + 1 == n || steer.stops || carry.is_some() || m.mtp_ready();
+        let mut goes_on = !first || emit(&mut parts, steer, smp);
+        if !goes_on { return (out, false, None); }
+        if i + 1 < n {
+            let range = smp.best_range();
+            let l = feed(m, next, i + 2 < n, carry, range, &mut || if !first { goes_on = emit(&mut parts, steer, smp) });
+            if !goes_on { return (out, false, None); }
+            match l { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) }
+        }
     }
     (out, false, None)
 }
@@ -409,8 +425,8 @@ fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &m
 /// `next` and feeds the model both; `carry` is that draft and the logits after it. The next token fed either is the draft,
 /// which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
 /// no room for `next`; without room for the draft beside it, `next` goes in alone. Without a head the best logits within `range` do
-/// (`NemoModel::step_best`).
-fn feed(m: &mut NemoModel, next: u32, more: bool, carry: &mut Option<(u32, Vec<f32>)>, range: Option<f32>) -> Result<Logits> {
+/// (`NemoModel::step_best_while`, which then does `work` beside the step).
+fn feed(m: &mut NemoModel, next: u32, more: bool, carry: &mut Option<(u32, Vec<f32>)>, range: Option<f32>, work: &mut dyn FnMut()) -> Result<Logits> {
     match carry.take() {
         Some((d, after)) if d == next => { m.accept(); return Ok(Logits::Row(after)); }
         // Where a pair is one submission, `next` goes in with a draft of its own like any other token.
@@ -422,7 +438,7 @@ fn feed(m: &mut NemoModel, next: u32, more: bool, carry: &mut Option<(u32, Vec<f
         *carry = Some((d, after));
         return Ok(Logits::Row(now));
     }
-    m.step_best(next, range, more)
+    m.step_best_while(next, range, more, work)
 }
 
 /// Greedy decode of up to `n` tokens after `logits` for `bench`, drafting with the head when one is attached (the same
@@ -434,7 +450,7 @@ pub fn decode_greedy(m: &mut NemoModel, logits: Vec<f32>, eos: &[u32], n: usize)
         if eos.contains(&next) { break; }
         k += 1;
         if i + 1 == n { break; }
-        logits = feed(m, next, i + 2 < n, &mut carry, Some(0.0))?;
+        logits = feed(m, next, i + 2 < n, &mut carry, Some(0.0), &mut || ())?;
     }
     m.ahead_end();
     if carry.is_some() { m.rollback(None)?; }
