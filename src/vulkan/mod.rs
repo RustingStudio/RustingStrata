@@ -598,6 +598,12 @@ struct State {
     batch_q8_1: BatchQ8_1State,
     #[cfg(test)]
     quant_q8_1_dispatches: usize,
+    #[cfg(test)]
+    quant_q8_dispatches: usize,
+    #[cfg(test)]
+    gemm_q8_cache_hits: usize,
+    #[cfg(test)]
+    gemm_f_fallbacks: usize,
     /// Inside `beside` (with a transfer queue): staged copies go to `tcur` on the transfer queue, after the compute
     /// submit `bwait` (the work before `beside`).
     beside: bool,
@@ -1173,7 +1179,7 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, shared: false, batch_q8_1: BatchQ8_1State::default(), #[cfg(test)] quant_q8_1_dispatches: 0, beside: false, tpool, tcur: None,
+        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, shared: false, batch_q8_1: BatchQ8_1State::default(), #[cfg(test)] quant_q8_1_dispatches: 0, #[cfg(test)] quant_q8_dispatches: 0, #[cfg(test)] gemm_q8_cache_hits: 0, #[cfg(test)] gemm_f_fallbacks: 0, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
@@ -2047,13 +2053,22 @@ impl Vk {
             || (self.0.coop_i8 == 0 && self.0.dp4 && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
     }
 
+    /// Shared `(mode, cache_key)` builder for `q8_x` and `gemm_raw` so both always agree.
+    fn q8_cache_key(&self, ty: GgmlType, x: u64, x_stride: usize, n_x: usize, cols: usize) -> (u32, Option<[u64; 5]>) {
+        let mode = vk_q8_mode(self.6, ty);
+        (mode, Some([x, x_stride as u64, n_x as u64, cols as u64, mode as u64]))
+    }
+
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 5]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         if !self.mmq_ty(ty) || !cols.is_multiple_of(128) { return Ok(None); }
-        let mode = vk_q8_mode(self.6, ty);
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, mode as u64]);
-        if q8.1 == key { return Ok(Some(q8.0.addr())); }
+        let (mode, key) = self.q8_cache_key(ty, x, x_stride, n_x, cols);
+        if q8.1 == key {
+            #[cfg(test)]
+            { self.0.st().gemm_q8_cache_hits += 1; }
+            return Ok(Some(q8.0.addr()));
+        }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
             if self.0.margin.load(std::sync::atomic::Ordering::Relaxed) > 0 && q8.0.len() >= 1 << 20 {
@@ -2064,6 +2079,8 @@ impl Vk {
         }  // dropping the old buffer waits for work that uses it
         let xq = q8.0.addr();
         self.run("quant_q8", &[self.0.llama, (mode != 0) as u32, (mode == 2) as u32], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
+        #[cfg(test)]
+        { self.0.st().quant_q8_dispatches += 1; }
         q8.1 = key;
         Ok(Some(xq))
     }
@@ -2096,12 +2113,15 @@ impl Vk {
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
-        let key = Some([x, x_stride as u64, n_x as u64, cols as u64, vk_q8_mode(self.6, ty) as u64]);  // as on CUDA
+        let (_, key) = self.q8_cache_key(ty, x, x_stride, n_x, cols);  // as on CUDA
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
         let int8 = self.mmq_ty(ty) && cols.is_multiple_of(128);
-        let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
+        let batch_miss_fallback = int8 && !reuse && self.0.st().batch;
+        #[cfg(test)]
+        if batch_miss_fallback { self.0.st().gemm_f_fallbacks += 1; }
+        let f = !int8 || batch_miss_fallback || (self.0.coop_i8 == 0 && !self.0.dp4);
         let r2 = self.0.rdna2 && !self.0.mm && std::env::var_os("STRATA_VK_NO_R2_GEMM").is_none();
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
@@ -2413,11 +2433,15 @@ fn moe_gemv_f_dispatch(
 
 /// Vulkan `quant_q8` activation mode and cache-key discriminator:
 /// - `0`: Generic (`Q8_1 = false`, `Q8_1_SUM32 = false`)
-/// - `1`: Q8_1 with per-16 sums (`Q8_1 = true`, `Q8_1_SUM32 = false`: `Q8_0`, `Q2_K`, `Q3_K`, `Q6_K`)
-/// - `2`: Q8_1 with binary16 `sum32 * d` (`Q8_1 = true`, `Q8_1_SUM32 = true`: `Q4_K`, `Q5_K`)
+/// - `1`: Q8_1 with per-16 sums (`Q8_1 = true`, `Q8_1_SUM32 = false`: `Q2_K` only — `MIN && KS == 16`)
+/// - `2`: Q8_1 with binary16 `sum32 * d` (`Q8_1 = true`, `Q8_1_SUM32 = true`: `Q4_K`, `Q5_K`, and non-`MIN` `Q8_0`, `Q3_K`, `Q6_K`)
+///
+/// Non-`MIN` formats never read `xsum`, and `xq`/`xd` are bit-identical between modes `1` and `2`,
+/// so consolidating them under mode `2` eliminates unnecessary cache misses and F16 GEMM fallbacks
+/// in mixed-quant `SAME_X` batches while preserving separate per-16 sums for `Q2_K`.
 pub(crate) fn vk_q8_mode(mellum: bool, ty: GgmlType) -> u32 {
     if !mellum_q8_1_input(mellum, ty) { return 0; }
-    if matches!(ty, GgmlType::Q4K | GgmlType::Q5K) { 2 } else { 1 }
+    if ty == GgmlType::Q2K { 1 } else { 2 }
 }
 
 #[allow(unused_variables)]
@@ -7449,12 +7473,10 @@ fn mellum_vulkan_kquant_q8_1_dispatch() {
         assert!(!mellum_q8_1_input(false, ty));
         assert_eq!(vk_q8_mode(true, ty), 0);
     }
-    // Q2_K keeps per-16 sums (mode 1), Q4_K/Q5_K use f16(sum32 * d) (mode 2).
-    for ty in [Q8_0, Q2K, Q3K, Q6K] {
-        assert_eq!(vk_q8_mode(true, ty), 1);
-        assert_eq!(vk_q8_mode(false, ty), 0);
-    }
-    for ty in [Q4K, Q5K] {
+    // Q2_K keeps per-16 sums (mode 1); Q4_K/Q5_K and non-MIN formats (Q8_0, Q3_K, Q6_K) share f16(sum32 * d) (mode 2).
+    assert_eq!(vk_q8_mode(true, Q2K), 1);
+    assert_eq!(vk_q8_mode(false, Q2K), 0);
+    for ty in [Q8_0, Q3K, Q4K, Q5K, Q6K] {
         assert_eq!(vk_q8_mode(true, ty), 2);
         assert_eq!(vk_q8_mode(false, ty), 0);
     }
@@ -8079,5 +8101,167 @@ fn mellum_vulkan_batch_q8_1_reuse_and_invalidation() -> anyhow::Result<()> {
         gpu.gemvq(&w_v, x_buf.addr(), COLS, 0, yv_got.addr(), ROWS, 1)
     })?;
     assert_eq!(q8_count() - c0, 2, "shared Vulkan handles must disable batch Q8_1 reuse");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn mellum_vulkan_q8_1_sum32_cache_mode_reuse() -> anyhow::Result<()> {
+    use crate::backend::SAME_X;
+    let mut vk = match Vk::new(0) {
+        Ok(v) => v,
+        Err(e) if format!("{e}") == "Vulkan init" => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !(vk.0.coop_i8 != 0 || vk.0.dp4) {
+        return Ok(());
+    }
+    vk.set_mellum_projections();
+    let gpu: &dyn Backend = &vk;
+
+    const ROWS: usize = 64;
+    const COLS: usize = 256;
+    const NT: usize = 128;
+
+    let make_tensor = |ty: GgmlType, seed: u8| -> anyhow::Result<GpuTensor> {
+        let bb = ty.block_bytes();
+        let nb = COLS / ty.block_elems();
+        let mut raw = vec![0u8; ROWS * nb * bb];
+        for (idx, chunk) in raw.chunks_exact_mut(bb).enumerate() {
+            let s = seed.wrapping_add((idx * 17) as u8);
+            match ty {
+                GgmlType::Q8_0 => {
+                    chunk[..2].copy_from_slice(&half::f16::from_f32(0.05).to_le_bytes());
+                    for (j, b) in chunk[2..].iter_mut().enumerate() {
+                        *b = ((s as usize + j * 13) % 127) as u8;
+                    }
+                }
+                GgmlType::Q2K => {
+                    chunk[80..82].copy_from_slice(&half::f16::from_f32(0.08).to_le_bytes());
+                    chunk[82..84].copy_from_slice(&half::f16::from_f32(0.03).to_le_bytes());
+                    for (j, b) in chunk[..80].iter_mut().enumerate() {
+                        *b = if j < 16 { 0x32 } else { s.wrapping_add((j * 29) as u8) };
+                    }
+                }
+                GgmlType::Q3K => {
+                    for (j, b) in chunk[..108].iter_mut().enumerate() {
+                        *b = if j >= 96 { 0x25 } else { s.wrapping_add((j * 31) as u8) };
+                    }
+                    chunk[108..110].copy_from_slice(&half::f16::from_f32(0.06).to_le_bytes());
+                }
+                GgmlType::Q4K | GgmlType::Q5K => {
+                    chunk[..2].copy_from_slice(&half::f16::from_f32(0.07).to_le_bytes());
+                    chunk[2..4].copy_from_slice(&half::f16::from_f32(0.04).to_le_bytes());
+                    for (j, b) in chunk[4..].iter_mut().enumerate() {
+                        *b = if j < 12 { 0x15 } else { s.wrapping_add((j * 19) as u8) };
+                    }
+                }
+                GgmlType::Q6K => {
+                    for (j, b) in chunk[..208].iter_mut().enumerate() {
+                        *b = if j >= 192 { 0x05 } else { s.wrapping_add((j * 23) as u8) };
+                    }
+                    chunk[208..210].copy_from_slice(&half::f16::from_f32(0.05).to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        let buf = gpu.zeros::<u8>(raw.len())?;
+        gpu.put(&raw, &buf, 0)?;
+        Ok(GpuTensor::new(ty, ROWS, COLS, buf))
+    };
+
+    let w_q4k = make_tensor(GgmlType::Q4K, 1)?;
+    let w_q5k = make_tensor(GgmlType::Q5K, 2)?;
+    let w_q6k = make_tensor(GgmlType::Q6K, 3)?;
+    let w_q3k = make_tensor(GgmlType::Q3K, 4)?;
+    let w_q80 = make_tensor(GgmlType::Q8_0, 5)?;
+    let w_q2k = make_tensor(GgmlType::Q2K, 6)?;
+
+    let x_data: Vec<f32> = (0..NT * COLS).map(|i| (((i * 37) % 199) as f32 - 99.0) * 0.015).collect();
+    let x_buf = gpu.zeros::<f32>(x_data.len())?;
+    gpu.put(&x_data, &x_buf, 0)?;
+    let y_a = gpu.zeros::<f32>(NT * ROWS)?;
+    let y_b = gpu.zeros::<f32>(NT * ROWS)?;
+    let y_ref = gpu.zeros::<f32>(NT * ROWS)?;
+
+    let q8_row_bytes = NT * (COLS + COLS / 8 + COLS / 4);
+    let xq_mode1 = gpu.zeros::<u8>(q8_row_bytes)?;
+    let xq_mode2 = gpu.zeros::<u8>(q8_row_bytes)?;
+    vk.run("quant_q8", &[vk.0.llama, 1, 0], [NT, 1, 1], &[&x_buf.addr(), &xq_mode1.addr(), &(COLS as u32), &(COLS as u32)])?;
+    vk.run("quant_q8", &[vk.0.llama, 1, 1], [NT, 1, 1], &[&x_buf.addr(), &xq_mode2.addr(), &(COLS as u32), &(COLS as u32)])?;
+
+    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let counts = || {
+        let st = vk.0.st();
+        (st.quant_q8_dispatches, st.gemm_q8_cache_hits, st.gemm_f_fallbacks)
+    };
+
+    // 1. Compatible mixed-format SAME_X reuse (unbatched and batched): Q4_K + {Q5_K, Q6_K, Q3_K, Q8_0}.
+    for (name, w2) in [("Q5_K", &w_q5k), ("Q6_K", &w_q6k), ("Q3_K", &w_q3k), ("Q8_0", &w_q80)] {
+        gpu.gemm_dense(w2, NT, x_buf.addr(), COLS, y_ref.addr(), ROWS, 0)?;
+        let ref_bits = bits(gpu.get::<f32>(&y_ref, 0, NT * ROWS)?);
+
+        vk.q8_mutex(NT, COLS).lock().unwrap().1 = None;
+        let (q0, h0, f0) = counts();
+        gpu.gemm_dense(&w_q4k, NT, x_buf.addr(), COLS, y_a.addr(), ROWS, 0)?;
+        gpu.gemm_dense(w2, NT, x_buf.addr(), COLS, y_b.addr(), ROWS, SAME_X)?;
+        let (q1, h1, f1) = counts();
+        assert_eq!((q1 - q0, h1 - h0, f1 - f0), (1, 1, 0), "Q4_K+{name} unbatched must reuse mode 2 cache");
+        assert_eq!(bits(gpu.get::<f32>(&y_b, 0, NT * ROWS)?), ref_bits, "Q4_K+{name} unbatched must be bit-exact");
+
+        // Inside Vk::batch: pre-quantize with Q4_K, then SAME_X consume with w2 without F16 fallback.
+        vk.q8_mutex(NT, COLS).lock().unwrap().1 = None;
+        let (q0, h0, f0) = counts();
+        gpu.prequant_gemm_x(&w_q4k, NT, x_buf.addr(), COLS)?;
+        gpu.batch(&mut || {
+            gpu.gemm_dense(&w_q4k, NT, x_buf.addr(), COLS, y_a.addr(), ROWS, SAME_X)?;
+            gpu.gemm_dense(w2, NT, x_buf.addr(), COLS, y_b.addr(), ROWS, SAME_X)
+        })?;
+        let (q1, h1, f1) = counts();
+        assert_eq!((q1 - q0, h1 - h0, f1 - f0), (1, 2, 0), "Q4_K+{name} batched must have 0 F16 fallback");
+        assert_eq!(bits(gpu.get::<f32>(&y_b, 0, NT * ROWS)?), ref_bits, "Q4_K+{name} batched must be bit-exact");
+
+        // Verify non-MIN formats produce identical output bits with mode 1 (per-16) vs mode 2 (SUM32) q8 buffers.
+        if !matches!(w2.ty, GgmlType::Q5K) {
+            let kernel = if vk.0.coop_i8 == 32 { "gemmi" } else if vk.0.coop_i8 == 16 { "gemmi_16" } else if vk.0.mm { "gemmi_mm" } else { "gemmi_dp" };
+            let spec = vk.wspec(w2.ty);
+            let grid = [ROWS.div_ceil(64), NT.div_ceil(128), 1];
+            let nk = (COLS / 64) as u32;
+            let y1 = gpu.zeros::<f32>(NT * ROWS)?;
+            let y2 = gpu.zeros::<f32>(NT * ROWS)?;
+            vk.run(kernel, &spec, grid, &[&0u64, &w2.ptr, &xq_mode1.addr(), &0u64, &y1.addr(), &(NT as u32), &(ROWS as u32), &(ROWS as u32), &nk, &0i32, &1.0f32])?;
+            vk.run(kernel, &spec, grid, &[&0u64, &w2.ptr, &xq_mode2.addr(), &0u64, &y2.addr(), &(NT as u32), &(ROWS as u32), &(ROWS as u32), &nk, &0i32, &1.0f32])?;
+            assert_eq!(bits(gpu.get::<f32>(&y1, 0, NT * ROWS)?), bits(gpu.get::<f32>(&y2, 0, NT * ROWS)?), "{name}: mode 1 vs mode 2 must be bit-exact");
+        }
+    }
+
+    // 2. Q4_K + Q2_K isolation: incompatible xsum layout MUST miss and never reuse SUM32 for Q2_K.
+    gpu.gemm_dense(&w_q2k, NT, x_buf.addr(), COLS, y_ref.addr(), ROWS, 0)?;
+    let q2k_ref = bits(gpu.get::<f32>(&y_ref, 0, NT * ROWS)?);
+
+    vk.q8_mutex(NT, COLS).lock().unwrap().1 = None;
+    let (q0, h0, f0) = counts();
+    gpu.gemm_dense(&w_q4k, NT, x_buf.addr(), COLS, y_a.addr(), ROWS, 0)?;
+    gpu.gemm_dense(&w_q2k, NT, x_buf.addr(), COLS, y_b.addr(), ROWS, SAME_X)?;
+    let (q1, h1, f1) = counts();
+    assert_eq!((q1 - q0, h1 - h0, f1 - f0), (2, 0, 0), "Q4_K+Q2_K must re-quantize (cache isolation)");
+    assert_eq!(bits(gpu.get::<f32>(&y_b, 0, NT * ROWS)?), q2k_ref, "Q2_K must keep exact per-16 sums");
+
+    // Inside Vk::batch, Q4_K (mode 2) cached followed by Q2_K (mode 1) must NOT reuse mode 2 buffer.
+    vk.q8_mutex(NT, COLS).lock().unwrap().1 = None;
+    let (q0, h0, f0) = counts();
+    gpu.prequant_gemm_x(&w_q4k, NT, x_buf.addr(), COLS)?;
+    gpu.batch(&mut || {
+        gpu.gemm_dense(&w_q4k, NT, x_buf.addr(), COLS, y_a.addr(), ROWS, SAME_X)?;
+        gpu.gemm_dense(&w_q2k, NT, x_buf.addr(), COLS, y_b.addr(), ROWS, SAME_X)
+    })?;
+    let (q1, h1, f1) = counts();
+    assert_eq!((q1 - q0, h1 - h0, f1 - f0), (1, 1, 1), "Q2_K in batch after Q4_K must miss and fall back rather than reuse SUM32");
+
+    // 3. Non-Mellum handle keeps mode 0 (Generic) for every type.
+    let vk_non = Vk::new(0)?;
+    for ty in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+        assert_eq!(vk_q8_mode(vk_non.6, ty), 0);
+    }
     Ok(())
 }
