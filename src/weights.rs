@@ -750,7 +750,7 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 }
 
 /// Bounded flat-slab 2-way set-associative cache for `DirectRows` (hot PLE rows on `--ple-rows disk`).
-/// Zero per-lookup heap allocation and strictly capped RAM (`STRATA_PLE_CACHE_MB`, default 32 MiB; `0` disables).
+/// Zero per-lookup heap allocation and strictly capped RAM (`STRATA_PLE_CACHE_MB`, MiB, off by default).
 struct DirectRowCache {
     sets: usize,
     row: usize,
@@ -765,11 +765,10 @@ struct DirectRowCache {
 impl DirectRowCache {
     fn new(row: usize, budget_bytes: usize) -> Option<Self> {
         if row == 0 || budget_bytes == 0 { return None; }
-        let slot_bytes = row + std::mem::size_of::<usize>() + 1;
-        let max_sets = budget_bytes / (2 * slot_bytes);
+        let slot_bytes = row.checked_add(std::mem::size_of::<usize>() + 1)?;
+        let max_sets = budget_bytes / slot_bytes.checked_mul(2)?;
         if max_sets == 0 { return None; }
-        let sets = max_sets.next_power_of_two() >> usize::from(!max_sets.is_power_of_two());
-        let sets = sets.max(1);
+        let sets = 1usize << max_sets.ilog2();
         let slots = sets * 2;
         Some(Self {
             sets,
@@ -789,6 +788,7 @@ impl DirectRowCache {
 
     #[inline]
     fn get(&mut self, r: usize, dst: &mut [u8]) -> bool {
+        if r == usize::MAX { return false; }
         let s = self.set_of(r);
         let base = s * 2;
         if self.tags[base] == r {
@@ -826,11 +826,11 @@ impl DirectRowCache {
 }
 
 fn ple_cache_budget_bytes() -> usize {
-    const DEFAULT_MB: usize = 32;
+    const DEFAULT_MB: usize = 0;
     let mb = std::env::var("STRATA_PLE_CACHE_MB").ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_MB);
-    mb.saturating_mul(1 << 20)
+    mb.checked_mul(1 << 20).unwrap_or(0)
 }
 
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
@@ -838,7 +838,7 @@ fn ple_cache_budget_bytes() -> usize {
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
 /// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
 /// does not fit in RAM (when it fits, the preload keeps the table in the page cache). `--ple-rows` decides instead of it.
-/// Hot rows are served from a strictly bounded in-RAM 2-way cache (`STRATA_PLE_CACHE_MB`, default 32 MiB; `0` disables).
+/// Hot rows are served from a strictly bounded in-RAM 2-way cache (`STRATA_PLE_CACHE_MB`, MiB, off by default).
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize, cache: Option<std::sync::Mutex<DirectRowCache>> }
@@ -989,6 +989,16 @@ fn direct_row_cache_hits_evicts_and_stays_exact() {
     }
     assert!(hits > 0 && hits <= cache.slots(), "hits={hits} slots={}", cache.slots());
     assert!(DirectRowCache::new(72, 0).is_none());
+    assert!(DirectRowCache::new(usize::MAX, 1024).is_none());
+    assert!(!cache.get(usize::MAX, &mut out));
+    let mut pair = DirectRowCache::new(72, 180).unwrap();
+    pair.insert(1, &row_data(1));
+    pair.insert(2, &row_data(2));
+    assert!(pair.get(1, &mut out));
+    pair.insert(3, &row_data(3));
+    assert!(!pair.get(2, &mut out));
+    assert!(pair.get(1, &mut out));
+    assert_eq!(out, row_data(1));
 }
 
 #[cfg(test)]

@@ -186,7 +186,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
-| `--ple-rows MODE` | `auto` | Where the n-gram table's rows are read: `ram`, `disk` (the table takes no RAM) or `auto`. See [Page cache](#page-cache). |
+| `--ple-rows MODE` | `auto` | Where the n-gram table's rows are read: `ram`, `disk` (uncached by default) or `auto`. See [Page cache](#page-cache). |
 | `--preset FILE` | none | Reads flags from a file. See [Presets](#presets). |
 | `--verbose` | off | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
 
@@ -799,7 +799,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 - `--ple-rows` sets where the rows of an n-gram table come from (Qwen4's last shard, Qwen3.8 Flash-Next's table).
   `auto` is the rule above. `ram` reads the table into the page cache in the background at load, when the model and the
   table fit with 4 GiB to spare; if not, the log says so and rows are read as they are needed. `disk` reads each row
-  from the drive with `O_DIRECT` (Linux), so the table takes no RAM and the RAM stays with other programs.
+  from the drive with `O_DIRECT` (Linux), bypassing the page cache. By default the engine keeps no rows in RAM.
+  To cache recently read rows, set `STRATA_PLE_CACHE_MB` to a budget in MiB per direct-read table, for example
+  `STRATA_PLE_CACHE_MB=32`. The cache includes its metadata in the budget. Zero disables it.
   Qwen4-35B-A3B UD-IQ2_XXS (11.5 GB table) on a GTX 1660 SUPER with a Ryzen 7 5700X, 32 GB of RAM and a PCIe 4.0 NVMe
   drive, `--ctx 65536 --kv q8 --chunk 2048 --mtp 1`, two runs each against `ram` with the table already read in: a
   28K-token prompt prefilled about 6% slower (400 against 424 tok/s) and decode was 2-3% slower (59 against 60.5 tok/s
