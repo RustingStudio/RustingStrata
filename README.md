@@ -189,6 +189,8 @@ high utilization; it trips only near the floor or on detected spill, pagefile gr
   [benchmark history](docs/README.md#benchmark-history).
 - [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
   AMD notes, the HIP backend.
+- [KV_STREAM.md](docs/KV_STREAM.md): `--kv-stream` — the KV cache paged between host RAM and VRAM, the two
+  resident budgets, and the measured results on an RX 9070 XT.
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
 
 ## Development

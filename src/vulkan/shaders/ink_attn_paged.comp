@@ -1,0 +1,82 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 q; F32 r; F32 sink; U16 pool_k; U16 pool_v; U16 ring_k; U16 ring_v; I32 page_table;
+                                  F32 bias; F32 sc; uint rows; uint pos; uint nh; uint nkv; uint hd; uint nr; uint ext;
+                                  uint page_size; } p;
+
+// Paged decode attention: the same as `ink_attn` (workgroup (head, chunk) of 4 warps, a warp one key at a time, the
+// online softmax + the (mx, z, weighted V sum) partials `ink_attn_merge` combines), but the K/V rows are resolved
+// through a page table instead of a contiguous ring. A resident page's rows are in the device pool, a streamed page's
+// in the layer's ring slot, and `page_table[logical / page_size]` says where (>= 0 a pool slot, < 0 `-1 - ring` a
+// ring-slot page). The value offset is `(phys * nkv + kh) * hd + c` with `phys` the resolved physical position, so
+// `ldkv` maps it to the mode's bytes as it does for the contiguous cache. Supports KV_MODE 0/1/2/3 via ldkv(); the
+// turbo modes' inverse-rotation path is not in here yet. CUDA/HIP: ink_attn_paged.
+shared float qs[128];
+shared float ps[64];
+shared float acc[128];
+
+// The physical position of logical key `i` through the page table, and which buffer holds it (pool or ring slot).
+void paged_phys(U16 pool, U16 ring, uint i, out uint phys, out U16 base) {
+    uint page = i / p.page_size, within = i % p.page_size;
+    int slot = p.page_table.v[page];
+    // An absent page is marked with the int minimum (i32::MIN on the host) + must not be attended. Guard it so a stray
+    // entry cannot overflow `-1 - slot` or compute a wild pointer: `slot < -2147483647` is exactly that marker, clamped
+    // to page 0, which is in bounds.
+    uint slot_page = slot >= 0 ? uint(slot) : (slot < -2147483647 ? 0u : uint(-1 - slot));
+    phys = slot_page * p.page_size + within;
+    base = slot >= 0 ? pool : ring;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x, kh = h / (p.nh / p.nkv), t = gl_LocalInvocationID.x;
+    uint rows = p.rows;
+    uint i0 = gl_WorkGroupID.y * 64, n = i0 < rows ? min(64u, rows - i0) : 0u;
+    if (t < p.hd) qs[t] = p.q.v[h * p.hd + t];
+    barrier();
+    float scale = fdiv(1.0, sqrt_(float(p.hd)));
+    for (uint j = WARP; j < 64; j += 4) {
+        uint i = i0 + j;
+        float d = 0.0;
+        if (j < n) {
+            uint phys; U16 base;
+            paged_phys(p.pool_k, p.ring_k, i, phys, base);
+            uint ko = (phys * p.nkv + kh) * p.hd;
+            for (uint c = LANE; c < p.hd; c += 32) d += qs[c] * ldkv_k(base, ko + c, p.hd);
+            d *= scale;
+            uint dist = p.pos >= i ? p.pos - i : 0;
+            if (dist < p.ext) for (uint c = LANE; c < p.nr; c += 32) d += p.r.v[h * p.nr + c] * p.bias.v[dist * p.nr + c];
+        }
+        d = warp_sum(d);
+        if (LANE == 0 && j < n) ps[j] = d - p.sink.v[h];
+    }
+    barrier();
+    float mx = -3.0e38;
+    for (uint j = 0; j < n; j++) mx = max(mx, ps[j]);
+    barrier();
+    if (t < n) ps[t] = expf_(ps[t] - mx);
+    barrier();
+    uint c = t % p.hd, parts = 128 / p.hd;
+    float a = 0.0;
+    for (uint j = t / p.hd; j < n; j += parts) {
+        uint i = i0 + j;
+        uint phys; U16 base;
+        paged_phys(p.pool_v, p.ring_v, i, phys, base);
+        uint ko = (phys * p.nkv + kh) * p.hd;
+        a += ps[j] * ldkv_v(base, ko + c, p.hd);
+    }
+    acc[t] = a;
+    barrier();
+    uint o = (h * gl_NumWorkGroups.y + gl_WorkGroupID.y) * (p.hd + 2);
+    if (t < p.hd) {
+        float s = 0.0;
+        for (uint j = 0; j < parts; j++) s += acc[j * p.hd + t];
+        p.sc.v[o + 2 + t] = s;
+    }
+    if (t == 0) {
+        float z = 0.0;
+        for (uint j = 0; j < n; j++) z += ps[j];
+        p.sc.v[o] = mx;
+        p.sc.v[o + 1] = z;
+    }
+}
