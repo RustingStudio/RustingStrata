@@ -933,6 +933,8 @@ pub struct ChatRequest {
     pub cvec: Option<bool>,
     /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
     pub head_sent: bool,
+    /// The API key the request came with (`Who::id`), set by the server: a cached conversation belongs to one key.
+    pub owner: u64,
     /// The handler wrote the stream's head itself: an error it returns then goes out as a line of the stream.
     pub head_out: std::cell::Cell<bool>,
 }
@@ -1039,7 +1041,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false, head_out: Default::default() })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false, owner: 0, head_out: Default::default() })
 }
 
 impl ChatRequest {
