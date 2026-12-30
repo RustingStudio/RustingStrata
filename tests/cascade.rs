@@ -17,7 +17,10 @@ fn cascade_tekken_and_recurrent_reset() {
     // llama.cpp /tokenize, with special tokens and BOS.
     assert_eq!(
         tok.encode_special("123456789 123456 Hello 世界", true).unwrap(),
-        [1, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1032, 1049, 1050, 1051, 1052, 1053, 1054, 45383, 1032, 29659]
+        [
+            1, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1032, 1049, 1050, 1051, 1052, 1053, 1054, 45383,
+            1032, 29659
+        ]
     );
     let ids = tok.encode_special("The capital of France is", true).unwrap();
     assert_eq!(ids, [1, 1784, 8961, 1307, 5498, 1395]);
@@ -30,4 +33,21 @@ fn cascade_tekken_and_recurrent_reset() {
     m.prefill(prefix);
     assert_eq!(first, m.step(last));
     assert_eq!(m.toks, ids);
+
+    // Cross the default chunk boundary and exercise attention with a cached prefix.
+    let prompt = ids.repeat(23);
+    m.reset();
+    let batch = m.prefill(&prompt);
+    let next = m.step(6993);
+    m.reset();
+    m.prefill(&prompt[..7]);
+    let split = m.prefill(&prompt[7..]);
+    assert!(batch == split, "split prompt changed Cascade logits");
+    assert!(next == m.step(6993), "split prompt changed recurrent state");
+    m.reset();
+    let mut single = Vec::new();
+    for &id in &prompt {
+        single = m.step(id);
+    }
+    assert!(batch == single, "batched prefill differs from decode");
 }

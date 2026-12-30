@@ -13,7 +13,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | [Mellum 2.1 Instruct](#mellum-21-12b-a25b-instruct) | `mellum` | CPU only (omit `--gpu`) | sampling | draft; Vulkan, CUDA and HIP not yet supported |
-| SenseNova-Loop | `sensenova_loop` | same | sampling | |
+| <a name="sensenova-loop"></a>SenseNova-Loop | `sensenova_loop` | CPU or GPU | sampling | |
 | <a name="recursive-flint"></a>Recursive Flint | `flint` | same | sampling | |
 | [SparkV1.1 50M Chat](#sparkv11-50m-chat) | `spark11` | CPU, CUDA | sampling | Chat, text only |
 | [SparkV1-10M-A7M](#sparkv1-10m-a7m) | `kazet` | CPU only | sampling | Chat, text only |
@@ -25,7 +25,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [Kolibri 1.1](#kolibri-11-q4_k_m-434-gb) | `kolibri1` | CUDA or Vulkan | greedy only | |
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
-| Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
+| <a name="raon-1-mini"></a>Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
 | [Nemotron Labs Cascade 3 30B-A3B](#nemotron-labs-cascade-3-30b-a3b) | `nemotron_h_moe` | CPU with GPU offload | greedy only | text only, 52-layer variant |
 | [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan, HIP and CUDA tested | sampling | text only, tool calls |
 | [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | `muse-glimmer` | CPU with GPU offload | greedy | optional image projector and DFlash2 drafter |
@@ -398,10 +398,14 @@ The GPU holds dense projections and caches expert matrices as they are selected.
 the CPU runs the remaining matrices from the mapped file. Start with automatic sizing. To cap the weight
 budget, set `STRATA_DS_GPU_EXPERTS` in decimal GB. Set `STRATA_DS_GPU=0` for CPU inference.
 
-Prefill runs one token at a time. Mamba state and the growing f32 attention cache stay in host RAM.
-Long prompts and reading experts from disk can be slow. Chat uses the embedded template. Generation is
-greedy and the server accepts text without tools. CPU and GPU quantized operations can give different
-continuations.
+Cascade fills a partial GPU expert cache in token order, then processes the prompt in chunks of up to
+128 tokens. Each layer groups tokens by expert and runs CPU and GPU work in parallel. Set
+`STRATA_CASCADE_CHUNK` to a value from 1 to 512 to change the chunk size. Use 1 for token-by-token
+prefill. Mamba state and the growing f32 attention cache stay in host RAM. Reading experts from disk
+can slow down long prompts.
+
+Chat uses the embedded template. Generation is greedy and the server accepts text without tools.
+CPU and GPU quantized operations can give different continuations.
 
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 

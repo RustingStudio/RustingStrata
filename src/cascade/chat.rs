@@ -127,7 +127,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, default_think: 
     gpu_defaults();
     let tpl = template(g)?;
     let mut m = Cascade::new(g)?;
-    // The shared warm-up is 512 tokens. This forward processes them serially.
+    // Warm up the dense projections without filling the expert cache with a synthetic prompt.
     if std::env::var("STRATA_WARMUP").as_deref() != Ok("0") {
         m.step(tok.bos().context("missing Cascade BOS")?);
         m.reset();

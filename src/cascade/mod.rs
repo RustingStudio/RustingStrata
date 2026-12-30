@@ -3,7 +3,7 @@
 //! use the shared GPU budget, with the remaining experts evaluated from the mapped GGUF.
 pub mod chat;
 use crate::{
-    deepseek::mat::{Mat, vec_f32},
+    deepseek::mat::{self, Mat, vec_f32},
     gguf::Gguf,
     ops,
 };
@@ -122,12 +122,29 @@ pub struct Cascade<'a> {
     norm: Vec<f32>,
     output: Mat<'a>,
     pub toks: Vec<u32>,
+    // Fill a partial expert cache in token order before switching to layer-major batches.
+    min_expert_bytes: usize,
+    chunk: usize,
 }
 
 fn mv(m: &Mat, x: &[f32]) -> Vec<f32> {
     let mut y = vec![0.; m.rows];
     m.matvec(x, &mut y);
     y
+}
+
+// Keep the GEMV arithmetic used for decode. A larger GPU job would switch to
+// GEMM, which can change routing decisions even on identical prompt prefixes.
+fn project(m: &Mat, x: &[f32]) -> Vec<f32> {
+    let n = x.len() / m.cols;
+    if n == 1 {
+        return mv(m, x);
+    }
+    if m.gpu.is_none() {
+        return mat::matvec_rows(m, &x.chunks_exact(m.cols).collect::<Vec<_>>());
+    }
+    let jobs: Vec<_> = (0..n).step_by(4).map(|i| (*m, (n - i).min(4))).collect();
+    mat::matvec_rows_many(&jobs, x)
 }
 
 fn scan(state: &mut [f32], b: &[f32], c: &[f32], decay: f32, input: f32) -> f32 {
@@ -140,8 +157,16 @@ fn scan(state: &mut [f32], b: &[f32], c: &[f32], decay: f32, input: f32) -> f32 
 }
 
 impl Mamba<'_> {
-    fn step(&mut self, x: &[f32], eps: f32) -> Vec<f32> {
-        let mut proj = mv(&self.input, x);
+    fn forward(&mut self, x: &[f32], eps: f32) -> Vec<f32> {
+        let mut proj = project(&self.input, x);
+        let mut y = vec![0.; x.len() / WIDTH * INNER];
+        for (row, out) in proj.chunks_exact_mut(self.input.rows).zip(y.chunks_exact_mut(INNER)) {
+            self.advance(row, eps, out);
+        }
+        project(&self.output, &y)
+    }
+
+    fn advance(&mut self, proj: &mut [f32], eps: f32, y: &mut [f32]) {
         let (z, rest) = proj.split_at_mut(INNER);
         let (xbc, dt) = rest.split_at_mut(CHANNELS);
         for (i, v) in xbc.iter_mut().enumerate() {
@@ -171,7 +196,6 @@ impl Mamba<'_> {
                     gate[i] = ops::silu(gate[i]) * (y + self.d[h] * v);
                 }
             });
-        let mut y = [0.; INNER];
         let group = INNER / GROUPS;
         for ((src, w), dst) in z
             .chunks_exact(group)
@@ -180,30 +204,43 @@ impl Mamba<'_> {
         {
             ops::rms_norm(src, w, eps, dst);
         }
-        mv(&self.output, &y)
     }
 }
 
 impl Attention<'_> {
-    fn step(&mut self, x: &[f32]) -> Vec<f32> {
-        // No positional rotation in Nemotron-H. Each KV head serves 16 adjacent queries.
-        let q = mv(&self.q, x);
-        self.keys.extend(mv(&self.k, x));
-        self.values.extend(mv(&self.v, x));
-        let mut y = [0.; 32 * HD];
-        for (h, (query, out)) in q.chunks_exact(16 * HD).zip(y.chunks_exact_mut(16 * HD)).enumerate() {
-            ops::grouped_attention::<16>(
-                query,
-                out,
-                &self.keys,
-                &self.values,
-                self.keys.len() / KV,
-                1. / (HD as f32).sqrt(),
-                |i| i * KV + h * HD,
-                ops::softmax,
-            );
-        }
-        mv(&self.out, &y)
+    fn forward(&mut self, x: &[f32]) -> Vec<f32> {
+        let base = self.keys.len() / KV;
+        let n = x.len() / WIDTH;
+        // No positional rotation. Each KV head serves 16 adjacent queries.
+        let q = if n == 1 {
+            let mut qkv = mat::matvec_many(&[self.q, self.k, self.v], x, 0);
+            self.keys.extend_from_slice(&qkv[32 * HD..32 * HD + KV]);
+            self.values.extend_from_slice(&qkv[32 * HD + KV..]);
+            qkv.truncate(32 * HD);
+            qkv
+        } else {
+            self.keys.extend(project(&self.k, x));
+            self.values.extend(project(&self.v, x));
+            project(&self.q, x)
+        };
+        let mut y = vec![0.; q.len()];
+        y.par_chunks_mut(16 * HD)
+            .zip(q.par_chunks(16 * HD))
+            .enumerate()
+            .for_each(|(i, (out, query))| {
+                let (token, h) = (i / 2, i % 2);
+                ops::grouped_attention::<16>(
+                    query,
+                    out,
+                    &self.keys,
+                    &self.values,
+                    base + token + 1,
+                    1. / (HD as f32).sqrt(),
+                    |j| j * KV + h * HD,
+                    ops::softmax,
+                );
+            });
+        project(&self.out, &y)
     }
 }
 
@@ -216,34 +253,126 @@ fn route(logits: &[f32], bias: &[f32], scale: f32) -> Vec<(usize, f32)> {
     ids.into_iter().map(|i| (i, scores[i] / sum * scale)).collect()
 }
 
-fn relu2(up: &Mat, down: &Mat, x: &[f32]) -> Vec<f32> {
-    let mut y = mv(up, x);
-    for v in &mut y {
+fn relu2(y: &mut [f32]) {
+    for v in y {
         *v = v.max(0.).powi(2);
     }
-    mv(down, &y)
+}
+
+/// Experts assigned to one device. Each job lists token rows in prompt order.
+#[derive(Default)]
+struct ExpertBatch<'a> {
+    jobs: Vec<(Mat<'a>, Mat<'a>, Vec<usize>)>,
+    rows: usize,
+}
+
+impl ExpertBatch<'_> {
+    fn run(&self, x: &[f32]) -> Vec<f32> {
+        if self.jobs.is_empty() {
+            return vec![];
+        }
+        if x.len() == WIDTH {
+            let ups: Vec<_> = self.jobs.iter().map(|j| j.0).collect();
+            let downs: Vec<_> = self.jobs.iter().map(|j| j.1).collect();
+            let mut hidden = mat::matvec_many_cpu_shared(&ups, x).unwrap_or_else(|| mat::matvec_many(&ups, x, 0));
+            relu2(&mut hidden);
+            let width = ups[0].rows;
+            if downs[0].gpu.is_none() {
+                let rows = hidden.chunks_exact(width).collect::<Vec<_>>();
+                if let Some(y) = mat::matvec_many_cpu(&downs, &rows) {
+                    return y;
+                }
+            }
+            return mat::matvec_many(&downs, &hidden, width);
+        }
+        let mut packed = Vec::with_capacity(self.rows * WIDTH);
+        for (_, _, tokens) in &self.jobs {
+            for &t in tokens {
+                packed.extend_from_slice(&x[t * WIDTH..][..WIDTH]);
+            }
+        }
+        if self.jobs[0].0.gpu.is_none() {
+            // Read a CPU weight row once for all tokens routed to this expert.
+            let mut y = Vec::with_capacity(packed.len());
+            for (up, down, tokens) in &self.jobs {
+                let input = &packed[y.len()..][..tokens.len() * WIDTH];
+                let mut hidden = project(up, input);
+                relu2(&mut hidden);
+                y.extend(project(down, &hidden));
+            }
+            return y;
+        }
+        // Queue the resident projections together for one readback per stage.
+        let (mut ups, mut downs) = (Vec::new(), Vec::new());
+        for (up, down, tokens) in &self.jobs {
+            for i in (0..tokens.len()).step_by(4) {
+                let n = 4.min(tokens.len() - i);
+                ups.push((*up, n));
+                downs.push((*down, n));
+            }
+        }
+        let mut hidden = mat::matvec_rows_many(&ups, &packed);
+        relu2(&mut hidden);
+        mat::matvec_rows_many(&downs, &hidden)
+    }
 }
 
 impl Moe<'_> {
-    fn step(&self, x: &[f32], scale: f32) -> Vec<f32> {
-        let selected = route(&mv(&self.router, x), &self.bias, scale);
-        for &(id, _) in &selected {
-            self.up.prefetch_expert(id, EXPERTS);
-            self.down.prefetch_expert(id, EXPERTS);
+    fn forward(&self, x: &[f32], scale: f32) -> Vec<f32> {
+        let logits = project(&self.router, x);
+        let mut groups: [Vec<usize>; EXPERTS] = std::array::from_fn(|_| Vec::new());
+        let mut order = Vec::new();
+        let mut routes = Vec::with_capacity(logits.len() / EXPERTS * USED);
+        for (t, row) in logits.chunks_exact(EXPERTS).enumerate() {
+            for (id, w) in route(row, &self.bias, scale) {
+                if groups[id].is_empty() {
+                    order.push(id);
+                    self.up.prefetch_expert(id, EXPERTS);
+                    self.down.prefetch_expert(id, EXPERTS);
+                }
+                routes.push((id, groups[id].len(), w));
+                groups[id].push(t);
+            }
         }
-        let mut y = vec![0.; WIDTH];
-        for (id, w) in selected {
+        let mut offsets = [(false, 0); EXPERTS];
+        let (mut host, mut device) = (ExpertBatch::default(), ExpertBatch::default());
+        for id in order {
             let up = self
                 .up
                 .expert_opt_in(id, EXPERTS, false, &self.up, self.down.data.len());
             let down = self
                 .down
                 .expert_opt_in(id, EXPERTS, false, &self.up, self.down.data.len());
-            for (o, v) in y.iter_mut().zip(relu2(&up, &down, x)) {
-                *o += w * v;
+            let resident = up.gpu.is_some();
+            let batch = if resident { &mut device } else { &mut host };
+            offsets[id] = (resident, batch.rows);
+            batch.rows += groups[id].len();
+            batch.jobs.push((up, down, std::mem::take(&mut groups[id])));
+        }
+        let gpu = || {
+            let outputs = device.run(x);
+            let mut shared = project(&self.shared_up, x);
+            relu2(&mut shared);
+            (outputs, project(&self.shared_down, &shared))
+        };
+        let ((device, shared), host) = if host.rows > 0 && (device.rows > 0 || self.shared_up.gpu.is_some()) {
+            rayon::join(gpu, || host.run(x))
+        } else {
+            (gpu(), host.run(x))
+        };
+        // Preserve the router's accumulation order even when devices finish out of order.
+        let mut y = vec![0.; x.len()];
+        for (out, selected) in y.chunks_exact_mut(WIDTH).zip(routes.chunks_exact(USED)) {
+            for &(id, row, w) in selected {
+                let (resident, base) = offsets[id];
+                let outputs = if resident { &device } else { &host };
+                let at = (base + row) * WIDTH;
+                for (o, v) in out.iter_mut().zip(&outputs[at..at + WIDTH]) {
+                    *o += w * v;
+                }
             }
         }
-        for (o, v) in y.iter_mut().zip(relu2(&self.shared_up, &self.shared_down, x)) {
+        for (o, v) in y.iter_mut().zip(shared) {
             *o += v;
         }
         y
@@ -323,7 +452,26 @@ impl<'a> Cascade<'a> {
             };
             layers.push((v("attn_norm.weight", WIDTH)?, mixer));
         }
+        let sizes = layers
+            .iter()
+            .filter_map(|(_, l)| match l {
+                Mixer::Experts(m) => Some([m.up.data.len(), m.down.data.len()]),
+                _ => None,
+            })
+            .flatten();
+        let min_expert_bytes = if mat::budget_left() >= sizes.clone().sum::<usize>() {
+            usize::MAX
+        } else {
+            sizes.min().unwrap_or(usize::MAX) / EXPERTS
+        };
+        let chunk = std::env::var("STRATA_CASCADE_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(128)
+            .clamp(1, 512);
         Ok(Self {
+            chunk,
+            min_expert_bytes,
             cfg,
             embed,
             output,
@@ -355,27 +503,41 @@ impl<'a> Cascade<'a> {
     }
 
     pub fn prefill(&mut self, ids: &[u32]) -> Vec<f32> {
-        let mut x = [0.; WIDTH];
-        let mut y = [0.; WIDTH];
-        for (pos, &id) in ids.iter().enumerate() {
-            self.embed.row_into(id as usize, &mut x);
+        let mut rest = ids;
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        while !rest.is_empty() {
+            let n = if rest.len() > 1 && mat::budget_left() >= self.min_expert_bytes {
+                1
+            } else {
+                self.chunk.min(rest.len())
+            };
+            x.resize(n * WIDTH, 0.);
+            y.resize(n * WIDTH, 0.);
+            for (&id, row) in rest[..n].iter().zip(x.chunks_exact_mut(WIDTH)) {
+                self.embed.row_into(id as usize, row);
+            }
             for (norm, layer) in &mut self.layers {
-                ops::rms_norm(&x, norm, self.cfg.eps, &mut y);
+                for (src, dst) in x.chunks_exact(WIDTH).zip(y.chunks_exact_mut(WIDTH)) {
+                    ops::rms_norm(src, norm, self.cfg.eps, dst);
+                }
                 let delta = match layer {
-                    Mixer::Recurrent(m) => m.step(&y, self.cfg.eps),
-                    Mixer::Attention(a) => a.step(&y),
-                    Mixer::Experts(m) => m.step(&y, self.cfg.scale),
+                    Mixer::Recurrent(m) => m.forward(&y, self.cfg.eps),
+                    Mixer::Attention(a) => a.forward(&y),
+                    Mixer::Experts(m) => m.forward(&y, self.cfg.scale),
                 };
                 for (o, v) in x.iter_mut().zip(delta) {
                     *o += v;
                 }
             }
-            self.toks.push(id);
-            if pos + 1 < ids.len() {
-                crate::term::prefilled(1);
-            }
+            self.toks.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            crate::term::prefilled(n - usize::from(rest.is_empty()));
         }
-        ops::rms_norm(&x, &self.norm, self.cfg.eps, &mut y);
+        let mut y = [0.; WIDTH];
+        if !x.is_empty() {
+            ops::rms_norm(&x[x.len() - WIDTH..], &self.norm, self.cfg.eps, &mut y);
+        }
         mv(&self.output, &y)
     }
 }
@@ -383,6 +545,34 @@ impl<'a> Cascade<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cascade_projections_match_single_rows() {
+        use crate::quant::GgmlType::{Q5_0, Q8_0};
+        // These widths both end in a partial CPU Q8_K activation block.
+        for (ty, cols, bytes) in [(Q5_0, WIDTH, 22), (Q8_0, 1856, 34)] {
+            let rows = 32;
+            let mut data = vec![0u8; rows * cols / 32 * bytes];
+            for (i, b) in data.chunks_exact_mut(bytes).enumerate() {
+                b[..2].copy_from_slice(&(0x2400 + (i % 1024) as u16).to_le_bytes());
+                for (j, v) in b[2..].iter_mut().enumerate() {
+                    *v = (i * 43 + j * 71) as u8;
+                }
+            }
+            let m = Mat {
+                data: &data,
+                ty,
+                rows,
+                cols,
+                cpu: true,
+                gpu: None,
+                scale: 1.,
+            };
+            let x: Vec<_> = (0..13 * cols).map(|i| (i as f32 * 0.13).sin()).collect();
+            let expected: Vec<_> = x.chunks_exact(cols).flat_map(|row| mv(&m, row)).collect();
+            assert!(project(&m, &x) == expected, "{ty:?} batch changed projection");
+        }
+    }
 
     #[test]
     fn router_bias_selects_without_changing_weights() {
