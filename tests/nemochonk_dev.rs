@@ -832,3 +832,81 @@ fn cuda_pinned_experts_upload_in_order() {
         assert_eq!(got[up.len()..], down);
     }
 }
+
+/// Blocked BF16 scan versus the direct FP32 recurrence. Carry nonzero state
+/// through a full tile, a one-token tail and a partial final tile.
+#[test]
+fn nemo_wy_prompt_and_state() {
+    if std::env::var("STRATA_NEMO_WY").as_deref() != Ok("1") { return; }
+    for (name, gpu) in common::backends() {
+        if name != "cuda" { continue; }
+        let g = &*gpu;
+        let (h, dk, dv) = (24, 128, 64);
+        let ch = h * 704;
+        let mut seed = 59;
+        let state = rand(h * dk * dv, &mut seed, 0.1);
+        let (s, reference) = (common::up(g, &state), common::up(g, &state));
+        let dtb = common::up(g, &rand(h, &mut seed, 1.0));
+        let a = common::up(g, &vec![-0.25f32; h]);
+        let norm = common::up(g, &rand(h * dv, &mut seed, 1.0));
+        for (nt, floor) in [(128, None), (129, Some(-0.1)), (255, Some(-0.02))] {
+            let mut mixed = rand(nt * ch, &mut seed, 1.0);
+            for row in mixed.chunks_mut(ch) {
+                for v in row[..4 * dk * h].chunks_mut(dk) {
+                    let inv = v.iter().map(|x| x * x).sum::<f32>().sqrt().recip();
+                    for x in v { *x *= inv; }
+                }
+            }
+            let m = common::up(g, &mixed);
+            let al = common::up(g, &rand(nt * h, &mut seed, 1.0));
+            let be = common::up(g, &rand(nt * h * 3, &mut seed, 2.0));
+            let gt = common::up(g, &rand(nt * h * dv, &mut seed, 1.0));
+            let tmp = g.zeros::<f32>(nt * ch).unwrap();
+            let out = g.zeros::<f32>(nt * h * dv).unwrap();
+            let want = g.zeros::<f32>(nt * h * dv).unwrap();
+            if !g.nemo_gdp_wy(m.addr(), al.addr(), be.addr(), gt.addr(), dtb.addr(), a.addr(), norm.addr(), s.addr(), out.addr(),
+                              tmp.addr(), h, nt, 1e-5, floor).unwrap() {
+                eprintln!("skipping WY scan on unsupported device");
+                return;
+            }
+            g.nemo_gdp_scan(m.addr(), al.addr(), be.addr(), gt.addr(), dtb.addr(), a.addr(), norm.addr(), reference.addr(), want.addr(),
+                            h, dk, dv, 3, nt, ch, 1.0 / 128f32.sqrt(), 1e-5, floor).unwrap();
+            for (what, b, r) in [("output", &out, &want), ("state", &s, &reference)] {
+                let (x, y) = (common::down::<f32>(g, b), common::down::<f32>(g, r));
+                let err = (x.iter().zip(&y).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / y.iter().map(|v| v * v).sum::<f32>()).sqrt();
+                eprintln!("{nt} WY {what} relative error {err}");
+                assert!(err < 0.015);
+            }
+        }
+    }
+}
+
+#[test]
+fn nemo_down_matches_separate_activation_and_gemm() {
+    use rusting_strata::quant::GgmlType;
+    for (name, gpu) in common::backends() {
+        if name != "cuda" { continue; }
+        let g = &*gpu;
+        let (rows, cols, n) = (128usize, 4096usize, 147usize);
+        let mut seed = 63;
+        let mut data = vec![0u8; rows * cols / 32 * 34];
+        for (i, block) in data.chunks_mut(34).enumerate() {
+            block[..2].copy_from_slice(&f16::from_f32(0.01).to_bits().to_le_bytes());
+            for (j, q) in block[2..].iter_mut().enumerate() { *q = (i * 11 + j * 7) as u8; }
+        }
+        let w = common::up(g, &data);
+        let tiles = common::up(g, &[w.addr(), 128u64 << 32, w.addr(), (19u64 << 32) | 128]);
+        for lim in [0.0, 3.0] {
+            let input = rand(n * cols, &mut seed, 5.0);
+            let x = common::up(g, &input);
+            let y = g.zeros::<f32>(n * rows).unwrap();
+            let z = g.zeros::<f32>(n * rows).unwrap();
+            g.nemo_down(GgmlType::Q8_0, rows, cols, tiles.addr(), 2, x.addr(), n, y.addr(), lim).unwrap();
+            let x2 = common::up(g, &input);
+            g.relu_sqr(x2.addr(), n * cols, lim).unwrap();
+            g.gemm(GgmlType::Q8_0, rows, cols, tiles.addr(), 2, x2.addr(), cols, n, 0, z.addr(), rows, 0).unwrap();
+            let (got, want) = (common::down::<f32>(g, &y), common::down::<f32>(g, &z));
+            assert!(got == want, "activation packing changed the projection with limit {lim}");
+        }
+    }
+}

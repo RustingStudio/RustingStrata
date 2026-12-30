@@ -1256,6 +1256,12 @@ impl Gpu {
         if hc {
             for k in DS_HC { fns.insert(k.to_string(), module.load_function(k).with_context(|| format!("kernel {k}"))?); }
         }
+        if maj >= 8 && !llama_numerics() && std::env::var("STRATA_NEMO_WY").as_deref() == Ok("1") {
+            let wy = ctx.load_module(ptx(include_str!("nemo_wy.cu"), arch, (maj, min))?)?;
+            for k in ["k_gdp_wy_prep_c16", "k_gdp_wy_scan_c16", "nemo_relu_q8"] {
+                fns.insert(k.to_string(), wy.load_function(k).with_context(|| format!("kernel {k}"))?);
+            }
+        }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
@@ -1393,7 +1399,7 @@ impl Gpu {
         ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128)
     }
 
-    fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+    fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32, relu: Option<f32>) -> anyhow::Result<()> {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         if n_tiles == 0 { return Ok(()); }
@@ -1504,7 +1510,15 @@ impl Gpu {
         }
         // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
         if !same { q8.1 = None; }
-        let xq = self.q8_x(q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        let xq = if let Some(lim) = relu {
+            // q8.1 stays invalid: x still holds the pre-activation rows.
+            self.q8_room(q8, self.q8_need(ty, cols, n_x).unwrap())?;
+            let ptr = self.ptr(&q8.0);
+            launch!(self, "nemo_relu_q8", cfg((n_x as u32, 1), 256, 0), x, ptr, cols as i32, lim);
+            ptr
+        } else {
+            self.q8_x(q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x")
+        };
         // A step of a batch of requests: at most 64 rows of x, no tile list.
         if self.i8_gemm && batched && tiles == 0 && xrow == 0 && nd <= 64 {
             let pb = nd.next_power_of_two().max(8);
@@ -2445,11 +2459,11 @@ impl Backend for Gpu {
 
     /// Tensor-core GEMM (see `GemmTile` in kernels.cu); integer weight types quantize x to int8 first.
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
+        self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32, None)
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale, None)
     }
 
     fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) }
@@ -2752,6 +2766,21 @@ impl Backend for Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_wy(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                   scratch: u64, h: usize, nt: usize, eps: f32, dmin: Option<f32>) -> anyhow::Result<bool> {
+        if !(128..=65535).contains(&nt) || h != 24 || !self.fns.contains_key("k_gdp_wy_prep_c16")
+            || self.nb.load(Relaxed) != usize::MAX { return Ok(false); }
+        let blocks = nt.div_ceil(16);
+        // Each (block, head) needs 36,880 bytes, including the last partial block.
+        if blocks * 36880 > nt * 704 * 4 { return Ok(false); }
+        launch!(self, "k_gdp_wy_prep_c16", cfg((blocks as u32, h as u32), 128, 0),
+            mixed, al, be, a, dtb, scratch, 0i32, nt as i32, h as i32, dmin.unwrap_or(f32::NEG_INFINITY), 1.0 / 128f32.sqrt());
+        launch!(self, "k_gdp_wy_scan_c16", cfg((h as u32, 8), 128, 0),
+            scratch, s, o, gt, 0i32, nt as i32, blocks as i32, h as i32);
+        launch!(self, "nemo_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, 64i32, eps);
+        Ok(true)
+    }
+
     fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64, mid: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(mid == 0, "nemo_gdp_ring: CUDA does not keep the state after the first token");
@@ -2811,6 +2840,14 @@ impl Backend for Gpu {
         launch!(self, "nemo_iq", cfg(((rows / 16) as u32, ntiles as u32), 128, 0),
             kind, tiles, ids, q, out, rows as i32, (cols / 256) as i32, blocks);
         Ok(())
+    }
+
+    fn nemo_down(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, n: usize, y: u64, lim: f32) -> anyhow::Result<()> {
+        if self.fns.contains_key("nemo_relu_q8") && self.int8_x(ty, cols) && self.nb.load(Relaxed) >= BESIDE {
+            return self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, cols, n, 0, y, rows, 0, 1.0, Some(lim));
+        }
+        self.relu_sqr(x, n * cols, lim)?;
+        self.gemm(ty, rows, cols, tiles, n_tiles, x, cols, n, 0, y, rows, 0)
     }
 
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {

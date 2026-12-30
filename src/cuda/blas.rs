@@ -29,7 +29,8 @@ impl Gpu {
         x: u64, xs: usize, y: u64, ys: usize, act: i32, scale: f32) -> anyhow::Result<bool> {
         use GgmlType::*;
         if !self.int8_mma || self.capturing.load(Relaxed) || *KPROF || *SYNC_EACH
-            || !matches!(ty, BF16 | Q4K | Q5K | Q6K | Q8_0 | Q4_0)
+            || !(matches!(ty, BF16 | Q4K | Q5K | Q6K | Q8_0 | Q4_0)
+                || (matches!(ty, IQ3S | IQ3XXS) && self.fns.contains_key("k_gdp_wy_prep_c16")))
             || (ty != BF16 && n < 2048)
             || cols == 0 || cols % 256 != 0 || rows < 256 || rows % 8 != 0
             || n > 8192 || cols > 65536 || xs < cols || xs % 4 != 0 || x % 16 != 0

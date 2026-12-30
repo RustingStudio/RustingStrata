@@ -490,6 +490,14 @@ in the background unless the weights are preloaded or in the arena. Set `STRATA_
 Use `--chunk 1024` to leave more room for cached experts on smaller cards. `STRATA_NEMO_NOGDP=1` keeps
 the recurrent state on the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
 
+On Ampere and newer CUDA devices, add `STRATA_NEMO_WY=1` to fast mode to process the recurrent
+scan in 16-token blocks. The scan uses BF16 tensor cores with FP32 state and reuses the convolution
+input buffer for scratch. Chunks shorter than 128 tokens keep the direct scan. This option also
+combines squared ReLU and Q8 packing for eligible expert down projections. With `STRATA_CUDA_BLAS=1`
+the dense IQ3_S and IQ3_XXS projections can use cuBLAS from 2048 tokens, with 128 MiB of scratch
+plus library overhead. These options change rounding and can change greedy tokens.
+`--llama-numerics` disables both.
+
 For a long-running single-GPU CUDA process, `STRATA_NEMO_PIN_MIB` sets an optional budget in MiB
 for a pinned copy of off-card experts. Leave it unset for short runs. In fast mode the first grouped
 prompt pays the copy cost after routing has populated the GPU cache. The engine packs complete layers
@@ -599,6 +607,7 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
 | `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on CUDA, Vulkan and HIP as described above |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
+| `STRATA_NEMO_WY` | unset | `1` enables the optional blocked recurrent scan and fused Q8 packing on Ampere and newer CUDA devices |
 | `STRATA_NEMO_PIN_MIB` | unset | CUDA fast mode, one GPU. Maximum MiB of pinned off-card expert weights after the first grouped prompt. Keeps GPU placement stable while active. |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |

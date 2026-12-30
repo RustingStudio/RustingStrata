@@ -2829,8 +2829,7 @@ pub(crate) mod dev {
                         crate::backend::MOE_GATE_X | if t0 == 0 { 0 } else { crate::backend::SAME_X }
                     } else { 0 };
                     p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, flags).ok()?;
-                    p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
-                    p.be.gemm(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), nf, pn, 0, ya(3) + 4 * (p0 * nl) as u64, nl, 0).ok()?;
+                    p.be.nemo_down(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), pn, ya(3) + 4 * (p0 * nl) as u64, lim).ok()?;
                 }
                 Some(())
             };
@@ -3209,11 +3208,23 @@ pub(crate) mod dev {
             let [qkv, mixed, al, be, gt, rd, rec] = at;
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             for (i, (yo, st)) in outs.iter().enumerate() {
-                if nt <= 4 { p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, 0).ok()?; }
+                if nt <= 4 {
+                    p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt).ok()?;
+                } else {
+                    // All six projections read the same normalized input.
+                    let flags = if i == 0 { 0 } else { crate::backend::SAME_X };
+                    p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, flags).ok()?;
+                }
             }
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, 0, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            // conv_state was the last reader of qkv. Reuse it for the blocked scan.
+            let blocked = (dk, dv, r) == (128, 64, 3) && p.be.nemo_gdp_wy(
+                mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd,
+                qkv, h, nt, eps, dmin).expect("nemochonk: blocked prompt scan");
+            if !blocked {
+                p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, 0, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            }
             if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
             // All seven matrices are resident: `owned` holds no staged copy the launches would read.
             drop(owned);

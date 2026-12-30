@@ -823,6 +823,12 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }
+    /// Optional Nano prompt scan. The caller lends the spent convolution input
+    /// as workspace (nt * h * 704 floats). False leaves state and output untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_wy(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                   _scratch: u64, _h: usize, _nt: usize, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<bool> { Ok(false) }
+
     /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
     /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`. `mid` (0: none): the state
     /// after the first token goes there, for a draft that may be taken back.
@@ -888,6 +894,12 @@ pub trait Backend: Send {
     }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
+
+    /// Nano expert down projection. The intermediate x is disposable.
+    fn nemo_down(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, n: usize, y: u64, lim: f32) -> anyhow::Result<()> {
+        self.relu_sqr(x, n * cols, lim)?;
+        self.gemm(ty, rows, cols, tiles, n_tiles, x, cols, n, 0, y, rows, 0)
+    }
     /// Whether NemoChonk's decode token with the experts chosen on the card runs here (`nemo_moe_route`,
     /// `nemo_experts_1_f8_dev`, `nemo_moe_combine`).
     fn nemo_dev_route_ok(&self) -> bool { false }
