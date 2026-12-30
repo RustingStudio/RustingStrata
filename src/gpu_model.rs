@@ -7725,21 +7725,25 @@ mod tests {
     fn mellum_gemv_input_skips_unused_attq() {
         use crate::backend::GemvInput;
         use GgmlType::*;
-        for ty in [F32, F16, BF16, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
-            let input = if ty.float_x() || crate::vulkan::mellum_q8_1_input(true, ty) {
+        let skip = |arch: &str, ty: GgmlType| {
+            let input = if ty.float_x() || crate::vulkan::mellum_q8_1_input(arch == crate::mellum::config::ARCH, ty) {
                 GemvInput::F32
             } else {
                 GemvInput::Q8_32
             };
-            assert_eq!(input, GemvInput::F32, "Mellum o_proj {ty:?} should request F32 and skip attq");
+            arch == crate::mellum::config::ARCH && input == GemvInput::F32
+        };
+        for ty in [F32, F16, BF16, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K] {
+            assert!(skip(crate::mellum::config::ARCH, ty), "Mellum o_proj {ty:?} should request F32 and skip attq");
         }
         for ty in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4NL] {
-            let input = if ty.float_x() || crate::vulkan::mellum_q8_1_input(true, ty) {
-                GemvInput::F32
-            } else {
-                GemvInput::Q8_32
-            };
-            assert_eq!(input, GemvInput::Q8_32, "Mellum o_proj {ty:?} still consumes Q8_32 attq");
+            assert!(!skip(crate::mellum::config::ARCH, ty), "Mellum o_proj {ty:?} still consumes Q8_32 attq");
+        }
+        // Non-Mellum (including CUDA BF16 under STRATA_SK) stays unchanged and does not depend on open PR #716.
+        for arch in ["qwen3", "qwen3moe", "qwen4exp", "llama", "deepseek2"] {
+            for ty in [F32, F16, BF16, Q4_0, Q8_0, Q2K, Q4K, Q5K, Q6K] {
+                assert!(!skip(arch, ty), "{arch} {ty:?} must preserve non-Mellum attq behavior");
+            }
         }
     }
 
