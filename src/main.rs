@@ -1587,6 +1587,10 @@ impl Engine {
     }
     /// The head file to open for NemoChonk: `--mtp-model` only, since `own_warn` says `--draft-model` is ignored.
     fn nemo_head_path(&self) -> Option<&Path> { self.mtp_model.as_deref() }
+    /// The Gemma 4 drafter opened from `--mtp-model` and the drafts a step: `--mtp`, or 1.
+    fn g4_mtp<'a>(&self, aux: &'a Option<Gguf>) -> rusting_strata::gemma4::Mtp<'a> { aux.as_ref().map(|d| (d, self.mtp.unwrap_or(1))) }
+    /// The file `g4_mtp` takes: none with `--mtp 0`.
+    fn g4_mtp_path(&self) -> Option<&Path> { self.mtp_model.as_deref().filter(|_| self.mtp != Some(0)) }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -1644,6 +1648,13 @@ impl Engine {
                 say!("warning: '{arch}' drafts only with an MTP head: there is none in the file or next to it, so --mtp is ignored");
             }
             if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with the MTP head: --draft-model and --spec-type are ignored"); }
+            return;
+        }
+        // Gemma 4 drafts with the drafter of `--mtp-model`, up to three tokens a step.
+        if arch == "gemma4" {
+            if self.mtp.is_some_and(|n| n > 3) { say!("warning: '{arch}' models draft at most three MTP tokens a step: --mtp counts as 3"); }
+            if self.mtp_model.is_none() && mtp { say!("warning: '{arch}' drafts only with a drafter file (--mtp-model): --mtp is ignored"); }
+            if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with --mtp-model: --draft-model and --spec-type are ignored"); }
             return;
         }
         // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
@@ -3457,12 +3468,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let aux_g = open_mtp_gguf(engine.g4_mtp_path())?;
+                let mtp = engine.g4_mtp(&aux_g);
                 let _live = term::Live::start();
-                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n); }
+                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n, mtp); }
                 let mmproj = engine.mmproj_for(&model);
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 let input = load_images(mmproj, &image)?;
-                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n);
+                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n, mtp);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for muse-glimmer");
@@ -4045,10 +4058,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                     Some(load_images(mmproj, &image)?)
                 };
+                let aux_g = open_mtp_gguf(engine.g4_mtp_path())?;
+                let mtp = engine.g4_mtp(&aux_g);
                 let _live = term::Live::start();
                 return match &input {
-                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings))),
-                    None => rusting_strata::gemma4::chat(&g, system, n, think, None),
+                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings)), mtp),
+                    None => rusting_strata::gemma4::chat(&g, system, n, think, None, mtp),
                 };
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
@@ -4985,7 +5000,8 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
     // Use the engine's own defaults so the bench measures the same configuration as chat and generate.
     rusting_strata::gemma4::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(g)?;
+    let aux_g = open_mtp_gguf(engine.g4_mtp_path())?;
+    let mut m = rusting_strata::gemma4::forward::Gemma4Model::with_mtp(g, engine.g4_mtp(&aux_g))?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
@@ -4994,17 +5010,21 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
+        let d0 = m.drafts();
         for _ in 0..reps {
             m.reset();
             let t = Instant::now();
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| Ok(m.step(t)), logits, &eos, tg)?;
+            let mut k = 0;
+            rusting_strata::gemma4::greedy_run(&mut m, &mut None, logits, &eos, tg, &mut |_| { k += 1; true });
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
-        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
+        let d1 = m.drafts();
+        let acc = if d1.0 > d0.0 { format!(" | drafts accepted {}/{}", d1.1 - d0.1, d1.0 - d0.0) } else { String::new() };
+        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s{acc}", prefill.text(), decode_stat.text());
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
@@ -5018,7 +5038,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
         // The chunk bench_sample applied through STRATA_G4_CHUNK, not the old token-at-a-time placeholder.
         chunk: gemma_bench_chunk(std::env::var("STRATA_G4_CHUNK").ok().as_deref()),
         kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
-        mtp: 0,
+        mtp: m.mtp(),
         tg,
         reps,
     };
@@ -7267,10 +7287,14 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
     let mut r = if _own.is_some() {
-        aux_g = if arch == rusting_strata::nemochonk::ARCH { open_mtp_gguf(engine.nemo_head_path())? } else { None };
+        aux_g = match arch {
+            rusting_strata::nemochonk::ARCH => open_mtp_gguf(engine.nemo_head_path())?,
+            "gemma4" => open_mtp_gguf(engine.g4_mtp_path())?,
+            _ => None,
+        };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
-            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
+            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref(), engine.g4_mtp(&aux_g))?,
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
             "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,

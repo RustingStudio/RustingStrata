@@ -419,7 +419,8 @@ flags work with the Qwen-family models only.
   plain weights there while the budget and state reserve allow. Compare the same prompt with one card and look for
   CPU fallback warnings. A smaller `--ctx` or `--chunk` can also leave more space for state and scratch.
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
-  have one and which need `--mtp-model`.
+  have one and which need `--mtp-model`. Gemma 4 takes its drafter only from `--mtp-model`
+  ([details](MODELS.md#draft-with-the-mtp-file)).
 - Drafts pay most when the experts are in VRAM. With experts on the CPU it depends on the model and the card.
   Qwen4-35B-A3B UD-Q2_K_XL with 8 to 10% of its experts in VRAM (GTX 1660 SUPER, 1.8.8) decoded 15% faster with
   `--mtp 1` than without drafts, 7% faster with `--mtp 2` and 3% slower with `--mtp 3`. Qwen3.8-Flash-Next IQ2_XS on a
