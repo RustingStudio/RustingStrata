@@ -316,7 +316,7 @@ struct Packs { boxes: Vec<Box<[u8]>>, bf16: usize, fp8: usize }
 /// value times one power of two, as weights dequantised from block-scaled FP8 are) comes back as MXFP8: the same values
 /// in 33 bytes a block instead of 64 (`quant::bf16_blocks_to_mxfp8`, exact to the bit or nothing: a matrix with a block off
 /// the grid stays BF16, the check stopping at that block). Which of a file's matrices qualify is decided per matrix at load;
-/// the `detail` line says how many. Only on the CPU and on Vulkan: CUDA and HIP have no MXFP8 kernels, so there the
+/// the `detail` line says how many. On the CPU, Vulkan and HIP: CUDA has no MXFP8 kernels, so there the
 /// matrices stay BF16. `STRATA_NEMO_NOFP8=1` turns it off.
 fn repack_fp8(name: &str, m: &Mat) -> Option<Box<[u8]>> {
     use crate::quant::GgmlType;
@@ -3027,6 +3027,7 @@ mod tests {
         assert!(!gpu_ok(F16, "vulkan", true) && !gpu_ok(F16, "cuda", true), "F16 experts have no kernels");
         assert!(gpu_ok(MXFP4, "vulkan", true) && gpu_ok(MXFP4, "hip", true) && gpu_ok(MXFP4, "cuda", true));
         assert!(gpu_ok(BF16, "vulkan", true) && gpu_ok(Q4K, "cuda", true));
+        assert!(gpu_ok(MXFP8, "vulkan", false) && gpu_ok(MXFP8, "hip", false) && !gpu_ok(MXFP8, "cuda", false));
     }
 
     #[test]

@@ -45,12 +45,12 @@ impl GgmlType {
     }
     /// Backend `backend` ("cuda", "hip", "vulkan" or "metal") has kernels for this type.
     /// F16 is converted to F32 on CUDA/Vulkan/HIP, while Metal supports native F16 matrix storage.
-    /// MXFP4 has kernels on CUDA, Vulkan and HIP; MXFP8 runs on Vulkan only.
+    /// MXFP4 has kernels on CUDA, Vulkan and HIP; MXFP8 runs on Vulkan and HIP.
     pub fn gpu(self, backend: &str) -> bool {
         !matches!(self, Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K)
             && (self != F16 || backend == "metal")
             && (self != MXFP4 || matches!(backend, "vulkan" | "hip" | "cuda"))
-            && (self != MXFP8 || backend == "vulkan")
+            && (self != MXFP8 || matches!(backend, "vulkan" | "hip"))
     }
     pub fn row_bytes(self, n: u64) -> usize { n as usize / self.block_elems() * self.block_bytes() }
     pub fn name(self) -> &'static str {

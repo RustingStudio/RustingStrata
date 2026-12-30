@@ -2104,7 +2104,7 @@ fn prompt_gemm_large_tiles_match_short_calls_bit_for_bit() {
         (GgmlType::BF16, 132, 320, 300, 0, 0), (GgmlType::MXFP8, 136, 320, 300, 0, 0),
     ];
     for (bk, gpu) in common::backends() {
-        if bk != "vulkan" { continue; }
+        if !matches!(bk, "vulkan" | "hip") { continue; }
         let gpu = &*gpu;
         for (i, &(ty, rows, cols, m, xp, yp)) in cases.iter().enumerate() {
             let mut data = random_tensor(ty, rows, cols, 7 + i as u32);
@@ -2126,6 +2126,72 @@ fn prompt_gemm_large_tiles_match_short_calls_bit_for_bit() {
             let bad: Vec<usize> = (0..got.len()).filter(|&k| got[k].to_bits() != want[k].to_bits()).collect();
             assert!(bad.is_empty(), "{bk} {} {rows} x {cols}, {m} positions: {} of {} outputs differ, first at {} ({} vs {})",
                 ty.name(), bad.len(), got.len(), bad[0], got[bad[0]], want[bad[0]]);
+        }
+    }
+}
+
+/// MXFP8 against the BF16 matrix of the same values, on NemoChonk's dense shapes and rows of 320 and 96 columns: `gemv`,
+/// `gemvn`, `gemvq2` and `gemm_dense` give the BF16 kernels' bits, and a token of a `gemvn` those of its `gemv`.
+#[test]
+fn mxfp8_matches_bf16_of_the_same_values() {
+    let shapes = [(9216, 3072), (4098, 3072), (24, 3072), (72, 3072), (128, 3072), (512, 3072), (768, 3072), (3072, 768), (3072, 6144),
+                  (2049, 512), (42, 320), (4097, 96)];
+    for (bk, gpu) in common::backends() {
+        if !GgmlType::MXFP8.gpu(bk) { continue; }
+        let gpu = &*gpu;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (i, (rows, cols)) in shapes.into_iter().enumerate() {
+            let mut fp8 = random_tensor(GgmlType::MXFP8, rows, cols, 31 + i as u32);
+            for (j, q) in fp8.iter_mut().enumerate() { if j % 33 != 0 && *q & 0x7F == 0x7F { *q ^= 1; } }  // no NaN codes
+            let mut v = vec![0f32; rows * cols];
+            rusting_strata::quant::dequant_row(GgmlType::MXFP8, &fp8, &mut v);
+            let bf: Vec<u8> = v.iter().flat_map(|&x| half::bf16::from_f32(x).to_le_bytes()).collect();
+            let t = |ty, data| Tensor { ty, cols, rows, data, scale: 0.5 };
+            let (a, b) = (gpu.upload(&t(GgmlType::MXFP8, &fp8)).unwrap(), gpu.upload(&t(GgmlType::BF16, &bf)).unwrap());
+            let same = |got: &[f32], want: &[f32], what: &str| {
+                let d = got.iter().zip(want).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                assert!(d == 0 && got.iter().any(|&x| x != 0.0), "{bk} {rows} x {cols} {what}: {d} of {} outputs differ, rel err {}", got.len(), rel_l2(got, want));
+            };
+            // 6 inputs, their rows and the outputs' farther apart than they are wide.
+            let (xst, yst) = (cols + 4, rows + 4);
+            let x = up(gpu, &xs(6 * xst));
+            let mut one: Vec<Vec<f32>> = vec![];
+            for k in 0..6 {
+                let (ya, yb) = (gpu.zeros::<f32>(rows).unwrap(), gpu.zeros::<f32>(rows).unwrap());
+                gpu.gemv(&a, x.addr() + (4 * k * xst) as u64, ya.addr()).unwrap();
+                gpu.gemv(&b, x.addr() + (4 * k * xst) as u64, yb.addr()).unwrap();
+                one.push(down(gpu, &ya));
+                same(&one[k], &down::<f32>(gpu, &yb), "gemv");
+            }
+            for nt in 1..=if bk == "hip" { 6 } else { 4 } {
+                let y = gpu.zeros::<f32>(nt * yst).unwrap();
+                gpu.gemvn(&a, x.addr(), xst, y.addr(), yst, nt).unwrap();
+                let y = down::<f32>(gpu, &y);
+                for k in 0..nt { assert_eq!(bits(&y[k * yst..][..rows]), bits(&one[k]), "{bk} {rows} x {cols}: gemvn of {nt}, token {k}, against gemv"); }
+            }
+            // The matrix and its first third of rows on the same x, in both orders.
+            let r2 = rows / 3;
+            let a2 = gpu.upload(&Tensor { rows: r2, data: &fp8[..fp8.len() / rows * r2], ..t(GgmlType::MXFP8, &fp8) }).unwrap();
+            for (nt, swap) in [(1, false), (3, true)] {
+                let (ya, yb) = (gpu.zeros::<f32>(nt * rows).unwrap(), gpu.zeros::<f32>(nt * r2).unwrap());
+                if swap { gpu.gemvq2(&a2, &a, x.addr(), xst, 0, yb.addr(), ya.addr(), nt).unwrap(); }
+                else { gpu.gemvq2(&a, &a2, x.addr(), xst, 0, ya.addr(), yb.addr(), nt).unwrap(); }
+                let (ya, yb) = (down::<f32>(gpu, &ya), down::<f32>(gpu, &yb));
+                for k in 0..nt {
+                    assert_eq!(bits(&ya[k * rows..][..rows]), bits(&one[k]), "{bk} {rows} x {cols}: gemvq2 of {nt}, token {k}");
+                    assert_eq!(bits(&yb[k * r2..][..r2]), bits(&one[k][..r2]), "{bk} {rows} x {cols}: gemvq2 of {nt}, second matrix, token {k}");
+                }
+            }
+            // Prompts: 20 positions (small tiles) and 130 (a full and a partial one).
+            for n in [20, 130] {
+                let x = up(gpu, &xs(n * xst));
+                let (ya, yb) = (gpu.zeros::<f32>(n * yst).unwrap(), gpu.zeros::<f32>(n * yst).unwrap());
+                let r = gpu.gemm_dense(&a, n, x.addr(), xst, ya.addr(), yst, 0);
+                if cols % 64 != 0 { assert!(r.is_err(), "{bk}: a GEMM of {cols} columns"); continue; }
+                r.unwrap();
+                gpu.gemm_dense(&b, n, x.addr(), xst, yb.addr(), yst, 0).unwrap();
+                same(&down::<f32>(gpu, &ya), &down::<f32>(gpu, &yb), &format!("gemm of {n}"));
+            }
         }
     }
 }
@@ -2156,7 +2222,7 @@ fn all_types() -> Vec<GgmlType> {
 fn gemv_partial_superblocks_and_q2_0() {
     let run = |bk: &str, gpu: &dyn Backend| {
         for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
-            if !ty.gpu(bk) { continue; }  // MXFP8: Vulkan only
+            if !ty.gpu(bk) { continue; }  // MXFP8: not on CUDA
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
                 let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)

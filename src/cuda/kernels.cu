@@ -519,6 +519,28 @@ __device__ __forceinline__ uint2 ld8a2(const u8* p) {
     u32 sh = (u32)off * 8, a0 = ldu32(a), a1 = ldu32(a + 4), a2 = ldu32(a + (off ? 8 : 4));
     return make_uint2(__funnelshift_r(a0, a1, sh), __funnelshift_r(a1, a2, sh));
 }
+#if STRATA_HIP
+// MXFP8 (blocks of 33 bytes: an E8M0 scale 2^(e - 127), then 32 E4M3; a block starts at any byte).
+__device__ __forceinline__ float e8m0(u32 e) { return __uint_as_float(e ? e << 23 : 0x00400000u); }
+// The four E4M3 codes of u (byte order) times 2^-8, by bit moves: an E4M3 is an f16 times 2^8, subnormals and -0 included.
+// 0x7F and 0xFF read as 0, as in the other backends (from Basalt's and papillon's Vulkan gemv_f8).
+__device__ __forceinline__ void e4m3x4(u32 u, float* v) {
+    u32 t = u & 0x7F7F7F7Fu, bad = (t + 0x01010101u) & 0x80808080u;
+    t ^= bad - (bad >> 7);
+    u32 a = ((t << 7) & 0x3F803F80u) | ((u << 8) & 0x80008000u), b = ((t >> 1) & 0x3F803F80u) | (u & 0x80008000u);
+    v[0] = h2f((u16)a); v[1] = h2f((u16)b); v[2] = h2f((u16)(a >> 16)); v[3] = h2f((u16)(b >> 16));
+}
+// 8 bytes at any address in one load, which RDNA takes (3 aligned words and two shifts: a GEMV 10 % slower).
+struct __attribute__((packed, aligned(1))) uint2u { u32 x, y; };
+__device__ __forceinline__ uint2 ld8u(const u8* p) { uint2u u = *(const uint2u*)p; return make_uint2(u.x, u.y); }
+template <> __device__ __forceinline__ void deq8<141>(const u8* b, int sub, float* o) {
+    const u8* p = b + 33 * (sub >> 2);
+    float d = e8m0(p[0]);
+    uint2 q = ld8u(p + 1 + 8 * (sub & 3));
+    e4m3x4(q.x, o); e4m3x4(q.y, o + 4);
+    for (int i = 0; i < 8; i++) o[i] = o[i] * 256.0f * d;
+}
+#endif
 // Byte j of the result is 0xFF when bit j of s is set (j < 4).
 __device__ __forceinline__ u32 smask4(u32 s) { return ((s * 0x00204081u) & 0x01010101u) * 0xFFu; }
 // Bytes of g negated where s has bits: ~g + 1 per byte, one 32-bit add since no grid byte is 0 (no carries).
@@ -1316,6 +1338,9 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
         }                                                                                                       \
     }
 QTYPES(DEF_DEQUANT)
+#if STRATA_HIP
+DEF_DEQUANT(141, mxfp8, 264)
+#endif
 
 // HIP's gemv_* and gemvn_* take a trailing hsc: hc_silu fused into the store of the first matrix (gemv_row_q). CUDA
 // keeps its signatures; its float GEMV fuses the silu through `act` instead.
@@ -1414,6 +1439,9 @@ QTYPES(DEF_DEQUANT)
         else gemv_row<T, SBB, P, 1>(wr, x, y, row, cols, xs, ys, sc);                                           \
     }
 FTYPES(DEF_FGEMV)
+#if STRATA_HIP
+DEF_FGEMV(141, mxfp8, 264)
+#endif
 
 // Quantized types: dynamic shared memory holds x as int8 (cols bytes) then its scales ((cols >> 5) floats).
 // Each block covers (warps per block) * rpw rows (warp w: rows w, w + nw, ...) so small matrices amortize the x
@@ -2018,6 +2046,132 @@ static_assert((64 * (GEMM_BK / 8)) % (2 * GEMM_BM) == 0, "whole W groups per thr
         GEMMM_BODY(T, SBB);                                                                                             \
     }
 QTYPES(DEF_GEMM)
+#if STRATA_HIP
+DEF_GEMM(141, mxfp8, 264)  // the f16 inputs and sums of the BF16 GEMM of the same values: its bits
+
+// x rows for gemmf8_mxfp8: cols E4M3 codes a row, then (after all n rows) a power of two a row. The largest value of a
+// row lands in 128 .. 256 of E4M3's 448; the rest round to the nearest code, ties to even (Basalt's 8-bit activations, as
+// papillon's Vulkan quant_f8a).
+extern "C" __global__ void quant_f8x(const float* x, int x_stride, u8* out, int n, int cols) {
+    const int r = blockIdx.x;
+    const float4* xr = (const float4*)(x + (size_t)r * x_stride);
+    float m = 0.0f;
+    for (int c = threadIdx.x; c < cols / 4; c += blockDim.x) {
+        float4 a = xr[c];
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))));
+    }
+    m = block_max(m);
+    int ex = 0;
+    if (m > 0.0f) frexpf(m, &ex);
+    const int k = m > 0.0f ? min(max(8 - ex, -120), 120) : 0;
+    const float f = __uint_as_float((u32)(127 + k) << 23);
+    if (threadIdx.x == 0) ((float*)(out + (size_t)n * cols))[r] = __uint_as_float((u32)(127 - k) << 23);
+    for (int c = threadIdx.x; c < cols / 4; c += blockDim.x) {
+        const float4 a = xr[c];
+        const float v[4] = {a.x * f, a.y * f, a.z * f, a.w * f};
+        u32 w = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            // Adding 2^(e + 20) leaves 3 bits after v's leading one (e >= -6: subnormals keep steps of 2^-9). The result
+            // times 2^-8 is an f16 whose exponent and top 3 mantissa bits are the code.
+            const float av = fabsf(v[i]), big = __uint_as_float((max(__float_as_uint(av) >> 23, 121u) + 20) << 23);
+            const float q = (av + big) - big;
+            w |= ((u32)f2h(q * (1.0f / 256.0f)) >> 7 | (__float_as_uint(v[i]) >> 24 & 0x80u)) << (8 * i);
+        }
+        ((u32*)(out + (size_t)r * cols))[c] = w;
+    }
+}
+
+// gemm_q's dense product (tiles == 0) of an MXFP8 matrix on the E4M3 matrix cores: x from quant_f8x, the weight codes as
+// they are. The two 16-deep products of a block of 32 run from zero and are added times the block's scale. The weights go
+// from VRAM into registers and shared memory carries only x (papillon's gemm_f8d, after Radiance); the next K step is
+// always loaded, the last one again, without a branch. Grid, block, SM and act as gemm_q. The codes 0x7F and 0xFF, which
+// `repack_fp8` never writes, would be NaN.
+#if GEMM_WMMA && STRATA_WMMA_FP8
+template <bool SM>
+__device__ __forceinline__ void gemm_f8(const u8* w, int nd, const u8* x, const float* xsc, float* y, int y_stride, int rows, int n64, int act, float sc) {
+    constexpr int P = 72, XM = SM ? 32 : 128, MT = SM ? 1 : 2, NT = SM ? 1 : 2, XB = XM * 64 / 256;  // P: no two of 16 rows in one bank
+    __shared__ __align__(16) signed char xs[XM * P];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, w0 = STRATA_WMMA_K0(lane), cols = n64 * 64;
+    const int wm = SM ? 16 * (warp & 1) : (warp >> 1) * 32, wn = SM ? 16 * (warp >> 1) : (warp & 1) * 32;
+    const int m0 = blockIdx.y * XM, n0 = blockIdx.x * 64, cnt = min(XM, nd - m0);
+    // X: XB bytes a thread, row xr, from byte xo of a step. Rows past cnt read the last one; their results are not stored.
+    const int xr = tid / (64 / XB), xo = tid % (64 / XB) * XB;
+    const u8* xp = x + (size_t)(m0 + min(xr, cnt - 1)) * cols + xo;
+    const u8* wp[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) wp[nt] = w + (size_t)min(n0 + wn + nt * 16 + l16, rows - 1) * (cols / 32 * 33);
+    struct Step { uint2 x[XB / 8], w[NT][4]; u32 e[NT][2]; } s, next;
+    auto load = [&](Step& t, int kb) {
+#pragma unroll
+        for (int i = 0; i < XB / 8; i++) t.x[i] = *(const uint2*)(xp + kb * 64 + 8 * i);
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const u8* b = wp[nt] + 33 * (2 * kb + h);
+                t.e[nt][h] = b[0];
+                t.w[nt][2 * h] = ld8u(b + 1 + w0); t.w[nt][2 * h + 1] = ld8u(b + 17 + w0);
+            }
+    };
+    strata_hip::strata_f8 acc[MT][NT], zero;
+#pragma unroll
+    for (int i = 0; i < 8; i++) zero[i] = 0.0f;
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) acc[mt][nt] = zero;
+    load(s, 0);
+    for (int kb = 0; kb < n64; kb++) {
+#pragma unroll
+        for (int i = 0; i < XB / 8; i++) *(uint2*)(xs + xr * P + xo + 8 * i) = s.x[i];
+        __syncthreads();
+        load(next, min(kb + 1, n64 - 1));
+        if (wm < cnt)
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            strata_hip::strata_ik a[MT][2];
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+                for (int j = 0; j < 2; j++) a[mt][j] = strata_hip::strata_ld_wmma_i8(xs + (wm + mt * 16 + l16) * P + 32 * h + 16 * j + w0);
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                strata_hip::strata_ik b[2];
+#pragma unroll
+                for (int j = 0; j < 2; j++) { b[j][0] = (int)s.w[nt][2 * h + j].x; b[j][1] = (int)s.w[nt][2 * h + j].y; }
+                const float d = e8m0(s.e[nt][h]);
+#pragma unroll
+                for (int mt = 0; mt < MT; mt++) {
+                    strata_hip::strata_f8 p = strata_hip::strata_wmma_fp8(a[mt][1], b[1], strata_hip::strata_wmma_fp8(a[mt][0], b[0], zero));
+#pragma unroll
+                    for (int i = 0; i < 8; i++) acc[mt][nt][i] += p[i] * d;
+                }
+            }
+        }
+        __syncthreads();
+        s = next;
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+            const int n = n0 + wn + nt * 16 + l16;
+            if (n >= rows) continue;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                if (r >= cnt) continue;
+                float* yr = y + (size_t)(m0 + r) * y_stride;
+                const float v = acc[mt][nt][i] * (xsc[m0 + r] * sc);
+                yr[n] = act == 0 ? v : act == 1 ? silu(yr[n]) * v : yr[n] + v;
+            }
+        }
+}
+extern "C" __global__ void __launch_bounds__(256) gemmf8_mxfp8(const u8* w, int nd, const u8* x, const float* xsc, float* y, int y_stride, int rows, int n64, int act, float sc) { gemm_f8<false>(w, nd, x, xsc, y, y_stride, rows, n64, act, sc); }
+extern "C" __global__ void __launch_bounds__(256) gemmf8s_mxfp8(const u8* w, int nd, const u8* x, const float* xsc, float* y, int y_stride, int rows, int n64, int act, float sc) { gemm_f8<true>(w, nd, x, xsc, y, y_stride, rows, n64, act, sc); }
+#endif
+#endif
 
 // x (nd rows of cols floats, cols % 4 == 0) as halves for gemmm_*: the same h2pack rounding gemm_q applies.
 extern "C" __global__ void x_to_f16(const float* x, int x_stride, int nd, int cols, u16* out) {
@@ -8651,6 +8805,9 @@ extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* 
         }                                                                                                         \
     }
 QTYPES(DEF_DEQUANT_H)
+#if STRATA_HIP
+DEF_DEQUANT_H(141, mxfp8, 264)
+#endif
 
 extern "C" __global__ void x_gather_h(const float* x, int x_stride, const int* xrow, int m0, int cnt, int cols,
                                       u16* out) {
