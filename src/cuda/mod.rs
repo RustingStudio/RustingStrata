@@ -1217,7 +1217,7 @@ impl Gpu {
         let carveout_mode = carveout_mode();
         for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_kv_rows".to_string(), "nemo_attn_tc".to_string(), "nemo_read".to_string(), "nemo_write".to_string(), "nemo_kv".to_string(), "nemo_attn".to_string(), "nemo_attn_chunk".to_string(),
             "nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
-            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "cascade_conv".to_string(), "cascade_scan".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2853,6 +2853,12 @@ impl Backend for Gpu {
         }
         self.relu_sqr(x, n * cols, lim)?;
         self.gemm(ty, rows, cols, tiles, n_tiles, x, cols, n, 0, y, rows, 0)
+    }
+
+    fn cascade_scan(&self, proj: u64, params: u64, hist: u64, new_hist: u64, xbc: u64, state: u64, out: u64, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "cascade_conv", cfg((24, nt as u32), 256, 0), proj, params, hist, new_hist, xbc, nt as i32);
+        launch!(self, "cascade_scan", cfg((1024, 1), 128, 0), proj, params, xbc, state, out, nt as i32);
+        Ok(())
     }
 
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {

@@ -100,6 +100,7 @@ struct Attention<'a> {
     out: Mat<'a>,
     keys: Vec<f32>,
     values: Vec<f32>,
+    cache: Option<(crate::backend::Buf, crate::backend::Buf, usize)>,
 }
 struct Moe<'a> {
     router: Mat<'a>,
@@ -125,6 +126,7 @@ pub struct Cascade<'a> {
     // Fill a partial expert cache in token order before switching to layer-major batches.
     min_expert_bytes: usize,
     chunk: usize,
+    fast: bool,
 }
 
 fn mv(m: &Mat, x: &[f32]) -> Vec<f32> {
@@ -156,7 +158,54 @@ fn scan(state: &mut [f32], b: &[f32], c: &[f32], decay: f32, input: f32) -> f32 
     sum.iter().sum()
 }
 
+fn dense(m: &Mat, x: &[f32]) -> Vec<f32> {
+    mat::matvec_rows(m, &x.chunks_exact(m.cols).collect::<Vec<_>>())
+}
+
 impl Mamba<'_> {
+    // All mutable state stays in scratch until the complete chunk succeeds.
+    fn cuda_chunk(&mut self, x: &[f32], eps: f32) -> Option<Vec<f32>> {
+        let nt = x.len() / WIDTH;
+        let dev = mat::dev::get()?.lock().unwrap();
+        let card = dev.part_of(&self.input)?;
+        if dev.part_of(&self.output)? != card {
+            return None;
+        }
+        let p = &dev.parts[card];
+        let be = &*p.be;
+        let params = [&self.conv[..], &self.bias, &self.dt, &self.a, &self.d, &self.norm].concat();
+        let sizes = [
+            x.len(),
+            params.len(),
+            self.history.len(),
+            self.history.len(),
+            self.state.len(),
+            nt * self.input.rows,
+            nt * (CHANNELS + 2 * HEADS),
+            nt * INNER,
+            nt * INNER,
+        ];
+        let (buf, off) = mat::dev::sections(p, &sizes.map(|n| n * 4))?;
+        let a = |i: usize| buf.addr() + off[i] as u64;
+        for (i, data) in [(0, x), (1, &params[..]), (2, &self.history), (4, &self.state)] {
+            be.put(data, &buf, off[i] / 4).ok()?;
+        }
+        be.gemm_dense(dev.tensor(self.input.gpu?), nt, a(0), WIDTH, a(5), self.input.rows, 0)
+            .ok()?;
+        be.cascade_scan(a(5), a(1), a(2), a(3), a(6), a(4), a(7), nt).ok()?;
+        let norm = a(1) + 4 * (params.len() - INNER) as u64;
+        be.rms_norm_streams(a(7), norm, a(8), INNER / GROUPS, GROUPS, nt, eps, 0)
+            .ok()?;
+        be.gemm_dense(dev.tensor(self.output.gpu?), nt, a(8), INNER, a(0), WIDTH, 0)
+            .ok()?;
+        let result = be.get(&buf, off[0] / 4, x.len()).ok()?;
+        let history = be.get(&buf, off[3] / 4, self.history.len()).ok()?;
+        let state = be.get(&buf, off[4] / 4, self.state.len()).ok()?;
+        self.history = history;
+        self.state = state;
+        Some(result)
+    }
+
     fn forward(&mut self, x: &[f32], eps: f32) -> Vec<f32> {
         let mut proj = project(&self.input, x);
         let mut y = vec![0.; x.len() / WIDTH * INNER];
@@ -208,7 +257,60 @@ impl Mamba<'_> {
 }
 
 impl Attention<'_> {
-    fn forward(&mut self, x: &[f32]) -> Vec<f32> {
+    // Keep the host copy for fallback. Rebuild the device copy after a reset,
+    // a missed upload or a capacity change.
+    fn cuda_attention(&mut self, q: &[f32], base: usize, n: usize) -> Option<Vec<f32>> {
+        let dev = mat::dev::get()?.lock().unwrap();
+        let p = dev.parts.first()?;
+        let be = &*p.be;
+        if be.kv_words(KV, HD) != KV || be.kv_words_v(KV, HD) != KV {
+            return None;
+        }
+        if self
+            .cache
+            .as_ref()
+            .is_none_or(|(k, _, _)| k.len() < 2 * KV * (base + n))
+        {
+            self.cache = None;
+            let size = 2 * KV * (base + n).next_power_of_two().max(512);
+            self.cache = Some((be.alloc(size).ok()?, be.alloc(size).ok()?, 0));
+        }
+        let (k, v, valid) = self.cache.as_mut()?;
+        let start = if *valid == base { base * KV } else { 0 };
+        *valid = 0;
+        let bits = |x: &[f32]| {
+            x[start..]
+                .iter()
+                .map(|&f| half::f16::from_f32(f).to_bits())
+                .collect::<Vec<_>>()
+        };
+        be.put(&bits(&self.keys), k, start).ok()?;
+        be.put(&bits(&self.values), v, start).ok()?;
+        *valid = base + n;
+        let (b, o) = mat::dev::sections(
+            p,
+            &[
+                4 * q.len(),
+                8,
+                4 * q.len(),
+                4 * 32 * crate::backend::ATT_SPLITS * (HD + 2),
+            ],
+        )?;
+        let a = |i: usize| b.addr() + o[i] as u64;
+        be.put(q, &b, 0).ok()?;
+        be.put(&[base as i32, 0], &b, o[1] / 4).ok()?;
+        let scale = 1. / (HD as f32).sqrt();
+        if n == 1 {
+            be.attn_decode(a(0), k.addr(), v.addr(), 0, a(2), a(3), a(1), 32, 2, HD, scale, 1)
+                .ok()?;
+        } else {
+            be.attn_prefill_m(a(0), k.addr(), v.addr(), 0, a(2), a(1), n, 32, 2, HD, scale, 0, 0, 0, 0)
+                .ok()?;
+        }
+        be.get(&b, o[2] / 4, q.len()).ok()
+    }
+
+    fn forward(&mut self, x: &[f32], fast: bool) -> Vec<f32> {
         let base = self.keys.len() / KV;
         let n = x.len() / WIDTH;
         // No positional rotation. Each KV head serves 16 adjacent queries.
@@ -218,11 +320,21 @@ impl Attention<'_> {
             self.values.extend_from_slice(&qkv[32 * HD + KV..]);
             qkv.truncate(32 * HD);
             qkv
+        } else if fast {
+            let mut rows = mat::matvec_rows_sets(&[(self.q, 0), (self.k, 0), (self.v, 0)], x, n);
+            let qlen = n * 32 * HD;
+            self.keys.extend_from_slice(&rows[qlen..qlen + n * KV]);
+            self.values.extend_from_slice(&rows[qlen + n * KV..]);
+            rows.truncate(qlen);
+            rows
         } else {
             self.keys.extend(project(&self.k, x));
             self.values.extend(project(&self.v, x));
             project(&self.q, x)
         };
+        if fast && let Some(y) = self.cuda_attention(&q, base, n) {
+            return dense(&self.out, &y);
+        }
         let mut y = vec![0.; q.len()];
         y.par_chunks_mut(16 * HD)
             .zip(q.par_chunks(16 * HD))
@@ -317,9 +429,29 @@ impl ExpertBatch<'_> {
     }
 }
 
-impl Moe<'_> {
-    fn forward(&self, x: &[f32], scale: f32) -> Vec<f32> {
-        let logits = project(&self.router, x);
+impl<'a> Moe<'a> {
+    fn cuda_shared(&self, x: &[f32]) -> Option<Vec<f32>> {
+        let dev = mat::dev::get()?.lock().unwrap();
+        let p = dev.parts.first()?;
+        let (b, o) = mat::dev::sections(p, &[4 * x.len(), 4 * x.len()])?;
+        p.be.put(x, &b, 0).ok()?;
+        dev.nemo_dense_chunk_dev(
+            &self.shared_up,
+            &self.shared_down,
+            b.addr(),
+            b.addr() + o[1] as u64,
+            x.len() / WIDTH,
+            0.,
+        )?;
+        p.be.get(&b, o[1] / 4, x.len()).ok()
+    }
+
+    fn forward(&self, x: &[f32], scale: f32, fast: bool, remaining: usize) -> Vec<f32> {
+        let logits = if fast {
+            dense(&self.router, x)
+        } else {
+            project(&self.router, x)
+        };
         let mut groups: [Vec<usize>; EXPERTS] = std::array::from_fn(|_| Vec::new());
         let mut order = Vec::new();
         let mut routes = Vec::with_capacity(logits.len() / EXPERTS * USED);
@@ -327,11 +459,57 @@ impl Moe<'_> {
             for (id, w) in route(row, &self.bias, scale) {
                 if groups[id].is_empty() {
                     order.push(id);
-                    self.up.prefetch_expert(id, EXPERTS);
-                    self.down.prefetch_expert(id, EXPERTS);
+                    for m in [&self.up, &self.down] {
+                        if fast {
+                            m.prefetch_expert_whole(id, EXPERTS);
+                        } else {
+                            m.prefetch_expert(id, EXPERTS);
+                        }
+                    }
                 }
                 routes.push((id, groups[id].len(), w));
                 groups[id].push(t);
+            }
+        }
+        if fast {
+            let mut pairs = vec![vec![]; EXPERTS];
+            for (i, &(id, _, w)) in routes.iter().enumerate() {
+                pairs[id].push((i / USED, i % USED, w));
+            }
+            let mut ups = Vec::new();
+            let mut downs = Vec::new();
+            let mut selected = Vec::new();
+            // Reserve room for later layers. Without this a single long
+            // prompt puts every expert of the first few layers in VRAM.
+            order.sort_by_key(|&id| std::cmp::Reverse(groups[id].len()));
+            let left = mat::budget_left();
+            let reserve = left - left / remaining;
+            for &id in &order {
+                let load = |m: &Mat<'a>| {
+                    let host = m.expert_host(id, EXPERTS);
+                    if mat::budget_left() < reserve + host.data.len()
+                        && !mat::dev::get().is_some_and(|d| d.lock().unwrap().resident(host.data))
+                    {
+                        return host;
+                    }
+                    m.expert_opt_in(id, EXPERTS, false, &self.up, self.down.data.len())
+                };
+                let up = load(&self.up);
+                let down = load(&self.down);
+                ups.push(if up.gpu.is_none() { up.staged() } else { up });
+                downs.push(if down.gpu.is_none() { down.staged() } else { down });
+                selected.push(std::mem::take(&mut pairs[id]));
+            }
+            if let Some(mut out) = mat::relu2_stream(&ups, &downs, &selected, &vec![0; ups.len()], x, USED, 0.) {
+                let shared = self.cuda_shared(x).unwrap_or_else(|| {
+                    let mut hidden = dense(&self.shared_up, x);
+                    relu2(&mut hidden);
+                    dense(&self.shared_down, &hidden)
+                });
+                for (o, v) in out.iter_mut().zip(shared) {
+                    *o += v;
+                }
+                return out;
             }
         }
         let mut offsets = [(false, 0); EXPERTS];
@@ -439,6 +617,7 @@ impl<'a> Cascade<'a> {
                     out: mat("attn_output.weight", 32 * HD, WIDTH)?,
                     keys: vec![],
                     values: vec![],
+                    cache: None,
                 }),
                 (Some(0), Some(1856)) => Mixer::Experts(Moe {
                     router: mat("ffn_gate_inp.weight", WIDTH, EXPERTS)?,
@@ -464,13 +643,16 @@ impl<'a> Cascade<'a> {
         } else {
             sizes.min().unwrap_or(usize::MAX) / EXPERTS
         };
+        let fast = std::env::var("STRATA_CASCADE_FAST").as_deref() == Ok("1")
+            && mat::dev_info().is_some_and(|(backend, _, _)| backend == "cuda");
         let chunk = std::env::var("STRATA_CASCADE_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(128)
-            .clamp(1, 512);
+            .unwrap_or(if fast { 2048 } else { 128 })
+            .clamp(1, if fast { 4096 } else { 512 });
         Ok(Self {
             chunk,
+            fast,
             min_expert_bytes,
             cfg,
             embed,
@@ -507,7 +689,7 @@ impl<'a> Cascade<'a> {
         let mut x = Vec::new();
         let mut y = Vec::new();
         while !rest.is_empty() {
-            let n = if rest.len() > 1 && mat::budget_left() >= self.min_expert_bytes {
+            let n = if !self.fast && rest.len() > 1 && mat::budget_left() >= self.min_expert_bytes {
                 1
             } else {
                 self.chunk.min(rest.len())
@@ -517,14 +699,25 @@ impl<'a> Cascade<'a> {
             for (&id, row) in rest[..n].iter().zip(x.chunks_exact_mut(WIDTH)) {
                 self.embed.row_into(id as usize, row);
             }
+            let fast = self.fast && n >= 32;
+            let mut remaining = self
+                .layers
+                .iter()
+                .filter(|(_, l)| matches!(l, Mixer::Experts(_)))
+                .count();
             for (norm, layer) in &mut self.layers {
                 for (src, dst) in x.chunks_exact(WIDTH).zip(y.chunks_exact_mut(WIDTH)) {
                     ops::rms_norm(src, norm, self.cfg.eps, dst);
                 }
                 let delta = match layer {
-                    Mixer::Recurrent(m) => m.forward(&y, self.cfg.eps),
-                    Mixer::Attention(a) => a.forward(&y),
-                    Mixer::Experts(m) => m.forward(&y, self.cfg.scale),
+                    Mixer::Recurrent(m) => if fast { m.cuda_chunk(&y, self.cfg.eps) } else { None }
+                        .unwrap_or_else(|| m.forward(&y, self.cfg.eps)),
+                    Mixer::Attention(a) => a.forward(&y, self.fast),
+                    Mixer::Experts(m) => {
+                        let out = m.forward(&y, self.cfg.scale, fast, remaining);
+                        remaining -= 1;
+                        out
+                    }
                 };
                 for (o, v) in x.iter_mut().zip(delta) {
                     *o += v;

@@ -11532,3 +11532,55 @@ extern "C" __global__ void hy4_attn(const float* qn, const float* q, const float
     out[i * 512 + tid] = x / z;
     out[i * 512 + tid + 256] = y / z;
 }
+
+#if !STRATA_HIP
+// Cascade 3 30B. Input rows are [gate, X, B, C, dt]. The four-tap convolution
+// reads the original projection; only the last three input rows leave the chunk.
+extern "C" __global__ void cascade_conv(const float *p, const float *params, const float *hist,
+                                        float *new_hist, float *xbc, int nt) {
+    int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float *r = p + t * 10304 + 4096 + i;
+    const float *w = params + 4*i;
+    float a = t < 3 ? hist[3*i+t] : r[-3*10304];
+    float b = t < 2 ? hist[3*i+t+1] : r[-2*10304];
+    float c = t < 1 ? hist[3*i+2] : r[-10304];
+    xbc[t*6144+i] = silu(a*w[0] + b*w[1] + c*w[2] + r[0]*w[3] + params[24576+i]);
+    if (t == nt-1) {
+        new_hist[3*i] = b;
+        new_hist[3*i+1] = c;
+        new_hist[3*i+2] = r[0];
+    }
+    if (i < 64) {
+        float v = r[6144] + params[30720+i];
+        float dt = v > 20.f ? v : log1pf(expf(v));
+        xbc[nt*6144+t*128+i] = dt;
+        xbc[nt*6144+t*128+64+i] = expf(params[30784+i]*dt);
+    }
+}
+
+// One warp keeps a channel's 128 recurrent values in registers for the chunk.
+extern "C" __global__ void cascade_scan(const float *p, const float *params, const float *xbc,
+                                        float *state, float *out, int nt) {
+    int ch = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    int head = ch / 64, off = (head / 8) * 128 + lane;
+    float s[4];
+    #pragma unroll
+    for (int j=0; j<4; ++j) s[j] = state[ch*128 + lane + 32*j];
+    float d = params[30848+head];
+    for (int t=0; t<nt; ++t) {
+        const float *row = xbc + t*6144;
+        const float *dt = xbc + nt*6144 + t*128 + head;
+        float x = row[ch], input = x*dt[0], decay = dt[64], sum = 0.f;
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            s[j] = decay*s[j] + row[4096+off+32*j]*input;
+            sum += s[j]*row[5120+off+32*j];
+        }
+        #pragma unroll
+        for (int j=16; j; j>>=1) sum += __shfl_down_sync(0xffffffff, sum, j);
+        if (!lane) out[t*4096 + ch] = silu(p[t*10304+ch])*(sum + d*x);
+    }
+    #pragma unroll
+    for (int j=0; j<4; ++j) state[ch*128 + lane + 32*j] = s[j];
+}
+#endif

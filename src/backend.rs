@@ -892,6 +892,10 @@ pub trait Backend: Send {
                _out: u64, _rows: usize, _cols: usize, _nx: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_iq not implemented", self.name())
     }
+    /// Cascade 3 30B convolution and recurrent scan. Scratch and state are private to the call.
+    fn cascade_scan(&self, _proj: u64, _params: u64, _hist: u64, _new_hist: u64, _xbc: u64, _state: u64, _out: u64, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("Cascade scan unavailable")
+    }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
 

@@ -398,11 +398,24 @@ The GPU holds dense projections and caches expert matrices as they are selected.
 the CPU runs the remaining matrices from the mapped file. Start with automatic sizing. To cap the weight
 budget, set `STRATA_DS_GPU_EXPERTS` in decimal GB. Set `STRATA_DS_GPU=0` for CPU inference.
 
-Cascade fills a partial GPU expert cache in token order, then processes the prompt in chunks of up to
+By default, Cascade fills a partial GPU expert cache in token order, then processes the prompt in chunks of up to
 128 tokens. Each layer groups tokens by expert and runs CPU and GPU work in parallel. Set
 `STRATA_CASCADE_CHUNK` to a value from 1 to 512 to change the chunk size. Use 1 for token-by-token
 prefill. Mamba state and the growing f32 attention cache stay in host RAM. Reading experts from disk
 can slow down long prompts.
+
+For faster CUDA prefill and decode, try the optional fast mode.
+
+```bash
+STRATA_CASCADE_FAST=1 rustingstrata chat --model "$M" --backend cuda --think false
+```
+
+This mode batches up to 2048 tokens by default. Set `STRATA_CASCADE_CHUNK` to 1 through 4096
+to tune memory use. It runs the recurrent scan on CUDA for batches of 32 or more, streams
+uncached experts through the GPU and keeps an FP16 attention cache on the GPU. Allow extra
+VRAM for scratch space and the cache. The first prompt can be slow while weights load from disk.
+Batched math and FP16 attention can change greedy output. Unset `STRATA_CASCADE_FAST` for the
+default path.
 
 Chat uses the embedded template. Generation is greedy and the server accepts text without tools.
 CPU and GPU quantized operations can give different continuations.
