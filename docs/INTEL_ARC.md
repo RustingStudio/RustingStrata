@@ -23,6 +23,10 @@ Native subgroup sums change floating-point reduction order. Enable them with `ST
   units through `VK_KHR_cooperative_matrix` (8 x 8 x 16 f16, f32 accumulate, subgroup size 8). It takes `gemm_f_mm`'s push
   constants and tile lists. The hardware sums 16 products per operation, so the bits differ from `gemm_f_mm`'s fma order;
   it is therefore off by default and never used with `--llama-numerics`.
+- `gemmi_xmx` (with `gemm_f_xmx`, `STRATA_VK_XMX_I8=0` turns it off): the int8 GEMM (`gemmi_mm`'s k-quant dense matrices) on the XMX units
+  (8 x 8 x 32 s8 -> s32, subgroup size 8). Same 512 invocations, 128 position x 64 row tile and q8 activations as `gemmi_mm`; the exact
+  int32 sum of every scale block comes from the matrix unit and is scaled in the same order as `gemmi_mm`. Q6_K, Q8_0 and Q3_K give the
+  same bits as `gemmi_mm`; the types with a min (Q4_K, Q5_K, Q2_K) differ in the last bit of ~9 % of the outputs.
 
 ## Environment flags
 
@@ -31,6 +35,7 @@ Native subgroup sums change floating-point reduction order. Enable them with `ST
 | `STRATA_VK_NO_FP64=1` | run the `_nofp64` kernels on a device that has FP64 (to test them) |
 | `STRATA_VK_MM=0/1` | `gemmi_mm` / `gemm_f_mm` off / on (on by default on Intel) |
 | `STRATA_VK_XMX=1` | `gemm_f_xmx` on the XMX units (opt-in; Intel, 8x8x16 cooperative matrix) |
+| `STRATA_VK_XMX_I8=0` | `gemmi_mm` instead of `gemmi_xmx` while `STRATA_VK_XMX=1` is set |
 
 Profiling: `STRATA_NO_GRAPH=1 STRATA_VK_PROF=1` prints per-kernel times; `STRATA_VK_TRACE=file` writes every dispatch
 of each flush (label, microseconds, gap before it, host wall clock per flush); `STRATA_VK_HOSTTIME=1` prints the time

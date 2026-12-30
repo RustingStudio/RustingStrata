@@ -64,6 +64,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemm_f_mm", spv!("gemm_f_mm.spv")),
     ("gemm_f_mm_f16", spv!("gemm_f_mm_f16.spv")),
     ("gemm_f_xmx", spv!("gemm_f_xmx.spv")),
+    ("gemmi_xmx", spv!("gemmi_xmx.spv")),
     ("gemmi_s", spv!("gemmi_s.spv")),
     ("gemm_red", spv!("gemm_red.spv")),
     ("gemmi_s_16", spv!("gemmi_s_16.spv")),
@@ -403,6 +404,8 @@ struct Inner {
     /// Intel XMX (8 x 8 x 16 f16 cooperative matrix, subgroup size 8): the f16 GEMM runs as `gemm_f_xmx`. Opt-in (STRATA_VK_XMX=1): its summation
     /// order differs from `gemm_f_mm`, so it is never on with --llama-numerics.
     xmx: bool,
+    /// Intel XMX int8 (8 x 8 x 32 s8 -> s32): the int8 GEMM runs as `gemmi_xmx`. Opt-in with the f16 one; the min-type results differ in the last bit.
+    xmx_i8: bool,
     /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
@@ -939,6 +942,9 @@ impl Vk {
             && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (8, 8, 16) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == vk::ComponentTypeKHR::FLOAT16 && c.b_type == vk::ComponentTypeKHR::FLOAT16 && c.c_type == vk::ComponentTypeKHR::FLOAT32
             && c.result_type == vk::ComponentTypeKHR::FLOAT32);
+        let xmx_i8 = xmx && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (8, 8, 32) && c.scope == vk::ScopeKHR::SUBGROUP
+            && c.a_type == vk::ComponentTypeKHR::SINT8 && c.b_type == vk::ComponentTypeKHR::SINT8 && c.c_type == vk::ComponentTypeKHR::SINT32
+            && c.result_type == vk::ComponentTypeKHR::SINT32) && tune_flag("STRATA_VK_XMX_I8", true);
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
         // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
@@ -1120,7 +1126,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1633,7 +1639,7 @@ impl Inner {
                     vk::SpecializationMapEntry::default().constant_id(17).offset(4 * n + 16).size(4)]).collect();
         let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &(self.fast_sum as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemm_f_xmx" { 8 } else if name == "gemmi_mm" || name == "gemm_f_mm" || name == "gemm_f_mm_f16" { self.mm_sg } else { 32 };
+        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemm_f_xmx" || name == "gemmi_xmx" { 8 } else if name == "gemmi_mm" || name == "gemm_f_mm" || name == "gemm_f_mm_f16" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
         let stage = if self.wave64 { stage } else {
@@ -1785,9 +1791,9 @@ impl Vk {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
                 }
-                "gemmi_mm" => {
+                "gemmi_mm" | "gemmi_xmx" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    format!("gemmi_mm{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
+                    format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
                 }
                 _ => label.to_string(),
             };
@@ -2048,6 +2054,9 @@ impl Vk {
             self.run(if tiles != 0 { "gemmi_rt" } else { "gemmi_r" }, &spec, [rows.div_ceil(128), grid[1], 1], &args)?;
             if tiles != 0 { self.run("gemmi_s_16", &spec, grid, &args)?; }
             return Ok(());
+        }
+        if self.0.xmx_i8 && self.0.coop_i8 == 0 {
+            return self.run("gemmi_xmx", &spec, grid, &args);
         }
         if self.0.coop_i8 == 0 && r2 {
             if tiles == 0 {
