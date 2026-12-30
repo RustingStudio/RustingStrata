@@ -49,9 +49,9 @@ constexpr size_t WY_O0_OFF    = WY_U0_OFF + 6144;        // [16,  64] bf16 = 204
 constexpr size_t WY_GTOT_OFF  = WY_O0_OFF + 2048;        // [1] f32 (16 B padded)
 constexpr size_t WY_CHUNK_BYTES = WY_GTOT_OFF + 16;      // 36880 B
 
-// Stage 1: Parallel chunkwise WY preparation (C = 16 tokens, M = 48 HH steps, grid(sub_chunks, H), 128 threads/block).
-// All chunks run 100% in parallel with BF16 TC Gram + FP32 parallel forward-substitution (zero cuBLAS!).
-extern "C" __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
+// Each 192-thread block prepares one head of a 16-token chunk. Three
+// updates per token give a 48-row triangular system.
+extern "C" __global__ void __launch_bounds__(192, 2) k_gdp_wy_prep_c16(
     const float* __restrict__ mixed, const float* al, const float* be,
     const float* __restrict__ decay, const float* __restrict__ dt_bias,
     unsigned char* __restrict__ ws_base,
@@ -77,10 +77,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     float* ws_gtot         = reinterpret_cast<float*>(cws + WY_GTOT_OFF);
 
     __shared__ float sG[64][49];
-    __shared__ union {
-        bf16 sKQ[64][136];
-        float sW[48][129];
-    } sh;
+    __shared__ bf16 sKQ[64][136];
     __shared__ bf16 sQ_save[16][128];
     __shared__ float s_beta[48];
     __shared__ float s_gp[16];
@@ -117,17 +114,17 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     __syncthreads();
 
     // 1b. Load pre-normalized K[0..mc-1] + Q[0..tc-1]; write K_end directly to workspace
-    for (int idx = wid; idx < 64; idx += 4) {
+    for (int idx = wid; idx < 64; idx += 6) {
         if (idx < 48) {
             if (idx < mc) {
                 const int tl = idx / 3;
                 const int u = idx - tl * 3;
                 const float4 kv = *reinterpret_cast<const float4*>(mixed + (size_t)(t0 + tl) * H * 704 + ((u + 1) * H + h) * 128 + lane * 4);
                 const float kx = kv.x, ky = kv.y, kz = kv.z, kw = kv.w;
-                sh.sKQ[idx][lane * 4 + 0] = f2bf_u(kx);
-                sh.sKQ[idx][lane * 4 + 1] = f2bf_u(ky);
-                sh.sKQ[idx][lane * 4 + 2] = f2bf_u(kz);
-                sh.sKQ[idx][lane * 4 + 3] = f2bf_u(kw);
+                sKQ[idx][lane * 4 + 0] = f2bf_u(kx);
+                sKQ[idx][lane * 4 + 1] = f2bf_u(ky);
+                sKQ[idx][lane * 4 + 2] = f2bf_u(kz);
+                sKQ[idx][lane * 4 + 3] = f2bf_u(kw);
                 const float ge = s_ge[tl];
                 ws_Kend[idx * 128 + lane * 4 + 0] = f2bf_u(kx * ge);
                 ws_Kend[idx * 128 + lane * 4 + 1] = f2bf_u(ky * ge);
@@ -137,7 +134,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
                     s_beta[idx] = 1.f / (1.f + expf(-be[((t0 + tl) * 3 + u) * H + h]));
                 }
             } else {
-                *reinterpret_cast<uint2*>(&sh.sKQ[idx][lane * 4]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&sKQ[idx][lane * 4]) = make_uint2(0u, 0u);
                 *reinterpret_cast<uint2*>(&ws_Kend[idx * 128 + lane * 4]) = make_uint2(0u, 0u);
                 if (lane == 0) s_beta[idx] = 0.f;
             }
@@ -147,12 +144,12 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
                 const float4 qv = *reinterpret_cast<const float4*>(mixed + (size_t)(t0 + ql) * H * 704 + h * 128 + lane * 4);
                 const bf16 b0 = f2bf_u(qv.x * q_scale), b1 = f2bf_u(qv.y * q_scale);
                 const bf16 b2 = f2bf_u(qv.z * q_scale), b3 = f2bf_u(qv.w * q_scale);
-                sh.sKQ[idx][lane * 4 + 0] = b0; sh.sKQ[idx][lane * 4 + 1] = b1;
-                sh.sKQ[idx][lane * 4 + 2] = b2; sh.sKQ[idx][lane * 4 + 3] = b3;
+                sKQ[idx][lane * 4 + 0] = b0; sKQ[idx][lane * 4 + 1] = b1;
+                sKQ[idx][lane * 4 + 2] = b2; sKQ[idx][lane * 4 + 3] = b3;
                 sQ_save[ql][lane * 4 + 0] = b0; sQ_save[ql][lane * 4 + 1] = b1;
                 sQ_save[ql][lane * 4 + 2] = b2; sQ_save[ql][lane * 4 + 3] = b3;
             } else {
-                *reinterpret_cast<uint2*>(&sh.sKQ[idx][lane * 4]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&sKQ[idx][lane * 4]) = make_uint2(0u, 0u);
                 *reinterpret_cast<uint2*>(&sQ_save[ql][lane * 4]) = make_uint2(0u, 0u);
             }
         }
@@ -166,19 +163,19 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
         {2,0}, {2,1}, {2,2}, {2,3}, {2,4}, {2,5},
         {3,0}, {3,1}, {3,2}, {3,3}, {3,4}, {3,5}
     };
-    for (int ti = wid; ti < 18; ti += 4) {
+    for (int ti = wid; ti < 18; ti += 6) {
         const int m0 = (int)kTiles[ti][0] * 16;
         const int n0 = (int)kTiles[ti][1] * 8;
         float acc[4] = {0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
             unsigned a[4];
-            a[0] = *reinterpret_cast<const unsigned*>(&sh.sKQ[m0 + r + 0][k0 + 2 * c]);
-            a[1] = *reinterpret_cast<const unsigned*>(&sh.sKQ[m0 + r + 8][k0 + 2 * c]);
-            a[2] = *reinterpret_cast<const unsigned*>(&sh.sKQ[m0 + r + 0][k0 + 2 * c + 8]);
-            a[3] = *reinterpret_cast<const unsigned*>(&sh.sKQ[m0 + r + 8][k0 + 2 * c + 8]);
-            const unsigned b0 = *reinterpret_cast<const unsigned*>(&sh.sKQ[n0 + r][k0 + 2 * c]);
-            const unsigned b1 = *reinterpret_cast<const unsigned*>(&sh.sKQ[n0 + r][k0 + 2 * c + 8]);
+            a[0] = *reinterpret_cast<const unsigned*>(&sKQ[m0 + r + 0][k0 + 2 * c]);
+            a[1] = *reinterpret_cast<const unsigned*>(&sKQ[m0 + r + 8][k0 + 2 * c]);
+            a[2] = *reinterpret_cast<const unsigned*>(&sKQ[m0 + r + 0][k0 + 2 * c + 8]);
+            a[3] = *reinterpret_cast<const unsigned*>(&sKQ[m0 + r + 8][k0 + 2 * c + 8]);
+            const unsigned b0 = *reinterpret_cast<const unsigned*>(&sKQ[n0 + r][k0 + 2 * c]);
+            const unsigned b1 = *reinterpret_cast<const unsigned*>(&sKQ[n0 + r][k0 + 2 * c + 8]);
             mma_m16n8k16_bf16(acc, a, b0, b1);
         }
         #pragma unroll
@@ -197,54 +194,41 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     }
     __syncthreads();
 
-    // 3. Parallel FP32 forward-sub for U_0[48,64] + intra-chunk output O_0[16,64] (64 threads in parallel)
-    if (tid < 64) {
-        const int dv = tid;
-        for (int i = 0; i < mc; ++i) {
-            const int tl = i / 3;
-            const int u = i - tl * 3;
-            float v = s_beta[i] * mixed[(size_t)(t0 + tl) * H * 704 + H * 512 + (u * H + h) * 64 + dv];
-            for (int j = 0; j < i; ++j) v = fmaf(-sG[i][j], sh.sW[j][dv], v);
-            sh.sW[i][dv] = v;
-            ws_U0[i * 64 + dv] = f2bf_u(v);
-        }
-        for (int i = mc; i < 48; ++i) ws_U0[i * 64 + dv] = f2bf_u(0.f);
-        for (int q = 0; q < tc; ++q) {
-            float o = 0.f;
-            const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) o = fmaf(sG[48 + q][j], sh.sW[j][dv], o);
-            ws_O0[q * 64 + dv] = f2bf_u(o);
-        }
+    // Solve the 128 key and 64 value columns together. Each thread keeps its
+    // residuals in registers. Applying each solved row to the remaining rows
+    // preserves the original FMA order without a shared-memory round trip.
+    const bool key = tid < 128;
+    const int d = key ? tid : tid - 128;
+    float rhs[64];
+    #pragma unroll
+    for (int i = 0; i < 48; ++i) {
+        const int tl = i / 3, u = i % 3;
+        const size_t base = (size_t)(t0 + tl) * H * 704;
+        const int offset = key ? ((u + 1) * H + h) * 128 : H * 512 + (u * H + h) * 64;
+        rhs[i] = i < mc ? (key ? s_beta[i] * s_gp[tl] : s_beta[i]) * mixed[base + offset + d] : 0.f;
     }
-    __syncthreads();
-
-    // 4. Parallel FP32 forward-sub for W[48,128] + effective query Q_eff[16,128] (ALL 128 threads in parallel)
-    {
-        const int dk = tid;
-        for (int i = 0; i < mc; ++i) {
-            const int tl = i / 3;
-            const int u = i - tl * 3;
-            const float kn = mixed[(size_t)(t0 + tl) * H * 704 + ((u + 1) * H + h) * 128 + dk];
-            float w = s_beta[i] * s_gp[tl] * kn;
-            for (int j = 0; j < i; ++j) w = fmaf(-sG[i][j], sh.sW[j][dk], w);
-            sh.sW[i][dk] = w;
-            ws_W[i * 128 + dk] = f2bf_u(w);
-        }
-        for (int i = mc; i < 48; ++i) ws_W[i * 128 + dk] = f2bf_u(0.f);
-        for (int q = 0; q < tc; ++q) {
-            float qe = s_gp[q] * bf2f_u(sQ_save[q][dk]);
-            const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
-            ws_Qeff[q * 128 + dk] = f2bf_u(qe);
-        }
-        for (int q = tc; q < 16; ++q) ws_Qeff[q * 128 + dk] = f2bf_u(0.f);
+    #pragma unroll
+    for (int q = 0; q < 16; ++q) rhs[48 + q] = key ? s_gp[q] * bf2f_u(sQ_save[q][d]) : 0.f;
+    #pragma unroll
+    for (int i = 0; i < 48; ++i) {
+        const float v = rhs[i];
+        #pragma unroll
+        for (int j = i + 1; j < 48; ++j) rhs[j] = fmaf(-sG[j][i], v, rhs[j]);
+        #pragma unroll
+        for (int q = i / 3; q < 16; ++q) rhs[48 + q] = fmaf(-sG[48 + q][i], v, rhs[48 + q]);
+        if (key) ws_W[i * 128 + d] = f2bf_u(v);
+        else ws_U0[i * 64 + d] = f2bf_u(v);
+    }
+    #pragma unroll
+    for (int q = 0; q < 16; ++q) {
+        if (key) ws_Qeff[q * 128 + d] = f2bf_u(rhs[48 + q]);
+        else ws_O0[q * 64 + d] = f2bf_u(-rhs[48 + q]);
     }
     if (tid == 0) *ws_gtot = s_gp[tc - 1];
 }
 
-// Stage 2: Ultra-fast BF16 Tensor-Core chunkwise state scan (C = 16 tokens/step, grid(H, 8) = 192 blocks x 128 threads).
-// Zero Gram, zero triangular solve, 100% symmetric 4-warp BF16 m16n8k16 MMAs (only 14 MMAs/warp per 16 tokens = 0.875 MMAs/token!).
-// SMEM = ~20.5 KiB -> 4 CTAs/SM on sm_80/86/89/120! Persistent state S^T[128,8] kept in full FP32 registers (st_acc[2][4]).
+// Each 128-thread block carries eight value rows of one head through
+// all chunks. The transposed state stays in FP32 registers across chunks.
 extern "C" __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
     const unsigned char* __restrict__ ws_base,
     float* __restrict__ ssm_state,
@@ -299,7 +283,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         }
         __syncthreads();
 
-        // 2. 4-warp symmetric BF16 m16n8k16 projection (8 MMAs/warp!): Warps 0..2 compute W @ S^T, Warp 3 computes Q_eff @ S^T
+        // 2. BF16 projection. Warps 0..2 compute W @ S^T, Warp 3 computes Q_eff @ S^T
         const int m0 = wid * 16;
         float d0[4] = {0.f, 0.f, 0.f, 0.f};
         #pragma unroll
@@ -342,7 +326,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         }
         __syncthreads();
 
-        // 4. Rank-48 BF16 m16n8k16 state update: S^T = g_tot * S^T + K_end^T @ U^T (ONLY 6 MMAs/warp!)
+        // 4. Rank-48 BF16 m16n8k16 state update: S^T = g_tot * S^T + K_end^T @ U^T
         #pragma unroll
         for (int t = 0; t < 2; ++t) {
             st_acc[t][0] *= g_tot; st_acc[t][1] *= g_tot;

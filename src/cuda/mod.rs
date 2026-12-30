@@ -2773,7 +2773,7 @@ impl Backend for Gpu {
         let blocks = nt.div_ceil(16);
         // Each (block, head) needs 36,880 bytes, including the last partial block.
         if blocks * 36880 > nt * 704 * 4 { return Ok(false); }
-        launch!(self, "k_gdp_wy_prep_c16", cfg((blocks as u32, h as u32), 128, 0),
+        launch!(self, "k_gdp_wy_prep_c16", cfg((blocks as u32, h as u32), 192, 0),
             mixed, al, be, a, dtb, scratch, 0i32, nt as i32, h as i32, dmin.unwrap_or(f32::NEG_INFINITY), 1.0 / 128f32.sqrt());
         launch!(self, "k_gdp_wy_scan_c16", cfg((h as u32, 8), 128, 0),
             scratch, s, o, gt, 0i32, nt as i32, blocks as i32, h as i32);
