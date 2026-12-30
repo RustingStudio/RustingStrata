@@ -897,7 +897,7 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
     let ex = &exps[m];
     let dot = crate::cpu_moe::int_dot(ex[ids[0]].0.ty).expect("nemochonk: no CPU dot for the expert type");
     let (hu0, hd0) = (ex[ids[0]].0, ex[ids[0]].1);
-    // Down experts by column run in tiles of 128 rows that skip the columns the squared ReLU left zero: the same bits.
+    // Down experts by column run by 128 rows and skip the columns the squared ReLU left zero: the same bits.
     let by_col = hd0.ty == GgmlType::MXFP4Cols;
     let ddot = crate::cpu_moe::int_dot(if by_col { hu0.ty } else { hd0.ty }).expect("nemochonk: no CPU dot for the expert type");
     let (ur, nl) = (hu0.rows, hd0.rows);
@@ -1012,9 +1012,9 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
                             let out = unsafe { (yp as *mut f32).add(pp * nl) };
                             #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
                             if by_col {
-                                // SAFETY: the lists are written before `ready`; each tile's rows belong to one thread.
+                                // SAFETY: the lists are written before `ready`; 128 rows belong to one thread.
                                 let (act, o) = unsafe { (&*(actp as *const crate::cpu_moe::mxfp4_cols::Active).add(pp), std::slice::from_raw_parts_mut(out.add(r0), r1 - r0)) };
-                                crate::cpu_moe::mxfp4_cols::rows128(&data[r0 * rbd..r1 * rbd], yq_p, act, o);
+                                crate::cpu_moe::mxfp4_cols::rows128(data, nl, j, yq_p, act, o);
                                 continue;
                             }
                             for r in r0..r1 {

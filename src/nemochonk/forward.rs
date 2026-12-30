@@ -155,7 +155,7 @@ pub struct NemoModel<'a> {
     route: Option<super::route::DevRoute>,
     /// The device route is not for this model and card, or could not be set up: the host chooses the experts.
     route_off: bool,
-    /// The card could choose them at load: a single token's run on its 8-bit float kernels whoever chooses, so they round alike.
+    /// The card could choose them at load and has 8-bit float matrices: a single token's run on those whoever chooses, so they round alike.
     route_f8: bool,
     /// For tests: the host chooses them although the card could (`hold_route`).
     route_held: bool,
@@ -879,7 +879,9 @@ impl<'a> NemoModel<'a> {
         let why = Self::no_route(&cfg, &layers);
         let route_off = why.is_some();
         if fast() && let Some(why) = why { crate::detail!("nemochonk: the host chooses the experts of a decode token, {why}"); }
-        let cols = (fast() && !route_off).then_some(cfg.n_expert);
+        // By column the down experts are read by the route and, for a prompt, on 8-bit float matrices only.
+        let on_card = |ok: fn(&dyn crate::backend::Backend) -> bool| crate::deepseek::mat::dev::get().is_some_and(|d| d.lock().unwrap().parts.first().is_some_and(|p| ok(&*p.be)));
+        let cols = (fast() && !route_off && on_card(|b| b.moe_f8_cols_ok())).then_some(cfg.n_expert);
         // HIP reads registered file pages in place, but nothing can be stored by column there: then the down experts move alone.
         let turn = arena == 0 && cols.is_some() && lends(crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "hip"), false)
             && crate::deepseek::mat::dev::get().is_some_and(|d| { let d = d.lock().unwrap(); d.parts.len() == 1 && d.parts[0].be.moe_f8_cols_ok() });
@@ -940,7 +942,7 @@ impl<'a> NemoModel<'a> {
             ndev: None,
             route: None,
             route_off,
-            route_f8: !route_off,
+            route_f8: !route_off && on_card(|b| b.moe_f8_ok()),
             route_held: false,
             pin: g.moe.pin,
             cdev: None,

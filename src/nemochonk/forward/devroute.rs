@@ -27,7 +27,7 @@ impl NemoModel<'_> {
         let moe: Vec<_> = layers.iter().enumerate().filter_map(|(il, l)| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((il, *up_exps, *down_exps)), _ => None }).collect();
         let d = dev::get().map(|d| d.lock().unwrap());
         let Some(d) = d.filter(|d| d.parts.first().is_some_and(|p| p.be.nemo_dev_route_ok())) else {
-            return Some("the card needs Vulkan with 8-bit float cooperative matrices, conditional rendering and, on AMD, device-coherent memory, or HIP on gfx12");
+            return Some("the card needs Vulkan with conditional rendering, a mailbox it does not cache (on AMD device-coherent memory) and room for the kernels' shared memory, or HIP on gfx12");
         };
         if !cfg.weights_norm || !DevRoute::can(cfg, &moe) { return Some("the experts are not in MXFP4"); }
         let there = |m: &Mat| d.part_of(m) == Some(0) && m.gpu != Some(STAGED);

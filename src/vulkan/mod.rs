@@ -182,8 +182,11 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_select", spv!("nemo_select.spv")),
     ("nemo_attend", spv!("nemo_attend.spv")),
     ("nemo_attn_chunk", spv!("nemo_attn_chunk.spv")),
+    ("quant_f8_soft", spv!("quant_f8_soft.spv")),
     ("nemo_moe_f8_dev", spv!("nemo_moe_f8_dev.spv")),
+    ("nemo_up_tile", spv!("nemo_up_tile.spv")),
     ("nemo_moe_route", spv!("nemo_moe_route.spv")),
+    ("nemo_moe_route_wide", spv!("nemo_moe_route_wide.spv")),
     ("nemo_moe_combine", spv!("nemo_moe_combine.spv")),
     ("logits_near", spv!("logits_near.spv")),
     ("nemo_report", spv!("nemo_report.spv")),
@@ -202,6 +205,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_f8_col", spv!("moe_f8_col.spv")),
     ("moe_f8_256_col", spv!("moe_f8_256_col.spv")),
     ("nemo_down_col", spv!("nemo_down_col.spv")),
+    ("nemo_down_tile", spv!("nemo_down_tile.spv")),
     ("gemm_h_bf16", spv!("gemm_h_bf16.spv")),
     ("gemm_h_mxfp8", spv!("gemm_h_mxfp8.spv")),
 ];
@@ -451,6 +455,8 @@ struct Inner {
     /// moe_gemv_q: rows-per-warp numerator (`rpw = (moe_rpw_num / cols).clamp(1, 32)`) for multi-token `max_nm > 1`
     /// dispatches (default 8192; 0 falls back to 1). Cached at init to avoid per-dispatch env lookups.
     moe_rpw_num: usize,
+    /// Subgroup ballot in compute shaders (`nemo_down_tile`, `nemo_moe_route_wide`).
+    ballot: bool,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
     /// Device has shaderFloat16; without it the `SPV_NOFP16` variants run when available.
@@ -1018,6 +1024,7 @@ impl Vk {
                 .iter().any(|k| name_up.contains(k)));
         // attn_sel_cm.
         let vote = sg_ops.contains(vk::SubgroupFeatureFlags::VOTE);
+        let ballot = sg_ops.contains(vk::SubgroupFeatureFlags::BALLOT);
         if coop || xmx || xmx_i8 { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         if coop_f8 { exts.push(c"VK_EXT_shader_float8".as_ptr()) }
         let mut f8f = Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), shader_float8: vk::TRUE, shader_float8_cooperative_matrix: vk::TRUE, ..Default::default() };
@@ -1168,7 +1175,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1989,6 +1996,11 @@ impl Vk {
             self.quant_xq(x, x_stride, cols, nt, out)?;
         }
         Ok(out)
+    }
+
+    /// Whether kernel `name`, written for subgroups of 32 only, runs here: such subgroups, and its shared memory.
+    fn lanes32_fit(&self, name: &'static str, spec: &[u32]) -> bool {
+        !self.0.wave64 && spv_smem::shared_bytes(name, spec, 0).is_ok_and(|b| b <= self.0.smem_limit)
     }
 
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {
@@ -3138,9 +3150,9 @@ impl Backend for Vk {
         self.0.coop_f8 && spv_smem::shared_bytes("moe_f8_256", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
     }
     fn quant_f8(&self, x: u64, xs: usize, f16: bool, idx: u64, cols: usize, n: usize, q: u64, qs: usize, s: u64) -> anyhow::Result<()> {
-        ensure!(self.0.coop_f8 && cols % 4 == 0 && xs % 4 == 0 && qs % 4 == 0 && qs >= 2 * cols && n <= 65535, "quant_f8: {n} rows of {cols}");
+        ensure!(cols % 4 == 0 && xs % 4 == 0 && qs % 4 == 0 && qs >= 2 * cols && n <= 65535, "quant_f8: {n} rows of {cols}");
         if n == 0 { return Ok(()); }
-        self.run("quant_f8", &[], [n, 1, 1], &[&x, &q, &s, &idx, &(cols as u32), &(xs as u32), &((qs / 4) as u32), &(f16 as u32)])
+        self.run(if self.0.coop_f8 { "quant_f8" } else { "quant_f8_soft" }, &[], [n, 1, 1], &[&x, &q, &s, &idx, &(cols as u32), &(xs as u32), &((qs / 4) as u32), &(f16 as u32)])
     }
     fn moe_f8(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, xrow: u64, y: u64, ys: usize, lim: Option<f32>) -> anyhow::Result<()> {
         ensure!(self.moe_f8_ok() && cols % 64 == 0 && xs % 16 == 0 && xs >= 2 * cols && rows % 8 == 0 && ys % 8 == 0 && n_tiles <= 65535, "moe_f8: {rows} x {cols}, {n_tiles} tiles");
@@ -3150,9 +3162,11 @@ impl Backend for Vk {
         self.run(if big { "moe_f8_256" } else { "moe_f8" }, &[], [rows.div_ceil(128), n_tiles, 1], &args)
     }
     fn nemo_dev_route_ok(&self) -> bool {
-        // Without device-coherent memory the card caches the mailbox, and without conditional rendering a combine that gave up on
-        // the CPU worker has no way back.
-        self.moe_f8_ok() && !self.0.amd_plain && self.0.cr.is_some() && !self.0.st().no_cond
+        // Without device-coherent memory the card caches the mailbox, one that needs an explicit handoff shows its choice only after the
+        // step, and without conditional rendering a combine that gave up on the CPU worker has no way back. No 8-bit float matrices are
+        // needed: the kernels read such weights and activations as bits.
+        !self.0.amd_plain && !self.0.explicit_handoff && self.0.cr.is_some() && !self.0.st().no_cond
+            && ["nemo_moe_f8_dev", "nemo_down_col"].iter().all(|k| spv_smem::shared_bytes(k, &[], 0).is_ok_and(|b| b <= self.0.smem_limit))
     }
     fn moe_f8_cols_ok(&self) -> bool {
         self.moe_f8_ok() && spv_smem::shared_bytes("moe_f8_256_col", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
@@ -3166,7 +3180,12 @@ impl Backend for Vk {
     fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
         ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535, "nemo_down_cols: {rows} x {cols}, {k} picks");
         let split = down_split(rows, cols, k);
-        self.run("nemo_down_col", &[], [rows.div_ceil(8 / split * 4), k, 1], &[&tab, &ids, &slots, &x, &s, &y, &(rows as u32), &(cols as u32), &(split as u32)])
+        let args: [&dyn Arg; 9] = [&tab, &ids, &slots, &x, &s, &y, &(rows as u32), &(cols as u32), &(split as u32)];
+        // The same bits from fewer instructions: warps of 32 lanes, whole steps of the split, room for its lists.
+        if self.lanes32_fit("nemo_down_tile", &[]) && self.0.ballot && cols <= 4096 && (cols / 32) % (8 * split) == 0 {
+            return self.run("nemo_down_tile", &[], [rows / 128, k, 1], &args);
+        }
+        self.run("nemo_down_col", &[], [rows.div_ceil(8 / split * 4), k, 1], &args)
     }
     #[allow(clippy::too_many_arguments)]
     fn nemo_moe_route(&self, logits: u64, bias: u64, res: u64, ids: u64, wts: u64, slots: u64, wh: u64, lat: u64, mb: u64, miss: u64,
@@ -3174,7 +3193,10 @@ impl Backend for Vk {
         ensure!(n_expert <= 512 && k > 0 && (1..=2).contains(&rows) && k * rows <= 32, "nemo_moe_route: top {k} of {n_expert} experts, {rows} rows");
         // The kernel holds the latent in registers.
         ensure!(nl > 0 && nl <= 1024, "nemo_moe_route: latent {nl}");
-        self.run("nemo_moe_route", &[0, nl as u32], [1, 1, 1], &[&logits, &bias, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
+        // One row (a decode token): the same bits from 8 waves of 32 lanes instead of one.
+        let spec = [0, nl as u32];
+        let wide = rows == 1 && self.0.ballot && self.lanes32_fit("nemo_moe_route_wide", &spec);
+        self.run(if wide { "nemo_moe_route_wide" } else { "nemo_moe_route" }, &spec, [1, 1, 1], &[&logits, &bias, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
             &(k as u32), &(n_expert as u32), &(nl as u32), &(h_off as u32), &seq, &(rows as u32), &scale])
     }
     fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
@@ -3185,8 +3207,14 @@ impl Backend for Vk {
         const R: usize = 4;
         let split = down_split(rows, cols, k);
         let rows_per_wg = (8 / split) * R;
-        self.run("nemo_moe_f8_dev", &[], [rows.div_ceil(rows_per_wg), k, 1], &[&tab, &ids, &slots, &x, &s, &y,
-            &(rows as u32), &(cols as u32), &side, &(per_slot as u32), &(act as u32), &lim, &(split as u32)])
+        let args: [&dyn Arg; 13] = [&tab, &ids, &slots, &x, &s, &y,
+            &(rows as u32), &(cols as u32), &side, &(per_slot as u32), &(act as u32), &lim, &(split as u32)];
+        // The up side of an expert: the same bits from fewer instructions.
+        let spec = [0, (cols / 256) as u32];
+        if side == 0 && act && split == 1 && cols % 256 == 0 && cols <= 1024 && rows % 64 == 0 && self.lanes32_fit("nemo_up_tile", &spec) {
+            return self.run("nemo_up_tile", &spec, [rows / 64, k, 1], &args);
+        }
+        self.run("nemo_moe_f8_dev", &[], [rows.div_ceil(rows_per_wg), k, 1], &args)
     }
     fn nemo_moe_combine(&self, x: u64, ye: u64, wh: u64, slots: u64, mb: u64, abort: u64, k: usize, nl: usize, y_off: usize, seq: u32, rows: usize, rnorm: u64, eps: f32) -> anyhow::Result<()> {
         ensure!(k > 0 && k <= 32 && rows > 0 && nl > 0 && nl <= 1024, "nemo_moe_combine: top {k}, {rows} rows");

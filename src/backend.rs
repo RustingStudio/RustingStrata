@@ -1002,7 +1002,7 @@ pub trait Backend: Send {
         anyhow::bail!("Hy4 attention unavailable")
     }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
-    /// Whether `quant_f8` and `moe_f8` run (E4M3 x E5M2 cooperative matrices).
+    /// Whether `moe_f8` runs (E4M3 x E5M2 cooperative matrices). `quant_f8` runs without them on Vulkan.
     fn moe_f8_ok(&self) -> bool { false }
     /// `n` rows of `cols` floats (or halves, `f16`) to E4M3 rows (row r at q + qs r bytes): output row r from input row
     /// idx[r] (idx 0: r) at x + xs idx[r] values, scaled by a power of two that brings its largest |value| into

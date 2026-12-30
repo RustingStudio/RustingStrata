@@ -9,7 +9,7 @@ use tables::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, PTQ1R, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4, MXFP8,
-    /// MXFP4 rows stored by column in tiles of 128 rows x 32 columns (`cpu_moe::mxfp4_cols`), the bytes of a matrix the same.
+    /// MXFP4 rows stored by column (`cpu_moe::mxfp4_cols`), the bytes of a matrix the same.
     /// Only in memory, never in a file: it has no type id, a row of it cannot be read on its own (`dequant_row` panics), and
     /// only the kernels named after it take it.
     MXFP4Cols }

@@ -1,0 +1,142 @@
+#version 460
+// The down side of a decode token's routed experts for weights by column (`cpu_moe::mxfp4_cols`; as nemo_down_col, whose bits it
+// gives): a workgroup is a pick (y) and 128 rows (x), a lane 4 of these rows, so that a warp works on one column with all its lanes
+// and reads its 64 bytes whole. A warp has an eighth of the columns and lists those whose x is not zero in shared memory
+// first, with all that can be known of them by then; only they cost anything after that. Their loads go out LOADS at a time.
+// The sums are added in nemo_down_col's order: there warp `part` of `split` had the blocks 8 part .. 8 part + 7 of every 8 split,
+// lane l of it columns 4 q .. 4 q + 3 and 16 more of block l >> 2 (q = l & 3), an accumulator a lane, then the butterfly
+// over the lanes, then the parts in order. Here a warp takes the lanes of one part that agree in their low bits (the
+// butterfly's last rounds) one after the other, in the order of their reversed numbers ("leaves"), and adds the pairs on a stack.
+layout(local_size_x = 256) in;
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(push_constant) uniform P { U64 tab; I32 ids; I32 slots; U32 x; F32 s; U32 y; uint rows; uint cols; uint split; } p;
+const uint LIST = 512, LOADS = 8, R = 4;
+// A column: its number (13 bits), its block of 32 (7), and, on the last one of a group of 8,
+// GROUP, on the last one of a leaf also LEAF, the levels of the stack to add (5 bits) and the level that takes the sum (3; 5: done).
+const uint GROUP = 1u << 20, LEAF = 1u << 21, ADD = 22, TOP = 27;
+shared uint list[NWARPS * LIST];
+shared float listx[NWARPS * LIST];  // the columns' x; the rows' sums follow here
+
+// Four E4M3 bytes as floats times 2^-8, in the order bytes 0 2 1 3 (0x7F and 0xFF read as 0).
+vec4 e4m3x4(uint u) {
+    uint t = u & 0x7F7F7F7Fu, bad = (t + 0x01010101u) & 0x80808080u;
+    t ^= bad - (bad >> 7);
+    return vec4(unpackHalf2x16(((t << 7) & 0x3F803F80u) | ((u << 8) & 0x80008000u)), unpackHalf2x16(((t >> 1) & 0x3F803F80u) | (u & 0x80008000u)));
+}
+
+void main() {
+    uint j = gl_WorkGroupID.y, lane = LANE, w = WARP;
+    int slot = p.slots.v[j];
+    uint id = uint(p.ids.v[j]);
+    if (slot < 0) return;
+    uint split = p.split, part = w % split, per = 8u / split, rest = w / split, nb = p.cols >> 5;
+    uint levels = 2u + uint(findLSB(split)), steps = max(nb / (8u * split), 1u);
+    // This lane's two groups of 8 columns, in the order of the sums.
+    uint cb[2], q[2], t[2], left[2], h[2][2], l[2][2];
+    [[unroll]] for (uint g = 0; g < 2; g++) {
+        uint o = lane + 32u * g;
+        t[g] = o / steps;
+        left[g] = (t[g] + 1u) * steps - 1u - o;  // groups of the leaf after this one
+        uint ln = (bitfieldReverse(t[g]) >> (32u - levels)) * per + rest;
+        cb[g] = t[g] < (1u << levels) ? part * 8u + (ln >> 2) + (steps - 1u - left[g]) * 8u * split : nb;
+        q[g] = ln & 3u;
+        uint at = (j * 2u * p.cols + 32u * min(cb[g], nb - 1u) + 4u * q[g]) >> 2;
+        [[unroll]] for (uint c = 0; c < 2; c++) { h[g][c] = p.x.v[at + 4u * c]; l[g][c] = p.x.v[at + 4u * c + (p.cols >> 2)]; }
+    }
+    uint64_t waddr = p.tab.v[2u * id + 1u];
+    if (waddr == 0ul) return;
+    uint nz[2][2], cnt[2], occ[2], leaves = 0u;
+    [[unroll]] for (uint g = 0; g < 2; g++) {
+        [[unroll]] for (uint c = 0; c < 2; c++) nz[g][c] = cb[g] < nb ? (((h[g][c] | l[g][c]) & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) & 0x80808080u : 0u;
+        cnt[g] = bitCount(nz[g][0]) + bitCount(nz[g][1]);
+        occ[g] = subgroupBallot(cnt[g] != 0u).x;
+        if (cnt[g] != 0u) leaves |= 1u << t[g];
+    }
+    leaves = subgroupOr(leaves);
+    uint n = 0u;
+    [[unroll]] for (uint g = 0; g < 2; g++) {
+        // The groups after this one, the leaves after this one's.
+        uint64_t after = packUint2x32(uvec2(occ[0], occ[1])) >> (lane + 32u * g);
+        uint flags = GROUP, tg = t[g];
+        if (((uint(after) >> 1) & ((1u << left[g]) - 1u)) == 0u) {
+            uint nl = (leaves >> tg) >> 1, top = nl == 0u ? 5u : uint(findMSB(tg ^ (tg + 1u + uint(findLSB(nl))))), add = 0u;
+            [[unroll]] for (uint d = 0; d < 5; d++) {
+                uint sib = ((tg >> d) ^ 1u) << d;
+                if ((tg >> d & 1u) != 0u && ((leaves >> sib) & ((1u << (1u << d)) - 1u)) != 0u) add |= 1u << d;
+            }
+            flags |= LEAF | (add & ((1u << top) - 1u)) << ADD | top << TOP;
+        }
+        uint at = w * LIST + n + subgroupExclusiveAdd(cnt[g]), it = 0u, first = (32u * cb[g] + 4u * q[g]) | cb[g] << 13;
+        n += subgroupAdd(cnt[g]);
+        [[unroll]] for (uint c = 0; c < 2; c++) {
+            vec4 x = e4m3x4(h[g][c]) + e4m3x4(l[g][c]);
+            [[unroll]] for (uint k = 0; k < 4; k++) {
+                uint b = (0x3120u >> (4u * k)) & 3u;  // bytes 0 2 1 3
+                if ((nz[g][c] & (0x80u << (8u * b))) != 0u) {
+                    it = first + 16u * c + b;
+                    list[at] = it;
+                    listx[at++] = x[k];
+                }
+            }
+        }
+        if (cnt[g] != 0u) list[at - 1u] = it | flags;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    uint64_t tb = packUint2x32(subgroupBroadcastFirst(unpackUint2x32(waddr))) + uint64_t(gl_WorkGroupID.x * 64u);
+    uint up = lane < 16u ? 4u : 0u, lw = 4u * (lane & 15u), le = 4u * lane + gl_WorkGroupID.x * 64u;  // rows 0 .. 63 are in the low nibbles
+    vec4 s = vec4(0.0), acc = vec4(0.0), st[6];
+    [[unroll]] for (uint i = 0; i < 6; i++) st[i] = vec4(0.0);
+    for (uint at = 0u; at < n; at += LOADS) {
+        // Past the end the last one again (a load under a condition is waited for where its paths meet) with an x of zero.
+        bool in_ = at + lane < n;
+        uint a = w * LIST + min(at + lane, n - 1u), li = list[a], u[LOADS], e[LOADS];
+        float lx = listx[a];
+        if (!in_) { lx = 0.0; li &= GROUP - 1u; }
+        uint lb = ((li >> 13) & 127u) * 17u * p.rows, lc = (li & 31u) * (p.rows >> 1) + lb + p.rows;
+        [[unroll]] for (uint i = 0; i < LOADS; i++) {
+            u[i] = U32(tb + uint64_t(subgroupBroadcast(lc, i) + lw)).v[0];
+            e[i] = U32(tb + uint64_t(subgroupBroadcast(lb, i) + le)).v[0];
+        }
+        [[unroll]] for (uint i = 0; i < LOADS; i++) {
+            float x = subgroupBroadcast(lx, i);
+            // The codes as halves times 2^-14: sign in bit 15, the magnitude in bits 9 .. 11; a nibble and its copy 3 bits off have both in place.
+            uint f = subgroupBroadcast(li, i), c = (u[i] << up) & 0xF0F0F0F0u;
+            c |= c >> 3;
+            vec2 a = unpackHalf2x16((c << 8) & 0x8E008E00u), b = unpackHalf2x16(c & 0x8E008E00u);
+            s.x = fma(a.x, x, s.x); s.y = fma(b.x, x, s.y); s.z = fma(a.y, x, s.z); s.w = fma(b.y, x, s.w);
+            [[dont_flatten]] if ((f & GROUP) != 0u) {
+                // The scale 2^(e - 127), twice the block's: sc has the half.
+                acc = fma(s, uintBitsToFloat(uvec4(e[i] << 23, e[i] << 15, e[i] << 7, e[i] >> 1) & 0x7F800000u), acc);
+                s = vec4(0.0);
+                [[dont_flatten]] if ((f & LEAF) != 0u) {
+                    [[unroll]] for (uint d = 0; d < 5; d++) { [[dont_flatten]] if ((f & (1u << (ADD + d))) != 0u) acc = st[d] + acc; }
+                    uint top = f >> TOP;
+                    [[dont_flatten]] if (top == 0u) st[0] = acc;
+                    else [[dont_flatten]] if (top == 1u) st[1] = acc;
+                    else [[dont_flatten]] if (top == 2u) st[2] = acc;
+                    else [[dont_flatten]] if (top == 3u) st[3] = acc;
+                    else [[dont_flatten]] if (top == 4u) st[4] = acc;
+                    else st[5] = acc;
+                    acc = vec4(0.0);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < R; r++) listx[w * LIST + lane * R + r] = st[5][r];
+    barrier();
+    if (w != 0u) return;
+    float sc = p.s.v[j] * 4194304.0;
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        float v[8];
+        [[unroll]] for (uint i = 0; i < 8; i++) v[i] = listx[i * LIST + lane * R + r];
+        float o = 0.0;
+        if (split == 8u) { [[unroll]] for (uint i = 0; i < 8; i++) o += v[i]; }
+        else if (split == 4u) { [[unroll]] for (uint i = 0; i < 4; i++) o += v[i] + v[i + 4]; }
+        else if (split == 2u) { [[unroll]] for (uint i = 0; i < 2; i++) o += (v[i] + v[i + 4]) + (v[i + 2] + v[i + 6]); }
+        else o += ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+        F32(uint64_t(p.y)).v[j * p.rows + gl_WorkGroupID.x * 128u + lane * R + r] = o * sc;
+    }
+}

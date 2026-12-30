@@ -33,10 +33,9 @@ const uint NX = 2;                       // E4M3 parts of x
 shared uint xa[NX * BM * PS], wb[BN * PS];
 shared float rsc[BM], wsc[BN];
 #ifdef WCOL
-// The weights by column (`cpu_moe::mxfp4_cols`): a weight tile of this shader is a tile of theirs. An invocation takes four
+// The weights by column (`cpu_moe::mxfp4_cols`): 32 columns are an exponent a row, then the columns whole. An invocation takes four
 // columns of eight rows and turns them, so that the cooperative matrix reads its rows as from the weights by row.
 shared int wem[BN];
-const uint CTILE = 2176;
 #endif
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
@@ -94,14 +93,16 @@ void main() {
     U8 w8 = U8(wt);
     U32 w32 = U32(wt);
 #ifdef WCOL
-    uint64_t wtile = wt + uint64_t(gl_WorkGroupID.x) * (2 * p.nk) * CTILE;
+    // The exponents of these 128 rows and their part of the columns, and the steps to the next 32 columns and to the next one.
+    uint64_t we = wt + 128 * gl_WorkGroupID.x, wc = wt + p.rows + 64 * gl_WorkGroupID.x;
+    uint block = 17 * p.rows, cstep = p.rows >> 1;
     uint ei = tid & 31, eg = (tid & 255) >> 5, ci = tid & 15, cq = (tid & 255) >> 4;
     // The rows' largest scale exponents: 32 invocations hold the 128 rows, 8 sets of them share the column groups.
     if (wdec) {
         ivec4 m = ivec4(0);
         for (uint g = eg; g < 2 * p.nk; g += 64) {
             uint v[8];
-            [[unroll]] for (uint i = 0; i < 8; i++) v[i] = g + 8 * i < 2 * p.nk ? U32(wtile + uint64_t(g + 8 * i) * CTILE + 4 * ei).v[0] : 0u;
+            [[unroll]] for (uint i = 0; i < 8; i++) v[i] = g + 8 * i < 2 * p.nk ? U32(we + uint64_t(g + 8 * i) * block + 4 * ei).v[0] : 0u;
             [[unroll]] for (uint i = 0; i < 8; i++) m = max(m, ivec4((uvec4(v[i]) >> uvec4(0, 8, 16, 24)) & 0xFFu));
         }
         [[unroll]] for (uint i = 0; i < 4; i++) wb[eg * 128 + 4 * ei + i] = uint(m[i]);
@@ -137,8 +138,8 @@ void main() {
     uint ww[5], bo;
 #endif
 #ifdef WCOL
-    #define LOADW(kb) if (wdec) { uint64_t tg = wtile + uint64_t((kb) * 2 + (cq >> 3)) * CTILE; \
-        [[unroll]] for (uint i = 0; i < 4; i++) ww[i] = U32(tg + 128 + 64 * (4 * (cq & 7) + i) + 4 * ci).v[0]; \
+    #define LOADW(kb) if (wdec) { uint64_t tb = uint64_t((kb) * 2 + (cq >> 3)) * block, tg = we + tb; \
+        [[unroll]] for (uint i = 0; i < 4; i++) ww[i] = U32(wc + tb + cstep * (4 * (cq & 7) + i) + 4 * ci).v[0]; \
         ww[4] = U32(tg + 4 * ci).v[0]; ww[5] = U32(tg + 64 + 4 * ci).v[0]; }
     #define STOREW() if (wdec) [[unroll]] for (uint hl = 0; hl < 2; hl++) { \
         uint r0 = 64 * hl + 4 * ci; \

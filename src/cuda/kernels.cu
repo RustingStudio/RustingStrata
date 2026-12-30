@@ -12037,13 +12037,13 @@ extern "C" __global__ void nemo_moe_f8_dev(const u64* tab, const int* ids, const
     }
 }
 
-// The down side of nemo_moe_f8_dev (x row j a pick, no activation) for weights by column (cpu_moe::mxfp4_cols): a tile of
-// 128 rows x 32 columns is 128 exponents, then 64 bytes a column, whose word i holds rows 4i .. in the low nibbles and
-// 64 + 4i .. in the high ones. The same warps, lanes and order of sums, so the same bits; a column whose x is zero, which
+// The down side of nemo_moe_f8_dev (x row j a pick, no activation) for weights by column (cpu_moe::mxfp4_cols): 32 columns
+// are an exponent a row, then a column after the other, 64 bytes for 128 rows each, whose word i holds rows 4i .. in the low
+// nibbles and 64 + 4i .. in the high ones. The same warps, lanes and order of sums, so the same bits; a column whose x is zero, which
 // leaves a sum as it is, is not read. x of the next block is loaded beside a block's columns.
 extern "C" __global__ void nemo_down_col(const u64* tab, const int* ids, const int* slots, const u32* x, const float* s,
                                          float* y, int rows, int cols, int split) {
-    const int R = 4, NW = 8, TILE = 2176;
+    const int R = 4, NW = 8;
     __shared__ float red[NW * R];
     int j = blockIdx.y;
     if (slots[j] < 0) return;
@@ -12055,14 +12055,16 @@ extern "C" __global__ void nemo_down_col(const u64* tab, const int* ids, const i
     bool rok = row0 < rows;
     const u32* xw = x + (size_t)j * (cols / 2);
     int q = lane & 3, rq = (row0 & 127) >> 2;
-    nemo_w8 tb = (nemo_w8)waddr + (size_t)(row0 >> 7) * nb * TILE;
+    // The bytes of 32 columns and of one.
+    const size_t block = 17 * (size_t)rows, cs = (size_t)(rows >> 1);
+    int r128 = row0 >> 7;
     bool lo = rq < 16;
     float acc[R] = {0.0f, 0.0f, 0.0f, 0.0f};
     int cb = part * 8 + (lane >> 2), step = 8 * split;
     u32 h[2] = {0, 0}, l[2] = {0, 0}, ew = 0;
 #define NEMO_LOADX(cb) { int c = 8 * (cb) + q; \
         h[0] = xw[c]; h[1] = xw[c + 4]; l[0] = xw[cols / 4 + c]; l[1] = xw[cols / 4 + c + 4]; \
-        ew = *(nemo_w32)(tb + (size_t)(cb) * TILE + 4 * rq); }
+        ew = *(nemo_w32)((nemo_w8)waddr + (size_t)(cb) * block + 128 * r128 + 4 * rq); }
     if (rok && cb < nb) NEMO_LOADX(cb)
     if (rok) for (; cb < nb; cb += step) {
         u32 e = ew, m = 0;
@@ -12070,7 +12072,7 @@ extern "C" __global__ void nemo_down_col(const u64* tab, const int* ids, const i
         nemo_x8(h, l, xv);
 #pragma unroll
         for (int i = 0; i < 8; i++) if (xv[i] != 0.0f) m |= 1u << i;
-        nemo_w8 cw = tb + (size_t)cb * TILE + 128 + 256 * q + 4 * (rq & 15);
+        nemo_w8 cw = (nemo_w8)waddr + (size_t)cb * block + rows + cs * (4 * q) + 64 * r128 + 4 * (rq & 15);
         bool more = cb + step < nb, first = true;
         do {
             u32 k[4], u[4];
@@ -12078,7 +12080,7 @@ extern "C" __global__ void nemo_down_col(const u64* tab, const int* ids, const i
             for (int i = 0; i < 4; i++) { k[i] = m ? (u32)__ffs((int)m) - 1u : 8u; m &= m - 1u; }
             // Column k of the order: 0 2 1 3, then 16 further.
 #pragma unroll
-            for (int i = 0; i < 4; i++) u[i] = k[i] < 8u ? *(nemo_w32)(cw + 64u * (((0x3120u >> (4u * (k[i] & 3u))) & 3u) + 4u * (k[i] & 4u))) : 0u;
+            for (int i = 0; i < 4; i++) u[i] = k[i] < 8u ? *(nemo_w32)(cw + cs * (((0x3120u >> (4u * (k[i] & 3u))) & 3u) + 4u * (k[i] & 4u))) : 0u;
             if (first && more) NEMO_LOADX(cb + step)
             first = false;
 #pragma unroll
@@ -12314,8 +12316,8 @@ __device__ __forceinline__ u32 moef8_w4c(u32 u, const int* d, strata_hip::strata
     return r;
 }
 
-// COL: the weights by column (cpu_moe::mxfp4_cols, papillon's shader moe_f8_col): this block's 128 rows are one row of its
-// tiles of 32 columns, 128 exponents and then 64 bytes a column (rows 0 .. 63 in the low nibbles, 64 .. 127 in the high). A
+// COL: the weights by column (cpu_moe::mxfp4_cols, papillon's shader moe_f8_col): 32 columns are an exponent a row, then
+// the columns whole, 64 bytes for every 128 rows (rows 0 .. 63 in the low nibbles, 64 .. 127 in the high). A
 // decoding thread takes four columns of eight rows and turns them, so that wb holds what it holds from the weights by row.
 template <int TB, bool COL>
 __device__ __forceinline__ void moef8_t(const GemmTile* tiles, const u8* __restrict__ x, const float* s, const int* xrow,
@@ -12336,8 +12338,10 @@ __device__ __forceinline__ void moef8_t(const GemmTile* tiles, const u8* __restr
     const size_t wo = (size_t)(n0 + wr) * rowb;
     const gp8 w8 = (gp8)t.w;
     // By column: word ci of cq's four columns holds rows 4 ci .. 4 ci + 3 and 64 more.
-    const int CT = 2176, ci = tid & 15, cq = (tid & 255) >> 4;
-    const gp8 wt = w8 + (size_t)blockIdx.x * (2 * nk) * CT;
+    const int ci = tid & 15, cq = (tid & 255) >> 4;
+    // The exponents of these 128 rows and their part of the columns, and the steps to the next 32 columns and to the next one.
+    const gp8 we = w8 + 128 * (size_t)blockIdx.x, wc = w8 + rows + 64 * (size_t)blockIdx.x;
+    const size_t block = 17 * (size_t)rows, cstep = (size_t)(rows >> 1);
     int emax = 0;
     if (COL) {
         // The rows' largest exponents: 32 threads hold the 128 rows, 8 sets of them share the tiles.
@@ -12347,7 +12351,7 @@ __device__ __forceinline__ void moef8_t(const GemmTile* tiles, const u8* __restr
             for (int g = eg; g < 2 * nk; g += 64) {
                 u32 v[8];
 #pragma unroll
-                for (int i = 0; i < 8; i++) v[i] = g + 8 * i < 2 * nk ? *(gp32)(wt + (size_t)(g + 8 * i) * CT + 4 * ei) : 0u;
+                for (int i = 0; i < 8; i++) v[i] = g + 8 * i < 2 * nk ? *(gp32)(we + (size_t)(g + 8 * i) * block + 4 * ei) : 0u;
 #pragma unroll
                 for (int i = 0; i < 8; i++)
 #pragma unroll
@@ -12398,9 +12402,10 @@ __device__ __forceinline__ void moef8_t(const GemmTile* tiles, const u8* __restr
             xv[g][0] = xp[0]; xv[g][1] = xp[1];
         }
         if (COL && wdec) {
-            const gp8 tg = wt + (size_t)(kb * 2 + (cq >> 3)) * CT;
+            const size_t tb = (size_t)(kb * 2 + (cq >> 3)) * block;
+            const gp8 tg = we + tb;
 #pragma unroll
-            for (int i = 0; i < 4; i++) ww[i] = *(gp32)(tg + 128 + 64 * (4 * (cq & 7) + i) + 4 * ci);
+            for (int i = 0; i < 4; i++) ww[i] = *(gp32)(wc + tb + cstep * (4 * (cq & 7) + i) + 4 * ci);
             ww[4] = *(gp32)(tg + 4 * ci);
             ww[5] = *(gp32)(tg + 64 + 4 * ci);
         }

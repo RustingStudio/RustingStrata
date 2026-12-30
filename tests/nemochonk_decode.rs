@@ -219,8 +219,13 @@ fn route_ok() -> bool {
     }
 }
 
-/// Whether it reads down experts stored by column.
+/// Whether the load stores the down experts by column in fast mode: only where a prompt can read them so.
 fn columns_ok() -> bool { rusting_strata::backend::open(Some(bk()), 0).is_ok_and(|g| g.moe_f8_cols_ok()) }
+
+/// Whether the experts of a token run on the same kernels whoever chooses them.
+fn tiles_round_alike() -> bool {
+    rusting_strata::backend::open(Some(bk()), 0).is_ok_and(|g| g.moe_f8_ok())
+}
 
 /// Runs test `name` of this binary in a child process with `var` = `mode`: the budget of the expert cache is fixed when the GPU
 /// path opens. It must print `said`, or skip itself.
@@ -296,7 +301,9 @@ fn mxfp4_experts_match_tiles() {
         assert!(layers > 0, "the device-route layers did not run");
         let diff = dev.iter().zip(&tiles).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         eprintln!("MXFP4 decode experts: device route against tiles max diff {diff:.8} of a logit range {range:.3} ({layers} layers)");
-        assert!(diff <= 0.002 * range, "device route and tile paths differ by {diff} (range {range})");
+        // Without 8-bit float matrices the host's choice runs on kernels that round otherwise than the route's.
+        let near = if tiles_round_alike() { 0.002 } else { 0.01 };
+        assert!(diff <= near * range, "device route and tile paths differ by {diff} (range {range})");
         // The mixed case in a child process (the budget is fixed when the GPU path opens).
         child("mxfp4_experts_match_tiles", "NEMO_TEST_MIXED", "1", "mixed");
     } else {
@@ -312,7 +319,7 @@ fn mxfp4_experts_match_tiles() {
             let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
             let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
             eprintln!("MXFP4 decode experts: mixed device route token {i}: max diff {diff:.8} of {range:.3}");
-            assert!(diff <= 0.002 * range, "mixed device route and tiles differ on token {i} by {diff} (range {range})");
+            assert!(diff <= if tiles_round_alike() { 0.002 } else { 0.01 } * range, "mixed device route and tiles differ on token {i} by {diff} (range {range})");
         }
         unsafe { std::env::set_var("STRATA_NEMO_NOADMIT", "1"); }
     }
@@ -389,7 +396,7 @@ fn mxfp4_devroute_wide_shapes() {
     if tight { assert!(cpu > 0 && cpu < all, "wide shapes: {layers} layers, {cpu} of {all} picks on the CPU"); }
     let by_col = rusting_strata::deepseek::mat::BY_COL.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     eprintln!("wide shapes ({mode}): runs by column {by_col:?}");
-    assert_eq!(by_col[1] > 0 && by_col[2] > 0, matches!(mode.as_str(), "columns" | "pinned") && cfg!(all(target_arch = "x86_64", target_feature = "avx2")));
+    assert_eq!(by_col[1] > 0 && by_col[2] > 0, matches!(mode.as_str(), "columns" | "pinned") && columns_ok() && cfg!(all(target_arch = "x86_64", target_feature = "avx2")));
     // An expert of the CPU worker rounds differently from the tiles, which moves these logits by up to 0.6 % at this prompt.
     for (i, (a, b)) in dev.iter().zip(&tiles).enumerate() {
         let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
@@ -541,10 +548,12 @@ fn devroute_draft_pairs_match_single_tokens() {
         sorted.sort_by(f32::total_cmp);
         let flipped: Vec<_> = far.iter().enumerate().filter(|x| *x.1 > 0.01).collect();
         eprintln!("{mode}: {cpu} of {all} picks on the CPU; against {what}: {} rows, median {:.5} of the range apart, over 0.01: {flipped:?}", far.len(), sorted[far.len() / 2]);
-        assert!(sorted[far.len() / 2] <= 0.005 && flipped.len() <= if route && !tight { 0 } else { far.len() / 50 }, "{mode}: the pairs differ from {what}");
+        // Off the route the experts run on kernels that round otherwise, further apart without 8-bit float matrices.
+        assert!(sorted[far.len() / 2] <= if tiles_round_alike() { 0.005 } else { 0.01 } && flipped.len() <= if route && !tight { 0 } else { far.len() / 50 }, "{mode}: the pairs differ from {what}");
         let same = drafts.iter().zip(&drafted).filter(|(a, b)| a == b).count();
-        // The head's two best tokens are now and then as close as its rounding.
-        assert!(same + 3 >= drafts.len(), "{mode}: {same} of {} drafts as with {what}", drafts.len());
+        // The head's two best tokens are now and then as close as its rounding, more often where many experts change between the card and
+        // the CPU, which round differently.
+        assert!(same + if cpu > all / 10 { 8 } else { 3 } >= drafts.len(), "{mode}: {same} of {} drafts as with {what}", drafts.len());
     }
     drop(m);
     let _ = std::fs::remove_dir_all(&dir);
@@ -697,7 +706,8 @@ fn a_dead_cpu_worker_ends_the_route_and_not_the_conversation() {
     let (plain, exps) = sizes(&g);
     // SAFETY: before the GPU path opens. Half of the experts in VRAM.
     unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) };
-    let run = |dies: bool| {
+    // `dies`: the worker ends before the fifth token; `held`: the host chooses the experts after it, as it does then.
+    let run = |dies: bool, held: bool| {
         rusting_strata::deepseek::mat::dev_free();
         let mut m = NemoModel::new(&g).unwrap();
         m.prefill(&toks(300, 5)).unwrap();
@@ -705,11 +715,12 @@ fn a_dead_cpu_worker_ends_the_route_and_not_the_conversation() {
         if dies { assert!(m.end_route_worker(), "no worker ran"); }
         let before = routed();
         let mut ran = vec![];
-        for t in 15..23u32 { out.push(m.step(t).unwrap()); ran.push(routed().layers - before.layers); }
+        for t in 15..23u32 { out.push(m.step(t).unwrap()); ran.push(routed().layers - before.layers); m.hold_route(held); }
         (out, ran, routed().resumed - before.resumed)
     };
-    let (want, all, none) = run(false);
-    let (got, ran, late) = run(true);
+    let (want, all, none) = run(false, false);
+    let (got, ran, late) = run(true, false);
+    let (host, ..) = run(false, true);
     let far: Vec<f32> = got.iter().zip(&want).map(|(a, b)| {
         let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
         a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
@@ -718,7 +729,7 @@ fn a_dead_cpu_worker_ends_the_route_and_not_the_conversation() {
     assert!(none == 0 && late > 0, "{none}, {late}");
     assert!(got[..5] == want[..5], "the token without its worker differs");
     assert!(ran.iter().all(|&n| n == ran[0]) && all[7] > all[0], "the route went on without its worker: {ran:?}, {all:?}");
-    assert!(far.iter().all(|&d| d <= 0.01), "{far:?}");
+    assert!(got == host, "the tokens after it are not those of a host that chooses the experts");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
