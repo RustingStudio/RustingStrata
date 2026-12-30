@@ -293,9 +293,8 @@ fn session(g: &Gguf, m: &mut NemoModel) -> Vec<Vec<f32>> {
 #[test]
 fn gpu_prompt_path_matches_host() {
     let _env = fresh();
-    // `NEMO_TEST_BACKEND=hip` runs the same comparison on HIP, without the arena modes: only Vulkan lends the expert cache.
+    // HIP and CUDA run the same comparison without the arena modes: only Vulkan lends the expert cache.
     let bk = backend_name();
-    if bk == "cuda" { return eprintln!("SKIP: CUDA has no on-card prompt chunks"); }
     if !backend_open() { return; }
     // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
     unsafe {
@@ -313,7 +312,7 @@ fn gpu_prompt_path_matches_host() {
         for mode in ["1", "arena", "unbound"] {
             if bk != "vulkan" && mode != "1" { continue; }
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).output().unwrap();
+                .args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).env("STRATA_NEMO_CPUMIN", "24").output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             eprintln!("{err}");
             assert!(out.status.success() && err.contains("staged experts of on-card chunks"), "the run with staged experts ({mode}) failed");

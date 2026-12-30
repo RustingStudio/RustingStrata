@@ -2999,6 +2999,8 @@ impl Backend for Vk {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
         self.run("nemo_kv", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
     }
+    fn nemo_indexed_decode(&self, _nh: usize, _hd: usize) -> bool { true }
+
     fn nemo_kv_rows(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, wi: u64, wo: u64, hk: [u64; 3],
                     nt: usize, hd: usize, id: usize, ih: usize, eps: f32, ws: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256 && ih <= 256 && hd % 2 == 0 && nt <= 65535, "nemo_kv_rows: {nt} rows of {hd} and {id} are over the kernel's limits");

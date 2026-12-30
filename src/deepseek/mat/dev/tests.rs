@@ -138,7 +138,7 @@ fn measured_reserves_cover_the_measured_points() {
     }
     // The formula's shape: fixed + per_chunk_token * chunk + per_ctx_token * ctx.
     assert_eq!(super::reserve_for("", 0, 0), 0);
-    // NemoChonk's on-card prompt buffers are in `reserve_vulkan_for` (Vulkan and HIP): nothing in the general reserve.
+    // NemoChonk's on-card prompt buffers are in `reserve_vulkan_for` (Vulkan, HIP and CUDA): nothing in the general reserve.
     assert_eq!(super::reserve_for(crate::nemochonk::ARCH, 65536, 4096), 0);
     assert_eq!(super::card_prompt_reserve(1 << 18, 1024), 1280 * mib + (272 << 10) * 1024 + (13 << 10) * (1 << 18));
     assert_eq!(super::card_prompt_reserve(65536, 16384), 1280 * mib + (272 << 10) * 16384 + (13 << 10) * 65536);
@@ -153,9 +153,12 @@ fn dev_set_reserve_reaches_the_budget() {
     super::dev_set_reserve(768 * mib);
     assert_eq!(reserve(), 768 * mib);
     assert_eq!(capped_budget(8 << 30, 8 << 30, 512 * mib, reserve()), (8 << 30) - 512 * mib - 768 * mib);
-    // The on-card prompt part counts on a Vulkan or HIP device, not on CUDA.
+    // All three GPU backends can keep prompt chunks on the device.
     super::dev_set_reserve_vulkan(256 * mib);
-    assert_eq!([reserve_on("vulkan"), reserve_on("cuda"), reserve_on("hip")], [1024 * mib, 768 * mib, 1024 * mib]);
+    assert_eq!([reserve_on("vulkan"), reserve_on("cuda"), reserve_on("hip")], [1024 * mib; 3]);
+    super::dev_set_reserve_vulkan(1280 * mib);
+    assert_eq!(reserve_on("cuda"), (768 + 1280 - 512) * mib);
+    assert_eq!(reserve_on("vulkan"), (768 + 1280) * mib);
     super::dev_set_reserve(0);
     super::dev_set_reserve_vulkan(0);
     assert_eq!(reserve_on("vulkan"), 0);

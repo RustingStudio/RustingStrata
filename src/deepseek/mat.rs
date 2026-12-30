@@ -272,7 +272,7 @@ pub(crate) mod dev {
     /// VRAM each device keeps free beyond the weight budget and the margin for the buffers the budget does not cover
     /// (K/V, state, prompt scratch; in bytes). One value for every device; 0 until the architecture's entry sets one.
     static RESERVE: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
-    /// The part of the reserve that only a Vulkan or HIP device keeps (`set_reserve_vulkan`).
+    /// The on-card prompt reserve (`set_reserve_vulkan`).
     static RESERVE_VK: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
     /// Whether `DEV` is open: None before the first `get` and after `free`.
     static OPEN: Mutex<Option<bool>> = Mutex::new(None);
@@ -327,11 +327,19 @@ pub(crate) mod dev {
     /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
     /// default) leaves the budget as the fraction alone sizes it.
     pub fn set_reserve(bytes: usize) { *RESERVE.lock().unwrap() = bytes; }
-    /// `set_reserve` for the buffers of NemoChonk's on-card prompt path, which Vulkan and HIP allocate: a CUDA device
-    /// does not keep these bytes free.
+    /// Additional reserve for the on-card NemoChonk prompt buffers on Vulkan, HIP and CUDA.
     pub fn set_reserve_vulkan(bytes: usize) { *RESERVE_VK.lock().unwrap() = bytes; }
     /// The reserve of a device of backend `name`.
-    fn reserve_on(name: &str) -> usize { reserve() + if matches!(name, "vulkan" | "hip") { *RESERVE_VK.lock().unwrap() } else { 0 } }
+    fn reserve_on(name: &str) -> usize {
+        let prompt = *RESERVE_VK.lock().unwrap();
+        // CUDA reports free device memory directly. The Vulkan estimate
+        // includes an extra 650 MiB for non-resident heap space.
+        reserve() + match name {
+            "cuda" if prompt >= 1280 << 20 => prompt - (512 << 20),
+            "cuda" | "vulkan" | "hip" => prompt,
+            _ => 0,
+        }
+    }
     /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
     /// bytes stay free for everything allocated after the weights.
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
@@ -2800,7 +2808,12 @@ pub(crate) mod dev {
                     }
                     if by_col { BY_COL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                 } else {
-                    p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, 0).ok()?;
+                    // Every unit gathers from the same x. Keep its quantized rows separate
+                    // from the down projection's scratch until the last staged group.
+                    let flags = if p.be.name() == "cuda" && nu > 1 {
+                        crate::backend::MOE_GATE_X | if t0 == 0 { 0 } else { crate::backend::SAME_X }
+                    } else { 0 };
+                    p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, flags).ok()?;
                     p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
                     p.be.gemm(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), nf, pn, 0, ya(3) + 4 * (p0 * nl) as u64, nl, 0).ok()?;
                 }
@@ -3120,6 +3133,18 @@ pub(crate) mod dev {
                                   q: &[f32], iq: &[f32], iw: &[f32], nt: usize, n: usize) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
             let be = &*p.be;
+            // Keep the score matrix bounded even when the projections were computed in one large batch.
+            if nt > 1024 && n >= nt && n <= 32768 && k.len() == n*256 && v.len() == n*256 && ik.len() == n*128
+                && q.len() == nt*4096 && iq.len() == nt*512 && iw.len() == nt*4 {
+                let mut out = Vec::with_capacity(q.len());
+                for i in (0..nt).step_by(512) {
+                    let end = (i + 512).min(nt);
+                    let keys = n - nt + end;
+                    out.extend(self.nemo_sparse(cache, &k[..keys*256], &v[..keys*256], &ik[..keys*128],
+                        &q[i*4096..end*4096], &iq[i*512..end*512], &iw[i*4..end*4], end-i, keys)?);
+                }
+                return Some(out);
+            }
             // Bound temporary memory and use the CPU path for larger shapes.
             if !matches!(be.name(), "cuda" | "vulkan") || n > 32768 || nt == 0 || nt > n
                 || nt > 1024 || nt * n > 16 * 1024 * 1024
@@ -3186,9 +3211,7 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_attn_chunk(&self, q: &[f32], kc: &[f32], vc: &[f32], p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
-            // CUDA currently uses host attention. Avoid uploading Q and the full
-            // prefix K/V only to hit the unsupported backend method.
-            if p.be.name() == "cuda" { return None; }
+            if p.be.name() == "cuda" && !crate::nemochonk::forward::fast() { return None; }
             let n = p0 + nt;
             if nt == 0 || nh == 0 || hd == 0 || n > 2048 || hd > 256 || q.len() != nt * nh * hd
                 || kc.len() < n * hd || vc.len() < n * hd { return None; }
@@ -3724,11 +3747,11 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     };
     fixed + per_chunk_token * chunk + per_ctx_token * ctx
 }
-/// `dev::set_reserve_vulkan`: the reserve only a Vulkan or HIP device keeps, on top of `dev_set_reserve`'s.
+/// `dev::set_reserve_vulkan`: the on-card prompt reserve, on top of `dev_set_reserve`'s.
 pub fn dev_set_reserve_vulkan(bytes: usize) { dev::set_reserve_vulkan(bytes) }
-/// The reserve of the buffers only the Vulkan and HIP backends allocate, from the context (`--ctx`; without it the caller caps
+/// The reserve for the on-card prompt buffers, from the context (`--ctx`; without it the caller caps
 /// the trained one at 65536) and the prompt chunk: NemoChonk's prompt path keeps its K/V and indexer rows and its chunk
-/// scratch on the card there; CUDA has neither. 0 for the others. `lends`: prompts can borrow the expert cache
+/// scratch on the card there. 0 for the others. `lends`: prompts can borrow the expert cache
 /// (`--arena`), which leaves less to reserve (`nemochonk::forward::reserved_chunk`).
 pub fn reserve_vulkan_for(arch: &str, ctx: usize, lends: bool) -> usize {
     if arch != crate::nemochonk::ARCH || !crate::nemochonk::forward::fast() { return 0; }

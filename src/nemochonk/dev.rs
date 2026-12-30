@@ -86,7 +86,10 @@ impl Ahead {
     /// Room for `floats`; None on a backend that cannot signal the host from within the queue.
     pub fn new(d: &Dev, floats: usize) -> Option<Ahead> {
         let wait = be(d).signal_waiter()?;
-        let (buf, ptr) = be(d).alloc_host_mapped(4 * floats).ok()??;
+        let (buf, ptr) = if be(d).name() == "cuda" {
+            let (buf, ptr) = be(d).host_mailbox(floats).ok()?;
+            (buf, ptr.cast())
+        } else { be(d).alloc_host_mapped(4 * floats).ok()?? };
         Some(Ahead { buf, ptr: ptr as usize, wait })
     }
 

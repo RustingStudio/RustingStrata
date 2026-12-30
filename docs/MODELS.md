@@ -477,22 +477,26 @@ It also enables grouped GPU experts for prompt chunks. GPU rounding can change t
 The default keeps the original routing and activation behavior and skips unsupported GPU work.
 CUDA attention stays on the host by default.
 
-Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA, Vulkan or HIP. On Vulkan a prompt then runs on the card from
-end to end, on HIP most of it does, see [below](#vulkan-fast-mode-prompts). Both favor prompt experts used
+Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA, Vulkan or HIP. CUDA and Vulkan can keep the prompt
+streams on the card. For HIP and Vulkan details see [below](#vulkan-fast-mode-prompts). Fast mode favors prompt experts used
 more than four times when filling the GPU cache. A prompt chunk's experts run in one call instead of
 192 MB groups: the ones not in VRAM stream through three 64 MB slots, with the
 same results. During decode, resident experts use grouped
-matrix-vector products when their addresses fit the kernel. CUDA also enables expert fusion and
-keeps the recurrent state on the GPU when its weights fit. `STRATA_NEMO_NOGDP=1` keeps that state on
-the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
+matrix-vector products when their addresses fit the kernel. CUDA keeps prompt chunks of up to 8192 tokens on the GPU when the weights and scratch fit.
+On Ampere and newer cards it uses tensor cores for the 16 query heads and splits long-context decode
+attention across groups of 128 keys. The CPU can start work on missing experts during the GPU mixer.
+For CUDA chunks of at least 2048 tokens the engine requests the next layer's missing expert pages
+in the background unless the weights are preloaded or in the arena. Set `STRATA_DS_NOPREFETCH=1` to skip this.
+Use `--chunk 1024` to leave more room for cached experts on smaller cards. `STRATA_NEMO_NOGDP=1` keeps
+the recurrent state on the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
 
 Past 2,048 keys, fast mode can run Nano's indexer and sparse attention on the GPU.
 Each query scores only the keys it can see. The best 2,048 positions are kept in sequence order,
 with earlier positions winning ties. Each attention layer keeps a GPU copy of its key, value and
-indexer rows. Decode uploads only new rows until the buffer grows. The host still holds the full cache.
+indexer rows. When decode updates the cache on the GPU, the host reads back new rows as needed.
 The GPU path handles Nano's 16 attention heads of width 256 and four index heads of width 128,
 up to 32,768 keys, 1,024 queries per chunk and 16,777,216 query-key pairs per chunk. Larger shapes
-or insufficient device memory use CPU attention. On Vulkan and HIP these limits apply only
+or insufficient device memory use CPU attention. On CUDA, Vulkan and HIP these limits apply only
 outside the [prompt path on the card](#vulkan-fast-mode-prompts), and on Vulkan chunks of 16 queries or more are scored on
 cooperative matrices. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
 
@@ -581,7 +585,7 @@ The results round differently from the default path's and can flip near ties.
 | Variable | Default | Effect |
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
-| `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on Vulkan and HIP as described above |
+| `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on CUDA, Vulkan and HIP as described above |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |

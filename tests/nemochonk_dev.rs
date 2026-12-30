@@ -17,7 +17,7 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn nemo_read_write_match_host() {
-    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    for (bk, gpu) in common::backends() {
     eprintln!("backend {bk}");
     let g: &dyn Backend = &*gpu;
     let (n, eps) = (3072usize, 1e-5f32);
@@ -43,7 +43,7 @@ fn nemo_read_write_match_host() {
 /// `nemo_read_rows` and `nemo_write_rows` on 5 tokens against the host's per-token code: token r's streams at `x + r * 3n`.
 #[test]
 fn nemo_read_write_rows_match_host() {
-    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
         let g: &dyn Backend = &*gpu;
         let (n, eps, rows) = (3072usize, 1e-5f32, 5usize);
@@ -74,7 +74,7 @@ fn nemo_read_write_rows_match_host() {
 
 #[test]
 fn nemo_kv_and_attention_match_host() {
-    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    for (bk, gpu) in common::backends() {
     eprintln!("backend {bk}");
     let g: &dyn Backend = &*gpu;
     let (nh, hd, id, steps, eps) = (16usize, 256usize, 128usize, 40usize, 1e-5f32);
@@ -121,7 +121,7 @@ fn nemo_kv_and_attention_match_host() {
 /// Attention of a chunk of queries (`nemo_attn_chunk`): plain causal attention over all preceding keys, f16-rounded K/V.
 #[test]
 fn nemo_attn_chunk_matches_host() {
-    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    for (bk, gpu) in common::backends() {
     eprintln!("backend {bk}");
     let g: &dyn Backend = &*gpu;
     let (nh, hd) = (16usize, 256usize);
@@ -166,8 +166,8 @@ fn nemo_gdp_chunk_matches_host() {
     for (name, gpu) in common::backends() {
         eprintln!("testing {name} recurrent scan");
         check_gdp(&*gpu, false);
-        // The card's prompt path has its own entry for the scan (`nemo_gdp_ring`), on Vulkan and HIP.
-        if name != "cuda" { check_gdp(&*gpu, true); }
+        // The card's prompt path has its own entry for the scan (`nemo_gdp_ring`), on all three backends.
+        check_gdp(&*gpu, true);
     }
 }
 
@@ -325,13 +325,14 @@ fn one_query_picks_match_host() {
 /// kernel where the device refuses it); also 24 and 32 heads (3 and 4 a warp) on the wide f32 kernel.
 #[test]
 fn attn_sel_one_kv_head_matches_host() {
-    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    for (bk, gpu) in common::backends() {
     eprintln!("backend {bk}");
     let g: &dyn Backend = &*gpu;
     let (hd, nkv, ns) = (256usize, 90usize, 100usize);
     let cnt: Vec<i32> = vec![40, 17, 1, 33, 16, 0, 100];
     let nt = cnt.len();
     for nh in [16usize, 24, 32] {
+        if bk == "cuda" && !g.nemo_indexed_decode(nh, hd) { continue; }
         let mut s = 41 + nh as u64;
         let (q, kc, vc) = (rand(nt * nh * hd, &mut s, 1.0), rand(nkv * hd, &mut s, 3.0), rand(nkv * hd, &mut s, 1.0));
         let (kc, vc): (Vec<f32>, Vec<f32>) = (kc.iter().map(|&x| r16(x)).collect(), vc.iter().map(|&x| r16(x)).collect());
@@ -359,6 +360,7 @@ fn attn_sel_one_kv_head_matches_host() {
     }
     // The decode split (`attn_sel_split`): chunks of 32 and 64 keys, a chunk border inside a list, chunks past a
     // list's end (one key: all chunks but the first empty, weight 0), against the host and the unsplit kernel.
+    if bk == "cuda" && !g.nemo_indexed_decode(16, hd) { continue; }
     let (nh, cnt) = (16usize, vec![40i32, 17, 1, 100]);
     let nt = cnt.len();
     let mut s = 97;

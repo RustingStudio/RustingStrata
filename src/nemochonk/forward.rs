@@ -209,10 +209,10 @@ pub struct NemoModel<'a> {
     _homes: Vec<crate::backend::Buf>,
 }
 
-/// Whether prompt chunks take the path that keeps their streams and attention on the card: fast mode on Vulkan and HIP,
+/// Whether prompt chunks take the path that keeps their streams and attention on the card: fast mode on CUDA, Vulkan and HIP,
 /// the backends with its kernels. Everywhere else a chunk runs stage by stage, as `forward_inner` has it. Without
-/// host-mapped memory (HIP) the host still chooses the experts and keeps the cache rows (`attention_chunk_dev`).
-pub(crate) fn card_prompt() -> bool { fast() && crate::deepseek::mat::dev_info().is_some_and(|d| matches!(d.0, "vulkan" | "hip")) }
+/// host-mapped memory (CUDA or HIP) the host still chooses the experts and keeps the cache rows (`attention_chunk_dev`).
+pub(crate) fn card_prompt() -> bool { fast() && crate::deepseek::mat::dev_info().is_some_and(|d| matches!(d.0, "vulkan" | "hip" | "cuda")) }
 
 /// The prompt chunk the user asked for (`--chunk`, `set_chunk`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,7 +280,7 @@ const MOE_IN: usize = 2;
 const EXPERTS: usize = 3;
 
 /// A prompt chunk that should have run stage `i` of `STAGES` on the GPU runs it on the CPU: say so, once a stage. Only
-/// where the backend has the prompt-chunk kernels: Vulkan, and HIP in fast mode; elsewhere the CPU is the expected path.
+/// where the backend has the prompt-chunk kernels: Vulkan, CUDA and HIP in fast mode; elsewhere the CPU is the expected path.
 fn cpu_fallback(i: usize) {
     let kernels = crate::deepseek::mat::dev::opened().is_some_and(|d| match d.lock().unwrap_or_else(|e| e.into_inner()).info().0 { "vulkan" => true, "hip" => fast(), _ => false });
     if kernels && !FALLBACK[i].swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -839,7 +839,7 @@ impl<'a> NemoModel<'a> {
         }
         if let Chunk::Dynamic(max) = asked {
             if !card_prompt() {
-                crate::say!("prefill chunk: dynamic needs STRATA_NEMO_FAST=1 on Vulkan or HIP, this load runs a {MIN_CHUNK} token chunk");
+                crate::say!("prefill chunk: dynamic needs STRATA_NEMO_FAST=1 on CUDA, Vulkan or HIP, this load runs a {MIN_CHUNK} token chunk");
             } else if homed {
                 crate::say!("prefill chunk: dynamic, up to {max} tokens for a prompt (STRATA_CHUNK_MAX bounds it)");
             } else {
@@ -1249,8 +1249,7 @@ impl<'a> NemoModel<'a> {
             }
         }
         self.gdev = out;
-        // The attention and residual stream kernels are still Vulkan-only.
-        if !cuda { self.ndev = self.build_ndev(&d); }
+        self.ndev = self.build_ndev(&d);
     }
 
     /// The device streams, norms and caches of the all-device decode; None unless every attention layer's matrices and the
@@ -1303,10 +1302,10 @@ impl<'a> NemoModel<'a> {
     fn card_indexer(&self) -> bool { (self.cfg.idx_heads, self.cfg.idx_dim, self.cfg.idx_top_k) == (4, 128, 2048) }
 
     /// Whether a decode token past the indexer's `top_k` keys runs on the device streams with its attention over the
-    /// caches on the card (`mix_attn_card`): in fast mode on Vulkan with no dump, unless `STRATA_NEMO_NOGPUATT` is set.
+    /// caches on the card (`mix_attn_card`): in fast mode on Vulkan or CUDA with no dump, unless `STRATA_NEMO_NOGPUATT` is set.
     fn card_decode(&self) -> bool {
         fast() && !self.dumping() && self.card_indexer() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
-            && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan")
+            && crate::deepseek::mat::dev::get().is_some_and(|d| d.lock().unwrap().parts[0].be.nemo_indexed_decode(self.cfg.n_head, self.cfg.head_dim))
             && self.layers.iter().all(|l| match &l.mixer {
                 Mixer::Attn { idx_q, idx_w, .. } => [idx_q, idx_w].iter().all(|m| m.gpu.is_some() && m.gpu != Some(crate::deepseek::mat::dev::STAGED)),
                 Mixer::Gdp { .. } => true,
@@ -1858,7 +1857,25 @@ impl<'a> NemoModel<'a> {
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         // The attention layers whose cache rows wait in `kvh` (layer, slot).
         let mut pend: Vec<(usize, usize)> = vec![];
+        // A long prompt uses nearly every expert. Queue the next layer's file reads
+        // while this layer runs, skipping weights already on the card.
+        let reads = (nt >= 2048 && !self.homed && !crate::weights::preloaded()
+            && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() && lock().parts[0].be.name() == "cuda")
+            .then(crate::weights::Prefetch::start);
         for il in 0..cfg.n_layer {
+            if let Some(reader) = &reads {
+                if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = self.layers.get(il + 1).and_then(|l| l.ffn.as_ref()) {
+                    let d = lock();
+                    let mut ranges = Vec::new();
+                    for stack in [up_exps, down_exps] {
+                        for e in 0..cfg.n_expert {
+                            let data = stack.expert_host(e, cfg.n_expert).data;
+                            if !d.resident(data) { ranges.push((data.as_ptr() as usize, data.len())); }
+                        }
+                    }
+                    reader.send(ranges);
+                }
+            }
             let t1 = std::time::Instant::now();
             // The router reads the streams before the mixer: its choice is queued first and comes back while the
             // mixer runs (`route_chunk_dev`).
@@ -2227,7 +2244,7 @@ impl<'a> NemoModel<'a> {
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // Staged experts with at most `STRATA_NEMO_CPUMIN` uses run on the CPU from the latent read back, beside the
             // GPU call, as in `moe_experts_chunk`; their weighted sums go up into `c.lat` and are added to `c.sums`.
-            let cpumin = cpu_asked().unwrap_or(CPU_MOST);
+            let cpumin = cpu_asked().unwrap_or_else(|| if lock().parts[0].be.name() == "cuda" { 4 } else { CPU_MOST });
             // From the arena the card copies an expert faster than the CPU gets many tokens through it: of the staged ones the
             // CPU takes the first few, fewest tokens first (`cpu_share`).
             let most = if !self.homed { None } else {
@@ -2271,13 +2288,13 @@ impl<'a> NemoModel<'a> {
             };
             let t_r2 = std::time::Instant::now();
             let (ran, cpu) = std::thread::scope(|sc| {
-                let h = sc.spawn(cpu_sums);
+                let h = lat_host.is_some().then(|| sc.spawn(cpu_sums));
                 let ran = if ups.is_empty() {
                     lock().parts[0].be.memset(&crate::backend::Buf::new(c.sums.addr(), 4 * nt * nl, c.sums.clone())).is_ok()
                 } else {
                     lock().relu2_stream_dev(&ups, &downs, &pairs, c.lat.addr(), nt, cfg.n_used, RELU_CLAMP, &c.sums).is_some()
                 };
-                (ran, h.join().expect("nemochonk: CPU experts"))
+                (ran, h.map_or_else(Vec::new, |h| h.join().expect("nemochonk: CPU experts")))
             });
             R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             if ran && !cpu.is_empty() {
@@ -2344,8 +2361,8 @@ impl<'a> NemoModel<'a> {
             nd.embed(&lock(), t, &emb).expect("nemochonk: embed");
         }
         let (mut t_mix, mut t_ffn, mut t_rb) = (0f64, 0f64, 0f64);
-        // In fast mode a single token's dense FFN stays on the card on Vulkan; every other one runs from a readback (`dense`).
-        let dense_dev = nt == 1 && fast() && lock().parts[0].be.name() == "vulkan";
+        // In fast mode a single token's dense FFN stays on the card on Vulkan or CUDA; every other one runs from a readback (`dense`).
+        let dense_dev = nt == 1 && fast() && matches!(lock().parts[0].be.name(), "vulkan" | "cuda");
         // The conditions of `moe` for its device path of these few tokens.
         let ahead = nd.ahead.as_ref().filter(|_| self.device_moe && nt < gpu_moe_min() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none());
         for il in 0..cfg.n_layer {
@@ -2626,7 +2643,7 @@ impl<'a> NemoModel<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let t_core = std::time::Instant::now();
         // The prompt path on the card: the indexer and the attention over the rows it keeps there.
-        if sel_on && self.gpu_attention() {
+        if sel_on && self.gpu_attention() && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 != "cuda") {
             if try_sel && let Some(a) = self.attention_prompt(il, qp, iq, iw, p0, kv) {
                 ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 return a;

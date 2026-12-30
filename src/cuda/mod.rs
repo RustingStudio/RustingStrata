@@ -209,6 +209,8 @@ pub struct Gpu {
     ring: std::sync::Mutex<UploadRing<PinnedHostSlice<u8>, CudaEvent>>,
     /// Events behind `side_mark`/`main_mark` (the last 64) and how many were made.
     marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
+    host_events: Arc<std::sync::Mutex<(Vec<CudaEvent>, usize)>>,
+    timeline: Arc<()>,
     /// Recorded by `wait`.
     done: CudaEvent,
     /// Host wait policy for `Gpu::wait` (`STRATA_CUDA_WAIT=spin|blocking|adaptive`, default `spin`).
@@ -1210,7 +1212,8 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_kv_rows".to_string(), "nemo_attn_tc".to_string(), "nemo_read".to_string(), "nemo_write".to_string(), "nemo_kv".to_string(), "nemo_attn".to_string(), "nemo_attn_chunk".to_string(),
+            "nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
             "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
@@ -1261,7 +1264,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -2009,7 +2012,7 @@ impl Backend for Gpu {
             graphs_full: Default::default(),
             capturing: Default::default(),
             ring,
-            marks: Default::default(),
+            marks: Default::default(), host_events: Default::default(), timeline: Default::default(),
             done,
             wait_policy,
             lag: Default::default(),
@@ -2096,6 +2099,26 @@ impl Backend for Gpu {
             reg.swap_remove(i);
         }
     }
+    fn kick_signal(&self) -> anyhow::Result<Option<crate::backend::HostSignal>> {
+        self.ctx.bind_to_thread()?;
+        let mut events = self.host_events.lock().unwrap();
+        let slot = events.1 % 8;
+        if slot == events.0.len() { events.0.push(self.ctx.new_event(None)?); }
+        events.0[slot].record(&self.stream)?;
+        events.1 += 1;
+        Ok(Some(crate::backend::HostSignal { timeline: self.timeline.clone(), value: (events.1 as u64).try_into()? }))
+    }
+
+    fn signal_waiter(&self) -> Option<crate::backend::SignalWaiter> {
+        let (timeline, events) = (self.timeline.clone(), self.host_events.clone());
+        Some(Arc::new(move |signal| {
+            anyhow::ensure!(Arc::ptr_eq(&timeline, &signal.timeline), "CUDA signal belongs to another stream");
+            // A reused slot is a later point on the same stream and covers this copy too.
+            events.lock().unwrap().0[(signal.value() as usize - 1) % 8].synchronize()?;
+            Ok(())
+        }))
+    }
+
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
     fn main_mark(&self) -> anyhow::Result<usize> { self.mark(&self.stream) }
     fn main_waits(&self, side_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.stream, side_mark) }
@@ -2655,6 +2678,72 @@ impl Backend for Gpu {
         self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
     }
 
+    fn nemo_indexed_decode(&self, nh: usize, hd: usize) -> bool { self.int8_mma && (nh, hd) == (16, 256) }
+
+    fn nemo_kv_rows(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, wi: u64, wo: u64, hk: [u64; 3],
+                    nt: usize, hd: usize, id: usize, ih: usize, eps: f32, ws: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(hd <= 256 && id <= 256 && ih <= 256 && nt <= 65535, "unsupported NemoChonk cache shape");
+        launch!(self, "nemo_kv_rows", cfg((nt as u32, 1), 256, 0), k, v, ik, nw, nb, kc, vc, ic, wi, wo, hk[0], hk[1], hk[2],
+            hd as i32, id as i32, ih as i32, eps, ws);
+        Ok(())
+    }
+
+    fn attn_sel_split(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, part: u64, nt: usize, nh: usize, nkv: usize,
+                      hd: usize, ns: usize, scale: f32, chunk: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(nkv == 1 && self.nemo_indexed_decode(nh, hd) && chunk > 0 && ns > chunk, "unsupported split attention shape");
+        let splits = ns.div_ceil(chunk);
+        launch!(self, "nemo_attn_tc", cfg((nt as u32, splits as u32), 128, 0), q, kc, vc, idx, cnt, part, ns as i32, scale, chunk as i32);
+        launch!(self, "mla_combine", cfg(((nt*nh) as u32, 1), 128, 0), part, out, hd as i32, splits as i32);
+        Ok(())
+    }
+
+    fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_read", cfg((1, 1), 256, 0), x, w, norm, o, n as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_write", Self::grid(n), x, mix, wr, u, n as i32);
+        Ok(())
+    }
+
+    fn nemo_read_rows(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(rows <= 65535, "nemo_read_rows: {rows} tokens in one launch");
+        launch!(self, "nemo_read", cfg((1, rows as u32), 256, 0), x, w, norm, o, n as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_write_rows(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(rows <= 65535, "nemo_write_rows: {rows} tokens in one launch");
+        launch!(self, "nemo_write", cfg((n.div_ceil(256) as u32, rows as u32), 256, 0), x, mix, wr, u, n as i32);
+        Ok(())
+    }
+
+    fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
+        launch!(self, "nemo_kv", cfg((1, 1), 256, 0), k, v, ik, nw, nb, kc, vc, ic, pos as i32, hd as i32, id as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
+        launch!(self, "nemo_attn", cfg((nh as u32, 1), 256, 0), q, kc, vc, o, n as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
+        launch!(self, "nemo_attn_chunk", cfg((nh as u32, nt as u32), 256, 0), q, kc, vc, o, p0 as i32, nh as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64, mid: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(mid == 0, "nemo_gdp_ring: CUDA does not keep the state after the first token");
+        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, nt, ch, scale, eps, dmin)
+    }
+
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
         launch!(self, "nemo_select", cfg((nt as u32, 1), 256, 0), scratch, ids, nt as i32, nk as i32);
@@ -3049,6 +3138,10 @@ impl Backend for Gpu {
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
+        if nkv == 1 && self.nemo_indexed_decode(nh, hd) {
+            launch!(self, "nemo_attn_tc", cfg((nt as u32, 1), 128, 0), q, kc, vc, idx, cnt, out, ns as i32, scale, ns as i32);
+            return Ok(());
+        }
         launch!(self, "attn_sel", cfg((nt as u32, nkv as u32), (per * 32) as u32, (((per + 64) * hd + per * 32 + 32) * 4) as u32),
             q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale);
         Ok(())

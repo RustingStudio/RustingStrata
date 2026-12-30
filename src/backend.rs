@@ -853,6 +853,9 @@ pub trait Backend: Send {
     fn nemo_attend(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
     }
+    /// Can an indexed decode step append cache rows and attend without a host fallback?
+    fn nemo_indexed_decode(&self, _nh: usize, _hd: usize) -> bool { false }
+
     /// NemoChonk attention layer, `nt` tokens of a prompt chunk: token t's K and V rows (`hd` floats at `k`, `v` + t hd)
     /// into the f16 caches `kc`, `vc` (row t, as `nemo_kv` rounds them) and its indexer key (`id` floats, layer-normed
     /// with `nw`, `nb`) into the f32 cache `ic`; with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`

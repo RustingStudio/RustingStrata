@@ -3731,6 +3731,118 @@ extern "C" __global__ void nemo_select(const unsigned* scores, unsigned* ids, in
     }
 }
 
+// Device cache rows for indexed attention. Keep the same rounded keys as nemo_kv.
+extern "C" __global__ void nemo_kv_rows(const float* k, const float* v, const float* ik, const float* nw, const float* nb,
+        u16* kc, u16* vc, float* ic, const float* wi, float* wo, float* hk, float* hv, float* hi,
+        int hd, int id, int ih, float eps, float ws) {
+    int t = blockIdx.x, i = threadIdx.x, j = t*hd+i, a = t*id+i;
+    if (i < hd) {
+        u16 x = f2h(k[j]), y = f2h(v[j]);
+        kc[j] = x;
+        vc[j] = y;
+        if (hk) hk[j] = h2f(x);
+        if (hv) hv[j] = h2f(y);
+    }
+    if (i < ih) wo[t*ih+i] = wi[t*ih+i]*ws;
+    float x = i < id ? ik[a] : 0.0f;
+    float mean = block_sum(x)/id;
+    float d = i < id ? x-mean : 0.0f;
+    float inv = 1.0f/sqrtf(block_sum(d*d)/id+eps);
+    if (i < id) {
+        float key = h2f(f2h(d*inv*nw[i]+nb[i]));
+        ic[a] = key;
+        if (hi) hi[a] = key;
+    }
+}
+
+// NemoChonk's 16 query heads share one K/V head. Four warps gather each 32-key
+// tile once. Each warp scores eight positions for all heads, normalizes four
+// heads and accumulates 64 columns of the output. Reuse K storage for V.
+extern "C" __global__ void nemo_attn_tc(const float* q, const u16* kc, const u16* vc,
+        const unsigned* idx, const int* cnt, float* out, int ns, float scale, int chunk) {
+    constexpr int stride = 264;
+    __shared__ __align__(16) u16 qs[16][stride], kv[32][stride], ps[16][40];
+    __shared__ float scores[16][33], alpha[16];
+    int t = blockIdx.x, tid = threadIdx.x, w = tid / 32, l = tid % 32, g = l / 4, u = l % 4;
+    int z = blockIdx.y, splits = gridDim.y;
+    int n = min(cnt[t], (z+1)*chunk);
+    const unsigned* sel = idx + (size_t)t * ns;
+    const float neg = __int_as_float(0xff800000);
+    float acc[8][4] = {}, mx[4] = {neg, neg, neg, neg}, sum[4] = {};
+    for (int i = tid; i < 16*256; i += 128) qs[i/256][i%256] = f2h(q[(size_t)t*4096 + i]);
+    for (int base = z*chunk; base < n; base += 32) {
+        __syncthreads();
+        #pragma unroll
+        for (int r = w; r < 32; r += 4) {
+            uint4 v = make_uint4(0,0,0,0);
+            if (base+r < n) v = ((const uint4*)kc)[(size_t)sel[base+r]*32 + l];
+            ((uint4*)kv[r])[l] = v;
+        }
+        __syncthreads();
+        float s[4] = {};
+        #pragma unroll
+        for (int k = 0; k < 256; k += 16) {
+            const u32* a = (const u32*)&qs[g][k+2*u];
+            const u32* b = (const u32*)&kv[w*8+g][k+2*u];
+            mma16816(s, a[0], a[4*stride], a[4], a[4*stride+4], b[0], b[4]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; j++) scores[g+8*(j/2)][w*8+2*u+j%2] = s[j] * scale;
+        __syncthreads();
+        #pragma unroll
+        for (int r = w; r < 32; r += 4) {
+            uint4 v = make_uint4(0,0,0,0);
+            if (base+r < n) v = ((const uint4*)vc)[(size_t)sel[base+r]*32 + l];
+            ((uint4*)kv[r])[l] = v;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int h = 4*w+j;
+            float x = base+l < n ? scores[h][l] : neg;
+            float m = fmaxf(mx[j], warp_max(x));
+            float a = expf(mx[j]-m), p = expf(x-m);
+            sum[j] = a*sum[j] + warp_sum(p);
+            mx[j] = m;
+            ps[h][l] = f2h(p);
+            if (!l) alpha[h] = a;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[j][i] *= alpha[g+8*(i/2)];
+            #pragma unroll
+            for (int k = 0; k < 32; k += 16) {
+                const u32* a = (const u32*)&ps[g][k+2*u];
+                const u16* b = &kv[k+2*u][w*64+8*j+g];
+                mma16816(acc[j], a[0], a[160], a[4], a[164],
+                    (u32)b[0] | ((u32)b[stride]<<16), (u32)b[8*stride] | ((u32)b[9*stride]<<16));
+            }
+        }
+    }
+    __syncthreads();
+    if (!l) for (int j = 0; j < 4; j++) {
+        int h = 4*w+j;
+        if (splits > 1) {
+            float* dst = out + (((size_t)t*16+h)*splits+z)*258;
+            dst[0] = mx[j];
+            dst[1] = sum[j];
+        }
+        alpha[h] = splits > 1 ? 1.0f : (n ? 1.0f/sum[j] : 0.0f);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int h = g+8*(i/2);
+            size_t th = (size_t)t*16+h;
+            size_t start = splits > 1 ? (th*splits+z)*258+2 : th*256;
+            out[start + w*64+8*j+2*u+i%2] = acc[j][i]*alpha[h];
+        }
+    }
+}
+
 extern "C" __global__ void nemo_attend(const float* q, const float* k, const float* v,
     const unsigned* ids, float* out, int p0, int nh, float scale) {
     int t = blockIdx.y, at = (t*nh + blockIdx.x)*256, i = threadIdx.x;
@@ -11107,7 +11219,7 @@ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* s
 #if STRATA_HIP
 // ---- NemoChonk: the HIP port of the Vulkan shaders src/vulkan/shaders/nemo_*.comp and relu_sqr.comp ----
 // Same inputs and math as the shaders: warp_sum/warp_max are the shader's subgroupShuffleXor sums, block_sum/block_max
-// the workgroup reductions, nemo_r16 the f16 round of nemo_kv.comp. HIP only: the Vulkan path keeps its shaders.
+// the workgroup reductions, nemo_r16 the f16 round of nemo_kv.comp. CUDA shares the stream and attention kernels.
 
 // x = relu(lim * tanh(x / lim))^2 (lim <= 0: no clamp).
 extern "C" __global__ void relu_sqr(float* x, int n, float lim) {
@@ -11118,6 +11230,8 @@ extern "C" __global__ void relu_sqr(float* x, int n, float lim) {
     v = fmaxf(v, 0.0f);
     x[i] = v * v;
 }
+
+#endif
 
 // NemoChonk block input, one token (or token blockIdx.y of a chunk): o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
 // x[s * n ..]. One workgroup, 256 threads.
@@ -11224,6 +11338,7 @@ extern "C" __global__ void nemo_attn_chunk(const float* q, const float* kc, cons
     }
 }
 
+#if STRATA_HIP
 // Sum over the 8 lanes of a sub-group: the shader's lsum (xor 1, 2, 4 in order, each on the running value).
 __device__ __forceinline__ float nemo_lsum8(float v) {
     v += xor_lanes<1>(v);
