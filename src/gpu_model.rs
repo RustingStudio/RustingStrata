@@ -1173,6 +1173,8 @@ pub struct GpuModel<'a> {
     /// Authoritative live per-device VRAM and host-memory budget ledger.
     ledger: crate::gpu_arena::DeviceLedger,
     host_kv_bytes: usize,
+    /// Paged host-store bytes counted in `host_pinned_bytes` by the ledger (not `host_mapped_bytes`).
+    paged_kv_pinned_bytes: usize,
     /// Replacements may still be in use after a failed copy or queue synchronization.
     kv_replacements: Vec<Buf>,
     #[cfg(test)]
@@ -1195,7 +1197,7 @@ impl Drop for GpuModel<'_> {
         }
         let has_stream = self.stream.is_some();
         let has_pinned_evicted = self.cache.as_ref().is_some_and(|c| c.has_pinned_evicted());
-        if has_stream || has_pinned_evicted {
+        if has_stream || has_pinned_evicted || self.kvrt.as_ref().is_some_and(|rt| rt.pool.is_pinned()) {
             // Drain all outstanding async copy and compute queues before unpinning or dropping
             // packed host buffers, evicted-expert host caches, and device staging allocations.
             let (join_err, sync_err) = self.drain_stream_queues();
@@ -1641,7 +1643,7 @@ impl<'a> GpuModel<'a> {
         // DFlash (its own draft machinery over the main model's states) and a draft without an MTP head do not.
         let mtp_ok = k == 0 || (c.n_nextn > 0 && c.dflash.is_none());
         let grow_moe = std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0");
-        let mut paged_kv = kv_stream && ns == 1 && mtp_ok && !host_kv && !unsupported_kv && !crate::cuda::llama_numerics()
+        let mut paged_kv = kv_stream && ns == 1 && !grow && mtp_ok && !host_kv && !unsupported_kv && !crate::cuda::llama_numerics()
             && c.arch != "minicpm5_moe" && !grow_moe;
         // The in-file MTP head (il == n_layer) can ride the pool as logical layer n_pl too — opt-in
         // (--kv-stream-mtp, STRATA_KV_STREAM_MTP): its KV then shares the pool's slots, the ping-pong ring banks
@@ -1680,7 +1682,7 @@ impl<'a> GpuModel<'a> {
             let resident = if mib > 0 { mib * (1 << 20) } else { free_w / 4 };
             let per_cell = n_lay * (k_row + v_row);
             let n_slots = crate::kv_stream::KvStream::slots_for(resident, per_cell).min(n_pages.max(1));
-            let n_slots_decode = if mib_decode > 0 { crate::kv_stream::KvStream::slots_for(resident.max(mib_decode * (1 << 20)), per_cell) } else { n_slots };
+            let n_slots_decode = if mib_decode > 0 { crate::kv_stream::KvStream::slots_for(resident.max(mib_decode * (1 << 20)), per_cell).min(n_pages.max(1)) } else { n_slots };
             if n_slots == 0 {
                 crate::say!("gpu_model: --kv-stream's resident budget ({:.0} MB) fits no pool slot; the contiguous caches are used", resident as f64 / 1048576.0);
                 paged_kv = false;
@@ -2389,11 +2391,16 @@ impl<'a> GpuModel<'a> {
             host_pinned += if ds.host_pinned { ds.host_slab.len() } else { 0 };
             host_mapped += ds.host_slab.len();
         }
-        // The paged host store is host RAM whatever its pin state; count it in the mapped/host pool lines.
+        // The paged host store is host RAM; its bytes go on the pinned line when registered, the mapped line otherwise.
+        let mut kv_mapped_host = kv_usage.host_bytes;
+        let mut paged_kv_pinned_bytes = 0usize;
         if let Some(rt) = &kvrt {
             if rt.pool.is_pinned() {
                 host_pinned += rt.pool.layout.host_bytes();
                 host_mapped -= rt.pool.layout.host_bytes();
+                paged_kv_pinned_bytes = rt.pool.layout.host_bytes();
+            } else {
+                kv_mapped_host += rt.pool.layout.host_bytes();
             }
         }
         ledger.update_host_memory(0, host_pinned, 0, host_mapped);
@@ -2576,7 +2583,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_usage.host_bytes, kvrt, ptables, kv_pl,
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
                       kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
                       kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
     }
@@ -3053,11 +3060,11 @@ impl<'a> GpuModel<'a> {
 
     /// Whether this part's full-attention KV lives in the paged pool (`--kv-stream` on a qualifying model); the
     /// contiguous `kc`/`vc` stay empty when so.
-    pub fn paged_kv(&self) -> bool { self.kvrt.is_some() }
+    pub fn paged_kv(&self) -> bool { self.parts().any(|p| p.kvrt.is_some()) }
 
     /// Whether this part's MTP draft head (the `nextn` block at layer n_layer) rides the paged pool too: its KV
     /// shares the pool's slots, the ring banks and the LRU instead of its own contiguous full-context cache.
-    pub fn mtp_paged(&self) -> bool { self.kvrt.is_some() && self.kv_pl.get(self.m.cfg.n_layer).is_some() }
+    pub fn mtp_paged(&self) -> bool { self.parts().any(|p| p.kvrt.is_some() && p.kv_pl.get(self.m.cfg.n_layer).is_some()) }
 
     /// Debug: the QSA mask buffer's first `n` words (comparing selection between two runs).
     #[doc(hidden)]
@@ -3347,9 +3354,12 @@ impl<'a> GpuModel<'a> {
             kv_usage.paged_host_bytes = rt.pool.layout.host_bytes();
         }
         self.ledger.commit_reservation(kv_usage.ledger_kv_bytes(self.ledger.uma));
-        self.ledger.update_host_memory(0, 0, self.host_kv_bytes,
-            kv_usage.host_bytes.saturating_add(kv_usage.paged_host_bytes));
-        self.host_kv_bytes = kv_usage.host_bytes.saturating_add(kv_usage.paged_host_bytes);
+        let new_pinned = if self.kvrt.as_ref().is_some_and(|rt| rt.pool.is_pinned()) { kv_usage.paged_host_bytes } else { 0 };
+        let new_mapped = kv_usage.host_bytes
+            + if new_pinned == 0 { kv_usage.paged_host_bytes } else { 0 };
+        self.ledger.update_host_memory(self.paged_kv_pinned_bytes, new_pinned, self.host_kv_bytes, new_mapped);
+        self.paged_kv_pinned_bytes = new_pinned;
+        self.host_kv_bytes = new_mapped;
         crate::detail!("{}", self.ledger.detail_summary());
         Ok(())
     }
@@ -5202,7 +5212,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
             self.begin_stream_layer(il)?;
-            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
+            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false, None)?;
             #[cfg(feature = "cvec")]
             if let Some(cv) = &self.cvec && cv.covers(il) {
                 if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -6457,14 +6467,14 @@ impl<'a> GpuModel<'a> {
         // (one layer, so no later row reads their attention or FFN output). At 229K the dense attention they skip is
         // about half of a three-row call's time.
         let (xl, sl) = (x + 4 * ((nt - 1) * d) as u64, h.step_buf.addr() + 8 * (nt - 1) as u64);
-        if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), None, nt - 1, 0, gq, false, true)?; }
+        if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), None, nt - 1, 0, gq, false, true, Some(h.pos))?; }
         // The final-row call reads `rope_buf` from row 0 (one row at `sl`): after the kv-only run consumed rows 0..nt-1,
         // put the last row's entry back at 0 so its RoPE uses the last row's position.
         if nt > 1 && self.kv_pl.get(c.n_layer).is_some_and(|x| x.is_some()) {
             let rp = [(h.pos + nt - 1) as i32 + self.rope_offset, 0i32];
             self.gpu.put(&rp, &self.rope_buf, 0)?;
         }
-        let res = self.layer(c.n_layer, &h.layer, xl, sl, h.worker.as_ref(), 1, 0, gq, resume, false)?;
+        let res = self.layer(c.n_layer, &h.layer, xl, sl, h.worker.as_ref(), 1, 0, gq, resume, false, Some(h.pos + nt - 1))?;
         if res != 0 { g.add(xl, res, ne)?; }
         if head {
             let last = x + 4 * ((nt - 1) * d) as u64;
@@ -6506,7 +6516,7 @@ impl<'a> GpuModel<'a> {
     /// layer's pending FFN output (a dense FFN's, added by the next norm) or 0. `resume`: only the MoE down GEMV and
     /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`). `kv_only` (an attention
     /// layer, one sequence): stop once the rows' K and V are in the cache.
-    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, kv_only: bool) -> anyhow::Result<u64> {
+    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, kv_only: bool, kv_pos: Option<usize>) -> anyhow::Result<u64> {
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
@@ -6793,7 +6803,7 @@ impl<'a> GpuModel<'a> {
                         if paged {
                             // The kv-only run extends the head's cache for the earlier rows of the ubatch; its
                             // attention is not read, so every cell so far (including these written cells) is attended.
-                            let pos0 = if il >= c.n_layer { self.mtp.as_ref().map_or(self.pos, |h| h.pos) } else { self.pos };
+                            let pos0 = if il >= c.n_layer { kv_pos.unwrap_or_else(|| self.mtp.as_ref().map_or(self.pos, |h| h.pos)) } else { self.pos };
                             let n_kv = pos0 + nt;
                             let attended: Vec<usize> = (0..n_kv).collect();
                             self.paged_table_for(pl, &attended, n_kv)?;
@@ -6825,7 +6835,7 @@ impl<'a> GpuModel<'a> {
                         // The MTP head's KV history is the commit order of the generated tokens — its own position
                         // base (`h.pos`), not the main model's `pos`; its placement, table and store size to that.
                         // Model layers use `self.pos`.
-                        let pos0 = if il >= c.n_layer { self.mtp.as_ref().map_or(self.pos, |h| h.pos) } else { self.pos };
+                        let pos0 = if il >= c.n_layer { kv_pos.unwrap_or_else(|| self.mtp.as_ref().map_or(self.pos, |h| h.pos)) } else { self.pos };
                         let n_kv = pos0 + nt;
                         let mut attended: Vec<usize> = Vec::new();
                         if sel != 0 {

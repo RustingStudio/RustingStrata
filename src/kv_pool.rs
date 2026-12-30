@@ -9,7 +9,9 @@
 //! and VRAM. `KvLayout` is the pure addressing math (unit-testable without a GPU); `KvPool` owns the device buffers
 //! and the host store and executes the copies.
 
+use anyhow::Context;
 use crate::backend::{Backend, Buf};
+use memmap2::{MmapMut, MmapOptions};
 
 /// One computed page move: `bytes` from `src_off` to `dst_off` (a host-store offset or a device address).
 #[derive(Clone, Copy)]
@@ -124,8 +126,10 @@ pub struct KvPool {
     ring_k: Vec<Buf>,
     /// The V banks likewise.
     ring_v: Vec<Buf>,
-    /// The pinned host store: per layer, K pages then V pages, in page order.
-    host: Vec<u8>,
+    /// The page-aligned host store: per layer, K pages then V pages, in page order.
+    host: MmapMut,
+    /// Byte length the layout addresses inside `host` (the mapping is rounded up to a 4 KiB page).
+    host_len: usize,
     /// Whether `host` is still registered with the backend (`pin_host_rw` above succeeded).
     host_pinned: bool,
 }
@@ -163,16 +167,22 @@ impl KvPool {
             ring_k.push(rk.clone());
             ring_v.push(rv.clone());
         }
-        let host = vec![0u8; layout.host_bytes()];
-        // Best-effort pin the host store so the stream-in copies are DMAs from it (not a host copy through the ring). A
-        // failure is not fatal ‒ the copies still work, just through the ring ‒ but the user should know the stream-ins
-        // are not pinned DMAs (e.g. a `ulimit -l` memory-lock limit prevented it).
-        let mut host_pinned = true;
-        if let Err(e) = gpu.pin_host_rw(&host) {
-            crate::say!("kv_pool: the host store is not pinned ({e:#}); the paged KV stream-ins copy through the ring, slower");
-            host_pinned = false;
+        // `pin_host_rw` page-registers outward to 4 KiB boundaries, so the store must start and end on page
+        // boundaries: an anonymous `Vec<u8>` can begin mid-page and registration would extend over the allocator's
+        // neighbour. An anonymous mmap is empty-page-backed, page-aligned, and rounded whole in length.
+        let host_len = layout.host_bytes();
+        let host = MmapOptions::new().len(host_len.max(1)).map_anon().context("kv_pool: map the host store")?;
+        let mut host_pinned = match gpu.pin_host_rw(&host[..host_len]) {
+            Ok(pinned) => pinned,
+            Err(e) => {
+                crate::say!("kv_pool: the host store is not pinned ({e:#}); the paged KV stream-ins copy through the ring, slower");
+                false
+            }
+        };
+        if !host_pinned {
+            crate::say!("kv_pool: the host store is not pinned; the paged KV stream-ins copy through the ring, slower");
         }
-        Ok(KvPool { layout, pool_k, pool_v, ring_k, ring_v, host, host_pinned })
+        Ok(KvPool { layout, pool_k, pool_v, ring_k, ring_v, host, host_len, host_pinned })
     }
 
     /// Unpin the host store after the caller drained the backend queues. Calling it without a drain could unpin
@@ -181,7 +191,7 @@ impl KvPool {
 
     pub fn unpin(&mut self, gpu: &dyn Backend) {
         if self.host_pinned {
-            gpu.unpin_host(&self.host);
+            gpu.unpin_host(&self.host[..self.host_len]);
             self.host_pinned = false;
         }
     }

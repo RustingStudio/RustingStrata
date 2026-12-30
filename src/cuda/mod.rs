@@ -1061,7 +1061,7 @@ impl Gpu {
             // Turing (64 KB) runs head_dim 256 prefill attention at 16 keys; Pascal (48 KB, default numerics) runs it
             // at 32 queries / 16 keys (FA_BQ_FOR / FA_BK_FOR in kernels.cu).
             let need = match need {
-                Some((fam, _)) if n == "attn_prefill_256" && (turing || (pascal && !llama_numerics())) => {
+                Some((fam, _)) if (n == "attn_prefill_256" || n == "attn_prefill_paged_256") && (turing || (pascal && !llama_numerics())) => {
                     Some((fam, attn_prefill_geom(256, pascal, turing, llama_numerics()).3))
                 }
                 x => x,
@@ -3056,6 +3056,8 @@ impl Backend for Gpu {
                             qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32,
                             page_size: usize, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "paged prefill attention: turbo KV (mode >= 4) is not supported yet");
+        anyhow::ensure!(!llama_numerics(), "paged prefill attention: --llama-numerics is not supported");
         let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, false);
         let stat = self.f(&format!("attn_prefill_paged_{hd}")).shared_size_bytes().unwrap_or(0).max(0) as usize;
         anyhow::ensure!(stat + smem <= self.max_smem as usize,

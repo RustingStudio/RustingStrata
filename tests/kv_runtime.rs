@@ -30,14 +30,14 @@ fn mixed_paged_backend(k: &str, v: &str) -> anyhow::Result<Box<dyn Backend>> {
 #[test]
 fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
     if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
-        eprintln!("SKIP: ink_attn_prefill_paged is Vulkan-only (no CUDA/HIP kernel for the inkling2 paged prefill)");
+        eprintln!("SKIP: ink_attn_prefill_paged requires the Vulkan inkling2 paged prefill kernel");
         return;
     }
     // Serialize + force the q8 KV mode around Vk::new (the env race the kv_paged tests hit; see memory #100).
     let _gpu = common::gpu_lock();
     let vk = match q8_paged_backend() {
         Ok(v) => v,
-        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+        Err(e) => { eprintln!("SKIP: paged backend unavailable: {e:#}"); return; }
     };
     let g: &dyn Backend = &*vk;
 
@@ -157,7 +157,7 @@ fn kv_writeback_evicted_page_streams_back_with_its_values() {
     let _gpu = common::gpu_lock();
     let vk = match q8_paged_backend() {
         Ok(v) => v,
-        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+        Err(e) => { eprintln!("SKIP: paged backend unavailable: {e:#}"); return; }
     };
     let g: &dyn Backend = &*vk;
 
@@ -242,7 +242,7 @@ fn kv_reload_evicted_page_keeps_its_cells_on_repromote() {
     let _gpu = common::gpu_lock();
     let vk = match q8_paged_backend() {
         Ok(v) => v,
-        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+        Err(e) => { eprintln!("SKIP: paged backend unavailable: {e:#}"); return; }
     };
     let g: &dyn Backend = &*vk;
 
@@ -334,7 +334,7 @@ fn decode_budget_promotes_warms_the_pool_then_prefill_demotes() {
     let _gpu = common::gpu_lock();
     let vk = match common::paged_backend_new() {
         Ok(v) => v,
-        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+        Err(e) => { eprintln!("SKIP: paged backend unavailable: {e:#}"); return; }
     };
     let g: &dyn Backend = &*vk;
 

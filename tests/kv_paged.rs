@@ -18,7 +18,7 @@ fn ink_attn_paged_reads_pool_and_ring_by_page_table() {
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
     let vk = match common::paged_backend_new() {
         Ok(v) => v,
-        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+        Err(e) => { eprintln!("SKIP: paged backend unavailable: {e:#}"); return; }
     };
     unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
     let g: &dyn Backend = &*vk;
@@ -103,7 +103,7 @@ fn ink_attn_paged_reads_pool_and_ring_by_page_table() {
 #[test]
 fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
     if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
-        eprintln!("SKIP: ink_attn_prefill_paged is Vulkan-only (no CUDA/HIP kernel for the inkling2 paged prefill)");
+        eprintln!("SKIP: ink_attn_prefill_paged requires the Vulkan inkling2 paged prefill kernel");
         return;
     }
     // Serialize against the decode test (same env-around-Vk::new race, see there).
@@ -111,7 +111,7 @@ fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
     let vk = match common::paged_backend_new() {
         Ok(v) => v,
-        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+        Err(e) => { eprintln!("SKIP: paged backend unavailable: {e:#}"); return; }
     };
     unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
     let g: &dyn Backend = &*vk;
@@ -190,7 +190,7 @@ fn kv_runtime_layer_table_streams_per_layer() {
     let _gpu = common::gpu_lock();
     let vk = match common::paged_backend_new() {
         Ok(v) => v,
-        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+        Err(e) => { eprintln!("SKIP: paged backend unavailable: {e:#}"); return; }
     };
     let g: &dyn Backend = &*vk;
 
@@ -261,14 +261,14 @@ fn kv_runtime_layer_table_streams_per_layer() {
 #[test]
 fn pingpong_banks_keep_the_earlier_layers_attention() {
     if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
-        eprintln!("SKIP: ink_attn_prefill_paged is Vulkan-only (no CUDA/HIP kernel for the inkling2 paged prefill)");
+        eprintln!("SKIP: ink_attn_prefill_paged requires the Vulkan inkling2 paged prefill kernel");
         return;
     }
     let _gpu = common::gpu_lock();
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
     let vk = match common::paged_backend_new() {
         Ok(v) => { unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }; v },
-        Err(e) => { unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }; eprintln!("SKIP: no Vulkan device: {e:#}"); return },
+        Err(e) => { unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }; eprintln!("SKIP: paged backend unavailable: {e:#}"); return },
     };
     let g: &dyn Backend = &*vk;
 
@@ -389,7 +389,7 @@ fn ink_clip_paged_stores_pages_by_page_table() {
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
     let vk = match common::paged_backend_new() {
         Ok(v) => v,
-        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+        Err(e) => { eprintln!("SKIP: paged backend unavailable: {e:#}"); return; }
     };
     unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
     let g: &dyn Backend = &*vk;

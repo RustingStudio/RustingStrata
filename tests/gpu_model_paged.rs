@@ -322,7 +322,7 @@ fn run_mtp(p: &std::path::Path, kv_stream: bool, mtp_flag: bool, ring: usize, id
         std::env::set_var("STRATA_KV_Q8", "1");
         if kv_stream {
             std::env::set_var("STRATA_KV_STREAM", "1");
-            std::env::set_var("STRATA_KV_RESIDENT_MIB", "5");
+            std::env::set_var("STRATA_KV_RESIDENT_MIB", "32");
             std::env::set_var("STRATA_KV_RING_PAGES", &ring.to_string());
             if mtp_flag { std::env::set_var("STRATA_KV_STREAM_MTP", "1"); } else { std::env::remove_var("STRATA_KV_STREAM_MTP"); }
         } else {
@@ -370,7 +370,7 @@ fn gpu_model_paged_mtp_matches_contiguous() {
     let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
     // The second prompt shares the first's first half (two pages of prefix), then diverges.
     let ids2: Vec<u32> = ids[..N_IDS / 2].iter().copied()
-        .chain((0..N_IDS / 2).map(|i| ((i + N_IDS / 2) % (VOCAB - 1) + 1) as u32)).collect();
+        .chain((0..N_IDS / 2).map(|i| ((i + 1 + N_IDS / 2) % (VOCAB - 1) + 1) as u32)).collect();
     assert!(ids.len() + NSTEP + 2 <= CTX && ids2.len() + NSTEP + 2 <= CTX);
 
     let (toks_c, toks2_c, drafts_c, paged_c) = run_mtp(&p, false, false, 8, &ids, &ids2).unwrap();
@@ -381,6 +381,9 @@ fn gpu_model_paged_mtp_matches_contiguous() {
     assert!(!paged_c && !paged_d, "the contiguous run keeps the head's cache whole; the default pool run keeps it too");
     assert!(paged_p, "--kv-stream-mtp puts the head in the pool");
     assert!(drafts_p.0 > 0, "speculation should have drafted");
+    assert_eq!(drafts_c, drafts_p, "draft acceptance counts differ between contiguous and paged MTP head");
+    assert_eq!(toks2_c, toks2_p, "second prompt differs with the paged MTP head");
+    assert_eq!(toks2_c, toks2_d, "second prompt differs with the default pool + contiguous head");
     assert_eq!(toks_c, toks_p, "greedy tokens differ between the contiguous and the paged MTP head");
     assert_eq!(toks_c, toks_d, "greedy tokens differ between the contiguous and the default (pool + contiguous head) runs");
     assert_eq!(toks2_c, toks2_p, "greedy tokens differ on the shared-prefix prompt after the reset");

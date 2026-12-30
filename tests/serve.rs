@@ -1525,11 +1525,11 @@ fn serve_kv_stream_multi_turn() {
         let _ = p.wait();
         result.unwrap_or_else(|e| panic!("serve with {extra:?}: {e}"));
         // The server took the paged path (never the contiguous fallback), and did not panic.
-        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&log);
-        assert!(log.contains("paged pool"), "serve with {extra:?} did not log the paged pool");
-        assert!(!log.contains("not used here"), "serve with {extra:?} fell back to the contiguous caches");
-        assert!(!log.contains("panicked"), "serve with {extra:?} panicked");
+        assert!(log_text.contains("paged pool"), "serve with {extra:?} did not log the paged pool");
+        assert!(!log_text.contains("not used here"), "serve with {extra:?} fell back to the contiguous caches");
+        assert!(!log_text.contains("panicked"), "serve with {extra:?} panicked");
     }
 }
 

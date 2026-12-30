@@ -2352,6 +2352,8 @@ impl Backend for Gpu {
                             qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                             scale: f32, page_size: usize, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { anyhow::bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "paged prefill attention: turbo KV (mode >= 4) is not supported yet");
+        anyhow::ensure!(!crate::cuda::llama_numerics(), "paged prefill attention: --llama-numerics is not supported");
         let bk = if hd == 256 { 16 } else { FA_BK };
         let smem = (attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)) as u32;
         let stat = if self.kv_v_mode >= 4 { 2 * 4 * 128 * 4 } else { 0 };

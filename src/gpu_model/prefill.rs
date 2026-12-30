@@ -906,7 +906,9 @@ impl GpuModel<'_> {
         if self.kvrt.is_some() {
             anyhow::ensure!(rows.is_none(), "paged KV: image/batch-row prefill is not supported yet");
             let t0 = std::time::Instant::now();
-            self.kv_stream_ubatch(pos0, nt0)?;
+            let hpos = self.mtp.as_ref().filter(|_| self.kv_pl.get(self.m.cfg.n_layer).is_some_and(|x| x.is_some())).map(|h| h.pos);
+            let place0 = hpos.map_or(pos0, |hp| hp.min(pos0));
+            self.kv_stream_ubatch(place0, pos0 + nt0 - place0)?;
             stream_ms = t0.elapsed().as_secs_f64() * 1e3;
         }
         let t_compute = std::time::Instant::now();
@@ -1390,6 +1392,7 @@ impl GpuModel<'_> {
                             // table, not this slot's cache, and rows never take the gather gate).
                             g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
                                                   1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                            gather_layers += 1;
                         } else if rows.is_none() {
                             g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
                         } else {
