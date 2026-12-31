@@ -1209,10 +1209,18 @@ pub trait Backend: Send {
     /// Fused depth mix + RMSNorm + optional `quant_x`.
     #[allow(clippy::too_many_arguments)]
     fn ink_mix_norm_q(
-        &self, _blocks: u64, _nb: usize, _cur: u64, _q: u64, _nw: u64, _o: u64, _xq: u64,
-        _n: usize, _nt: usize, _n_in: usize, _n_w: usize, _n_n: usize, _xq_stride_bytes: usize, _eps: f32,
+        &self, blocks: u64, nb: usize, cur: u64, q: u64, nw: u64, o: u64, xq: u64,
+        n: usize, nt: usize, n_in: usize, n_w: usize, n_n: usize, xq_stride_bytes: usize, eps: f32,
     ) -> anyhow::Result<()> {
-        anyhow::bail!("{}: ink_mix_norm_q not implemented", self.name())
+        self.ink_mix_n(blocks, nb, cur, q, n_in, o, n, nt)?;
+        // The mixes lie in `o` and the norms go over them. Last to first: the norms past the last mix read that one.
+        let row = |a: u64, j: usize, rows: usize| a + 4 * (j * rows * n) as u64;
+        for j in (0..n_n).rev() {
+            let (x, w, out) = (row(o, j.min(n_in - 1), nt), row(nw, j.min(n_w - 1), 1), row(o, j, nt));
+            if xq == 0 { self.rms_norm(x, n, w, out, n, n, nt, eps)?; }
+            else { self.rms_norm_q(x, n, w, out, n, n, nt, eps, xq + (j * xq_stride_bytes) as u64, 0)?; }
+        }
+        Ok(())
     }
     /// Paged causal prefill attention over the paged KV pool: `nt` query tokens at positions `pos .. pos + nt - 1`,
     /// each attending to keys 0 .. its own position, with the K/V rows resolved through `page_table`

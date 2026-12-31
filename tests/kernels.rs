@@ -3988,6 +3988,42 @@ fn situ_q_and_softcap_match_reference() {
     }
 }
 
+/// `ink_mix_norm_q` gives what `ink_mix_n` and then `rms_norm` per output give, for every pairing of mixes and norms the
+/// prefill uses, with and without the int8 copy.
+#[test]
+fn ink_mix_norm_q_matches_separate_steps() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        if backend_lacks_optional_op(bk, "ink_prefill") { eprintln!("SKIP: {bk} ink_prefill (not implemented on {bk})"); continue; }
+        let (nb, n, nt, eps) = (3usize, 2048usize, 5usize, 1e-6f32);
+        let (blocks, cur) = (up(gpu, &xs(nb * nt * n)), up(gpu, &xs(nt * n + 11)[11..]));
+        let (q, w) = (up(gpu, &xs(3 * n + 3)[3..]), up(gpu, &xs(3 * n + 7)[7..]));
+        let stride = nt * n * 9 / 8;
+        for (n_in, n_w, n_n) in [(1usize, 1usize, 1usize), (3, 3, 3), (1, 3, 3), (3, 1, 3), (2, 3, 3)] {
+            let (mix, want) = (gpu.zeros::<f32>(n_in * nt * n).unwrap(), gpu.zeros::<f32>(n_n * nt * n).unwrap());
+            gpu.ink_mix_n(blocks.addr(), nb, cur.addr(), q.addr(), n_in, mix.addr(), n, nt).unwrap();
+            let at = |b: u64, j: usize, rows: usize| b + 4 * (j * rows * n) as u64;
+            for j in 0..n_n {
+                gpu.rms_norm(at(mix.addr(), j.min(n_in - 1), nt), n, at(w.addr(), j.min(n_w - 1), 1), at(want.addr(), j, nt), n, n, nt, eps).unwrap();
+            }
+            let want = down::<f32>(gpu, &want);
+            for int8 in [false, true] {
+                let (out, xq) = (gpu.zeros::<f32>(n_n * nt * n).unwrap(), gpu.zeros::<u8>(n_n * stride).unwrap());
+                gpu.ink_mix_norm_q(blocks.addr(), nb, cur.addr(), q.addr(), w.addr(), out.addr(), if int8 { xq.addr() } else { 0 },
+                                   n, nt, n_in, n_w, n_n, stride, eps).unwrap();
+                let e = rel_l2(&down::<f32>(gpu, &out), &want);
+                assert!(e < 1e-5, "{bk} ink_mix_norm_q {n_in} mixes, {n_w} norms, int8 {int8}: {e}");
+                if !int8 { continue; }
+                let one = gpu.zeros::<u8>(stride).unwrap();
+                for j in 0..n_n {
+                    gpu.quant_xq(at(out.addr(), j, nt), n, n, nt, one.addr()).unwrap();
+                    assert_eq!(down::<u8>(gpu, &xq)[j * stride..][..stride], down::<u8>(gpu, &one)[..], "{bk} int8 copy of output {j}");
+                }
+            }
+        }
+    }
+}
+
 /// Every batched prefill Inkling 2 kernel (`ink_mix_n`, `ink_ctrl_n`, `ink_conv_batch` for nt = 1..10,
 /// `ink_clip_n` with log-scale + ring KV write, `ink_ffn_sum_n`, `ink_attn_prefill` full + SWA) matches
 /// token-by-token decode kernels.
