@@ -128,7 +128,7 @@ use std::time::{Duration, Instant};
 /// Prompt and reply tokens run so far, for the speed line (`live`).
 static PREFILLED: AtomicUsize = AtomicUsize::new(0);
 static DECODED: AtomicUsize = AtomicUsize::new(0);
-static HIDE_DECODE_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static FIRST_DECODE_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[derive(Clone)]
 struct Rows {
     multi: MultiProgress,
@@ -168,6 +168,7 @@ struct Run {
     started: Instant,
     p0: usize,
     d0: usize,
+    first_decode: Option<Instant>,
     active: usize,
     persistent: bool,
     dirty: bool,
@@ -234,10 +235,12 @@ pub fn reuse_progress() -> Option<(usize, usize)> {
 /// Counts `n` reply tokens.
 pub fn decoded(n: usize) {
     let before = DECODED.fetch_add(n, Relaxed);
-    if n > 0 && before == HIDE_DECODE_AT.load(Relaxed) && before != usize::MAX {
-        HIDE_DECODE_AT.store(usize::MAX, Relaxed);
+    if n > 0 && before == FIRST_DECODE_AT.load(Relaxed) && before != usize::MAX {
+        let first = Instant::now();
         let mut guard = run().0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = guard.as_mut().filter(|r| !r.decode) {
+        if let Some(r) = guard.as_mut().filter(|r| r.d0 == before) {
+            r.first_decode = Some(first);
+            if r.decode || r.persistent { return; }
             r.hidden_decode = true;
             if let Some(rows) = r.rows.take() {
                 clear_rows(rows);
@@ -1025,8 +1028,9 @@ fn status_worker() {
                     p_rate = sample_rate(dp, secs);
                     push_graph_sample(&mut p_history, p_rate);
                 }
-                if dd > 0 {
-                    d_rate = sample_rate(dd, secs);
+                let (tokens, seconds) = decode_window(d.saturating_sub(r.d0), dd, r.first_decode, at, now);
+                if tokens > 0 {
+                    d_rate = sample_rate(tokens, seconds);
                     push_graph_sample(&mut d_history, d_rate);
                 }
                 (last_p, last_d, at) = (p, d, now);
@@ -1083,14 +1087,15 @@ fn status_worker() {
         if dp > 0 {
             p_rate = sample_rate(dp, secs);
         }
-        if dd > 0 {
-            d_rate = sample_rate(dd, secs);
+        let (tokens, seconds) = decode_window(d_total, dd, r.first_decode, at, now);
+        if tokens > 0 {
+            d_rate = sample_rate(tokens, seconds);
         }
         // Prefill may still be in flight after another parallel slot starts decoding.
         if dp > 0 {
             push_graph_sample(&mut p_history, p_rate);
         }
-        if dd > 0 {
+        if tokens > 0 {
             push_graph_sample(&mut d_history, d_rate);
         }
         if !r.pretty {
@@ -1099,9 +1104,9 @@ fn status_worker() {
                     p_total,
                     d_total,
                     dp,
-                    dd,
+                    tokens,
                     now.duration_since(r.started).as_secs_f64(),
-                    secs,
+                    seconds,
                     r.decode,
                 ) {
                     crate::say!("{line}");
@@ -1148,6 +1153,19 @@ struct Sample {
     decode_rate: f64,
     prefill_history: Vec<f64>,
     decode_history: Vec<f64>,
+}
+
+// The first output comes from prefill. Measure only subsequent tokens
+// against time since that output, then use full reporting intervals.
+fn decode_window(total: usize, delta: usize, first: Option<Instant>, at: Instant, now: Instant) -> (usize, f64) {
+    // If a tick saw only the first token, keep its timestamp through
+    // the next tick so a real delay before token two is still counted.
+    if total.saturating_sub(delta) <= 1 {
+        let Some(first) = first else { return (0, 0.0) };
+        (total.saturating_sub(1), now.saturating_duration_since(first).as_secs_f64())
+    } else {
+        (delta, now.saturating_duration_since(at).as_secs_f64())
+    }
 }
 
 fn sample_rate(delta: usize, elapsed_s: f64) -> f64 {
@@ -1246,6 +1264,8 @@ impl Live {
                 r.started = Instant::now();
                 r.p0 = PREFILLED.load(Relaxed);
                 r.d0 = DECODED.load(Relaxed);
+                r.first_decode = None;
+                FIRST_DECODE_AT.store(r.d0, Relaxed);
                 r.expected_prefill = 0;
                 r.cached_prefill = 0;
                 r.quality = Quality::default();
@@ -1259,13 +1279,12 @@ impl Live {
                 *settings().lock().unwrap_or_else(|e| e.into_inner());
             let rows = (pretty && progress_enabled()).then(|| make_rows(graph_enabled));
             let d0 = DECODED.load(Relaxed);
-            if !decode {
-                HIDE_DECODE_AT.store(d0, Relaxed);
-            }
+            FIRST_DECODE_AT.store(d0, Relaxed);
             *guard = Some(Run {
                 started: Instant::now(),
                 p0: PREFILLED.load(Relaxed),
                 d0,
+                first_decode: None,
                 active: 1,
                 persistent: false,
                 dirty: false,
@@ -1436,6 +1455,7 @@ pub fn server_status(interval: Duration, pretty: bool, graph: bool) -> ServerSta
             started: Instant::now(),
             p0: PREFILLED.load(Relaxed),
             d0: DECODED.load(Relaxed),
+            first_decode: None,
             active: 0,
             persistent: true,
             dirty: true,
@@ -1636,6 +1656,20 @@ mod tests {
         let _ = prefill_progress_style(1);
         let _ = prefill_progress_style(8);
         assert!(terminal_width() >= 1);
+    }
+
+    #[test]
+    fn first_decode_window_excludes_prefill() {
+        let start = Instant::now();
+        let first = start + Duration::from_millis(1900);
+        let tick = start + Duration::from_secs(2);
+        let (n, secs) = decode_window(1, 1, Some(first), start, tick);
+        assert_eq!(speed_line(123203, 1, 4096, n, 134.6, secs, true), None);
+        let (n, secs) = decode_window(11, 11, Some(first), start, tick);
+        assert_eq!(speed_line(123203, 11, 4096, n, 134.6, secs, true).as_deref(), Some("decode: 100.0 tok/s, 11 tok"));
+        assert_eq!(decode_window(2, 1, Some(first), tick, first + Duration::from_secs(2)), (1, 2.0));
+        assert_eq!(decode_window(211, 200, Some(first), tick, tick + Duration::from_secs(2)), (200, 2.0));
+        assert_eq!(decode_window(1, 1, None, start, tick), (0, 0.0));
     }
 
     #[test]
