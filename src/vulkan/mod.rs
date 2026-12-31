@@ -838,14 +838,14 @@ fn compute_family(q: &[vk::QueueFamilyProperties], gfx: bool) -> Option<usize> {
 impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
-        let q8_0_mmvq = std::env::var("STRATA_Q8_0_MMVQ").as_deref() == Ok("1");
+        let q8_0_mmvq = std::env::var("STRATA_Q8_0_MMVQ").ok();
         Self::new_with_kv(device, crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode(), q8_0_mmvq)
     }
     #[cfg(test)]
     fn new_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Vk> {
-        Self::new_with_kv(device, kv_k_mode, kv_v_mode, false)
+        Self::new_with_kv(device, kv_k_mode, kv_v_mode, Some("0".into()))
     }
-    fn new_with_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32, q8_0_mmvq: bool) -> anyhow::Result<Vk> {
+    fn new_with_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32, q8_0_mmvq: Option<String>) -> anyhow::Result<Vk> {
         // TurboQuant K/V modes (4..=6) now fit in <=48 KiB LDS across attn_prefill and are wired in
         // attn_prefill_gather; keep them opt-in (`STRATA_VK_TURBO=1`) until the Qwen3-4B case is verified.
         let ready = |m: u32| m < 4 || m == 7;  // f16, q8, q4, q2 and q5
@@ -1098,6 +1098,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
+        let q8_0_mmvq = q8_0_mmvq_policy(q8_0_mmvq.as_deref(), intel, dp4);
         let fuse_down = !intel;
         let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
         let gemv_wgs = if intel { 128 } else { 0 };
@@ -2174,6 +2175,27 @@ fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } 
 fn flush_span(t: &[u64], n: usize) -> u64 {
     if n == 0 || t.len() < 2 * n { return 0 }
     t[2 * n - 1].saturating_sub(t[0])
+}
+
+/// Select the private Q8_1 path once per device.
+fn q8_0_mmvq_policy(setting: Option<&str>, intel: bool, dp4: bool) -> bool {
+    dp4 && match setting {
+        Some("1") => true,
+        None => intel,
+        _ => false,
+    }
+}
+
+#[test]
+fn q8_0_mmvq_policy_respects_device_and_override() {
+    for intel in [false, true] {
+        for dp4 in [false, true] {
+            assert_eq!(q8_0_mmvq_policy(None, intel, dp4), intel && dp4);
+            assert!(!q8_0_mmvq_policy(Some("0"), intel, dp4));
+            assert_eq!(q8_0_mmvq_policy(Some("1"), intel, dp4), dp4);
+            assert!(!q8_0_mmvq_policy(Some("invalid"), intel, dp4));
+        }
+    }
 }
 
 /// GEMV column count: a multiple of 32 and of the type's block (a partial last super-block is read by the lanes
@@ -6660,7 +6682,7 @@ mod label_tests {
 
 #[test]
 fn vulkan_batch_quant_xq_q8_0_mmvq() -> anyhow::Result<()> {
-    let vk = match Vk::new_with_kv(0, 0, 0, true) {
+    let vk = match Vk::new_with_kv(0, 0, 0, Some("1".into())) {
         Ok(vk) => vk,
         Err(e) if format!("{e}") == "Vulkan init" => {
             eprintln!("SKIP: {e:#}");
