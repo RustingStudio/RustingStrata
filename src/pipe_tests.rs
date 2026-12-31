@@ -153,9 +153,16 @@ fn a_prompt_ends_the_session_only_when_a_slot_is_free() {
         for s in 0..3 { r.admit(s, s, 6); }
         let c: Vec<_> = (0..3).map(|s| r.client(s, s, 60, SOON)).collect();
         let tx = r.tx.clone();
-        let t = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(60)); chat(&tx); });
-        while r.s.chats.is_empty() { r.dispatch(); }
-        t.join().unwrap();
+        // Inject the prompt from the first session poll. With a fixed sleep
+        // all replies can finish before the prompt thread gets scheduled.
+        let mut sent = false;
+        while r.s.chats.is_empty() {
+            r.s.take(&r.jobs, r.s.wait(), &r.g, &r.stats);
+            r.s.dispatch(&mut r.g, &r.jobs, &r.tx, &r.stats, None, &mut || {
+                if !sent { chat(&tx); sent = true; }
+            });
+            assert!(r.s.decoding() > 0 || !r.s.chats.is_empty());
+        }
         // The session that took the prompt in: over at once, or only when a reply had ended and left its slot.
         assert_eq!(r.s.decoding() == 3, free, "a prompt with a free slot is not kept waiting, one without does not end the session");
         r.s.chats.clear();
