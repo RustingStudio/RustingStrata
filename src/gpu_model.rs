@@ -3823,13 +3823,15 @@ impl<'a> GpuModel<'a> {
         let (mut slots, mut full_slots, mut bytes, mut full_bytes, mut free_min) = (0, 0, 0, 0, usize::MAX);
         let mut mapped = false;
         let mut devices = Vec::new();
-        let mut part = Some(self);
+        let mut grew = false;
+        let mut part = Some(&mut *self);
         while let Some(g) = part {
             let can_reclaim = g.can_reclaim_experts();
             if let Some(cache) = g.cache.as_mut() {
                 let keep = reserve.unwrap_or(g.vram_margin);
                 if g.pf_arena.is_none() {
                     g.gpu.sync_freed()?;
+                    let old_slots = cache.slots();
                     let before = cache.slot_bytes_total();
                     let free_now = g.gpu.mem_info()?.0;
                     g.ledger.reconcile(free_now);
@@ -3858,6 +3860,7 @@ impl<'a> GpuModel<'a> {
                         crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free",
                             before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1, g.gpu.mem_info()?.0 >> 20);
                     }
+                    grew |= cache.slots() > old_slots;
                 }
                 mapped |= cache.mapped();
                 let free = g.gpu.mem_info()?.0;
@@ -3871,6 +3874,25 @@ impl<'a> GpuModel<'a> {
             part = g.next.as_deref_mut();
         }
         anyhow::ensure!(!devices.is_empty(), "this model has no expert cache to resize");
+        if grew {
+            // A CPU expert can round differently. Let active replies finish
+            // with their live KV, but never extend those prefixes on reuse.
+            let mut part = Some(&mut *self);
+            while let Some(g) = part {
+                g.forget_saved();
+                g.parked.clear();
+                g.reply_base.clear();
+                g.reply_mark = 0;
+                g.reply_kept = false;
+                for slot in &mut g.seqs {
+                    slot.saved_ids.clear();
+                    slot.checkpoints.clear();
+                    slot.reply_kept = false;
+                }
+                part = g.next.as_deref_mut();
+            }
+            crate::detail!("vram: cleared reusable prefixes after expert cache growth");
+        }
         if mapped {
             crate::say!("vram: the experts are read in place (STRATA_MAP_EXPERTS), so there are no slots to resize; only the still-free device memory is reported");
         }

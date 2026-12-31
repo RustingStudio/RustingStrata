@@ -137,6 +137,40 @@ fn a_state_saved_between_sessions_comes_back() {
     assert_eq!(got, want);
 }
 
+#[test]
+fn restored_experts_forget_partial_residency_prefixes_in_every_slot() {
+    let f = model_file(false, true);
+    let g = Gguf::open(&f.0).unwrap();
+    let m = Model::load(&g).unwrap();
+    let mut gm = load(&m, 4, 3).0;
+    gm.cache_ram = 32 << 20;
+    gm.vram_reserve(Some((4 << 30) + (300 << 10))).unwrap();
+    assert!(!gm.pipe_fits());
+    for slot in 0..3 {
+        gm.use_slot(slot);
+        let ids = prompt(slot, 7);
+        feed(&mut gm, &ids);
+        gm.stash(&ids).unwrap();
+    }
+    assert!(!gm.parked.is_empty());
+    assert!(gm.sys().is_some());
+    gm.vram_reserve(None).unwrap();
+    assert!(gm.pipe_fits());
+    assert!(gm.parked.is_empty());
+    for slot in 0..3 {
+        gm.use_slot(slot);
+        assert!(gm.parts().all(|p| p.saved_ids.is_empty() && p.checkpoints.is_empty()));
+        assert_eq!(gm.pos, 7);
+        assert_eq!(gm.cache_begin(&prompt(slot, 8), 7).unwrap(), 0);
+    }
+    gm.reset().unwrap();
+    let ids = prompt(2, 7);
+    feed(&mut gm, &ids);
+    gm.stash(&ids).unwrap();
+    gm.vram_reserve(None).unwrap();
+    assert_eq!(gm.saved_ids, ids, "no-op reserve must preserve the prefix");
+}
+
 /// What an image prompt leaves on the later cards (`pass` hands both on with the next step) does not reach a session.
 #[test]
 fn leftovers_of_an_image_prompt_on_later_cards() {

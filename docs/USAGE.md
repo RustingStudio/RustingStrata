@@ -756,7 +756,9 @@ folder. Under `--parallel` the slot ids are 0 to N-1, and a slot that is answeri
 what every program holds. It needs the admin key and the main engine. `null` or `{}` goes back to the `--vram-margin`
 the model loaded with.
 
-- Experts that lose their slot run on the CPU, so answers go on, slower.
+- Experts that lose their slot run on the CPU, so answers go on, slower. When the cache grows again,
+  the server drops reusable in-memory prefixes and checkpoints across all slots because CPU and GPU
+  experts can round differently. Active replies continue. The next request recomputes its prefix.
 - The answer has `status`, `reserve_mib`, `mapped`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`,
   `expert_cache_full_mib`, `vram_free_mib` and a `devices` list, or 400 with the reason.
 - `mapped: true` (`STRATA_MAP_EXPERTS`, see [HIP.md](HIP.md#integrated-gpus)) means the experts are read in place
