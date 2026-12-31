@@ -266,6 +266,9 @@ pub(crate) mod dev {
         cache_limit: usize,
         /// Host pages registered with the first GPU (`HostPins`).
         pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
+        /// Allocation-time `Part.bytes` charge for each non-arena `Part.ts` slot id `(d << SHIFT) | at`.
+        /// Ensures `release` subtracts the exact charge recorded at upload (e.g. raw F16 bytes rather than expanded F32).
+        slot_charges: std::collections::HashMap<u32, usize>,
         #[cfg(test)]
         arena_override: Option<bool>,
     }
@@ -1028,7 +1031,9 @@ pub(crate) mod dev {
             p.bytes += data.len();
             p.ts.push(t);
             if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
-            Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
+            let id = (d as u32) << SHIFT | (p.ts.len() as u32 - 1);
+            self.slot_charges.insert(id, data.len());
+            Some(id)
         }
         fn arena_on_part(&self, d: usize) -> bool {
             #[cfg(test)]
@@ -1060,7 +1065,9 @@ pub(crate) mod dev {
                 p.bytes += data.len();
                 p.ts.push(GpuTensor::new(ty, rows, cols, b).with_scale(scale));
                 crate::weights::cold(data);
-                return Some(p.ts.len() as u32 - 1);
+                let id = p.ts.len() as u32 - 1;
+                self.slot_charges.insert(id, data.len());
+                return Some(id);
             }
             if !self.arena_on_part(d) || crate::backend::upload_type(ty) != ty {
                 let id = self.upload_on(d, data, ty, rows, cols, scale);
@@ -1245,7 +1252,8 @@ pub(crate) mod dev {
                 let t = &mut self.parts[0].ts[(i & (1 << SHIFT) - 1) as usize];
                 let t = std::mem::replace(t, GpuTensor::new(t.ty, 0, 0, Buf::new(0, 0, ())));
                 out.push((m.len(), t.ptr));
-                self.parts[0].bytes -= m.len();
+                let charge = self.slot_charges.remove(&i).unwrap_or(m.len());
+                self.parts[0].bytes -= charge;
                 self.lent.push((i, k, t, now, uses));
             }
             if !out.is_empty() { self.res_gen += 1; self.placed_lru = None; }
@@ -1291,6 +1299,7 @@ pub(crate) mod dev {
                 let p = &mut self.parts[0];
                 p.ts[(i & (1 << SHIFT) - 1) as usize] = t;
                 p.bytes += m.len();
+                self.slot_charges.insert(i, m.len());
                 self.ex.insert(k, self.exs.len());
                 self.exs.push((i, k, now, uses));
                 done += m.len();
@@ -1303,8 +1312,10 @@ pub(crate) mod dev {
                 let p = &mut self.parts[0];
                 p.ts.push(GpuTensor::new(x.2, x.3, x.4, b).with_scale(x.5));
                 p.bytes += m.len();
+                let id = p.ts.len() as u32 - 1;
+                self.slot_charges.insert(id, m.len());
                 self.ex.insert(x.0, self.exs.len());
-                self.exs.push((p.ts.len() as u32 - 1, x.0, self.now, 0.0));
+                self.exs.push((id, x.0, self.now, 0.0));
                 done += m.len();
             }
             let _ = self.parts[0].be.sync();
@@ -1435,7 +1446,10 @@ pub(crate) mod dev {
             let mut held = std::collections::HashSet::new();
             for e in self.exs.iter().filter(|e| gpu_of(e.0) == d) {
                 let t = self.tensor(e.0);
-                let block = in_chunk(t.ptr).unwrap_or((t.ptr, t.bytes()));
+                let block = in_chunk(t.ptr).unwrap_or_else(|| {
+                    let charge = self.slot_charges.get(&e.0).copied().unwrap_or_else(|| t.bytes());
+                    (t.ptr, charge)
+                });
                 if self.pinned.contains(&e.1) { held.insert(block); continue; }
                 let (lk, stamp) = if route { self.looks_of(e.1) } else { (0, 0) };
                 let b = blocks.entry(block).or_default();
@@ -1449,6 +1463,7 @@ pub(crate) mod dev {
             self.placed_lru = None;
             for ((addr, len), (_, keys)) in order {
                 if freed >= bytes { break; }
+                let mut standalone_freed = 0usize;
                 for k in keys {
                     let p = self.ex.remove(&k).unwrap();
                     let (i, ..) = self.exs.swap_remove(p);
@@ -1456,10 +1471,18 @@ pub(crate) mod dev {
                     self.pending.remove(&i);
                     // The slot index stays taken: tensor ids are positions in `ts`.
                     let t = &mut self.parts[d].ts[(i & (1 << SHIFT) - 1) as usize];
-                    *t = GpuTensor::new(t.ty, 0, 0, Buf::new(0, 0, ()));
+                    let old = std::mem::replace(t, GpuTensor::new(t.ty, 0, 0, Buf::new(0, 0, ())));
+                    let recorded = self.slot_charges.remove(&i);
+                    if in_chunk(old.ptr).is_none() {
+                        standalone_freed += recorded.unwrap_or_else(|| old.bytes());
+                    }
                 }
-                self.parts[d].arena.retain(|(b, _)| b.addr() != addr);
-                freed += len;
+                if let Some(pos) = self.parts[d].arena.iter().position(|(b, _)| b.addr() == addr) {
+                    self.parts[d].arena.remove(pos);
+                    freed += len;
+                } else {
+                    freed += standalone_freed;
+                }
             }
             let p = &mut self.parts[d];
             p.bytes -= freed;
