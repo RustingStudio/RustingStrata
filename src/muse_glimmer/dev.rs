@@ -112,6 +112,9 @@ impl MuseDev {
         Some(me)
     }
 
+    /// Position of row 0 of the sliding-window caches.
+    pub fn swa_base(&self) -> usize { self.base }
+
     /// An empty cache of `rows` in VRAM, else in host memory. A global one counts against `vram_max`, less the `freed`
     /// bytes it replaces.
     fn cache(&self, be: &dyn Backend, rows: usize, window: bool, freed: usize) -> anyhow::Result<Kv> {
