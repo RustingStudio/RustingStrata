@@ -28,7 +28,7 @@ void main() {
         p.q.v[offset / 4 + 1] = pack4(q[4], q[5], q[6], q[7]);
         if ((i & 31) == 0) {
             F32 scales = F32(uint64_t(p.q) + gl_NumWorkGroups.y * p.n);
-            scales.v[offset / 32] = unpackHalf2x16(packHalf2x16(vec2(d, 0.0))).x;
+            scales.v[offset / 32] = rh(d);  // Preserve half rounding on drivers that fold pack followed by unpack.
         }
         return;
     }
