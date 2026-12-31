@@ -407,6 +407,8 @@ pub trait Backend: Send {
     }
     /// The GPU's name as the driver reports it.
     fn device(&self) -> String;
+    /// Tells physical cards apart: equal for two backends on one card. None when the driver does not say.
+    fn card_id(&self) -> Option<[u8; 16]> { None }
     /// Create a lightweight handle sharing the same underlying GPU device/context for an auxiliary draft model.
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
         anyhow::bail!("backend {} does not support device sharing", self.name())
@@ -546,6 +548,9 @@ pub trait Backend: Send {
     /// Run the ops `f` queues as the graph recorded under `key`, recording it on first use. `f` runs only when
     /// recording, so its ops must read per-call values from device memory.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>;
+    /// Graphs kept now, and calls of `graph` so far that replayed one, and that ran `f` because no more are kept.
+    #[cfg(test)]
+    fn graph_counts(&self) -> [u64; 3] { [0; 3] }
     /// Free the graph recorded under `key`, if there is one. For a caller whose keys change as it runs (a graph holds
     /// device memory, and CUDA stops recording at a fixed number of them).
     fn graph_drop(&self, _key: u64) -> anyhow::Result<()> { Ok(()) }

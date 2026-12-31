@@ -1068,6 +1068,8 @@ struct VisionGpu {
 }
 
 static GPU_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Set by `close_gpu`, until the next `use_gpu`.
+static GPU_CLOSED: AtomicBool = AtomicBool::new(false);
 /// The target and backend, opened at the first image. Encodes take turns on it.
 static GPU: Mutex<VisionGpu> = Mutex::new(VisionGpu { at: None, backend: None });
 
@@ -1087,8 +1089,12 @@ pub fn use_gpu(kind: Option<String>, device: usize, margin: usize) {
         let VisionGpu { at, backend } = &mut *g;
         apply_use_gpu(at, backend, kind, device, margin);
         GPU_ENABLED.store(true, Relaxed);
+        GPU_CLOSED.store(false, Relaxed);
     }
 }
+
+/// Keep the encoders off the GPU from their next operation on: a card failed and its state is unknown.
+pub fn close_gpu() { GPU_CLOSED.store(true, Relaxed) }
 
 /// Whether GPU vision encoding is enabled (`use_gpu` was called and `STRATA_VISION_CPU` is not set).
 pub fn gpu_enabled() -> bool { GPU_ENABLED.load(Relaxed) }
@@ -1125,6 +1131,8 @@ fn gpu_failure<B>(backend: &mut Option<B>, off: &AtomicBool, error: &anyhow::Err
 fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>) -> Option<T> {
     if !GPU_ENABLED.load(Relaxed) || off.load(Relaxed) { return None; }
     let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    // Asked with the lock held: an operation that waited for it does not start any more.
+    if GPU_CLOSED.load(Relaxed) { return None; }
     let VisionGpu { at, backend } = &mut *g;
     let (kind, device, margin) = at.as_ref()?;
     if backend.is_none() {

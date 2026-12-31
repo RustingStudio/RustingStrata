@@ -672,6 +672,16 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 - From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
   load can then differ at near-ties from the same request run alone.
 - An image request (`--mmproj`) takes a slot too. See [VISION.md](VISION.md).
+- `STRATA_PIPE_DECODE=1` (off by default, experimental): on a `--device` split the cards decode for different requests at
+  the same time, each request's step passing from card to card. Every request then runs the forward it would run alone,
+  not the batched one.
+  - It needs CUDA, a different card for each part of the split, `--parallel` above 1, and every expert in VRAM. It is not
+    used with `--rpc`, dense streaming, a LoRA that stays on the host, a control vector, paged K/V, `STRATA_KV_HOST` or
+    host-mapped experts. If the model cannot do it at load, a line says so and decode runs as without it.
+  - It helps when two or more requests decode at once. While only one does, or an image request holds a slot, the steps
+    run one after another.
+  - If a card fails, the requests that were decoding get an error and their slots are cleared. If the cards cannot be
+    brought back to a known state, the server ends with status 1.
 
 ### Models outside the main engine
 
@@ -852,6 +862,7 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 | `STRATA_DFLASH_Q8=1` | Writes and reads `model-dflash-q8_0.gguf` for a converted DFlash draft. |
 | `STRATA_DFLASH_RECONVERT=1`, `STRATA_DFLASH_BLOCK=N` | Converts the DFlash checkpoint again. Fixes the DFlash block size. |
 | `STRATA_BATCH_MIN` | Requests decoding at once from which `--parallel` uses the batched forward. |
+| `STRATA_PIPE_DECODE=1` | `--parallel` on a CUDA `--device` split: the cards decode for different requests at the same time. See [Parallel requests](#parallel-requests). |
 | `STRATA_VISION_CPU=1` | Keeps the image encoder on the CPU with `--gpu`. See [VISION.md](VISION.md). |
 | `STRATA_IMAGE_MIN_TOKENS=N`, `STRATA_IMAGE_MAX_TOKENS=N` | Image token budget. A smaller image is scaled up to at least N tokens, a bigger one down to at most N. See [VISION.md](VISION.md). |
 | `STRATA_VERBOSE=1` | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |

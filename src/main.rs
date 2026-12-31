@@ -17,6 +17,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Ordering::Relaxed, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 
 mod stream_cli;
+#[cfg(test)]
+mod pipe_tests;
 
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
@@ -756,6 +758,12 @@ impl Runner<'_> {
     fn with_vram_room<T>(&mut self, need: usize, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
         match self {
             Runner::Gpu(g) => g.with_vram_room(need, f),
+            // The request's own thread uses the card here, not the model's.
+            Runner::Slot(c) => {
+                c.check()?;
+                anyhow::ensure!(!c.failing.load(Relaxed), "a card failed and is being cleared: send the request again");
+                f()
+            }
             _ => f(),
         }
     }
@@ -6762,6 +6770,8 @@ enum Job {
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
     /// The request is done with its slot.
     Done(usize),
+    /// A step of a session was answered (`Sched::pipe`). Sent before the answer, so before the slot's next job.
+    Landed(rusting_strata::gpu_model::pipe::PipeSeat),
     /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
     Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
     /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
@@ -6789,10 +6799,13 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
-/// the chat, after that wait.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, #[cfg(feature = "cvec")] cvec: bool, conn: Option<TcpStream>, started: Option<Instant> }
+/// the chat, after that wait. `lost`: the model refuses all work (`GpuModel::reload_flag`).
+/// `failing`: a card failed and that is not cleared yet (`failing_flag`).
+struct Client { tx: std::sync::mpsc::Sender<Job>, lost: std::sync::Arc<std::sync::atomic::AtomicBool>, failing: std::sync::Arc<std::sync::atomic::AtomicBool>, slot: Option<usize>, owner: u64, #[cfg(feature = "cvec")] cvec: bool, conn: Option<TcpStream>, started: Option<Instant> }
 
 impl Client {
+    /// An error once the model refuses all work.
+    fn check(&self) -> anyhow::Result<()> { anyhow::ensure!(!self.lost.load(Relaxed), rusting_strata::gpu_model::pipe::RELOAD); Ok(()) }
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
         #[cfg(feature = "cvec")] let cvec = self.cvec;
@@ -6806,6 +6819,7 @@ impl Client {
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        self.check()?;
         if let Some(s) = self.slot.take() { let _ = self.tx.send(Job::Done(s)); }
         let (back, r) = std::sync::mpsc::channel();
         let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6826,6 +6840,7 @@ impl Client {
         Ok((logits, reused))
     }
     fn step(&mut self, token: u32, logits: bool) -> anyhow::Result<(u32, Vec<f32>)> {
+        self.check()?;
         let slot = self.slot.context("step before chat")?;
         let (back, r) = std::sync::mpsc::channel();
         self.tx.send(Job::Step { slot, token, logits, back }).map_err(|_| anyhow::anyhow!("model gone"))?;
@@ -6852,6 +6867,8 @@ struct Sched {
     since: Option<Instant>,
     /// `Job::Slot`s, run before the next prefill.
     slot_jobs: Vec<Job>,
+    /// See `wants_pipe`.
+    piped: bool,
 }
 
 impl Sched {
@@ -6881,9 +6898,16 @@ impl Sched {
         let mut got: Vec<Job> = jobs.recv_timeout(wait).into_iter().collect();
         got.extend(jobs.try_iter());
         if got.iter().any(|j| matches!(j, Job::Done(_))) { checkpoint_profiles(g); }
+        self.sort(got, &|s| idle_slot(g, s), stats);
+    }
+
+    /// File the jobs that came. `idle`: what a slot shows once it is free.
+    fn sort(&mut self, got: Vec<Job>, idle: &dyn Fn(usize) -> serve::SlotSnapshot, stats: &std::sync::Mutex<serve::Stats>) {
         for j in got {
             match j {
-                Job::Done(s) => { stats.lock().unwrap().slot_list[s] = idle_slot(g, s); self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
+                Job::Done(s) => { stats.lock().unwrap().slot_list[s] = idle(s); self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
+                // Of a session that has ended.
+                Job::Landed(_) => {}
                 Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
                 j @ (Job::Slot { .. } | Job::Vram { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
@@ -6892,6 +6916,104 @@ impl Sched {
     }
 
     fn ready(&self) -> bool { self.since.is_some_and(|t| self.steps.len() >= self.decoding() || t.elapsed() >= Self::GATHER) }
+
+    /// Whether steps go through `pipe`: `STRATA_PIPE_DECODE=1` and a model that can decode over its split at load.
+    fn wants_pipe(g: &GpuModel) -> bool {
+        if !std::env::var("STRATA_PIPE_DECODE").is_ok_and(|v| v == "1") { return false; }
+        if !g.pipe_fits() { say!("STRATA_PIPE_DECODE: this model, its split or its placement does not allow it, decoding as without it"); }
+        g.pipe_fits()
+    }
+
+    /// Run the steps that came: over the split at once if this server does that, else shared forwards (`run`).
+    fn dispatch(&mut self, g: &mut GpuModel, jobs: &std::sync::mpsc::Receiver<Job>, tx: &std::sync::mpsc::Sender<Job>, stats: &std::sync::Mutex<serve::Stats>,
+                end: Option<Instant>, poll: &mut dyn FnMut()) {
+        if !self.pipe(g, jobs, tx, stats, end, poll) && self.ready() { self.run(g); }
+    }
+
+    /// The decoding slots' share between two forwards of a prompt, until `end`. An error once the model refuses all work:
+    /// the prompt ends there.
+    fn between(&mut self, g: &mut GpuModel, jobs: &std::sync::mpsc::Receiver<Job>, tx: &std::sync::mpsc::Sender<Job>, stats: &std::sync::Mutex<serve::Stats>, end: Instant) -> anyhow::Result<()> {
+        while !g.must_reload() && self.decoding() > 0 && Instant::now() < end {
+            self.take(jobs, self.wait().min(end.saturating_duration_since(Instant::now())), g, stats);
+            self.dispatch(g, jobs, tx, stats, Some(end), &mut || {});
+        }
+        anyhow::ensure!(!g.must_reload(), rusting_strata::gpu_model::pipe::RELOAD);
+        Ok(())
+    }
+
+    /// The model refuses all work: answer what waits, and what comes meanwhile, with that error, without the model.
+    fn refuse(&mut self, g: &GpuModel, jobs: &std::sync::mpsc::Receiver<Job>, stats: &std::sync::Mutex<serve::Stats>) {
+        self.take(jobs, Duration::from_millis(5), g, stats);
+        let err = || anyhow::anyhow!(rusting_strata::gpu_model::pipe::RELOAD);
+        for (.., back) in std::mem::take(&mut self.steps) { let _ = back.send(Err(err())); }
+        self.since = None;
+        for j in self.chats.drain(..).chain(std::mem::take(&mut self.slot_jobs)) {
+            match j {
+                Job::Chat { back, .. } | Job::Image { back, .. } => { let _ = back.send(Err(err())); }
+                Job::Slot { back, .. } | Job::Vram { back, .. } => { let _ = back.send(Err(err())); }
+                Job::Step { .. } | Job::Done(_) | Job::Landed(_) => unreachable!("sorted elsewhere"),
+            }
+        }
+    }
+
+    /// Slots of a `--device` split decode at once, each on another card (`GpuModel::pipe_session`). False: this server
+    /// does not do that (`wants_pipe`), or no step waits.
+    /// Then every step is the forward of one row that `--parallel 1` runs for it, never `step_rows`, so a reply does not
+    /// depend on what else runs: in a session, or slot after slot while one slot decodes alone, an image slot is held,
+    /// or the model cannot hold a session for now (experts that lost their VRAM, a control vector).
+    /// A session goes on over the slots' next steps until work comes that needs the whole model, or `end`.
+    /// `end`: called between two forwards of a prompt, which take everything but decode steps after it.
+    /// `poll` takes in the requests that come meanwhile.
+    fn pipe(&mut self, g: &mut GpuModel, jobs: &std::sync::mpsc::Receiver<Job>, tx: &std::sync::mpsc::Sender<Job>, stats: &std::sync::Mutex<serve::Stats>,
+            end: Option<Instant>, poll: &mut dyn FnMut()) -> bool {
+        if !self.piped || self.steps.is_empty() { return false; }
+        // K/V grows here, on the whole model. A slot whose K/V cannot fails alone (as in `run`).
+        self.steps.retain(|b| match g.kv_step(b.0) { Ok(()) => true, Err(err) => { let _ = b.3.send(Err(err)); false } });
+        if self.decoding() < 2 || !g.pipe_fits() || (0..self.held.len()).any(|s| self.held[s] && g.slot_shifted(s)) || self.steps.iter().any(|b| g.slot_position(b.0) >= g.ctx()) {
+            for (sl, token, want, back) in std::mem::take(&mut self.steps) {
+                g.use_slot(sl);
+                let _ = back.send(if want { g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, l)) } else { g.step_greedy(token).map(|t| (t, vec![])) });
+            }
+            self.since = None;
+            return true;
+        }
+        // Saved states and owners do not change while slots only decode.
+        let idle: Vec<_> = (0..g.slots()).map(|i| idle_slot(g, i)).collect();
+        let mut ended = false;
+        let done = |back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>, seat, answer| { let _ = tx.send(Job::Landed(seat)); let _ = back.send(answer); };
+        let mut first = true;
+        let r = g.pipe_session(&done, |line| loop {
+            // Before each round of steps but the first, so that every session gets on.
+            let over = end.is_some_and(|e| Instant::now() >= e);
+            // A prompt waits only for a free slot, and one with none does not end the session.
+            let whole = end.is_none() && (!self.slot_jobs.is_empty() || !self.chats.is_empty() && self.held.iter().any(|h| !h));
+            if line.failed() || !std::mem::take(&mut first) && (over || whole || self.decoding() < 2) { break; }
+            for (slot, token, want, back) in std::mem::take(&mut self.steps) {
+                // A push fails only when the first card's thread is gone: `back` goes, and the request ends.
+                if line.takes(slot) { let _ = line.push(slot, token, want, back); } else { self.steps.push((slot, token, want, back)); }
+            }
+            // K/V that has to grow.
+            if !self.steps.is_empty() { break; }
+            let wait = end.map_or(Duration::from_millis(5), |e| e.saturating_duration_since(Instant::now()).min(Duration::from_millis(5)));
+            let mut got: Vec<Job> = jobs.recv_timeout(wait).into_iter().collect();
+            got.extend(jobs.try_iter());
+            got.retain(|j| if let Job::Landed(seat) = j { line.landed(*seat); false } else { true });
+            ended |= got.iter().any(|j| matches!(j, Job::Done(_)));
+            self.sort(got, &|s| idle[s].clone(), stats);
+            // A card can fail during the wait: no request starts before that is cleared, or refused for good.
+            if line.failed() { break; }
+            poll();
+        });
+        self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
+        if ended { checkpoint_profiles(g); }
+        // The requests have their errors already. A slot that was reset has nothing saved any more.
+        if let Err(e) = r {
+            say!("decode over the split: {e:#}");
+            let st = &mut stats.lock().unwrap().slot_list;
+            for i in (0..self.held.len()).filter(|&i| !self.held[i]) { st[i] = idle_slot(g, i); }
+        }
+        true
+    }
 
     /// One forward over the oldest steps (with more than `STEP_ROWS` slots decoding, each waits its turn), in slot order
     /// (fewer graphs to capture).
@@ -6949,20 +7071,22 @@ impl Serving {
         std::thread::scope(|sc| {
             // Owned here, so that a panic drops the queued jobs' reply channels and the request threads end (the
             // scope then joins them and the panic goes on).
-            let (jobs, mut s) = (jobs, Sched { held: vec![false; n], freed: vec![0; n], who: vec![0; n], ..Default::default() });
+            let (jobs, mut s) = (jobs, Sched { held: vec![false; n], freed: vec![0; n], who: vec![0; n], piped: Sched::wants_pipe(g), ..Default::default() });
             let mut open = true;
-            loop {
-                while open && wake.is_none() && next.lock().unwrap().is_none() {
+            let (lost, failing) = (g.reload_flag(), g.failing_flag());
+            // Start the requests that came, each on its own thread.
+            let intake = |open: &mut bool, wake: &mut Option<_>| {
+                while *open && wake.is_none() && next.lock().unwrap().is_none() {
                     let parked = self.parked.lock().unwrap().take();
                     match parked.map_or_else(|| rx.try_recv(), Ok) {
                         // A chat request names another model: it waits while the replies in progress end.
-                        Ok(x) if let Some(p) = self.other(&x.1, Some(target)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
+                        Ok(x) if let Some(p) = self.other(&x.1, Some(target)) => { *self.parked.lock().unwrap() = Some(x); *wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
-                            let (tx, tok, tpl, jinja, name, target, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
+                            let (tx, lost, failing, tok, tpl, jinja, name, target, next, live, last) = (tx.clone(), lost.clone(), failing.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None }), tok, tpl, jinja, name, target };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, lost, failing, slot: None, owner: 0, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None }), tok, tpl, jinja, name, target };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -6976,9 +7100,24 @@ impl Serving {
                             });
                         }
                         Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => open = false,
+                        Err(TryRecvError::Disconnected) => *open = false,
                     }
                 }
+            };
+            let mut failed: Option<Instant> = None;
+            loop {
+                // Nothing runs any more (`GpuModel::must_reload`): the requests get their errors, then the process ends, as
+                // for a lost device, and a service manager starts it again.
+                // No request starts any more: `intake` is not reached, and what waits in the queue ends with the process.
+                if g.must_reload() {
+                    if gave_up(*failed.get_or_insert_with(Instant::now), live.load(Relaxed)) {
+                        say!("a GPU failure left the model in an unknown state: exiting with status 1 (restart the server)");
+                        std::process::exit(1);
+                    }
+                    s.refuse(g, &jobs, &self.stats);
+                    continue;
+                }
+                intake(&mut open, &mut wake);
                 if open && self.stopped() { say!("stopped"); open = false; }
                 // Once a load or unload is requested, stop dispatching queued requests and drain every worker before
                 // returning the action to the model loop. This keeps the runner alive through active generations.
@@ -7064,10 +7203,7 @@ impl Serving {
                                 for (sl, _) in &adm { st.slot_list[*sl].advance(g.slot_position(*sl)); }
                             }
                             let end = Instant::now() + t0.elapsed();
-                            while s.decoding() > 0 && Instant::now() < end {
-                                s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())), g, &self.stats);
-                                if s.ready() { s.run(g); }
-                            }
+                            s.between(g, &jobs, &tx, &self.stats, end)?;
                             t0 = Instant::now();
                             Ok(())
                         };
@@ -7125,7 +7261,7 @@ impl Serving {
                     }
                     gpu_model_stats(g, &mut self.stats.lock().unwrap());
                 }
-                if s.ready() { s.run(g); }
+                s.dispatch(g, &jobs, &tx, &self.stats, None, &mut || intake(&mut open, &mut wake));
             }
         });
         match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
@@ -7505,12 +7641,15 @@ impl Drop for OwnState {
 }
 
 fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
-    // Over every device of a layer split (issue #205).
-    s.vram = g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64)));
+    // Over every device of a layer split (issue #205). Unknown once the cards must not be asked any more.
+    s.vram = if g.must_reload() { None } else { g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64))) };
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
 }
+
+/// Whether to end the process after a failure at `since`: once no request is live, or after 10 s.
+fn gave_up(since: Instant, live: usize) -> bool { live == 0 || since.elapsed() >= Duration::from_secs(10) }
 
 fn idle_slot(g: &GpuModel, i: usize) -> serve::SlotSnapshot {
     let (saved, owner) = g.slot_saved(i);
