@@ -3492,10 +3492,105 @@ fn router_topk_sigmoid_matches_cpu() {
     }
 }
 
+#[test]
+fn minicpm5_cuda_projections_match_individual_gemv() {
+    for (name, gpu) in common::backends() {
+        if name != "cuda" { continue; }
+        let g = &*gpu;
+        let matrix = |ty, rows, cols, seed| {
+            GpuTensor::new(ty, rows, cols, up(g, &random_tensor(ty, rows, cols, seed)))
+        };
+        let x = up(g, &xs(4096));
+        let xq = g.zeros::<u8>(4096 * 9 / 8).unwrap();
+        let check = |w: &GpuTensor, dst: &rusting_strata::backend::Buf| {
+            let reference = g.zeros::<f32>(w.rows).unwrap();
+            g.gemv(w, x.addr(), reference.addr()).unwrap();
+            let a = down::<f32>(g, &reference);
+            let b = down::<f32>(g, dst);
+            assert!(a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{:?} {}x{}", w.ty, w.rows, w.cols);
+        };
+        g.quant_xq(x.addr(), 2048, 2048, 1, xq.addr()).unwrap();
+        let q = matrix(GgmlType::Q4K, 4096, 2048, 42);
+        let k = matrix(GgmlType::Q4K, 256, 2048, 43);
+        let gate = matrix(GgmlType::Q4K, 4096, 2048, 44);
+        for ty in [GgmlType::Q4K, GgmlType::Q6K] {
+            let v = matrix(ty, 256, 2048, 45);
+            let w = [&q, &k, &v, &gate];
+            let out = w.map(|m| g.zeros::<f32>(m.rows).unwrap());
+            assert!(g.minicpm5_qkvg(w, xq.addr(), out.each_ref().map(|b| b.addr())).unwrap());
+            for (m, dst) in w.into_iter().zip(&out) { check(m, dst); }
+        }
+        let o = matrix(GgmlType::Q4K, 2048, 4096, 46);
+        let dst = g.zeros::<f32>(o.rows).unwrap();
+        g.quant_xq(x.addr(), o.cols, o.cols, 1, xq.addr()).unwrap();
+        g.gemvq(&o, x.addr(), o.cols, xq.addr(), dst.addr(), o.rows, 1).unwrap();
+        check(&o, &dst);
+    }
+}
+
+#[test]
+fn minicpm5_cuda_rotates_heads_and_packs_gate() {
+    for (name, gpu) in common::backends() {
+        if name != "cuda" { continue; }
+        let g = &*gpu;
+        let (nh, nkv, hd, nt) = (32, 2, 128, 3);
+        let step = up(g, &[32765i32, 1]);
+        let gate = xs(nh * hd * nt);
+        let dg = up(g, &gate);
+        for nr in [64, 128] {
+            let heads = |n| up(g, &xs(n * hd * nt));
+            let (q, k, qr, kr) = (heads(nh), heads(nkv), heads(nh), heads(nkv));
+            let packed = g.zeros::<f32>(2 * gate.len()).unwrap();
+            assert!(g.minicpm5_rope(q.addr(), k.addr(), dg.addr(), packed.addr(), hd, nh, nkv, nt, nr, step.addr(), 10000.).unwrap());
+            for (dst, reference, n) in [(&q, &qr, nh), (&k, &kr, nkv)] {
+                g.rope_neox(reference.addr(), hd, nt * n, n, nr, step.addr(), 10000.).unwrap();
+                let (a, b) = (down::<f32>(g, dst), down::<f32>(g, reference));
+                assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "nr={nr}, heads={n}");
+            }
+            for (pair, src) in down::<f32>(g, &packed).chunks_exact(2 * hd).zip(gate.chunks_exact(hd)) {
+                assert_eq!(&pair[hd..], src);
+            }
+        }
+    }
+}
+
+#[test]
+fn minicpm5_cuda_experts_match_generic() {
+    for (name, gpu) in common::backends() {
+        if name != "cuda" { continue; }
+        let g = &*gpu;
+        let ids = up(g, &[2i32, 0, 1, -1, 0, 2, 1, 1, 0, 2, 2, 0, 1, 1, 0, 2]);
+        for (ty, rows, cols, pair) in [(GgmlType::Q4K, 512, 2048, true),
+                                       (GgmlType::Q4K, 2048, 512, false),
+                                       (GgmlType::Q6K, 2048, 512, false)] {
+            let planes = if pair { 2 } else { 1 };
+            let nt = if pair { 1 } else { 16 };
+            let stride = rows * ty.row_bytes(cols as u64);
+            let weights = up(g, &random_tensor(ty, 3 * planes * rows, cols, 751));
+            let x = up(g, &xs(nt * cols));
+            let xq = g.zeros::<u8>(nt * cols * 9 / 8).unwrap();
+            g.quant_xq(x.addr(), cols, cols, nt, xq.addr()).unwrap();
+            let run = |q| {
+                let out = g.zeros::<f32>(16 * planes * rows).unwrap();
+                let second = pair.then_some(((3 * stride) as i64, (16 * rows * 4) as i64));
+                g.moe_gemv(ty, rows, cols, weights.addr(), stride, ids.addr(), 16, x.addr(), cols,
+                           16 / nt, out.addr(), second, q).unwrap();
+                down::<f32>(g, &out)
+            };
+            let (a, b) = (run(0), run(xq.addr()));
+            assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "{ty:?} {cols}");
+        }
+    }
+}
+
 /// MiniCPM5 ranks with a bias but weights with the unbiased sigmoid probabilities, and gates attention separately.
 #[test]
 fn minicpm5_cuda_router_and_gate_match_cpu() {
-    let (n, k, t) = (17usize, 4usize, 3usize);
+    minicpm5_router_and_gate(17, 4, 3);
+    minicpm5_router_and_gate(160, 16, 3);
+}
+
+fn minicpm5_router_and_gate(n: usize, k: usize, t: usize) {
     let logits = xs(t * n);
     let bias: Vec<f32> = (0..n).map(|i| ((i * 7 % n) as f32 - 8.0) * 0.12).collect();
     for (bk, gpu) in common::backends() {

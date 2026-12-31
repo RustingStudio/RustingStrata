@@ -7138,20 +7138,22 @@ impl<'a> GpuModel<'a> {
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
                     ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
                         "MiniCPM5 decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
-                    g.batch(&mut || {
-                        mv2(q, k, "qg", "kraw")?;
-                        mv(v, "h", ne, "v", kv)?;
-                        mv(gate, "h", ne, "q", nh * hd)
-                    })?;
-                    if use_rope {
-                        g.rope_neox(p("qg"), hd, nt * nh, nh, c.n_rot, rope, c.rope_base)?;
-                        g.rope_neox(p("kraw"), hd, nt * nkv, nkv, c.n_rot, rope, c.rope_base)?;
+                    if nt != 1 || !g.minicpm5_qkvg([q, k, v, gate], p("hq"), [p("q"), p("kraw"), p("v"), p("att")])? {
+                        g.batch(&mut || {
+                            mv2(k, v, "kraw", "v")?;
+                            mv2(q, gate, "q", "att")
+                        })?;
                     }
+                    // Once the gate has been packed into qg, its source can hold the attention result.
+                    let packed = use_rope && g.minicpm5_rope(p("q"), p("kraw"), p("att"), p("qg"), hd, nh, nkv, nt, c.n_rot, rope, c.rope_base)?;
+                    let out = if packed { "att" } else { "qg" };
+                    let xq = if packed && g.gemv_input(o.ty) == crate::backend::GemvInput::Q8_32 { p("attq") } else { 0 };
                     g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
-                    g.attn_decode_q(p("qg"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step,
-                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
-                    g.sigmoid_mul(p("att"), p("q"), nt * nh * hd)?;
-                    mv(o, "att", nh * hd, "mix", ne)?;
+                    let aq = g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if packed { p("qg") } else { 0 }, p(out), p("attp"), step,
+                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, xq, 0, 0, 0, 0)?;
+                    if !packed { g.sigmoid_mul(p(out), p("att"), nt * nh * hd)?; }
+                    if aq != 0 { g.gemvq(o, p(out), nh * hd, aq, p("mix"), ne, nt)?; }
+                    else { mv(o, out, nh * hd, "mix", ne)?; }
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);

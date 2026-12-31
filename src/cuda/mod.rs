@@ -1224,7 +1224,8 @@ impl Gpu {
         let carveout_mode = carveout_mode();
         for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_kv_rows".to_string(), "nemo_attn_tc".to_string(), "nemo_read".to_string(), "nemo_write".to_string(), "nemo_kv".to_string(), "nemo_attn".to_string(), "nemo_attn_chunk".to_string(),
             "nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
-            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "cascade_conv".to_string(), "cascade_scan".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "rms_norm_rope_pairs".to_string()]) {
+            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "cascade_conv".to_string(), "cascade_scan".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(),
+            "rope_neox_qk".to_string(), "cpm_gu".to_string(), "cpm_d4".to_string(), "cpm_d6".to_string(), "cpm_qkvg".to_string(), "cpm_out".to_string(), "rms_norm_rope_pairs".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1699,6 +1700,10 @@ impl Gpu {
         }
         // One token: gemv, whose kernel has no nt branches (gemvn's nt = 4 path costs it registers).
         if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
+            if w.ty == GgmlType::Q4K && w.cols == 4096 && w.rows == 2048 && z == 1 && xq != 0 {
+                launch!(self, "cpm_out", cfg(((w.rows / 4) as u32, 1), 128, 0), w.ptr, xq, y, w.scale);
+                return Ok(());
+            }
             launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
             return Ok(());
         }
@@ -2560,6 +2565,22 @@ impl Backend for Gpu {
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
+        // MiniCPM5's single-token top-16: fully populated warps and prequantized activations.
+        if k == 16 && (stride as i64) >= 0 && xq != 0 {
+            let shape = match (ty, rows, cols, xg, pair.is_some()) {
+                (GgmlType::Q4K, 512, 2048, 16, true) => Some(("cpm_gu", 2)),
+                (GgmlType::Q4K, 2048, 512, 1, false) => Some(("cpm_d4", 4)),
+                (GgmlType::Q6K, 2048, 512, 1, false) => Some(("cpm_d6", 4)),
+                _ => None,
+            };
+            if let Some((name, nr)) = shape {
+                let (w2, y2) = pair.unwrap_or((0, 0));
+                let mut c = cfg(((rows / (4 * nr)) as u32, 16), 128, 0);
+                if pair.is_some() { c.grid_dim.2 = 2; }
+                launch!(self, name, c, w, ids, stride as i64, y, w2, y2, xq);
+                return Ok(());
+            }
+        }
         let (mut c, mut rpw) = Self::gemv_cfg(ty, rows, cols, k);
         // At least 2 rows per warp: an expert's x quantization (once per block) then covers 2 * warps rows.
         if rpw == 1 && !Self::float_ty(ty) {
@@ -2690,6 +2711,24 @@ impl Backend for Gpu {
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
         launch!(self, "l2_norm", cfg((rows as u32, 1), 128, 0), x, n as i32, per as i32, stride as i32, eps);
         Ok(())
+    }
+
+    fn minicpm5_qkvg(&self, w: [&GpuTensor; 4], xq: u64, out: [u64; 4]) -> anyhow::Result<bool> {
+        let [q, k, v, gate] = w;
+        if xq == 0 || w.iter().any(|a| a.cols != 2048 || a.scale != 1.0 || a.adapter.is_some())
+            || [q.rows, k.rows, v.rows, gate.rows] != [4096, 256, 256, 4096]
+            || [q, k, gate].iter().any(|a| a.ty != GgmlType::Q4K)
+            || !matches!(v.ty, GgmlType::Q4K | GgmlType::Q6K) { return Ok(false); }
+        launch!(self, "cpm_qkvg", cfg((8704 / 4, 1), 128, 0), q.ptr, k.ptr, v.ptr, gate.ptr,
+            out[0], out[1], out[2], out[3], xq, (v.ty == GgmlType::Q6K) as i32);
+        Ok(true)
+    }
+
+    fn minicpm5_rope(&self, q: u64, k: u64, gate: u64, packed: u64, hd: usize, nh: usize, nkv: usize, nt: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<bool> {
+        if n_rot < 2 || nt == 0 { return Ok(false); }
+        let fr = self.rope_fr(base, n_rot)?;
+        launch!(self, "rope_neox_qk", cfg((nt as u32, (nh + nkv) as u32), (n_rot / 2) as u32, 0), q, k, hd as i32, nh as i32, nkv as i32, n_rot as i32, gate, packed, step, base, fr);
+        Ok(true)
     }
 
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
