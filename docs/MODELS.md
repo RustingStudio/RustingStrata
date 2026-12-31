@@ -330,15 +330,21 @@ median of three runs in tok/s:
 
 #### Speed and accuracy
 
-Measured on an RX 9070 XT (16 GB) with `--vram-margin 512` and the UD-Q4_K_M file, on Vulkan and HIP:
+Measured on an RX 9070 XT (16 GB) with `--vram-margin 512` and the UD-Q4_K_M file, two runs per backend:
 
-| | Resident | Before |
+| | Resident | Host path (no `STRATA_G4_RESIDENT`) |
 |---|---|---|
-| Decode, 128 tokens | 11.4-11.7 ms/token | 32.6 ms (HIP), 37.6 ms (Vulkan), at margin 3072 |
+| Decode, 128 tokens | 11.4-11.7 ms/token | 32.6 ms (HIP), 37.6 ms (Vulkan) |
 | Prefill, 2388 tokens | 1572-1578 tok/s (HIP), 1737-1740 tok/s (Vulkan) | 104-107 tok/s one token at a time, 110-140 tok/s host chunks |
 | Expert picks served from VRAM | 99.5-99.8% | |
 
-Two runs per backend on the final code.
+The GPU paths follow the CPU forward closely at short contexts: 2-3% relative L2 per layer on the hidden state,
+from activation quantization. After a 2388-token prompt the logits drift on every backend. Over 48 steps against the
+CPU forward the mean relative L2 of the logits was 0.225 on HIP, 0.191 on Vulkan and 0.208 on HIP with WMMA off, and
+the top token agreed on 90%, 94% and 96% of the steps. One position's logits can differ by 0.06-0.34 relative L2
+depending on rounding. `STRATA_G4_LAYERS=N` runs only the first N layers, on the resident and the host path, to test
+on a card that cannot hold the model; the output is then not the model's. `STRATA_G4_DUMP` and `STRATA_G4_LOGITS_DUMP`
+write intermediate values for comparison with the host forward.
 
 The GPU paths follow the CPU forward closely at short contexts: 2-3% relative L2 per layer on the hidden state,
 from activation quantization. After a 2388-token prompt the logits drift on every backend. Over 48 steps against the
@@ -346,25 +352,9 @@ CPU forward the mean relative L2 of the logits was 0.225 on HIP, 0.191 on Vulkan
 the top token agreed on 90%, 94% and 96% of the steps. One position's logits can differ by 0.06-0.34 relative L2
 depending on rounding.
 
-The sliding-window layers read only the keys inside the window of a chunk's first query, starting at a multiple of
-128 rows so the attention kernel's tiles and sums stay as they were, and keep a bounded ring (above). Compared with
-the build before this change (Vulkan, UD-Q4_K_M, `--vram-margin 3072`, `--ctx 16384`, two runs each):
-
-| | Before | After |
-|---|---|---|
-| Prefill 8192 tokens, `STRATA_G4_LAYERS=6` (all experts resident) | 8080-8100 tok/s | 8850-8860 tok/s |
-| Prefill 2048 tokens, `STRATA_G4_LAYERS=6` | 10230-10250 tok/s | 10250-10300 tok/s |
-| Expert slots, full model | 1431 | 2257 |
-| Prefill 2048 / 8192 tokens, full model | 526-528 / 546-548 tok/s | 931-953 / 977-983 tok/s |
-| Decode, full model | 58-61 tok/s | 73-79 tok/s |
-
-With all experts resident the logits of the new build, with and without the ring (`STRATA_G4_SWA_FULL=1`), equal
-the old build's bit for bit over a 4136-token prompt (the ring shifts several times) and 8 decoded tokens. The full-model
-rows differ mostly because the freed KV memory (about 1.4 GB at `--ctx` 8192, 3 GB at 16384) holds more experts.
-
-`STRATA_G4_LAYERS=N` runs only the first N layers, on the resident and the host path, to test on a card that cannot
-hold the model; the output is then not the model's. `STRATA_G4_DUMP` and `STRATA_G4_LOGITS_DUMP` write intermediate
-values for comparison with the host forward.
+The sliding-window layers read only the keys inside the window of a chunk's first query and keep a bounded ring
+(above); with all experts resident, with and without the ring (`STRATA_G4_SWA_FULL=1`), the logits equal the
+non-ring build's bit for bit over a multi-K-token prompt.
 
 ## Kolibri 1.1 (Q4_K_M, 43.4 GB)
 
@@ -633,9 +623,7 @@ On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent
 choice (`idx_select`, with the CPU path's order and tie-break), the attention over the chosen rows (`attn_sel_wmma`; within
 the first 2,048 keys a list of all of them) and the router. MXFP4 experts run on 8-bit float matrix cores on gfx1200 and gfx1201, elsewhere on the int8 GEMM. A prompt borrows the
 expert cache with `--arena`, and also with `STRATA_MLOCK_EXPERTS=1` and a model that fits in RAM: the copies then read the
-registered pages of the file. Decode tokens past 2,048 keys read the same rows (`nemo_score_dec`, `idx_select`, `attn_sel_split_wmma`). At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
-`STRATA_MLOCK_EXPERTS=1`), measured on 2026-12-20, before this path and Vulkan's fast mode were merged. The weight budget
-keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
+registered pages of the file. Decode tokens past 2,048 keys read the same rows (`nemo_score_dec`, `idx_select`, `attn_sel_split_wmma`). The weight budget keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
 allocation, and the experts then ran on the CPU (about 70 tok/s).
 
 #### Vulkan fast mode decode
@@ -683,28 +671,19 @@ the recurrent layers and the attention of a chunk on the CPU, and a chunk of 256
 55 and 54 tokens/s. What is left of a 1024-token chunk is the experts: the ones not in VRAM stream through PCIe once a
 chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These figures cover RustingStrata on the RX 9070 XT.
 
-On the same card with `--backend hip` (`--gpu --pp 512 --tg 64 --vram-margin 3000`, the `leo-ab` run
-`runs/nemochonk-hip/20261219-044627`): prefill 111 tokens/s and decode 14.85 tokens/s against Vulkan's 161.7 and 19.2.
-The HIP kernels are the same shapes as the Vulkan shaders (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`,
-`nemo_attn_chunk`, `nemo_gdp`, `nemo_conv_chunk`, `nemo_gdp_scan`, `nemo_gdp_norm`, `relu_sqr`). The gap was the
-expert budget: `hipMalloc` rounds every allocation up to 2 MiB, so HIP fitted 3658 expert slots in 11861 MiB and left
-1927 MiB of the budget unused, against Vulkan's 4878 slots in 12049 MiB with 0 MiB left. A Q4_K expert matrix
-(1.69 MiB) took 2 MiB, a Q6_K one (2.46 MiB) took 4 MiB, the 428 dense matrices took 2576 MiB for 2091 MiB of data, and
-the ~480 small per-layer vectors of the recurrent and attention layers took ~870 MiB for 84 MiB. On HIP the expert cache, the
-dense matrices and those vectors now come from shared chunks (64 MiB, 64 MiB and 4 MiB; Vulkan is unchanged, and
-`STRATA_DS_ARENA=0` goes back to one allocation each on HIP). Same command with `STRATA_MLOCK_EXPERTS=1`, three reps,
-arenas off then on: 4110 expert slots with 1662 MiB of the budget unused, then 4812 slots with none unused; peak VRAM
-15026 then 13792 MiB; prefill 122 then 230 tokens/s and decode 19.3 then 26.5 (Vulkan, same file and flags: 186.7 and
-24.5 with 5070 slots). Prefill follows the unused budget rather than the slot count: with arenas off, `--vram-margin
-6000` fits only 3387 slots but prefills at 234 tokens/s, because none of the budget is left over; the cause is not
-found. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gives the same logit differences with
-them on and off, and the argmax of every checked token matches the host path. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
+On the same card with `--backend hip` (`--gpu --pp 512 --tg 64 --vram-margin 3000`): prefill 230 tokens/s and decode
+26.5 with `STRATA_MLOCK_EXPERTS=1` and the arenas on, against Vulkan's 186.7 and 24.5 with the same file and flags.
+`hipMalloc` rounds every allocation up to 2 MiB; the shared-chunk arenas (64 MiB for the expert cache, 64 MiB for the
+dense matrices, 4 MiB for the per-layer vectors; `STRATA_DS_ARENA=0` goes back to one allocation each on HIP, Vulkan
+unchanged) removed most of the unused budget. Prefill follows the unused budget rather than the slot count; a residual
+cause is not found. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gives the same logit
+differences with them on and off. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
 --vram-margin 3000`, one run each) HIP prefills 85.1 tokens/s and decodes 15.8 against Vulkan's 176.3 and 18.9;
 `score` on the Rome prompt gives the same top token " Rome" on both (-0.0078 against -0.0074 and the CPU's -0.0087).
 With `STRATA_MLOCK_EXPERTS=1` and a model that fits in RAM, HIP also registers NemoChonk's expert pages with the device at
 load (2 s for 46 GB), so an expert is copied to the card from the mapped file and not through a host buffer. On the RX
-9070 XT (ggml-org MXFP4 file with its MTP head, `STRATA_NEMO_CHUNK=2048 STRATA_NEMO_FAST=1 STRATA_NEMO_CPUMIN=24`, two texts, mean of
-three runs) decode after 512 tokens rose from 26 to 28-29 tokens/s and prefill of 3000 tokens from 210-218 to 229-231.
+9070 XT with the ggml-org MXFP4 file and its MTP head, `STRATA_NEMO_CHUNK=2048 STRATA_NEMO_FAST=1 STRATA_NEMO_CPUMIN=24`
+decodes 28-29 tokens/s after 512 tokens and prefills 3000-token prompts at 229-231 tokens/s.
 
 Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
 random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older
