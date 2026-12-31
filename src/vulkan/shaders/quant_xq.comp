@@ -4,8 +4,34 @@ layout(local_size_x = 32) in;
 // Workgroup = 256 values c.. of row t (at x + t * xs): quant_x into the gemvn layout at q, all int8 rows, then all
 // scales. With u not null it quantizes silu(x) * u (the SwiGLU, rows of u as x's).
 layout(push_constant) uniform P { F32 x; U32 q; F32 u; uint xs; uint n; } p;
+layout(constant_id = 1) const bool Q8_1 = false;
+
 void main() {
     uint t = gl_WorkGroupID.y, c = gl_WorkGroupID.x * 256;
+    if (Q8_1) {
+        // Q8_0 GEMV only needs the Q8_1 scale. Widen the half-rounded scale into the existing GEMV plane.
+        uint i = c + gl_LocalInvocationID.x * 8;
+        if (i >= p.n) return;  // Whole four-lane groups remain live because n is a multiple of 32.
+        float v[8], amax = 0.0;
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            v[j] = p.x.v[t * p.xs + i + j];
+            amax = max(amax, abs(v[j]));
+        }
+        amax = max(amax, subgroupShuffleXor(amax, 1));
+        amax = max(amax, subgroupShuffleXor(amax, 2));
+        precise float d = amax / 127.0;
+        precise float inv = d != 0.0 ? 1.0 / d : 0.0;
+        int q[8];
+        [[unroll]] for (uint j = 0; j < 8; j++) q[j] = int(round(v[j] * inv));
+        uint offset = t * p.n + i;
+        p.q.v[offset / 4] = pack4(q[0], q[1], q[2], q[3]);
+        p.q.v[offset / 4 + 1] = pack4(q[4], q[5], q[6], q[7]);
+        if ((i & 31) == 0) {
+            F32 scales = F32(uint64_t(p.q) + gl_NumWorkGroups.y * p.n);
+            scales.v[offset / 32] = unpackHalf2x16(packHalf2x16(vec2(d, 0.0))).x;
+        }
+        return;
+    }
     quant_x(p.x, t * p.xs + c, min(256, p.n - c), F32(0ul), 0.0, p.u, p.q, (t * p.n + c) / 4,
             F32(uint64_t(p.q) + gl_NumWorkGroups.y * p.n), (t * p.n + c) / 32, F32(0ul), 0);
 }

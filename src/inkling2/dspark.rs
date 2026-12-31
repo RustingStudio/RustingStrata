@@ -7,7 +7,7 @@
 //! the 3 non-causal SWA/full transformer layers compute `hidden[0..8]`, and the chained Markov RNN head
 //! (`markov_w1`, `joint_proj`, `dspark_hidden_out`) predicts up to 7 draft tokens through the target's LM head.
 
-use crate::backend::{ATT_SPLITS, Backend, Buf, GpuTensor};
+use crate::backend::{ATT_SPLITS, Backend, Buf, GemvInput, GpuTensor};
 use crate::deepseek::mat::{Mat, dev, matvec_rows, matvec_rows_sets};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
@@ -1091,8 +1091,14 @@ impl DsparkDrafter {
                 be.gemvq(w(&l.wo), g.att.addr(), qd, attq_used, g.mix.addr(), n, bs)?;
                 be.rms_norm_q(g.x.addr(), n, gl.ffn_norm.addr(), g.h.addr(), n, n, bs, eps, g.hq.addr(), g.mix.addr())?;
                 be.gemvq2(w(&l.ffn_gate), w(&l.ffn_up), g.h.addr(), n, g.hq.addr(), g.ge.addr(), g.ue.addr(), bs)?;
-                let dq = be.swiglu_q(g.ge.addr(), g.ue.addr(), nf, bs, g.ffq.addr())?;
-                be.gemvq(w(&l.ffn_down), g.ge.addr(), nf, dq, g.ye.addr(), n, bs)?;
+                let down = w(&l.ffn_down);
+                let dq = if be.name() == "vulkan" && down.ty == GgmlType::Q8_0 && be.gemv_input(down.ty) == GemvInput::F32 {
+                    be.swiglu(g.ge.addr(), g.ue.addr(), nf * bs)?;
+                    0
+                } else {
+                    be.swiglu_q(g.ge.addr(), g.ue.addr(), nf, bs, g.ffq.addr())?
+                };
+                be.gemvq(down, g.ge.addr(), nf, dq, g.ye.addr(), n, bs)?;
                 res = g.ye.addr();
             }
             // Output norm on draft slots 1..=count (fused with final residual add + quant_xq for target LM head).

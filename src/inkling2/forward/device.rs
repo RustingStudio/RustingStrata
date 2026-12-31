@@ -6,11 +6,16 @@
 //! The state is made at the first decoded token, after the prompt filled the expert cache, so `room` frees the least
 //! recently used experts when VRAM is short.
 use super::*;
-use crate::backend::{Backend, Buf, GpuTensor};
+use crate::backend::{Backend, Buf, GemvInput, GpuTensor};
 use crate::deepseek::mat::dev::{self, SlabBuf};
 use crate::quant::GgmlType;
 use half::slice::HalfBitsSliceExt;
 use std::sync::Arc;
+
+fn situ_needs_float(be: &dyn Backend, ty: GgmlType) -> bool {
+    // Opted-in Vulkan Q8_0 consumes the float activation and packs privately.
+    ty.float_x() || (be.name() == "vulkan" && be.gemv_input(ty) == GemvInput::F32)
+}
 
 /// Contiguous all-expert weights + F32 router uploaded once for a layer, enabling zero-round-trip GPU MoE.
 struct FullExps {
@@ -2440,7 +2445,7 @@ impl Device {
                 let d_a = p.d;
                 let acc_a = pf.acc_buf.addr() + f(tok0 * n);
                 be.moe_gemv(fe.gu_ty, fe.gu_rows, fe.gu_cols, fe.gu.addr(), fe.gu_stride, ids_a, np, hn_a, n, k, y_a, None, xh_a)?;
-                if fe.dn_ty.float_x() || nf % 32 != 0 {
+                if situ_needs_float(be, fe.dn_ty) || nf % 32 != 0 {
                     be.situ(y_a, nf, np, gsc_a, c.situ_beta, c.situ_linear_beta)?;
                     be.moe_gemv(fe.dn_ty, fe.dn_rows, fe.dn_cols, fe.dn.addr(), fe.dn_stride, ids_a, np, y_a, 2 * nf, 1, d_a, None, 0)?;
                 } else {
@@ -2568,7 +2573,7 @@ impl Device {
                 let gsc_a = if gu_sc != 0 { p.gsc + f(tok0 * k) } else { 0 };
                 let (hn_a, xh_a, acc_a) = (p.hn + f(tok0 * n), p.xh + f(tok0 * xh_tok_floats), pf.acc_buf.addr() + f(tok0 * n));
                 be.moe_gemv(gt, gr, gc, base, stride, ids_a, np, hn_a, n, k, p.y, None, xh_a)?;
-                if dt.float_x() || nf % 32 != 0 {
+                if situ_needs_float(be, dt) || nf % 32 != 0 {
                     be.situ(p.y, nf, np, gsc_a, c.situ_beta, c.situ_linear_beta)?;
                     be.moe_gemv(dt, dr, dc, dn_base, stride, ids_a, np, p.y, 2 * nf, 1, p.d, None, 0)?;
                 } else {
@@ -2769,7 +2774,7 @@ impl Device {
         let gsc_a = if gu_sc != 0 { s.ids + f(2 * k) } else { 0 };
         be.ink_route(s.rlogits, fe.bias.addr(), s.ids, s.wc, gu_sc, dn_sc, gsc_a, c.n_expert, k, c.exp_scale, 1)?;
         be.moe_gemv(fe.gu_ty, fe.gu_rows, fe.gu_cols, fe.gu.addr(), fe.gu_stride, s.ids, k, s.hn, n, k, s.y, None, s.xh)?;
-        if fe.dn_ty.float_x() {
+        if situ_needs_float(be, fe.dn_ty) {
             be.situ(s.y, nf, k, gsc_a, c.situ_beta, c.situ_linear_beta)?;
             be.moe_gemv(fe.dn_ty, fe.dn_rows, fe.dn_cols, fe.dn.addr(), fe.dn_stride, s.ids, k, s.y, 2 * nf, 1, s.d, None, 0)?;
         } else {
@@ -2836,7 +2841,7 @@ impl Device {
         be.ink_slots(s.ids, s.wc, pl.table_dev.addr(), slots, s.wh, s.hn, mb, n, pool.worker.layout().h(), s.step, k)?;
         let ((gt, gr, gc), (dt, dr, dc)) = (pl.gu, pl.dn);
         be.moe_gemv(gt, gr, gc, base, stride, slots, k, s.hn, n, k, s.y, None, s.xh)?;
-        if dt.float_x() {
+        if situ_needs_float(be, dt) {
             be.situ(s.y, nf, k, gsc_a, c.situ_beta, c.situ_linear_beta)?;
             be.moe_gemv(dt, dr, dc, base + pl.dn_off as u64, stride, slots, k, s.y, 2 * nf, 1, s.d, None, 0)?;
         } else {
@@ -2894,7 +2899,7 @@ impl Device {
                         p.be.put(&gs, &self.scr, ((s.ids - o) / 4) as usize + 2 * k).ok()?;
                         // The inputs go in quantized (s.xh from the norm, s.xq here): the gemvs skip that step.
                         p.be.moe_gemv(gu.ty, gu.rows, gu.cols, bg, sg, s.ids, k, s.hn, n, k, s.y, None, s.xh).ok()?;
-                        if dn.ty.float_x() {
+                        if situ_needs_float(&*p.be, dn.ty) {
                             p.be.situ(s.y, nf, k, s.ids + f(2 * k), c.situ_beta, c.situ_linear_beta).ok()?;
                             p.be.moe_gemv(dn.ty, dn.rows, dn.cols, bd, sd, s.ids + 4 * k as u64, k, s.y, 2 * nf, 1, s.d, None, 0).ok()?;
                         } else {
