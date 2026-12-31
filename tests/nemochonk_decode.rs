@@ -204,15 +204,23 @@ fn build(path: &std::path::Path, seed0: u64, ne: usize, nused: usize, lat: usize
 /// that only start child processes included.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Whether the first Vulkan device chooses experts on the card; says why a test skips itself where not.
+/// The backend under test: `NEMO_TEST_BACKEND=hip`, else Vulkan.
+fn bk() -> &'static str { if std::env::var("NEMO_TEST_BACKEND").as_deref() == Ok("hip") { "hip" } else { "vulkan" } }
+
+/// Whether its first device chooses experts on the card; says why a test skips itself where not.
 fn route_ok() -> bool {
-    use rusting_strata::backend::Backend;
-    match rusting_strata::vulkan::Vk::new(0) {
-        Err(_) => { eprintln!("SKIP: no Vulkan device"); false }
+    // HIP's chunks for several matrices would leave the experts little of the small budgets here.
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    if bk() == "hip" { unsafe { std::env::set_var("STRATA_DS_ARENA", "0") } }
+    match rusting_strata::backend::open(Some(bk()), 0) {
+        Err(e) => { eprintln!("SKIP: no {} device: {e:#}", bk()); false }
         Ok(g) if !g.nemo_dev_route_ok() => { eprintln!("SKIP: this device does not choose experts on the card"); false }
         Ok(_) => true,
     }
 }
+
+/// Whether it reads down experts stored by column.
+fn columns_ok() -> bool { rusting_strata::backend::open(Some(bk()), 0).is_ok_and(|g| g.moe_f8_cols_ok()) }
 
 /// Runs test `name` of this binary in a child process with `var` = `mode`: the budget of the expert cache is fixed when the GPU
 /// path opens. It must print `said`, or skip itself.
@@ -244,7 +252,7 @@ fn mxfp4_experts_match_tiles() {
     // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
     unsafe {
         std::env::set_var("STRATA_DS_GPU", "1");
-        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_DS_BACKEND", bk());
         std::env::set_var("STRATA_NEMO_FAST", "1");
         std::env::set_var("STRATA_NEMO_NOADMIT", "1");
     }
@@ -318,7 +326,7 @@ fn mxfp4_experts_match_tiles() {
 fn mxfp4_devroute_wide_shapes() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("NEMO_TEST_WIDE").is_none() {
-        for mode in ["all", "tight", "columns"] { child("mxfp4_devroute_wide_shapes", "NEMO_TEST_WIDE", mode, "wide shapes"); }
+        for mode in ["all", "tight", "columns"] { if mode == "columns" && !columns_ok() { eprintln!("SKIP: {} reads no experts by column", bk()); continue; } child("mxfp4_devroute_wide_shapes", "NEMO_TEST_WIDE", mode, "wide shapes"); }
         return;
     }
     if !route_ok() { return; }
@@ -326,7 +334,7 @@ fn mxfp4_devroute_wide_shapes() {
     // SAFETY: before the GPU path opens; this process runs only this test.
     unsafe {
         std::env::set_var("STRATA_DS_GPU", "1");
-        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_DS_BACKEND", bk());
         std::env::set_var("STRATA_NEMO_FAST", "1");
     }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_wide_{}", std::process::id()));
@@ -394,8 +402,9 @@ fn a_few_tokens_run_the_experts_by_column_on_the_card() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("NEMO_TEST_FEW").is_none() { return child(NAME, "NEMO_TEST_FEW", "1", "a few tokens"); }
     if !route_ok() { return; }
+    if !columns_ok() { return eprintln!("SKIP: {} reads no experts by column", bk()); }
     // SAFETY: before the GPU path opens; this process runs only this test.
-    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0"), ("STRATA_FIXED_EXPERTS", "1")] { std::env::set_var(k, v); } }
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", bk()), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0"), ("STRATA_FIXED_EXPERTS", "1")] { std::env::set_var(k, v); } }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_few_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_few.gguf");
@@ -450,13 +459,14 @@ fn devroute_draft_pairs_match_single_tokens() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mode) = std::env::var("NEMO_TEST_PAIRS") else {
         for mode in ["all", "tight", "columns"] {
+            if mode == "columns" && !columns_ok() { eprintln!("SKIP: {} reads no experts by column", bk()); continue; }
             child(NAME, "NEMO_TEST_PAIRS", mode, "pairs off the route");
         }
         return;
     };
     if !route_ok() { return; }
     // SAFETY: before the GPU path opens; this process runs only this test.
-    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0")] { std::env::set_var(k, v); } }
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", bk()), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0")] { std::env::set_var(k, v); } }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_pairs_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_pairs.gguf");
@@ -547,7 +557,7 @@ fn no_room_for_a_draft_on_the_route_leaves_the_model_and_its_head() {
     if !route_ok() { return; }
     // SAFETY: before the GPU path opens; this process runs only this test.
     unsafe {
-        for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_CHUNK", "2100"),
+        for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", bk()), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_CHUNK", "2100"),
                        ("STRATA_NEMO_MTP_MIN_P", "0"), ("STRATA_NEMO_NOADMIT", "1")] { std::env::set_var(k, v); }
     }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_route_full_{}", std::process::id()));
@@ -612,7 +622,7 @@ fn a_slow_cpu_worker_delays_a_step_and_changes_nothing() {
     };
     if !route_ok() { return; }
     // SAFETY: before the GPU path opens; this process runs only this test.
-    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0")] { std::env::set_var(k, v); } }
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", bk()), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0")] { std::env::set_var(k, v); } }
     // Without it a short prompt runs some experts on the CPU or on the card, as measured times say.
     if mode == "fixed" { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_slow_{}", std::process::id()));
@@ -671,7 +681,7 @@ fn a_dead_cpu_worker_ends_the_route_and_not_the_conversation() {
     if std::env::var_os("NEMO_TEST_DEAD").is_none() { return child(NAME, "NEMO_TEST_DEAD", "1", "a dead worker"); }
     if !route_ok() { return; }
     // SAFETY: before the GPU path opens; this process runs only this test.
-    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_FIXED_EXPERTS", "1")] { std::env::set_var(k, v); } }
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", bk()), ("STRATA_NEMO_FAST", "1"), ("STRATA_FIXED_EXPERTS", "1")] { std::env::set_var(k, v); } }
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_dead_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_dead.gguf");

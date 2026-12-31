@@ -2431,8 +2431,8 @@ impl<'a> NemoModel<'a> {
             nd.embed(&lock(), t, &emb).expect("nemochonk: embed");
         }
         let (mut t_mix, mut t_ffn, mut t_rb) = (0f64, 0f64, 0f64);
-        // In fast mode a single token's dense FFN stays on the card on Vulkan or CUDA; every other one runs from a readback (`dense`).
-        let dense_dev = nt == 1 && fast() && matches!(lock().parts[0].be.name(), "vulkan" | "cuda");
+        // In fast mode a single token's dense FFN stays on the card on Vulkan, HIP or CUDA; every other one runs from a readback (`dense`).
+        let dense_dev = nt == 1 && fast() && matches!(lock().parts[0].be.name(), "vulkan" | "hip" | "cuda");
         // The conditions of `moe` for its device path of these few tokens.
         let ahead = nd.ahead.as_ref().filter(|_| self.device_moe && nt < gpu_moe_min() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none());
         for il in 0..cfg.n_layer {
