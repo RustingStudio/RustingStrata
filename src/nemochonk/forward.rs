@@ -520,9 +520,8 @@ fn expert_homes(g: &Gguf, first: usize, layers: &mut [Layer], cap: usize, cols: 
     }
     if matches!(p.be.name(), "vulkan" | "hip") && first == 0 {
         crate::say!("arena: {} of {} MB of NemoChonk's experts in host memory the GPU copies from, {:.1} s", bytes >> 20, all >> 20, t0.elapsed().as_secs_f64());
-        if fast() && offered && bytes < all {
-            crate::say!("note: a prompt borrows the expert cache only with all of them there, so long prompts are read more slowly; {} MB more free RAM \
-                or driver memory (on AMD the GTT size, `ttm.pages_limit`) would hold them", (all - bytes) >> 20);
+        if offered && bytes < all {
+            crate::say!("warning: --arena needs {:.1} GB for this model, but only {:.1} GB are available. This can be slower than without --arena", all as f64 / 1e9, bytes as f64 / 1e9);
         }
     }
     if !full && d.parts.len() == 1 && p.be.moe_f8_cols_ok() && let Some(ne) = cols { down_by_column(downs, ne); }
