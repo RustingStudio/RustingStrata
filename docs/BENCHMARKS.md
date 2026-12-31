@@ -375,7 +375,7 @@ On data-center cards (not this machine, RustingStrata only), with the experts in
 - End-to-end decode is 4.5-4.6 tok/s at the default 9 GB VRAM expert budget on an A100 80 GB and an H100 NVL.
 - At 60 GB it is 6.6 (A100) and 8.9 (H100 NVL) tok/s.
 - Both on one 30-token prompt and 33 decode tokens. See
-  [datacenter-nvidia-results.md](results/datacenter-nvidia-results.md#2026-11-10-deepseek-v41-flash-1017-iq2_xxs).
+  [datacenter-nvidia-results.md](results/datacenter-nvidia-results.md#deepseek-v41-flash-1017-iq2_xxs).
 
 ## Recursive Flint 39.8B UD-Q5_K_XL
 

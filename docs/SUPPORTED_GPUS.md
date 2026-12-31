@@ -21,9 +21,9 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 | NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116) | Vulkan | Runs | PedroRossi | No cooperative matrices. |
 | NVIDIA GeForce GTX 1650 Max-Q 4 GB | Turing, sm_75 (TU117, no tensor cores) | CUDA | Runs, parity measured | keylimesoda | |
 | NVIDIA A100-SXM4 80 GB | Ampere, sm_80 | CUDA | Full test suite passes | yugt | See [datacenter-nvidia-results.md](results/datacenter-nvidia-results.md). |
-| NVIDIA A100-SXM4 80 GB | Ampere, sm_80 | Vulkan | Full test suite passes with `--test-threads=1`; default parallel runs can hang in `vkDestroyDevice` on this driver ([details](results/datacenter-nvidia-results.md#2026-11-10-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)) | yugt | |
+| NVIDIA A100-SXM4 80 GB | Ampere, sm_80 | Vulkan | Full test suite passes with `--test-threads=1`; default parallel runs can hang in `vkDestroyDevice` on this driver ([details](results/datacenter-nvidia-results.md#vulkan-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)) | yugt | |
 | NVIDIA A30 24 GB | Ampere, sm_80 | CUDA | Full test suite passes | yugt | |
-| NVIDIA A30 24 GB | Ampere, sm_80 | Vulkan | Full test suite passes with `--test-threads=1`; default parallel runs can hang in `vkDestroyDevice` on this driver ([details](results/datacenter-nvidia-results.md#2026-11-10-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)) | yugt | |
+| NVIDIA A30 24 GB | Ampere, sm_80 | Vulkan | Full test suite passes with `--test-threads=1`; default parallel runs can hang in `vkDestroyDevice` on this driver ([details](results/datacenter-nvidia-results.md#vulkan-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)) | yugt | |
 | NVIDIA L40S 48 GB | Ada, sm_89 | CUDA | Full test suite passes | yugt | |
 | NVIDIA L40S 48 GB | Ada, sm_89 | Vulkan | Full test suite passes | yugt | |
 | NVIDIA H100 NVL 94 GB, H100 80 GB | Hopper, sm_90 | CUDA | Full test suite passes | yugt | |
