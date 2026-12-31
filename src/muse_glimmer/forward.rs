@@ -249,12 +249,33 @@ fn prompt_chunk() -> usize {
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
+        let scr_bytes = super::dev::scratch_bytes(&cfg, prompt_chunk());
+        let mat_names = [
+            "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight",
+            "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+        ];
+        let layer_sizes: Vec<usize> = (0..cfg.n_layer).map(|il| {
+            mat_names.iter().filter_map(|n| g.tensors.get(&format!("blk.{il}.{n}")).map(|t| g.bytes(t).len())).sum()
+        }).collect();
+        let out_bytes = g.tensors.get("output.weight").map_or(0, |t| g.bytes(t).len());
         if let Some(d) = crate::deepseek::mat::dev::get() {
-            d.lock().unwrap().reserve_scratch(super::dev::scratch_bytes(&cfg, prompt_chunk()));
+            let mut d = d.lock().unwrap();
+            for p in 0..d.part_count() { d.reserve_scratch_on(p, scr_bytes); }
+            let mut all_sizes = layer_sizes.clone();
+            all_sizes.push(out_bytes);
+            d.split_layers(&all_sizes);
         }
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for il in 0..cfg.n_layer {
-            let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}")).with_context(|| format!("blk.{il}.{n}"));
+        for (il, &layer_bytes) in layer_sizes.iter().enumerate() {
+            let part = crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap().pick_group(layer_bytes));
+            let m = |n: &str| {
+                let name = format!("blk.{il}.{n}");
+                let res = match part {
+                    Some(p) => Mat::load_on(g, &name, p),
+                    None => Mat::load(g, &name),
+                };
+                res.with_context(|| name)
+            };
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             layers.push(Layer {
                 attn_norm: v("attn_norm.weight")?,
@@ -274,10 +295,16 @@ impl<'a> MuseModel<'a> {
             });
         }
         let n = cfg.n_layer;
+        let out_w = if let Some(d) = crate::deepseek::mat::dev::get() {
+            let p = d.lock().unwrap().pick_group(out_bytes);
+            Mat::load_on(g, "output.weight", p)?
+        } else {
+            Mat::load(g, "output.weight")?
+        };
         let mut m = Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
-            out_w: Mat::load(g, "output.weight")?,
+            out_w,
             layers,
             k_cache: (0..n).map(|_| Vec::new()).collect(),
             v_cache: (0..n).map(|_| Vec::new()).collect(),
@@ -289,8 +316,13 @@ impl<'a> MuseModel<'a> {
             cfg,
         };
         if let Some(d) = crate::deepseek::mat::dev::get() {
-            m.dev = MuseDev::new(&d.lock().unwrap(), &m.cfg, &layer_refs(&m.layers), &m.out_w, &m.out_norm, prompt_chunk());
-            if m.dev.is_none() { crate::say!("attention runs on the CPU: not every layer is in VRAM, or the backend has no kernels for it"); }
+            let d = d.lock().unwrap();
+            m.dev = MuseDev::new(&d, &m.cfg, &layer_refs(&m.layers), &m.out_w, &m.out_norm, prompt_chunk());
+            if let Some(md) = &m.dev {
+                crate::say!("Muse Glimmer GPU attention enabled: {}", md.summary());
+            } else {
+                crate::say!("attention runs on the CPU: not every layer is in VRAM, or the backend has no kernels for it");
+            }
         }
         Ok(m)
     }
