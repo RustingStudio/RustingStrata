@@ -4910,11 +4910,13 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// Apply the configured policy, System/Shared reservation, and disk budget (MiB) to the store.
-    pub fn set_prompt_store_config(&mut self, policy: Option<Policy>, reserve_mb: Option<usize>, disk_mb: Option<usize>) {
+    /// Apply the configured policy, System/Shared reservation, and disk budget (MiB) to the store. A disk-budget
+    /// change is enforced immediately; I/O or unmet-budget failures propagate.
+    pub fn set_prompt_store_config(&mut self, policy: Option<Policy>, reserve_mb: Option<usize>, disk_mb: Option<usize>) -> anyhow::Result<()> {
         if let Some(p) = policy { self.parked.set_policy(p); }
         if let Some(mb) = reserve_mb { self.parked.set_reserve_mb(mb); }
-        if let Some(mb) = disk_mb { self.parked.set_disk_mb(mb); }
+        if let Some(mb) = disk_mb { self.parked.set_disk_mb(mb)?; }
+        Ok(())
     }
 
     /// Snapshot the current live saved state and flush all RAM-resident Prompt Store entries to disk before exit.

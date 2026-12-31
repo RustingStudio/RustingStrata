@@ -2,17 +2,18 @@
 //!
 //! Objects (KV blocks, tails, checkpoints, entry records) are content-addressed
 //! files in a directory. Object files are immutable and never rewritten: a cache
-//! hit reads from RAM without touching disk. An append-only journal records
-//! insertions and evictions for crash recovery. Reference counts are kept in
-//! memory and rebuilt from the journal/objects on startup; objects whose count
-//! drops to zero are garbage collected.
+//! hit reads from RAM without touching disk. Recovery is descriptor-authoritative:
+//! committed entry descriptors in `entries/` are the sole source of object
+//! references, rebuilt on startup; objects whose reference count drops to zero are
+//! garbage collected. There is no journal: descriptors are committed atomically
+//! (tmp + fsync + rename), so a crash can only lose uncommitted work, never
+//! resurrect or corrupt a committed entry.
 //!
 //! Directory layout:
 //!
 //! ```text
 //! <dir>/
 //!   meta            store metadata (version, policy, reserve, counters)
-//!   journal         append-only operation journal
 //!   lock            exclusive lock for single-writer access
 //!   blocks/<hash>   immutable KV block (16 rows per block)
 //!   tails/<hash>    immutable tail rows
@@ -37,18 +38,14 @@ use crate::gguf::fnv1a64;
 const STORE_VERSION: u64 = 1;
 const OBJECT_MAGIC: &[u8; 8] = b"STRAPOBJ";
 
-/// Journal record types.
-const JOURNAL_PUT: u8 = 1;
-const JOURNAL_DECREF: u8 = 2;
-
 /// Object type tags (select the subdirectory; content is raw bytes, no prefix).
 pub const OBJ_BLOCK: u8 = 0;
 pub const OBJ_TAIL: u8 = 1;
 pub const OBJ_CKPT: u8 = 2;
 pub const OBJ_ENTRY: u8 = 3;
 
-/// Exclusive writer lock. `create_new` is atomic on local filesystems, so a second process cannot append to the
-/// journal or race an immutable-object rename. A stale lock after a crash fails closed with a useful message.
+/// Exclusive writer lock. `create_new` is atomic on local filesystems, so a second process cannot race an
+/// immutable-object rename. A stale lock after a crash fails closed with a useful message.
 struct WriterLock { path: PathBuf, file: File }
 
 impl Drop for WriterLock {
@@ -76,8 +73,7 @@ struct ObjectHandle {
     data: Arc<[u8]>,
 }
 
-/// The persistent store. All object files are immutable; only the journal and
-/// the metadata file are appended/rewritten.
+/// The persistent store. All object files are immutable; only the metadata file is rewritten.
 pub struct DiskStore {
     dir: PathBuf,
     /// Serializes object creation with its metadata accounting.
@@ -89,8 +85,6 @@ pub struct DiskStore {
     cache_limit: usize,
     /// Reference counts: how many RAM entries reference each object hash.
     refs: Mutex<HashMap<u64, usize>>,
-    /// Append-only journal, opened once and kept open for the store's life.
-    journal: Mutex<File>,
     /// Metadata (rewritten atomically on change).
     meta: Mutex<Meta>,
     /// Exclusive lock file handle (held for the store's life).
@@ -116,12 +110,8 @@ impl DiskStore {
         lock_file.sync_all()?;
         let lock = WriterLock { path: lock_path, file: lock_file };
 
-        let journal = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(dir.join("journal"))
-            .with_context(|| format!("cannot open journal in {}", dir.display()))?;
+        // Descriptor-authoritative recovery: no journal. Remove a legacy journal left by an older build.
+        let _ = fs::remove_file(dir.join("journal"));
 
         let (mut meta, mut needs_upgrade) = Self::read_meta(dir)?;
         Self::sweep_tmp(dir);
@@ -139,7 +129,6 @@ impl DiskStore {
             cached_bytes: Mutex::new(0),
             cache_limit: 64 << 20,
             refs: Mutex::new(HashMap::new()),
-            journal: Mutex::new(journal),
             meta: Mutex::new(meta),
             _lock: lock,
             bytes_written,
@@ -289,7 +278,7 @@ impl DiskStore {
         Ok(out)
     }
 
-    /// Remove an entry descriptor after its references have been journaled as released.
+    /// Remove an entry descriptor once its references have been released.
     pub fn remove_entry(&self, hash: u64) -> anyhow::Result<()> {
         let path = Self::obj_path(&self.dir, OBJ_ENTRY, hash);
         match fs::metadata(&path) {
@@ -308,7 +297,7 @@ impl DiskStore {
         }
     }
 
-    /// Seed recovered references without adding another journal record.
+    /// Seed recovered references from committed descriptors on startup.
     pub fn seed_refs(&self, obj_hashes: &[u64]) {
         let mut refs = self.refs.lock().unwrap();
         for &hash in obj_hashes { *refs.entry(hash).or_insert(0) += 1; }
@@ -389,38 +378,16 @@ impl DiskStore {
         }
     }
 
-    /// Append a journal record.
-    fn journal_append(&self, kind: u8, payload: &[u8]) -> anyhow::Result<()> {
-        let mut j = self.journal.lock().unwrap();
-        let mut buf = Vec::with_capacity(1 + payload.len() + 4);
-        buf.push(kind);
-        buf.extend_from_slice(payload);
-        let cksum = fnv1a64(&buf) as u32;
-        buf.extend_from_slice(&cksum.to_le_bytes());
-        j.write_all(&buf)?;
-        j.flush()?;
-        Ok(())
-    }
-
-    /// Record that `entry_hash` references `obj_hash` (called when an entry is
-    /// registered in RAM). The object data itself must already be on disk or in
-    /// RAM.
-    pub fn note_refs(&self, entry_hash: u64, obj_hashes: &[u64]) -> anyhow::Result<()> {
-        let mut payload = Vec::with_capacity(16);
-        payload.extend_from_slice(&entry_hash.to_le_bytes());
-        payload.extend_from_slice(&(obj_hashes.len() as u32).to_le_bytes());
-        for &oh in obj_hashes { payload.extend_from_slice(&oh.to_le_bytes()); }
-        self.journal_append(JOURNAL_PUT, &payload)?;
+    /// Record that `entry_hash` references `obj_hashes` (called when an entry is registered in RAM). The object
+    /// data itself must already be on disk or in RAM. Reference counts are in memory; committed descriptors are the
+    /// authoritative source on recovery.
+    pub fn note_refs(&self, _entry_hash: u64, obj_hashes: &[u64]) -> anyhow::Result<()> {
         for &oh in obj_hashes { self.inc_ref(oh); }
         Ok(())
     }
 
-    /// Record that an entry no longer references `obj_hash`.
+    /// Record that an entry no longer references `obj_hashes`.
     pub fn note_unrefs(&self, obj_hashes: &[u64]) -> anyhow::Result<()> {
-        let mut payload = Vec::with_capacity(4 + obj_hashes.len() * 8);
-        payload.extend_from_slice(&(obj_hashes.len() as u32).to_le_bytes());
-        for &oh in obj_hashes { payload.extend_from_slice(&oh.to_le_bytes()); }
-        self.journal_append(JOURNAL_DECREF, &payload)?;
         for &oh in obj_hashes { let _ = self.dec_ref(oh); }
         Ok(())
     }
@@ -430,22 +397,20 @@ impl DiskStore {
         self.meta.lock().unwrap().disk_bytes
     }
 
-
     /// Total logical bytes written to disk.
     pub fn bytes_written(&self) -> u64 {
         *self.bytes_written.lock().unwrap()
     }
 
-    /// Flush journal and metadata to disk for clean shutdown (Ctrl+C / SIGTERM / exit).
+    /// Flush metadata to disk for clean shutdown (Ctrl+C / SIGTERM / exit).
     pub fn flush(&self) -> anyhow::Result<()> {
         let _write = self.write_gate.lock().unwrap();
-        if let Ok(j) = self.journal.lock() { let _ = j.sync_all(); }
         self.write_meta()?;
         Ok(())
     }
 
-    /// Garbage collect payload objects with no references. Scanning directories also removes
-    /// files orphaned by a crash before the previous process could journal a decrement.
+    /// Garbage collect payload objects with no references. Scanning directories also removes objects orphaned by a
+    /// crash before their descriptor was committed or their references were released.
     pub fn gc(&self) -> anyhow::Result<usize> {
         let refs = self.refs.lock().unwrap();
         let mut removed = 0;

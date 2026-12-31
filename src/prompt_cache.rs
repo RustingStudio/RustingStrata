@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use anyhow::bail;
+use anyhow::{bail, Context};
 
 pub mod disk;
 use self::disk::{DiskStore, OBJ_BLOCK, OBJ_CKPT, OBJ_ENTRY, OBJ_TAIL};
@@ -289,6 +289,8 @@ impl Store {
         s.next_generation = next_gen;
         s.disk = Some(disk);
         if let Some(disk) = &s.disk { disk.gc()?; }
+        // Enforce the default disk budget after recovery: a reopened store may exceed it.
+        if let Err(e) = s.enforce_disk_budget() { crate::detail!("prompt store: startup budget enforcement: {e:#}"); }
         Ok(s)
     }
 
@@ -313,14 +315,30 @@ impl Store {
     /// The System/Shared reservation, in MiB.
     pub fn reserve_mb(&self) -> usize { self.system_reserve_bytes / (1024 * 1024) }
 
-    /// Override the persistent disk budget in MiB (default 8192 = 8 GiB; 0 = unlimited).
+    /// Override the persistent disk budget in MiB (default 8192 = 8 GiB; 0 = unlimited) and enforce it.
     pub fn with_disk_mb(mut self, mb: usize) -> Self {
         self.disk_budget_bytes = (mb as u64) * 1024 * 1024;
+        if let Err(e) = self.enforce_disk_budget() { crate::detail!("prompt store: budget enforcement: {e:#}"); }
         self
     }
 
-    /// Set the persistent disk budget in MiB on a live store.
-    pub fn set_disk_mb(&mut self, mb: usize) { self.disk_budget_bytes = (mb as u64) * 1024 * 1024; }
+    /// Set the persistent disk budget in MiB on a live store and enforce it immediately.
+    pub fn set_disk_mb(&mut self, mb: usize) -> anyhow::Result<usize> {
+        self.disk_budget_bytes = (mb as u64) * 1024 * 1024;
+        self.enforce_disk_budget()
+    }
+
+    /// Enforce the disk budget on a live store. Returns how many entries were evicted. When the budget cannot be met
+    /// (everything left is pinned or has no evictable descriptor) the shortfall is logged, never reported as success.
+    fn enforce_disk_budget(&mut self) -> anyhow::Result<usize> {
+        if self.disk.is_none() || self.disk_budget_bytes == 0 { return Ok(0); }
+        let dropped = self.evict_disk_to(self.disk_budget_bytes)?;
+        let cur = self.disk.as_ref().map_or(0, |d| d.disk_bytes());
+        if cur > self.disk_budget_bytes {
+            crate::detail!("prompt store: disk budget {} MiB cannot be met; {} MiB still in use", self.disk_mb(), cur / (1024 * 1024));
+        }
+        Ok(dropped)
+    }
 
     /// The persistent disk budget, in MiB.
     pub fn disk_mb(&self) -> usize { (self.disk_budget_bytes / (1024 * 1024)) as usize }
@@ -356,7 +374,7 @@ impl Store {
         self.entries.insert(0, entry);
         self.tick();
         if self.disk.is_some() && self.disk_budget_bytes > 0 {
-            let _ = self.evict_disk_to(self.disk_budget_bytes);
+            if let Err(e) = self.evict_disk_to(self.disk_budget_bytes) { crate::detail!("prompt store: disk budget after push: {e:#}"); }
         }
         Ok(())
     }
@@ -436,7 +454,7 @@ impl Store {
             }
         }
         if self.disk.is_some() && self.disk_budget_bytes > 0 {
-            let _ = self.evict_disk_to(self.disk_budget_bytes);
+            if let Err(e) = self.evict_disk_to(self.disk_budget_bytes) { crate::detail!("prompt store: disk budget after insert: {e:#}"); }
         }
         Ok(())
     }
@@ -485,12 +503,28 @@ impl Store {
             let mut dropped = 0;
             while self.bytes > budget {
                 let reserved = self.reserved_entries(budget);
-                let eligible = |i: usize| !self.pinned.contains(&i)
-                    && !reserved.contains(&i);
-                let Some(i) = (0..self.entries.len()).rev().find(|&i| eligible(i)
-                    && self.reclaimable_bytes_entry(&self.entries[i]) > 0)
-                    .or_else(|| (0..self.entries.len()).rev().find(|&i| eligible(i) && self.entries[i].resident))
-                    .or_else(|| (0..self.entries.len()).rev().find(|&i| !self.pinned.contains(&i) && self.entries[i].resident)) else { break };
+                // True LRU: pick the eligible entry with the smallest `last_access`; ties break toward the older
+                // (higher) index. A hit refreshes `last_access`, so a recently used entry is never picked first.
+                let pick = |s: &Self, reserved: &std::collections::HashSet<usize>, mode: u8| -> Option<usize> {
+                    let mut best: Option<(u64, usize)> = None;
+                    for i in 0..s.entries.len() {
+                        let e = &s.entries[i];
+                        if s.pinned.contains(&i) { continue; }
+                        if mode < 2 && reserved.contains(&i) { continue; }
+                        if !e.resident { continue; }
+                        if mode == 0 && s.reclaimable_bytes_entry(e) == 0 { continue; }
+                        let cand = (e.stats.last_access, i);
+                        let better = match best {
+                            None => true,
+                            Some((bl, bi)) => cand.0 < bl || (cand.0 == bl && cand.1 > bi),
+                        };
+                        if better { best = Some(cand); }
+                    }
+                    best.map(|(_, i)| i)
+                };
+                let Some(i) = pick(self, &reserved, 0)
+                    .or_else(|| pick(self, &reserved, 1))
+                    .or_else(|| pick(self, &reserved, 2)) else { break };
                 if self.disk.is_some() {
                     if self.entries[i].disk_id.is_none() {
                         let _ = self.persist_entry_at(i);
@@ -603,7 +637,7 @@ impl Store {
             }
         }
         if self.disk_budget_bytes > 0 {
-            let _ = self.evict_disk_to(self.disk_budget_bytes);
+            if let Err(e) = self.evict_disk_to(self.disk_budget_bytes) { crate::detail!("prompt store: disk budget after flush: {e:#}"); }
         }
         if let Some(disk) = &self.disk {
             let _ = disk.gc();
@@ -621,7 +655,18 @@ impl Store {
             let cur = self.disk.as_ref().map_or(0, |d| d.disk_bytes());
             if cur <= budget_bytes { break; }
             let candidate = if self.policy == Policy::Lru {
-                (0..self.entries.len()).rev().find(|&i| !self.pinned.contains(&i) && self.entries[i].disk_id.is_some())
+                // True LRU on disk too: drop the persisted entry with the smallest `last_access`.
+                let mut best: Option<(u64, usize)> = None;
+                for i in 0..self.entries.len() {
+                    if self.pinned.contains(&i) || self.entries[i].disk_id.is_none() { continue; }
+                    let cand = (self.entries[i].stats.last_access, i);
+                    let better = match best {
+                        None => true,
+                        Some((bl, bi)) => cand.0 < bl || (cand.0 == bl && cand.1 > bi),
+                    };
+                    if better { best = Some(cand); }
+                }
+                best.map(|(_, i)| i)
             } else {
                 let mut best: Option<(usize, f64)> = None;
                 for i in 0..self.entries.len() {
@@ -670,31 +715,80 @@ impl Store {
     }
 
     /// Materialise entry `e`'s copies from the shared objects. Reads objects from RAM first, then from disk
-    /// (`--prompt-store-dir`) lazily on a cache miss.
+    /// (`--prompt-store-dir`) lazily on a cache miss. Streams one object at a time into the destination vectors so
+    /// the original payload and the reconstructed payload are never both fully resident.
     pub fn restore(&self, e: &Entry) -> anyhow::Result<Vec<PartSnap>> {
         let n = e.ids.len();
         anyhow::ensure!(n > 0 && !e.layout.parts.is_empty() && e.blocks.len() == n / BLOCK_ROWS,
             "invalid prompt store entry dimensions");
         let nb = e.blocks.len();
         let tail_rows = n - nb * BLOCK_ROWS;
+        // Validate the layout and compute every destination size with checked arithmetic before allocating.
+        let mut row_bytes = 0usize;
+        for p in &e.layout.parts {
+            for &len in &p.kv {
+                anyhow::ensure!(len % n == 0, "invalid prompt store KV layout");
+                row_bytes = row_bytes.checked_add(len / n).context("prompt store KV row width overflow")?;
+            }
+        }
+        let expected_block = BLOCK_ROWS.checked_mul(row_bytes).context("prompt store block size overflow")?;
+        let expected_tail = tail_rows.checked_mul(row_bytes).context("prompt store tail size overflow")?;
+        let expected_ckpt = e.layout.parts.iter()
+            .map(|p| 16usize.checked_add(p.slot.iter().sum::<usize>()).context("prompt store checkpoint size overflow"))
+            .sum::<anyhow::Result<usize>>()?;
+        // Checkpoint first: small, and it carries the per-part ple_prev and slot buffers.
         let ckpt = self.data_for(OBJ_CKPT, e.ckpt)?;
-        let blocks = e.blocks.iter().map(|&id| self.data_for(OBJ_BLOCK, id)).collect::<anyhow::Result<Vec<_>>>()?;
-        let tail = self.data_for(OBJ_TAIL, e.tail)?;
-        let expected_ckpt = e.layout.parts.iter().map(|p| 16usize.saturating_add(p.slot.iter().sum::<usize>())).sum::<usize>();
         anyhow::ensure!(ckpt.len() == expected_ckpt, "invalid prompt store checkpoint length");
-        let row_bytes = e.layout.parts.iter().flat_map(|p| &p.kv).try_fold(0usize, |sum, len| {
-            anyhow::ensure!(*len % n == 0, "invalid prompt store KV layout");
-            Ok::<_, anyhow::Error>(sum.saturating_add(*len / n))
-        })?;
-        let expected_block = BLOCK_ROWS.saturating_mul(row_bytes);
-        let expected_tail = tail_rows.saturating_mul(row_bytes);
-        anyhow::ensure!(blocks.iter().all(|b| b.len() == expected_block), "invalid prompt store block length");
+        // Allocate the destination vectors once; every large allocation is checked and can fail as an error.
+        let mut kv_dest: Vec<Vec<Vec<u8>>> = Vec::new();
+        for p in &e.layout.parts {
+            let mut v = Vec::new();
+            for &len in &p.kv {
+                let w = len / n;
+                let cap = BLOCK_ROWS.checked_mul(w)
+                    .and_then(|x| x.checked_mul(nb))
+                    .and_then(|x| x.checked_add(tail_rows.checked_mul(w)?))
+                    .context("prompt store KV vector size overflow")?;
+                let mut acc: Vec<u8> = Vec::new();
+                acc.try_reserve_exact(cap).context("prompt store KV allocation failed")?;
+                v.push(acc);
+            }
+            kv_dest.push(v);
+        }
+        // part_base[p] = total row width of every KV vector in the parts before p.
+        let mut part_base: Vec<usize> = Vec::with_capacity(e.layout.parts.len());
+        let mut acc_rows = 0usize;
+        for p in &e.layout.parts {
+            part_base.push(acc_rows);
+            acc_rows += p.kv.iter().map(|&len| len / n).sum::<usize>();
+        }
+        // Stream one block at a time: load it, copy its slices into every destination, drop it.
+        for &id in e.blocks.iter() {
+            let blob = self.data_for(OBJ_BLOCK, id)?;
+            anyhow::ensure!(blob.len() == expected_block, "invalid prompt store block length");
+            for (pi, p) in e.layout.parts.iter().enumerate() {
+                let mut off = BLOCK_ROWS * part_base[pi];
+                for (j, &len) in p.kv.iter().enumerate() {
+                    let w = len / n;
+                    kv_dest[pi][j].extend_from_slice(&blob[off..off + BLOCK_ROWS * w]);
+                    off += BLOCK_ROWS * w;
+                }
+            }
+        }
+        // The tail uses the same vector-major packing, with `tail_rows` rows per vector.
+        let tail = self.data_for(OBJ_TAIL, e.tail)?;
         anyhow::ensure!(tail.len() == expected_tail, "invalid prompt store tail length");
+        for (pi, p) in e.layout.parts.iter().enumerate() {
+            let mut off = tail_rows * part_base[pi];
+            for (j, &len) in p.kv.iter().enumerate() {
+                let w = len / n;
+                kv_dest[pi][j].extend_from_slice(&tail[off..off + tail_rows * w]);
+                off += tail_rows * w;
+            }
+        }
         let mut parts = Vec::with_capacity(e.layout.parts.len());
         let mut ck_off = 0;
-        let mut blk_off = 0;
-        let mut tail_off = 0;
-        for pl in e.layout.parts.iter() {
+        for (pi, pl) in e.layout.parts.iter().enumerate() {
             let ple = [i64::from_le_bytes(ckpt[ck_off..ck_off + 8].try_into()?),
                        i64::from_le_bytes(ckpt[ck_off + 8..ck_off + 16].try_into()?)];
             ck_off += 16;
@@ -703,25 +797,7 @@ impl Store {
                 slot.push(ckpt[ck_off..ck_off + len].to_vec());
                 ck_off += len;
             }
-            let mut kv = Vec::with_capacity(pl.kv.len());
-            let mut part_row_off = 0;
-            for &len in &pl.kv {
-                let w = len / n;
-                let mut acc = Vec::with_capacity(BLOCK_ROWS * w * nb + tail_rows * w);
-                for blob in &blocks {
-                    // `register` packs each KV vector's entire 16-row block contiguously.
-                    let o = blk_off + BLOCK_ROWS * part_row_off;
-                    acc.extend_from_slice(&blob[o..o + BLOCK_ROWS * w]);
-                }
-                // The tail uses the same vector-major packing, with `tail_rows` rows per vector.
-                let o = tail_off + tail_rows * part_row_off;
-                acc.extend_from_slice(&tail[o..o + tail_rows * w]);
-                kv.push(acc);
-                part_row_off += w;
-            }
-            blk_off += BLOCK_ROWS * part_row_off;
-            tail_off += tail_rows * part_row_off;
-            parts.push(PartSnap { ple_prev: ple, slot, kv });
+            parts.push(PartSnap { ple_prev: ple, slot, kv: std::mem::take(&mut kv_dest[pi]) });
         }
         Ok(parts)
     }
@@ -866,9 +942,9 @@ impl Store {
         Ok(())
     }
 
-    /// Release a shadowed entry's host-RAM references without touching its on-disk descriptor or
-    /// journaling object decrements. Used by `insert` when the replacement fails to commit: the old
-    /// descriptor stays on disk and its objects remain referenced, so the entry survives a restart.
+    /// Release a shadowed entry's host-RAM references without touching its on-disk descriptor or object refs. Used by
+    /// `insert` when the replacement fails to commit: the old descriptor stays authoritative and its objects remain
+    /// referenced, so the entry survives a restart.
     fn release_entry_keep_disk(&mut self, e: &Entry) -> anyhow::Result<()> {
         if e.resident {
             for &id in &e.blocks { release_blob(&mut self.blocks, id, &mut self.bytes); }
@@ -1883,5 +1959,19 @@ mod tests {
         assert_eq!(summary.tiers.system, 1);
         assert_eq!(summary.tiers.chat, 1);
         assert_eq!(summary.owners, 2);
+    }
+
+    /// True LRU: a hit refreshes the entry, so the just-hit entry is not evicted before an older, unhit one.
+    #[test]
+    fn lru_hit_protects_entry_from_eviction() {
+        let mut st = Store::new().with_policy(Policy::Lru);
+        st.push(snap(1, &ids(17), &[1; 17])).unwrap(); // oldest, never hit
+        st.push(snap(2, &ids(17), &[2; 17])).unwrap();
+        let bi = st.iter().position(|e| e.owner == 2).unwrap();
+        st.hit(bi, 10).unwrap(); // refresh owner 2
+        let one = st.reclaimable_bytes(st.iter().position(|e| e.owner == 1).unwrap());
+        st.evict_to(one).unwrap(); // budget fits exactly one entry
+        assert!(st.iter().any(|e| e.owner == 2), "hit entry survives eviction");
+        assert!(!st.iter().any(|e| e.owner == 1), "older unhit entry evicted first");
     }
 }

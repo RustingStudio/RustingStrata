@@ -1580,7 +1580,7 @@ impl Engine {
             Some("ranked") => Some(rusting_strata::prompt_cache::Policy::Ranked),
             Some(other) => anyhow::bail!("prompt_store_policy must be lru or ranked, not {other:?}"),
         };
-        g.set_prompt_store_config(policy, self.prompt_store_reserve_mb, self.prompt_store_mb);
+        g.set_prompt_store_config(policy, self.prompt_store_reserve_mb, self.prompt_store_mb)?;
         if let Some(p) = &self.prompt_cache {
             let path = prompt_cache_path(p, model);
             if let Err(e) = g.load_prompt_cache(&path) {
