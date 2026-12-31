@@ -5,6 +5,8 @@
 mod dev;
 pub mod dflash;
 pub mod forward;
+#[cfg(test)]
+mod tiny;
 
 use crate::chat::{Json, Msg, IMAGE_MARK};
 use crate::gguf::Gguf;

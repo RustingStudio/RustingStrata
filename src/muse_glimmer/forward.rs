@@ -593,6 +593,25 @@ impl<'a> MuseModel<'a> {
         self.trim_cache();
         (accepted, logits.swap_remove(next_idx))
     }
+
+    #[cfg(test)]
+    pub(super) fn has_dev(&self) -> bool { self.dev.is_some() }
+
+    #[cfg(test)]
+    pub(super) fn debug_cpu_kv_state(&self) -> (&[usize], Vec<usize>, Vec<usize>) {
+        (&self.cache_base, self.k_cache.iter().map(Vec::len).collect(), self.v_cache.iter().map(Vec::len).collect())
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_perturb_v(&mut self, il: usize, row: usize, delta: f32) {
+        let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+        self.v_cache[il][row * kvw] += delta;
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_dev_cache_state(&self) -> Option<(usize, Vec<usize>)> {
+        self.dev.as_ref().map(MuseDev::debug_cache_state)
+    }
 }
 
 /// Matches `draft` against greedy argmax predictions in `logits[0..draft.len()]`, stopping at the first mismatch or EOS.
