@@ -616,7 +616,7 @@ impl Gpu {
         let mut fns = HashMap::new();
         let gemmi_r = hip_wmma && gemmi_r_arch(&arch);
         let f8 = hip_wmma && f8_arch(&arch);
-        for name in kernel_names(hip_wmma && wmma_arch(&arch), gemmi_r).into_iter().chain(f8.then_some(["moe_f8", "moe_f8_256"]).into_iter().flatten().map(String::from)) {
+        for name in kernel_names(hip_wmma && wmma_arch(&arch), gemmi_r).into_iter().chain(f8.then_some(["moe_f8", "moe_f8_256", "moe_f8_col", "moe_f8_256_col"]).into_iter().flatten().map(String::from)) {
             let c = std::ffi::CString::new(name.clone())?;
             let mut f: ffi::Func = std::ptr::null_mut();
             let found = hip.check(unsafe { (hip.function)(&mut f, module, c.as_ptr()) }, &format!("hipModuleGetFunction({name})"));
@@ -1628,7 +1628,7 @@ fn kernel_names(wmma: bool, gemmi_r: bool) -> Vec<String> {
     if wmma && !gemmi_r { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "attn_prefill_gather_w32", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch", "idx_select", "attn_sel_hip",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_kv_rows", "nemo_score_dec", "attn_sel_split_wmma", "attn_sel_wmma", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm",
-              "quant_f8", "nemo_moe_route", "nemo_moe_f8_dev", "nemo_moe_combine"].map(String::from));
+              "quant_f8", "nemo_moe_route", "nemo_moe_f8_dev", "nemo_down_col", "nemo_moe_combine"].map(String::from));
     // `ink_attn_paged` / `ink_clip_paged` are in the shared `kernels.cu` but only the HIP backend wires them for now
     // (the paged KV stream targets this card), so they ride the HIP-only list rather than the shared `KERNELS` (whose
     // count the CUDA `kernel_names` tests pin).
@@ -1645,7 +1645,7 @@ fn kernel_names(wmma: bool, gemmi_r: bool) -> Vec<String> {
     v
 }
 
-/// Warps that share the column blocks of four rows in `nemo_moe_f8_dev`, the rule of the Vulkan backend (`down_split`): the split sets the
+/// Warps that share the column blocks of four rows in `nemo_moe_f8_dev` and `nemo_down_col`, the rule of the Vulkan backend (`down_split`): the split sets the
 /// order of the sums, so another one gives other bits.
 fn down_split(rows: usize, cols: usize, k: usize) -> usize {
     let mut split = 1;
@@ -2517,6 +2517,23 @@ impl Backend for Gpu {
                 (cols / 64) as i32, lim.is_some() as i32, lim.unwrap_or(0.0));
         Ok(())
     }
+    fn moe_f8_cols_ok(&self) -> bool { self.moe_f8_ok() && self.fns.contains_key("moe_f8_col") }
+    fn moe_f8_cols(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, xrow: u64, y: u64, ys: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(cols % 64 == 0 && xs % 16 == 0 && xs >= 2 * cols && rows % 128 == 0 && ys % 8 == 0 && n_tiles <= 65535, "moe_f8_cols: {rows} x {cols}, {n_tiles} tiles");
+        if n_tiles == 0 { return Ok(()); }
+        let (name, block) = if big { ("moe_f8_256_col", 512) } else { ("moe_f8_col", 256) };
+        launch!(self, name, cfg(((rows / 128) as u32, n_tiles as u32), block, 0), tiles, x, s, xrow, y, xs as i32, ys as i32, rows as i32,
+                (cols / 64) as i32, 0i32, 0.0f32);
+        Ok(())
+    }
+    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535, "nemo_down_cols: {rows} x {cols}, {k} picks");
+        let split = down_split(rows, cols, k);
+        launch!(self, "nemo_down_col", cfg((rows.div_ceil(8 / split * 4) as u32, k as u32), 256, 0), tab, ids, slots, x, s, y,
+                rows as i32, cols as i32, split as i32);
+        Ok(())
+    }
+
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "relu_sqr", Self::grid(n), x, n as i32, lim);
         Ok(())

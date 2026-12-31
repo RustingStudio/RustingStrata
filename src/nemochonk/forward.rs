@@ -445,8 +445,8 @@ fn note_no_transfer_queue() {
 /// RAM stay free. Staged experts and expert cache fills then skip the staging buffer, and the CPU experts read the same
 /// copy. The tensors after that stay where the file is (mapped, or in RAM when `--arena` read all of it). The returned
 /// buffers own the memory the `Mat`s of `layers` point into. With `cols`, once all of them moved, the down experts are stored by
-/// column (`down_by_column`).
-fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>) -> Vec<crate::backend::Buf> {
+/// column (`down_by_column`). `downs_only`: the ups stay in the file, whose registered pages the card reads in place (`pin_experts`).
+fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>, downs_only: bool) -> Vec<crate::backend::Buf> {
     const SPARE: usize = 6 << 30;
     let Some(d) = crate::deepseek::mat::dev::get() else { return vec![] };
     let d = d.lock().unwrap();
@@ -458,6 +458,7 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>)
     for (il, l) in layers.iter_mut().enumerate() {
         let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut l.ffn else { continue };
         for (name, m) in [("ffn_up_exps", up_exps), ("ffn_down_exps", down_exps)] {
+            if downs_only && name == "ffn_up_exps" { continue; }
             let n = m.data.len();
             all += n;
             if full { continue; }
@@ -576,17 +577,18 @@ pub fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") 
 /// `STRATA_MLOCK_EXPERTS`, whose registered pages the card copies from in place.
 pub fn lends(hip: bool, arena: bool) -> bool { arena || hip && fast() && crate::weights::mlock_experts_on() && crate::weights::fits_ram() }
 
-/// `STRATA_MLOCK_EXPERTS` with the model in RAM, on a GPU: page-lock the expert tensors of `g` with the device, so a
+/// `STRATA_MLOCK_EXPERTS` with the model in RAM, on a GPU: page-lock the expert tensors `exps` that lie in the file with the device, so a
 /// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`). Stops at the first refusal or
 /// error (one warning line); the rest stage through the ring.
-fn pin_experts<'a>(g: &'a Gguf) -> Option<HostPins<'a>> {
+fn pin_experts<'a>(exps: &[Mat<'a>]) -> Option<HostPins<'a>> {
     if !(crate::weights::mlock_experts_on() && crate::weights::fits_ram()) { return None; }
     let d = crate::deepseek::mat::dev::get()?;
     // A backend whose registration may copy the pages into RAM is left alone (`pin_cold_only`: CUDA on every card,
     // since its GeForce fallback remaps the pages).
     if d.lock().unwrap().parts.first().is_none_or(|p| p.be.pin_cold_only()) { return None; }
     let t0 = std::time::Instant::now();
-    let (pins, r) = HostPins::register(&g.expert_tensors());
+    let there: Vec<&[u8]> = { let d = d.lock().unwrap(); exps.iter().map(|m| m.data).filter(|m| !d.homed(m)).collect() };
+    let (pins, r) = HostPins::register(&there);
     if let Err(e) = r { crate::say!("warning: registering the expert pages stopped ({e:#}); the rest stage through the ring"); }
     if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
     Some(pins)
@@ -862,12 +864,15 @@ impl<'a> NemoModel<'a> {
         let route_off = why.is_some();
         if fast() && let Some(why) = why { crate::detail!("nemochonk: the host chooses the experts of a decode token, {why}"); }
         let cols = (fast() && !route_off).then_some(cfg.n_expert);
-        let homes = if arena > 0 { expert_homes(g, &mut layers, arena, cols) } else { vec![] };
+        // HIP reads registered file pages in place, but nothing can be stored by column there: then the down experts move alone.
+        let turn = arena == 0 && cols.is_some() && lends(crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "hip"), false)
+            && crate::deepseek::mat::dev::get().is_some_and(|d| { let d = d.lock().unwrap(); d.parts.len() == 1 && d.parts[0].be.moe_f8_cols_ok() });
+        let homes = if arena > 0 || turn { expert_homes(g, &mut layers, if turn { usize::MAX } else { arena }, cols, turn) } else { vec![] };
         // On the card's prompt path the expert cache's slots go in an arena (`Dev::tier_open`): the attention's rows take room
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
         let moe: Vec<_> = layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((up_exps, down_exps)), _ => None }).collect();
         // The registered pages of the file are such memory too, where the card reads them in place (HIP).
-        let pins = if homes.len() == 2 * moe.len() { None } else { pin_experts(g) };
+        let pins = pin_experts(&moe.iter().flat_map(|m| [*m.0, *m.1]).collect::<Vec<_>>());
         let homed = fast() && !moe.is_empty() && (homes.len() == 2 * moe.len() || pins.is_some() && crate::deepseek::mat::dev::get().is_some_and(|d| {
             let d = d.lock().unwrap();
             d.parts.len() == 1 && moe.iter().all(|m| d.homed(m.0.data) && d.homed(m.1.data))
