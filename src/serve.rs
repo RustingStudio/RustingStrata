@@ -883,11 +883,29 @@ pub fn exit_if_gpu_dead(err: &anyhow::Error) {
 /// A projector filename (`mmproj*`, `*-mmproj.gguf`), matching `vision::is_mmproj` without reading the header.
 fn is_mmproj_name(name: &str) -> bool { name.starts_with("mmproj") || name.contains("-mmproj") || name.contains("mmproj-") }
 
+fn is_model_candidate(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if !name.ends_with(".gguf") || is_mmproj_name(name) { return false; }
+    // OpenBMB ships several independent encoders and a custom fused LCO format.
+    !path.split('/').any(|p| p == "token2wav-gguf")
+        && !name.starts_with("LCO-MiniCPM-o-5_5-")
+        && !["audio", "vision", "projector", "tts"].iter().any(|part| name.starts_with(&format!("MiniCPM-o-5_5-{part}-")))
+}
+
+#[test]
+fn minicpm_model_choices_skip_encoders_and_lco() {
+    let files: Vec<_> = ["MiniCPM-o-5_5-Q4_K_M.gguf", "audio/MiniCPM-o-5_5-audio-F16.gguf",
+        "vision/MiniCPM-o-5_5-vision-F16.gguf", "tts/MiniCPM-o-5_5-projector-F16.gguf",
+        "token2wav-gguf/encoder.gguf", "LCO-MiniCPM-o-5_5-Q4_K_M.gguf"].into_iter()
+        .map(|s| (s.to_owned(), 42)).collect();
+    assert_eq!(models(&files), files[..1]);
+}
+
 /// The models among files given as (name, bytes): .gguf files, complete split models once by their first shard
 /// with the bytes of their shards, vision projectors (`mmproj*`, `*-mmproj.gguf`) left out.
 pub fn models(files: &[(String, u64)]) -> Vec<(String, u64)> {
     let sizes: std::collections::HashMap<&str, u64> = files.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect();
-    files.iter().filter(|(n, _)| n.ends_with(".gguf") && !is_mmproj_name(n.rsplit('/').next().unwrap_or(n)))
+    files.iter().filter(|(n, _)| is_model_candidate(n))
         .filter_map(|(n, b)| match shard_parts(n) {
             Some((stem, 1, total)) if total > 0 && total as usize <= files.len() => {
                 (1..=total).try_fold(0u64, |bytes, i| {
@@ -905,7 +923,7 @@ pub(crate) fn hf_choices(files: &[(String, u64)]) -> Value {
     let choices = models(files);
     // A repository can have GGUF shards but no complete model to offer for download.
     if choices.is_empty() && files.iter().any(|(name, _)| {
-        !is_mmproj_name(name.rsplit('/').next().unwrap_or(name))
+        is_model_candidate(name)
             && matches!(shard_parts(name), Some((_, i, n)) if n > 1 && (1..=n).contains(&i))
     }) {
         return serde_json::json!({"files": [], "incomplete": true});

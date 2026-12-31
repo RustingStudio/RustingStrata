@@ -11,6 +11,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | Qwen3-Next | `qwen3next` | same | sampling | |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
+| [MiniCPM-o 5.5](#minicpm-o-55) | `qwen35moe` | tested on CUDA | sampling | text, images, sampled video frames and recorded speech in, text out |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | [Mellum 2.1 Instruct](#mellum-21-12b-a25b-instruct) | `mellum` | CPU only (omit `--gpu`) | sampling | draft; Vulkan, CUDA and HIP not yet supported |
 | <a name="sensenova-loop"></a>SenseNova-Loop | `sensenova_loop` | CPU or GPU | sampling | |
@@ -123,6 +124,38 @@ The default context is 512 tokens including the reply. Explicit `--ctx` values c
 
 To check all four Chat files against native reference results, set `STRATA_SPARK_DIR` to their folder and run
 `cargo test --release --lib spark::tests::chat_reference -- --ignored`.
+
+## MiniCPM-o 5.5
+
+Download a regular language GGUF from [OpenBMB](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf).
+The mixed Q3 file works with the Qwen3.5 MoE runner. The fused `LCO-` files are unsupported.
+For text alone you only need the first file. Keep the optional encoders in their original directories.
+
+```text
+MiniCPM-o-5_5-mix_q3gud_im.gguf
+vision/MiniCPM-o-5_5-vision-F16.gguf
+audio/MiniCPM-o-5_5-audio-F16.gguf
+```
+
+```sh
+rustingstrata serve --model MiniCPM-o-5_5-mix_q3gud_im.gguf --gpu --backend cuda --ctx 8192 --think false
+rustingstrata chat --model MiniCPM-o-5_5-mix_q3gud_im.gguf --gpu --audio question.wav --think false
+```
+
+Use `--image` for pictures or `--video` for a video file. If you renamed the model, pass the vision file with
+`--mmproj`. Each image uses one canvas, with 64 tokens for a square image. Video samples up to 64 frames
+through ffmpeg. To ask about sound, supply a separate WAV. Audio input accepts 0.1 to 30 seconds of mono
+16 kHz PCM16 per clip. The model replies in text. Speech generation and live duplex sessions are unsupported.
+
+For `/v1/chat/completions`, put the following parts in a user message's `content` array. Replace the example
+data with the base64 encoding of a complete WAV file. You can also include `image_url` and `video_url` parts.
+
+```json
+[
+  {"type":"input_audio","input_audio":{"format":"wav","data":"BASE64_WAV"}},
+  {"type":"text","text":"Transcribe this recording."}
+]
+```
 
 ## MiniCPM5-15B-A2.5B
 

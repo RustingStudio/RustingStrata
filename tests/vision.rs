@@ -663,3 +663,46 @@ fn deepseek41v_projector() {
         assert!((norm - expected).abs() < 0.002, "row {i}: {norm}");
     }
 }
+
+#[test]
+fn minicpm_o55_gradient_matches_reference() {
+    use rusting_strata::vision::{Rgb, encode_image};
+    let Some(path) = std::env::var_os("STRATA_MINICPM_O_MMPROJ") else { return };
+    let p = VisionProjector::open(Path::new(&path)).unwrap();
+    let mut im = Rgb::new(448, 448);
+    for (x, y, v) in im.enumerate_pixels_mut() {
+        v.0 = [x as u8, y as u8, 100];
+    }
+    let (out, w, h) = encode_image(&p, &im).unwrap();
+    assert_eq!((w, h, out.len()), (8, 8, 64));
+    assert!(out.iter().all(|row| row.len() == 2048 && row.iter().all(|v| v.is_finite())));
+    // Independent PyTorch forward using the published F16 weights.
+    for (v, expected) in out[0].iter().zip([-0.0774, 0.0536, -0.0352, 0.0238, -0.1066]) {
+        assert!((v - expected).abs() < 0.001, "{v} vs {expected}");
+    }
+}
+
+#[test]
+fn minicpm_o55_audio_matches_reference_across_chunk_boundary() {
+    use rusting_strata::vision::audio;
+    let Some(path) = std::env::var_os("STRATA_MINICPM_O_AUDIO") else { return };
+    // 1.2 seconds, so the final two rows depend on the second attention chunk.
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(38436u32.to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data");
+    wav.extend(38400u32.to_le_bytes());
+    for i in 0..19200 {
+        wav.extend(((i * 37 % 20000 - 10000) as i16).to_le_bytes());
+    }
+    let out = audio::encode(Path::new(&path), &wav).unwrap();
+    assert_eq!(audio::tokens(&wav).unwrap(), out.len());
+    assert_eq!(out.len(), 12);
+    assert!(out.iter().all(|row| row.len() == 2048 && row.iter().all(|v| v.is_finite())));
+    // PyTorch STFT, Whisper and pooling on the same waveform and F16 weights.
+    for (row, expected) in [(0, [-0.0886, -0.0778, -0.0239, 0.0317, 0.0024]),
+                            (11, [-0.0154, -0.0601, 0.0014, -0.0286, 0.0051])] {
+        for (v, reference) in out[row].iter().zip(expected) {
+            assert!((v - reference).abs() < 0.001, "{v} vs {reference}");
+        }
+    }
+}

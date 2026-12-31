@@ -176,6 +176,13 @@ impl Msg {
                 for p in parts {
                     let piece = match p.get("type").as_str().unwrap_or("") {
                         "text" => p.get("text").as_str().unwrap_or("").to_string(),
+                        "input_audio" => {
+                            let audio = p.get("input_audio");
+                            if audio.get("format").as_str() != Some("wav") { bail!("input_audio requires format wav"); }
+                            let data = audio.get("data").as_str().filter(|s| !s.is_empty()).context("missing input_audio.data")?;
+                            images.push(format!("data:audio/wav;base64,{data}"));
+                            IMAGE_MARK.to_string()
+                        }
                         "image_url" => {
                             let u = p.get("image_url");
                             let url = u.get("url").as_str().or_else(|| u.as_str()).unwrap_or("");
@@ -1648,6 +1655,14 @@ mod think_tests {
         let req = |url: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#).as_bytes());
         assert!(req("/etc/hostname").is_err());
         assert_eq!(req("data:image/png;base64,AA==").unwrap().messages[0].images.len(), 1);
+    }
+
+    #[test]
+    fn minicpm_audio_part() {
+        let req = br#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}]}"#;
+        let m = &crate::serve::chat_request(req).unwrap().messages[0];
+        assert_eq!(m.images, ["data:audio/wav;base64,AA=="]);
+        assert_eq!(m.content, IMAGE_MARK);
     }
 
     #[test]

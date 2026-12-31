@@ -35,9 +35,20 @@ pub struct VideoLayout {
     pub grid: (usize, usize),
 }
 
+// MiniCPM-o consumes one independent image per sampled frame, without temporal patch pairing.
+fn minicpm_frames(p: &VisionProjector, info: &StreamInfo) -> anyhow::Result<(Vec<i32>, VideoLayout)> {
+    let count = info.n_frames.filter(|&n| n > 0).context("video: missing frame count")?;
+    anyhow::ensure!(info.fps.is_finite() && info.fps > 0., "invalid frame rate");
+    let indices = sample_indices(count, sample_count(count, info.fps).min(64));
+    let stamps = indices.iter().map(|&i| format!("<{:.1} seconds>", i as f32 / info.fps)).collect();
+    let grid = p.count_tokens(info.width as usize, info.height as usize)?;
+    Ok((indices, VideoLayout { stamps, grid }))
+}
+
 /// The stamps and token grid `encode_video` will produce for `src`, from the probe, without decoding a frame.
 pub fn layout(p: &VisionProjector, src: &VideoSource) -> anyhow::Result<VideoLayout> {
     let c = p.cfg();
+    if c.kind == ProjectorKind::MiniCpmO55 { return Ok(minicpm_frames(p, &probe(src)?)?.1); }
     anyhow::ensure!(c.kind == ProjectorKind::Qwen3Vl, "video input needs a qwen3vl_merger projector");
     let info = probe(src)?;
     let p_plan = plan(&info, c.merge_align() as u32)?;
@@ -451,6 +462,19 @@ fn read_frame<R: Read>(out: &mut Option<R>, buf: &mut [u8]) -> anyhow::Result<bo
 /// Decode, sample and encode a video into one image token group per pair of frames.
 pub fn encode_video(p: &VisionProjector, src: &VideoSource) -> anyhow::Result<VideoInput> {
     let c = p.cfg();
+    if c.kind == ProjectorKind::MiniCpmO55 {
+        let info = probe(src)?;
+        let (indices, VideoLayout { stamps, grid: (nx, ny) }) = minicpm_frames(p, &info)?;
+        let (w, h) = (nx * c.merge_align(), ny * c.merge_align());
+        let mut reader = FrameReader::start(src, (info.enc_width, info.enc_height), (w as u32, h as u32))?;
+        let mut groups = Vec::new();
+        for (i, stamp) in indices.into_iter().zip(stamps) {
+            let rgb = reader.frame(i)?.context("video ended before the requested frame")?;
+            let frame = PreprocessedImage::from_u8(w, h, rgb, c.image_mean, c.image_std)?;
+            groups.push(VideoGroup { stamp, nx, ny, embeddings: p.encode(&frame)? });
+        }
+        return Ok(VideoInput { groups });
+    }
     anyhow::ensure!(c.kind == ProjectorKind::Qwen3Vl, "video input needs a qwen3vl_merger projector");
     let info = probe(src)?;
     let p_plan = plan(&info, c.merge_align() as u32)?;

@@ -96,6 +96,100 @@ pub fn expand_images(ids: &[u32], vision_start: u32, vision_end: u32, image_pad:
     Ok(out)
 }
 
+/// MiniCPM-o uses a shared time coordinate for the image and both boundary
+/// tokens. RustingStrata tracks the physical KV row separately from M-RoPE.
+impl Prompt {
+    fn text(&mut self, ids: &[u32]) {
+        for &id in ids {
+            self.ids.push(id);
+            self.positions.push([self.next_position; 4]);
+            self.next_position += 1;
+        }
+    }
+
+    fn canvas(&mut self, [start, pad, end]: [u32; 3], (width, height): (usize, usize)) {
+        let t = self.next_position;
+        let lo = (t - 1).max(0);
+        self.ids.push(start);
+        self.positions.push([t, lo, lo, 0]);
+        self.images.push(ImageSpan { start: self.ids.len(), width, height });
+        for y in 0..height {
+            for x in 0..width {
+                self.ids.push(pad);
+                self.positions.push([t, t + y as i32, t + x as i32, 0]);
+            }
+        }
+        self.ids.push(end);
+        self.positions.push([t, t + height as i32, t + width as i32, 0]);
+        self.next_position += width.max(height) as i32 + 1;
+    }
+}
+
+pub fn minicpm_prompt(
+    tok: &crate::tokenizer::Tokenizer,
+    prompt: &str,
+    grids: &[(usize, usize)],
+    stamps: &[Vec<String>],
+    sources: &[String],
+) -> anyhow::Result<Prompt> {
+    let token = |name| tok.token_id(name).with_context(|| format!("MiniCPM-o tokenizer lacks {name}"));
+    let markers = [token("<image>")?, token("<unk>")?, token("</image>")?];
+    let mark = crate::chat::image_mark(prompt);
+    let mut parts = prompt.split(mark);
+    let first = parts.next().unwrap();
+    let marked = first.len() != prompt.len();
+    let mut out = Prompt::default();
+    if marked {
+        out.text(&tok.encode(first)?);
+    }
+    let mut image_id = 0;
+    for (index, source) in stamps.iter().enumerate() {
+        let frame = !source.is_empty();
+        for j in 0..source.len().max(1) {
+            let i = out.images.len();
+            let grid = *grids.get(i).context("missing MiniCPM-o image grid")?;
+            anyhow::ensure!(grid.0 != 0 && grid.1 != 0, "empty MiniCPM-o image grid");
+            if sources.get(index).is_some_and(|s| super::audio::is_audio(s)) {
+                out.text(&[token("<|audio_start|>")?]);
+                out.images.push(ImageSpan { start: out.ids.len(), width: grid.0, height: 1 });
+                out.text(&vec![markers[1]; grid.0]);
+                out.text(&[token("<|audio_end|>")?]);
+                continue;
+            }
+            if frame {
+                out.text(&tok.encode(&source[j])?);
+            } else {
+                out.text(&tok.encode(&format!("<image_id>{image_id}</image_id>"))?);
+                image_id += 1;
+            }
+            out.canvas(markers, grid);
+        }
+        if marked {
+            out.text(&tok.encode(parts.next().context("missing image placeholder")?)?);
+        }
+    }
+    anyhow::ensure!(parts.next().is_none() && out.images.len() == grids.len(), "image count does not match prompt");
+    if !marked {
+        out.text(&tok.encode(first)?);
+    }
+    Ok(out)
+}
+
+#[test]
+fn minicpm_canvas_uses_boundary_halo_and_resumes_after_longest_axis() {
+    let mut p = Prompt::default();
+    p.text(&[9, 8]);
+    p.canvas([1, 2, 3], (3, 2));
+    p.text(&[7]);
+    assert_eq!(p.ids, [9, 8, 1, 2, 2, 2, 2, 2, 2, 3, 7]);
+    assert_eq!(p.images[0].start, 3);
+    assert_eq!(p.positions[2], [2, 1, 1, 0]);
+    assert_eq!(p.positions[8], [2, 3, 4, 0]);
+    assert_eq!(p.positions[9], [2, 4, 5, 0]);
+    assert_eq!(p.positions[10], [6; 4]);
+    assert_eq!(p.next_position, 7);
+}
+
 /// Position of the first text token after an image span, matching llama.cpp's decoder positions.
 pub fn next_text_position(p0: i32, width: usize, height: usize) -> i32 { p0 + width.max(height) as i32 }
 

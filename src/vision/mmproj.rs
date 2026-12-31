@@ -9,11 +9,12 @@ use std::path::Path;
 
 /// The projector graph named by `clip.projector_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, DeepSeek41V, MuseGlimmer, Pixtral }
+pub enum ProjectorKind { MiniCpmO55, Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, DeepSeek41V, MuseGlimmer, Pixtral }
 
 impl ProjectorKind {
     pub fn from_name(s: &str) -> Option<Self> {
         Some(match s {
+            "minicpmo5" => Self::MiniCpmO55,
             "qwen3vl_merger" => Self::Qwen3Vl,
             "gemma4v" => Self::Gemma4V,
             "gemma4uv" => Self::Gemma4Uv,
@@ -88,6 +89,7 @@ impl ClipConfig {
         let mut image_size = u("clip.vision.image_size")?;
         let mut patch_size = u("clip.vision.patch_size")?;
         let mut n_merge = match kind {
+            ProjectorKind::MiniCpmO55 => opt_u("clip.vision.projector.scale_factor").unwrap_or(4),
             ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
             ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv | ProjectorKind::DeepSeek41V => opt_u("clip.vision.projector.scale_factor").unwrap_or(3),
             ProjectorKind::Pixtral => opt_u("clip.vision.spatial_merge_size").unwrap_or(1),
@@ -101,7 +103,14 @@ impl ClipConfig {
             patch_size *= n_merge;
             n_merge = 1;
         }
-        let projection_dim = u("clip.vision.projection_dim")?;
+        let projection_dim = if kind == ProjectorKind::MiniCpmO55 {
+            // OpenBMB writes projection_dim=0. The output width is on the final linear layer.
+            anyhow::ensure!((patch_size, n_merge, n_embd, n_head, n_layer, n_ff) == (14, 4, 1152, 16, 27, 4304),
+                "unsupported MiniCPM-o vision configuration");
+            let dims = &g.tensors.get("mm.down.weight").context("missing mm.down.weight")?.dims;
+            anyhow::ensure!(dims.as_slice() == [4608, 2048], "unexpected MiniCPM-o output shape {dims:?}");
+            2048
+        } else { u("clip.vision.projection_dim")? };
         let eps = g.get("clip.vision.attention.layer_norm_epsilon")?.as_f32().context("clip.vision.attention.layer_norm_epsilon")?;
         let image_mean = arr3_f32(g, "clip.vision.image_mean")?;
         let image_std = arr3_f32(g, "clip.vision.image_std")?;
@@ -117,7 +126,7 @@ impl ClipConfig {
             FfnKind::GeluQuick
         };
         let (norm_rms, merge, rope_theta) = match kind {
-            ProjectorKind::Qwen3Vl | ProjectorKind::Inkling2V => (false, MergeKind::SpatialReorder, 10_000.0),
+            ProjectorKind::MiniCpmO55 | ProjectorKind::Qwen3Vl | ProjectorKind::Inkling2V => (false, MergeKind::SpatialReorder, 10_000.0),
             ProjectorKind::Gemma4V => (true, MergeKind::AvgPool, 100.0),
             ProjectorKind::Gemma4Uv => (true, MergeKind::None, 100.0),
             ProjectorKind::Glm4V => (true, MergeKind::PatchConv, 10_000.0),
@@ -206,7 +215,9 @@ impl ClipModel {
         if !has_embedded_vision(&g) {
             let arch = g.meta.get("general.architecture").and_then(Value::as_str).unwrap_or_default();
             anyhow::ensure!(arch == "clip", "{}: not a CLIP projector (architecture {arch})", path.display());
-            anyhow::ensure!(g.meta.get("general.type").and_then(Value::as_str) == Some("mmproj"),
+            let ty = g.meta.get("general.type").and_then(Value::as_str);
+            let omni = ty.is_none() && g.meta.get("clip.projector_type").and_then(Value::as_str) == Some("minicpmo5");
+            anyhow::ensure!(ty == Some("mmproj") || omni,
                 "{}: general.type is not mmproj", path.display());
         }
         let cfg = ClipConfig::from_gguf(&g)?;
@@ -222,18 +233,22 @@ impl ClipModel {
 
     /// Like `tensor`, but overriding the first dimension. Used for conv kernels stored as 4-D.
     pub fn tensor_as(&self, name: &str, cols: Option<usize>) -> anyhow::Result<Tensor<'_>> {
-        let t = self.g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
-        let ty = GgmlType::from_u32(t.ty).with_context(|| format!("tensor {name}"))?;
-        let cols = cols.unwrap_or(t.dims[0] as usize);
-        let total: usize = t.dims.iter().map(|&d| d as usize).product();
-        anyhow::ensure!(cols > 0 && total % cols == 0, "tensor {name}: {total} elements not divisible by cols {cols}");
-        Ok(Tensor { ty, cols, rows: total / cols, data: self.g.bytes(t), scale: 1.0 })
+        tensor_from(&self.g, name, cols)
     }
 
     /// F32 view of a tensor, copied out of the mmap.
     pub fn to_f32(&self, name: &str) -> anyhow::Result<Vec<f32>> { Ok(self.tensor(name)?.to_f32()) }
 
     pub fn meta_u64(&self, key: &str) -> Option<u64> { self.g.meta.get(key).and_then(Value::as_u64) }
+}
+
+pub(super) fn tensor_from<'a>(g: &'a Gguf, name: &str, cols: Option<usize>) -> anyhow::Result<Tensor<'a>> {
+    let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
+    let ty = GgmlType::from_u32(t.ty).with_context(|| format!("tensor {name}"))?;
+    let cols = cols.unwrap_or(t.dims[0] as usize);
+    let total: usize = t.dims.iter().map(|&d| d as usize).product();
+    anyhow::ensure!(cols > 0 && total % cols == 0, "tensor {name}: {total} elements not divisible by cols {cols}");
+    Ok(Tensor { ty, cols, rows: total / cols, data: g.bytes(t), scale: 1.0 })
 }
 
 /// Read a GGUF metadata array of strings (used by tests and future projector adapters).
@@ -245,6 +260,10 @@ pub fn meta_strs(g: &Gguf, key: &str) -> Vec<String> {
 pub fn is_mmproj(path: &Path) -> bool {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     name.starts_with("mmproj") || name.contains("-mmproj") || name.contains("mmproj-")
+}
+
+fn is_minicpm_o(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains("minicpm-o-5_5-"))
 }
 
 /// Find `mmproj*.gguf` next to a text model: the first one (by name) that opens as a projector this build
@@ -259,6 +278,12 @@ pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
         Ok(c) => Some(c.cfg),
         Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); None }
     };
+    if is_minicpm_o(model) {
+        let name = "MiniCPM-o-5_5-vision-F16.gguf";
+        for p in [dir.join("vision").join(name), dir.join(name)] {
+            if p.is_file() && clip(&p).is_some_and(|c| c.kind == ProjectorKind::MiniCpmO55) { return Some(p); }
+        }
+    }
     if let Some(p) = mmproj_files(dir).into_iter().find(|p| clip(p).is_some()) { return Some(p); }
     let up = dir.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })?;
     let files = mmproj_files(up);

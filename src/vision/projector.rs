@@ -16,6 +16,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
+#[path = "minicpm.rs"]
+mod minicpm;
+#[path = "minicpm_audio.rs"]
+pub mod audio;
 #[path = "deepseek.rs"]
 mod deepseek;
 #[path = "pixtral.rs"]
@@ -45,6 +49,11 @@ impl VisionProjector {
     /// Smart resize and normalize an RGB image for this projector.
     pub fn preprocess(&self, img: &Rgb) -> anyhow::Result<PreprocessedImage> {
         let c = &self.model.cfg;
+        if c.kind == ProjectorKind::MiniCpmO55 {
+            let (w, h) = minicpm::size(img.width() as usize, img.height() as usize)?;
+            let resized = image::imageops::resize(img, w as u32, h as u32, image::imageops::FilterType::CatmullRom);
+            return PreprocessedImage::from_u8(w, h, resized.as_raw(), c.image_mean, c.image_std);
+        }
         if c.kind == ProjectorKind::DeepSeek41V { return deepseek::preprocess(c, img); }
         if c.kind == ProjectorKind::Pixtral { return pixtral::preprocess(c, img); }
         if c.kind == ProjectorKind::MuseGlimmer {
@@ -95,6 +104,10 @@ impl VisionProjector {
     pub fn count_tokens(&self, width: usize, height: usize) -> anyhow::Result<(usize, usize)> {
         let c = &self.model.cfg;
         let align = c.merge_align().max(1);
+        if c.kind == ProjectorKind::MiniCpmO55 {
+            let (w, h) = minicpm::size(width, height)?;
+            return Ok((w / align, h / align));
+        }
         if c.kind == ProjectorKind::DeepSeek41V {
             let (w, h) = deepseek::size(c, width, height)?;
             // A flat sequence including the learned start, newline and end embeddings.
@@ -155,6 +168,7 @@ impl VisionProjector {
     /// Run the encoder. Returns `nx * ny` rows of `projection_dim` features in row-major token order.
     pub fn encode(&self, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
         match self.model.cfg.kind {
+            ProjectorKind::MiniCpmO55 => minicpm::encode(self, img),
             ProjectorKind::Qwen3Vl => encode_qwen3vl(self, img, None),
             ProjectorKind::Gemma4V => encode_gemma4v(self, img),
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
@@ -1298,13 +1312,13 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: u
         get(b, &ob, &mut out)
     });
     if done.is_some() { return out; }
-    attention_cpu(q, k, v, n, n_head, d_head, scale, &mut out);
+    attention_cpu(q, k, v, n, n_head, d_head, n, scale, &mut out);
     out
 }
 
 /// Head-major tiled CPU attention: transposes Q/K to `[n_head][n][d_head]` and V to `[n_head][d_head][n]` so both
 /// `Q * K^T` and `S * V` run as contiguous register-blocked GEMMs instead of striding across all heads per token.
-fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: usize, scale: f32, out: &mut [f32]) {
+fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: usize, chunk: usize, scale: f32, out: &mut [f32]) {
     let n_embd = n_head * d_head;
     let hd = n * d_head;
     let mut qh = vec![0f32; n_head * hd];
@@ -1334,7 +1348,12 @@ fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_hea
             let q_blk = &q_h[q0 * d_head..(q0 + bq) * d_head];
             let s_blk = &mut scores[..bq * n];
             crate::weights::sgemm_nt(q_blk, k_h, s_blk, bq, n, d_head, n, scale);
-            for qi in 0..bq { ops::softmax(&mut s_blk[qi * n..(qi + 1) * n]); }
+            for (qi, row) in s_blk.chunks_exact_mut(n).enumerate() {
+                // Whisper sees all previous chunks and its entire current chunk.
+                let end = (((q0 + qi) / chunk + 1) * chunk).min(n);
+                row[end..].fill(0.);
+                ops::softmax(&mut row[..end]);
+            }
             crate::weights::sgemm_nt(s_blk, v_h, o_blk, bq, d_head, n, d_head, 1.0);
         });
     });
@@ -1348,7 +1367,10 @@ fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_hea
 /// Run the encoder for an image and return features plus the token grid (`nx, ny`).
 pub fn encode_image(projector: &VisionProjector, img: &Rgb) -> anyhow::Result<(Vec<Vec<f32>>, usize, usize)> {
     let pre = projector.preprocess(img).context("preprocess image")?;
-    let (nx, ny) = if projector.cfg().kind == ProjectorKind::DeepSeek41V {
+    let (nx, ny) = if projector.cfg().kind == ProjectorKind::MiniCpmO55 {
+        let cell = projector.cfg().merge_align();
+        (pre.width / cell, pre.height / cell)
+    } else if projector.cfg().kind == ProjectorKind::DeepSeek41V {
         (deepseek::tokens(pre.width, pre.height, projector.cfg().merge_align()), 1)
     } else if projector.cfg().kind == ProjectorKind::Pixtral {
         let cell = projector.cfg().merge_align();
@@ -1430,7 +1452,7 @@ mod tests {
         let k: Vec<f32> = (0..len).map(|i| ((i * 31 + 7) % 89) as f32 * 0.01 - 0.4).collect();
         let v: Vec<f32> = (0..len).map(|i| ((i * 13 + 5) % 83) as f32 * 0.01 - 0.3).collect();
         let mut got = vec![0f32; len];
-        attention_cpu(&q, &k, &v, n, n_head, d_head, scale, &mut got);
+        attention_cpu(&q, &k, &v, n, n_head, d_head, n, scale, &mut got);
         let mut expected = vec![0f32; len];
         let mut scores = vec![0f32; n];
         for t in 0..n {

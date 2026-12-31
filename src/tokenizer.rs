@@ -204,7 +204,12 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        let mut tok = Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() };
+        // MiniCPM-o can close a transcription before the usual ChatML stop.
+        if tok.is_minicpm_o55() && let Some(id) = tok.token_id("<|tts_eos|>") && !tok.eos.contains(&id) {
+            tok.eos.push(id);
+        }
+        Ok(tok)
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -240,6 +245,10 @@ impl Tokenizer {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
         Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
+    }
+
+    pub fn is_minicpm_o55(&self) -> bool {
+        self.token_id("<image_id>").is_some() && self.token_id("<|listen|>").is_some()
     }
 
     pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
