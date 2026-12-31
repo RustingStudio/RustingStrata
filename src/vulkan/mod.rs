@@ -1657,7 +1657,7 @@ impl Inner {
                     vk::SpecializationMapEntry::default().constant_id(17).offset(4 * n + 16).size(4)]).collect();
         let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &(self.fast_sum as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemm_f_xmx" || name == "gemmi_xmx" { 8 } else if name == "gemmi_mm" || name == "gemm_f_mm" || name == "gemm_f_mm_f16" { self.mm_sg } else { 32 };
+        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemm_f_xmx" || name == "gemmi_xmx" || name == "attn_prefill_xmx" { 8 } else if name == "gemmi_mm" || name == "gemm_f_mm" || name == "gemm_f_mm_f16" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
         let stage = if self.wave64 { stage } else {
@@ -7250,6 +7250,62 @@ mod xmx_tests {
                 vk.run("gemm_f_xmx", &ws[..], [grid[0], grid[1] * 4, 1], &a).unwrap();
                 let (d, m) = spread(&read_f32(&vk, &y_ref, nd * rows), &read_f32(&vk, &y_got, nd * rows));
                 assert!(d <= 4e-3 * m, "gemm_f_xmx differs from gemm_f_mm: {ty:?} rows={rows} nd={nd}: max diff {d} of max {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_attn_prefill_xmx_matches_tile() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        if !vk.0.xmx || vk.0.coop || vk.0.llama != 0 { eprintln!("SKIP: attn_prefill_xmx is off here (Intel Arc and STRATA_VK_XMX=1 needed)"); return; }
+        let mut s = 0x2468_ace0_1357_9bdfu64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        // (head_dim, heads, kv heads); the larger amplitude makes the logits big like a real model's.
+        for &(hd, nh, nkv) in &[(128usize, 8usize, 2usize), (256, 16, 2), (256, 32, 2)] {
+            if !xmx_attn_fits(hd, vk.0.wg_invocations, vk.0.wg_x,
+                spv_smem::shared_bytes_split("attn_prefill_xmx", &[4 * hd as u32, hd as u32], 0, 0).ok(), vk.0.smem_limit) { continue; }
+            for &(pos0, t, amp) in &[(0usize, 64usize, 0.5f32), (96, 40, 0.5), (200, 128, 0.5), (96, 40, 4.0), (1000, 256, 4.0)] {
+                let total = pos0 + t;
+                let kvd = nkv * hd;
+                let mut rf = |a: f32| -> f32 { (((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * a };
+                let q_vals: Vec<f32> = (0..t * nh * hd).map(|_| rf(amp)).collect();
+                let k_vals: Vec<f32> = (0..total * kvd).map(|_| rf(amp)).collect();
+                let v_vals: Vec<f32> = (0..total * kvd).map(|_| rf(0.5)).collect();
+                let q_b = vk.alloc(q_vals.len() * 4).unwrap();
+                let k_f32 = vk.alloc(k_vals.len() * 4).unwrap();
+                let v_f32 = vk.alloc(v_vals.len() * 4).unwrap();
+                let step0 = vk.alloc(8).unwrap();
+                let step_t = vk.alloc(8).unwrap();
+                vk.htod(to_bytes(&q_vals), &q_b, 0).unwrap();
+                vk.htod(to_bytes(&k_vals), &k_f32, 0).unwrap();
+                vk.htod(to_bytes(&v_vals), &v_f32, 0).unwrap();
+                vk.htod(unsafe { std::slice::from_raw_parts([0i32, 0].as_ptr().cast::<u8>(), 8) }, &step0, 0).unwrap();
+                vk.htod(unsafe { std::slice::from_raw_parts([pos0 as i32, 0].as_ptr().cast::<u8>(), 8) }, &step_t, 0).unwrap();
+                let kv_bytes = vk.kv_words(total * kvd, hd) * 2;
+                let kc_b = vk.alloc(kv_bytes).unwrap();
+                let vc_b = vk.alloc(kv_bytes).unwrap();
+                vk.kv_store(k_f32.addr(), v_f32.addr(), kc_b.addr(), vc_b.addr(), kvd, total, step0.addr(), hd).unwrap();
+                let scale = 1.0f32 / (hd as f32).sqrt();
+                let g = nh / nkv;
+                let hper = g.min(32);
+                let bq = 32 / hper;
+                let hgroups = g.div_ceil(hper);
+                // Zeroed outputs: a row the kernel never writes shows up as a mismatch, not as stale memory.
+                let zeros = vec![0f32; t * nh * hd];
+                let (o_ref, o_got) = (vk.alloc(zeros.len() * 4).unwrap(), vk.alloc(zeros.len() * 4).unwrap());
+                vk.htod(to_bytes(&zeros), &o_ref, 0).unwrap();
+                vk.htod(to_bytes(&zeros), &o_got, 0).unwrap();
+                let grid = [t.div_ceil(bq), nkv * hgroups, 1];
+                let args = |out: &Buf| -> [Box<dyn Arg>; 18] { [Box::new(q_b.addr()), Box::new(kc_b.addr()), Box::new(vc_b.addr()), Box::new(0u64), Box::new(out.addr()),
+                    Box::new(step_t.addr()), Box::new(t as u32), Box::new(nh as u32), Box::new(nkv as u32), Box::new(scale), Box::new(0u64), Box::new(0u32),
+                    Box::new(bq as u32), Box::new(hper as u32), Box::new(hgroups as u32), Box::new(0u32), Box::new(0u64), Box::new(0i32)] };
+                let a = args(&o_ref); let a: Vec<&dyn Arg> = a.iter().map(|b| &**b).collect();
+                vk.run("attn_prefill_tile", &[0, hd as u32], grid, &a).unwrap();
+                let a = args(&o_got); let a: Vec<&dyn Arg> = a.iter().map(|b| &**b).collect();
+                vk.run("attn_prefill_xmx", &[4 * hd as u32, hd as u32], grid, &a).unwrap();
+                let (d, m) = spread(&read_f32(&vk, &o_ref, zeros.len()), &read_f32(&vk, &o_got, zeros.len()));
+                assert!(d <= 2e-2 * m.max(1e-3), "attn_prefill_xmx differs from attn_prefill_tile: hd={hd} nh={nh} pos0={pos0} t={t} amp={amp}: max diff {d} of max {m}");
             }
         }
     }
