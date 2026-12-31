@@ -546,6 +546,10 @@ fn madvise(p: usize, n: usize, advice: i32) {
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
 
+/// The pages of p..p + n leave this process's mapping of a file (MADV_DONTNEED); a later read faults them in again.
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_mapped(p: usize, n: usize) { madvise(p, n, 4); }
+
 /// Pages of the model file that `--arena` keeps in RAM for a card that copies from them in place (`Backend::copies_from_file`, HIP): locked as far
 /// as `ulimit -l` allows, and left alone by `cold` and the other page advice, so also a model larger than RAM keeps them. Registering them
 /// with the card is not enough: amdgpu lets the kernel reclaim registered pages and faults them in again. Released on drop.

@@ -1160,7 +1160,7 @@ pub(crate) mod dev {
             if self.pending.contains(&id) || self.pinned.contains(&self.exs[p].1) || gpu_of(id) != 0 { return None; }
             Some((now, self.tensor(id).ptr))
         }
-        /// Give the expert cache of a single Vulkan card its arena (`SlotArena`) for slots of `unit` bytes, when it
+        /// Give the expert cache of a single Vulkan or HIP card its arena (`SlotArena`) for slots of `unit` bytes, when it
         /// has none yet: as large as the cache may get (the requested weight budget less what the budget already
         /// counts; where prompts borrow nothing, the budget that leaves the reserve of their buffers), less what must stay
         /// free for the session's rows. The budget becomes what the arena holds. False
@@ -1168,7 +1168,7 @@ pub(crate) mod dev {
         /// portions, `Backend::portions`); prompts borrow nothing from it then.
         pub fn tier_open(&mut self, unit: usize) -> bool {
             if tier().is_some() { return true; }
-            if self.parts.len() != 1 || self.parts[0].be.name() != "vulkan" || unit == 0 { return false; }
+            if self.parts.len() != 1 || !matches!(self.parts[0].be.name(), "vulkan" | "hip") || unit == 0 { return false; }
             self.reclaim();
             let unit = unit.next_multiple_of(SLOT_ALIGN);
             let keep = self.room_kept();

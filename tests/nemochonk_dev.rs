@@ -397,6 +397,53 @@ fn attn_sel_one_kv_head_matches_host() {
     }
 }
 
+/// `nemo_kv_rows` on 5 tokens against the host's rounding and layer norm (`kv_extend`): the f16 K and V rows bit for bit,
+/// the indexer keys too on HIP, whose kernel does the host's f32 operations in the host's order (Vulkan: a few in
+/// 100000 differ at a tie), the weights scaled; with and without the f32 copy for the host. Row 5 of every cache stays as it was.
+#[test]
+fn nemo_kv_rows_match_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+        let g: &dyn Backend = &*gpu;
+        let (hd, id, ih, nt, eps, ws) = (256usize, 128usize, 4usize, 5usize, 1e-5f32, 1.0 / 512f32.sqrt());
+        let mut s = 71;
+        let (mut idx_off, mut idx_all) = (0, 0);
+        for round in 0..40 {
+            let copy = round % 2 == 0;
+            // Values from subnormal halves to past the f16 range.
+            let range = [1.0f32, 3.0, 1e-5, 9e4][round / 2 % 4];
+            let (k, v, ik) = (rand(nt * hd, &mut s, range), rand(nt * hd, &mut s, 3.0), rand(nt * id, &mut s, 3.0));
+            let (nw, nb, wi) = (rand(id, &mut s, 1.0), rand(id, &mut s, 0.3), rand(nt * ih, &mut s, 2.0));
+            let (kb, vb, ib, nwb, nbb, wb) = (common::up(g, &k), common::up(g, &v), common::up(g, &ik), common::up(g, &nw), common::up(g, &nb), common::up(g, &wi));
+            let (kc, vc, ic, wo) = (common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7f32; (nt + 1) * id]), common::up(g, &vec![7f32; (nt + 1) * ih]));
+            let h: Vec<_> = [hd, hd, id].iter().map(|w| common::up(g, &vec![7f32; (nt + 1) * w])).collect();
+            let hk = if copy { [h[0].addr(), h[1].addr(), h[2].addr()] } else { [0; 3] };
+            g.nemo_kv_rows(kb.addr(), vb.addr(), ib.addr(), nwb.addr(), nbb.addr(), kc.addr(), vc.addr(), ic.addr(), wb.addr(), wo.addr(), hk, nt, hd, id, ih, eps, ws).unwrap();
+            let want_idx: Vec<f32> = ik.chunks_exact(id).flat_map(|x| {
+                let mean = x.iter().sum::<f32>() / id as f32;
+                let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / id as f32;
+                let inv = 1.0 / (var + eps).sqrt();
+                x.iter().zip(&nw).zip(&nb).map(|((x, w), b)| r16((x - mean) * inv * w + b)).collect::<Vec<_>>()
+            }).collect();
+            for (src, dst, back) in [(&k, &kc, &h[0]), (&v, &vc, &h[1])] {
+                let (got, want): (Vec<u16>, Vec<u16>) = (common::down(g, dst), src.iter().map(|&x| f16::from_f32(x).to_bits()).collect());
+                assert!(got[..nt * hd] == want[..], "{bk}: rows are not the host's halves");
+                assert!(got[nt * hd..].iter().all(|&x| x == 7), "{bk}: wrote past the rows");
+                let back: Vec<f32> = common::down(g, back);
+                let same = if copy { src.iter().zip(&back).all(|(&x, y)| r16(x).to_bits() == y.to_bits()) } else { back.iter().all(|&x| x == 7.0) };
+                assert!(same && back[nt * hd..].iter().all(|&x| x == 7.0), "{bk}: the host's copy, asked for: {copy}");
+            }
+            let (got, back, w): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &ic), common::down(g, &h[2]), common::down(g, &wo));
+            idx_off += got.iter().zip(&want_idx).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            idx_all += want_idx.len();
+            assert!(rel(&got[..nt * id], &want_idx) < 1e-4 && got[nt * id..].iter().all(|&x| x == 7.0), "{bk}: indexer keys");
+            assert!(if copy { back == got } else { back.iter().all(|&x| x == 7.0) }, "{bk}: the host's indexer keys, asked for: {copy}");
+            assert!(w[..nt * ih].iter().zip(&wi).all(|(a, b)| *a == b * ws) && w[nt * ih..].iter().all(|&x| x == 7.0), "{bk}: indexer weights");
+        }
+        eprintln!("{bk}: {idx_off} of {idx_all} indexer key values differ from the host's");
+        assert!(if bk == "hip" { idx_off == 0 } else { idx_off * 1000 < idx_all }, "{bk}: {idx_off} of {idx_all} indexer key values differ");
+    }
+}
+
 /// `conv_seq` over more channels than one launch can cover in a token (65535 workgroups of 256): with 5592325
 /// channels a launch takes 2 tokens, so 7 tokens go in runs of 2, 2, 2 and 1, each run reading the state the run
 /// before left. Against the host conv and SiLU, and the state (the last 3 inputs) after it.
