@@ -8779,7 +8779,6 @@ extern "C" __global__ void minicpm5_sigmoid_mul(float* x, const float* gate, int
     if (i < n) x[i] *= sigmoid(gate[i]);
 }
 
-#if STRATA_HIP
 // grid = heads of n (256 threads): rms_norm in place, then RoPE on the neighbours (2i, 2i + 1). Head r is of token
 // r / per, at position pos + r / per. fr: rope_freq's table, null for no rotation.
 extern "C" __global__ void rms_norm_rope_pairs(float* x, const float* w, int n, float eps, int per, int pos, const double* fr) {
@@ -8801,7 +8800,6 @@ extern "C" __global__ void rms_norm_rope_pairs(float* x, const float* w, int n, 
         o[2 * i + 1] = b;
     }
 }
-#endif
 
 extern "C" __global__ void minicpm5_router_topk(const float* p, const float* bias, int n, int k, float extra_scale, int* ids, float* wts) {
     int row = blockIdx.x, lane = threadIdx.x & 31, id;

@@ -1217,7 +1217,7 @@ impl Gpu {
         let carveout_mode = carveout_mode();
         for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_kv_rows".to_string(), "nemo_attn_tc".to_string(), "nemo_read".to_string(), "nemo_write".to_string(), "nemo_kv".to_string(), "nemo_attn".to_string(), "nemo_attn_chunk".to_string(),
             "nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
-            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "cascade_conv".to_string(), "cascade_scan".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "cascade_conv".to_string(), "cascade_scan".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "rms_norm_rope_pairs".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -3556,6 +3556,15 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn has_rope_pairs(&self) -> bool { true }
+
+    fn rms_norm_rope_pairs(&self, x: u64, w: u64, n: usize, rows: usize, per: usize, eps: f32, pos: usize, base: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 512 && n % 2 == 0, "rms_norm_rope_pairs: head of {n}");
+        let fr = if base > 0.0 { self.rope_fr(base, n)? } else { 0 };
+        launch!(self, "rms_norm_rope_pairs", cfg((rows as u32, 1), 256, 0), x, w, n as i32, eps, per as i32, pos as i32, fr);
+        Ok(())
+    }
+
     fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "minicpm5_sigmoid_mul", cfg((n.div_ceil(256) as u32, 1), 256, 0), x, gate, n as i32);
         Ok(())
@@ -3636,6 +3645,35 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Muse Glimmer's Q/K norm and rotation against `ops`, on every visible CUDA device (e.g. sm_75 and sm_86).
+    #[test]
+    fn rms_norm_rope_pairs_matches_cpu() {
+        let count = super::device_uuids().len();
+        if count == 0 { eprintln!("skipping: no CUDA device"); return; }
+        let (n, per, nt, pos) = (128usize, 32usize, 5usize, 1_000_003usize);
+        let x: Vec<f32> = (0..n * per * nt).map(|i| ((i * 7919 % 2003) as f32 - 1001.0) / 300.0).collect();
+        let w: Vec<f32> = (0..n).map(|i| 0.5 + i as f32 / 100.0).collect();
+        for dev in 0..count {
+            let gpu = Gpu::new(dev).unwrap_or_else(|e| panic!("open CUDA GPU {dev}: {e:#}"));
+            let g: &dyn Backend = &gpu;
+            assert!(g.has_rope_pairs());
+            for base in [500000.0f32, 0.0] {
+                let mut want = vec![0f32; x.len()];
+                for (r, (o, v)) in want.chunks_exact_mut(n).zip(x.chunks_exact(n)).enumerate() {
+                    crate::ops::rms_norm(v, &w, 1e-5, o);
+                    if base > 0.0 { crate::ops::rope_norm(o, n, pos + r / per, base); }
+                }
+                let (gx, gw) = (g.alloc(4 * x.len()).unwrap(), g.alloc(4 * n).unwrap());
+                g.put(&x, &gx, 0).unwrap();
+                g.put(&w, &gw, 0).unwrap();
+                g.rms_norm_rope_pairs(gx.addr(), gw.addr(), n, per * nt, per, 1e-5, pos, base).unwrap();
+                let got: Vec<f32> = g.get(&gx, 0, x.len()).unwrap();
+                let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst < 1e-5, "GPU {dev} base {base}: max |diff| {worst}");
+            }
+        }
+    }
 
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).

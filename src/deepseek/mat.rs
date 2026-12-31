@@ -1014,6 +1014,16 @@ pub(crate) mod dev {
             while self.cur + 1 < self.parts.len() && self.parts[self.cur].bytes + len > self.parts[self.cur].room { self.cur += 1; }
             self.cur
         }
+        /// Pick a GPU that can hold `len` bytes as one atomic group (for example, all matrices of a dense layer),
+        /// advancing `self.cur` once if needed without splitting the group across GPUs. Strictly follows `room`
+        /// (as configured by `split_layers` or `STRATA_DS_ROOM_GB`) rather than `STRATA_DS_PLAIN_FIRST`.
+        pub fn pick_group(&mut self, len: usize) -> usize {
+            self.reclaim();
+            while self.cur + 1 < self.parts.len() && self.parts[self.cur].bytes + len > self.parts[self.cur].room { self.cur += 1; }
+            self.cur
+        }
+        /// Number of GPU parts available in this `Dev`.
+        pub fn part_count(&self) -> usize { self.parts.len() }
         /// Uploads mapped file bytes to GPU `d`, then drops their host pages (`weights::cold`): a later read faults
         /// them back in from the file.
         pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
@@ -1127,12 +1137,24 @@ pub(crate) mod dev {
         pub fn upload_heap(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
             self.upload_any(src, data, ty, rows, cols, scale, true)
         }
+        /// Like `upload`, but pins the tensor to GPU `d` while preserving `uploaded` deduplication and dense-chunk packing.
+        pub fn upload_on_cached(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            self.upload_any_on(d, data, data, ty, rows, cols, scale, false)
+        }
         fn upload_any(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
             let key = (src.as_ptr() as usize, src.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
             let d = self.pick(data.len());
+            self.upload_any_on(d, src, data, ty, rows, cols, scale, heap)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn upload_any_on(&mut self, d: usize, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+            let key = (src.as_ptr() as usize, src.len());
+            if let Some(&id) = self.uploaded.get(&key) {
+                return Some(id);
+            }
             let id = match self.upload_dense(d, data, ty, rows, cols, scale, heap) {
                 Some(id) => id,
                 None => self.upload_to(d, data, ty, rows, cols, scale, heap)?,
@@ -2871,10 +2893,12 @@ pub(crate) mod dev {
         /// A device copy of `v` on the first GPU. Up to `SMALL_MAX` bytes it is a slice of a shared 4 MiB chunk (256 B
         /// aligned), because a HIP allocation rounds up to 2 MiB and NemoChonk's ~480 per-layer vectors would otherwise
         /// take ~870 MiB for 84 MiB of data. Larger vectors get their own allocation.
-        pub fn small_f32(&self, v: &[f32]) -> Option<Buf> {
-            let p = self.parts.first()?;
+        /// A device copy of `v` on GPU `d`. Up to `SMALL_MAX` bytes on GPU 0 it uses the shared 4 MiB chunk when arenas
+        /// are enabled; other GPUs (and CUDA) allocate directly on `parts[d].be`.
+        pub fn small_f32_on(&self, d: usize, v: &[f32]) -> Option<Buf> {
+            let p = self.parts.get(d)?;
             let bytes = 4 * v.len().max(1);
-            let b = if bytes > SMALL_MAX || !arena_on(&*p.be) { p.be.alloc(bytes).ok()? } else {
+            let b = if d != 0 || bytes > SMALL_MAX || !arena_on(&*p.be) { p.be.alloc(bytes).ok()? } else {
                 let mut cur = self.small.lock().unwrap();
                 let len = bytes.next_multiple_of(CHUNK_ALIGN);
                 if !cur.as_ref().is_some_and(|(c, used)| used + len <= c.len()) { *cur = Some((p.be.alloc(SMALL_CHUNK).ok()?, 0)); }
@@ -2885,6 +2909,9 @@ pub(crate) mod dev {
             };
             if !v.is_empty() { p.be.put(v, &b, 0).ok()?; } else { p.be.put(&[0f32], &b, 0).ok()?; }
             Some(b)
+        }
+        pub fn small_f32(&self, v: &[f32]) -> Option<Buf> {
+            self.small_f32_on(0, v)
         }
         /// Device copy of one NemoChonk recurrent layer's state and small weights (`nemo_gdp_step`), on the first GPU.
         /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors.
@@ -3283,11 +3310,17 @@ pub(crate) mod dev {
             trip();
             p.be.get(&p.y, 0, yo).ok()
         }
+        /// Grow the scratch of `sections` to `bytes` on GPU `d` now.
+        pub fn reserve_scratch_on(&self, d: usize, bytes: usize) { if let Some(p) = self.parts.get(d) { sections(p, &[bytes]); } }
         /// Grow the scratch of `sections` to `bytes` now. A model that fills VRAM with weights calls it before they
         /// load, or the first prompt chunk finds no room left.
-        pub fn reserve_scratch(&self, bytes: usize) { if let Some(p) = self.parts.first() { sections(p, &[bytes]); } }
+        #[allow(dead_code)]
+        pub fn reserve_scratch(&self, bytes: usize) { self.reserve_scratch_on(0, bytes); }
+        /// `sections` on GPU `d`.
+        pub(crate) fn scratch_on(&self, d: usize, bytes: &[usize]) -> Option<(Buf, Vec<usize>)> { sections(self.parts.get(d)?, bytes) }
         /// `sections` on the first GPU.
-        pub(crate) fn scratch(&self, bytes: &[usize]) -> Option<(Buf, Vec<usize>)> { sections(self.parts.first()?, bytes) }
+        #[allow(dead_code)]
+        pub(crate) fn scratch(&self, bytes: &[usize]) -> Option<(Buf, Vec<usize>)> { self.scratch_on(0, bytes) }
         /// down x (silu(gate x) * up x) for the `nt` rows of `x`, in one round trip. `verify`: as in `rows_sets`. None
         /// unless all three matrices are resident on one GPU with room for the activations.
         pub fn swiglu_dense(&self, gate: &Mat, up: &Mat, down: &Mat, x: &[f32], nt: usize, verify: bool) -> Option<Vec<f32>> {
@@ -3838,6 +3871,20 @@ impl<'a> Mat<'a> {
         let scale = name.strip_suffix(".weight").and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
             .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
         let gpu = if cpu || !crate::gguf::is_matrix(&t.dims) { None } else { dev::get().and_then(|d| d.lock().unwrap().upload(data, ty, rows, cols, scale)) };
+        Ok(Mat { data, ty, rows, cols, cpu, gpu, scale })
+    }
+
+    /// Like `load`, but places the tensor explicitly on GPU part `part` (when a device is open).
+    pub fn load_on(g: &'a Gguf, name: &str, part: usize) -> anyhow::Result<Self> {
+        let t: &TensorInfo = g.tensors.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        let ty = GgmlType::from_u32(t.ty)?;
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1..].iter().product::<u64>() as usize;
+        let cpu = name.contains("_exps");
+        let data = g.bytes(t);
+        let scale = name.strip_suffix(".weight").and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
+            .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
+        let gpu = if cpu || !crate::gguf::is_matrix(&t.dims) { None } else { dev::get().and_then(|d| d.lock().unwrap().upload_on_cached(part, data, ty, rows, cols, scale)) };
         Ok(Mat { data, ty, rows, cols, cpu, gpu, scale })
     }
 
