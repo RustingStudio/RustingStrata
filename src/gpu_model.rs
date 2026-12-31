@@ -3336,6 +3336,20 @@ impl<'a> GpuModel<'a> {
         self.gpu.get::<u32>(&b.mask, 0, n).unwrap()
     }
 
+    /// Debug: paged KV runtime state `(cap_prefill, cap_decode, resident_count, last_jobs, last_promotes, prev_attended_len)`.
+    #[doc(hidden)]
+    pub fn paged_kv_dbg(&self) -> Option<(usize, usize, usize, usize, usize, usize)> {
+        let rt = self.kvrt.as_ref()?;
+        Some((
+            rt.stream.cap_prefill,
+            rt.stream.cap_decode,
+            rt.stream.resident_count(),
+            rt.last_jobs.get(),
+            rt.last_promotes,
+            rt.prev_attended.borrow().len(),
+        ))
+    }
+
 
 
     /// Context size in tokens (per slot).

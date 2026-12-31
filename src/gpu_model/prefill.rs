@@ -911,6 +911,7 @@ impl GpuModel<'_> {
         // slot must not refill while it reads).
         let (pos0, nt0) = (self.pos, toks.len());
         let kv_prof = std::env::var_os("STRATA_KV_PROF").is_some() && self.kvrt.is_some();
+        let kv_debug = std::env::var_os("STRATA_KV_DEBUG").is_some();
         let mut stream_ms = 0.0f64;
         if self.kvrt.is_some() {
             anyhow::ensure!(rows.is_none(), "paged KV: image/batch-row prefill is not supported yet");
@@ -1350,39 +1351,29 @@ impl GpuModel<'_> {
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     if paged {
-                        // This layer's attended non-resident pages stream into the shared ring slab here, and its full
-                        // page table (the placement the store ran on, plus this layer's streamed pages) re-uploads to
-                        // its own buffer for the attention below. A QSA row attends its selected blocks (the mask read
-                        // back from the device; every bit set is a dense row, cells clamped to the context); rows
-                        // without a mask yet (or a dense layer) attend every cell so far. The window tail and the
-                        // chunk's own cells always attend.
+                        // When every page in `[0, n_kv)` is already resident in the pool (`il < c.n_layer`),
+                        // `placement_table(n_kv)` uploaded above before `kv_store_paged` is identical to what
+                        // `layer_table()` would build (zero pages stream), so skip reading back and scanning
+                        // `b.mask` and skip the redundant page-table upload. Retain the slow path for the
+                        // MTP head (`il == c.n_layer`, whose `pos_end` can differ) and under `STRATA_KV_DEBUG`.
                         let n_kv = self.pos + t;
-                        let mut attended: Vec<usize> = Vec::new();
-                        if qm != 0 {
-                            let b = self.qsa.as_ref().unwrap();
-                            let mut raw = vec![0u8; 4 * t * mw];
-                            self.gpu.dtoh(&b.mask, 0, &mut raw)?;
-                            for r in 0..t {
-                                for w in 0..mw {
-                                    let at = 4 * (r * mw + w);
-                                    let mut word = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
-                                    while word != 0 {
-                                        let blk = w * 32 + word.trailing_zeros() as usize;
-                                        word &= word - 1;
-                                        attended.extend((4 * blk..(4 * blk + 4).min(n_kv)).map(|c| c as usize));
-                                    }
-                                }
-                            }
+                        let rt = self.kvrt.as_ref().unwrap();
+                        if rt.can_bypass_prefill_layer(il, c.n_layer, kv_debug, n_kv) {
+                            rt.last_jobs.set(0);
                         } else {
-                            attended.extend(0..n_kv);
+                            // Non-resident (or MTP/debug): extract distinct attended pages in exact
+                            // first-attended order (scanning only active mask words covering `[0, n_kv)`),
+                            // stream missing pages into the ring slab, and upload this layer's full table.
+                            let attended: Vec<usize> = if qm != 0 {
+                                let b = self.qsa.as_ref().unwrap();
+                                let mut raw = vec![0u8; 4 * t * mw];
+                                self.gpu.dtoh(&b.mask, 0, &mut raw)?;
+                                crate::kv_runtime::qsa_mask_attended_pages(&raw, t, mw, self.pos, n_kv, win, page_size)
+                            } else {
+                                (0..n_kv.div_ceil(page_size)).map(|p| p * page_size).collect()
+                            };
+                            self.paged_table_for(pl, &attended, n_kv)?;
                         }
-                        attended.extend(self.pos..self.pos + t);
-                        // The window's tail. `win` can exceed the context so far (the first chunk of a layer whose
-                        // window is wider than the prompt): subtracting naively underflows usize — a panic in a debug
-                        // build, and a wrapped start that yields an empty range in release, silently dropping the tail.
-                        // Saturating gives the window's intended meaning there: it covers everything so far.
-                        if win > 0 { attended.extend((n_kv.saturating_sub(win))..n_kv); }
-                        self.paged_table_for(pl, &attended, n_kv)?;
                         g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
                             at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
                     } else {
