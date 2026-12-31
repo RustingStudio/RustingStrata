@@ -843,8 +843,9 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
     <div class="row">
       <div><label for="minp">min_p</label><input id="minp" type="number" min="0" max="1" step="0.01" placeholder="server"></div>
       <div><label for="pres">presence penalty</label><input id="pres" type="number" min="-2" max="2" step="0.1" placeholder="server"></div>
-      <div><label for="rep">repeat penalty</label><input id="rep" type="number" min="0" step="0.05" placeholder="server"></div>
+      <div><label for="rep">repeat penalty</label><input id="rep" type="number" max="5" step="any" placeholder="server" aria-describedby="repHint"></div>
     </div>
+    <p id="repHint" class="note" role="status" hidden>Repeat penalty must be greater than 0 and at most 5. Using the server default. Enter 1 to turn the penalty off.</p>
     <label for="stop">stop strings, one per line (at most 16)</label>
     <textarea id="stop" rows="2"></textarea>
     <p class="note">top_p and top_k at the left end, and an empty seed, min_p or penalty, are not sent: the server's own flags apply.</p>
@@ -1118,7 +1119,30 @@ document.addEventListener('click', e => { for (const l of document.querySelector
 // Sliders show their value next to the label; top_p and top_k at 0 mean "not sent".
 const SHOW = { ectx: v => v + ' tokens', emtp: v => v || 'off', temp: v => v ? v.toFixed(2) : '0 (greedy)', topp: v => v ? v.toFixed(2) : 'server', topk: v => v || 'server' };
 const setv = (id, v) => { $(id).value = $(id).type === 'range' && v === '' ? 0 : v; if (SHOW[id]) $(id + '-o').textContent = SHOW[id](Number($(id).value)); };
-for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop', 'key']) { setv(id, store.get(id, $(id).value)); $(id).addEventListener('input', () => { store.set(id, $(id).value); setv(id, $(id).value); }); }
+// The server checks the range both before and after converting to f32.
+function repeatPenalty(value) {
+  const n = Number(value);
+  return Math.fround(n) > 0 && n <= 5 ? n : undefined;
+}
+function setting(id) {
+  const v = $(id).value;
+  return id === 'rep' && repeatPenalty(v) === undefined ? '' : v;
+}
+function checkRepeat() {
+  const field = $('rep');
+  const invalid = field.validity.badInput || field.value !== setting('rep');
+  field.setAttribute('aria-invalid', invalid);
+  $('repHint').hidden = !invalid;
+}
+for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop', 'key']) {
+  setv(id, store.get(id, $(id).value));
+  $(id).addEventListener('input', () => {
+    store.set(id, setting(id));
+    if (SHOW[id]) setv(id, $(id).value);
+    if (id === 'rep') checkRepeat();
+  });
+}
+checkRepeat();
 if (['0', '1'].includes(store.get('think', 'off'))) store.set('think', store.get('think', 'off') === '1' ? 'high' : 'off');   // the old checkbox
 $('think').value = store.get('think', 'off');
 if (!$('think').value) $('think').value = 'off';   // a level of another model: `thinkOpts` takes it from the store
@@ -1576,7 +1600,8 @@ function sampler(get = id => $(id).value) {
   if (v('seed')) o.seed = Number(v('seed'));
   if (v('minp')) o.min_p = Number(v('minp'));
   if (v('pres')) o.presence_penalty = Number(v('pres'));
-  if (v('rep')) o.repeat_penalty = Number(v('rep'));
+  const rep = repeatPenalty(v('rep'));
+  if (rep !== undefined) o.repeat_penalty = rep;
   const stop = String(get('stop') ?? '').split('\n').filter(Boolean).slice(0, 16);
   if (stop.length) o.stop = stop;
   return o;
@@ -1588,6 +1613,12 @@ const runSet = (p, think = $('think').value) => ({ ...(p ? { ...sampler(id => p[
 function fields({ think, system, ...o }) {
   // Both fields: the level for the models that read one, on/off for the others (and for `serve --think false`).
   const f = { ...o, reasoning_effort: think, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes(think) } };
+  // A retry can reuse a reply saved by an older UI.
+  if ('repeat_penalty' in f) {
+    const rep = repeatPenalty(f.repeat_penalty);
+    if (rep === undefined) delete f.repeat_penalty;
+    else f.repeat_penalty = rep;
+  }
   if (!$('cvecl').hidden) f.cvec = $('cvec').checked;
   return f;
 }
@@ -1596,10 +1627,10 @@ const PF = ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'minp', 'pres', 
 let presets = [];
 try { presets = JSON.parse(store.get('presets', '[]')); } catch {}
 function presetList() { $('preset').replaceChildren(opt('', presets.length ? 'choose a preset' : 'no presets yet'), ...presets.map((p, i) => opt(i, p.name))); }
-$('papply').onclick = () => { const p = presets[$('preset').value]; if (!p) return; for (const id of PF) { setv(id, p[id] ?? ''); store.set(id, $(id).value); } };
+$('papply').onclick = () => { const p = presets[$('preset').value]; if (!p) return; for (const id of PF) { setv(id, p[id] ?? ''); store.set(id, setting(id)); } checkRepeat(); };
 $('psave').onclick = () => {
   const name = $('pname').value.trim(); if (!name) return;
-  const p = { name }; for (const id of PF) p[id] = $(id).value;
+  const p = { name }; for (const id of PF) p[id] = setting(id);
   presets = presets.filter(x => x.name !== name).concat(p);
   store.set('presets', JSON.stringify(presets)); presetList(); $('pname').value = '';
 };
@@ -3524,6 +3555,11 @@ function selftest() {
       add(c, { role: 'tool', id: 'k', name: 'x', content: 'r' }); add(c, { role: 'assistant', content: 'f' });
       return one === 'b,a1' && same === 'b,a1' && two === 'a1,b' && pair(c, u2) === null && turn(c, k).map(n => n.content).join() === ',r,f'
         && turn(c, a1).length === 1 && pair(c, u).map(n => n.nid).join() === k.nid + ',' + b.nid;
+    }],
+    ['repeat penalty bounds for presets and saved replies', () => {
+      const bad = ['', '0', '-1', '5.01', '1e-60', 'NaN'];
+      return bad.every(rep => !('repeat_penalty' in runSet({ rep })) && !('repeat_penalty' in fields({ repeat_penalty: rep })))
+        && [0.01, 1, 1.12, 5].every(n => fields(runSet({ rep: String(n) })).repeat_penalty === n);
     }],
     ['settings of one reply', () => {
       const keep = [$('temp').value, store.get('temp', '')], p = { name: 'p', system: 'S', temp: '0.2', maxtok: '100', topp: '0', topk: '5', seed: '', minp: '0.05', pres: '1.5', rep: '', stop: 'x\ny' };
