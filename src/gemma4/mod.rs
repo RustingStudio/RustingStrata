@@ -270,16 +270,37 @@ fn visual_snapshot(seq: &[(u32, Option<&[f32]>)]) -> Option<VisualRows> {
     Some(visual_rows(seq).map(|(i, row)| (i, row.to_vec())).collect())
 }
 
-fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)], cvec_ok: bool) -> bool {
-    if !cvec_ok || cached.len() >= ids.len() || !ids.starts_with(cached) { return false; }
-    let Some(old) = visual else { return false };
-    // Different images can have identical soft token IDs.
-    let mut rows = visual_rows(&seq[..cached.len()]);
-    for (pos, saved) in old {
-        let Some((i, row)) = rows.next() else { return false };
-        if *pos != i || !saved.iter().map(|v| v.to_bits()).eq(row.iter().map(|v| v.to_bits())) { return false; }
+/// Tokens whose KV can be reused: the longest common prefix of the cached sequence and `ids`, when
+/// the cvec state matches. `starts_with` on the whole cached sequence never held across turns: the
+/// cache ends with the generation header and the raw reply, while the next prompt re-renders the
+/// reply as a closed turn under a fresh header. Images stay strict: any visual row within the
+/// reused span that differs, appears or disappears reuses nothing.
+fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)], cvec_ok: bool) -> usize {
+    if !cvec_ok { return 0; }
+    let keep = cached.iter().zip(ids).position(|(a, b)| a != b).unwrap_or(cached.len().min(ids.len()));
+    // Too few tokens to be meaningful: any two chats share the first few template tokens, and reusing
+    // only those would make a repeated request depend on the one before it.
+    if keep < 16 { return 0; }
+    match visual {
+        // No snapshot means either images over the byte budget (can't verify) or no images at all.
+        // Distinguish by checking whether the new sequence has visual tokens inside the prefix.
+        Some(old) => {
+            // Different images can have identical soft token IDs.
+            let mut rows = visual_rows(&seq[..keep]);
+            for (pos, saved) in old.iter().take_while(|(pos, _)| *pos < keep) {
+                let Some((i, row)) = rows.next() else { return 0 };
+                if *pos != i || !saved.iter().map(|v| v.to_bits()).eq(row.iter().map(|v| v.to_bits())) { return 0; }
+            }
+            if rows.next().is_some() { return 0; }
+            keep
+        }
+        None => {
+            // If the new sequence has visual rows in the reused span, we can't verify them (snapshot was
+            // dropped over budget or absent), so reuse nothing to avoid leaking cached K/V across different images.
+            if seq[..keep].iter().any(|(_, emb)| emb.is_some()) { return 0; }
+            keep
+        }
     }
-    rows.next().is_none()
 }
 
 /// `rustingstrata chat` for gemma4: samples with `sampler` (greedy when it is the greedy default), KV kept across
@@ -324,8 +345,12 @@ pub fn chat(
             crate::say!("context full ({} tokens)", ids.len());
             break;
         }
-        let mut keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if keep >= seq.len() { m.reset(); keep = 0; }
+        // Reuse the longest common prefix; the last token is always re-fed so an identical prompt
+        // still produces logits. The resident cache drops the rows a sliding window has moved past,
+        // so a prefix it can no longer serve falls back to the full prompt.
+        let mut keep = reusable_prefix(&m.toks, None, &ids, &seq, true).min(seq.len().saturating_sub(1));
+        if keep < m.kv_floor() { keep = 0; }
+        m.truncate_to(keep);
         let logits = feed(&mut m, &seq[keep..])?;
         let room = n.min(ctx - ids.len());
         // A fresh sampler per reply: the penalties and DRY look back over one reply's tokens.
@@ -359,6 +384,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     let video_fps = std::env::var("STRATA_VIDEO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::vision::video::DEFAULT_FPS);
     let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
     let mut visual = Some(vec![]);
+    let mut owner = 0;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
@@ -417,13 +443,15 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         };
         #[cfg(not(feature = "cvec"))]
         let cvec_ok = true;
-        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq, cvec_ok) {
-            m.toks.len()
-        } else {
-            m.reset();
-            visual = None;
-            0
-        };
+        // Another key's conversation is not reused, and `cached_tokens` must not tell how much of it a prompt matches.
+        if q.owner != std::mem::replace(&mut owner, q.owner) { m.reset(); }
+        // Reuse the longest common prefix of the cached state and this prompt; the last token is
+        // always re-fed so an identical prompt still produces logits. A rewritten history now costs
+        // only the tokens after its first difference. The resident cache drops the rows a sliding
+        // window has moved past, so a prefix it can no longer serve falls back to the full prompt.
+        let mut keep = reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq, cvec_ok).min(seq.len().saturating_sub(1));
+        if keep < m.kv_floor() { keep = 0; }
+        m.truncate_to(keep);
         // A failed feed leaves part of the prompt in the cache, so the next request starts over.
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
@@ -630,48 +658,92 @@ mod chat_tests {
     fn prefix_reuse_checks_image_rows() {
         let red = [1.0, 0.0];
         let blue = [0.0, 1.0];
-        let cached = [2, 3, 3, 4];
-        let ids = [2, 3, 3, 4, 5];
-        let seq = [(2, None), (3, Some(&red[..])), (3, Some(&red[..])), (4, None), (5, None)];
-        let visual = visual_snapshot(&seq[..cached.len()]);
-        assert!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq, true));
+        // Build a 16-token prefix with an image at position 2,3.
+        // IDs 100..116, with positions 2 and 3 having image embeddings.
+        let ids_full: Vec<u32> = (100..117).collect(); // 17 tokens total (16 prefix + 1 new)
+        let cached: Vec<u32> = ids_full[..16].to_vec();
+        let seq_full: Vec<(u32, Option<&[f32]>)> = (100..117u32).map(|id| {
+            if id == 102 || id == 103 { (id, Some(&red[..])) } else { (id, None) }
+        }).collect();
+        let visual = visual_snapshot(&seq_full[..16]);
+        // Same images → reuse 16
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &seq_full, true), 16);
 
-        let mut changed = seq;
+        // Changed image at position 2 → no reuse
+        let mut changed = seq_full.clone();
         changed[2].1 = Some(&blue);
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &changed, true));
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &changed, true), 0);
 
-        let mut missing = seq;
+        // Missing image at position 2 → no reuse
+        let mut missing = seq_full.clone();
         missing[2].1 = None;
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &missing, true));
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &missing, true), 0);
 
-        let mut extra = seq;
-        extra[3].1 = Some(&blue);
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &extra, true));
+        // Extra image where there was none → no reuse
+        let mut extra = seq_full.clone();
+        extra[4].1 = Some(&blue);
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &extra, true), 0);
 
-        let shifted = [(2, None), (3, None), (3, Some(&red[..])), (4, Some(&red[..])), (5, None)];
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &shifted, true));
+        // No visual snapshot but sequence has images in prefix → no reuse (over budget or unknown)
+        assert_eq!(reusable_prefix(&cached, None, &ids_full, &seq_full, true), 0);
 
-        assert!(!reusable_prefix(&cached, None, &ids, &seq, true));
-
-        let mut appended = seq;
-        appended[4] = (3, Some(&blue));
-        assert!(reusable_prefix(&cached, visual.as_ref(), &[2, 3, 3, 4, 3], &appended, true));
+        // No visual snapshot and no images in sequence → reuse
+        let text_only: Vec<(u32, Option<&[f32]>)> = (100..117u32).map(|id| (id, None)).collect();
+        assert_eq!(reusable_prefix(&cached, None, &ids_full, &text_only, true), 16);
     }
 
     #[test]
     fn prefix_reuse_invalidates_on_cvec_change() {
         let red = [1.0, 0.0];
-        let cached = [2, 3, 4];
-        let ids = [2, 3, 4, 5];
-        let img_seq = [(2, None), (3, Some(&red[..])), (4, None), (5, None)];
-        let img_visual = visual_snapshot(&img_seq[..cached.len()]);
-        assert!(reusable_prefix(&cached, img_visual.as_ref(), &ids, &img_seq, true));
-        assert!(!reusable_prefix(&cached, img_visual.as_ref(), &ids, &img_seq, false));
+        let ids_full: Vec<u32> = (100..117).collect();
+        let cached: Vec<u32> = ids_full[..16].to_vec();
+        let img_seq: Vec<(u32, Option<&[f32]>)> = (100..117u32).map(|id| {
+            if id == 102 { (id, Some(&red[..])) } else { (id, None) }
+        }).collect();
+        let img_visual = visual_snapshot(&img_seq[..16]);
+        assert_eq!(reusable_prefix(&cached, img_visual.as_ref(), &ids_full, &img_seq, true), 16);
+        assert_eq!(reusable_prefix(&cached, img_visual.as_ref(), &ids_full, &img_seq, false), 0);
+    }
 
-        let text_seq = [(2, None), (3, None), (4, None), (5, None)];
-        let text_visual = visual_snapshot(&text_seq[..cached.len()]);
-        assert!(reusable_prefix(&cached, text_visual.as_ref(), &ids, &text_seq, true));
-        assert!(!reusable_prefix(&cached, text_visual.as_ref(), &ids, &text_seq, false));
+    #[test]
+    fn prefix_reuse_minimum_threshold() {
+        // Fewer than 16 matching tokens → no reuse regardless of content.
+        let short_cached = [2, 3, 4, 5];
+        let short_ids = [2, 3, 4, 5, 6];
+        let short_seq: Vec<(u32, Option<&[f32]>)> = short_ids.iter().map(|&id| (id, None)).collect();
+        assert_eq!(reusable_prefix(&short_cached, None, &short_ids, &short_seq, true), 0);
+    }
+
+    #[test]
+    fn prefix_reuse_same_image_reuses() {
+        // Verifies that when the exact same image is sent again, the prefix IS reused.
+        let img_feat = [0.5, 0.3, 0.7, 0.1];
+        let ids_full: Vec<u32> = (200..220).collect();
+        let cached: Vec<u32> = ids_full[..16].to_vec();
+        let seq: Vec<(u32, Option<&[f32]>)> = (200..220u32).map(|id| {
+            if id == 200 || id == 201 { (id, Some(&img_feat[..])) } else { (id, None) }
+        }).collect();
+        let visual = visual_snapshot(&seq[..16]);
+        assert!(visual.is_some());
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &seq, true), 16);
+    }
+
+    #[test]
+    fn prefix_reuse_different_image_no_reuse() {
+        // Verifies that replacing an image with a different one of the same size forces a fresh prefill.
+        let img_a = [0.5, 0.3, 0.7, 0.1];
+        let img_b = [0.9, 0.8, 0.2, 0.4];
+        let ids_full: Vec<u32> = (200..220).collect();
+        let cached: Vec<u32> = ids_full[..16].to_vec();
+        let seq_a: Vec<(u32, Option<&[f32]>)> = (200..220u32).map(|id| {
+            if id == 200 || id == 201 { (id, Some(&img_a[..])) } else { (id, None) }
+        }).collect();
+        let visual = visual_snapshot(&seq_a[..16]);
+        // Now the new request has different image features at the same positions.
+        let seq_b: Vec<(u32, Option<&[f32]>)> = (200..220u32).map(|id| {
+            if id == 200 || id == 201 { (id, Some(&img_b[..])) } else { (id, None) }
+        }).collect();
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &seq_b, true), 0);
     }
 
     #[test]
@@ -684,9 +756,12 @@ mod chat_tests {
 
     #[test]
     fn text_prefix_reuse() {
-        let seq = [(2, None), (3, None), (4, None)];
-        let visual = visual_snapshot(&seq[..2]);
-        assert!(reusable_prefix(&[2, 3], visual.as_ref(), &[2, 3, 4], &seq, true));
+        // 16+ tokens of plain text
+        let ids: Vec<u32> = (100..120).collect();
+        let cached: Vec<u32> = ids[..16].to_vec();
+        let seq: Vec<(u32, Option<&[f32]>)> = ids.iter().map(|&id| (id, None)).collect();
+        let visual = visual_snapshot(&seq[..16]);
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq, true), 16);
     }
 
     #[test]

@@ -226,6 +226,27 @@ impl<'a> Gemma4Model<'a> {
         self.toks.clear();
     }
 
+    /// Drops the KV rows and tokens from `keep` on; the first `keep` positions are untouched, so the
+    /// prefill of a diverged suffix overwrites the rest in order, each position before attention
+    /// reads it. Rows are appended one position at a time, so a row is `k.len() / toks.len()` wide.
+    pub fn truncate_to(&mut self, keep: usize) {
+        let n = self.toks.len();
+        if keep >= n { return; }
+        for c in &mut self.cache {
+            let row = c.k.len() / n;
+            c.k.truncate(keep * row);
+            c.v.truncate(keep * row);
+        }
+        self.toks.truncate(keep);
+    }
+
+    /// The lowest position the KV cache can still serve a query at: the resident sliding-window layers drop the
+    /// rows a window has moved past, and a query at `p` attends over the `cfg.window` before it. Without a
+    /// resident cache nothing is dropped and every position is servable.
+    pub fn kv_floor(&self) -> usize {
+        match &self.gpu { Some(g) => g.serve_floor(self.cfg.window), None => 0 }
+    }
+
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
         if let Ok(dir) = std::env::var("STRATA_G4_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
