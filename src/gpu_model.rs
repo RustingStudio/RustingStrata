@@ -3172,6 +3172,15 @@ impl<'a> GpuModel<'a> {
         Ok(logits)
     }
 
+    /// Append a projected audio row at the current text position.
+    pub fn step_audio(&mut self, row: &[f32], pad: u32) -> anyhow::Result<Vec<f32>> {
+        self.ensure_expert_caches_available()?;
+        self.check_stream_ready()?;
+        ensure!(row.len() == self.m.cfg.n_embd && (pad as usize) < self.m.cfg.n_vocab, "invalid audio embedding");
+        let p = self.pos as i32 + self.rope_offset;
+        self.stream_operation(|model| model.step_embed(row, [p; 4], pad))
+    }
+
     /// `step` for an image token: `x` is its embedding (a projector row), `pos` its M-RoPE positions [t, y, x, z],
     /// `id` the placeholder token, whose PLE input the model takes as `Model::step_embed` does.
     fn step_embed(&mut self, x: &[f32], pos: [i32; 4], id: u32) -> anyhow::Result<Vec<f32>> {

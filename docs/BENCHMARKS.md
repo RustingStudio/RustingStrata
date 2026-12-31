@@ -1,5 +1,7 @@
 # Benchmarks
 
+See [MiniCPM-o 5.5 text and speech measurements](MINICPM_BENCH.md) on an RTX 3060.
+
 For commands you can run on your own model, see [Compare RustingStrata with llama.cpp](COMPARE.md).
 
 Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. Raw logs and

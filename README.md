@@ -4,7 +4,8 @@
 
 RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
 that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
-step and no ggml, and it has a chat page and an OpenAI-compatible server.
+step and no ggml for language inference. It has a chat page and an OpenAI-compatible server.
+[MiniCPM-o speech output](docs/MINICPM_VOICE.md) uses an optional native Token2Wav library.
 
 ## Supported models
 

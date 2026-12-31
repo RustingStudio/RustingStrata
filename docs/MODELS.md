@@ -11,7 +11,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | Qwen3-Next | `qwen3next` | same | sampling | |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
-| [MiniCPM-o 5.5](#minicpm-o-55) | `qwen35moe` | tested on CUDA | sampling | text, images, sampled video frames and recorded speech in, text out |
+| [MiniCPM-o 5.5](#minicpm-o-55) | `qwen35moe` | tested on CUDA | sampling | text, images, sampled video, recorded speech and [voice mode](MINICPM_VOICE.md) |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | [Mellum 2.1 Instruct](#mellum-21-12b-a25b-instruct) | `mellum` | CPU only (omit `--gpu`) | sampling | draft; Vulkan, CUDA and HIP not yet supported |
 | <a name="sensenova-loop"></a>SenseNova-Loop | `sensenova_loop` | CPU or GPU | sampling | |
@@ -145,7 +145,8 @@ rustingstrata chat --model MiniCPM-o-5_5-mix_q3gud_im.gguf --gpu --audio questio
 Use `--image` for pictures or `--video` for a video file. If you renamed the model, pass the vision file with
 `--mmproj`. Each image uses one canvas, with 64 tokens for a square image. Video samples up to 64 frames
 through ffmpeg. To ask about sound, supply a separate WAV. Audio input accepts 0.1 to 30 seconds of mono
-16 kHz PCM16 per clip. The model replies in text. Speech generation and live duplex sessions are unsupported.
+16 kHz PCM16 per clip. The chat API replies in text. The separate
+[`voice` command](MINICPM_VOICE.md) supports speech synthesis and experimental duplex audio.
 
 For `/v1/chat/completions`, put the following parts in a user message's `content` array. Replace the example
 data with the base64 encoding of a complete WAV file. You can also include `image_url` and `video_url` parts.

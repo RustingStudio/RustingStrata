@@ -1,6 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
 mod score;
+mod voice;
 use rusting_strata::{spark, memory};
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
@@ -2705,6 +2706,13 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// MiniCPM-o speech synthesis or live duplex audio over stdin/stdout.
+    Voice {
+        #[command(flatten)]
+        voice: voice::Options,
+        #[command(flatten)]
+        engine: Engine,
+    },
     /// Serve layers of a model to another machine.
     RpcWorker {
         #[arg(long)]
@@ -3433,10 +3441,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     // no-op unless enabled: models that never reach Engine::runner
     // (own-arch/Spark CPU paths) still get spill protection when armed.
     // Info/tokenize/stats/update/check/interface/calibrate do not arm.
-    if matches!(&cmd, Cmd::RpcWorker { .. } | Cmd::Score { .. } | Cmd::Generate { .. } | Cmd::Perplexity { .. } | Cmd::Bench { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }) {
+    if matches!(&cmd, Cmd::Voice { .. } | Cmd::RpcWorker { .. } | Cmd::Score { .. } | Cmd::Generate { .. } | Cmd::Perplexity { .. } | Cmd::Bench { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }) {
         rusting_strata::memory::arm_ram_guards();
     }
     match cmd {
+        Cmd::Voice { voice, engine } => voice::run(voice, engine)?,
         Cmd::Stats => {
             let f = usage_file();
             let u = serve::Usage::load(&f)?;
@@ -3930,6 +3939,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let tok = Tokenizer::from_gguf(&g)?;
             let mut r = engine.text_runner(&m, &model)?;
             let mut results = Vec::with_capacity(pp.len());
+            let mut runs = Vec::new();
             for (depth, n) in pp.into_iter().enumerate() {
                 let ids = prose(&tok, n)?;
                 // Match the model-specific benches. Keep first-use work out of the samples.
@@ -3944,16 +3954,30 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
                     let t = Instant::now();
-                    let k = if let Runner::Spark(m) = &mut r {
-                        // On prose Spark V1 Chat often emits an end marker immediately.
+                    let output = if let Runner::Spark(m) = &mut r {
                         // Time exactly tg forward steps, including after a marker.
                         let mut logits = l;
-                        for _ in 0..tg { logits = m.prefill(&[ops::argmax(&logits) as u32])?; }
-                        tg
+                        let mut tokens = Vec::with_capacity(tg);
+                        for _ in 0..tg {
+                            let id = ops::argmax(&logits) as u32;
+                            logits = m.prefill(&[id])?;
+                            tokens.push(id);
+                        }
+                        tokens
                     } else {
-                        decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len()
+                        decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0
                     };
-                    d.push(k as f64 / t.elapsed().as_secs_f64());
+                    d.push(output.len() as f64 / t.elapsed().as_secs_f64());
+                    if json_out.is_some() {
+                        // Count actual tokens (EOS may stop early) and fingerprint the
+                        // output outside the timed section, without storing user text.
+                        let hash = |ts: &[u32]| {
+                            let bytes: Vec<_> = ts.iter().flat_map(|t| t.to_le_bytes()).collect();
+                            format!("{:016x}", rusting_strata::gguf::fnv1a64(&bytes))
+                        };
+                        runs.push(json!({"pp":n, "prompt_fnv1a64":hash(&ids), "generated":output.len(),
+                            "output_fnv1a64":hash(&output), "prefill_tok_s":p.last(), "decode_tok_s":d.last()}));
+                    }
                 }
                 let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
                 println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
@@ -3987,6 +4011,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut record = bench_record(&meta, &results, r.expert_summary().as_ref(), unix_time);
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
+                record["runs"] = json!(runs);
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
                 stream_cli::add_bench_json(&mut record, &engine, &r, &m);
                 let mut line = serde_json::to_string(&record)?;

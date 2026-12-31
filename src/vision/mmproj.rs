@@ -242,7 +242,7 @@ impl ClipModel {
     pub fn meta_u64(&self, key: &str) -> Option<u64> { self.g.meta.get(key).and_then(Value::as_u64) }
 }
 
-pub(super) fn tensor_from<'a>(g: &'a Gguf, name: &str, cols: Option<usize>) -> anyhow::Result<Tensor<'a>> {
+pub(crate) fn tensor_from<'a>(g: &'a Gguf, name: &str, cols: Option<usize>) -> anyhow::Result<Tensor<'a>> {
     let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
     let ty = GgmlType::from_u32(t.ty).with_context(|| format!("tensor {name}"))?;
     let cols = cols.unwrap_or(t.dims[0] as usize);

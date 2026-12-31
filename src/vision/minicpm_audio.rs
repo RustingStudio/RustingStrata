@@ -1,6 +1,7 @@
 //! MiniCPM-o 5.5 audio input. Whisper encoder with one-second attention
 //! chunks, followed by the two-layer language adapter and 5:1 pooling.
 use super::{FfnKind, activate, attention_cpu, layer_norm_all, matmul};
+use crate::backend::{Backend, GpuTensor};
 use crate::gguf::{Gguf, Value};
 use crate::vision::mmproj::tensor_from;
 use anyhow::{Context, Result, ensure};
@@ -116,12 +117,64 @@ fn mel(data: &[u8], filters: &[f32]) -> Vec<f32> {
     m
 }
 
-fn linear(g: &Gguf, name: &str, x: &[f32], input: usize, output: usize) -> Result<Vec<f32>> {
+/// Keep the audio model and its GPU matrices across live input units.
+/// The regular request path still streams weights one at a time.
+pub struct Encoder {
+    model: Gguf,
+    resident: std::collections::HashMap<String, GpuTensor>,
+    device: Option<Box<dyn Backend>>,
+}
+
+impl Encoder {
+    pub fn open(file: &Path, device: Option<Box<dyn Backend>>) -> Result<Self> {
+        let model = Gguf::open(file)?;
+        ensure!(
+            model
+                .meta
+                .get("general.architecture")
+                .and_then(Value::as_str)
+                == Some("whisper"),
+            "expected MiniCPM-o Whisper GGUF"
+        );
+        let mut resident = std::collections::HashMap::new();
+        if let Some(b) = device.as_deref() {
+            for name in model.tensors.keys() {
+                let Some(layer) = name.strip_suffix(".weight") else {
+                    continue;
+                };
+                let t = tensor_from(&model, name, None)?;
+                // Convolution has a different flattened layout. Norms are vectors.
+                if t.rows > 1 && t.cols % 64 == 0 && !layer.starts_with("encoder.conv") {
+                    resident.insert(layer.to_owned(), super::upload_weight(b, &t)?.0);
+                }
+            }
+        }
+        Ok(Self {
+            model,
+            resident,
+            device,
+        })
+    }
+}
+fn linear(enc: &Encoder, name: &str, x: &[f32], input: usize, output: usize) -> Result<Vec<f32>> {
+    let g = &enc.model;
     let w = tensor_from(g, &format!("{name}.weight"), Some(input))?;
     ensure!(w.rows == output, "bad audio matrix {name}");
     let n = x.len() / input;
     let mut y = vec![0.; n * output];
-    matmul(&w, x, n, &mut y);
+    ensure!(x.len() == n * input, "invalid audio activation shape");
+    if let (Some(b), Some(weight)) = (enc.device.as_deref(), enc.resident.get(name)) {
+        ensure!(
+            weight.cols == input && weight.rows == output,
+            "invalid resident audio matrix"
+        );
+        let xb = super::put(b, x)?;
+        let yb = b.alloc(4 * y.len())?;
+        b.gemm_dense(weight, n, xb.addr(), input, yb.addr(), output, 0)?;
+        super::get(b, &yb, &mut y)?;
+    } else {
+        matmul(&w, x, n, &mut y);
+    }
     if !name.ends_with(".key") {
         let b = tensor_from(g, &format!("{name}.bias"), None)?.to_f32();
         ensure!(b.len() == output, "bad audio bias {name}");
@@ -147,7 +200,7 @@ fn gelu(y: &mut [f32]) {
         .for_each(|x| *x = activate(FfnKind::GeluErf, *x));
 }
 
-fn conv(g: &Gguf, name: &str, x: &[f32], d: usize, stride: usize) -> Result<Vec<f32>> {
+fn conv(g: &Encoder, name: &str, x: &[f32], d: usize, stride: usize) -> Result<Vec<f32>> {
     let n = x.len() / d;
     let mut a = vec![0.; n.div_ceil(stride) * 3 * d];
     for (t, row) in a.chunks_mut(3 * d).enumerate() {
@@ -166,71 +219,75 @@ fn conv(g: &Gguf, name: &str, x: &[f32], d: usize, stride: usize) -> Result<Vec<
 }
 
 pub fn encode(file: &Path, wav: &[u8]) -> Result<Vec<Vec<f32>>> {
-    let data = pcm(wav)?;
-    let g = Gguf::open(file)?;
-    ensure!(
-        g.meta.get("general.architecture").and_then(Value::as_str) == Some("whisper"),
-        "expected MiniCPM-o Whisper GGUF"
-    );
-    let filters: Vec<_> = g
-        .meta
-        .get("filters")
-        .and_then(Value::as_arr)
-        .context("missing mel filters")?
-        .iter()
-        .filter_map(Value::as_f32)
-        .collect();
-    ensure!(filters.len() == 80 * 201, "wrong audio filter dimensions");
-    let a = conv(&g, "encoder.conv1", &mel(data, &filters), 80, 1)?;
-    let mut x = conv(&g, "encoder.conv2", &a, 1024, 2)?;
-    let n = x.len() / 1024;
-    let pos = tensor_from(&g, "encoder.positional_embedding", None)?;
-    ensure!(pos.rows >= n && pos.cols == 1024, "bad audio positions");
-    add(&mut x, &pos.to_f32());
-    for i in 0..24 {
-        crate::serve::check_prefill()?;
-        let p = format!("encoder.blocks.{i}");
-        let a = norm(&g, &format!("{p}.attn_ln"), &x)?;
-        let proj = |key| linear(&g, &format!("{p}.attn.{key}"), &a, 1024, 1024);
-        let mut y = vec![0.; x.len()];
-        attention_cpu(
-            &proj("query")?,
-            &proj("key")?,
-            &proj("value")?,
-            n,
-            16,
-            64,
-            50,
-            0.125,
-            &mut y,
-        );
-        add(
-            &mut x,
-            &linear(&g, &format!("{p}.attn.out"), &y, 1024, 1024)?,
-        );
-        let a = norm(&g, &format!("{p}.mlp_ln"), &x)?;
-        let mut h = linear(&g, &format!("{p}.mlp.0"), &a, 1024, 4096)?;
-        gelu(&mut h);
-        add(&mut x, &linear(&g, &format!("{p}.mlp.2"), &h, 4096, 1024)?);
+    Encoder::open(file, None)?.encode(wav)
+}
+impl Encoder {
+    pub fn encode(&self, wav: &[u8]) -> Result<Vec<Vec<f32>>> {
+        let data = pcm(wav)?;
+        let g = &self.model;
+        let filters: Vec<_> = g
+            .meta
+            .get("filters")
+            .and_then(Value::as_arr)
+            .context("missing mel filters")?
+            .iter()
+            .filter_map(Value::as_f32)
+            .collect();
+        ensure!(filters.len() == 80 * 201, "wrong audio filter dimensions");
+        let a = conv(self, "encoder.conv1", &mel(data, &filters), 80, 1)?;
+        let mut x = conv(self, "encoder.conv2", &a, 1024, 2)?;
+        let n = x.len() / 1024;
+        let pos = tensor_from(g, "encoder.positional_embedding", None)?;
+        ensure!(pos.rows >= n && pos.cols == 1024, "bad audio positions");
+        add(&mut x, &pos.to_f32());
+        for i in 0..24 {
+            crate::serve::check_prefill()?;
+            let p = format!("encoder.blocks.{i}");
+            let a = norm(g, &format!("{p}.attn_ln"), &x)?;
+            let proj = |key| linear(self, &format!("{p}.attn.{key}"), &a, 1024, 1024);
+            let mut y = vec![0.; x.len()];
+            attention_cpu(
+                &proj("query")?,
+                &proj("key")?,
+                &proj("value")?,
+                n,
+                16,
+                64,
+                50,
+                0.125,
+                &mut y,
+            );
+            add(
+                &mut x,
+                &linear(self, &format!("{p}.attn.out"), &y, 1024, 1024)?,
+            );
+            let a = norm(g, &format!("{p}.mlp_ln"), &x)?;
+            let mut h = linear(self, &format!("{p}.mlp.0"), &a, 1024, 4096)?;
+            gelu(&mut h);
+            add(
+                &mut x,
+                &linear(self, &format!("{p}.mlp.2"), &h, 4096, 1024)?,
+            );
+        }
+        let a = norm(g, "encoder.ln_post", &x)?;
+        let mut h = linear(self, "audio_projector.linear1", &a, 1024, 2048)?;
+        for v in &mut h {
+            *v = v.max(0.);
+        }
+        let y = linear(self, "audio_projector.linear2", &h, 2048, 2048)?;
+        Ok(y.chunks_exact(5 * 2048)
+            .map(|chunk| {
+                let mut out = vec![0.; 2048];
+                for row in chunk.chunks_exact(2048) {
+                    add(&mut out, row);
+                }
+                for v in &mut out {
+                    *v /= 5.;
+                }
+                out
+            })
+            .collect())
     }
-    let a = norm(&g, "encoder.ln_post", &x)?;
-    let mut h = linear(&g, "audio_projector.linear1", &a, 1024, 2048)?;
-    for v in &mut h {
-        *v = v.max(0.);
-    }
-    let y = linear(&g, "audio_projector.linear2", &h, 2048, 2048)?;
-    Ok(y.chunks_exact(5 * 2048)
-        .map(|chunk| {
-            let mut out = vec![0.; 2048];
-            for row in chunk.chunks_exact(2048) {
-                add(&mut out, row);
-            }
-            for v in &mut out {
-                *v /= 5.;
-            }
-            out
-        })
-        .collect())
 }
 #[test]
 fn minicpm_wav() {
