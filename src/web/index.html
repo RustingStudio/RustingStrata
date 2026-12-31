@@ -988,11 +988,11 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
   </div>
   <div class="tab" id="tab-chatset" hidden>
     <div class="srv">
-      <header><label><input id="acon" type="checkbox"><span>compact by itself</span></label><span class="tags"><i>/compact</i><i>/autocompact</i></span></header>
+      <header><label><input id="acon" type="checkbox"><span>Auto compact</span></label><span class="tags"><i>/compact</i><i>/autocompact</i></span></header>
       <p class="note">When a chat fills the context window up to the mark, the model first sums up the older messages, then your message goes. The old messages stay on screen.</p>
       <div class="f">
         <div class="row">
-          <div><label for="acpct">at, % of the context window</label><input id="acpct" type="number" min="10" max="99" step="5" value="80"></div>
+          <div><label for="acpct">Context used (10–99%)</label><input id="acpct" type="number" min="10" max="99" step="1" value="80" aria-describedby="acerror"><small id="acerror" role="status" hidden>Enter a whole number from 10 to 99.</small></div>
           <div><label for="ackeep">last messages kept as they are</label><input id="ackeep" type="number" min="0" max="20" step="1" value="2"></div>
         </div>
         <label for="acextra">extra instructions for the summary (also for /compact)</label>
@@ -2873,12 +2873,13 @@ function ctxUse(chat = cur, ctx = lastStats?.ctx) {
   const used = path(chat).findLast(n => n.used)?.used;
   return used && ctx ? { used, ctx, pct: 100 * used / ctx } : null;
 }
-const acPct = () => +$('acpct').value || 80;
+const validPct = n => Number.isInteger(n) && n >= 10 && n <= 99;
+const acPct = () => validPct($('acpct').valueAsNumber) ? $('acpct').valueAsNumber : 80;
 const acKeep = () => Math.max(0, Math.floor(+$('ackeep').value || 0));
 const canCompact = (p, keep) => view(p).msgs.length > keep;
 const autoDue = (u, on, pct) => !!(on && u && u.pct >= pct);
 function ctxShow() {
-  const u = ctxUse(), b = $('ctxm'), at = acPct();
+  const u = ctxUse(), b = $('ctxm'), at = $('acon').checked ? acPct() : 100;
   b.hidden = !u;
   if (!u) return;
   b.className = u.pct >= at ? 'over' : u.pct >= at - 10 ? 'hot' : '';
@@ -2968,7 +2969,9 @@ function say(title, rows) {
   $('msgs').append(c); c.scrollIntoView({ block: 'end' });
 }
 const onoff = (a, now, what, set) => a === 'on' || a === 'off' ? set(a === 'on') : status(`${what} is ${now ? 'on' : 'off'}. Add on or off.`);
-const acState = () => `Auto compact is ${$('acon').checked ? 'on' : 'off'}, at ${acPct()}% of the context window, keeps the last ${+$('ackeep').value || 0} messages.`;
+const acState = () => $('acon').checked
+  ? `Auto compact is on at ${acPct()}% context usage. It keeps the last ${acKeep()} messages.`
+  : `Auto compact is off. Saved threshold: ${acPct()}%.`;
 const CMDS = [
   { name: 'help', about: 'list the commands', run: () => say('commands', allCmds().map(c => ['/' + c.name + (c.args ? ' ' + c.args : ''), c.about])) },
   { name: 'new', about: 'start a new chat', run: () => $('new').click() },
@@ -2977,7 +2980,7 @@ const CMDS = [
   { name: 'autocompact', args: '[on | off | 80%]', about: 'compact by itself when the chat is this full', run: a => {
     const p = a.match(/^(\d+)\s*%?$/);
     if (a === 'on' || a === 'off') { $('acon').checked = a === 'on'; $('acon').onchange(); }
-    else if (p && +p[1] >= 10 && +p[1] <= 99) { $('acpct').value = p[1]; $('acpct').oninput(); }
+    else if (p && validPct(+p[1])) { $('acpct').value = p[1]; $('acpct').oninput(); }
     else if (a) return status('Use /autocompact on, off or a percent from 10 to 99.');
     status(acState());
   } },
@@ -3014,7 +3017,7 @@ const CMDS = [
     const u = ctxUse(), p = path(cur), v = view(p);
     say('context', [
       ['used', u ? `${num(u.used)} of ${num(u.ctx)} tokens, ${u.pct.toFixed(0)}%` : 'not known yet: it shows after a reply'],
-      ['compacts at', `${acPct()}%${u ? ` (${num(u.ctx * acPct() / 100)} tokens)` : ''}, auto compact ${$('acon').checked ? 'on' : 'off'}`],
+      ['auto compact', $('acon').checked ? `on at ${acPct()}%${u ? ` (${Math.ceil(u.ctx * acPct() / 100)} tokens)` : ''}` : 'off'],
       ['messages sent', `${v.msgs.length} of ${p.filter(n => !n.compact).length}` + (v.summary ? ', the rest as a summary' : '')],
     ]);
   } },
@@ -3052,8 +3055,25 @@ function cmdShow() {
 }
 const cmdPick = c => { $('input').value = '/' + c.name + (c.args ? ' ' : ''); $('input').focus(); cmdSel = 0; cmdShow(); };
 // Settings, chat tab.
-for (const id of ['acpct', 'ackeep', 'acextra', 'goalmax', 'loopmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => { store.set(id, $(id).value); ctxShow(); }; }
-$('acon').checked = store.get('acon', '') === '1'; $('acon').onchange = () => store.set('acon', $('acon').checked ? '1' : '');
+// Discard out-of-range values stored by older pages. Don't save partial edits.
+const threshold = $('acpct');
+threshold.value = store.get('acpct', threshold.defaultValue);
+threshold.value = acPct();
+store.set('acpct', threshold.value);
+threshold.oninput = () => {
+  const valid = validPct(threshold.valueAsNumber);
+  $('acerror').hidden = valid;
+  if (valid) store.set('acpct', threshold.value);
+  ctxShow();
+};
+threshold.onblur = () => {
+  if (!$('acerror').hidden) {
+    threshold.value = store.get('acpct', threshold.defaultValue);
+    threshold.oninput();
+  }
+};
+for (const id of ['ackeep', 'acextra', 'goalmax', 'loopmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => { store.set(id, $(id).value); ctxShow(); }; }
+$('acon').checked = store.get('acon', '') === '1'; $('acon').onchange = () => { store.set('acon', $('acon').checked ? '1' : ''); ctxShow(); };
 function cmdRows() {
   $('cmdrows').replaceChildren(...mine.map(c => {
     const r = el('div', 't cmd'), t = el('small'), ed = act('edit', '', 'Edit /' + c.name), del = act('trash', '', 'Delete /' + c.name);
@@ -3678,6 +3698,7 @@ function selftest() {
       return a.count === 5 && a.prompt === 'say hi' && b.every === 6e5 && b.prompt === 'check\nit' && c.every === 72e5 && d.prompt === 'say 5 things' && !d.count
         && e.prompt === '0 x' && loopArg('stop').stop && loopArg('30s').prompt === '30s';
     }],
+    ['autocompact percentage range', () => [10, 80, 99].every(validPct) && ![2, 9, 10.5, 100, NaN].some(validPct)],
     ['autocompact threshold', () => !autoDue(null, true, 80) && !autoDue({ pct: 79.9 }, true, 80) && autoDue({ pct: 80 }, true, 80) && !autoDue({ pct: 95 }, false, 80)
       && ctxUse({ nodes: [{ nid: 1, used: 500 }], leaf: 1 }, 1000).pct === 50 && ctxUse({ nodes: [{ nid: 1 }], leaf: 1 }, 1000) === null],
     ['compact keep count', () => {
