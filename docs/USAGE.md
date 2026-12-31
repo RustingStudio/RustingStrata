@@ -135,6 +135,16 @@ key. Without keys they answer only requests from the same computer that name it 
 and carry no proxy header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). Behind a reverse proxy or a tunnel always set
 `--api-key`: a proxy that adds no such header looks like a local browser.
 
+### Chat appearance
+
+Open **Settings → Appearance** or click the palette icon in the sidebar. Purple is the default for new browsers.
+Choose purple, green, blue, dark, white or orange, or enable **Follow the model** to switch colors automatically.
+You can also change the message text size, hide the welcome illustration or turn on the multicolor status bar.
+These preferences stay in your browser.
+
+Use the model picker beside the message box to switch models. **Settings → Models** lets you download a model
+or load a local GGUF.
+
 ### Chat attachments and workspace files
 
 Use **Attach**, paste, or drop files into the chat to include them in your next message. UTF-8 text and code

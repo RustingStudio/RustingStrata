@@ -5,43 +5,53 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>RustingStrata</title>
+<script>
+  try { document.documentElement.dataset.tint = localStorage.getItem('strata.tintnow') || 'purple'; } catch {}
+</script>
 <link rel="stylesheet" href="/katex/katex.min.css">
 <script src="/katex/katex.min.js"></script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cpath d='M40 28H164L212 76V120L172 160H128L220 228H160L84 158V228H40ZM84 72V116H150L168 98V90L150 72Z' fill='%23ef925e' fill-rule='evenodd'/%3E%3Cpath d='M108 28H140V72H108Z' fill='%23f5eee3'/%3E%3C/svg%3E">
 <style>
-:root {
-  --bg: #f4f5f1; --surface: #e9ebe5; --sunk: #f4f5f1; --ink: #1b211d; --muted: #5f6a62; --line: #cfd4cc;
-  --accent: #1d7a34; --accent-ink: #ffffff; --accent-soft: #dcebdd; --bad: #b3261e; --num: #8a5a00;
-  --l-sys: #6d7c8b; --l-cache: #1d7a34; --l-new: #8a5a00; --l-reply: #3a6ea5;
+:root, #themes [data-tint=purple] {
+  color-scheme: dark;
+  --bg: #19161f; --surface: #121016; --raised: #25212e; --line: #393342; --bubble: #30283e;
+  --ink: #f2eef9; --muted: #aaa1ba; --accent: #c1a1ff; --solid: #8159cb; --accent-ink: #fff;
+  --bad: #ff958c; --num: #edbe84; --hue: 0deg;
+  --l-sys: #96a4b7; --l-cache: #72ba94; --l-new: #edbe84; --l-reply: #8eaaf7;
   --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
-  /* A raised surface (messages, cards), shadow and motion. Corners are square everywhere. */
-  --raised: #fbfcf9; --shadow: 0 1px 2px rgba(20, 30, 22, .06), 0 2px 8px rgba(20, 30, 22, .04);
-  --shadow-up: 0 12px 40px rgba(20, 30, 22, .18); --fast: 120ms; --mid: 200ms; --ease: cubic-bezier(.2, .7, .2, 1);
+  --sidebar: 252px; --shadow: 0 2px 6px #0001; --shadow-up: 0 14px 46px #0004;
+  --fast: 120ms; --mid: 200ms; --ease: cubic-bezier(.2, .7, .2, 1);
 }
-:root[data-tint=purple] { --accent: #6a3fc0; --accent-soft: #e9e1f8; }
-:root[data-tint=blue] { --accent: #1f5fc4; --accent-soft: #dde8f8; }
-:root[data-tint=gray] { --accent: #4d5560; --accent-soft: #e4e6e9; }
-:root[data-tint=gemma] { --accent: #1a62d0; --accent-soft: #dfe9fa; }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0b0d0c; --surface: #121514; --sunk: #0b0d0c; --ink: #d6dbd4; --muted: #808b83; --line: #232b27;
-    --raised: #101312; --shadow: 0 1px 2px rgba(0, 0, 0, .4); --shadow-up: 0 16px 48px rgba(0, 0, 0, .6);
-    --accent: #7fd18b; --accent-ink: #07100a; --accent-soft: #14251a; --bad: #f08a80; --num: #d9b36c;
-    --l-sys: #8796a5; --l-cache: #7fd18b; --l-new: #d9b36c; --l-reply: #6e9fd6;
-  }
+[data-tint=green] {
+  --bg: #141d19; --surface: #0e1512; --raised: #202c26; --line: #33463b; --bubble: #243a30;
+  --ink: #e6f4ea; --muted: #9db8a8; --accent: #80d6ad; --solid: #357955; --hue: -114deg;
 }
-@media (prefers-color-scheme: dark) {
-  :root[data-tint=purple] { --accent: #b79cf5; --accent-ink: #120a24; --accent-soft: #1e1832; }
-  :root[data-tint=blue] { --accent: #7fb2f5; --accent-ink: #07101d; --accent-soft: #14202f; }
-  :root[data-tint=gray] { --accent: #b4bcc4; --accent-ink: #0c0e10; --accent-soft: #1c2024; }
-  :root[data-tint=gemma] { --accent: #8ab4f8; --accent-ink: #07101d; --accent-soft: #14202f; }
+:is([data-tint=blue],[data-tint=gemma]) {
+  --bg: #131b26; --surface: #0c131d; --raised: #1d2939; --line: #334257; --bubble: #253751;
+  --ink: #e5eefb; --muted: #a3b2ca; --accent: #91bfff; --solid: #406ec1; --hue: -40deg;
 }
+:is([data-tint=dark],[data-tint=gray]) {
+  --bg: #191a1c; --surface: #101113; --raised: #242629; --line: #383b40; --bubble: #2e3034;
+  --ink: #ededee; --muted: #acadb3; --accent: #e2e3e7; --solid: #dddfe5; --accent-ink: #17181a;
+}
+[data-tint=white] {
+  color-scheme: light;
+  --bg: #fff; --surface: #f5f5f7; --raised: #fafafa; --line: #dedde3; --bubble: #f0eff4;
+  --ink: #24232b; --muted: #696773; --accent: #494459; --solid: #363441;
+  --bad: #b3261e; --num: #906016; --l-new: #9c6400; --l-cache: #287352; --l-reply: #375da6;
+}
+[data-tint=orange] {
+  --bg: #1d1714; --surface: #16110f; --raised: #28201b; --line: #40332b; --bubble: #30251f;
+  --ink: #f3eadd; --muted: #b3a396; --accent: #e7ae89; --solid: #935e49;
+}
+:root { --sunk: var(--surface); --accent-soft: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
+
 /* Gemma: the four colours as a rule above the status bar. */
-:root[data-tint=gemma] #sbar { border-image: linear-gradient(90deg, #4285f4 25%, #ea4335 25% 50%, #fbbc04 50% 75%, #34a853 75%) 1; }
+:root.multicolor #sbar { border-top: 2px solid; border-image: linear-gradient(90deg, #4285f4 25%, #ea4335 25% 50%, #fbbc04 50% 75%, #34a853 75%) 1; }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
-body { background: var(--bg); color: var(--ink); font: 13px/1.55 var(--mono); display: grid; grid-template-columns: 220px minmax(0, 1fr); overflow: hidden; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, "Segoe UI", sans-serif; display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr); overflow: hidden; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; border: 1px solid var(--line); background: var(--surface); padding: 4px 10px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;
   transition: background var(--fast), border-color var(--fast), color var(--fast), opacity var(--fast), transform var(--fast), box-shadow var(--fast); }
@@ -84,7 +94,7 @@ input[type=checkbox]:disabled { opacity: .45; cursor: default; }
 .mrow .sz { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
 .tags { display: flex; flex-wrap: wrap; gap: 4px; font-size: 11px; }
 .tags i { font-style: normal; padding: 0 5px; border: 1px solid var(--line); color: var(--muted); }
-.tags i.rec { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+.tags i.rec { color: var(--accent-ink); background: var(--solid); border-color: var(--accent); }
 .fit { font-size: 11px; text-align: right; color: var(--muted); }
 .fit.ok { color: var(--accent); } .fit.mid { color: var(--num); } .fit.no { color: var(--bad); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -170,17 +180,16 @@ body.showfiles #fbtn, body.showrun #csys { color: var(--accent); border-color: v
 #status.work::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 8px; background: var(--l-new); vertical-align: 1px; animation: pulse 1.1s ease-in-out infinite; }
 #chat { flex: 1; overflow-y: auto; padding: 22px 20px 12px; container-type: inline-size; }
 #msgs { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-/* A message: a bordered card with a header line. A reply card holds every step of its turn (tool calls, results, the answer). */
-.msg { min-width: 0; border: 1px solid var(--line); background: var(--raised); box-shadow: var(--shadow); padding: 9px 14px 8px; }
-.msg.you { background: color-mix(in srgb, var(--accent-soft) 55%, var(--raised)); border-color: color-mix(in srgb, var(--accent) 22%, var(--line)); }
+/* The assistant writes on the page. A user turn sits in a bubble on the right. */
+.msg { min-width: 0; font-size: var(--reading, 16px); line-height: 1.65; }
+.msg.you { align-self: flex-end; width: fit-content; max-width: 82%; padding: 11px 16px 7px; background: var(--bubble); border-radius: 17px 17px 4px 17px; }
 .msg.bot > * + * { margin-top: 10px; }
 .enter { animation: rise var(--mid) var(--ease) both; }
 .mhead { display: flex; align-items: baseline; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; min-width: 0; }
 .mhead b { color: var(--ink); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .msg.bot .mhead b::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; background: var(--accent); vertical-align: 1px; }
 .mhead time { margin-left: auto; flex: none; font-variant-numeric: tabular-nums; }
-.u { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 2ch; text-indent: -2ch; }
-.u::before { content: "> "; color: var(--accent); font-weight: 700; }
+.u { white-space: pre-wrap; overflow-wrap: anywhere; }
 .u img { display: block; max-width: min(240px, 100%); max-height: 180px; object-fit: cover; margin-top: 8px; border: 1px solid var(--line); }
 .umsg textarea { margin: 0 0 6px; }
 .umsg > button { margin-right: 6px; }
@@ -253,7 +262,7 @@ details.think.live summary span { background: linear-gradient(90deg, var(--muted
 .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
 .col { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 .col > .meta { margin: 0; padding: 4px 2px 8px; border-bottom: 2px solid var(--line); gap: 4px 8px; }
-.col > .meta b { color: var(--accent-ink); background: var(--accent); padding: 0 7px; }
+.col > .meta b { color: var(--accent-ink); background: var(--solid); padding: 0 7px; }
 .col > .meta > span { overflow-wrap: anywhere; }
 .col > .meta > span:first-of-type { color: var(--ink); }
 .col .mhead { display: none; }
@@ -276,28 +285,25 @@ mark { background: var(--accent-soft); color: var(--accent); }
 @keyframes shine { to { background-position: -150% 0; } }
 /* Empty states: a new chat, no model, no server. */
 #msgs:has(> .hello) { min-height: 100%; justify-content: center; }
-.hello { margin: 0 auto 4vh; width: 100%; max-width: 660px; animation: fade var(--mid) var(--ease); }
-.hello h2 { font: 600 clamp(23px, 4.6cqw, 32px)/1.2 system-ui, sans-serif; letter-spacing: -.035em; margin: 0 0 10px; }
-.hello > p { color: var(--muted); margin: 0 0 22px; }
+.hello { margin: 0 auto; width: 100%; text-align: center; animation: fade var(--mid) var(--ease); }
+.hello h2 { font-size: clamp(24px, 4.8cqw, 32px); line-height: 1.25; letter-spacing: -.035em; font-weight: 570; margin: 0 0 22px; }
+.hello p { max-width: 46ch; margin: 0 auto 20px; color: var(--muted); }
 .hello.bad h2 { color: var(--bad); }
-.strata { float: right; width: 23%; max-height: 96px; color: var(--accent); margin: -10px 0 12px 12px; }
-.quick { clear: both; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 24px; }
-.quick button { justify-content: flex-start; align-items: start; flex-direction: column; white-space: normal; text-align: left; padding: 16px; background: var(--raised); box-shadow: var(--shadow); gap: 4px; }
-.quick .icon { width: 20px; height: 20px; color: var(--accent); margin-bottom: 10px; }
-.quick small { font-size: 12px; color: var(--muted); }
-.quick button:hover { background: var(--accent-soft); border-color: var(--accent); }
-.chips h3 { margin: 0 0 4px; font-size: 11px; color: var(--muted); letter-spacing: .12em; text-transform: uppercase; }
-@container (max-width: 540px) {
-  .quick { grid-template-columns: 1fr; gap: 6px; margin-bottom: 16px; }
-  .quick button { display: grid; grid-template-columns: auto 1fr; gap: 0 12px; padding: 9px 12px; }
-  .quick .icon { grid-row: span 2; align-self: center; margin: 0; }
-  .hello > p { margin-bottom: 14px; }
-  .strata { width: 17%; margin-top: 0; }
+.valley { display: block; width: min(94%, 520px, 68vh); margin: 0 auto 24px; image-rendering: pixelated; filter: hue-rotate(var(--hue)); mask-image: radial-gradient(ellipse 50% 50%, #000 65%, transparent 100%); }
+:is([data-tint=gray],[data-tint=dark]) .valley { filter: grayscale(.85); }
+[data-tint=white] .valley { filter: saturate(.8); }
+[data-tint=orange] .valley { filter: sepia(.87) saturate(1.7) hue-rotate(-18deg); }
+.plain .valley { display: none; }
+.quick { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.quick button, .quick button.act { padding: 8px 13px; font-size: 13px; font-weight: 450; background: transparent; color: var(--ink); border-radius: 12px; }
+.quick .icon, .quick .act .icon { color: var(--accent); width: 16px; height: 16px; }
+.chips { display: grid; gap: 4px; max-width: 540px; margin: 16px auto 0; justify-items: center; }
+.chips button:not(.primary) { justify-content: flex-start; width: 100%; white-space: normal; text-align: left; padding: 7px 12px; background: var(--raised); }
+@container (max-width: 560px) {
+  .quick { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 360px; margin: auto; }
+  .quick button, .quick button.act { padding: 8px 2px; font-size: 12px; }
 }
-.chips { display: grid; gap: 6px; }
-.chips button { justify-content: flex-start; white-space: normal; text-align: left; padding: 8px 12px; background: var(--raised); }
-.chips button:not(.primary)::before { content: ">"; color: var(--accent); font-weight: 700; }
-.chips button.primary { justify-self: start; background: var(--accent); }
+
 /* Composer: one box with every control inside. */
 #form { padding: 6px 20px 12px; container-type: inline-size; }
 .box { max-width: 780px; margin: 0 auto; background: var(--raised); border: 1px solid var(--line); padding: 10px 10px 8px 14px; box-shadow: var(--shadow); transition: border-color var(--fast), box-shadow var(--fast); }
@@ -316,7 +322,7 @@ mark { background: var(--accent-soft); color: var(--accent); }
 .opt .dropbtn { width: auto; gap: 4px; padding: 0; border: 0; background: none; color: inherit; }
 /* The "i" beside an option: what the option does, shown above the row on hover, focus or tap. */
 .info { align-self: stretch; width: 20px; padding: 0; border: 0; border-left: 1px solid color-mix(in srgb, currentColor 35%, transparent); background: none; color: inherit; font-size: 11px; font-weight: 700; cursor: help; }
-.info:hover:not(:disabled), .info:focus-visible { background: var(--accent); color: var(--accent-ink); }
+.info:hover:not(:disabled), .info:focus-visible { background: var(--solid); color: var(--accent-ink); }
 .info:active:not(:disabled) { transform: none; }
 .tip { display: none; position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 9; width: max-content; max-width: min(440px, 100%); padding: 8px 10px; white-space: normal; text-align: left; font-weight: 400; font-size: 12px; line-height: 1.5; color: var(--ink); background: var(--surface); border: 1px solid var(--accent); box-shadow: var(--shadow-up); cursor: default; }
 .tip b { display: block; color: var(--accent); }
@@ -329,7 +335,7 @@ mark { background: var(--accent-soft); color: var(--accent); }
 #dock { display: none; flex-direction: column; min-height: 0; position: fixed; right: 0; top: 0; bottom: 0; width: min(440px, 92vw); z-index: 5; border-left: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-up); }
 body:is(.showfiles, .showpanel, .showrun) #dock { display: flex; animation: slidein var(--mid) var(--ease); }
 @media (min-width: 1100px) {
-  body:is(.showfiles, .showpanel, .showrun) { grid-template-columns: 220px minmax(0, 1fr) min(460px, 36vw); }
+  body:is(.showfiles, .showpanel, .showrun) { grid-template-columns: var(--sidebar) minmax(0, 1fr) min(460px, 36vw); }
   #dock { position: static; grid-column: 3; grid-row: 1; width: auto; z-index: auto; box-shadow: none; }
 }
 .docktabs { display: flex; align-items: center; gap: 2px; padding: 6px 8px 0 10px; border-bottom: 1px solid var(--line); flex: none; }
@@ -391,8 +397,8 @@ body:not(.showfiles) #fpanel, body:not(.showfiles) #fclose, body:not(.showpanel)
 #main.dropping .box { outline: 2px dashed var(--accent); background: var(--accent-soft); }
 #fhelp { padding: 10px 12px; background: var(--bg); border-left: 2px solid var(--accent); }
 #fpanel header button { padding: 6px 12px; }
-#fpanel #fup, #new { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-#fpanel #fup:hover, #new:hover { filter: brightness(1.1); }
+#fpanel #fup { background: var(--solid); color: var(--accent-ink); border-color: var(--accent); }
+#fpanel #fup:hover { filter: brightness(1.1); }
 #jump { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); box-shadow: var(--shadow); background: var(--raised); z-index: 1; }
 #form { position: relative; }
 #preview { max-height: 20vh; overflow-y: auto; }
@@ -410,7 +416,7 @@ body:not(.showfiles) #fpanel, body:not(.showfiles) #fclose, body:not(.showpanel)
 .crow.mine b::after { content: "yours"; margin-left: 8px; padding: 0 5px; border: 1px solid var(--line); color: var(--muted); font-size: 10px; font-weight: 400; vertical-align: 1px; }
 #bars { max-width: 780px; margin: 0 auto 6px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .strip { display: flex; align-items: center; gap: 10px; min-height: 28px; padding-right: 3px; border: 1px solid var(--line); border-left: 0; background: var(--raised); font-size: 12px; box-shadow: var(--shadow); animation: rise var(--fast) var(--ease); }
-.strip > b { align-self: stretch; display: flex; align-items: center; gap: 7px; padding: 0 9px; background: var(--accent); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .08em; font-size: 11px; }
+.strip > b { align-self: stretch; display: flex; align-items: center; gap: 7px; padding: 0 9px; background: var(--solid); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .08em; font-size: 11px; }
 .strip.run > b::before { content: ""; width: 6px; height: 6px; background: currentColor; animation: blink 1s steps(2) infinite; }
 .strip.done > b { background: var(--muted); }
 .strip > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -429,7 +435,7 @@ body:not(.showfiles) #fpanel, body:not(.showfiles) #fclose, body:not(.showpanel)
 .msg.old:hover { opacity: .85; }
 .cpt { padding: 0; border-style: dashed; border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--surface); }
 .cpt > header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 4px 4px 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.cpt > header b { align-self: stretch; display: flex; align-items: center; padding: 0 9px; background: var(--accent); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .08em; font-size: 11px; }
+.cpt > header b { align-self: stretch; display: flex; align-items: center; padding: 0 9px; background: var(--solid); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .08em; font-size: 11px; }
 .cpt > header .act { margin-left: auto; border-color: transparent; background: none; }
 .cpt summary { padding: 5px 12px; border-top: 1px solid var(--line); cursor: pointer; color: var(--muted); font-size: 12px; list-style: none; transition: color var(--fast); }
 .cpt summary::-webkit-details-marker { display: none; }
@@ -537,9 +543,166 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   .tools > button, .tools .opt { min-height: 32px; }
   #dock { width: 100%; }
   .docktabs button[role=tab] { padding: 8px 6px; }
-  .hello { margin-top: 3vh; }
+
   .cmp { width: 100%; } .cols { grid-template-columns: minmax(0, 1fr); }
 }
+/* Application chrome */
+html { scrollbar-color: var(--line) transparent; scrollbar-width: thin; }
+body { height: 100dvh; }
+::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+button, .dropbtn, input:not([type=range]), textarea, select, .item, .attachment, .tip, .big div, .tags i { border-radius: 8px; }
+button.primary, button.primary:hover:not(:disabled), #fpanel #fup, .tags i.rec { background: var(--solid); color: var(--accent-ink); border-color: var(--solid); }
+input[type=checkbox], input[type=checkbox]::before { border-radius: 4px; }
+button, .searchline { font-weight: 450; }
+pre, code, #ftext { font-family: var(--mono); }
+.droplist, .srv, .code { border-radius: 12px; }
+.droplist { background: var(--raised); padding: 5px; }
+.droplist button.on { box-shadow: none; background: var(--accent-soft); }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
+#side { background: var(--surface); padding: 0 2px; border: 0; }
+.brand { padding: 19px 14px 22px 18px; font-size: 16px; font-weight: 600; letter-spacing: -.4px; text-transform: none; }
+.brand svg:not(.icon) { width: 24px; height: 24px; }
+.brand path:first-child { fill: var(--accent); }
+.brand path:last-child { fill: var(--ink); }
+#fold { margin-left: auto; color: var(--muted); padding: 5px; }
+#fold .icon, #menu .icon, #serverShortcut .icon, .foot .icon, #new .icon { width: 18px; height: 18px; }
+#new, .searchline, .foot button { display: flex; justify-content: flex-start; gap: 12px; align-items: center; background: transparent; border: 0; padding: 10px 11px; }
+#new .icon { color: var(--accent); stroke-width: 2.2; }
+#new:hover, .searchline:hover, .searchline:focus-within, .foot button:hover, .item:hover { background: var(--raised); }
+.searchline { margin: 2px 10px; border-radius: 8px; color: var(--muted); }
+.searchline .icon { width: 18px; height: 18px; flex: none; }
+#find { padding: 0; flex: 1; min-width: 0; margin: 0; border: 0; background: transparent; box-shadow: none; color: var(--ink); }
+#find::placeholder { color: var(--ink); }
+#projs { border: 0; margin: 20px 10px 8px; background: transparent; }
+#projs > header, .day, #run h4, #panel h3 { font-size: 12px; font-weight: 550; letter-spacing: 0; text-transform: capitalize; }
+#projs > header { border: 0; }
+#plist, #list { padding: 2px 10px; }
+#plist { padding-inline: 0; }
+#plist .note, .empty { margin: 4px 10px 12px; border: 0; text-align: left; padding: 0; line-height: 1.6; }
+.day { padding: 15px 10px 6px; }
+.item.on { background: var(--bubble); box-shadow: none; }
+.item a { padding: 8px 10px; font-size: 13.5px; color: color-mix(in srgb, var(--ink) 88%, transparent); }
+.foot { padding: 10px; border: 0; gap: 4px; }
+.foot #palette { flex: none; color: var(--accent); }
+#top { border: 0; min-height: 54px; padding: 10px 18px; gap: 6px; }
+#chatTitle { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 480; }
+#top #status { flex: 0 1 auto; max-width: 40%; margin: 0 6px; }
+#top #status:empty { display: none; }
+#top .act, #top .ghost, #top .dropbtn { color: var(--muted); font-size: 13px; min-height: 32px; border: 0; background: transparent; padding: 6px 9px; }
+#top .act .icon { width: 16px; height: 16px; }
+#top button:hover, body.showfiles #fbtn, body.showrun #csys, body.showpanel #serverShortcut { background: var(--accent-soft); color: var(--accent); }
+#top .ptag { max-width: 26%; }
+#top .droplist { left: auto; right: 0; min-width: min(220px, 88vw); }
+@media (min-width: 761px) {
+  body.folded { --sidebar: 0px; }
+  body.folded #side { display: none; }
+  body.folded #main { grid-column: 2; }
+  body.folded #menu { display: inline-flex; }
+}
+#msgs, #bars, .box { max-width: 760px; }
+#msgs { gap: 24px; }
+.msg.bot { padding: 0 6px; }
+.msg.bot .mhead b { color: var(--muted); font-weight: 500; }
+.msg.bot .mhead b::before { border-radius: 50%; }
+.msg .meta { font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+.msg.you .mhead { display: none; }
+.msg.you .meta { margin-top: 2px; justify-content: flex-end; }
+#plist .item a .icon { flex: none; width: 15px; color: var(--muted); }
+.msg.you .meta time { font-size: 11px; margin-left: 6px; white-space: nowrap; }
+.msg.you .meta button { background: transparent; }
+.code { background: var(--surface); }
+.code header { padding: 7px 10px 7px 14px; }
+.code pre { padding: 14px; }
+.body { overflow-wrap: anywhere; }
+/* Keep the model selector in reach while reading or writing a message. */
+#form { padding: 8px 20px 0; }
+.box { border-radius: 21px; padding: 15px 13px 11px 18px; box-shadow: none; }
+.box:focus-within { border-color: color-mix(in srgb, var(--accent) 36%, var(--line)); box-shadow: none; }
+#input { font-size: 16px; min-height: 38px; line-height: 1.5; }
+.tools { margin-top: 9px; gap: 5px; flex-wrap: wrap; }
+.tools > button:not(#send), .opt, .modelpick .dropbtn { font-size: 13px; border-color: transparent; border-radius: 9px; background: transparent; color: var(--muted); }
+.tools > #attach { padding: 7px; color: var(--ink); }
+#attach .icon, #send .icon { width: 19px; height: 19px; }
+.tools .opt { min-height: 32px; }
+.opt label { gap: 6px; padding: 4px 3px 4px 7px; }
+.opt .info { border: 0; border-radius: 5px; width: 17px; opacity: .8; }
+.modelpick { min-width: 100px; max-width: 42%; flex: 0 1 auto; margin-left: auto; }
+.modelpick .drop { position: static; }
+.modelpick .dropbtn { padding: 5px 7px; }
+.modelpick .dropbtn:hover { color: var(--ink); background: var(--accent-soft); }
+.modelpick .droplist { left: auto; right: 0; max-width: 100%; width: min(490px, 100%); max-height: 45vh; }
+#send { min-width: 36px; width: 36px; height: 36px; padding: 0; margin-left: 4px; border-radius: 11px; }
+#send .icon { stroke-width: 2.3; }
+#sbar { min-height: 32px; padding: 6px 16px; max-width: 760px; margin: 0 auto; border: 0; justify-content: center; gap: 14px; font-size: 11px; }
+#sbar .dev { margin-left: 0; }
+#dock { background: var(--surface); border: 0; }
+.docktabs { padding: 11px 10px; gap: 4px; }
+.docktabs button[role=tab] { border: 0; font-size: 13px; text-transform: capitalize; }
+.docktabs button[aria-selected=true] { background: var(--bubble); }
+#run, #panel, #fpanel { padding: 14px 17px 22px; }
+#fhelp { border: 0; border-radius: 10px; background: var(--raised); }
+#fnote:not(.bad) { border-radius: 10px; }
+#panel h3, #run h4 { font-size: 14px; color: var(--ink); }
+#panel .state, .legend b, .meter .bar { border-radius: 5px; }
+/* Settings use a fixed navigation column and independently scrolling pages. */
+#dlg { width: min(860px, 94vw); height: min(680px, 90dvh); max-height: 96dvh; background: var(--bg); border-radius: 17px; }
+#dlg[open] { display: grid; grid-template-columns: 196px minmax(0,1fr); grid-template-rows: auto minmax(0,1fr); }
+.dialogtitle { grid-column: 1/-1; display: flex; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--line); font-size: 17px; font-weight: 600; }
+.dialogtitle button { margin-left: auto; padding: 7px; }
+#dlg > header { display: flex; flex-direction: column; padding: 14px 10px; border: 0; gap: 4px; background: var(--surface); }
+#dlg > header button { width: 100%; justify-content: flex-start; padding: 9px 10px; gap: 10px; font-size: 14px; border: 0; }
+#dlg > header button[aria-selected=true] { background: var(--bubble); color: var(--ink); }
+#dlg .tab { padding: 22px 26px; min-width: 0; max-height: none; }
+.tab label, #run label { font-size: 13px; }
+#dlg .row { flex-wrap: wrap; }
+#dlg .row > input { flex: 1 1 140px; min-width: 0; }
+#dlg .row > div { flex-basis: 140px; min-width: 0; }
+#tab-appearance h3 { margin: 0; }
+#themes { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px 12px; padding: 18px 0 24px; }
+#themes button { flex-direction: column; background: transparent; color: inherit; border: 0; padding: 0; font-size: 13px; }
+.sampleUI { width: 100%; height: 85px; border-radius: 11px; padding: 13px 10px 8px 32%; background: linear-gradient(90deg, var(--surface) 25%, var(--bg) 25%); border: 1px solid var(--line); position: relative; }
+.sampleUI::before, .sampleUI i, .sampleUI::after { content: ""; display: block; height: 6px; border-radius: 4px; }
+.sampleUI::before { width: 62%; margin-left: auto; background: var(--solid); height: 13px; }
+.sampleUI i { margin-top: 9px; width: 86%; background: var(--muted); opacity: .6; box-shadow: 0 10px var(--muted); }
+.sampleUI::after { margin-top: 19px; height: 15px; background: var(--raised); border: 1px solid var(--line); }
+#themes button:hover { color: inherit; }
+#themes button[aria-pressed=true] { font-weight: bold; }
+#themes button[aria-pressed=true] .sampleUI { outline: 2px solid currentColor; outline-offset: 3px; }
+.appearRow { display: flex; align-items: center; gap: 12px; padding: 16px 0; border-top: 1px solid var(--line); }
+#dlg .appearRow label { margin: 0; flex: 1; color: var(--ink); font-size: 14px; cursor: pointer; }
+.appearRow small { color: var(--muted); }
+.appearRow input[type=range] { width: 32%; }
+.appearRow output { font-size: 13px; }
+.appearRow input[type=checkbox] { width: 36px; height: 21px; border-radius: 20px; justify-content: start; padding: 3px; background: var(--line); }
+.appearRow input:checked { background: var(--solid); border-color: var(--solid); }
+.appearRow input[type=checkbox]::before { width: 13px; height: 13px; border-radius: 50%; background: var(--ink); transform: none; }
+.appearRow input:checked::before { background: var(--accent-ink); transform: translateX(15px); }
+@container (max-width: 620px) {
+  .modelpick { order: 2; flex: 1 1 110px; max-width: none; margin: 0; }
+  #send { order: 3; margin-left: auto; }
+  .tools { gap: 2px; }
+  .opt label { font-size: 12px; }
+}
+@media (max-width: 760px) {
+  #top { padding: 6px; min-height: 46px; gap: 2px; }
+  #top #status:not(:empty) { order: 2; max-width: 100%; flex: 1 1 100%; margin: 0; }
+  #top .act, #top .ghost { padding: 6px; }
+  #top .droplist { right: 3vw; left: 3vw; }
+  #form { padding: 4px 10px 0; }
+  .box { padding: 11px; border-radius: 16px; }
+  #send { width: 33px; height: 33px; min-width: 33px; }
+  #sbar { min-height: 24px; }
+  .msg.you { max-width: 92%; }
+  #dlg[open] { grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto minmax(0,1fr); }
+  #dlg > header { flex-direction: row; overflow-x: auto; padding: 6px; }
+  #dlg > header button { flex: none; width: auto; padding: 9px; font-size: 13px; }
+  #dlg > header .icon { display: none; }
+  #dlg .tab { padding: 16px; }
+  .dialogtitle { padding: 8px 15px; }
+  #themes { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .sampleUI { height: 76px; padding-top: 7px; }
+}
+
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
 </head>
@@ -548,46 +711,50 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   <div class="brand">
     <svg viewBox="0 0 256 256" aria-hidden="true"><path d="M40 28H164L212 76V120L172 160H128L220 228H160L84 158V228H40ZM84 72V116H150L168 98V90L150 72Z" fill="#ef925e" fill-rule="evenodd"/><path d="M108 28H140V72H108Z" fill="#f5eee3"/></svg>
     RustingStrata
+    <button id="fold" type="button" class="ghost" data-ic="sidebar" aria-label="Hide sidebar" title="Hide sidebar"></button>
   </div>
-  <button id="new" type="button" data-ic="plus">new chat</button>
+  <button id="new" type="button" data-ic="plus">New chat</button>
+  <label class="searchline"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="find" type="search" placeholder="Search chats" aria-label="Search chats"></label>
   <section id="projs" aria-label="Projects" hidden>
-    <header>projects<button id="pnew" class="act only" type="button" aria-label="New project" title="New project" data-ic="plus"></button></header>
+    <header>Projects<button id="pnew" class="act only" type="button" aria-label="New project" title="New project" data-ic="plus"></button></header>
     <div id="plist"></div>
   </section>
-  <input id="find" type="search" placeholder="search chats" aria-label="Search chats">
+
   <div id="list"></div>
   <div class="foot">
-    <button id="settings" type="button" data-ic="sliders">settings</button>
+    <button id="settings" type="button" data-ic="gear">Settings</button>
+    <button id="palette" class="ghost" type="button" data-ic="palette" title="Appearance" aria-label="Appearance"></button>
   </div>
 </nav>
 
 <div id="main">
   <div id="top">
-    <button id="menu" class="ghost" type="button" aria-label="Chats"><svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
-    <select id="model" aria-label="Model"></select>
+    <button id="menu" class="ghost" type="button" aria-label="Open sidebar" title="Open sidebar" data-ic="sidebar"></button>
+    <span id="chatTitle"></span>
     <select id="cproj" aria-label="Project of this chat"></select>
-    <button id="csys" class="act" type="button" title="Instructions for this chat" data-ic="prompt">system</button>
-    <button id="fbtn" class="act" type="button" title="Files of this chat" data-ic="file">files</button>
     <div id="status" class="work" role="status">connecting…</div>
+    <button id="csys" class="act" type="button" title="Run settings and system instructions" data-ic="sliders">Run</button>
+    <button id="fbtn" class="act" type="button" title="Files of this chat" data-ic="folder">Files</button>
+    <button id="serverShortcut" class="ghost" type="button" aria-label="Server details" title="Server details" data-ic="pulse"></button>
   </div>
   <div id="chat"><div id="msgs"></div></div>
   <form id="form">
     <button id="jump" type="button" class="act" data-ic="chev" hidden>Latest message</button>
     <div id="bars" hidden></div>
     <div class="box">
-      <div class="line"><span aria-hidden="true">&gt;</span><textarea id="input" rows="1" placeholder="Message, drop a file, or type / for commands" aria-label="Message"></textarea></div><div id="cmdlist" class="droplist" role="listbox" aria-label="Commands" hidden></div>
+      <div class="line"><textarea id="input" rows="1" placeholder="Message RustingStrata" title="Drop a file, type / for commands, or press Shift+Enter for a new line" aria-label="Message"></textarea></div><div id="cmdlist" class="droplist" role="listbox" aria-label="Commands" hidden></div>
       <div id="preview" aria-label="Message attachments" hidden></div>
       <div id="attachnote" role="status"></div>
       <div class="tools">
-        <button id="attach" type="button" title="Attach text, code or images to your message" data-ic="clip">attach</button>
+        <button id="attach" type="button" title="Attach text, code or images to your message" data-ic="plus" aria-label="Attach files"></button>
         <input id="file" type="file" multiple hidden>
-        <span class="opt"><label>think<select id="think" aria-label="Thinking"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><button class="info" type="button" aria-label="About think" aria-describedby="tip-think">i<span class="tip" id="tip-think" role="tooltip"><b>think</b>How much the model reasons before it answers. Higher is slower and often better on hard questions. The lowest level turns thinking off.</span></button></span>
         <span class="opt" id="cvecl" hidden><label><input id="cvec" type="checkbox">cvec</label><button class="info" type="button" aria-label="About cvec" aria-describedby="tip-cvec">i<span class="tip" id="tip-cvec" role="tooltip"><b>control vector</b>Applies the loaded control vector at runtime without reloading the model. Toggle off for stock weights, on to steer.</span></button></span>
         <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>The model may run commands and write files in this chat's folder, and call the tools of your MCP servers. Choose which under "run", Tools. Each call asks you first unless you turn that off there.</span></button></span>
-        <span class="opt"><label><input id="cmpon" type="checkbox">compare</label><button class="info" type="button" aria-label="About compare" aria-describedby="tip-cmp">i<span class="tip" id="tip-cmp" role="tooltip"><b>compare</b>Answers your next message twice and shows both side by side. A uses the model and settings in use. B uses the ones you choose in the row below.</span></button></span>
+        <span class="opt"><label><input id="cmpon" type="checkbox">Compare</label><button class="info" type="button" aria-label="About compare" aria-describedby="tip-cmp">i<span class="tip" id="tip-cmp" role="tooltip"><b>compare</b>Answers your next message twice and shows both side by side. A uses the model and settings in use. B uses the ones you choose in the row below.</span></button></span>
         <button id="ctxm" type="button" hidden aria-describedby="tip-ctx"><span id="ctxv"></span><i class="cbar"><i></i></i><span class="tip" id="tip-ctx" role="tooltip"><b>context</b>How much of the model's memory this chat fills, from its last reply. When it is full the model cannot read the start of the chat. Auto compact sums up older messages at the mark set in settings, chat. Click for details.</span></button>
-        <span class="hint">Shift+Enter for a new line</span>
-        <button id="send" class="primary" type="submit" data-ic="send">send</button>
+        <div class="modelpick"><select id="model" aria-label="Model"></select></div>
+        <span class="opt"><label>Think<select id="think" aria-label="Thinking"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><button class="info" type="button" aria-label="About think" aria-describedby="tip-think">i<span class="tip" id="tip-think" role="tooltip"><b>think</b>How much the model reasons before it answers. Higher is slower and often better on hard questions. The lowest level turns thinking off.</span></button></span>
+        <button id="send" class="primary" type="submit" data-ic="send" aria-label="Send message" title="Send message"></button>
       </div>
       <div id="cmprow" class="choose" hidden></div>
     </div>
@@ -730,12 +897,22 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
 </aside>
 
 <dialog id="dlg" aria-label="Settings">
-  <header role="tablist">
-    <button role="tab" data-tab="models" aria-selected="true" type="button">models</button>
-    <button role="tab" data-tab="chatset" aria-selected="false" type="button">chat</button>
-    <button role="tab" data-tab="conn" aria-selected="false" type="button">connection and data</button>
-    <button class="ghost" id="close" type="button" aria-label="Close"><svg class="icon" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  <div class="dialogtitle">Settings<button class="ghost" id="close" type="button" aria-label="Close" data-ic="x"></button></div>
+  <header role="tablist" aria-label="Settings">
+    <button role="tab" data-tab="models" data-ic="server" aria-selected="true" type="button">Models</button>
+    <button role="tab" data-tab="appearance" data-ic="palette" aria-selected="false" type="button">Appearance</button>
+    <button role="tab" data-tab="chatset" data-ic="chat" aria-selected="false" type="button">Chat</button>
+    <button role="tab" data-tab="conn" data-ic="folder" aria-selected="false" type="button">Connection &amp; data</button>
   </header>
+  <div class="tab" id="tab-appearance" hidden>
+    <h3>Color theme</h3>
+    <p class="note">Choose the colors for this browser. Changes apply immediately.</p>
+    <div id="themes" role="group" aria-label="Color theme"></div>
+    <div class="appearRow"><label for="autoTint">Follow the model<br><small>Switch colors when you load a different model.</small></label><input id="autoTint" type="checkbox"></div>
+    <div class="appearRow"><label for="multicolor">Multicolor status bar</label><input id="multicolor" type="checkbox"></div>
+    <div class="appearRow"><label for="scenery">Welcome illustration</label><input id="scenery" type="checkbox"></div>
+    <div class="appearRow"><label for="reading">Message text size</label><input type="range" min="13" max="22" id="reading"><output for="reading" id="readingValue"></output></div>
+  </div>
   <div class="tab" id="tab-models">
     <label for="repo">Download from Hugging Face: repo name or link</label>
     <div class="row">
@@ -821,8 +998,6 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     </div>
   </div>
   <div class="tab" id="tab-conn" hidden>
-    <label for="tint">color theme</label>
-    <select id="tint"><option value="auto">follow the model</option><option value="green">green</option><option value="purple">purple</option><option value="blue">blue</option><option value="gray">gray</option><option value="gemma">multicolor</option></select>
     <label for="key">API key, only if the server was started with --api-key</label>
     <input id="key" type="password" autocomplete="off">
     <p class="note">Other apps (Open WebUI, Jan, SillyTavern, code editors) can use this server: give them <code id="base"></code> as an OpenAI-compatible address.</p>
@@ -866,12 +1041,19 @@ const dl = rows => rows.filter(r => r && r[1] != null && r[1] !== '').map(([k, v
 // Settings kept in this browser.
 // Icons: 24 px grid, drawn with the text colour.
 const IC = {
+  sidebar: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M10 3h4l.7 2.4 2 .9 2.5-.8 2 3-1.6 2v3l1.6 2-2 3-2.5-.8-2 .9L14 21h-4l-.7-2.4-2-.9-2.5.8-2-3 1.6-2v-3l-1.6-2 2-3 2.5.8 2-.9Z"/>',
+  palette: '<path d="M12 3a9 9 0 1 0 0 18c2 0 2-2 1-3s0-3 2-3h2c6 0 5-12-5-12Z"/><circle cx="7" cy="12" r=".7"/><circle cx="10" cy="8" r=".7"/><circle cx="15" cy="8" r=".7"/>',
+  folder: '<path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/>',
+  pulse: '<path d="M2 12h5l3-8 4 16 3-8h5"/>',
+  chat: '<path d="M20 14a4 4 0 0 1-4 4H9l-5 3V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4Z"/>',
+
   clip: '<path d="M21 11 12 20a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>', check: '<path d="M5 12l5 5 9-10"/>', chev: '<path d="M6 9l6 6 6-6"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="1"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/>', edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
   regen: '<path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v7h-7"/>', cont: '<path d="M5 5l9 7-9 7zM19 5v14"/>', trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
   sliders: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>', prompt: '<path d="M5 8l4 4-4 4M12 16h7"/>',
-  image: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M3 17l5-5 4 4 3-3 6 6"/>', send: '<path d="M5 12h14M13 6l6 6-6 6"/>', stop: '<rect x="7" y="7" width="10" height="10"/>',
+  image: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M3 17l5-5 4 4 3-3 6 6"/>', send: '<path d="M12 20V4m-7 7 7-7 7 7"/>', stop: '<rect x="7" y="7" width="10" height="10"/>',
   prev: '<path d="M15 6l-6 6 6 6"/>', next: '<path d="M9 6l6 6-6 6"/>', branch: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 7v10M18 8c0 6-12 4-12 9"/>',
   cmp: '<rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="16" rx="1"/>',
   server: '<rect x="4" y="4" width="16" height="7" rx="1"/><rect x="4" y="13" width="16" height="7" rx="1"/><path d="M8 7.5h.01M8 16.5h.01"/>',
@@ -898,7 +1080,7 @@ function drop(sel, row = o => esc(o.textContent)) {
       return b;
     }));
   };
-  btn.onclick = () => { if (!list.children.length) return; open(list.hidden); if (!list.hidden) (list.querySelector('.on') || list.firstChild).focus(); };
+  btn.onclick = () => { if (!list.children.length) { if (sel.id === 'model') openSettings('models'); return; } open(list.hidden); if (!list.hidden) (list.querySelector('.on') || list.firstChild).focus(); };
   box.onkeydown = e => {
     if (list.hidden) return;
     // Let the browser tab from the button, past the whole list in either direction.
@@ -1051,7 +1233,19 @@ document.addEventListener('keydown', e => {
   document.body.classList.remove('showpanel', 'showside');
   if (!e.target.closest?.('#run textarea, #run input')) document.body.classList.remove('showrun');
 });
-$('menu').onclick = () => document.body.classList.toggle('showside');
+const narrow = matchMedia('(max-width: 760px)');
+function foldSidebar(fold) {
+  document.body.classList.toggle('folded', fold);
+  store.set('folded', fold ? '1' : '0');
+}
+foldSidebar(store.get('folded', '0') === '1');
+$('menu').onclick = () => narrow.matches ? document.body.classList.add('showside') : foldSidebar(false);
+$('fold').onclick = () => narrow.matches ? document.body.classList.remove('showside') : foldSidebar(true);
+$('serverShortcut').onclick = () => $('sbar').click();
+$('palette').onclick = () => openSettings('appearance');
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === ',') { e.preventDefault(); openSettings('appearance'); }
+});
 // A click on the dark backdrop of the narrow-screen chat list closes it.
 document.addEventListener('click', e => { if (e.target === document.body && document.body.classList.contains('showside')) document.body.classList.remove('showside'); });
 function tab(name) {
@@ -1243,11 +1437,11 @@ function projList() {
   $('projs').hidden = !disk;
   if (!disk) return;
   const row = (id, name, n) => {
-    const it = el('div', 'item' + (proj === id ? ' on' : '')), a = el('a', '', `<span>${esc(name)}</span><small>${n}</small>`);
+    const it = el('div', 'item' + (proj === id ? ' on' : '')), a = el('a', '', `${ic('folder')}<span>${esc(name)}</span><small>${n}</small>`);
     a.href = '#'; a.onclick = e => { e.preventDefault(); projPick(id); }; it.append(a); return it;
   };
   $('plist').replaceChildren(...(projects.length ? [row('', 'all chats', chats.length), ...projects.map(p => row(p.id, p.name, chats.filter(c => c.project === p.id).length))]
-    : [el('p', 'note', 'Group chats that share instructions and files.')]));
+    : [el('p', 'note', 'Share files and instructions across chats.')]));
 }
 $('pnew').onclick = async () => {
   const p = { id: chatId(), name: 'New project', at: Date.now(), system: '' }, e = await projSave(p);
@@ -1520,6 +1714,7 @@ function fileDrop(target, accept) {
 fileDrop($('main'), attachFiles);
 
 function list() {
+  $('chatTitle').textContent = cur?.title || projNow()?.name || 'New chat';
   const q = $('find').value.trim().toLowerCase(), today = new Date(new Date().toDateString());
   const day = t => { const diff = (today - new Date(new Date(t).toDateString())) / 864e5;
     return diff < 1 ? 'today' : diff < 2 ? 'yesterday' : diff < 7 ? 'this week' : 'earlier'; };
@@ -1550,7 +1745,7 @@ function list() {
     it.append(a, ren, del);
     box.append(it);
   }
-  if (!box.childElementCount) box.append(el('div', 'empty', q ? 'No chats match.' : projNow() ? 'No chats in this project yet.' : 'No chats yet. The ones you start show up here.'));
+  if (!box.childElementCount) box.append(el('div', 'empty', q ? 'No chats match.' : projNow() ? 'No chats in this project yet.' : 'Your recent chats will appear here.'));
 }
 let found = null, findTimer = 0;   // ids of the chats on disk whose file has the search text
 $('find').oninput = () => {
@@ -1979,6 +2174,95 @@ function delMsg(m) {
   cut(cur, m.nid);
   save(); show();
 }
+// A small pixel landscape on the welcome page. Render once, recolor with the theme.
+let valley;
+function landscape() {
+  if (valley) return valley;
+  const canvas = el('canvas', 'valley');
+  canvas.width = 240; canvas.height = 96; canvas.setAttribute('aria-hidden', 'true');
+  const g = canvas.getContext('2d');
+  if (!g) return canvas;
+  let seed = 49;
+  const rand = n => ((seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 4294967296 * n) | 0;
+  const rect = (x,y,w,h,c) => { g.fillStyle = c; g.fillRect(Math.floor(x),Math.floor(y),w,h); };
+  const disc = (x,y,r,c) => {
+    for (let j = -r; j <= r; j++) {
+      const w = Math.round(Math.sqrt(r*r - j*j));
+      rect(x-w,y+j,2*w+1,1,c);
+    }
+  };
+  const sky = g.createLinearGradient(0,0,0,96);
+  ['#201941','#584092','#a471cf','#f59ab1','#9266be','#32245c'].forEach((c,i) => sky.addColorStop(i/5,c));
+  rect(0,0,240,96,sky);
+  for (let i=0; i<116; i++) {
+    const x=rand(240), y=rand(42);
+    rect(x,y,1,1,rand(3) ? '#f5dcffa1' : '#fff1de');
+    if (i%15===0) { rect(x-1,y,3,1,'#ffecff80'); rect(x,y-1,1,3,'#ffecff98'); }
+  }
+  for (const r of [20,15,12]) disc(138,29,r,'#ffd7e41c');
+  disc(138,29,9,'#ffefcc');
+  for (let i=0; i<38; i++) {
+    const x=rand(240), y=28+rand(23);
+    rect(x,y,5+rand(26),1,'#ffbed160');
+    if (i%3===0) rect(x+3,y-1,rand(15),1,'#ffc3cd50');
+  }
+  // Faceted ridges with a pale rim facing the moon.
+  function ridge(points, shade, light, snow) {
+    for (let i=1;i<points.length;i++) {
+      const [x0,y0]=points[i-1], [x1,y1]=points[i];
+      for (let x=x0; x<x1; x++) {
+        const y=Math.floor(y0+(y1-y0)*(x-x0)/(x1-x0))+rand(2);
+        const lit=(y1>y0)===(x<138);
+        rect(x,y,1,64-y,lit ? light : shade);
+        if (snow && y<47) rect(x,y,1,1+rand(lit ? 5 : 2),lit ? '#e2abdf' : '#996dc1');
+      }
+    }
+  }
+  ridge([[0,42],[41,34],[67,54],[101,29],[116,43],[122,40],[140,55],[169,32],[174,35],[187,24],[216,48],[240,32]],'#634495','#8659ac',true);
+  ridge([[0,45],[57,23],[94,55],[115,47],[139,61],[170,49],[178,51],[204,36],[240,46]],'#443479','#61438e',true);
+  const pine = (x,y,h,c) => {
+    rect(x,y-h,1,h,c);
+    for (let j=2;j<h-1;j++) {
+      const w=Math.floor(j*.22*(.6+(j%5)/9));
+      rect(x-w,y-h+j,2*w+1,1,c);
+      if (j%4===0) rect(x-w-1,y-h+j+1,2*w+3,1,c);
+    }
+  };
+  for (let x=0;x<240;x++) {
+    const y=63-Math.floor(Math.abs(135-x)*.15+3*Math.sin(x/12));
+    rect(x,y,1,66-y,'#332659');
+    if (rand(3)===0) pine(x,y+1,3+rand(8),'#332659');
+  }
+  for (let i=0;i<200;i++) {
+    const y=66+rand(27), x=rand(240);
+    rect(x,y,rand(10)+1,1,Math.abs(x-138)<rand(24) ? '#ffbfc7bd' : rand(2) ? '#d9b6fc70' : '#49328080');
+  }
+  for (let x=0;x<240;x++) {
+    const y=x<120 ? 71+Math.max(0,x-91)*.85 : 72+Math.max(0,190-x)*.66;
+    rect(x,y,1,32,'#1b1636');
+    if ((x<65 || x>178) && rand(4)===0) pine(x,y+3,rand(25)+12,'#201843');
+  }
+  // A lit cabin above the lake.
+  rect(64,57,38,16,'#342044'); rect(70,49,32,12,'#1b1634');
+  rect(94,43,4,9,'#291737');
+  for (let j=0;j<13;j++) {
+    rect(76-j,47+j,20+j*2,1,'#241738');
+    rect(76-j,47+j,1+j*2,1,'#58304d');
+    rect(75-j,46+j,3,1,'#d495b4'); rect(76+j,46+j,3,1,'#916096');
+    rect(78+j,46+j,19,1,j===0 ? '#d495b4' : j%3===0 ? '#432452' : '#342143');
+  }
+  for (const x of [70,76,90,96]) {
+    rect(x-1,61,6,9,'#8e4351'); rect(x,62,4,7,'#ffad60');
+    rect(x,63,4,3,'#ffe7a0'); rect(x+2,62,1,7,'#ad5245');
+  }
+  rect(75,53,4,4,'#ffbc74'); rect(61,71,47,3,'#160f28');
+  for (let i=0;i<15;i++) rect(94+Math.floor(i*.6)+rand(3),42-i,2+rand(4),1,'#edc3ed55');
+  for (const [x,h] of [[11,38],[23,46],[33,57],[45,32],[55,41],[62,21],[109,16],[179,18],[190,29],[203,43],[218,52],[228,34]]) pine(x,79,h,'#17132f');
+  for (let x=0;x<240;x++) rect(x,84+Math.floor(6*Math.cos((x-136)/32))+rand(3),1,20,'#140f27');
+  valley = canvas;
+  return canvas;
+}
+
 const suggestions = ['Explain in simple words how a graphics card runs a language model', 'Write a Python script that renames photos by the date they were taken', 'Plan three days in Lisbon on a small budget'];
 function show() {
   const owner = cur?.id || projNow()?.id || '';
@@ -1996,39 +2280,43 @@ function show() {
     const ready = $('model').value, h = el('div', 'hello' + (offline ? ' bad' : '')), chips = el('div', 'chips');
     const go = (text, fn, cls) => { const b = el('button', cls); b.type = 'button'; b.textContent = text; b.onclick = fn; chips.append(b); };
     if (offline) {
-      h.innerHTML = '<h2>server not reachable</h2><p>The page cannot reach rustingstrata. Check that the server still runs, then try again.</p>';
+      h.innerHTML = '<h2>Server not reachable</h2><p>The page cannot reach rustingstrata. Check that the server still runs, then try again.</p>';
       go('Try again', () => { status('connecting…'); models(); }, 'primary');
     } else if (!ready) {
-      h.innerHTML = known.length ? '<h2>no model loaded</h2><p>Choose a model in the list at the top. It loads into memory once and stays there.</p>'
-        : '<h2>no models yet</h2><p>Download a model from Hugging Face, or load a .gguf file you already have.</p>';
+      h.innerHTML = known.length ? '<h2>Choose a model</h2><p>Select a model below. It loads into memory once and stays there.</p>'
+        : '<h2>Welcome to RustingStrata</h2><p>Download a model from Hugging Face, or load a .gguf file you already have.</p>';
       if (known.length) go('Choose a model', () => $('model').nextElementSibling.querySelector('.dropbtn').click(), 'primary');
-      else go('Download a model', () => openSettings('models'), 'primary');
+      else go('Add a model', () => openSettings('models'), 'primary');
     } else {
-      h.innerHTML = `<svg class="strata" viewBox="0 0 144 96" aria-hidden="true">
-        <g fill="var(--bg)" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5">
-          ${Array.from({ length: 7 }, (_, i) => `<path transform="translate(0 ${42 - i * 7})" d="M4 28 70 3l70 22-68 25Z"/>`).join('')}
-          <path fill="var(--accent-soft)" d="M4 28 70 3l70 22-68 25Z"/>
-          <path d="m38 39 67-25M21 33 88 8M55 45l67-25M36 16l69 22M53 9l69 23M20 22l69 22"/>
-        </g></svg><h2>Start a conversation</h2><p>Write a message or start with a file.</p>`;
+      h.innerHTML = '<h2>What can I help with?</h2>';
       const quick = el('div', 'quick');
       const action = (icon, name, desc, fn) => {
         const b = el('button', '', ic(icon));
-        b.type = 'button'; b.append(el('b', '', name), el('small', '', desc)); b.onclick = fn; quick.append(b);
+        b.type = 'button'; b.title = desc; b.append(name); b.onclick = fn; quick.append(b);
       };
       action('clip', 'Attach a file', 'Text, code or images', () => $('attach').click());
-      action('file', 'Workspace', 'Store and edit files', () => filesOpen());
+      action('folder', 'Workspace', 'Store and edit files', () => filesOpen());
       action('cmp', 'Compare replies', 'Try two configurations', () => {
         if (!$('cmpon').checked) $('cmpon').click();
         $('input').focus();
       });
       h.append(quick);
-      chips.append(el('h3', '', 'Try a prompt'));
+      chips.hidden = true;
+      const examples = act('prompt', 'Try a prompt', 'Show example prompts');
+      examples.setAttribute('aria-expanded', 'false');
+      examples.onclick = () => {
+        chips.hidden = !chips.hidden;
+        examples.setAttribute('aria-expanded', !chips.hidden);
+        if (!chips.hidden) chips.scrollIntoView({ block: 'nearest' });
+      };
+      quick.append(examples);
       for (const s of suggestions) go(s, () => {
         const input = $('input');
         input.value += (input.value ? '\n' : '') + s;
         input.oninput(); input.focus();
       });
     }
+    h.prepend(landscape());
     h.append(chips);
     box.append(h);
     return;
@@ -2078,7 +2366,9 @@ function draw(box, list, end, pick) {
         w.append(d, expand);
       } else w.append(d);
       for (const url of m.images || []) { const img = el('img'); img.src = url; img.alt = 'Attached image'; d.append(img); }
-      w.append(metaLine(m, m === end, pick));
+      const meta = metaLine(m, m === end, pick), time = c.querySelector('time');
+      if (time) meta.append(time);
+      w.append(meta);
       c.append(w); if (fresh) c.classList.add('enter'); return;
     }
     const start = !card;
@@ -2172,7 +2462,7 @@ async function reply(cont, round = 0, set = runSet(), sum) {
   last.querySelector('.meta')?.remove();
   if (cont) body(b, m, true); else b.innerHTML = '<span class="caret"></span>';
   busy = new AbortController();
-  $('send').innerHTML = ic('stop') + 'stop';
+  sendState(true);
   let usage = null, tr = 0, t1 = 0, n = 0, err = null, finish = 'abort';
   let paintTimer = null;
   function paint() {
@@ -2222,8 +2512,8 @@ async function reply(cont, round = 0, set = runSet(), sum) {
   } catch (e) { if (e.name !== 'AbortError') err = e.message; }
   clearTimeout(paintTimer);
   busy = null; live = null;
-  $('send').innerHTML = ic('send') + 'send';
-  const why = err === 'no model loaded' ? 'No model is loaded. Pick one in the list at the top.' : err === 'Failed to fetch' ? 'The server is not reachable. Is rustingstrata still running?' : 'The server answered: ' + err;
+  sendState(false);
+  const why = err === 'no model loaded' ? 'No model is loaded. Pick one in the model picker next to the message box.' : err === 'Failed to fetch' ? 'The server is not reachable. Is rustingstrata still running?' : 'The server answered: ' + err;
   if (err && !m.content && !m.think) { m.error = true; m.content = why; }
   else {
     m.finish = finish;
@@ -2252,14 +2542,14 @@ async function reply(cont, round = 0, set = runSet(), sum) {
     else if (round >= max) status(`Stopped after ${max} tool rounds. Raise the limit in run, tools.`, true);
     else {
       busy = new AbortController();
-      $('send').innerHTML = ic('stop') + 'stop';
+      sendState(true);
       for (const c of m.calls) {
         if (busy.signal.aborted) break;
         results.push(await runTool(chat, c, ts, busy.signal, cap));
       }
       again = results.length === m.calls.length && !busy.signal.aborted;
       busy = null;
-      $('send').innerHTML = ic('send') + 'send';
+      sendState(false);
       status('');
       if (again) { chat.leaf = m.nid; for (const x of results) add(chat, x); }
     }
@@ -2315,6 +2605,12 @@ function sandboxText(r) {
   return t.join('\n');
 }
 let flow = null;   // AbortController of a run of replies (`runs`); "stop" ends the whole run
+function sendState(stopping) {
+  const b = $('send');
+  b.innerHTML = ic(stopping ? 'stop' : 'send');
+  b.title = stopping ? 'Stop generation' : 'Send message';
+  b.setAttribute('aria-label', b.title);
+}
 const halt = () => { busy?.abort(); flow?.abort(); loopStop(); };
 // Answers user message `u` once per job {model, set}, one after the other. A job with another model loads it first (one
 // model fits in memory at a time); the model loaded last stays loaded. With two versions made, the turn opens in compare.
@@ -2323,9 +2619,9 @@ async function runs(u, jobs) {
   const chat = cur, f = flow = new AbortController(), made = [];
   for (const j of jobs) {
     if (j.model && j.model !== $('model').value) {
-      busy = f; $('send').innerHTML = ic('stop') + 'stop';   // "stop" also works while the model loads
+      busy = f; sendState(true);   // "stop" also works while the model loads
       const ok = await load(j.model);
-      busy = null; $('send').innerHTML = ic('send') + 'send';
+      busy = null; sendState(false);
       if (!ok) break;
     }
     if (f.signal.aborted) break;
@@ -2411,7 +2707,7 @@ function chooser(v = {}, onchange) {
   const ts = sel('Think', [...$('think').options].map(o => opt(o.value, 'think ' + o.value)), v.think || $('think').value);
   return { box, get: () => ({ model: ms.value, set: runSet(presets.find(p => p.name === ps.value), ts.value) }) };
 }
-// Compare at the composer: A is the model picked at the top (`cmpA`, kept while B's model is loaded for a run) with the
+// Compare at the composer: A is the model picked in the composer (`cmpA`, kept while B's model is loaded for a run) with the
 // current settings; B is chosen here and kept in this browser.
 let cmpA = '', cmpC = null;
 function cmpShow() {
@@ -2821,16 +3117,50 @@ $('eapply').onclick = () => {
 $('ecalb').onclick = () => { const m = known.find(m => m.loaded); if (m) { $('dlg').close(); load(m.id, true); } };
 // The accent colour: by hand, or from the loaded model's family (green when it is not a known one).
 const family = id => { const n = modelName(id).toLowerCase(); return /qwen/.test(n) ? 'purple' : /deepseek/.test(n) ? 'blue' : /gemma/.test(n) ? 'gemma' : /flint|glm/.test(n) ? 'gray' : 'green'; };
+const palettes = ['purple', 'green', 'blue', 'dark', 'white', 'orange'];
+let listed = false, selectedTheme = store.get('tint', 'purple');
+if (selectedTheme === 'gray') selectedTheme = 'dark';
+if (![...palettes, 'auto', 'gemma'].includes(selectedTheme)) selectedTheme = 'purple';
 function tint() {
-  // Until the model list arrives, the last colour stays (no green flash on every page load).
-  const m = known.find(m => m.loaded), t = $('tint').value !== 'auto' ? $('tint').value : m ? family(m.id) : listed ? 'green' : store.get('tintnow', 'green');
+  const m = known.find(m => m.loaded);
+  const t = selectedTheme !== 'auto' ? selectedTheme : m ? family(m.id) : listed ? 'green' : store.get('tintnow', 'purple');
   store.set('tintnow', t);
-  if (t === 'green') delete document.documentElement.dataset.tint; else document.documentElement.dataset.tint = t;
+  document.documentElement.dataset.tint = t;
+  $('autoTint').checked = selectedTheme === 'auto';
+  $('multicolor').checked = store.get('multicolor', t === 'gemma' ? '1' : '0') === '1';
+  document.documentElement.classList.toggle('multicolor', $('multicolor').checked);
+  const palette = t === 'gray' ? 'dark' : t === 'gemma' ? 'blue' : t;
+  for (const b of $('themes').children) b.setAttribute('aria-pressed', b.dataset.tint === palette);
 }
-let listed = false;
-drop($('tint'));
-$('tint').value = store.get('tint', 'auto'); $('tint').sync(); tint();
-$('tint').onchange = () => { store.set('tint', $('tint').value); tint(); };
+function selectTheme(t) {
+  selectedTheme = t;
+  store.set('tint', t);
+  tint();
+}
+for (const name of palettes) {
+  const b = el('button', '', '<span class="sampleUI"><i></i></span>');
+  b.type = 'button'; b.dataset.tint = name; b.append(name[0].toUpperCase() + name.slice(1));
+  b.onclick = () => selectTheme(name);
+  $('themes').append(b);
+}
+$('multicolor').onchange = () => {
+  store.set('multicolor', $('multicolor').checked ? '1' : '0');
+  tint();
+};
+$('autoTint').onchange = () => selectTheme($('autoTint').checked ? 'auto' : document.documentElement.dataset.tint);
+$('scenery').checked = store.get('scenery', '1') !== '0';
+$('scenery').onchange = () => {
+  document.body.classList.toggle('plain', !$('scenery').checked);
+  store.set('scenery', $('scenery').checked ? '1' : '0');
+};
+$('reading').value = store.get('reading', '16');
+$('reading').oninput = () => {
+  const size = $('reading').value;
+  document.documentElement.style.setProperty('--reading', size + 'px');
+  $('readingValue').value = size + ' px';
+  store.set('reading', size);
+};
+$('reading').oninput(); $('scenery').onchange(); tint();
 async function models() {
   let j;
   try { j = await api('/api/models'); } catch (e) {
@@ -2859,7 +3189,7 @@ async function models() {
   if (!j.models.length) $('local').append(el('p', 'note', 'None yet. Download one above.'));
   $('dir').textContent = `Kept in ${j.dir}. Other .gguf files you put there show up too.`;
   if (!$('status').classList.contains('bad') && !busy) status(loaded ? (j.options.calibrated === false ? 'Not calibrated on this computer: settings, models, "calibrate" makes this model faster' : '') : j.models.length ? 'Pick a model to start' : '');
-  if (!j.models.length && !$('dlg').open) openSettings('models');
+
   if (!path(cur).length) show();
   if ($('cmpon').checked) cmpShow();
 }
@@ -2953,7 +3283,7 @@ async function poll(first) {
   } else {
     prev = null;
     if (p.error) dlnote(p.error, true);
-    else { dlnote(p.file + ' is downloaded. Load it below or in the list at the top.'); models(); }
+    else { dlnote(p.file + ' is downloaded. Load it below or in the model picker next to the message box.'); models(); }
   }
 }
 
@@ -3127,6 +3457,7 @@ function selftest() {
     ['highlight', () => { const h = md('```js\nconst a = "s"; // c\n```'); return h.includes('<span class="k">const</span>') && h.includes('<span class="s">&quot;s&quot;</span>') && h.includes('<span class="c">// c</span>'); }],
     ['hash is a comment only where it is one', () => !hl('#include <x>', 'c').includes('class="c"') && hl('# x', 'python').includes('class="c"')],
     ['plain block untouched', () => md('```\nif x\n```').includes('<code>if x</code>')],
+    ['appearance has all six color themes', () => ['purple','green','blue','dark','white','orange'].every(t => $('themes').querySelector('[data-tint="' + t + '"]'))],
     ['theme by model', () => ['Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf', '/m/DeepSeek-V4.1-Flash.gguf', 'gemma-4-12b.gguf', 'flint-UD-Q5_K_XL.gguf', 'GLM-5.3-Flash.gguf', 'llama-3.gguf'].map(family).join() === 'purple,blue,gemma,gray,gray,green'],
     ['source folder on every row', () => source('hf/AtomicChat/Qwen4-GGUF/m.gguf') === 'AtomicChat' && source('OpenUncensored/m.gguf') === 'OpenUncensored'
       && source('m.gguf') === '' && source('/home/u/models/m.gguf') === '' && source('C:\\models\\m.gguf') === ''],
