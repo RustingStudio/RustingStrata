@@ -13,7 +13,7 @@
 #   --only ID[,ID...]     run exactly these rows, ignoring --pass
 #   --dry-run             print the commands and an empty table; touch no model, GPU or file
 #   --out FILE            also write the markdown section to FILE
-#   --append FILE         append the markdown section to FILE (e.g. docs/V100-results.md)
+#   --append FILE         append the markdown section to FILE (e.g. docs/results/v100-results.md)
 #   --port-base N         first HTTP port for P2/P4/P2M (default 8199)
 #   --allow-active-production  do not abort when llama.router.service is active
 #   -h, --help            this text

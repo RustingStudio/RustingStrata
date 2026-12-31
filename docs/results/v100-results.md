@@ -334,7 +334,7 @@ Xid: none in the window (42 lines before and after, last Fri Nov 6 20:40:46 2026
 
 Reference integrity before the run: `sha256sum` matched both M0-T7 values
 (`0c30267cb673…` / `ba5e28ac2368…`), 20 × 32 rows, `prompt_tokens` equal to
-`docs/parity/vk-sm70.json` ([26,33,54,42,27,36,31,23,26,31,19,44,24,20,995,444,1367,281,
+`docs/results/parity/vk-sm70.json` ([26,33,54,42,27,36,31,23,26,31,19,44,24,20,995,444,1367,281,
 553,541]), llama.cpp self-agreement 630/640. `tools/parity.py` printed no cache-miss line,
 so the engine was the only process that touched the model. First `strata score` paid the
 cold NVRTC/cubin compile (sm_70, ~10 s); the remaining 19 reuse the cache.
@@ -390,7 +390,7 @@ Comparison with the M0-T7 Vulkan run (same reference, same flags; `d6c2beb`, str
 
 No new `Xid`/`NVRM` line in `dmesg` (`grep -ic Xid` = 42 before and after the window, the
 tail still ends at `Fri Nov 6 20:40:46 2026`). No device lost, no engine crash; the GPU was
-left at 0 MiB. Artifact: `docs/parity/cuda-sm70.json` (`gate: pass`; the generated
+left at 0 MiB. Artifact: `docs/results/parity/cuda-sm70.json` (`gate: pass`; the generated
 `target/parity-result-cuda-sm70.json` is not committed).
 
 ## 2026-11-07 — Context scaling, CUDA, KV q8 (V100, sm_70)
@@ -488,7 +488,7 @@ STRATA_GEMM_FMA=1 target/release/strata bench ...        # FMA fallback
 Prefill is 2.24x faster at 512 and 1.91x at 4096; decode is unchanged within
 noise (99.8 % and 100.3 % of the FMA run, as expected: decode does not use
 `gemm_q`). The absolute 512 value is also 2.25x the M1-T7 record of 836.5 tok/s
-(`docs/V100-results.md`, M1-T7; same model, same protocol) because that record
+(`docs/results/v100-results.md`, M1-T7; same model, same protocol) because that record
 was taken on the FMA fallback.
 
 No new `Xid`/`NVRM` line in `dmesg` (`grep -ic Xid` = 42 before and after the
@@ -567,7 +567,7 @@ present on this host.
 | `STRATA_GEMM_FMA=1` | 833.6 | 1030.7 | 489.2 | 121.9 | 118.4 | 105.3 |
 | delta | **+145.3 %** | **+171.2 %** | **+362.7 %** | +1.0 % | +0.6 % | +0.2 % |
 
-Against M2-T1 (same model and protocol, `docs/V100-results.md` block above):
+Against M2-T1 (same model and protocol, `docs/results/v100-results.md` block above):
 prefill @512 1880.4 → **2045.3** (+8.8 %), @4096 1976.0 → **2795.3** (+41.5 %),
 so the M2 exit target of 2000 tok/s at 4096 is met with the attention on the
 tensor cores. Decode is unchanged within noise (decode does not use
@@ -1045,7 +1045,7 @@ heading, same artifacts.
 ### The comparison script
 
 `tools/consistency.py` (new, no GPU, no model, no network) turns two `target/parity-result-<tag>.json`
-files into `docs/parity/cross-backend.json` plus the markdown rows of this section:
+files into `docs/results/parity/cross-backend.json` plus the markdown rows of this section:
 
 - end-to-end: strict/either per backend, the cross-backend divergence count and its classification
   (CUDA-only correct, Vulkan-only correct, both wrong);
@@ -1072,7 +1072,7 @@ python3 -I tools/consistency.py \
   --cuda   target/parity-result-cuda-sm70.json \
   --vulkan target/parity-result-vk-sm70.json \
   --cuda-tag cuda-sm70 --vulkan-tag vk-sm70 --status pre-m2 \
-  --out docs/parity/cross-backend.json     # exit 0
+  --out docs/results/parity/cross-backend.json     # exit 0
 ```
 
 The CUDA artifact is from the M1 build `ae95739`, the Vulkan one from M0 `d6c2beb`: this run only
@@ -1510,7 +1510,7 @@ python3 -I tools/parity.py "$M" --extra "--gpu --backend cuda   --llama-numerics
 python3 -I tools/parity.py "$M" --extra "--gpu --backend vulkan --llama-numerics --fixed-experts" --tag m2-vk-sm70
 STRATA_MMQ=       python3 -I tools/parity.py "$M" --extra "--gpu --backend vulkan --llama-numerics --fixed-experts" --tag m2-vk-sm70-f16
 STRATA_GEMM_FMA=1 python3 -I tools/parity.py "$M" --extra "--gpu --backend cuda   --llama-numerics --fixed-experts" --tag m2-cuda-sm70-fma
-python3 -I tools/consistency.py --cuda target/parity-result-m2-cuda-sm70.json   --vulkan target/parity-result-m2-vk-sm70.json --cuda-tag m2-cuda-sm70 --vulkan-tag m2-vk-sm70   --kernels /tmp/m2t7-kernels.txt --kernels /tmp/m2t7-llama.txt   --arm f16=target/parity-result-m2-vk-sm70-f16.json --arm cuda-fma=target/parity-result-m2-cuda-sm70-fma.json   --status m2 --date 2026-11-08 --out docs/parity/cross-backend.json   # 7 of 640, unexplained 0
+python3 -I tools/consistency.py --cuda target/parity-result-m2-cuda-sm70.json   --vulkan target/parity-result-m2-vk-sm70.json --cuda-tag m2-cuda-sm70 --vulkan-tag m2-vk-sm70   --kernels /tmp/m2t7-kernels.txt --kernels /tmp/m2t7-llama.txt   --arm f16=target/parity-result-m2-vk-sm70-f16.json --arm cuda-fma=target/parity-result-m2-cuda-sm70-fma.json   --status m2 --date 2026-11-08 --out docs/results/parity/cross-backend.json   # 7 of 640, unexplained 0
 ```
 
 ### Commands (CPU part)
@@ -1520,7 +1520,7 @@ cargo build --release
 cargo test --release --lib cuda::            # 21 passed
 python3 -I tools/consistency.py --cuda target/parity-result-cuda-sm70.json \
   --vulkan target/parity-result-vk-sm70.json --cuda-tag cuda-sm70 --vulkan-tag vk-sm70 \
-  --status pre-m2 --out docs/parity/cross-backend.json    # 9 of 640, unexplained 0, exit 0
+  --status pre-m2 --out docs/results/parity/cross-backend.json    # 9 of 640, unexplained 0, exit 0
 ```
 
 ## 2026-11-08 09:32 UTC — Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf
@@ -1644,7 +1644,7 @@ the historical Nov 6 entries. The GPU was left at 0 MiB and
    attributed to M3-T4.
 4. no `Xid` — **PASS**: 42 before and after, no `device lost`.
 5. M2 summary (T1..T8) present — **PASS**, below.
-6. only `docs/V100-results.md` changed on the branch — **PASS**
+6. only `docs/results/v100-results.md` changed on the branch — **PASS**
    (`git diff --stat`: 1 file, append-only).
 7. entry self-contained (commit, driver, NVRTC, backend, command, mean
    wording) — **PASS**, see the Window paragraph.

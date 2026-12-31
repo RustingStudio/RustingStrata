@@ -1,13 +1,13 @@
 #!/bin/sh
 # Benchmark on the Tesla V100 (32 GB). Usage: tools/bench_v100.sh <model.gguf> [backend] [out.md]
-# Appends one timestamped block to docs/V100-results.md (or $3) so the numbers of every run stay together, plus the
+# Appends one timestamped block to docs/results/v100-results.md (or $3) so the numbers of every run stay together, plus the
 # machine-readable `strata.bench.v1` record as a fenced json block.
 # The same record is appended (one line per run) to $STRATA_BENCH_JSONL, default target/v100-bench.jsonl.
 # `jq` validates the record when installed; without it the script warns on stderr and keeps going.
 set -e
 M=${1:?usage: tools/bench_v100.sh <model.gguf> [cuda|vulkan] [out.md]}
 B=${2:-vulkan}
-O=${3:-docs/V100-results.md}
+O=${3:-docs/results/v100-results.md}
 BIN=${STRATA_BIN:-target/release/rustingstrata}
 CTX=${STRATA_CTX:-32896}
 JSONL=${STRATA_BENCH_JSONL:-target/v100-bench.jsonl}

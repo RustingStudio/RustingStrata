@@ -1,6 +1,6 @@
 # Benchmarks
 
-See [MiniCPM-o 5.5 text and speech measurements](MINICPM_BENCH.md) on an RTX 3060.
+See [MiniCPM-o 5.5 text and speech measurements](results/minicpm-bench.md) on an RTX 3060.
 
 For commands you can run on your own model, see [Compare RustingStrata with llama.cpp](COMPARE.md).
 
@@ -194,7 +194,7 @@ Caveats:
   The number above is its best.
 - llama-server without drafts is slower here than `llama-bench` (28.9 vs 43.6).
 
-[Community benchmark of Qwen4-35B-A3B UD-Q4_K_M on an RTX 4070 Ti 12 GB at 64K to 512K context](qwen4-long-context-results.md).
+[Community benchmark of Qwen4-35B-A3B UD-Q4_K_M on an RTX 4070 Ti 12 GB at 64K to 512K context](results/qwen4-long-context-results.md).
 
 ## Qwen3.8-Flash-Next GSQ-RCO IQ2_XS
 
@@ -375,7 +375,7 @@ On data-center cards (not this machine, RustingStrata only), with the experts in
 - End-to-end decode is 4.5-4.6 tok/s at the default 9 GB VRAM expert budget on an A100 80 GB and an H100 NVL.
 - At 60 GB it is 6.6 (A100) and 8.9 (H100 NVL) tok/s.
 - Both on one 30-token prompt and 33 decode tokens. See
-  [datacenter-nvidia-results.md](datacenter-nvidia-results.md#2026-11-10-deepseek-v41-flash-1017-iq2_xxs).
+  [datacenter-nvidia-results.md](results/datacenter-nvidia-results.md#2026-11-10-deepseek-v41-flash-1017-iq2_xxs).
 
 ## Recursive Flint 39.8B UD-Q5_K_XL
 
@@ -696,7 +696,7 @@ Caveats: two runs a cell. The first run of a cell includes warm-up, which gives 
 - Qwen3-Next against llama.cpp in one table.
 - NemoChonk Nano (IQ2_M, Q4_K_M, MXFP4) against llama.cpp: only RustingStrata's own speed is measured, see [MODELS.md](MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb).
 - Speculative/MTP for Qwen3.8-Flash-Next: neither RustingStrata nor llama.cpp has an MTP head for this file.
-- Other GPUs: see [V100-results.md](V100-results.md) and [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
+- Other GPUs: see [results/v100-results.md](results/v100-results.md) and [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
 
 ## Adding an entry
 

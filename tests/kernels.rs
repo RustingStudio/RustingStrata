@@ -429,7 +429,7 @@ fn gemv_byte_budget_matches_issue() {
     // 898.0 GB/s over 1.7313 GB/token, and the 85 % per-kernel target.
     assert!((HBM_PEAK_GBS / total - 518.7).abs() < 0.5, "roofline {} tok/s", HBM_PEAK_GBS / total);
     assert!((0.85 * HBM_PEAK_GBS / total - 440.9).abs() < 0.5);
-    // The 119.1 tok/s baseline of docs/V100-results.md implies 206.2 GB/s = 23.0 % of the roofline.
+    // The 119.1 tok/s baseline of docs/results/v100-results.md implies 206.2 GB/s = 23.0 % of the roofline.
     let eff = total * 119.1;
     assert!((eff - 206.2).abs() < 0.5, "effective {eff} GB/s");
     assert!((100.0 * eff / HBM_PEAK_GBS - 23.0).abs() < 0.1);
@@ -2654,7 +2654,7 @@ fn int8_gemm_model_types_and_tile_lists_match_reference() {
 /// Per-type Vulkan pass/fail matrix over all `GgmlType` variants: dequant, GEMV/GEMV-N/GEMV-Q, MoE GEMV, dense
 /// and tiled GEMM, plus each type's largest shared-memory request. Synthetic raw blocks bypass `Backend::upload`, so
 /// native kernels run even for F16, which the loader converts. Vulkan only: run it with
-/// `STRATA_TEST_BACKENDS=vulkan`. Prints one `MATRIX ty=...` line per type for `docs/V100-results.md`.
+/// `STRATA_TEST_BACKENDS=vulkan`. Prints one `MATRIX ty=...` line per type for `docs/results/v100-results.md`.
 #[test]
 fn vulkan_type_matrix() {
     let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };

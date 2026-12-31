@@ -12,7 +12,7 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 | NVIDIA RTX 5050 Laptop 8 GB | Blackwell, sm_120 | CUDA | Runs | [algabis](https://github.com/RustingStudio/RustingStrata/issues/638) | Windows 11, driver 610.71, NVRTC 13.5. Tested Qwen3.6-35B-A3B UD-Q4_K_M through 128K on 1.8.9. |
 | NVIDIA RTX 3060 12 GB | Ampere, sm_86 | CUDA | Reference, full test suite passes | maintainer | Int8 tensor-core GEMM. |
 | NVIDIA RTX 3060 12 GB | Ampere, sm_86 | Vulkan | Full test suite passes | maintainer | Prefill is slower than CUDA. |
-| NVIDIA Tesla V100-SXM2 32 GB | Volta, sm_70 | CUDA | Runs, parity measured | TheBrutalX | Needs the CUDA 12.x NVRTC (CUDA 13 dropped sm_70). See [V100-results.md](V100-results.md). |
+| NVIDIA Tesla V100-SXM2 32 GB | Volta, sm_70 | CUDA | Runs, parity measured | TheBrutalX | Needs the CUDA 12.x NVRTC (CUDA 13 dropped sm_70). See [results/v100-results.md](results/v100-results.md). |
 | NVIDIA Tesla V100-SXM2 32 GB | Volta, sm_70 | Vulkan | Runs, parity measured | TheBrutalX | No cooperative matrices. Run the kernel tests with `STRATA_VK_F16_TRUNC=1` on this driver. |
 | AMD Radeon VII (Vega 20) | GCN5, wave64 | Vulkan | Runs | masanork (PR #5) | RADV Mesa 26.0.8. See [AMD.md](AMD.md). |
 | AMD Radeon RX 9070 XT | RDNA 4 | Vulkan | Runs, known issues | user reports | Linux (RADV) and Windows (AMD driver). See [AMD.md](AMD.md) for the issues and what to send. |
@@ -20,10 +20,10 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 | NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116, no tensor cores) | CUDA | Runs | PedroRossi | MTP pays here but is off unless asked (`mtp 0 (default)`). With 1.8.8 (stock clocks, 125 W cap, `--ctx 32768 --kv q8`), `--mtp 1` decodes 15 to 16% faster: 51.2 to 59.6 tok/s on Qwen4-35B-A3B UD-IQ2_XXS, 42.1 to 48.4 on UD-Q2_K_XL and 61.4 to 70.9 on Qwen3.6-35B-A3B UD-Q2_K_XL. More drafts add 1% at best, and `--mtp 3` is 3% slower than none on Qwen4 UD-Q2_K_XL. With 1.8.2, `--mtp 4` was 13% slower than none on Qwen3.6 after a 28K prompt. |
 | NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116) | Vulkan | Runs | PedroRossi | No cooperative matrices. |
 | NVIDIA GeForce GTX 1650 Max-Q 4 GB | Turing, sm_75 (TU117, no tensor cores) | CUDA | Runs, parity measured | keylimesoda | |
-| NVIDIA A100-SXM4 80 GB | Ampere, sm_80 | CUDA | Full test suite passes | yugt | See [datacenter-nvidia-results.md](datacenter-nvidia-results.md). |
-| NVIDIA A100-SXM4 80 GB | Ampere, sm_80 | Vulkan | Full test suite passes with `--test-threads=1`; default parallel runs can hang in `vkDestroyDevice` on this driver ([details](datacenter-nvidia-results.md#2026-11-10-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)) | yugt | |
+| NVIDIA A100-SXM4 80 GB | Ampere, sm_80 | CUDA | Full test suite passes | yugt | See [datacenter-nvidia-results.md](results/datacenter-nvidia-results.md). |
+| NVIDIA A100-SXM4 80 GB | Ampere, sm_80 | Vulkan | Full test suite passes with `--test-threads=1`; default parallel runs can hang in `vkDestroyDevice` on this driver ([details](results/datacenter-nvidia-results.md#2026-11-10-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)) | yugt | |
 | NVIDIA A30 24 GB | Ampere, sm_80 | CUDA | Full test suite passes | yugt | |
-| NVIDIA A30 24 GB | Ampere, sm_80 | Vulkan | Full test suite passes with `--test-threads=1`; default parallel runs can hang in `vkDestroyDevice` on this driver ([details](datacenter-nvidia-results.md#2026-11-10-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)) | yugt | |
+| NVIDIA A30 24 GB | Ampere, sm_80 | Vulkan | Full test suite passes with `--test-threads=1`; default parallel runs can hang in `vkDestroyDevice` on this driver ([details](results/datacenter-nvidia-results.md#2026-11-10-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)) | yugt | |
 | NVIDIA L40S 48 GB | Ada, sm_89 | CUDA | Full test suite passes | yugt | |
 | NVIDIA L40S 48 GB | Ada, sm_89 | Vulkan | Full test suite passes | yugt | |
 | NVIDIA H100 NVL 94 GB, H100 80 GB | Hopper, sm_90 | CUDA | Full test suite passes | yugt | |

@@ -177,7 +177,7 @@ RAYON_NUM_THREADS=6 python3 tools/minicpm_llama_bench.py target/minicpm.json tar
 ## Voice
 
 CUDA language, speech decoder and Token2Wav, device 0, 2048 context, no MTP, six threads,
-`--cache-ram 0`, automatic voice reserve. See [setup and replay](MINICPM_VOICE.md).
+`--cache-ram 0`, automatic voice reserve. See [setup and replay](../MINICPM_VOICE.md).
 
 Two paced replays of a synthesized question, “What is the capital of France?”, returned the
 first PCM bytes **3.04 s and 2.91 s** after the last active input sample. The engine read one
@@ -204,7 +204,7 @@ errors from recognition errors.
 ## Vulkan voice on the RTX 3060
 
 Linux, device 0, same model and 2048 context, six threads, no MTP, fixed experts,
-`--cache-ram 0 --gpu --backend vulkan --voice-device vulkan`. The [adapter](MINICPM_VOICE.md)
+`--cache-ram 0 --gpu --backend vulkan --voice-device vulkan`. The [adapter](../MINICPM_VOICE.md)
 was built with `-DGGML_VULKAN=ON`. The desktop shared the GPU and a build ran on the CPU.
 
 Two fresh processes read the same fox sentence. The first took 5.608 s to synthesize

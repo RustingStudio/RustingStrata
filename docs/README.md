@@ -22,7 +22,7 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 
 Raw results of single runs:
 
-- [V100-results.md](V100-results.md): V100 parity and benchmarks, written by `tools/bench_v100.sh`.
-- [datacenter-nvidia-results.md](datacenter-nvidia-results.md): A100, A30, L40S and H100 test runs and benchmarks.
-- [qwen4-long-context-results.md](qwen4-long-context-results.md): community run, Qwen4-35B-A3B tool calls and code from
+- [results/v100-results.md](results/v100-results.md): V100 parity and benchmarks, written by `tools/bench_v100.sh`.
+- [results/datacenter-nvidia-results.md](results/datacenter-nvidia-results.md): A100, A30, L40S and H100 test runs and benchmarks.
+- [results/qwen4-long-context-results.md](results/qwen4-long-context-results.md): community run, Qwen4-35B-A3B tool calls and code from
   64K to 512K context on an RTX 4070 Ti 12 GB.

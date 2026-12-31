@@ -11132,7 +11132,7 @@ mod dockerignore_tests {
         assert!(!is_dockerignored(&scoped, "docs"));
         assert!(!is_dockerignored(&scoped, "docs/USAGE.md"));
         assert!(is_dockerignored(&scoped, "docs/HOSTING.md"));
-        assert!(is_dockerignored(&scoped, "docs/parity/cross-backend.json"));
+        assert!(is_dockerignored(&scoped, "docs/results/parity/cross-backend.json"));
         assert!(is_dockerignored(&scoped, ".git/HEAD"));
     }
 
@@ -11169,7 +11169,7 @@ mod dockerignore_tests {
         // Unrelated docs and build/VCS directories remain excluded from the Docker build context.
         assert!(is_dockerignored(&rules, "docs/HOSTING.md"));
         assert!(is_dockerignored(&rules, "docs/BENCHMARKS.md"));
-        assert!(is_dockerignored(&rules, "docs/parity/cross-backend.json"));
+        assert!(is_dockerignored(&rules, "docs/results/parity/cross-backend.json"));
         assert!(is_dockerignored(&rules, "target/release/rustingstrata"));
         assert!(is_dockerignored(&rules, ".git/HEAD"));
         assert!(is_dockerignored(&rules, ".github/workflows/ci.yml"));

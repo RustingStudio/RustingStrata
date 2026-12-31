@@ -1,7 +1,7 @@
 # Cross-backend numerical consistency report (M2-T7, issue #36).
 # Turns two `target/parity-result-<tag>.json` files (CUDA sm_70 and Vulkan sm_70) into the
-# committed summary `docs/parity/cross-backend.json` plus the markdown rows of the report in
-# `docs/V100-results.md`, with every divergent position attributed to a named, legitimate
+# committed summary `docs/results/parity/cross-backend.json` plus the markdown rows of the report in
+# `docs/results/v100-results.md`, with every divergent position attributed to a named, legitimate
 # architectural/arithmetic difference (the registry below) or listed as an open follow-up.
 # Optionally aggregates the `--nocapture` logs of `tests/kernels.rs`, `tests/llama_numerics.rs`
 # and `tests/kv_q8.rs` into the per-op table, and compares two `perplexity --kld-base` files.
@@ -10,7 +10,7 @@
 #   python3 -I tools/consistency.py \
 #     --cuda   target/parity-result-cuda-sm70.json \
 #     --vulkan target/parity-result-vk-sm70.json \
-#     --out    docs/parity/cross-backend.json
+#     --out    docs/results/parity/cross-backend.json
 #
 # Usage (GPU window, phase B — same command shape, current build, plus evidence):
 #   python3 -I tools/consistency.py --cuda target/parity-result-m2-cuda-sm70.json \
@@ -18,7 +18,7 @@
 #     --kernels /tmp/m2t7-kernels.txt --kernels /tmp/m2t7-llama.txt \
 #     --arm f16=target/parity-result-m2-vk-sm70-f16.json \
 #     --kld target/kld-cuda.bin target/kld-vk.bin \
-#     --date 2026-11-XX --out docs/parity/cross-backend.json --markdown /tmp/m2t7-rows.md
+#     --date 2026-11-XX --out docs/results/parity/cross-backend.json --markdown /tmp/m2t7-rows.md
 #
 # No GPU, no model, no network. The committed summary has no full-vocabulary arrays: no 640-position
 # `argmax` and no per-position logprobs. The only arrays are the five (token, logprob) pairs at each of
@@ -46,7 +46,7 @@ REGISTRY = [
                      "sm_70 CUDA always takes the f16 path because `i8_gemm` is false on Volta "
                      "(src/cuda/mod.rs:558). X is quantized to int8 per 32 elements on one side and "
                      "rounded to f16 on the other, so the two GEMMs multiply different numbers.",
-        "measured": "3.17e-3 .. 4.08e-3 relative L2 per-op (docs/V100-results.md:303-310)",
+        "measured": "3.17e-3 .. 4.08e-3 relative L2 per-op (docs/results/v100-results.md:303-310)",
         "arm": "STRATA_MMQ= forces the f16 GEMM on Vulkan and isolates this entry",
         "follow_up": "M3-T5 (Vulkan parity gap)",
     },
@@ -56,7 +56,7 @@ REGISTRY = [
         "applies_to": "cuda vs vulkan, f16 GEMM operands",
         "mechanism": "CUDA converts operands with `__float2half` (round to nearest even); this driver's "
                      "SPIR-V `OpFConvert` truncates toward zero, so the two f16 GEMMs see different operands.",
-        "measured": "5.41e-4 (IQ2_XS), 4.79e-5 (F32) relative L2 per-op (docs/V100-results.md:303-310); "
+        "measured": "5.41e-4 (IQ2_XS), 4.79e-5 (F32) relative L2 per-op (docs/results/v100-results.md:303-310); "
                     "recorded, not asserted, by tests/kernels.rs:409",
         "arm": None,
         "follow_up": "M3-T5",
@@ -70,7 +70,7 @@ REGISTRY = [
                      "workgroup reduction (src/vulkan/shaders/gemmi.glsl), the FMA arms sum serially. "
                      "The products are the same, the accumulation tree is not.",
         "measured": "2.6e-7 .. 8.2e-7 relative L2 per backend against its own reference; "
-                    "1e-6 .. 1e-4 cross-backend on the same math (docs/V100-results.md:303-310)",
+                    "1e-6 .. 1e-4 cross-backend on the same math (docs/results/v100-results.md:303-310)",
         "arm": "STRATA_VK_NO_COOP= forces Vulkan off cooperative matrices; STRATA_GEMM_FMA=1 the CUDA FMA path",
         "follow_up": None,
     },
@@ -82,7 +82,7 @@ REGISTRY = [
                      "use the same MMA instruction shape as CUDA; its prefill GEMM and attention use "
                      "explicit workgroup reductions. This is the Vulkan side of `summation-order`.",
         "measured": "1e-6 .. 5e-4 relative L2 where only the reduction tree differs "
-                    "(docs/V100-results.md:529-551)",
+                    "(docs/results/v100-results.md:529-551)",
         "arm": "STRATA_VK_NO_COOP=",
         "follow_up": "M3-T5",
     },
@@ -93,7 +93,7 @@ REGISTRY = [
         "mechanism": "`--kv q8` stores K/V as int8 with per-32 scales, the default path stores f16; the "
                      "attention scores read quantized K and the output quantized V. `--kv q8` does not "
                      "combine with `--llama-numerics` by design (src/main.rs), so parity keeps f16 KV.",
-        "measured": "1.55e-3 .. 2.06e-3 relative L2 q8 vs f16 decode/prefill (docs/V100-results.md:556-558); "
+        "measured": "1.55e-3 .. 2.06e-3 relative L2 q8 vs f16 decode/prefill (docs/results/v100-results.md:556-558); "
                     "KV bytes 341/642 = 53.1 % (M2-T6)",
         "arm": "--kv q8",
         "follow_up": None,
@@ -199,7 +199,7 @@ def divergences(c, v, ref, alt, prompts, f16=None):
             elif ref_tok is not None:
                 follow_up = "both backends miss the reference here: open follow-up"
             d = {
-                "prompt": pi + 1,  # 1-based, as the parity table in docs/V100-results.md numbers prompts
+                "prompt": pi + 1,  # 1-based, as the parity table in docs/results/v100-results.md numbers prompts
                 "prompt_text": cr["prompt"],
                 "position": pos,
                 "cuda_token": a,
@@ -650,7 +650,7 @@ def main():
     ap.add_argument("--ref", default="target/parity-ref.json", help="llama.cpp reference cache")
     ap.add_argument("--alt", default="target/llama-batch-argmax.json", help="llama.cpp one-batch argmax")
     ap.add_argument("--prompts", default="tools/prompts.json", help="prompt list, same order as the runs")
-    ap.add_argument("--out", default="docs/parity/cross-backend.json", help="machine-readable summary")
+    ap.add_argument("--out", default="docs/results/parity/cross-backend.json", help="machine-readable summary")
     ap.add_argument("--markdown", default="-", help="write the markdown rows here ('-' = stdout)")
     ap.add_argument("--kernels", action="append", default=[], help="--nocapture test log (repeatable)")
     ap.add_argument("--arm", action="append", default=[], metavar="NAME=FILE",

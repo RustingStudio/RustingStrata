@@ -105,4 +105,4 @@ OMP_NUM_THREADS=5 RAYON_NUM_THREADS=6 python3 tools/minicpm-voice/bench_duplex.p
 
 With a GPU language model and GPU speech, expert placement leaves an extra 2816 MiB for text to speech
 or 4096 MiB for duplex on top of any requested VRAM margin. GPU speech uses device 0.
-See the [RTX 3060 measurements](MINICPM_BENCH.md).
+See the [RTX 3060 measurements](results/minicpm-bench.md).
