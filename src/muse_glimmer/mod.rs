@@ -715,7 +715,11 @@ pub fn chat(
             break;
         }
         let ids: Vec<u32> = seq.iter().map(|x| x.0).collect();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+        let keep = if imgs.0.is_empty() {
+            let k = m.reuse_prefix(&ids, df.is_none());
+            if k == 0 && let Some(d) = df.as_mut() { d.reset(); }
+            k
+        } else if !m.toks.is_empty() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
             m.toks.len()
         } else {
             m.reset();
@@ -781,8 +785,10 @@ pub fn serve<'a>(
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
-        let keep = if !has_images && !state_has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
+        let keep = if !has_images && !state_has_images {
+            let k = m.reuse_prefix(&ids, df.is_none());
+            if k == 0 && let Some(d) = df.as_mut() { d.reset(); }
+            k
         } else {
             m.reset();
             if let Some(d) = df.as_mut() { d.reset(); }

@@ -188,6 +188,8 @@ impl MuseDev {
         let (_, vram_mb, host_mb) = self.placement();
         format!("{}, out part {}, KV {} MiB VRAM / {} MiB host", parts.join(", "), self.out_part, vram_mb, host_mb)
     }
+    /// Position of row 0 of the sliding-window caches.
+    pub fn swa_base(&self) -> usize { self.base }
 
     /// An empty cache of `rows` in VRAM, else in host memory. A global one counts against `vram_max`, less the `freed`
     /// bytes it replaces.

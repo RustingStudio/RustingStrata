@@ -351,6 +351,53 @@ impl<'a> MuseModel<'a> {
         if let (Some(m), Some(d)) = (&mut self.dev, crate::deepseek::mat::dev::get()) { m.reset(&d.lock().unwrap(), &self.cfg); }
     }
 
+    /// Whether the live KV cache holds every row needed to rewind cleanly to `keep` tokens.
+    pub fn can_rewind(&self, keep: usize) -> bool {
+        if keep == 0 || keep > self.toks.len() { return false; }
+        if let Some(dev) = &self.dev {
+            let base = dev.swa_base();
+            base == 0 || keep >= base.saturating_add(self.cfg.window)
+        } else {
+            self.cfg.swa.iter().zip(&self.cache_base).all(|(&swa, &b)| !swa || b == 0 || keep >= b.saturating_add(self.cfg.window))
+        }
+    }
+
+    /// Rewind the KV cache to `keep` tokens when SWA invariants hold; otherwise reset completely and return false.
+    pub fn rewind(&mut self, keep: usize) -> bool {
+        if !self.can_rewind(keep) {
+            self.reset();
+            return false;
+        }
+        self.toks.truncate(keep);
+        self.pending_feats.clear();
+        if self.dev.is_none() {
+            let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+            for il in 0..self.cfg.n_layer {
+                let rows = keep - self.cache_base[il];
+                self.k_cache[il].truncate(rows * kvw);
+                self.v_cache[il].truncate(rows * kvw);
+            }
+        }
+        true
+    }
+
+    /// Reuse as much of the cached token prefix as safely possible for `ids`, returning the number of cached tokens kept.
+    /// Always leaves at least 1 token in `ids[keep..]` so the caller can compute next-token logits.
+    pub fn reuse_prefix(&mut self, ids: &[u32], allow_rewind: bool) -> usize {
+        if !self.toks.is_empty() && self.toks.len() < ids.len() && ids.starts_with(&self.toks) {
+            return self.toks.len();
+        }
+        if allow_rewind {
+            let limit = ids.len().saturating_sub(1);
+            let lcp = self.toks.iter().zip(ids.iter().take(limit)).take_while(|(a, b)| a == b).count();
+            if lcp > 0 && self.rewind(lcp) {
+                return lcp;
+            }
+        }
+        self.reset();
+        0
+    }
+
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
         let cfg = &self.cfg;
         let (nh, nkv, hd) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
@@ -764,5 +811,60 @@ mod tests {
         assert_eq!((acc, idx), (vec![1], 1));
         let (acc, idx) = greedy_accepted_prefix(&draft, &mut [one_hot(1), one_hot(2), one_hot(3), one_hot(5)], &[7]);
         assert_eq!((acc, idx), (vec![1, 2, 3], 3));
+    }
+
+    #[test]
+    fn reuse_prefix_rewinds_when_swa_base_allows_and_resets_otherwise() {
+        // Case 1: base == 0 -> partial LCP rewind succeeds and truncates caches + toks.
+        let mut m = test_model(1, 8, 1, 8);
+        m.toks = vec![1, 2, 3, 4, 5, 6];
+        m.k_cache = vec![vec![1.0; 6 * 8]];
+        m.v_cache = vec![vec![2.0; 6 * 8]];
+        assert_eq!(m.reuse_prefix(&[1, 2, 3, 9, 10], true), 3);
+        assert_eq!(m.toks, vec![1, 2, 3]);
+        assert_eq!(m.k_cache[0].len(), 3 * 8);
+        assert_eq!(m.v_cache[0].len(), 3 * 8);
+
+        // Case 2: exact retry (same length) leaves at least 1 token to forward (limit = ids.len() - 1).
+        assert_eq!(m.reuse_prefix(&[1, 2, 3], true), 2);
+        assert_eq!(m.toks, vec![1, 2]);
+        assert_eq!(m.k_cache[0].len(), 2 * 8);
+
+        // Case 3: lcp == 0 or empty ids -> full reset (base cleared).
+        m.cache_base[0] = 4;
+        assert_eq!(m.reuse_prefix(&[9, 10], true), 0);
+        assert!(m.toks.is_empty());
+        assert_eq!(m.cache_base[0], 0);
+        assert_eq!(m.reuse_prefix(&[], true), 0);
+
+        // Case 4: shifted SWA (base > 0): accept when lcp >= base + window, reject & reset when lcp < base + window.
+        let mut m = test_model(1, 8, 1, 4);
+        m.toks = (0..12).collect();
+        m.cache_base[0] = 4; // rows 4..12 live in cache (8 rows); base + window == 8
+        m.k_cache = vec![vec![1.0; 8 * 8]];
+        m.v_cache = vec![vec![2.0; 8 * 8]];
+        // lcp == 9 >= 8 -> accepted, 9 - 4 = 5 rows kept.
+        let mut next: Vec<u32> = (0..9).collect();
+        next.extend([99, 100]);
+        assert_eq!(m.reuse_prefix(&next, true), 9);
+        assert_eq!(m.toks.len(), 9);
+        assert_eq!(m.cache_base[0], 4);
+        assert_eq!(m.k_cache[0].len(), 5 * 8);
+
+        // lcp == 7 < 8 (base + window) -> rejected, full reset.
+        let mut bad: Vec<u32> = (0..7).collect();
+        bad.extend([88, 89]);
+        assert_eq!(m.reuse_prefix(&bad, true), 0);
+        assert!(m.toks.is_empty());
+        assert_eq!(m.cache_base[0], 0);
+        assert!(m.k_cache[0].is_empty());
+
+        // Case 5: allow_rewind == false (e.g. drafter attached) rejects partial LCP and resets.
+        let mut m = test_model(1, 8, 1, 8);
+        m.toks = vec![1, 2, 3, 4];
+        m.k_cache = vec![vec![1.0; 4 * 8]];
+        m.v_cache = vec![vec![2.0; 4 * 8]];
+        assert_eq!(m.reuse_prefix(&[1, 2, 9, 10], false), 0);
+        assert!(m.toks.is_empty());
     }
 }
