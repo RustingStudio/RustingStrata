@@ -35,6 +35,11 @@ grep -E 'offloaded|n_ctx +|temp =|eval time' target/llama.log
 diff -u target/strata.txt target/llama.txt
 ```
 
+A llama.cpp server works too: start `llama-server -m "$M" -ngl 99 -c 4096 -ctk f16 -ctv f16 -t 6 -np 1`,
+then POST the same text without a chat template to `/completion`
+(`{"prompt":..."n_predict":32,"temperature":0,"repeat_penalty":1,"cache_prompt":false}`) and compare
+`content`, `tokens_evaluated` and `timings`.
+
 Check the logs before comparing the text or speed.
 
 - Confirm both used the intended GPU. Look for the number of layers actually offloaded in llama.cpp.
@@ -108,3 +113,20 @@ sidecar weights. To approximate the same number of experts in RAM, add `-ncmoe N
 arguments. Start with the number of nonresident experts divided by experts per layer, rounded to the
 nearest whole layer. RustingStrata can keep individual experts on the GPU, so the two placements can
 still have different hit rates.
+
+## Measure a chat workload
+
+Use both engines as servers for latency comparisons. Run the same client against each with the same request body,
+chat template, system prompt, thinking setting, output limit and sampling parameters. Check the client's overrides.
+For example, compare `--kv q8-q4` with `-ctk q8_0 -ctv q4_0`. Keep MTP off in both for the baseline.
+Report a second run with MTP separately.
+
+1. Warm up each server. Run at least three measured requests at each prompt length. Specify the number of input,
+   cached and generated tokens. Keep cold prompts and reused prefixes in separate results.
+2. Measure time to first generated token from request start. Count reasoning tokens too. For a reply of N tokens,
+   decode speed is (N - 1) divided by the seconds from the first to the last token.
+3. Report the median and range at each depth. Include the prompt, exact commands, memory settings and whether
+   the model fit in RAM. A long prompt with a cold page cache can spend much of its time reading the model.
+
+The `generate` summary and llama.cpp's `timings` describe work inside each engine. Client timings also include
+request handling, queueing and transport. Keep these measurements separate.
