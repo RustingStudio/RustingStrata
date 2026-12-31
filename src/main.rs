@@ -2449,7 +2449,8 @@ impl Engine {
 
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
         #[cfg_attr(not(feature = "cvec"), allow(unused_mut))]
-        let mut m = Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)?;
+        let mut m = if self.gpu && backend::adds_adapters(self.backend.as_deref()) { Model::load_for_gpu(g, aux, &self.lora_specs())? }
+            else { Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)? };
         #[cfg(feature = "cvec")]
         if let Some(spec) = self.cvec_spec()? {
             let host = rusting_strata::cvec::CvecHost::load(&spec, m.cfg.n_layer, m.cfg.n_embd, &m.cfg.arch)?;

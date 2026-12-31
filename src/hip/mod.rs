@@ -72,6 +72,7 @@ pub struct Gpu {
     /// The runtime, shared with every allocation and graph so none of them outlives the library that frees it.
     hip: Arc<ffi::Hip>,
     device: usize,
+    adapters: crate::backend::AdapterSteps,
     stream: ffi::Stream,
     /// The copy queue of `htod_side`, and the events its marks are recorded in (reused round robin: a wait already
     /// queued keeps the record it saw).
@@ -673,7 +674,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, reads, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), staging_out: Default::default(), pieces: Default::default(), homes: Default::default(), signals, stage_marks, next_stage: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, wmma: wm, idx_wmma, gather_wmma, fp8_gemm, gemmi_r, gemmi_r_runs: Default::default(), dp4a, am: am_buf, qsel, route,
+        Ok(Gpu { hip, device, adapters: Default::default(), stream, side, reads, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), staging_out: Default::default(), pieces: Default::default(), homes: Default::default(), signals, stage_marks, next_stage: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, wmma: wm, idx_wmma, gather_wmma, fp8_gemm, gemmi_r, gemmi_r_runs: Default::default(), dp4a, am: am_buf, qsel, route,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -2158,6 +2159,7 @@ impl Backend for Gpu {
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if act & 3 == 1 && w.adapter.is_some() { return self.adapters.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
         let (rows, cols) = (w.rows, w.cols);
         let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
         let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
@@ -2167,7 +2169,7 @@ impl Backend for Gpu {
             && x_stride >= cols && y_stride >= rows;
         if take {
             match self.gemm_dense_blas(w, n, x, x_stride, y, y_stride, act & 3) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return self.adapters.after(self, w, x, x_stride, y, y_stride, n),
                 Err(e) if DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => return Err(e),
                 Err(e) => {
                     if !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) { crate::say!("hipblas dense GEMM ({} {rows} x {cols}, {n} tokens): {e:#}; the dot2 kernel takes over", w.ty.name()); }
@@ -2179,7 +2181,8 @@ impl Backend for Gpu {
         let rp_wd = if std::env::var("STRATA_Q6K_REPACK").is_ok_and(|v| v == "1") && w.ty == GgmlType::Q6K && !self.capturing() {
             self.q6k_repack(w.ptr, rows, cols)?
         } else { 0 };
-        self.gemm_raw_rp(w.ty, rows, cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale, rp_wd)
+        self.gemm_raw_rp(w.ty, rows, cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale, rp_wd)?;
+        self.adapters.after(self, w, x, x_stride, y, y_stride, n)
     }
 
     /// Whether the dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*) runs for `ty`: the type policy, and only on a
@@ -2196,14 +2199,14 @@ impl Backend for Gpu {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32, 0.0f32);
-        Ok(())
+        self.adapters.after(self, w, x, w.cols, y, w.rows, 1)
     }
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         // `gemvq2` with hc_silu fused into the store of `a` (the kernels' hsc, blockIdx.z 0 only): the quantized
         // store applies silu(y * sc) to the y it would store, so the bits are those of the two kernels.
         // The launch is sized for `a`, so it must be the larger matrix; the float GEMV has no hsc.
-        if Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || sc == 0.0 { return Ok(false); }
+        if a.adapter.is_some() || b.adapter.is_some() || Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || sc == 0.0 { return Ok(false); }
         self.gemvq_pair(a, x, a.cols, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, sc)?;
         Ok(true)
     }
@@ -2213,7 +2216,8 @@ impl Backend for Gpu {
     }
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1, 0.0)
+        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1, 0.0)?;
+        self.adapters.after(self, w, x, x_stride, y, y_stride, nt)
     }
 
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
@@ -2222,7 +2226,20 @@ impl Backend for Gpu {
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
         }
         let ((a, ya), (b, yb)) = if a.rows >= b.rows { ((a, ya), (b, yb)) } else { ((b, yb), (a, ya)) };
-        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, 0.0)
+        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, 0.0)?;
+        self.adapters.after(self, a, x, x_stride, ya, a.rows, nt)?;
+        self.adapters.after(self, b, x, x_stride, yb, b.rows, nt)
+    }
+
+    fn adapter_steps(&self) -> Option<&crate::backend::AdapterSteps> { Some(&self.adapters) }
+    fn adapter_add(&self, b: &GpuTensor, _rank: usize, z: u64, live: u64, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
+        // `lora_b` writes its rows of y without a gap: one launch, or one a row.
+        let (launches, rows) = if nt == 1 || ys == b.rows { (1, nt) } else { (nt, 1) };
+        for t in 0..launches {
+            launch!(self, "lora_b", cfg((rows as u32, b.rows.div_ceil(256) as u32), 256, 0), b.ptr, b.cols as i32, b.rows as i32, 1i32, 0u64, live, 0u64, b.scale,
+                z + 4 * (t * b.cols) as u64, 1i32, y + 4 * (t * ys) as u64);
+        }
+        Ok(())
     }
 
     fn supports_gemv_rows(&self) -> bool { true }
@@ -2235,7 +2252,7 @@ impl Backend for Gpu {
     /// (as `cuda::Gpu::gemv_rows_n`; the `gemvr_*` kernels are the same source). Without `xq` the kernel keeps its own
     /// quantized copy of each input in shared memory: a launch then takes as many inputs as fit there.
     fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
-        if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
+        if Self::float_ty(w.ty) || w.adapter.is_some() { bail!("gemv_rows: float weights or an adapter unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
@@ -3193,7 +3210,7 @@ impl Backend for Gpu {
     // two: a block owns 32 mixed values of one token and computes the hc * 32 rows of `up` they need.
     fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
         let smem = Self::xq_smem(up.ty, up.cols) + (4 * 32 * hc) as u32;
-        if up.ty != GgmlType::Q8_0 || up.cols % 256 != 0 || up.rows != hc * n || n % 32 != 0 || xq == 0 || smem as usize > self.max_smem { return Ok(false); }
+        if up.adapter.is_some() || up.ty != GgmlType::Q8_0 || up.cols % 256 != 0 || up.rows != hc * n || n % 32 != 0 || xq == 0 || smem as usize > self.max_smem { return Ok(false); }
         launch!(self, "hc_up_mix_q8_0", cfg(((n / 32) as u32, nt as u32), 256, smem), up.ptr, lo, up.cols as i32, up.scale, xn, out, n as i32, hc as i32, xq, nt as i32);
         Ok(true)
     }

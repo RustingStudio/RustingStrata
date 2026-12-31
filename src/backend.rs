@@ -5,6 +5,9 @@ use crate::quant::GgmlType;
 use crate::weights::Tensor;
 use std::any::Any;
 
+mod adapter;
+pub use adapter::{Adapter, AdapterSteps, Factors};
+
 /// Blocks per head in decode attention (positions split across them). Scratch sizes depend on it.
 pub const ATT_SPLITS: usize = 32;
 /// Splits of the one-head-per-block decode attention used below ATT_GQA_MIN positions.
@@ -61,13 +64,16 @@ pub struct GpuTensor {
     pub cols: usize,
     pub ptr: u64,
     pub scale: f32,
+    /// LoRA factors whose step every product with this matrix adds (`Backend::adapter_steps`).
+    pub adapter: Option<std::sync::Arc<Adapter>>,
     _buf: Buf,
 }
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
-    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, _buf: buf } }
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, adapter: None, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
+    pub fn with_adapter(mut self, adapter: Option<std::sync::Arc<Adapter>>) -> GpuTensor { self.adapter = adapter; self }
     /// The buffer that holds the tensor.
     pub fn buf(&self) -> &Buf { &self._buf }
     pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
@@ -137,6 +143,10 @@ pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend
         }
     }
 }
+
+/// Whether the backend `open` takes for `kind` adds LoRA adapters beside the matrices (`Backend::adapter_steps`), which a model has to know
+/// before one is open. Metal has no such step.
+pub fn adds_adapters(kind: Option<&str>) -> bool { !(kind == Some("metal") || kind.is_none() && cfg!(target_os = "macos")) }
 
 /// Which usable Vulkan device each GPU index opens, so that an index is the same card on both backends. `cuda` is the
 /// identifier of every CUDA device in CUDA's order (`None`: the driver gives none), `vk` the one of every usable
@@ -1608,6 +1618,16 @@ pub trait Backend: Send {
 
     /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.
     fn moe_explicit_handoff(&self) -> bool { false }
+
+    /// The steps of the products with adapters (`GpuTensor::adapter`): `gemv`, `gemvn`, `gemvq`, `gemvq2` and `gemm_dense` add them,
+    /// from x itself, also where `xq` is given; what else fuses a product with more refuses such a matrix. None: no adapters here.
+    fn adapter_steps(&self) -> Option<&AdapterSteps> { None }
+    /// y[t] += B z[t] for t < nt (1 to `TMAX`), B [rows][cols] in F32 with only its first `rank` columns in use, the rows of z `b.cols` floats
+    /// apart. `live`: nt zeros on the device.
+    #[allow(clippy::too_many_arguments)]
+    fn adapter_add(&self, _b: &GpuTensor, _rank: usize, _z: u64, _live: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: adapter_add not implemented", self.name())
+    }
 
     /// Whether `lora_rows` runs here (CUDA); elsewhere the model adds the expert LoRA deltas on the host.
     fn has_lora_rows(&self) -> bool { false }

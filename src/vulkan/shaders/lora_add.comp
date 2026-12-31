@@ -1,0 +1,14 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// The second half of a LoRA's step for few rows (`Backend::adapter_add`), y[t] += B z[t], after Basalt's adapter kernel (MIT,
+// src/kernels/cuda/adapter.cu): token t is workgroup y. b [rows][bs] and z [t][bs] in vec4, of which the first `rank` are in use.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { V4 b; V4 z; F32 y; uint rank; uint bs; uint ys; uint rows; float sc; } p;
+void main() {
+    uint row = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (row >= p.rows) return;
+    float s = 0.0;
+    for (uint k = 0; k < p.rank; k++) s += dot(p.b.v[row * p.bs + k], p.z.v[t * p.bs + k]);
+    p.y.v[t * p.ys + row] += p.sc * s;
+}
