@@ -2821,7 +2821,12 @@ impl<'a> GpuModel<'a> {
             let (bytes, all) = home_experts(m, &*gpu, (0..ca.layers_len()).filter(|&il| ca.layer(il).is_some()));
             if bytes < all { crate::say!("arena: only {} of {} MB of experts fit in host memory the GPU copies from", bytes >> 20, all >> 20); }
         }
-        crate::weights::trim_working_set();
+        // Trimming the entire Windows process also discards resident arena
+        // pages, including the host experts we are about to read.
+        #[cfg(windows)]
+        if m.w.g.anon_spans().is_empty() {
+            crate::weights::trim_working_set();
+        }
         if let Some(c) = &mut cache { let _ = c.pin_evicted(&*gpu); }
         if let Some(stream) = &mut dense_stream {
             let was_pinned = stream.host_pinned;

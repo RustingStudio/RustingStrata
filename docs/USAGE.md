@@ -798,8 +798,10 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
   model does not fit in RAM, the rows of that table are read with `O_DIRECT`.
 - `--ple-rows` sets where the rows of an n-gram table come from (Qwen4's last shard, Qwen3.8 Flash-Next's table).
   `auto` is the rule above. `ram` reads the table into the page cache in the background at load, when the model and the
-  table fit with 4 GiB to spare; if not, the log says so and rows are read as they are needed. `disk` reads each row
-  from the drive with `O_DIRECT` (Linux), bypassing the page cache. By default the engine keeps no rows in RAM.
+  table fit with 4 GiB to spare. Otherwise rows load on demand. On Windows, `serve` starts warming the mapped
+  table after GPU upload and warm-up. It checks available RAM every 16 MiB and stops if the remaining table
+  would leave less than 4 GiB available. The table stays file-backed even with `--arena`. On Windows, both
+  `auto` and `disk` use the file cache on demand. On Linux, `disk` uses `O_DIRECT` to bypass the page cache.
   To cache recently read rows, set `STRATA_PLE_CACHE_MB` to a budget in MiB per direct-read table, for example
   `STRATA_PLE_CACHE_MB=32`. The cache includes its metadata in the budget. Zero disables it.
   Qwen4-35B-A3B UD-IQ2_XXS (11.5 GB table) on a GTX 1660 SUPER with a Ryzen 7 5700X, 32 GB of RAM and a PCIe 4.0 NVMe

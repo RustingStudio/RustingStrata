@@ -98,16 +98,16 @@ pub struct Gguf {
 struct PreloadState {
     handles: Vec<crate::weights::PreloadHandle>,
     deferred_files: Vec<(PathBuf, usize, crate::weights::PreloadPermit)>,
-    deferred_ple: Option<(PathBuf, usize)>,
+    deferred_ple: bool,
     #[allow(dead_code)]
     deferred_ple_handle: Option<PlePreload>,
     deferred_log: Option<(PathBuf, usize)>,
 }
 
 /// Whether `serve` defers background page-cache preloading until GPU load and warm-up finish.
-/// Enabled by default on Linux (`STRATA_PRELOAD_DEFER=0` disables it).
+/// Enabled by default on Linux and for the Windows PLE shard (`STRATA_PRELOAD_DEFER=0` disables it).
 pub fn preload_defer_in_serve() -> bool {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", windows)) {
         return false;
     }
     std::env::var("STRATA_PRELOAD_DEFER").as_deref() != Ok("0")
@@ -269,12 +269,12 @@ impl Gguf {
             }
         }
         g.add_ple(path, ple)?;
-        let defer = cfg!(target_os = "linux") && moe.defer_preload;
+        let defer = cfg!(any(target_os = "linux", windows)) && moe.defer_preload;
         if let Some(m) = g.ple_file() {
             if defer {
-                g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = Some((m.1.clone(), m.0.len()));
+                g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = true;
             } else {
-                g.ple_preload = preload_ple_page_cache(&m.1, m.0.len(), moe.ple_rows);
+                g.ple_preload = preload_ple_page_cache(m, moe.ple_rows);
             }
         }
         // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
@@ -329,7 +329,7 @@ impl Gguf {
     pub fn start_deferred_preload(&self) {
         let mut st = self.preloads.lock().unwrap_or_else(|e| e.into_inner());
         let files = std::mem::take(&mut st.deferred_files);
-        let ple = st.deferred_ple.take();
+        let ple = std::mem::take(&mut st.deferred_ple);
         let log = st.deferred_log.take();
         #[cfg(target_os = "linux")]
         for (p, len, permit) in files {
@@ -339,8 +339,8 @@ impl Gguf {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = files;
-        if let Some((p, len)) = ple {
-            st.deferred_ple_handle = preload_ple_page_cache(&p, len, self.moe.ple_rows);
+        if ple && let Some(m) = self.ple_file() {
+            st.deferred_ple_handle = preload_ple_page_cache(m, self.moe.ple_rows);
         }
         #[cfg(target_os = "linux")]
         if let Some((p, total_bytes)) = log {
@@ -1214,10 +1214,30 @@ fn preload_ple_enabled(rows: Option<PleRows>) -> bool {
     }
 }
 
+// Warm the existing Windows view without a second file reader. Limit each
+// request so unload and memory pressure can stop a large preload early.
+#[cfg(any(windows, test))]
+fn warm_ple_view(view: &[u8], cancel: &std::sync::atomic::AtomicBool, mut available: impl FnMut() -> Option<u64>,
+                 mut warm: impl FnMut(&[u8])) {
+    // The startup budget predates GPU upload. Recheck live headroom for
+    // the remaining bytes without counting the resident arena twice.
+    let mut remaining = view.len() as u64;
+    for chunk in view.chunks(16 << 20) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        if !preload_ple_fits(0, remaining, available().unwrap_or(0)) {
+            crate::say!("PLE preload stopped to preserve 4 GiB of RAM, remaining rows load on demand");
+            return;
+        }
+        warm(chunk);
+        remaining -= chunk.len() as u64;
+    }
+}
+
 /// `--ple-rows ram` or `STRATA_PRELOAD_PLE=1`: opt-in sequential background read of a separate PLE shard into the evictable OS page cache
 /// (zero anonymous lock) only when the whole mapped model plus the PLE shard fit in the host RAM budget with 4 GiB
 /// to spare (otherwise PLE pages evict host-side experts from the page cache). Signalled to stop non-blockingly on drop.
-fn preload_ple_page_cache(path: &Path, len: usize, rows: Option<PleRows>) -> Option<PlePreload> {
+fn preload_ple_page_cache(m: &Map, rows: Option<PleRows>) -> Option<PlePreload> {
+    let (path, len) = (m.1.as_path(), m.0.len());
     let enabled = preload_ple_enabled(rows);
     if !enabled {
         return None;
@@ -1237,17 +1257,27 @@ fn preload_ple_page_cache(path: &Path, len: usize, rows: Option<PleRows>) -> Opt
         );
         return None;
     }
+    #[cfg(windows)]
+    let view = m.0.clone();
+    #[cfg(not(windows))]
     let owned = path.to_path_buf();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_bg = std::sync::Arc::clone(&cancel);
     let th = match std::thread::Builder::new().name("strata-ple-preload".into()).spawn(move || {
-        use std::io::Read;
-        let Ok(mut f) = std::fs::File::open(&owned) else { return };
-        let mut buf = vec![0u8; (1 << 20).min(len.max(4096))];
-        while !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
-            match f.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+        #[cfg(windows)]
+        warm_ple_view(&view, &cancel_bg, crate::memory::available_ram, |chunk| {
+            crate::weights::will_need(chunk.as_ptr() as usize, chunk.len());
+        });
+        #[cfg(not(windows))]
+        {
+            use std::io::Read;
+            let Ok(mut f) = std::fs::File::open(&owned) else { return };
+            let mut buf = vec![0u8; (1 << 20).min(len.max(4096))];
+            while !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
         }
     }) {
@@ -1662,6 +1692,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ple_view_limits_requests_and_stops_under_pressure_or_on_unload() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = AtomicBool::new(false);
+        let view = vec![0; (16 << 20) + 1];
+        let mut lengths = vec![];
+        warm_ple_view(&view, &cancel, || Some(8 << 30), |c| lengths.push(c.len()));
+        assert_eq!(lengths, [16 << 20, 1]);
+        let mut free = [Some(8 << 30), Some(4 << 30)].into_iter();
+        lengths.clear();
+        warm_ple_view(&view, &cancel, || free.next().unwrap(), |c| lengths.push(c.len()));
+        assert_eq!(lengths, [16 << 20]);
+        warm_ple_view(&view, &cancel, || Some((4 << 30) + (16 << 20)), |_| panic!("whole shard no longer fits"));
+        warm_ple_view(&view, &cancel, || None, |_| panic!("no available memory reading"));
+        warm_ple_view(&view, &cancel, || Some(8 << 30), |c| {
+            assert_eq!(c.len(), 16 << 20);
+            cancel.store(true, Ordering::Relaxed);
+        });
+    }
+
     /// `STRATA_PRELOAD_PLE=1` warms a separate PLE shard once into the evictable OS page cache in the background
     /// without counting it toward mapped RAM or anonymous CUDA spans, ignores `"0"` / `""`, never double-starts on
     /// `--ple` split overrides, and cancels non-blockingly on drop.
@@ -1760,6 +1810,9 @@ mod tests {
             let (ram, disk) = (open(PleRows::Ram, true), open(PleRows::Disk, true));
             let fits = preload_ple_fits(crate::weights::mapped_bytes(), ram.ple_file().unwrap().0.len() as u64, crate::weights::ram_budget().unwrap_or(0));
             assert_eq!(ram.preloads_ple(), fits, "{var:?}");
+            #[cfg(any(target_os = "linux", windows))]
+            assert!(ram.ple_preload.is_none() && ram.preloads.lock().unwrap().deferred_ple);
+            ram.start_deferred_preload();
             ram.start_deferred_preload();
             disk.start_deferred_preload();
             let read = |g: &Gguf| g.ple_preload.is_some() || g.preloads.lock().unwrap().deferred_ple_handle.is_some();
