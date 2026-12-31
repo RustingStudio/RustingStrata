@@ -23,7 +23,7 @@ current behavior and knobs only — history lives in git and pull requests, raw 
 - [KV_STREAM.md](KV_STREAM.md): when a long session's KV cache outgrows VRAM — page it to host RAM.
 - [COMPARE.md](COMPARE.md): matching RustingStrata and llama.cpp commands, and how to check token agreement.
 
-## Benchmark summary
+## Benchmark history
 
 - [BENCHMARKS.md](BENCHMARKS.md): every model against llama.cpp, and other engines where measured. The rules, the machines and the caveats are here; raw single runs are below.
 

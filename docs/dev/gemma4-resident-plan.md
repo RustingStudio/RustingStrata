@@ -163,7 +163,7 @@ Steps of several tokens and the MTP drafter (2026-12-29):
   draft of a round at the position of the token it starts from, which has no key yet. One readback a draft: 1.15 ms on
   Vulkan, 1.4 ms on HIP, where the logits are read whole (no `topk_rows`).
 - Against llama.cpp on a fixed text the first draft is the same on 97 to 98 of 100 positions, past the window on 80 of 80.
-- Speed: [MODELS.md](MODELS.md#draft-with-the-mtp-file). The prompt is slower only by the experts that lost their slot:
+- Speed: [MODELS.md](../MODELS.md#draft-with-the-mtp-file). The prompt is slower only by the experts that lost their slot:
   at 512 tokens 1331 to 1341 experts staged ran at 506-513 tok/s, 1483 to 1494 at 456-465, and at equal slots on HIP both
   arms at 617-649.
 

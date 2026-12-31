@@ -632,25 +632,9 @@ Caveats:
   from the drive.
 - CUDA only.
 
-Prefill before and after the commit that streams a chunk's missed experts (2026-12-01, same machine):
-
 ```bash
 rustingstrata bench --model <file> --gpu --pp 512,3584 --tg 32 --reps 2
 ```
-
-| | pp512 (tok/s) | pp3584 (tok/s) | pp3584 with `STRATA_DS_CPU_SHARE=0` |
-|---|---|---|---|
-| before | 150.3, 181.4 | 308.1 (275.6-359.5) | 83.3 (78.4-88.1) |
-| streamed misses | 282.7, 346.2 | 374.4 (331.0-381.4) | 345.1 (321.9-368.2) |
-
-- "before" is release 1.4.5 (a6329c4) plus the sections-scratch commit. "streamed misses" is the commit that streams
-  a chunk's missed experts through three VRAM slots.
-- The binaries ran in turn, twice each. Every number is the median of the per-prompt rates from `STRATA_DS_PROF`.
-  pp512 is the warm second prompt of each run, so 2 values each.
-- Other jobs kept the load average at 5-13 and about 20 GB of RAM free. Another server held about 3 GB of VRAM.
-- Decode after the prompt did not change beyond the spread (33.3 vs 32.8 tok/s at 3.5k).
-- Parity vs llama.cpp over the same 20 prompts: 620 of 640 with the streaming commit, 619 of 640 for 1.4.5 in the same
-  session.
 
 ## Ternary Bonsai 2 PTQ1_0 and Q2_0
 
