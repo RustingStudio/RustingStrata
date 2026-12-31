@@ -3516,6 +3516,50 @@ fn minicpm5_cuda_router_and_gate_match_cpu() {
     }
 }
 
+/// Muse Glimmer's fused Q/K RMSNorm + adjacent-pair (NORM) RoPE and attention sigmoid gate against CPU reference.
+/// Tests both rotated (`base > 0`) and unrotated (`base == 0`) paths at a large position where f32 angles diverge.
+#[test]
+fn rms_norm_rope_pairs_and_sigmoid_mul_match_cpu() {
+    for (bk, gpu) in common::backends() {
+        if !gpu.has_rope_pairs() {
+            eprintln!("SKIP: {bk}: has_rope_pairs()=false");
+            continue;
+        }
+        let g = &*gpu;
+        let (n, per, nt, pos, eps) = (128usize, 16usize, 5usize, 1_000_003usize, 1e-5f32);
+        let x: Vec<f32> = (0..n * per * nt).map(|i| ((i * 7919 % 2003) as f32 - 1001.0) / 300.0).collect();
+        let w: Vec<f32> = (0..n).map(|i| 0.5 + i as f32 / 100.0).collect();
+        let gw = up(g, &w);
+        for base in [10_000.0f32, 500_000.0f32, 0.0f32] {
+            let mut want = vec![0.0f32; x.len()];
+            for (r, (o, v)) in want.chunks_exact_mut(n).zip(x.chunks_exact(n)).enumerate() {
+                rusting_strata::ops::rms_norm(v, &w, eps, o);
+                if base > 0.0 {
+                    rusting_strata::ops::rope_norm(o, n, pos + r / per, base);
+                }
+            }
+            let gx = up(g, &x);
+            g.rms_norm_rope_pairs(gx.addr(), gw.addr(), n, per * nt, per, eps, pos, base).unwrap();
+            let got = down::<f32>(g, &gx);
+            let max_abs = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("{bk} rms_norm_rope_pairs base={base} pos={pos} max_abs={max_abs:.3e}");
+            assert!(got.iter().all(|v| v.is_finite()), "{bk}: non-finite rms_norm_rope_pairs output");
+            assert!(max_abs < 1e-5, "{bk} base={base}: max |diff| {max_abs:.3e}");
+        }
+        let sx = xs(513);
+        let sg = xs(517)[4..].to_vec();
+        let (dx, dg) = (up(g, &sx), up(g, &sg));
+        g.sigmoid_mul(dx.addr(), dg.addr(), sx.len()).unwrap();
+        let got_s = down::<f32>(g, &dx);
+        let max_abs_s = got_s.iter().zip(&sx).zip(&sg)
+            .map(|((a, &v), &z)| (a - v / (1.0 + (-z).exp())).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("{bk} sigmoid_mul n={} max_abs={max_abs_s:.3e}", sx.len());
+        assert!(got_s.iter().all(|v| v.is_finite()), "{bk}: non-finite sigmoid_mul output");
+        assert!(max_abs_s < 1e-6, "{bk} sigmoid_mul: max |diff| {max_abs_s:.3e}");
+    }
+}
+
 /// `idx_score` (GigaChat 4 indexer) bit for bit against the host sum in the same order, on a shape with partial tiles.
 #[test]
 fn idx_score_matches_cpu() {
