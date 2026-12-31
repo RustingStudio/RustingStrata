@@ -107,7 +107,7 @@ impl DiskStore {
     /// that no process still owns the store.
     pub fn open(dir: &Path) -> anyhow::Result<DiskStore> {
         fs::create_dir_all(dir)?;
-        for sub in ["blocks", "tails", "ckpts", "entries"] {
+        for sub in ["blocks", "tails", "ckpts", "entries", "stats"] {
             fs::create_dir_all(dir.join(sub))?;
         }
 
@@ -403,6 +403,46 @@ impl DiskStore {
     pub fn note_unrefs(&self, obj_hashes: &[u64]) -> anyhow::Result<()> {
         for &oh in obj_hashes { let _ = self.dec_ref(oh); }
         Ok(())
+    }
+
+    /// Path of the small ranking sidecar for one entry, keyed by durable generation identity.
+    pub fn stats_path(&self, generation: u64) -> PathBuf {
+        self.dir.join("stats").join(format!("{:016x}", generation))
+    }
+
+    /// Write a ranking sidecar (tmp + fsync + rename) so popularity survives restart.
+    /// Called from `flush_to_disk()`, never on every hit.
+    pub fn write_stats(&self, generation: u64, payload: &[u8]) -> anyhow::Result<()> {
+        let path = self.stats_path(generation);
+        let tmp = path.with_extension("tmp");
+        {
+            let mut f = BufWriter::new(File::create(&tmp)?);
+            f.write_all(payload)?;
+            f.flush()?;
+            f.into_inner()?.sync_all()?;
+        }
+        fs::rename(&tmp, &path).with_context(|| format!("cannot rename stats sidecar for generation {generation:016x}"))?;
+        Ok(())
+    }
+
+    /// Read a ranking sidecar. A missing or corrupt sidecar is a cache miss for popularity,
+    /// not a failure: the KV entry itself is unaffected.
+    pub fn read_stats(&self, generation: u64) -> anyhow::Result<Option<Arc<[u8]>>> {
+        let path = self.stats_path(generation);
+        match File::open(&path) {
+            Ok(f) => {
+                let file_len = match f.metadata() { Ok(m) => m.len(), Err(_) => return Ok(None) };
+                if file_len < 56 { return Ok(None); }
+                let mut r = BufReader::new(f);
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(file_len as usize).context("stats sidecar too large")?;
+                buf.resize(file_len as usize, 0);
+                if r.read_exact(&mut buf).is_err() { return Ok(None); }
+                Ok(Some(buf.into()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Ok(None), // corrupt → ignore, keep KV entry
+        }
     }
 
     /// Total bytes of live objects on disk.

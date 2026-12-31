@@ -275,6 +275,21 @@ impl Store {
                 let mut refs = entry.blocks.clone();
                 refs.extend([entry.tail, entry.ckpt]);
                 disk.seed_refs(&refs);
+                // Recover ranking popularity from the sidecar, keyed by stable generation identity.
+                // A missing or corrupt sidecar leaves the entry at zero hits: the KV entry itself is unaffected.
+                if let Some(disk) = &s.disk {
+                    if let Ok(Some(raw)) = disk.read_stats(entry.generation) {
+                        if let Some(side) = decode_stats(&raw) {
+                            entry.stats.hits = side.hits;
+                            entry.stats.tokens_reused = side.tokens_reused;
+                            entry.stats.observations = side.observations;
+                            entry.stats.estimated_prefill_ms_saved = side.estimated_prefill_ms_saved;
+                            entry.stats.consecutive_hits = side.consecutive_hits;
+                            // last_access comes from the descriptor (always persisted); the sidecar echoes it.
+                            entry.stats.last_access = side.last_access.max(entry.stats.last_access);
+                        }
+                    }
+                }
                 recovered.push((hash, entry));
             }
         }
@@ -640,6 +655,22 @@ impl Store {
             if let Err(e) = self.evict_disk_to(self.disk_budget_bytes) { crate::detail!("prompt store: disk budget after flush: {e:#}"); }
         }
         if let Some(disk) = &self.disk {
+            // Persist ranking metadata separately from KV payloads: one tiny sidecar per entry,
+            // keyed by durable generation identity. Written on clean shutdown, never on every hit.
+            for e in &self.entries {
+                let side = StatsSidecar {
+                    hits: e.stats.hits,
+                    last_access: e.stats.last_access,
+                    tokens_reused: e.stats.tokens_reused,
+                    observations: e.stats.observations,
+                    estimated_prefill_ms_saved: e.stats.estimated_prefill_ms_saved,
+                    consecutive_hits: e.stats.consecutive_hits,
+                };
+                // Sidecars are keyed by generation; only persisted entries need one.
+                if e.disk_id.is_some() {
+                    let _ = disk.write_stats(e.generation, &encode_stats(&side));
+                }
+            }
             let _ = disk.gc();
             disk.flush()?;
         }
@@ -1152,6 +1183,55 @@ impl CacheSummary {
 
 /// Content-addressed disk id for an entry: the generation identity is folded into the hash so two
 /// identical snapshots get distinct descriptors and one entry's release cannot delete another's.
+/// Ranking sidecar format, persisted separately from the large entry descriptor so popularity
+/// survives restart without rewriting KV payloads on every hit. Written on clean shutdown only.
+const STATS_MAGIC: &[u8; 8] = b"STRSST01";
+const STATS_VERSION: u64 = 1;
+const STATS_SIDE_LEN: usize = 56;
+
+/// The mutable popularity fields, small enough to rewrite on every clean shutdown.
+#[derive(Clone, Debug, Default)]
+struct StatsSidecar {
+    hits: u32,
+    last_access: u64,
+    tokens_reused: u64,
+    observations: u16,
+    estimated_prefill_ms_saved: f64,
+    consecutive_hits: u16,
+}
+
+fn encode_stats(side: &StatsSidecar) -> Vec<u8> {
+    let mut b = Vec::with_capacity(STATS_SIDE_LEN);
+    b.extend_from_slice(STATS_MAGIC);
+    b.extend_from_slice(&STATS_VERSION.to_le_bytes());
+    b.extend_from_slice(&side.hits.to_le_bytes());
+    b.extend_from_slice(&side.last_access.to_le_bytes());
+    b.extend_from_slice(&side.tokens_reused.to_le_bytes());
+    b.extend_from_slice(&side.observations.to_le_bytes());
+    b.extend_from_slice(&side.estimated_prefill_ms_saved.to_le_bytes());
+    b.extend_from_slice(&side.consecutive_hits.to_le_bytes());
+    debug_assert_eq!(b.len(), STATS_SIDE_LEN - 8);
+    let cksum = crate::gguf::fnv1a64(&b);
+    b.extend_from_slice(&cksum.to_le_bytes());
+    b
+}
+
+fn decode_stats(b: &[u8]) -> Option<StatsSidecar> {
+    if b.len() != STATS_SIDE_LEN { return None; }
+    if &b[0..8] != STATS_MAGIC { return None; }
+    let version = u64::from_le_bytes(b[8..16].try_into().ok()?);
+    if version != STATS_VERSION { return None; }
+    let hits = u32::from_le_bytes(b[16..20].try_into().ok()?);
+    let last_access = u64::from_le_bytes(b[20..28].try_into().ok()?);
+    let tokens_reused = u64::from_le_bytes(b[28..36].try_into().ok()?);
+    let observations = u16::from_le_bytes(b[36..38].try_into().ok()?);
+    let estimated = f64::from_le_bytes(b[38..46].try_into().ok()?);
+    let consecutive = u16::from_le_bytes(b[46..48].try_into().ok()?);
+    let cksum = u64::from_le_bytes(b[48..56].try_into().ok()?);
+    if crate::gguf::fnv1a64(&b[..48]) != cksum { return None; }
+    Some(StatsSidecar { hits, last_access, tokens_reused, observations, estimated_prefill_ms_saved: estimated, consecutive_hits: consecutive })
+}
+
 fn disk_id_of(entry: &Entry) -> u64 {
     let record = serialize_entry(entry);
     key(ENTRY_SALT, &entry.generation.to_le_bytes(), None, &record)
