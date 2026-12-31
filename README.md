@@ -215,6 +215,6 @@ and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `sr
 
 ## License
 
-RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md). You may use, modify and distribute it,
+RustingStrata is released under the [RustingStrata License 1.0 with an additional restriction on training by Anthropic](LICENSE.md). You may use, modify and distribute it,
 including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original author.
 You may not sell RustingStrata itself.
