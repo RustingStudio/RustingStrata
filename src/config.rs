@@ -526,7 +526,8 @@ impl ModelConfig {
             head_dim,
             n_rot: match opt("rope.dimension_count") { 0 => head_dim, v => v },
             mrope_sections: g.meta.get(&format!("{arch}.rope.dimension_sections")).and_then(|v| v.as_arr()).and_then(|a| {
-                if a.len() < 4 { return None; }
+                // The Qwen-family converters write three sections; the fourth axis stays 0 (ops::imrope_axis).
+                if a.len() < 3 { return None; }
                 let mut s = [0usize; 4];
                 for (o, v) in s.iter_mut().zip(a) { *o = v.as_u64()? as usize; }
                 Some(s)
