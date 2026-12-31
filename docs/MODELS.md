@@ -739,6 +739,9 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 - Use `--backend vulkan --device 0,1` for two AMD cards. CUDA uses all visible devices by default.
 - Set `STRATA_DS_PROF=1` to see each card's weight usage, attention layer count and expert cache hits and uploads.
   Token embeddings and the Engram lookup table stay in the memory-mapped GGUF.
+- For repeatable comparisons use the same devices, VRAM budget and expert placement. Changing
+  `STRATA_DS_GPU_FRACTION` or the number of GPUs can switch expert operations between batched
+  and fallback paths. Small rounding differences can change a greedy choice even with `STRATA_DS_CPU_SHARE=0`.
 - Decoding is greedy.
 - Prompt plus reply is limited by the model's trained context from the GGUF (1,048,576). `STRATA_DS_CTX` lowers it.
   It was checked against llama.cpp only up to a 1425-token prompt.
