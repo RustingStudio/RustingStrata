@@ -1,0 +1,30 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Workgroup = head r of width n (even, <= 512). rms_norm in place, then adjacent-pair (NORM) RoPE on (2i, 2i+1).
+// Head r belongs to token r / per at position pos + r / per. roped == 0 skips rotation.
+layout(push_constant) uniform P { F32 x; F32 w; TS_T ts; uint n; float eps; uint per; uint pos; uint roped; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint o = r * p.n;
+    float s = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += 256u) {
+        float v = p.x.v[o + i];
+        s += v * v;
+    }
+    float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(p.n)) + p.eps));
+    POS_T tok_pos = POS_T(p.pos + r / p.per);
+    for (uint i = gl_LocalInvocationID.x; i < p.n / 2u; i += 256u) {
+        float a = p.x.v[o + 2u * i] * sc * p.w.v[2u * i];
+        float b = p.x.v[o + 2u * i + 1u] * sc * p.w.v[2u * i + 1u];
+        if (p.roped != 0u) {
+            float sn, cs;
+            rope_cs(tok_pos, p.ts, i, sn, cs);
+            float t = a * cs - b * sn;
+            b = a * sn + b * cs;
+            a = t;
+        }
+        p.x.v[o + 2u * i] = a;
+        p.x.v[o + 2u * i + 1u] = b;
+    }
+}

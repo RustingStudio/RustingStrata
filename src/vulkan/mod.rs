@@ -133,8 +133,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("qsa_score", spv!("qsa_score.spv")),
     ("qsa_select", spv!("qsa_select.spv")),
     ("rms_norm", spv!("rms_norm.spv")),
+    ("rms_norm_rope_pairs", spv!("rms_norm_rope_pairs.spv")),
     ("rope_neox", spv!("rope_neox.spv")),
     ("router_topk", spv!("router_topk.spv")),
+    ("sigmoid_mul", spv!("sigmoid_mul.spv")),
     ("ssm_gates", spv!("ssm_gates.spv")),
     ("situ", spv!("situ.spv")),
     ("situ_q", spv!("situ_q.spv")),
@@ -253,6 +255,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("quant_q8", spv!("quant_q8_nofp64.spv")),
     ("quant_xq", spv!("quant_xq_nofp64.spv")),
     ("rms_norm", spv!("rms_norm_nofp64.spv")),
+    ("rms_norm_rope_pairs", spv!("rms_norm_rope_pairs_nofp64.spv")),
     ("rope_neox", spv!("rope_neox_nofp64.spv")),
     ("situ_q", spv!("situ_q_nofp64.spv")),
     ("swiglu_q", spv!("quant_xq_nofp64.spv")),
@@ -2917,6 +2920,37 @@ impl Backend for Vk {
         let mask = inc.iter().enumerate().fold(0u32, |m, (i, &v)| m | ((v as u32) << i));
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &pos, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &0u32, &((n_rot / 2) as u32), &t, &y, &z, &period, &mask])
+    }
+    fn has_rope_pairs(&self) -> bool { true }
+    fn rms_norm_rope_pairs(&self, x: u64, w: u64, n: usize, rows: usize, per: usize, eps: f32, pos: usize, base: f32) -> anyhow::Result<()> {
+        ensure!(n <= 512 && n % 2 == 0, "rms_norm_rope_pairs: head of {n}");
+        ensure!(per > 0 && rows % per == 0, "rms_norm_rope_pairs: {rows} rows not divisible by per={per}");
+        if rows == 0 { return Ok(()); }
+        let roped = base > 0.0;
+        let ts = if roped { (base as f64).powf(-2.0 / n as f64) } else { 0.0 };
+        // Keep workgroup count within Vulkan's guaranteed 65535 limit in whole-token slices.
+        let tok_step = (65535 / per).max(1);
+        let row_step = tok_step * per;
+        let total_toks = rows / per;
+        for t0 in (0..total_toks).step_by(tok_step) {
+            let chunk_rows = (rows - t0 * per).min(row_step);
+            let xo = x + (4 * t0 * per * n) as u64;
+            self.run("rms_norm_rope_pairs", &[], [chunk_rows, 1, 1], &[
+                &xo, &w, &Ts(ts, self.0.fp64), &(n as u32), &eps, &(per as u32),
+                &((pos + t0) as u32), &(u32::from(roped)),
+            ])?;
+        }
+        Ok(())
+    }
+    fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
+        const STEP: usize = 65535 * 256;
+        for at in (0..n).step_by(STEP) {
+            let len = (n - at).min(STEP);
+            self.run("sigmoid_mul", &[], [len.div_ceil(256), 1, 1], &[
+                &(x + 4 * at as u64), &(gate + 4 * at as u64), &(len as u32),
+            ])?;
+        }
+        Ok(())
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
