@@ -10,6 +10,7 @@ GGUF). The general flag reference is in [USAGE.md](USAGE.md).
 | [MiniCPM-o 5.5](MODELS.md#minicpm-o-55) (`minicpmo5`) | OpenBMB F16 vision encoder with mixed Q3 text weights, including multi-image and sampled video input |
 | Qwen3-VL projectors (`qwen3vl_merger`) | `qwen3.5-2b` with `qwen3.5-2b-mmproj.gguf`, and the Qwen3.6-35B-A3B mmproj |
 | Qwen3.8 Flash-Next (`qwen4exp`, same projector, `projection_dim` 2560) | unsloth's UD-IQ2_XS with `mmproj-F16.gguf` |
+| Agnes-3.1-Flash (`qwen4exp`, same projector) | not run here; the file needs a converter that maps `AgnesMoeForConditionalGeneration` onto the `qwen4exp` vision tower |
 | Gemma 4 (`gemma4v`) | the `gemma-4-26B-A4B` mmproj-F16 |
 | Gemma 4 unified (`gemma4uv`) | the `gemma-4-unified-0.8B-tiny` mmproj-f16 with its Q2_K text GGUF |
 | Inkling 2 | the Inkling 2 mmproj-F16 |

@@ -11,6 +11,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | Qwen3-Next | `qwen3next` | same | sampling | |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
+| <a name="agnes-31-flash"></a>[Agnes-3.1-Flash](#agnes-31-flash) | `qwen4exp` | same | sampling | converted from `AgnesMoeForCausalLM` / `AgnesMoeForConditionalGeneration` |
 | [MiniCPM-o 5.5](#minicpm-o-55) | `qwen35moe` | CUDA or Vulkan | sampling | text, images, sampled video, recorded speech and [voice mode](MINICPM_VOICE.md) |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | [Mellum 2.1 Instruct](#mellum-21-12b-a25b-instruct) | `mellum` | CPU only (omit `--gpu`) | sampling | draft; Vulkan, CUDA and HIP not yet supported |
@@ -206,6 +207,23 @@ Ryzen 5 7600X and 32 GB RAM.
 | Qwen3.6-35B-A3B UD-IQ4_XS (57% of experts fit in VRAM) | IQ3_S, IQ4_XS, Q6_K, Q8_0 | 94 / 96 tok/s |
 | Qwen3-Next-80B-A3B-Instruct UD-IQ1_S (most experts on the CPU) | IQ1_S to IQ4_NL, Q4_K to Q8_0, BF16 | 92 / 90 tok/s |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS (64 GB in two files, pass the `-00001-of-00002` one; 18% of experts fit in VRAM, and with 32 GB RAM the rest are partly read from disk) | Q2_0, IQ1_M to IQ4_XS, Q6_K, Q8_0, F16, BF16 | 22 / 20 tok/s |
+
+## Agnes-3.1-Flash
+
+```bash
+rustingstrata chat --gpu --model agnes-3.1-flash.gguf
+```
+
+Agnes-3.1-Flash is a Qwen4Exp-family file: its DeltaNet/full-attention layers, hyper-connections, indexer and
+M-RoPE are the ones above, so it loads with the same engine and the same flags.
+
+- The GGUF has to come from a llama.cpp converter that knows the model. Stock converters stop at
+  `AgnesMoeForCausalLM` and `AgnesMoeForConditionalGeneration`; with them the file either does not convert or loses
+  its layer pattern, because the checkpoint names its layers `agnes_delta_attention` and `agnes_global_attention`
+  rather than the linear and full attention names the converter expects. Both names have to map to the `qwen4exp`
+  converter, and the second one also to its vision projector.
+- Speed is not measured here; the numbers below the Qwen tables are other files.
+- Images work with the Qwen3-VL projector, as for Qwen3.8 Flash-Next. See [VISION.md](VISION.md).
 
 ## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
 

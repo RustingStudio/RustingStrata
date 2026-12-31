@@ -3,6 +3,7 @@
 /.glsld/
 
 /.omp
+/.pi
 /.nvim
 /.claude/
 /AGENTS.md

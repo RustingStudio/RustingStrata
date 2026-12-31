@@ -11,7 +11,8 @@ step and no ggml for language inference. It has a chat page and an OpenAI-compat
 
 [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),
-[Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb), [MiniCPM5](docs/MODELS.md#minicpm5-15b-a25b),
+[Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb),
+[Agnes-3.1-Flash](docs/MODELS.md#agnes-31-flash), [MiniCPM5](docs/MODELS.md#minicpm5-15b-a25b),
 [MiniCPM-o 5.5](docs/MODELS.md#minicpm-o-55), [Mellum 2.1 Instruct](docs/MODELS.md#mellum-21-12b-a25b-instruct),
 [SenseNova-Loop](docs/MODELS.md#sensenova-loop), [Recursive Flint](docs/MODELS.md#recursive-flint),
 [Inkling 2 Mini](docs/MODELS.md#inkling-2-mini-iq4_nl-176-gb),

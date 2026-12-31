@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{config::{LayerKind, ModelConfig}, gguf::Gguf, weights::{Tensor, Weights}};
+use rusting_strata::{config::{LayerKind, ModelConfig}, gguf::{Gguf, Value}, weights::{Tensor, Weights}};
 
 fn w_str(b: &mut Vec<u8>, s: &str) {
     b.extend((s.len() as u64).to_le_bytes());
@@ -589,6 +589,77 @@ fn qwen4_syn(tag: &str, tensors: &[(&str, [u64; 2], u32)]) -> Gguf {
     let g = Gguf::open(&p).unwrap();
     std::fs::remove_file(&p).ok();
     g
+}
+
+/// Agnes is converted as Qwen4Exp; the converter pads its three M-RoPE sections to four.
+#[test]
+fn agnes_qwen4exp_config() {
+    let mut g = qwen4_syn("agnes-config", &[("token_embd.weight", [8, 16], 0)]);
+    for (key, value) in [
+        ("block_count", Value::U32(4)),
+        ("full_attention_interval", Value::U32(4)),
+        ("ssm.inner_size", Value::U32(4096)),
+        ("ssm.state_size", Value::U32(128)),
+        ("ssm.group_count", Value::U32(16)),
+        ("ssm.time_step_rank", Value::U32(32)),
+        ("ssm.conv_kernel", Value::U32(4)),
+        ("hyper_connection.count", Value::U32(4)),
+        ("hyper_connection.low_rank", Value::U32(256)),
+        ("rope.dimension_count", Value::U32(64)),
+        (
+            "rope.dimension_sections",
+            Value::Arr(vec![
+                Value::U32(11),
+                Value::U32(11),
+                Value::U32(10),
+                Value::U32(0),
+            ]),
+        ),
+        ("attention.indexer.head_count", Value::U32(4)),
+        ("attention.indexer.key_length", Value::U32(128)),
+        ("attention.indexer.top_k", Value::U32(2048)),
+        (
+            "attention.recurrent_layers",
+            Value::Arr(vec![
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+            ]),
+        ),
+    ] {
+        g.meta.insert(format!("qwen4exp.{key}"), value);
+    }
+    let c = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!(c.arch, "qwen4exp");
+    assert_eq!(
+        c.layers,
+        vec![
+            LayerKind::Delta,
+            LayerKind::Delta,
+            LayerKind::Delta,
+            LayerKind::Attn
+        ]
+    );
+    assert_eq!(c.mrope_sections, Some([11, 11, 10, 0]));
+    assert_eq!((c.idx_n_head, c.idx_head_dim, c.idx_top_k), (4, 128, 2048));
+    assert_eq!(
+        (
+            c.ssm_d_inner,
+            c.ssm_d_state,
+            c.ssm_n_group,
+            c.ssm_dt_rank,
+            c.ssm_conv
+        ),
+        (4096, 128, 16, 32, 4)
+    );
+    // A converter that left the three sections unpadded must give the same result; two entries are no M-RoPE.
+    let mut sections = |v: Vec<Value>| {
+        g.meta.insert("qwen4exp.rope.dimension_sections".into(), Value::Arr(v));
+        ModelConfig::from_gguf(&g).unwrap().mrope_sections
+    };
+    assert_eq!(sections(vec![Value::U32(11), Value::U32(11), Value::U32(10)]), Some([11, 11, 10, 0]));
+    assert_eq!(sections(vec![Value::U32(11), Value::U32(11)]), None);
 }
 
 /// `hc_attn_down_inject` splits into `hc_attn_down` (the first low_rank rows) and `hc_attn_inject` (the last hc_n rows).
