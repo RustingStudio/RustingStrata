@@ -16,7 +16,7 @@
   color-scheme: dark;
   --bg: #19161f; --surface: #121016; --raised: #25212e; --line: #393342; --bubble: #30283e;
   --ink: #f2eef9; --muted: #aaa1ba; --accent: #c1a1ff; --solid: #8159cb; --accent-ink: #fff;
-  --bad: #ff958c; --num: #edbe84; --hue: 0deg;
+  --bad: #ff958c; --num: #edbe84;
   --l-sys: #96a4b7; --l-cache: #72ba94; --l-new: #edbe84; --l-reply: #8eaaf7;
   --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
   --sidebar: 252px; --shadow: 0 2px 6px #0001; --shadow-up: 0 14px 46px #0004;
@@ -24,11 +24,11 @@
 }
 [data-tint=green] {
   --bg: #141d19; --surface: #0e1512; --raised: #202c26; --line: #33463b; --bubble: #243a30;
-  --ink: #e6f4ea; --muted: #9db8a8; --accent: #80d6ad; --solid: #357955; --hue: -114deg;
+  --ink: #e6f4ea; --muted: #9db8a8; --accent: #80d6ad; --solid: #357955;
 }
 :is([data-tint=blue],[data-tint=gemma]) {
   --bg: #131b26; --surface: #0c131d; --raised: #1d2939; --line: #334257; --bubble: #253751;
-  --ink: #e5eefb; --muted: #a3b2ca; --accent: #91bfff; --solid: #406ec1; --hue: -40deg;
+  --ink: #e5eefb; --muted: #a3b2ca; --accent: #91bfff; --solid: #406ec1;
 }
 :is([data-tint=dark],[data-tint=gray]) {
   --bg: #191a1c; --surface: #101113; --raised: #242629; --line: #383b40; --bubble: #2e3034;
@@ -289,11 +289,26 @@ mark { background: var(--accent-soft); color: var(--accent); }
 .hello h2 { font-size: clamp(24px, 4.8cqw, 32px); line-height: 1.25; letter-spacing: -.035em; font-weight: 570; margin: 0 0 22px; }
 .hello p { max-width: 46ch; margin: 0 auto 20px; color: var(--muted); }
 .hello.bad h2 { color: var(--bad); }
-.valley { display: block; width: min(94%, 520px, 68vh); margin: 0 auto 24px; image-rendering: pixelated; filter: hue-rotate(var(--hue)); mask-image: radial-gradient(ellipse 50% 50%, #000 65%, transparent 100%); }
-:is([data-tint=gray],[data-tint=dark]) .valley { filter: grayscale(.85); }
-[data-tint=white] .valley { filter: saturate(.8); }
-[data-tint=orange] .valley { filter: sepia(.87) saturate(1.7) hue-rotate(-18deg); }
-.plain .valley { display: none; }
+.cosmos {
+  display: block; width: min(98%, 560px, 72vh); margin: 0 auto 18px; pointer-events: none;
+  --light: #ffe6ff; --sky: #b68bff; --mid: #7441c6; --night: #201139;
+}
+[data-tint=green] .cosmos { --light: #e1ffed; --sky: #72e3cc; --mid: #218e81; --night: #07262b; }
+:is([data-tint=blue],[data-tint=gemma]) .cosmos { --light: #e8ffff; --sky: #80cbff; --mid: #366ada; --night: #111d45; }
+[data-tint=orange] .cosmos { --light: #fff5cc; --sky: #ffba77; --mid: #c65a39; --night: #391729; }
+:is([data-tint=dark],[data-tint=gray]) .cosmos { --light: #fff; --sky: #d3dae2; --mid: #727888; --night: #191b25; }
+[data-tint=white] .cosmos { --light: #fff; --sky: #ada2ee; --mid: #7365b5; --night: #302358; }
+.plain .cosmos, .plain #motionRow { display: none; }
+body.still .cosmos * { animation: none; }
+@media (prefers-reduced-motion: reduce) { #motionRow { display: none; } }
+.cosmos .planet { animation: hoverPlanet 8s ease-in-out infinite alternate; }
+.cosmos .moon { animation: driftMoon 12s ease-in-out infinite alternate; }
+.cosmos .stars { animation: starlight 4s ease-in-out infinite alternate; }
+.cosmos .glint { animation: orbitLight 18s linear infinite; }
+@keyframes hoverPlanet { from { transform: translateY(4px); } to { transform: translateY(-4px); } }
+@keyframes driftMoon { to { transform: translate(-16px, 8px); } }
+@keyframes starlight { from { opacity: .3; } to { opacity: 1; } }
+@keyframes orbitLight { from { stroke-dashoffset: 10; } to { stroke-dashoffset: -190; } }
 .quick { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
 .quick button, .quick button.act { padding: 8px 13px; font-size: 13px; font-weight: 450; background: transparent; color: var(--ink); border-radius: 12px; }
 .quick .icon, .quick .act .icon { color: var(--accent); width: 16px; height: 16px; }
@@ -911,6 +926,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
     <div class="appearRow"><label for="autoTint">Follow the model<br><small>Switch colors when you load a different model.</small></label><input id="autoTint" type="checkbox"></div>
     <div class="appearRow"><label for="multicolor">Multicolor status bar</label><input id="multicolor" type="checkbox"></div>
     <div class="appearRow"><label for="scenery">Welcome illustration</label><input id="scenery" type="checkbox"></div>
+    <div class="appearRow" id="motionRow"><label for="motion">Animate the welcome scene</label><input id="motion" type="checkbox"></div>
     <div class="appearRow"><label for="reading">Message text size</label><input type="range" min="13" max="22" id="reading"><output for="reading" id="readingValue"></output></div>
   </div>
   <div class="tab" id="tab-models">
@@ -2174,93 +2190,74 @@ function delMsg(m) {
   cut(cur, m.nid);
   save(); show();
 }
-// A small pixel landscape on the welcome page. Render once, recolor with the theme.
-let valley;
-function landscape() {
-  if (valley) return valley;
-  const canvas = el('canvas', 'valley');
-  canvas.width = 240; canvas.height = 96; canvas.setAttribute('aria-hidden', 'true');
-  const g = canvas.getContext('2d');
-  if (!g) return canvas;
-  let seed = 49;
-  const rand = n => ((seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 4294967296 * n) | 0;
-  const rect = (x,y,w,h,c) => { g.fillStyle = c; g.fillRect(Math.floor(x),Math.floor(y),w,h); };
-  const disc = (x,y,r,c) => {
-    for (let j = -r; j <= r; j++) {
-      const w = Math.round(Math.sqrt(r*r - j*j));
-      rect(x-w,y+j,2*w+1,1,c);
+// Keep the sky fixed across redraws. Only the empty chat mounts the scene.
+let sky;
+function spaceScene() {
+  if (sky) return sky;
+  let seed = 41;
+  const rand = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  const stars = Array.from({length: 3}, (_, i) => {
+    let dots = '';
+    for (let j = 0; j < 52; j++) {
+      const angle = rand() * Math.PI * 2, r = Math.sqrt(rand());
+      const x = Math.round(280 + 263 * r * Math.cos(angle)), y = Math.round(110 + 99 * r * Math.sin(angle));
+      dots += `<circle cx="${x}" cy="${y}" r="${(.35 + rand() ** 3).toFixed(2)}" opacity="${(1 - r ** 5).toFixed(2)}"/>`;
     }
-  };
-  const sky = g.createLinearGradient(0,0,0,96);
-  ['#201941','#584092','#a471cf','#f59ab1','#9266be','#32245c'].forEach((c,i) => sky.addColorStop(i/5,c));
-  rect(0,0,240,96,sky);
-  for (let i=0; i<116; i++) {
-    const x=rand(240), y=rand(42);
-    rect(x,y,1,1,rand(3) ? '#f5dcffa1' : '#fff1de');
-    if (i%15===0) { rect(x-1,y,3,1,'#ffecff80'); rect(x,y-1,1,3,'#ffecff98'); }
-  }
-  for (const r of [20,15,12]) disc(138,29,r,'#ffd7e41c');
-  disc(138,29,9,'#ffefcc');
-  for (let i=0; i<38; i++) {
-    const x=rand(240), y=28+rand(23);
-    rect(x,y,5+rand(26),1,'#ffbed160');
-    if (i%3===0) rect(x+3,y-1,rand(15),1,'#ffc3cd50');
-  }
-  // Faceted ridges with a pale rim facing the moon.
-  function ridge(points, shade, light, snow) {
-    for (let i=1;i<points.length;i++) {
-      const [x0,y0]=points[i-1], [x1,y1]=points[i];
-      for (let x=x0; x<x1; x++) {
-        const y=Math.floor(y0+(y1-y0)*(x-x0)/(x1-x0))+rand(2);
-        const lit=(y1>y0)===(x<138);
-        rect(x,y,1,64-y,lit ? light : shade);
-        if (snow && y<47) rect(x,y,1,1+rand(lit ? 5 : 2),lit ? '#e2abdf' : '#996dc1');
-      }
-    }
-  }
-  ridge([[0,42],[41,34],[67,54],[101,29],[116,43],[122,40],[140,55],[169,32],[174,35],[187,24],[216,48],[240,32]],'#634495','#8659ac',true);
-  ridge([[0,45],[57,23],[94,55],[115,47],[139,61],[170,49],[178,51],[204,36],[240,46]],'#443479','#61438e',true);
-  const pine = (x,y,h,c) => {
-    rect(x,y-h,1,h,c);
-    for (let j=2;j<h-1;j++) {
-      const w=Math.floor(j*.22*(.6+(j%5)/9));
-      rect(x-w,y-h+j,2*w+1,1,c);
-      if (j%4===0) rect(x-w-1,y-h+j+1,2*w+3,1,c);
-    }
-  };
-  for (let x=0;x<240;x++) {
-    const y=63-Math.floor(Math.abs(135-x)*.15+3*Math.sin(x/12));
-    rect(x,y,1,66-y,'#332659');
-    if (rand(3)===0) pine(x,y+1,3+rand(8),'#332659');
-  }
-  for (let i=0;i<200;i++) {
-    const y=66+rand(27), x=rand(240);
-    rect(x,y,rand(10)+1,1,Math.abs(x-138)<rand(24) ? '#ffbfc7bd' : rand(2) ? '#d9b6fc70' : '#49328080');
-  }
-  for (let x=0;x<240;x++) {
-    const y=x<120 ? 71+Math.max(0,x-91)*.85 : 72+Math.max(0,190-x)*.66;
-    rect(x,y,1,32,'#1b1636');
-    if ((x<65 || x>178) && rand(4)===0) pine(x,y+3,rand(25)+12,'#201843');
-  }
-  // A lit cabin above the lake.
-  rect(64,57,38,16,'#342044'); rect(70,49,32,12,'#1b1634');
-  rect(94,43,4,9,'#291737');
-  for (let j=0;j<13;j++) {
-    rect(76-j,47+j,20+j*2,1,'#241738');
-    rect(76-j,47+j,1+j*2,1,'#58304d');
-    rect(75-j,46+j,3,1,'#d495b4'); rect(76+j,46+j,3,1,'#916096');
-    rect(78+j,46+j,19,1,j===0 ? '#d495b4' : j%3===0 ? '#432452' : '#342143');
-  }
-  for (const x of [70,76,90,96]) {
-    rect(x-1,61,6,9,'#8e4351'); rect(x,62,4,7,'#ffad60');
-    rect(x,63,4,3,'#ffe7a0'); rect(x+2,62,1,7,'#ad5245');
-  }
-  rect(75,53,4,4,'#ffbc74'); rect(61,71,47,3,'#160f28');
-  for (let i=0;i<15;i++) rect(94+Math.floor(i*.6)+rand(3),42-i,2+rand(4),1,'#edc3ed55');
-  for (const [x,h] of [[11,38],[23,46],[33,57],[45,32],[55,41],[62,21],[109,16],[179,18],[190,29],[203,43],[218,52],[228,34]]) pine(x,79,h,'#17132f');
-  for (let x=0;x<240;x++) rect(x,84+Math.floor(6*Math.cos((x-136)/32))+rand(3),1,20,'#140f27');
-  valley = canvas;
-  return canvas;
+    return `<g class="stars" style="animation-delay:-${i * 2.7}s">${dots}</g>`;
+  }).join('');
+  // Draw the far side of the rings behind the globe and the near side over it.
+  const rings = side => [[99,16,1,.6],[114,20,6,.25],[125,23,2,.75],[134,26,1,.55],[155,33,.7,.35]].map(
+    ([x,y,width,opacity]) => `<path d="M-${x} 0a${x} ${y} 0 0 ${side} ${2*x} 0" stroke-width="${width}" opacity="${opacity}"/>`
+  ).join('');
+  sky = el('div', '', `<svg class="cosmos" viewBox="0 0 560 220" aria-hidden="true">
+    <defs>
+      <radialGradient id="nebula">
+        <stop stop-color="var(--sky)" stop-opacity=".55"/>
+        <stop offset=".48" stop-color="var(--mid)" stop-opacity=".23"/>
+        <stop offset="1" stop-color="var(--mid)" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="globe" cx=".2" cy=".12" r=".89">
+        <stop stop-color="var(--light)"/><stop offset=".25" stop-color="var(--sky)"/>
+        <stop offset=".57" stop-color="var(--mid)"/><stop offset=".93" stop-color="var(--night)"/>
+        <stop offset="1" stop-color="var(--night)"/>
+      </radialGradient>
+      <radialGradient id="limb">
+        <stop offset=".8" stop-color="var(--sky)" stop-opacity="0"/>
+        <stop offset=".97" stop-color="var(--sky)" stop-opacity=".16"/>
+        <stop offset="1" stop-color="var(--light)" stop-opacity=".58"/>
+      </radialGradient>
+      <linearGradient id="ice">
+        <stop stop-color="var(--sky)"/><stop offset=".46" stop-color="var(--light)"/>
+        <stop offset="1" stop-color="var(--sky)"/>
+      </linearGradient>
+      <clipPath id="disk"><circle r="65"/></clipPath>
+      <path id="spark" d="M0 -7Q.6 -.6 5 0Q.6 .6 0 7Q-.6 .6 -5 0Q-.6 -.6 0 -7"/>
+    </defs>
+    <ellipse cx="280" cy="110" rx="260" ry="110" fill="url(#nebula)"/>
+    <g fill="var(--accent)">${stars}
+      <g class="stars"><use href="#spark" x="125" y="95"/><use href="#spark" x="364" y="32"/></g>
+      <g class="stars" style="animation-delay:-4s"><use href="#spark" x="440" y="131"/><use href="#spark" x="217" y="181"/></g>
+    </g>
+    <g class="moon"><circle cx="418" cy="153" r="13" fill="url(#globe)"/><circle cx="418" cy="153" r="13" fill="url(#limb)"/></g>
+    <g class="planet">
+      <circle cx="172" cy="57" r="7" fill="url(#globe)"/>
+      <g transform="translate(280 110) rotate(-17)" stroke="url(#ice)" fill="none">
+        ${rings(1)}
+        <g stroke="none" clip-path="url(#disk)">
+          <circle r="65" fill="url(#globe)" transform="rotate(17)"/>
+          <g fill="var(--light)" opacity=".14">
+            <path d="M-65 -43Q-3 -20 65 -46Q0 -13 -65 -43M-65 -37Q-8 -14 65 -40Q12 -10 -65 -37"/>
+            <path d="M-70 -25C-32 1 36 -20 70 -25Q-9 5 -70 -25M-70 23Q0 50 70 21Q20 57 -70 23"/>
+          </g>
+          <path fill="var(--night)" opacity=".28" d="M-70 -13Q-9 11 70 -17Q24 9 -70 -13M-70 12Q0 40 70 12Q0 49 -70 12"/>
+          <circle r="65" fill="url(#limb)"/>
+        </g>
+        ${rings(0)}
+        <path class="glint" d="M-125 0a125 23 0 0 0 250 0" pathLength="100" stroke="white" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 198"/>
+      </g>
+    </g>
+  </svg>`).firstElementChild;
+  return sky;
 }
 
 const suggestions = ['Explain in simple words how a graphics card runs a language model', 'Write a Python script that renames photos by the date they were taken', 'Plan three days in Lisbon on a small budget'];
@@ -2316,7 +2313,7 @@ function show() {
         input.oninput(); input.focus();
       });
     }
-    h.prepend(landscape());
+    h.prepend(spaceScene());
     h.append(chips);
     box.append(h);
     return;
@@ -3148,6 +3145,11 @@ $('multicolor').onchange = () => {
   tint();
 };
 $('autoTint').onchange = () => selectTheme($('autoTint').checked ? 'auto' : document.documentElement.dataset.tint);
+$('motion').checked = store.get('motion', '1') !== '0';
+$('motion').onchange = () => {
+  document.body.classList.toggle('still', !$('motion').checked);
+  store.set('motion', $('motion').checked ? '1' : '0');
+};
 $('scenery').checked = store.get('scenery', '1') !== '0';
 $('scenery').onchange = () => {
   document.body.classList.toggle('plain', !$('scenery').checked);
@@ -3160,7 +3162,7 @@ $('reading').oninput = () => {
   $('readingValue').value = size + ' px';
   store.set('reading', size);
 };
-$('reading').oninput(); $('scenery').onchange(); tint();
+$('reading').oninput(); $('scenery').onchange(); $('motion').onchange(); tint();
 async function models() {
   let j;
   try { j = await api('/api/models'); } catch (e) {

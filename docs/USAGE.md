@@ -139,7 +139,9 @@ and carry no proxy header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). Behind a 
 
 Open **Settings → Appearance** or click the palette icon in the sidebar. Purple is the default for new browsers.
 Choose purple, green, blue, dark, white or orange, or enable **Follow the model** to switch colors automatically.
-You can also change the message text size, hide the welcome illustration or turn on the multicolor status bar.
+You can also change the message text size, turn on the multicolor status bar, or hide the welcome illustration.
+Turn off **Animate the welcome scene** to keep the planet still. If your device requests reduced motion,
+the scene stays still automatically.
 These preferences stay in your browser.
 
 Use the model picker beside the message box to switch models. **Settings → Models** lets you download a model
