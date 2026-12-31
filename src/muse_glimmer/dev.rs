@@ -381,6 +381,10 @@ impl MuseDev {
         }
         Ok(out)
     }
+    #[cfg(test)]
+    pub(super) fn debug_cache_state(&self) -> (usize, Vec<usize>) {
+        (self.base, self.kv.iter().map(|c| c.rows).collect())
+    }
 }
 
 #[cfg(test)]
