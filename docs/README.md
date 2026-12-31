@@ -22,10 +22,6 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 
 Raw results of single runs:
 
-- [baseline.md](baseline.md): llama.cpp baseline and `--n-cpu-moe` sweep on the RTX 3060.
-- [m2-results.md](m2-results.md): GPU forward and parity.
-- [m4-results.md](m4-results.md): chunked prefill.
-- [m6-results.md](m6-results.md): v1.0 gate run against llama.cpp.
 - [V100-results.md](V100-results.md): V100 parity and benchmarks, written by `tools/bench_v100.sh`.
 - [datacenter-nvidia-results.md](datacenter-nvidia-results.md): A100, A30, L40S and H100 test runs and benchmarks.
 - [qwen4-long-context-results.md](qwen4-long-context-results.md): community run, Qwen4-35B-A3B tool calls and code from
