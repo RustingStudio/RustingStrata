@@ -124,6 +124,7 @@ impl Vk {
             if float || !self.mmq_ty(ty) || no_i8 {
                 if self.0.coop { push("gemm_f", ws.clone()); push("gemm_fs", ws.clone()); }
                 else if r2 { push("gemm_f_r2", [&ws[..], &[64u32, 256, 0, 128]].concat()); }
+                else if self.0.xmx { push("gemm_f_xmx", ws.clone()); }
                 else { push(if self.0.mm { "gemm_f_mm" } else { "gemm_f_dp" }, ws.clone()); }
             }
             if !float {
@@ -131,6 +132,7 @@ impl Vk {
                 else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); push("gemmi_r", ws.clone()); push("gemmi_rt", ws.clone()); }
                 else if !no_i8 {
                     if r2 { push("gemmi_r2", [&ws[..], &[64u32, 256, 0, 128]].concat()); }
+                    else if self.0.xmx_i8 { push("gemmi_xmx", ws.clone()); }
                     else { push(if self.0.mm { "gemmi_mm" } else { "gemmi_dp" }, ws.clone()); }
                 }
                 for nt in 1..=4 { push("gemv_q", [&ws[..], &[nt]].concat()); }

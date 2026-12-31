@@ -1,0 +1,89 @@
+#version 460
+// gemm_f_mm on the XMX matrix units (cooperative matrix 8 x 8 x 16, f16 products summed in f32), for Intel Arc (subgroup size 8).
+// Same push constants, tile lists, activations and f16 inputs as gemm_f_mm; the host dispatches 4 workgroups per position tile
+// (y = 4 tile + chunk): each takes 32 of its positions (an expert tile holds about 40, so the matrix units see few idle rows)
+// and 64 weight rows. The products of 16 values are summed by the hardware, not by fma in k order: close to gemm_f_mm, not the same bits.
+// Accumulator layout of the Intel units: component e of lane l is C[row e][column l].
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
+const uint XM = 128, BK = 64, TM = 32, TN = 64, PITCH = 9;  // tile positions; K step; positions and rows of a workgroup; SLM pitch in uvec4 (8 halves)
+shared uvec4 xtile[TM * PITCH], wtile[TN * PITCH];
+uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+void main() {
+    uint tid = gl_LocalInvocationID.x, ty = gl_WorkGroupID.y >> 2, chunk = gl_WorkGroupID.y & 3, n0 = gl_WorkGroupID.x * TN, m0t, cntt;
+    U8 wt;
+    if (uint64_t(p.tiles) != 0) {
+        uint64_t t = p.tiles.v[2 * ty + 1];
+        wt = U8(p.tiles.v[2 * ty]); m0t = uint(t); cntt = uint(t >> 32);
+    } else {
+        wt = U8(p.wd); m0t = ty * XM; cntt = min(XM, p.nd - m0t);
+    }
+    if (chunk * TM >= cntt) return;
+    uint m0 = m0t + chunk * TM, cnt = min(TM, cntt - chunk * TM);
+    load_tables();
+    uint sg = gl_SubgroupID, sx = sg & 3u, sy = sg >> 2, lane = gl_SubgroupInvocationID;
+    uint lm = sy * 8, ln = sx * 16;  // this subgroup: positions lm .. lm + 7, rows ln .. ln + 15 (two 8-row matrices)
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    // X: row r = idx / 8 of the 32, 8 f32 (one uvec4 of halves) at column 8 (idx % 8) of the K step.
+    uint xr[2];
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint r = (tid >> 3) + 16 * q;
+        xr[q] = r < cnt ? ((uint64_t(p.xrow) != 0 ? uint(p.xrow.v[m0 + r]) : m0 + r) * p.xs + (tid & 7u) * 8u) / 4 : ~0u;
+    }
+    for (uint kb = 0; kb < p.nk; kb++) {
+        [[unroll]] for (uint q = 0; q < 2; q++) {
+            uint r = (tid >> 3) + 16 * q;
+            vec4 a = vec4(0.0), b = vec4(0.0);
+            if (xr[q] != ~0u) { a = p.x.v[xr[q] + kb * BK / 4]; b = p.x.v[xr[q] + kb * BK / 4 + 1]; }
+            a = clamp(a, vec4(-65504.0), vec4(65504.0));  // as gemm_f_mm: past the f16 range clamped, not made inf
+            b = clamp(b, vec4(-65504.0), vec4(65504.0));
+            xtile[r * PITCH + (tid & 7u)] = uvec4(h2(a.x, a.y), h2(a.z, a.w), h2(b.x, b.y), h2(b.z, b.w));
+        }
+        // W: 64 rows x 8 parts of 8 values; this invocation decodes part tid % 8 of rows tid / 8 + 16 q.
+        uint sbk = kb / 4, part = kb % 4, j = tid & 7u;
+        [[unroll]] for (uint q = 0; q < 4; q++) {
+            uint r = (tid >> 3) + 16 * q;
+            float v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64) + sbk * SBB, part * 8 + j, v);
+            wtile[r * PITCH + j] = uvec4(h2(v[0], v[1]), h2(v[2], v[3]), h2(v[4], v[5]), h2(v[6], v[7]));
+        }
+        barrier();
+        if (lm < cnt) {
+            [[unroll]] for (uint kk = 0; kk < 4; kk++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> mb0, mb1;
+                coopMatLoad(ma, xtile, lm * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb0, wtile, ln * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(mb1, wtile, (ln + 8) * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                acc0 = coopMatMulAdd(ma, mb0, acc0);
+                acc1 = coopMatMulAdd(ma, mb1, acc1);
+            }
+        }
+        barrier();
+    }
+    if (lm < cnt) {
+        [[unroll]] for (uint e = 0; e < 8; e++) {
+            uint r = lm + e;
+            if (r >= cnt) continue;
+            [[unroll]] for (uint jj = 0; jj < 2; jj++) {
+                uint n = n0 + ln + jj * 8 + lane;
+                if (n >= p.rows) continue;
+                uint o = (m0 + r) * p.ys + n;
+                float v = (jj == 0 ? acc0[e] : acc1[e]) * p.sc;
+                p.y.v[o] = p.act == 0 ? v : p.act == 1 ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+            }
+        }
+    }
+}

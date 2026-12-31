@@ -34,6 +34,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_llama", spv!("attn_prefill_llama.spv")),
     ("attn_prefill_tile", spv!("attn_prefill_tile.spv")),
     ("attn_prefill_tile_dot", spv!("attn_prefill_tile_dot.spv")),
+    ("attn_prefill_xmx", spv!("attn_prefill_xmx.spv")),
     ("attn_prefill_128", spv!("attn_prefill_128.spv")),
     ("attn_prefill_256", spv!("attn_prefill_256.spv")),
     ("attn_prefill_gather", spv!("attn_prefill_gather.spv")),
@@ -63,6 +64,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("coop_layout", spv!("coop_layout.spv")),
     ("gemm_f_mm", spv!("gemm_f_mm.spv")),
     ("gemm_f_mm_f16", spv!("gemm_f_mm_f16.spv")),
+    ("gemm_f_xmx", spv!("gemm_f_xmx.spv")),
+    ("gemmi_xmx", spv!("gemmi_xmx.spv")),
     ("gemmi_s", spv!("gemmi_s.spv")),
     ("gemm_red", spv!("gemm_red.spv")),
     ("gemmi_s_16", spv!("gemmi_s_16.spv")),
@@ -192,7 +195,7 @@ static ATTN_CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 // These are optional half-precision paths. The encoder has a separate full-precision
 // path and the experimental accumulator is selected only on shaderFloat16 devices.
 fn requires_fp16(name: &str) -> bool {
-    matches!(name, "gemm_f_mm_f16" | "to_f16" | "swiglu_f16" | "add_norm_f16" | "vit_rope_tab" | "vit_v_tiles")
+    matches!(name, "gemm_f_xmx" | "gemmi_xmx" | "attn_prefill_xmx" | "gemm_f_mm_f16" | "to_f16" | "swiglu_f16" | "add_norm_f16" | "vit_rope_tab" | "vit_v_tiles")
 }
 
 /// Kernels using half/f16 helpers, built with `-DNO_FP16` by `tools/gen_spirv.sh` for devices without `shaderFloat16`.
@@ -403,6 +406,14 @@ struct Inner {
     rcp_d: bool,
     /// warp_sum uses the native subgroup add (spec constant FAST_SUM; on Intel).
     fast_sum: bool,
+    /// Intel XMX (8 x 8 x 16 f16 cooperative matrix, subgroup size 8): the f16 GEMM runs as `gemm_f_xmx`. Opt-in (STRATA_VK_XMX=1): its summation
+    /// order differs from `gemm_f_mm`, so it is never on with --llama-numerics.
+    xmx: bool,
+    /// Intel XMX int8 (8 x 8 x 32 s8 -> s32): the int8 GEMM runs as `gemmi_xmx`. Opt-in (STRATA_VK_XMX_I8=1), independent of STRATA_VK_XMX; the min-type results differ in the last bit.
+    xmx_i8: bool,
+    /// Compute workgroup limits (invocations, size x): `attn_prefill_xmx` needs 4 * head_dim of them.
+    wg_invocations: u32,
+    wg_x: u32,
     /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
@@ -938,6 +949,18 @@ impl Vk {
             unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f8f)) };
             f8f.shader_float8 == vk::TRUE && f8f.shader_float8_cooperative_matrix == vk::TRUE
         };
+        let shape = |m: u32, n: u32, k: u32, a: vk::ComponentTypeKHR, c: vk::ComponentTypeKHR| props.iter().any(|p| (p.m_size, p.n_size, p.k_size) == (m, n, k)
+            && p.scope == vk::ScopeKHR::SUBGROUP && p.a_type == a && p.b_type == a && p.c_type == c && p.result_type == c);
+        let (xmx, xmx_i8) = XmxProbe {
+            intel: unsafe { instance.get_physical_device_properties(pd) }.vendor_id == 0x8086, wave64, coop,
+            llama_numerics: crate::cuda::llama_numerics(),
+            request_sg, sg_min: sg.min_subgroup_size, sg_max: sg.max_subgroup_size,
+            shader_f16: fp16,
+            shape_f16: shape(8, 8, 16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32),
+            shape_i8: shape(8, 8, 32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32),
+            want_f16: std::env::var("STRATA_VK_XMX").as_deref() == Ok("1"),
+            want_i8: std::env::var("STRATA_VK_XMX_I8").as_deref() == Ok("1"),
+        }.gates();
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
         // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
@@ -970,7 +993,7 @@ impl Vk {
                 .iter().any(|k| name_up.contains(k)));
         // attn_sel_cm.
         let vote = sg_ops.contains(vk::SubgroupFeatureFlags::VOTE);
-        if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
+        if coop || xmx || xmx_i8 { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         if coop_f8 { exts.push(c"VK_EXT_shader_float8".as_ptr()) }
         let mut f8f = Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), shader_float8: vk::TRUE, shader_float8_cooperative_matrix: vk::TRUE, ..Default::default() };
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
@@ -1012,7 +1035,7 @@ impl Vk {
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
         f.features.shader_float64 = if fp64 { vk::TRUE } else { vk::FALSE };
-        if coop { f = f.push_next(&mut fcoop) }
+        if coop || xmx || xmx_i8 { f = f.push_next(&mut fcoop) }
         if coop_f8 { f = f.push_next(&mut f8f) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
@@ -1120,7 +1143,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, q8_0_mmvq, intel, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1634,7 +1657,7 @@ impl Inner {
                     vk::SpecializationMapEntry::default().constant_id(17).offset(4 * n + 16).size(4)]).collect();
         let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &(self.fast_sum as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" || name == "gemm_f_mm_f16" { self.mm_sg } else { 32 };
+        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemm_f_xmx" || name == "gemmi_xmx" { 8 } else if name == "gemmi_mm" || name == "gemm_f_mm" || name == "gemm_f_mm_f16" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
         let stage = if self.wave64 { stage } else {
@@ -1782,13 +1805,13 @@ impl Vk {
                     format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
                 "gemv_f" | "gemv_f8" => format!("{label} {}x{}", rd(36), rd(32)),
-                "gemm_f_mm" => {
+                "gemm_f_mm" | "gemm_f_xmx" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    format!("gemm_f_mm{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
+                    format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
                 }
-                "gemmi_mm" => {
+                "gemmi_mm" | "gemmi_xmx" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    format!("gemmi_mm{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
+                    format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
                 }
                 _ => label.to_string(),
             };
@@ -2010,6 +2033,10 @@ impl Vk {
         if f {
             if !same { q8.1 = None; }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+            if self.0.xmx && !self.0.coop {
+                // Position tiles of up to 128 split into 4 workgroups of 32 positions (gemm_f_xmx.comp).
+                return self.run("gemm_f_xmx", &spec, [grid[0], grid[1] * 4, 1], &args);
+            }
             if !self.0.coop && r2 {
                 if tiles == 0 {
                     let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
@@ -2073,6 +2100,9 @@ impl Vk {
             if tiles != 0 { self.run("gemmi_s_16", &spec, grid, &args)?; }
             return Ok(());
         }
+        if self.0.xmx_i8 && self.0.coop_i8 == 0 {
+            return self.run("gemmi_xmx", &spec, grid, &args);
+        }
         if self.0.coop_i8 == 0 && r2 {
             if tiles == 0 {
                 let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
@@ -2109,6 +2139,38 @@ impl Vk {
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
     }
+}
+
+/// What a device offers the Intel XMX kernels (`gemm_f_xmx`, `gemmi_xmx`, `attn_prefill_xmx`) and what the user asked for.
+struct XmxProbe {
+    intel: bool, wave64: bool, coop: bool, llama_numerics: bool,
+    /// The compute stage can request a subgroup size (`subgroupSizeControl`) and 8 is inside the device's range: the
+    /// kernels are written for subgroup size 8, and the 8 x 8 matrix shape check alone does not say that.
+    request_sg: bool, sg_min: u32, sg_max: u32,
+    /// `shaderFloat16` enabled on the device (all three kernels use half types, and without it the `_nofp16` kernels run),
+    /// the 8 x 8 x 16 f16 -> f32 cooperative matrix shape, the 8 x 8 x 32 s8 -> s32 one.
+    shader_f16: bool, shape_f16: bool, shape_i8: bool,
+    /// STRATA_VK_XMX=1 and STRATA_VK_XMX_I8=1 (both opt-in).
+    want_f16: bool, want_i8: bool,
+}
+
+impl XmxProbe {
+    fn base(&self) -> bool {
+        self.intel && self.shader_f16 && !self.wave64 && !self.coop && !self.llama_numerics && self.request_sg && self.sg_min <= 8 && 8 <= self.sg_max
+    }
+    /// (the f16 GEMM and the prefill attention, the int8 GEMM)
+    fn gates(&self) -> (bool, bool) {
+        let b = self.base();
+        (b && self.want_f16 && self.shape_f16, b && self.want_i8 && self.shape_i8)
+    }
+}
+
+/// `attn_prefill_xmx` runs one workgroup of 4 * head_dim invocations (1024 for head_dim 256) with shared memory of
+/// `shared_bytes` (None: the size is not known). It is chosen only when the device's workgroup size and invocation
+/// limits and its shared memory allow that; otherwise the tile shader runs.
+fn xmx_attn_fits(hd: usize, max_invocations: u32, max_wg_x: u32, shared_bytes: Option<u32>, smem_limit: u32) -> bool {
+    let n = 4 * hd;
+    n <= max_invocations as usize && n <= max_wg_x as usize && shared_bytes.is_some_and(|b| b <= smem_limit)
 }
 
 /// Adaptive prefill-attention slice sizing: on only for STRATA_VK_ATTN_ADAPTIVE=1, else the fixed budgets.
@@ -3750,7 +3812,11 @@ impl Backend for Vk {
         // is then STRATA_VK_ATTN_TARGET_MS (1 s by default) of that card's work — inside the
         // driver's job timeout at any depth. A shape with no rate yet runs the probe before its first slice.
         let pos = self.step_pos(step)?;
-        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+        let xmx_attn = self.0.xmx && !self.0.coop && self.0.llama == 0 && hd >= 128 && self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0
+            && std::env::var_os("STRATA_VK_NO_XMX_ATTN").is_none()
+            && xmx_attn_fits(hd, self.0.wg_invocations, self.0.wg_x,
+                spv_smem::shared_bytes_split("attn_prefill_xmx", &[4 * hd as u32, hd as u32], self.0.kv_k_mode, self.0.kv_v_mode).ok(), self.0.smem_limit);
+        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else if xmx_attn { 1 << 27 } else { 1 << 25 };
         let over = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok());
         let adaptive = adaptive_on(std::env::var("STRATA_VK_ATTN_ADAPTIVE").ok());
         let target_ms = attn_target_ms(std::env::var("STRATA_VK_ATTN_TARGET_MS").ok());
@@ -3767,6 +3833,16 @@ impl Backend for Vk {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
             if !coop_fits {
+                if xmx_attn {
+                    // XMX flash attention: the same 32 (query, head) tasks per workgroup as attn_prefill_tile.
+                    let g = nh / nkv;
+                    let hper = g.min(32);
+                    let bq = 32 / hper;
+                    let hgroups = g.div_ceil(hper);
+                    return self.run("attn_prefill_xmx", &[4 * hd as u32, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                        &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
+                          &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
+                }
                 if self.0.dp_tile {
                     // One workgroup: 32 (query, head) tasks of one KV head, sharing a 32 KB K/V tile. hper query heads
                     // per KV head, bq queries each; h groups when there are more than 32 heads per KV head.
@@ -3797,7 +3873,7 @@ impl Backend for Vk {
         // that call keeps the fixed default (work that small is never sliced by it), and the shape's
         // next, bigger call probes.
         if over.is_none() && adaptive && rate == 0 {
-            let probe_default = if coop_fits && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+            let probe_default = if coop_fits && self.0.llama == 0 { 1 << 28 } else if xmx_attn { 1 << 27 } else { 1 << 25 };
             let n = probe_queries(probe_default, pos, t);
             let pairs = (n as f64) * ((pos + n) as f64);
             if pairs >= (1 << 20) as f64 {
@@ -7055,5 +7131,158 @@ fn vulkan_batch_quant_xq_scratch_ordering() {
             assert_eq!(bits(&gpu.get::<f32>(&y3_got, 0, ROWS).unwrap()), ref3, "replay {replay}: y3 mismatch");
         }
         gpu.graph_clear().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod xmx_tests {
+    use super::*;
+
+    fn probe() -> XmxProbe {
+        XmxProbe { intel: true, wave64: false, coop: false, llama_numerics: false, request_sg: true, sg_min: 8, sg_max: 32,
+            shader_f16: true, shape_f16: true, shape_i8: true, want_f16: true, want_i8: true }
+    }
+
+    #[test]
+    fn xmx_is_opt_in() {
+        assert_eq!(probe().gates(), (true, true));
+        assert_eq!(XmxProbe { want_f16: false, want_i8: false, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { want_f16: false, ..probe() }.gates(), (false, true));
+        assert_eq!(XmxProbe { want_i8: false, ..probe() }.gates(), (true, false));
+    }
+
+    #[test]
+    fn xmx_needs_a_requestable_subgroup_size_of_8() {
+        // The matrix shape alone is not enough: the compute stage must be able to request a subgroup size ...
+        assert_eq!(XmxProbe { request_sg: false, ..probe() }.gates(), (false, false));
+        // ... and 8 must be inside the device's range.
+        assert_eq!(XmxProbe { sg_min: 16, sg_max: 32, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { sg_min: 4, sg_max: 4, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { sg_min: 8, sg_max: 8, ..probe() }.gates(), (true, true));
+    }
+
+    #[test]
+    fn xmx_falls_back_without_fp16_or_the_matrix_shapes() {
+        // No shaderFloat16 (all three kernels use half types) or no f16 matrix shape: gemm_f_mm / attn_prefill_tile stay.
+        assert_eq!(XmxProbe { shader_f16: false, ..probe() }.gates(), (false, false), "no shaderFloat16: the _nofp16 kernels run");
+        assert_eq!(XmxProbe { shape_f16: false, ..probe() }.gates(), (false, true));
+        // No s8 matrix shape: gemmi_mm stays.
+        assert_eq!(XmxProbe { shape_i8: false, ..probe() }.gates(), (true, false));
+    }
+
+    #[test]
+    fn xmx_is_never_used_with_llama_numerics_or_on_other_hardware() {
+        assert_eq!(XmxProbe { llama_numerics: true, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { intel: false, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { wave64: true, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { coop: true, ..probe() }.gates(), (false, false));
+    }
+
+    #[test]
+    fn xmx_attention_needs_the_workgroup_and_shared_memory_to_fit() {
+        // head_dim 128 -> 512 invocations, 256 -> 1024.
+        assert!(xmx_attn_fits(128, 1024, 1024, Some(16 << 10), 32 << 10));
+        assert!(xmx_attn_fits(256, 1024, 1024, Some(16 << 10), 32 << 10));
+        assert!(!xmx_attn_fits(256, 512, 1024, Some(16 << 10), 32 << 10), "invocation limit 512 < 1024");
+        assert!(!xmx_attn_fits(256, 1024, 512, Some(16 << 10), 32 << 10), "workgroup size x 512 < 1024");
+        assert!(!xmx_attn_fits(128, 1024, 256, Some(16 << 10), 32 << 10), "workgroup size x 256 < 512");
+        assert!(!xmx_attn_fits(128, 1024, 1024, Some(40 << 10), 32 << 10), "shared memory");
+        assert!(!xmx_attn_fits(128, 1024, 1024, None, 32 << 10), "unknown shared memory size");
+        assert!(xmx_attn_fits(128, 1024, 1024, Some(32 << 10), 32 << 10), "exactly the limit fits");
+    }
+
+    // The two tests below run the XMX kernels on the device and compare them with the kernels they replace. They need
+    // an Intel Arc and STRATA_VK_XMX=1 / STRATA_VK_XMX_I8=1; without the flags (or on another device) they skip.
+    fn weights(ty: GgmlType, rows: usize, cols: usize, next: &mut dyn FnMut() -> u64) -> Vec<u8> {
+        let rb = (cols / ty.block_elems()) * ty.block_bytes();
+        let mut w = vec![0u8; rows * rb];
+        for blk in w.chunks_exact_mut(ty.block_bytes()) {
+            for b in blk.iter_mut() { *b = (next() >> 56) as u8; }
+            let d0 = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.04) + 0.005);
+            match ty {
+                GgmlType::Q6K => blk[208..210].copy_from_slice(&d0.to_le_bytes()),
+                GgmlType::Q4K | GgmlType::Q5K => {
+                    let dm = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.02) + 0.001);
+                    blk[0..2].copy_from_slice(&d0.to_le_bytes());
+                    blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                }
+                _ => blk[0..2].copy_from_slice(&d0.to_le_bytes()),
+            }
+        }
+        w
+    }
+    fn read_f32(vk: &Vk, b: &Buf, n: usize) -> Vec<f32> {
+        let mut out = vec![0f32; n];
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+        vk.dtoh(b, 0, dst).unwrap();
+        out
+    }
+    /// (largest |a - b|, largest |a|); NaN anywhere fails.
+    fn spread(a: &[f32], b: &[f32]) -> (f32, f32) {
+        assert!(a.iter().chain(b).all(|v| v.is_finite()), "non-finite output");
+        (a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max), a.iter().map(|x| x.abs()).fold(0.0, f32::max))
+    }
+
+    #[test]
+    fn vulkan_gemm_f_xmx_matches_gemm_f_mm() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        if !vk.0.xmx || !vk.0.mm { eprintln!("SKIP: gemm_f_xmx is off here (Intel Arc and STRATA_VK_XMX=1 needed)"); return; }
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        for &(ty, rows, cols) in &[(GgmlType::IQ2S, 192usize, 256usize), (GgmlType::IQ3XXS, 65, 256), (GgmlType::Q4K, 131, 512), (GgmlType::Q6K, 70, 256)] {
+            let w = weights(ty, rows, cols, &mut next);
+            let w_b = vk.alloc(w.len()).unwrap();
+            vk.htod(&w, &w_b, 0).unwrap();
+            let ws = vk.wspec(ty);
+            for &nd in &[1usize, 13, 40, 73, 200] {
+                let x: Vec<f32> = (0..nd * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+                let x_b = vk.alloc(x.len() * 4).unwrap();
+                vk.htod(to_bytes(&x), &x_b, 0).unwrap();
+                let (y_ref, y_got) = (vk.alloc(nd * rows * 4).unwrap(), vk.alloc(nd * rows * 4).unwrap());
+                let nk = (cols / 64) as u32;
+                let grid = [rows.div_ceil(64), nd.div_ceil(128), 1];
+                let args = |y: &Buf| -> [Box<dyn Arg>; 12] { [Box::new(0u64), Box::new(w_b.addr()), Box::new(x_b.addr()), Box::new(0u64), Box::new(y.addr()),
+                    Box::new(nd as u32), Box::new(cols as u32), Box::new(rows as u32), Box::new(rows as u32), Box::new(nk), Box::new(0i32), Box::new(1.0f32)] };
+                let a = args(&y_ref); let a: Vec<&dyn Arg> = a.iter().map(|b| &**b).collect();
+                vk.run("gemm_f_mm", &ws[..], grid, &a).unwrap();
+                let a = args(&y_got); let a: Vec<&dyn Arg> = a.iter().map(|b| &**b).collect();
+                vk.run("gemm_f_xmx", &ws[..], [grid[0], grid[1] * 4, 1], &a).unwrap();
+                let (d, m) = spread(&read_f32(&vk, &y_ref, nd * rows), &read_f32(&vk, &y_got, nd * rows));
+                assert!(d <= 4e-3 * m, "gemm_f_xmx differs from gemm_f_mm: {ty:?} rows={rows} nd={nd}: max diff {d} of max {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_gemmi_xmx_matches_gemmi_mm() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        if !vk.0.xmx_i8 || !vk.0.mm { eprintln!("SKIP: gemmi_xmx is off here (Intel Arc and STRATA_VK_XMX_I8=1 needed)"); return; }
+        let mut s = 0x0bad_cafe_1357_9bdfu64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        // (type, same bits as gemmi_mm expected): Q6_K and Q8_0 are bit-exact; the types with a min differ in the last bit.
+        for &(ty, rows, cols, exact) in &[(GgmlType::Q6K, 192usize, 256usize, true), (GgmlType::Q8_0, 130, 256, true), (GgmlType::Q4K, 131, 256, false), (GgmlType::Q5K, 67, 256, false)] {
+            let w = weights(ty, rows, cols, &mut next);
+            let w_b = vk.alloc(w.len()).unwrap();
+            vk.htod(&w, &w_b, 0).unwrap();
+            let ws = vk.wspec(ty);
+            for &nd in &[1usize, 13, 40, 73, 200] {
+                let x: Vec<f32> = (0..nd * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+                let x_b = vk.alloc(x.len() * 4).unwrap();
+                vk.htod(to_bytes(&x), &x_b, 0).unwrap();
+                let xq_b = vk.alloc(nd * (cols + cols / 8 + cols / 4)).unwrap();
+                vk.run("quant_q8", &[vk.0.llama], [nd, 1, 1], &[&x_b.addr(), &xq_b.addr(), &(cols as u32), &(cols as u32)]).unwrap();
+                let (y_ref, y_got) = (vk.alloc(nd * rows * 4).unwrap(), vk.alloc(nd * rows * 4).unwrap());
+                let nk = (cols / 64) as u32;
+                let grid = [rows.div_ceil(64), nd.div_ceil(128), 1];
+                for (name, y) in [("gemmi_mm", &y_ref), ("gemmi_xmx", &y_got)] {
+                    vk.run(name, &ws[..], grid, &[&0u64, &w_b.addr(), &xq_b.addr(), &0u64, &y.addr(), &(nd as u32), &(rows as u32), &(rows as u32), &nk, &0i32, &1.0f32]).unwrap();
+                }
+                let (d, m) = spread(&read_f32(&vk, &y_ref, nd * rows), &read_f32(&vk, &y_got, nd * rows));
+                if exact { assert_eq!(d, 0.0, "gemmi_xmx is not bit-exact with gemmi_mm: {ty:?} rows={rows} nd={nd}"); }
+                else { assert!(d <= 1e-3 * m, "gemmi_xmx differs from gemmi_mm: {ty:?} rows={rows} nd={nd}: max diff {d} of max {m}"); }
+            }
+        }
     }
 }
