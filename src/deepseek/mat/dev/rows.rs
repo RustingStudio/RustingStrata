@@ -87,7 +87,9 @@ impl Dev {
             if scr > 0 {
                 // The calls that use the scratch read their results back before they return: it is idle here.
                 let b = self.parts[0].be.alloc(scr)?;
+                let len = b.len();
                 *self.parts[0].scr.lock().unwrap() = b;
+                self.parts[0].acct.record_scr(len, self.parts[0].be.name());
             }
             Ok(true)
         })();

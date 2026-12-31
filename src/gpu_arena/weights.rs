@@ -12,7 +12,7 @@
 use crate::backend::{upload_type, Backend, Buf, GpuTensor};
 use crate::weights::Tensor;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// Default chunk size for dense weight arena sub-allocation (64 MiB).
 pub const WEIGHT_CHUNK: usize = 64 << 20;
@@ -49,7 +49,7 @@ pub fn offset_in_chunk(chunk: usize, used: usize, len: usize) -> Option<usize> {
 /// are counted once and non-owning `Buf::view` aliases are excluded.
 #[derive(Default)]
 pub struct OwnedAllocTracker {
-    seen: HashSet<usize>,
+    allocs: HashMap<usize, usize>,
     bytes: usize,
 }
 
@@ -60,12 +60,24 @@ impl OwnedAllocTracker {
         if buf.is_view() {
             return false;
         }
-        if self.seen.insert(buf.owner_key()) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.allocs.entry(buf.owner_key()) {
+            e.insert(charged_bytes);
             self.bytes = self.bytes.saturating_add(charged_bytes);
             true
         } else {
             false
         }
+    }
+
+    /// Remove a previously recorded owned allocation after confirmed release.
+    /// Returns the removed charged byte count, or `None` if `buf` is a view or not tracked.
+    pub fn remove(&mut self, buf: &Buf) -> Option<usize> {
+        if buf.is_view() {
+            return None;
+        }
+        let removed = self.allocs.remove(&buf.owner_key())?;
+        self.bytes = self.bytes.saturating_sub(removed);
+        Some(removed)
     }
 
     pub fn bytes(&self) -> usize {

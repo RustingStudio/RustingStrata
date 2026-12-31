@@ -107,6 +107,99 @@ pub(crate) mod dev {
     fn split_bytes(nt: usize, nh: usize, hd: usize, top: usize) -> usize {
         if nt <= SPLIT_ROWS { (4 * nt * nh * top.div_ceil(SPLIT_CHUNK) * (hd + 2)).next_multiple_of(16) } else { 0 }
     }
+    /// Observational per-part GPU allocation accounting reusing `gpu_arena::DeviceLedger`.
+    /// Never enforces admission, alters `Part.budget`/`Part.bytes`, or computes external pressure.
+    pub(crate) struct PartAcct {
+        pub(crate) ledger: crate::gpu_arena::DeviceLedger,
+        pub(crate) weight_allocs: crate::gpu_arena::weights::OwnedAllocTracker,
+        slab_allocated: usize,
+        slab_freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fixed_scratch_bytes: usize,
+        scr_bytes: std::sync::atomic::AtomicUsize,
+        fixed_stage_bytes: usize,
+        slots_bytes: std::sync::atomic::AtomicUsize,
+    }
+    impl PartAcct {
+        pub(crate) fn new(
+            total_vram_bytes: usize,
+            free_now: usize,
+            reserve_bytes: usize,
+            uma: bool,
+            strategy: crate::gpu_arena::StorageStrategy,
+        ) -> Self {
+            Self {
+                ledger: crate::gpu_arena::DeviceLedger::new(total_vram_bytes, free_now, reserve_bytes, uma, strategy),
+                weight_allocs: crate::gpu_arena::weights::OwnedAllocTracker::default(),
+                slab_allocated: 0,
+                slab_freed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fixed_scratch_bytes: 0,
+                scr_bytes: std::sync::atomic::AtomicUsize::new(0),
+                fixed_stage_bytes: 0,
+                slots_bytes: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn live_slab_bytes(&self) -> usize {
+            self.slab_allocated.saturating_sub(self.slab_freed.load(std::sync::atomic::Ordering::Relaxed))
+        }
+        fn sync_resident_dense(&mut self) {
+            let bytes = self.weight_allocs.bytes().saturating_add(self.live_slab_bytes());
+            self.ledger.set_category(crate::gpu_arena::BudgetCategory::ResidentDense, bytes);
+        }
+        fn record_weight_alloc(&mut self, buf: &Buf, gpu_name: &str) {
+            let charged = crate::gpu_arena::weights::standalone_alloc_bytes(buf.len(), gpu_name);
+            if self.weight_allocs.record(buf, charged) {
+                self.sync_resident_dense();
+            }
+        }
+        fn remove_weight_alloc(&mut self, buf: &Buf) {
+            if self.weight_allocs.remove(buf).is_some() {
+                self.sync_resident_dense();
+            }
+        }
+        fn record_slab_alloc(&mut self, charged: usize) {
+            self.slab_allocated = self.slab_allocated.saturating_add(charged);
+            self.sync_resident_dense();
+        }
+        fn record_fixed_scratch(&mut self, x_len: usize, y_len: usize, gpu_name: &str) {
+            let x = crate::gpu_arena::weights::standalone_alloc_bytes(x_len, gpu_name);
+            let y = crate::gpu_arena::weights::standalone_alloc_bytes(y_len, gpu_name);
+            self.fixed_scratch_bytes = x.saturating_add(y);
+            let scr = self.scr_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            self.ledger.set_category(crate::gpu_arena::BudgetCategory::PrefillScratch, self.fixed_scratch_bytes.saturating_add(scr));
+        }
+        pub(super) fn record_scr(&self, len: usize, gpu_name: &str) {
+            self.scr_bytes.store(crate::gpu_arena::weights::standalone_alloc_bytes(len, gpu_name), std::sync::atomic::Ordering::Relaxed);
+        }
+        fn record_fixed_staging(&mut self, stage_len: usize, gpu_name: &str) {
+            self.fixed_stage_bytes = crate::gpu_arena::weights::standalone_alloc_bytes(stage_len, gpu_name);
+            let slots = self.slots_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            self.ledger.set_category(crate::gpu_arena::BudgetCategory::Staging, self.fixed_stage_bytes.saturating_add(slots));
+        }
+        fn record_slots(&self, len: usize, gpu_name: &str) {
+            self.slots_bytes.store(crate::gpu_arena::weights::standalone_alloc_bytes(len, gpu_name), std::sync::atomic::Ordering::Relaxed);
+        }
+        pub(crate) fn snapshot(&self) -> crate::gpu_arena::DeviceLedger {
+            let mut snap = self.ledger.clone();
+            snap.set_category(
+                crate::gpu_arena::BudgetCategory::ResidentDense,
+                self.weight_allocs.bytes().saturating_add(self.live_slab_bytes()),
+            );
+            snap.set_category(
+                crate::gpu_arena::BudgetCategory::PrefillScratch,
+                self.fixed_scratch_bytes.saturating_add(self.scr_bytes.load(std::sync::atomic::Ordering::Relaxed)),
+            );
+            snap.set_category(
+                crate::gpu_arena::BudgetCategory::Staging,
+                self.fixed_stage_bytes.saturating_add(self.slots_bytes.load(std::sync::atomic::Ordering::Relaxed)),
+            );
+            snap
+        }
+    }
+    impl Default for PartAcct {
+        fn default() -> Self {
+            Self::new(0, 0, 0, false, crate::gpu_arena::StorageStrategy::Contiguous)
+        }
+    }
     pub(crate) struct Part {
         // Logical slot in Dev::parts. May differ from the physical --device index.
         index: usize,
@@ -126,6 +219,8 @@ pub(crate) mod dev {
         /// The chunk dense matrices (`upload_dense`) are carved from. Kept apart from `arena`: `release` frees whole
         /// `arena` chunks, and a dense matrix is never evicted.
         dense: Option<(Buf, usize)>,
+        /// Observational GPU Arena accounting for this device part (owned allocations only).
+        pub(crate) acct: PartAcct,
     }
     impl Part {
         fn resident_ptr(&self, id: u32) -> Option<u64> {
@@ -178,7 +273,14 @@ pub(crate) mod dev {
             free.pop_last();
         }
     }
-    pub struct SlabBuf { buf: Buf, bytes: usize, acct: usize, freed: std::sync::Arc<std::sync::atomic::AtomicUsize> }
+    pub struct SlabBuf {
+        buf: Buf,
+        bytes: usize,
+        acct: usize,
+        freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        charged: usize,
+        part_freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
     impl SlabBuf {
         pub fn addr(&self) -> u64 { self.buf.addr() }
         pub fn len(&self) -> usize { self.bytes }
@@ -186,6 +288,7 @@ pub(crate) mod dev {
     impl Drop for SlabBuf {
         fn drop(&mut self) {
             self.freed.fetch_add(self.acct, std::sync::atomic::Ordering::Relaxed);
+            self.part_freed.fetch_add(self.charged, std::sync::atomic::Ordering::Relaxed);
         }
     }
     #[derive(Clone)]
@@ -744,16 +847,21 @@ pub(crate) mod dev {
                 Err(e) => { crate::say!("GPU {d}: {e:#}; running without it"); return None; }
             }
         }
-        let free: Vec<usize> = bes.iter().map(|b| b.mem_info().map_or(1, |m| m.0.max(1))).collect();
+        let info: Vec<(usize, usize)> = bes.iter().map(|b| b.mem_info().unwrap_or((1, 0))).collect();
+        let free: Vec<usize> = info.iter().map(|m| m.0.max(1)).collect();
         let used0 = bes.first().and_then(|b| b.mem_used()).unwrap_or(0);
         let total: usize = free.iter().sum();
         let mut cache_limit = 0;
-        let mut parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
+        let mut parts = bes.into_iter().zip(&info).enumerate().map(|(i, (be, &(f_raw, total_vram)))| {
+            let f = f_raw.max(1);
             // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
             // that much free. State, K/V and prompt scratch come later and live outside the budget.
             if crate::backend::margin_floor() { be.set_vram_margin(margin_of(i)); }
             // Room for a prefill chunk of activations and outputs, so row batches reuse them instead of allocating per expert.
             let (x, y, stage) = (be.alloc(4 * SCRATCH).ok()?, be.alloc(4 * SCRATCH).ok()?, be.alloc(STAGE).ok()?);
+            let mut acct = PartAcct::new(total_vram, f, margin_of(i), be.is_uma(), crate::gpu_arena::StorageStrategy::Contiguous);
+            acct.record_fixed_scratch(x.len(), y.len(), be.name());
+            acct.record_fixed_staging(stage.len(), be.name());
             let budget = match gb {
                 Some(g) => (g * 1e9 * f as f64 / total as f64) as usize,
                 None => (f.saturating_sub(56 << 20) as f64 * frac(f)) as usize,
@@ -772,7 +880,7 @@ pub(crate) mod dev {
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { index: i, device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None })
+            Some(Part { index: i, device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None, acct })
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
@@ -801,7 +909,12 @@ pub(crate) mod dev {
         // 16-byte sections: float4 loads (deltanet_seq)
         let offs = sizes.iter().map(|s| { n += s.next_multiple_of(16); n - s.next_multiple_of(16) }).collect();
         let mut scr = p.scr.lock().unwrap();
-        if scr.len() < n { *scr = Buf::new(0, 0, ()); *scr = big_alloc(&*p.be, n).ok()?; }
+        if scr.len() < n {
+            *scr = Buf::new(0, 0, ());
+            p.acct.record_scr(0, p.be.name());
+            *scr = big_alloc(&*p.be, n).ok()?;
+            p.acct.record_scr(scr.len(), p.be.name());
+        }
         Some((scr.clone(), offs))
     }
     /// The expert cache's VRAM on a Vulkan card whose prompts borrow it (`Dev::tier_open`). The cache's slots come
@@ -961,6 +1074,10 @@ pub(crate) mod dev {
                     std::mem::take(&mut p.hits), std::mem::take(&mut p.fills));
             }
         }
+        /// Read-only observational GPU Arena ledger snapshots, one per device allocation domain (`Part`).
+        pub fn ledger_snapshots(&self) -> Vec<crate::gpu_arena::DeviceLedger> {
+            self.parts.iter().map(|p| p.acct.snapshot()).collect()
+        }
         pub fn info(&self) -> (&'static str, usize, usize) { (self.parts[0].be.name(), self.ex.len(), self.bytes()) }
         /// Bytes still available under the expert budget (plain weights already subtracted).
         pub fn budget_left(&self) -> usize {
@@ -986,7 +1103,9 @@ pub(crate) mod dev {
             let b = p.be.alloc(data.len()).ok()?;
             if p.be.htod(data, &b, 0).is_err() { return None; }
             if d == 0 { p.bytes += data.len(); }
-            let arc = std::sync::Arc::new(SlabBuf { buf: b, bytes: data.len(), acct: if d == 0 { data.len() } else { 0 }, freed: self.freed.clone() });
+            let charged = crate::gpu_arena::weights::standalone_alloc_bytes(b.len(), p.be.name());
+            p.acct.record_slab_alloc(charged);
+            let arc = std::sync::Arc::new(SlabBuf { buf: b, bytes: data.len(), acct: if d == 0 { data.len() } else { 0 }, freed: self.freed.clone(), charged, part_freed: p.acct.slab_freed.clone() });
             if let Some(k) = cache_key {
                 self.slabs.retain(|_, v| v.strong_count() > 0);
                 self.slabs.insert(k, std::sync::Arc::downgrade(&arc));
@@ -1001,7 +1120,9 @@ pub(crate) mod dev {
             if let Ok((free, _)) = p.be.mem_info() && free < bytes + free_reserve { return None; }
             let b = p.be.alloc(bytes).ok()?;
             p.bytes += bytes;
-            Some(std::sync::Arc::new(SlabBuf { buf: b, bytes, acct: bytes, freed: self.freed.clone() }))
+            let charged = crate::gpu_arena::weights::standalone_alloc_bytes(b.len(), p.be.name());
+            p.acct.record_slab_alloc(charged);
+            Some(std::sync::Arc::new(SlabBuf { buf: b, bytes, acct: bytes, freed: self.freed.clone(), charged, part_freed: p.acct.slab_freed.clone() }))
         }
         /// The GPU that takes `len` more bytes of plain weights: the current one while they fit, then the next; the last takes all.
         pub fn pick(&mut self, len: usize) -> usize {
@@ -1039,6 +1160,7 @@ pub(crate) mod dev {
             let p = &mut self.parts[d];
             let t = p.be.upload_with_use(&Tensor { ty, cols, rows, data, scale }, crate::backend::WeightUse::Matrix).ok()?;
             p.bytes += data.len();
+            p.acct.record_weight_alloc(t.buf(), p.be.name());
             p.ts.push(t);
             if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
             let id = (d as u32) << SHIFT | (p.ts.len() as u32 - 1);
@@ -1098,11 +1220,12 @@ pub(crate) mod dev {
                     }
                 };
                 p.bytes += n;
+                p.acct.record_weight_alloc(&b, p.be.name());
                 p.arena.push((b, 0));
             }
             let (chunk, used) = p.arena.last_mut().unwrap();
             // The slice keeps the chunk alive: it is freed once `release` dropped the chunk and every slice of it.
-            let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
+            let view = chunk.view(*used, data.len()).ok()?;
             *used += len;
             if p.be.htod(data, &view, 0).is_err() { refuse(2); return None; }
             p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
@@ -1124,10 +1247,11 @@ pub(crate) mod dev {
                 let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
                 let b = p.be.alloc(n).ok()?;
                 p.bytes += n;
+                p.acct.record_weight_alloc(&b, p.be.name());
                 p.dense = Some((b, 0));
             }
             let (chunk, used) = p.dense.as_mut().unwrap();
-            let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
+            let view = chunk.view(*used, data.len()).ok()?;
             p.be.htod(data, &view, 0).ok()?;
             *used += len;
             p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
@@ -1227,8 +1351,10 @@ pub(crate) mod dev {
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
         /// Give the lent slots' VRAM back to the arena (`lend`); `restore` takes slots for them again.
         pub fn lent_free(&mut self) {
+            let Some(p) = self.parts.first_mut() else { self.lent.clear(); return; };
             for (_, _, t, _, _) in &mut self.lent {
-                *t = GpuTensor::new(t.ty, t.rows, t.cols, Buf::new(0, 0, ())).with_scale(t.scale);
+                let old = std::mem::replace(t, GpuTensor::new(t.ty, t.rows, t.cols, Buf::new(0, 0, ())).with_scale(t.scale));
+                p.acct.remove_weight_alloc(old.buf());
             }
         }
         /// Move the resident experts of the arena down into its lowest free slots, highest address first, until none
@@ -1248,7 +1374,8 @@ pub(crate) mod dev {
                 // The copy must have run before the old slot is handed out again.
                 if p.be.sync().is_err() { break; }
                 let (ty, rows, cols, scale) = (p.ts[at].ty, p.ts[at].rows, p.ts[at].cols, p.ts[at].scale);
-                p.ts[at] = GpuTensor::new(ty, rows, cols, b).with_scale(scale);
+                let old = std::mem::replace(&mut p.ts[at], GpuTensor::new(ty, rows, cols, b).with_scale(scale));
+                p.acct.remove_weight_alloc(old.buf());
                 moved += n;
             }
             if moved > 0 { self.res_gen += 1; }
@@ -1313,12 +1440,15 @@ pub(crate) mod dev {
             let ms: Vec<&[u8]> = lent.iter().map(|x| slice(x.1, x.2.bytes())).chain(more.iter().map(|x| slice(x.0, x.1))).collect();
             let mut done = 0;
             for (x, m) in lent.into_iter().zip(ms.iter()) {
-                let (i, k, t, now, uses) = x;
+                let (i, k, old_t, now, uses) = x;
+                // Drop old standalone charge whether `lent_free` ran or `slot_or_alloc`/`htod` fails.
+                self.parts[0].acct.remove_weight_alloc(old_t.buf());
                 // `lent_free` gave its slot back.
                 let Ok(b) = slot_or_alloc(&*self.parts[0].be, m.len()) else { continue };
-                let t = GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale);
+                let t = GpuTensor::new(old_t.ty, old_t.rows, old_t.cols, b).with_scale(old_t.scale);
                 if self.parts[0].be.htod(m, t.buf(), 0).is_err() { continue; }
                 let p = &mut self.parts[0];
+                if !in_tier(t.ptr) { p.acct.record_weight_alloc(t.buf(), p.be.name()); }
                 p.ts[(i & (1 << SHIFT) - 1) as usize] = t;
                 p.bytes += m.len();
                 self.slot_charges.insert(i, m.len());
@@ -1332,6 +1462,7 @@ pub(crate) mod dev {
                 let Ok(b) = slot_or_alloc(&*p.be, m.len()) else { break };
                 if p.be.htod(m, &b, 0).is_err() { break; }
                 let p = &mut self.parts[0];
+                if !in_tier(b.addr()) { p.acct.record_weight_alloc(&b, p.be.name()); }
                 p.ts.push(GpuTensor::new(x.2, x.3, x.4, b).with_scale(x.5));
                 p.bytes += m.len();
                 let id = p.ts.len() as u32 - 1;
@@ -1434,7 +1565,10 @@ pub(crate) mod dev {
         pub fn free_stream_slots(&self) {
             let Some(p) = self.parts.first() else { return };
             let mut b = p.slots.lock().unwrap();
-            if b.len() > 0 && p.be.sync().is_ok() { *b = Buf::new(0, 0, ()); }
+            if b.len() > 0 && p.be.sync().is_ok() {
+                *b = Buf::new(0, 0, ());
+                p.acct.record_slots(0, p.be.name());
+            }
         }
         /// Free a prompt's scratch (`prepare_nemo_chunk`) before the expert cache takes its room back.
         pub fn finish_nemo_chunk(&self) {
@@ -1442,11 +1576,18 @@ pub(crate) mod dev {
             let _ = p.be.sync();
             *self.nemo_scratch.lock().unwrap() = None;
             *p.scr.lock().unwrap() = Buf::new(0, 0, ());
+            p.acct.record_scr(0, p.be.name());
         }
         /// Drop the lent slots without copying them back (their model goes away).
         pub fn forget_lent(&mut self) {
             if !self.lent.is_empty() { self.res_gen += 1; }
-            self.lent.clear();
+            if let Some(p) = self.parts.first_mut() {
+                for (_, _, t, _, _) in self.lent.drain(..) {
+                    p.acct.remove_weight_alloc(t.buf());
+                }
+            } else {
+                self.lent.clear();
+            }
             self.lending = false;
             self.tier_grow();
         }
@@ -1494,13 +1635,15 @@ pub(crate) mod dev {
                     // The slot index stays taken: tensor ids are positions in `ts`.
                     let t = &mut self.parts[d].ts[(i & (1 << SHIFT) - 1) as usize];
                     let old = std::mem::replace(t, GpuTensor::new(t.ty, 0, 0, Buf::new(0, 0, ())));
+                    self.parts[d].acct.remove_weight_alloc(old.buf());
                     let recorded = self.slot_charges.remove(&i);
                     if in_chunk(old.ptr).is_none() {
                         standalone_freed += recorded.unwrap_or_else(|| old.bytes());
                     }
                 }
                 if let Some(pos) = self.parts[d].arena.iter().position(|(b, _)| b.addr() == addr) {
-                    self.parts[d].arena.remove(pos);
+                    let (b, _) = self.parts[d].arena.remove(pos);
+                    self.parts[d].acct.remove_weight_alloc(&b);
                     freed += len;
                 } else {
                     freed += standalone_freed;
@@ -2765,7 +2908,10 @@ pub(crate) mod dev {
             }
             let slots = if ng > 0 {
                 let mut b = p.slots.lock().unwrap();
-                if b.len() < 3 * SLOT { *b = p.be.alloc(3 * SLOT).ok().unwrap_or(Buf::new(0, 0, ())); }
+                if b.len() < 3 * SLOT {
+                    *b = p.be.alloc(3 * SLOT).ok().unwrap_or(Buf::new(0, 0, ()));
+                    p.acct.record_slots(b.len(), p.be.name());
+                }
                 if b.len() < 3 * SLOT { return None; }
                 Some(b.clone())
             } else { None };
@@ -2926,7 +3072,7 @@ pub(crate) mod dev {
                 let len = bytes.next_multiple_of(CHUNK_ALIGN);
                 if !cur.as_ref().is_some_and(|(c, used)| used + len <= c.len()) { *cur = Some((p.be.alloc(SMALL_CHUNK).ok()?, 0)); }
                 let (chunk, used) = cur.as_mut().unwrap();
-                let view = Buf::new(chunk.addr() + *used as u64, bytes, chunk.clone());
+                let view = chunk.view(*used, bytes).ok()?;
                 *used += len;
                 view
             };
@@ -3791,6 +3937,10 @@ pub fn chain_ok(nh: usize, hd: usize, w: usize, vd: usize, n_rot: usize, qr: usi
 pub fn dev_pick(len: usize) { if let Some(d) = dev::get() { d.lock().unwrap().pick(len); } }
 /// `dev::free`, for a server that changes models.
 pub fn dev_free() { dev::free() }
+/// Read-only observational GPU Arena ledger snapshots for open `deepseek::mat::Dev` parts.
+pub fn dev_ledgers() -> Vec<crate::gpu_arena::DeviceLedger> {
+    dev::opened().map_or_else(Vec::new, |d| d.lock().unwrap().ledger_snapshots())
+}
 /// `dev::set_margin`: the VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in
 /// `--device` order).
 pub fn dev_set_margin(margins: &[usize]) { dev::set_margin(margins) }
