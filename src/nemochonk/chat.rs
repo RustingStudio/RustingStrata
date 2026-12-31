@@ -226,8 +226,7 @@ pub enum Part { Think, Text, Call }
 
 /// Splits reply tokens into parts and text pieces, as llama.cpp's Ministral 3 parser: `[THINK]` as the first token
 /// opens the reasoning, `[/THINK]` closes it, each `[TOOL_CALLS]` token starts a call (an empty piece of the call part;
-/// the call's text follows). Other markers are text. The text of each part is decoded as a whole, so a piece never
-/// ends inside a character. The whitespace right after `[/THINK]` is dropped.
+/// the call's text follows). Other markers are text. A piece never ends inside a character. The whitespace right after `[/THINK]` is dropped.
 struct Parts { marks: [Option<u32>; 3], part: Part, buf: Vec<u32>, shown: usize, first: bool, lead: bool }
 
 impl Parts {
@@ -250,12 +249,10 @@ impl Parts {
             return p != Part::Call || piece(p, "");
         }
         self.buf.push(t);
-        let s = tok.decode(&self.buf).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > self.shown && s.is_char_boundary(self.shown) {
-            let mut p = &s[self.shown..];
+        if let Some(s) = tok.next_piece(&self.buf, &mut self.shown).unwrap_or_default() {
+            let mut p = s.as_str();
             if self.lead { p = p.trim_start(); self.lead = p.is_empty(); }
             if !p.is_empty() && !piece(self.part, p) { return false; }
-            self.shown = s.len();
         }
         true
     }

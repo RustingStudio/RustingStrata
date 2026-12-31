@@ -90,11 +90,9 @@ pub fn generate_images(g: &Gguf, text: &str, n: usize, images: &[String], mmproj
         if eos.contains(&next) { break; }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
+        if let Some(s) = tok.next_piece(&out, &mut shown)? {
+            print!("{s}");
             std::io::stdout().flush()?;
-            shown = s.len();
         }
         if i + 1 < n { logits = m.step(next); }
     }
@@ -140,11 +138,9 @@ pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, think: bool, imag
             if eos.contains(&next) { break; }
             out.push(next);
             crate::term::decoded(1);
-            let s = tok.decode(&out)?;
-            if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-                print!("{}", &s[shown..]);
+            if let Some(s) = tok.next_piece(&out, &mut shown)? {
+                print!("{s}");
                 std::io::stdout().flush()?;
-                shown = s.len();
             }
             if i + 1 < n { logits = m.step(next); }
         }
@@ -210,17 +206,14 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
             if eos.contains(&next) { done = "stop"; break; }
             out.push(next);
             crate::term::decoded(1);
-            let s = tok.decode(&out).unwrap_or_default();
-            if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-                let t = hold.push(&s[shown..]);
-                shown = s.len();
+            if let Some(s) = tok.next_piece(&out, &mut shown).unwrap_or_default() {
+                let t = hold.push(&s);
                 if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
                 if hold.stopped { break; }
             }
             if i + 1 < n { logits = m.step(next); }
         }
-        let s = tok.decode(&out).unwrap_or_default();
-        if s.len() > shown && s.is_char_boundary(shown) { hold.push(&s[shown..]); }
+        hold.push(&tok.decode(&out[shown..]).unwrap_or_default());
         let calls = if tools { Template::Ds.parse_calls(&hold.text, &q.tools) } else { None };
         let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {

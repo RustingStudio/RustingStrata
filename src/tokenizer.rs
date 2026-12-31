@@ -293,6 +293,15 @@ impl Tokenizer {
         self.inner.decode(ids, false).map_err(|e| anyhow!("{e}"))
     }
 
+    /// The text of the reply tokens `ids[*shown..]`, those not out yet, once it ends on a whole character; `shown` then moves behind them.
+    /// Only these are decoded: the whole reply at each token would cost more the longer it gets.
+    pub fn next_piece(&self, ids: &[u32], shown: &mut usize) -> anyhow::Result<Option<String>> {
+        let s = self.decode(&ids[*shown..])?;
+        if s.ends_with('\u{FFFD}') { return Ok(None); }
+        *shown = ids.len();
+        Ok((!s.is_empty()).then_some(s))
+    }
+
     pub fn eos_ids(&self) -> Vec<u32> { self.eos.clone() }
 
     pub fn vocab_size(&self) -> usize { self.inner.get_vocab_size(true) }
@@ -308,6 +317,66 @@ mod tests {
         assert_eq!(super::gpt2_byte('\u{100}'), Some(0));
         assert_eq!(super::gpt2_byte('\u{143}'), Some(173));  // the last of the 68 remapped bytes
         assert_eq!(super::gpt2_byte('\u{144}'), None);
+    }
+
+    /// `next_piece` gives the pieces that decoding the whole reply at each token gave: for text whose characters take several tokens, for a
+    /// reply cut inside one, and (tokens as bytes) for bytes that are no text at all. A stop string is found at the same token.
+    #[test]
+    fn a_reply_comes_in_the_pieces_of_the_whole_text() {
+        use crate::gguf::{Gguf, Value};
+        let whole = |tok: &super::Tokenizer, ids: &[u32]| {
+            let (mut shown, mut all) = (0, vec![]);
+            for n in 1..=ids.len() {
+                let s = tok.decode(&ids[..n]).unwrap();
+                let new = !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown);
+                all.push(new.then(|| s[shown..].to_string()));
+                if new { shown = s.len(); }
+            }
+            all
+        };
+        let check = |tok: &super::Tokenizer, ids: &[u32]| {
+            let mut shown = 0;
+            let got: Vec<_> = (1..=ids.len()).map(|n| tok.next_piece(&ids[..n], &mut shown).unwrap()).collect();
+            let want = whole(tok, ids);
+            assert_eq!(got, want, "{ids:?}");
+            let stop = |pieces: &[Option<String>]| {
+                let mut h = crate::chat::Hold::new(false, vec!["ß 中".into()]);
+                let at = pieces.iter().position(|p| { if let Some(p) = p { h.push(p); } h.stopped });
+                (at, h.text)
+            };
+            assert_eq!(stop(&got), stop(&want));
+            got.iter().flatten().count()
+        };
+        let text = "Grüße: 2 + 2 = 4,\n\tß 中文字 und 😀👩\u{200D}🚀 e\u{301} \u{FFFD}! Ende";
+        let mut g = Gguf::open(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tekken-tokenizer.gguf")).unwrap();
+        let bytes = super::Tokenizer::from_gguf(&g).unwrap();
+        // Gemma's kind: spaces as U+2581, a character that is not in the vocabulary as tokens <0xXX>.
+        let mut vocab: Vec<String> = ["<unk>", "<eos>"].map(String::from).to_vec();
+        vocab.extend((0..256).map(|b| format!("<0x{b:02X}>")));
+        vocab.extend(('!'..='~').map(String::from));
+        vocab.extend(["\u{2581}", "ü", "ß", "e\u{301}", "\n"].map(String::from));
+        let n = vocab.len();
+        g.meta = [("model", Value::Str("gemma4".into())), ("tokens", Value::Arr(vocab.into_iter().map(Value::Str).collect())), ("merges", Value::Arr(vec![])),
+            ("token_type", Value::Arr((0..n).map(|i| Value::U32(if i < 2 { 3 } else { 1 })).collect())), ("eos_token_id", Value::U32(1))]
+            .into_iter().map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)).collect();
+        let fallback = super::Tokenizer::from_gguf(&g).unwrap();
+        for tok in [&bytes, &fallback] {
+            let ids = tok.encode(text).unwrap();
+            assert_eq!(tok.decode(&ids).unwrap(), text);
+            assert!(ids.len() > check(tok, &ids), "a character of several tokens waits for its last");
+            for n in 0..ids.len() { check(tok, &ids[..n]); }
+        }
+        // The one difference: a byte already out, then a byte that makes no text of the run. The whole reply then decodes that first byte anew
+        // and the old method sent nothing more.
+        let ids = ["<0x41>", "<0xE4>", "x"].map(|t| fallback.token_id(t).unwrap());
+        assert_eq!(whole(&fallback, &ids), [Some("A".into()), None, None]);
+        let mut shown = 0;
+        assert_eq!([1, 2, 3].map(|n| fallback.next_piece(&ids[..n], &mut shown).unwrap()), [Some("A".into()), None, Some("\u{FFFD}x".into())]);
+        let mut r = 1u64;
+        for _ in 0..200 {
+            let ids: Vec<u32> = (0..60).map(|_| { r ^= r << 13; r ^= r >> 7; r ^= r << 17; (r % bytes.vocab_size() as u64) as u32 }).collect();
+            check(&bytes, &ids);
+        }
     }
 
     #[test]

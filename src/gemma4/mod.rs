@@ -517,11 +517,7 @@ fn decode_greedy(
     let done = greedy_run(m, lim, logits, stop, n, &mut |next| {
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if s.ends_with('\u{FFFD}') || s.len() <= shown || !s.is_char_boundary(shown) { return true; }
-        let ok = emit(&s[shown..]);
-        shown = s.len();
-        ok
+        tok.next_piece(&out, &mut shown).unwrap_or_default().is_none_or(|s| emit(&s))
     });
     (out, done)
 }
@@ -569,12 +565,7 @@ pub fn decode_turn(
         if stop.contains(&next) { done = "stop"; break; }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            let ok = emit(&s[shown..]);
-            shown = s.len();
-            if !ok { done = "stop"; break; }
-        }
+        if let Some(s) = tok.next_piece(&out, &mut shown).unwrap_or_default() && !emit(&s) { done = "stop"; break; }
         if i + 1 < n {
             match carry.take() {
                 // The sampler took the draft: its logits are the next ones, and the model has already fed it.
@@ -631,12 +622,7 @@ fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, logit
             if let Some(&f) = forced.get(i) { next = f; }
             if eos.contains(&next) { break; }
             out.push(next);
-            let s = tok.decode(&out)?;
-            if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-                print!("{}", &s[shown..]);
-                std::io::stdout().flush()?;
-                shown = s.len();
-            }
+            if let Some(s) = tok.next_piece(&out, &mut shown)? { print!("{s}"); std::io::stdout().flush()?; }
             if i + 1 < n { logits = m.step(next); }
         }
     }

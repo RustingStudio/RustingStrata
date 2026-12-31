@@ -114,11 +114,7 @@ fn decode(m: &mut KolibriModel, tok: &Tokenizer, lim: &mut Option<crate::grammar
         if eos.contains(&next) { return (out, true); }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            if !piece(&s[shown..]) { break; }
-            shown = s.len();
-        }
+        if let Some(s) = tok.next_piece(&out, &mut shown).unwrap_or_default() && !piece(&s) { break; }
         if i + 1 < n { logits = m.step(next); }
     }
     (out, false)
