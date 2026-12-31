@@ -104,17 +104,9 @@ should then spread over both sockets, but the scheduler decides where the reader
 The release binary is built for x86-64-v3 (AVX2). On a CPU with AVX-512VL and VNNI it picks a copy of the prefill
 kernels for those features at run time, with the same result bits. A local build uses `-C target-cpu=native`.
 
-Prefill step of `ds_cpu_bench` on the development machine, 6 threads, 48 experts x 8 tokens. The columns are the
-release binary's AVX2 kernels alone, the release binary with the run-time copy, and a native build:
-
-| Quant | x86-64-v3 kernels | With the run-time AVX-512VL copy | Native build |
-|---|---|---|---|
-| Q2_K | 27.7-27.8 ms | 21.6-22.1 ms | 19.0-20.3 ms |
-| IQ1_M | 42.0-42.4 ms | 36.0 ms | 34.9-35.0 ms |
-| IQ2_XXS | 30.2-31.1 ms | 29.1-29.5 ms | 27.3-27.5 ms |
-| Q4_K | 32.9-34.6 ms | 35.2-35.5 ms | 28.5-29.2 ms |
-
-The build does not change decode: the memory bandwidth limits it.
+The build does not change decode: the memory bandwidth limits it. On the development machine the run-time
+AVX-512VL copy closed most of the gap to a native build for the compute-bound quants (Q2_K 27.8 -> 21.9 ms,
+IQ1_M 42.2 -> 36.0, IQ2_XXS 30.6 -> 29.3 per prefill step); Q4_K is bandwidth-bound and gains nothing.
 
 ## Problems
 

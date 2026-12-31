@@ -760,7 +760,8 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
   It was checked against llama.cpp only up to a 1425-token prompt.
 - Tool calls work in `serve`, but this path was not run against the model itself.
 - The experts that miss VRAM are read from the GGUF, so decode speed moves with the page cache. See
-  [BENCHMARKS.md](BENCHMARKS.md).
+  [BENCHMARKS.md](BENCHMARKS.md). Multi-GPU setups (2x L40S and similar) are in
+  [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md).
 
 ## GLM-5.3-Flash (UD-Q2_K_XL, 119 GB)
 
