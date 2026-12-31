@@ -1387,11 +1387,13 @@ impl<'a> RaonModel<'a> {
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         if chunk > 1 && !self.trace {
             for c in head.chunks(chunk) {
+                if crate::serve::prefill_cancelled() { return vec![]; }
                 self.prefill_chunk(c);
                 crate::term::prefilled(c.len());
             }
         } else {
             for &t in head {
+                if crate::serve::prefill_cancelled() { return vec![]; }
                 self.step_opt(t, false);
                 crate::term::prefilled(1);
             }

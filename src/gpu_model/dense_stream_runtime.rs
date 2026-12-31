@@ -241,6 +241,12 @@ impl GpuModel<'_> {
         if let Some(s) = self.stream.as_mut() {
             s.in_operation = false;
         }
+        // A stopped prompt ended between complete forwards. Drain and reset the
+        // sequence here so the next request can enter check_stream_ready normally.
+        if result.as_ref().is_err_and(|e| e.is::<crate::serve::ClientGone>()) {
+            self.reset()?;
+            return result;
+        }
         result.map_err(|error| {
             let (join_err, sync_err) = self.drain_stream_queues();
             let drain_err = join_err.or(sync_err);

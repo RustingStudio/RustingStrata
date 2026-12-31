@@ -6827,8 +6827,8 @@ impl Client {
         let (logits, reused, s, started) = loop {
             match r.recv_timeout(Duration::from_millis(250)) {
                 Ok(x) => break x?,
-                // A client that left is flagged, and the wait goes on: the model drops the chat if it is still queued
-                // (the channel closes), or sends its slot if the prefill already started, which `handle` then frees.
+                // The worker drops queued jobs and checks active prompts between chunks.
+                // Keep waiting so a slot handed off just as the client left is still freed.
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => if !gone.load(Relaxed) && self.conn.as_ref().is_some_and(serve::gone) {
                     gone.store(true, Relaxed);
                 },
@@ -7216,31 +7216,33 @@ impl Serving {
                                     g.set_slot_cvec(*sl, *cvec)?;
                                     list.push((*sl, *owner, &ids[..], *sys, *keep));
                                 }
-                                g.prefill_slots(&list, &mut between)
+                                g.prefill_slots_cancellable(&list, &mut between, &|i| {
+                                    matches!(&adm[i].1, Job::Chat { gone, .. } if gone.load(Relaxed))
+                                })
                             })();
                             match prefill_res {
-                                Ok(v) => v.into_iter().map(Ok).collect(),
+                                Ok(v) => v,
                                 Err(e) => adm.iter().map(|_| Err(serve::copy_err(&e))).collect(),
                             }
                         } else {
                             match &adm[0] {
-                                (sl, Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. }) => {
+                                (sl, Job::Chat { ids, sys, keep, owner, gone, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    #[cfg(feature = "cvec")]
-                                    let r = g.set_slot_cvec(*sl, *cvec).and_then(|()| g.prefill_cached_with(ids, *sys, *keep, &mut between));
-                                    #[cfg(not(feature = "cvec"))]
-                                    let r = g.prefill_cached_with(ids, *sys, *keep, &mut between);
-                                    vec![r]
+                                    vec![serve::PrefillWatch::Flag(gone.clone()).run(|| {
+                                        #[cfg(feature = "cvec")]
+                                        g.set_slot_cvec(*sl, *cvec)?;
+                                        g.prefill_cached_with(ids, *sys, *keep, &mut between)
+                                    })]
                                 }
-                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, #[cfg(feature = "cvec")] cvec, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, gone, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    #[cfg(feature = "cvec")]
-                                    let r = g.set_slot_cvec(*sl, *cvec).and_then(|()| g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between));
-                                    #[cfg(not(feature = "cvec"))]
-                                    let r = g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between);
-                                    vec![r]
+                                    vec![serve::PrefillWatch::Flag(gone.clone()).run(|| {
+                                        #[cfg(feature = "cvec")]
+                                        g.set_slot_cvec(*sl, *cvec)?;
+                                        g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)
+                                    })]
                                 }
                                 _ => unreachable!(),
                             }
@@ -8253,6 +8255,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         st.record(last);
                         Ok(())
                     }
+                    Err(err) if err.is::<serve::ClientGone>() => {
+                        st.finish_request();
+                        detail!("request {i}: client disconnected during prefill");
+                        Ok(())
+                    }
                     Err(err) => {
                         say!("request: {err:#}");
                         let b = serve::error_reply(&w, head_sent || req.head_out.get(), &err);
@@ -8408,6 +8415,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     None => r.chat(ids.clone(), &hist_ids,
                                    if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
                 });
+                let run = || serve::PrefillWatch::socket(&w)?.run(run);
                 let (chat_ids, chat_logits, chat_cached) = if progress {
                     let first = chunk(json!({"role": "assistant", "content": null}), None);
                     serve::alive_progress(&w, live_prompt_len, first, run)

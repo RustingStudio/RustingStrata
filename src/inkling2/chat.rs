@@ -582,7 +582,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             pick_prefix_reuse(&ids, live_toks, &cands)
         };
         let mut new_marks: Vec<(Checkpoint, Vec<u64>)> = Vec::new();
-        let (keep, logits) = crate::serve::alive_prompt(c, q, name, ids.len(), || match kind {
+        let result = crate::serve::read_prompt(c, q, name, ids.len(), || Ok(match kind {
             PrefixChoice::Exact => {
                 let (ck, logits) = exact.unwrap();
                 m.restore(ck);
@@ -609,6 +609,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
                     let mut prev = 0usize;
                     for cut in &cuts {
                         m.prefill_embds(&seq[prev..*cut]);
+                        crate::serve::check_prefill()?;
                         new_marks.push((m.checkpoint(), hashes.clone()));
                         prev = *cut;
                     }
@@ -618,7 +619,13 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
                     (0, m.prefill_embds(&seq))
                 }
             }
-        });
+        }));
+        let (keep, logits) = result.inspect_err(|_| {
+            m.reset();
+            turn_ckpt = None;
+            ck_marks.clear();
+            cur_imgs.clear();
+        })?;
         if kind == PrefixChoice::Reset {
             ck_marks = new_marks;
         } else if kind == PrefixChoice::Checkpoint {

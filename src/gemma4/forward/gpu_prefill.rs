@@ -85,6 +85,7 @@ impl GpuG4 {
         let c = chunk.min(pf.c).max(1);
         pf.staged.set(0);
         for a in (0..nt).step_by(c) {
+            if crate::serve::prefill_cancelled() { break; }
             let b = (a + c).min(nt);
             {
                 let Self { drop, layers, be, swa_compact, swa_cap, .. } = self;

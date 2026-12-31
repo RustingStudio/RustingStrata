@@ -431,15 +431,18 @@ impl<'a> Model<'a> {
             rollback::commit_rollback(st);
         }
         if tokens.len() < 2 || !self.batched_prefill() {
-            return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
+            return tokens.iter().take_while(|_| !crate::serve::prefill_cancelled()).map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
         let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32);
         if self.cfg.hc_n > 0 { return self.prefill_hc(st, tokens, chunk, done); }
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
+            if crate::serve::prefill_cancelled() { return vec![]; }
             let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
             for il in 0..self.cfg.n_layer {
+                // A CPU chunk can take seconds. Discard its partially updated layers together.
+                if crate::serve::prefill_cancelled() { st.reset(&self.cfg); return vec![]; }
                 self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope);
                 for x in &mut xs { self.apply_cvec(x, il, 1); }
             }
@@ -587,10 +590,13 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
+            if crate::serve::prefill_cancelled() { return vec![]; }
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
             let mut rs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t).repeat(c.hc_n)).collect();
             let embs: Vec<Vec<f32>> = ts.iter().map(|&t| self.ple_embed(&mut st.ple_prev, t)).collect();
             for il in 0..c.n_layer {
+                // A CPU chunk can take seconds. Discard its partially updated layers together.
+                if crate::serve::prefill_cancelled() { st.reset(&self.cfg); return vec![]; }
                 if self.w.layer(il, "ple_key.weight").is_ok() {
                     let q = cpu_moe::q8o::MmCache::new();
                     let keys = self.mm(&self.t(il, "ple_key.weight"), &embs, &q);

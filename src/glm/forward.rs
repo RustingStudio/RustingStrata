@@ -697,11 +697,13 @@ impl<'a> GlmModel<'a> {
         let (head, last) = toks.split_at(toks.len() - 1);
         if chunk > 1 {
             for c in head.chunks(chunk) {
+                if crate::serve::prefill_cancelled() { return vec![]; }
                 self.prefill_chunk(c);
                 crate::term::prefilled(c.len());
             }
         } else {
             for &t in head {
+                if crate::serve::prefill_cancelled() { return vec![]; }
                 self.step_opt(t, false);
             }
         }

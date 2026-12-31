@@ -689,6 +689,7 @@ impl<'a> Cascade<'a> {
         let mut x = Vec::new();
         let mut y = Vec::new();
         while !rest.is_empty() {
+            if crate::serve::prefill_cancelled() { return vec![]; }
             let n = if !self.fast && rest.len() > 1 && mat::budget_left() >= self.min_expert_bytes {
                 1
             } else {

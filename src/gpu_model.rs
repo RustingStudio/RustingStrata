@@ -3158,6 +3158,7 @@ impl<'a> GpuModel<'a> {
             let (mut k, mut since) = (i.max(span.start) - span.start, 0);
             let stop = end.min(to) - span.start;
             while k < stop {
+                crate::serve::check_prefill()?;
                 if since >= 64 { between(self)?; self.use_slot(cur); since = 0; }
                 let j = span.start + k;
                 let n = self.prefill_image_rows(&e[k..stop], &p.positions[j..span.start + stop], &p.ids[j..span.start + stop])?;

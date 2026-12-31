@@ -425,6 +425,7 @@ fn show(s: &str) -> bool {
 /// tokens read so far where that is not known.
 fn read(m: &mut NemoModel, ids: &[u32], total: usize) -> Result<Vec<f32>> {
     m.prefill(ids).map_err(|e| {
+        if e.is::<crate::serve::ClientGone>() { return e; }
         let fits = e.downcast_ref::<crate::deepseek::mat::dev::NoRoom>().map_or(0, |r| r.fits).max(m.toks.len());
         anyhow::anyhow!("{}", crate::serve::too_long_for(total, fits, format!("{e:#}")))
     })
@@ -641,7 +642,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let t = std::time::Instant::now();
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         q.head_out.set(q.stream);
-        let (keep, logits) = crate::serve::alive(c, q.stream, || -> Result<_> {
+        let (keep, logits) = crate::serve::read_prompt(c, q, name, ids.len(), || -> Result<_> {
             let (keep, mut logits) = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
                 (m.toks.len(), None)
             } else if let Some((ck, ck_logits, _)) = ckpts.best(&ids) {
@@ -652,6 +653,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 ckpts = Ckpts::default();
                 (0, None)
             };
+            crate::term::reused(keep);
             // Whatever the model still reads is part of this prompt now.
             m.set_images(images.rows.iter().map(|(&h, r)| (h, r.clone())));
             // The prompt goes in pieces that end where a checkpoint is taken.

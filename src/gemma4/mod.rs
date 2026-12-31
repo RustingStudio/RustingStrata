@@ -454,13 +454,13 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         m.truncate_to(keep);
         // A failed feed leaves part of the prompt in the cache, so the next request starts over.
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
+        let logits = match crate::serve::read_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
             Ok(l) => l,
             Err(e) => {
                 m.reset();
                 visual = None;
                 // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
-                if !q.stream { return Err(e); }
+                if !q.stream || e.is::<crate::serve::ClientGone>() { return Err(e); }
                 crate::say!("request: {e:#}");
                 let _ = write!(c, "data: {}\n\n", json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}));
                 return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "error", drafts: None });

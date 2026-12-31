@@ -331,6 +331,7 @@ impl<'a> Spark<'a> {
         let end = self.history.len() + ids.len();
         let mut input = Vec::new();
         for chunk in ids.chunks(batch) {
+            crate::serve::check_prefill()?;
             let pos = self.history.len();
             let n = chunk.len();
             input.resize(640 * n, 0.);

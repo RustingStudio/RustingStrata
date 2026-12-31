@@ -883,6 +883,7 @@ impl<'a> DsModel<'a> {
         let mut offset = 0;
         let (mut groups_formed, mut grouped_chunks, mut single_chunks) = (0usize, 0usize, 0usize);
         for batch in body.chunks(chunk.saturating_mul(group)) {
+            if crate::serve::prefill_cancelled() { break; }
             if batch.len() == 1 { self.host.finish(); }
             let chunks = batch.len().div_ceil(chunk);
             if chunks > 1 { groups_formed += 1; grouped_chunks += chunks; } else { single_chunks += 1; }
@@ -897,9 +898,10 @@ impl<'a> DsModel<'a> {
         self.host.finish();
         if let Some(saved) = snapshot {
             let stacks: Vec<_> = self.layers.iter().map(|l| [l.gexps, l.uexps, l.dexps]).collect();
-            super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order);
+            super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order[..offset]);
             if super::mat::dev::has_lost() { return vec![]; }
         }
+        if crate::serve::prefill_cancelled() { return vec![]; }
         if !tail.is_empty() {
             self.forward(tail, 1, false, &mut features, &mut []);
             crate::term::prefilled(1);

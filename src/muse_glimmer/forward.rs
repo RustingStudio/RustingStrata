@@ -622,6 +622,7 @@ impl<'a> MuseModel<'a> {
         let Some((last, head)) = seq.split_last() else { return Vec::new() };
         let chunk = prompt_chunk();
         for c in head.chunks(chunk) {
+            if crate::serve::prefill_cancelled() { return vec![]; }
             self.forward_seq(c, Want::None);
             crate::term::prefilled(c.len());
             if !self.capture_layers.is_empty() { flush(self); }

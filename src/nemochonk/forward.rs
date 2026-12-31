@@ -1538,6 +1538,7 @@ impl<'a> NemoModel<'a> {
         // A server's next piece of the same prompt keeps the size found for the one before.
         if self.chunk_found.1 == self.prompt_end { limit = limit.min(self.chunk_found.0); }
         while done < toks.len() {
+            crate::serve::check_prefill()?;
             let mut n = (toks.len() - done).min(limit);
             // A loan taken for smaller chunks (a server's warm-up, an earlier prompt not followed by decode) was planned
             // without room for these chunk's buffers: it ends, and the loan is planned again.

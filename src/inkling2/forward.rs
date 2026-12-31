@@ -1592,6 +1592,7 @@ impl<'a> Inkling2Model<'a> {
                         }
                         if failed.is_none() {
                         for (i, c) in seq.chunks(chunk).enumerate() {
+                            if crate::serve::prefill_cancelled() { break; }
                             let want = (i + 1) * chunk >= seq.len();
                             let pos0 = self.toks.len();
                             match d.prefill_chunk_seq(self, c, want, cap_ds, download_dspark) {
@@ -1621,6 +1622,7 @@ impl<'a> Inkling2Model<'a> {
                             d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                             self.no_device = true;
                             for (i, c) in seq[done..].chunks(512).enumerate() {
+                                if crate::serve::prefill_cancelled() { break; }
                                 let want = done + (i + 1) * 512 >= seq.len();
                                 logits = self.run_seq(c, want);
                                 crate::term::prefilled(c.len());
@@ -1644,7 +1646,11 @@ impl<'a> Inkling2Model<'a> {
         let mut chunk = env_chunk.unwrap_or(512);
         if dump_or_trace { chunk = 1; }
         let mut logits = vec![];
-        for (i, c) in seq.chunks(chunk.max(1)).enumerate() { logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len()); crate::term::prefilled(c.len()); }
+        for (i, c) in seq.chunks(chunk.max(1)).enumerate() {
+            if crate::serve::prefill_cancelled() { break; }
+            logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len());
+            crate::term::prefilled(c.len());
+        }
         if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
         logits
     }

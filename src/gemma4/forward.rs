@@ -574,11 +574,13 @@ impl<'a> Gemma4Model<'a> {
             let r = g.prefill(self, head.len(), self.toks.len(), chunk, &rows);
             self.gpu = Some(g);
             r.unwrap_or_else(|e| panic!("resident prefill: {e:#}"));
+            if crate::serve::prefill_cancelled() { return vec![]; }
             self.toks.extend(head.iter().map(|c| c.0));
             return match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) };
         }
         let chunk = if self.gpu.is_some() || self.trace || std::env::var_os("STRATA_G4_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some() { 1 } else { chunk.max(1) };
         for c in head.chunks(chunk) {
+            if crate::serve::prefill_cancelled() { return vec![]; }
             if c.len() == 1 {
                 match c[0] { (id, Some(e)) => self.step_embed_opt(id, e, false), (id, None) => self.step_opt(id, false) };
                 continue;

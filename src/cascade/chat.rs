@@ -146,10 +146,10 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, default_think: 
         if q.stream && !q.head_sent {
             write!(c, "{}", serve::sse_head(c))?;
         }
-        let logits = serve::alive_prompt(c, q, name, ids.len(), || {
+        let logits = serve::read_prompt(c, q, name, ids.len(), || {
             crate::term::reused(keep);
-            m.prefill(&ids[keep..])
-        });
+            Ok(m.prefill(&ids[keep..]))
+        })?;
         let prefill_s = start.elapsed().as_secs_f64();
         let mut split = Think::new(text.trim_end().ends_with("<think>"));
         let mut reasoning = String::new();

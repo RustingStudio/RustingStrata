@@ -794,9 +794,12 @@ pub fn serve<'a>(
         state_has_images = has_images;
         let keep_seq = if has_images { 0 } else { keep };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill_seq_with(&seq[keep_seq..], |m| {
-            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
-        }));
+        let logits = crate::serve::read_prompt(c, q, name, ids.len(), || {
+            crate::term::reused(keep_seq);
+            Ok(m.prefill_seq_with(&seq[keep_seq..], |m| {
+                if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
+            }))
+        })?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let mut drafts = (0, 0);

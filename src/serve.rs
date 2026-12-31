@@ -238,6 +238,63 @@ pub fn gone(c: &std::net::TcpStream) -> bool {
     match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
 }
 
+/// Only installed for the duration of a server prefill. The parallel scheduler owns the
+/// GPU thread, so its request thread polls the socket and hands it a flag instead.
+pub enum PrefillWatch {
+    Socket(std::net::TcpStream),
+    Closed,
+    Flag(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+thread_local! {
+    static WATCH: std::cell::RefCell<Option<PrefillWatch>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Debug)]
+pub struct ClientGone;
+impl std::fmt::Display for ClientGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("client closed the connection") }
+}
+impl std::error::Error for ClientGone {}
+
+impl PrefillWatch {
+    pub fn socket(c: &std::net::TcpStream) -> std::io::Result<Self> { c.try_clone().map(Self::Socket) }
+
+    /// Keep a cancellation local to this prompt, including on an error or panic. A forward
+    /// that normally returns plain logits may stop at a chunk boundary without producing
+    /// logits. Check again here before the caller can start decode or publish a cache hit.
+    pub fn run<T>(self, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        struct Restore(Option<PrefillWatch>);
+        impl Drop for Restore {
+            fn drop(&mut self) { WATCH.set(self.0.take()); }
+        }
+        let _restore = Restore(WATCH.replace(Some(self)));
+        check_prefill()?;
+        let result = f()?;
+        check_prefill()?;
+        Ok(result)
+    }
+}
+
+pub(crate) fn prefill_cancelled() -> bool {
+    WATCH.with_borrow_mut(|watch| {
+        let cancelled = match watch {
+            None => false,
+            Some(PrefillWatch::Closed) => return true,
+            Some(PrefillWatch::Socket(c)) => gone(c),
+            Some(PrefillWatch::Flag(flag)) => flag.load(std::sync::atomic::Ordering::Relaxed),
+        };
+        // A socket error may be reported just once. Never hand partial logits to decode.
+        if cancelled { *watch = Some(PrefillWatch::Closed); }
+        cancelled
+    })
+}
+
+pub(crate) fn check_prefill() -> anyhow::Result<()> {
+    if prefill_cancelled() { return Err(ClientGone.into()); }
+    Ok(())
+}
+
 /// The longest time a stream sends nothing.
 const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -348,6 +405,12 @@ pub fn alive_prompt<T: Prefilled>(c: &std::net::TcpStream, q: &ChatRequest, mode
     } else {
         alive(c, q.stream, f)
     }
+}
+
+/// Like `alive_prompt`, with disconnect checks at the model's chunk boundaries.
+pub(crate) fn read_prompt<T>(c: &std::net::TcpStream, q: &ChatRequest, model: &str, total: usize,
+    f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    alive_prompt(c, q, model, total, || PrefillWatch::socket(c)?.run(f))
 }
 
 /// A streamed chat in the queue of a model that answers one request at a time (a model outside the main engine,
@@ -2089,6 +2152,25 @@ mod progress_tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
         true
+    }
+
+    #[test]
+    fn cancelled_prefill_socket_is_scoped_to_one_request() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let server = l.accept().unwrap().0;
+        let result = super::PrefillWatch::socket(&server).unwrap().run(|| {
+            assert!(!super::prefill_cancelled());
+            drop(client);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !super::prefill_cancelled() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            Ok(vec![0.0])
+        });
+        assert!(result.unwrap_err().is::<super::ClientGone>());
+        assert!(!super::prefill_cancelled());
     }
 
     /// Runs `f` as the prompt phase of a 100-token prompt with 40 tokens cached, and returns the `prompt_progress`

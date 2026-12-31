@@ -110,6 +110,7 @@ pub fn feed_prompt(m: &Model, st: &mut State, p: &Prompt, embs: &[Vec<Vec<f32>>]
     let mut img = 0;
     let mut row = 0;
     for (i, &id) in p.ids.iter().enumerate() {
+        crate::serve::check_prefill()?;
         let x = if let Some(span) = p.images.get(img) && i >= span.start && i < span.start + span.n_tokens() {
             let x = embs[img][row].clone();
             row += 1;

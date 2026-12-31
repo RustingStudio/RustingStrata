@@ -580,6 +580,10 @@ rename, so parallel processes cannot read a partial cubin.
 
 ## Server API
 
+The chat page's **Stop** button closes the request. API clients can also disconnect during prefill.
+The server checks between chunks and skips the rest of the prompt. Work already submitted to the GPU
+can still finish. If you use a reverse proxy, it needs to forward client disconnects to the server.
+
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
   -H "Authorization: Bearer secret" -d '{"messages": [{"role": "user", "content": "Hello"}], "stream": true}'
