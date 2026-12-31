@@ -200,3 +200,18 @@ are written on completion.
 All three were faster than real time once conditioned. The first eight words matched on all
 three transcripts. The last word varied. This check alone cannot distinguish pronunciation
 errors from recognition errors.
+
+## Vulkan voice on the RTX 3060
+
+Linux, device 0, same model and 2048 context, six threads, no MTP, fixed experts,
+`--cache-ram 0 --gpu --backend vulkan --voice-device vulkan`. The [adapter](MINICPM_VOICE.md)
+was built with `-DGGML_VULKAN=ON`. The desktop shared the GPU and a build ran on the CPU.
+
+Two fresh processes read the same fox sentence. The first took 5.608 s to synthesize
+2.720 s of audio, with first PCM at 2.790 s. A repeat with warm driver caches took
+0.817 s for 2.720 s of audio, with first PCM at 0.424 s. Whisper base.en recovered
+the full sentence both times. These timings exclude loading and the language forward.
+
+The paced duplex replay returned first PCM 3.228 s after the last active sample and
+2.040 s of audio. Whisper base.en transcribed “The capital of France is Paris.”
+This was one recorded question over PCM pipes, excluding microphone and playback latency.

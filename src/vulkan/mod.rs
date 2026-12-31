@@ -3795,6 +3795,11 @@ impl Backend for Vk {
         self.run("dflash2_conv", &[], [h.div_ceil(256), t, 1], &[&x, &dyn_w, &base, &out, &(h as u32), &(gs as u32), &(k as u32), &(t as u32), &(part as u32)])
     }
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        if t == 0 { return Ok(()); }
+        self.attn_prefill_m_at(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win, self.step_pos(step)?)
+    }
+    // A known chunk position avoids a blocking GPU readback of the step buffer.
+    fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize, pos: usize) -> anyhow::Result<()> {
         let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", 256 => "attn_prefill_256",
             _ => anyhow::bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)") };
         if t == 0 { return Ok(()); }
@@ -3811,7 +3816,6 @@ impl Backend for Vk {
         // dispatch (1/8 of the fixed default) times the card once per attention shape, and every slice
         // is then STRATA_VK_ATTN_TARGET_MS (1 s by default) of that card's work — inside the
         // driver's job timeout at any depth. A shape with no rate yet runs the probe before its first slice.
-        let pos = self.step_pos(step)?;
         let xmx_attn = self.0.xmx && !self.0.coop && self.0.llama == 0 && hd >= 128 && self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0
             && std::env::var_os("STRATA_VK_NO_XMX_ATTN").is_none()
             && xmx_attn_fits(hd, self.0.wg_invocations, self.0.wg_x,
@@ -3863,7 +3867,8 @@ impl Backend for Vk {
                 }
                 return self.run("attn_prefill_dp", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
-            self.run(name, &[], [n.div_ceil(64), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)])
+            let spec: &[u32] = if hd == 256 && !qsa && win == 0 && t >= 1024 { &[0, 0, 1] } else { &[] };
+            self.run(name, spec, [n.div_ceil(64), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)])
         };
         // The probe recomputes queries [0, n) into the same output; the slices below overwrite them with
         // the same arithmetic, so the result stays bit-exact. The fence wait covers any backlog, so the

@@ -11,7 +11,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | Qwen3-Next | `qwen3next` | same | sampling | |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
-| [MiniCPM-o 5.5](#minicpm-o-55) | `qwen35moe` | tested on CUDA | sampling | text, images, sampled video, recorded speech and [voice mode](MINICPM_VOICE.md) |
+| [MiniCPM-o 5.5](#minicpm-o-55) | `qwen35moe` | CUDA or Vulkan | sampling | text, images, sampled video, recorded speech and [voice mode](MINICPM_VOICE.md) |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | [Mellum 2.1 Instruct](#mellum-21-12b-a25b-instruct) | `mellum` | CPU only (omit `--gpu`) | sampling | draft; Vulkan, CUDA and HIP not yet supported |
 | <a name="sensenova-loop"></a>SenseNova-Loop | `sensenova_loop` | CPU or GPU | sampling | |

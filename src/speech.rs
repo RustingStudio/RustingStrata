@@ -102,7 +102,15 @@ impl Decoder {
     }
 
     pub fn use_cuda(&mut self) -> Result<()> {
-        self.gpu = Some(gpu::Gpu::open(&self.g)?);
+        self.use_gpu("cuda")
+    }
+
+    pub fn use_gpu(&mut self, kind: &str) -> Result<()> {
+        ensure!(
+            matches!(kind, "cuda" | "vulkan"),
+            "unsupported speech backend"
+        );
+        self.gpu = Some(gpu::Gpu::open(&self.g, kind)?);
         Ok(())
     }
 
@@ -238,11 +246,21 @@ fn speech_causal_attention() {
 
 #[test]
 fn speech_cuda_matches_cpu() -> Result<()> {
-    let Some(dir) = std::env::var_os("STRATA_MINICPM_O_VOICE_CUDA") else {
+    speech_gpu_matches_cpu("cuda", "STRATA_MINICPM_O_VOICE_CUDA")
+}
+
+#[test]
+fn speech_vulkan_matches_cpu() -> Result<()> {
+    speech_gpu_matches_cpu("vulkan", "STRATA_MINICPM_O_VOICE_VULKAN")
+}
+
+#[cfg(test)]
+fn speech_gpu_matches_cpu(kind: &str, variable: &str) -> Result<()> {
+    let Some(dir) = std::env::var_os(variable) else {
         return Ok(());
     };
     let d = Decoder::open(Path::new(&dir))?;
-    let gpu = gpu::Gpu::open(&d.g)?;
+    let gpu = gpu::Gpu::open(&d.g, kind)?;
     let table = matrix(&d.g, "emb_text.weight", D, 248144)?;
     let head = matrix(&d.g, "head_code.0.weight", D, EOS + 1)?;
     let output = matrix(&d.g, "output_norm.weight", D, 1)?.to_f32();

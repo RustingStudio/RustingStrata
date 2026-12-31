@@ -9,8 +9,22 @@ set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory("${OMNI_SOURCE}/ggml" ggml EXCLUDE_FROM_ALL)
 set(T2W "${OMNI_SOURCE}/tools/omni/token2wav")
+set(T2W_IMPL "${T2W}/token2wav-impl.cpp")
+if(GGML_VULKAN)
+    # The pinned Omni selector only names CUDA and Metal. Select Vulkan
+    # explicitly even in mixed builds, without editing the user's checkout.
+    file(READ "${T2W_IMPL}" source)
+    string(REPLACE [[if (kind == "cuda") {]]
+        [[if (kind == "vulkan") { reg = ggml_backend_reg_by_name("Vulkan"); } else if (kind == "cuda") {]]
+        patched "${source}")
+    if(patched STREQUAL source)
+        message(FATAL_ERROR "Unexpected Token2Wav selector. Check the pinned Omni revision.")
+    endif()
+    set(T2W_IMPL "${CMAKE_CURRENT_BINARY_DIR}/token2wav-vulkan.cpp")
+    file(WRITE "${T2W_IMPL}" "${patched}")
+endif()
 add_library(rusting_voice SHARED voice.cpp
-    "${T2W}/token2wav.cpp" "${T2W}/token2wav-impl.cpp" "${T2W}/causal-vocoder.cpp")
+    "${T2W}/token2wav.cpp" "${T2W_IMPL}" "${T2W}/causal-vocoder.cpp")
 target_compile_features(rusting_voice PRIVATE cxx_std_17)
 target_include_directories(rusting_voice PRIVATE "${T2W}" "${OMNI_SOURCE}/tools/omni")
 target_link_libraries(rusting_voice PRIVATE ggml)

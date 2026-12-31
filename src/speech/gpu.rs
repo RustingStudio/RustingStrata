@@ -1,4 +1,4 @@
-//! Single-token MiniCPMTTS inference using the engine's CUDA ops.
+//! Single-token MiniCPMTTS inference using the engine's GPU ops.
 use super::{D, EOS, matrix};
 use crate::{
     backend::{self, Backend, Buf, GpuTensor},
@@ -37,8 +37,8 @@ pub(super) struct Gpu {
 }
 
 impl Gpu {
-    pub(super) fn open(g: &Gguf) -> Result<Self> {
-        let device = backend::open(Some("cuda"), 0)?;
+    pub(super) fn open(g: &Gguf, kind: &str) -> Result<Self> {
+        let device = backend::open(Some(kind), 0)?;
         let b = &*device;
         let mut blocks = Vec::new();
         for i in 0..20 {
@@ -115,7 +115,7 @@ impl Gpu {
             b.rope_neox(k, 64, 12, 12, 64, step, 10000.)?;
             let (kc, vc) = (layer.keys.addr(), layer.values.addr());
             b.kv_store(k, v, kc, vc, D, 1, step, 64)?;
-            b.attn_prefill(q, kc, vc, 0, a, step, 1, 12, 12, 64, 0.125)?;
+            b.attn_prefill_m_at(q, kc, vc, 0, a, step, 1, 12, 12, 64, 0.125, 0, 0, 0, 0, pos)?;
             b.gemv(&layer.out, a, q)?;
             b.add(x, q, D)?;
             norm(&layer.ff)?;

@@ -17,6 +17,13 @@ layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step
 // physical row, and a streamed page's rows read from the ring slot bases (ring_k/ring_v) instead. The tile's rows are
 // resolved like ink_attn_prefill_paged does (the same phys = slot * page_size + within).
 layout(constant_id = 1) const bool PAGED = false;
+// Dense causal heads can drop the QSA and sliding-window branches from the
+// inner loop. Keep the diagonal mask for partial tiles and chunk offsets.
+#if HD == 256
+layout(constant_id = 2) const bool DENSE = false;
+#else
+const bool DENSE = false;
+#endif
 // PQ: tile rows in uvec4 (8 halves).
 const uint BQ = 64, BK = 32, PQ = HD / 8 + 1, PP = BK + 8;
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -105,7 +112,7 @@ void main() {
     float m[2] = {ninf, ninf}, ms[2];
     precise float l[2] = {0.0, 0.0};
     uint sb = w * 16 * BK, pb = w * 16 * PP, rb = w * 16;
-    bool qsa = uint64_t(p.qm) != 0;
+    bool qsa = !DENSE && uint64_t(p.qm) != 0;
     for (uint k0 = 0, it = 0; k0 <= last; k0 += BK, it++) {
         // QSA: a key block no query row of the tile selected adds exactly nothing (its weights are 0, the rescale 1),
         // so the whole workgroup skips it: deep in a long prompt most blocks are. Each subgroup ORs its rows' 8 mask
@@ -195,7 +202,7 @@ void main() {
                 // Rows past the slice (the tile's tail) read the last valid row's mask: their output is discarded.
                 uint mr = min(qp[r] - pos0, p.q_off + p.t - 1);
                 float x = s[nt][e];
-                if (k0 + col > qp[r] || (p.win > 0 && k0 + col + uint(p.win) <= qp[r]) || (uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, mr, k0 + col))) x = ninf;
+                if (k0 + col > qp[r] || (!DENSE && p.win > 0 && k0 + col + uint(p.win) <= qp[r]) || (qsa && !qsa_bit(p.qm, p.mw, mr, k0 + col))) x = ninf;
                 s[nt][e] = x;
                 mx[r] = max(mx[r], x);
             }

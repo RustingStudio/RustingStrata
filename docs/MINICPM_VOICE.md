@@ -43,7 +43,20 @@ export MODEL=/path/to/MiniCPM-o-5_5-mix_q3gud_im.gguf
 
 For CUDA, add `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` to the configure command on an RTX 3060.
 Choose your card's architecture on other devices. Then add `--voice-device cuda` at runtime.
-The default speech device is CPU. The language model has its own `--gpu --backend cuda` flags.
+
+For Vulkan, install the Vulkan development headers and loader, glslc and SPIRV-Headers.
+Add `-DGGML_VULKAN=ON` to the configure command and rebuild the adapter. For example,
+to run both the language model and speech on Vulkan, use
+
+```sh
+rustingstrata voice --model "$MODEL" --voice-lib "$VOICE_LIB" \
+  --gpu --backend vulkan --voice-device vulkan --ctx 2048 --mtp 0 \
+  --text "The quick brown fox jumps over the lazy dog." --output reply.wav
+```
+
+Speech defaults to CPU. The language model uses its own `--gpu --backend` flags.
+For duplex, use the same `--voice-device vulkan` selection to accelerate audio input,
+speech decoding and waveform generation.
 
 ## Read text
 
@@ -90,6 +103,6 @@ OMP_NUM_THREADS=5 RAYON_NUM_THREADS=6 python3 tools/minicpm-voice/bench_duplex.p
   --threads 6 --ctx 2048 --mtp 0 --cache-ram 0
 ```
 
-With a GPU language model and CUDA speech, expert placement leaves an extra 2816 MiB for text to speech
-or 4096 MiB for duplex on top of any requested VRAM margin. CUDA speech uses device 0.
+With a GPU language model and GPU speech, expert placement leaves an extra 2816 MiB for text to speech
+or 4096 MiB for duplex on top of any requested VRAM margin. GPU speech uses device 0.
 See the [RTX 3060 measurements](MINICPM_BENCH.md).

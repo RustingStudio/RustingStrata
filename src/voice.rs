@@ -26,8 +26,8 @@ pub(super) struct Options {
     /// Absolute path to a trusted native RustingStrata Token2Wav library.
     #[arg(long)]
     voice_lib: PathBuf,
-    /// Speech decoder and Token2Wav backend. CUDA also accelerates duplex audio input.
-    #[arg(long, default_value = "cpu",value_parser=["cpu","cuda"])]
+    /// Speech decoder and Token2Wav backend. GPU selection also accelerates duplex audio input.
+    #[arg(long, default_value = "cpu",value_parser=["cpu","cuda","vulkan"])]
     voice_device: String,
     /// Read this text aloud.
     #[arg(long, required_unless_present = "duplex", conflicts_with = "duplex")]
@@ -141,8 +141,8 @@ fn worker(
     ready: mpsc::Sender<()>,
 ) -> Result<()> {
     let mut decoder = Decoder::open(dir)?;
-    if opts.voice_device == "cuda" {
-        decoder.use_cuda()?;
+    if opts.voice_device != "cpu" {
+        decoder.use_gpu(&opts.voice_device)?;
     }
     let mut wave = Wave::new(&opts.voice_lib, dir, &opts.voice_device)?;
     ready.send(())?;
@@ -327,15 +327,15 @@ impl Session<'_, '_> {
         Ok(talking && !done)
     }
 
-    fn duplex(&mut self, dir: &Path, cuda: bool) -> Result<()> {
+    fn duplex(&mut self, dir: &Path, voice_device: &str) -> Result<()> {
         use std::io::IsTerminal;
         ensure!(
             !std::io::stdout().is_terminal(),
             "pipe duplex PCM stdout to an audio player or file"
         );
         let path = vision::audio::sibling(&dir.join("model.gguf"))?;
-        let device = if cuda {
-            Some(rusting_strata::backend::open(Some("cuda"), 0)?)
+        let device = if voice_device != "cpu" {
+            Some(rusting_strata::backend::open(Some(voice_device), 0)?)
         } else {
             None
         };
@@ -422,8 +422,8 @@ pub(super) fn run(opts: Options, mut engine: Engine) -> Result<()> {
     } else {
         0
     };
-    if opts.voice_device == "cuda" {
-        ensure!(engine.device == [0], "CUDA voice uses device 0");
+    if opts.voice_device != "cpu" {
+        ensure!(engine.device == [0], "GPU voice uses device 0");
         if engine.gpu {
             let reserve = if opts.duplex { 4096 } else { 2816 };
             engine.vram_margin = vec![
@@ -446,7 +446,7 @@ pub(super) fn run(opts: Options, mut engine: Engine) -> Result<()> {
     let mut runner = engine.runner(&m, &opts.model)?;
     // Expert placement has left room for speech. Only the user's margin
     // must stay free once the speech models occupy that space.
-    if opts.voice_device == "cuda"
+    if opts.voice_device != "cpu"
         && let Runner::Gpu(g) = &runner
     {
         g.gpu.set_vram_margin(margin << 20);
@@ -469,7 +469,7 @@ pub(super) fn run(opts: Options, mut engine: Engine) -> Result<()> {
             if let Some(text) = &opts.text {
                 s.read_text(text)
             } else {
-                s.duplex(dir, opts.voice_device == "cuda")
+                s.duplex(dir, &opts.voice_device)
             }
         } else {
             drop(tx);
