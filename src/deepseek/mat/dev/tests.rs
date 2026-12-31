@@ -1516,6 +1516,87 @@ fn uploaded_f16_batch_projects_the_first_column() -> anyhow::Result<()> {
 }
 
 #[test]
+fn release_subtracts_exact_recorded_f16_charge_and_handles_mixed_and_arena() {
+    const MIB: usize = 1 << 20;
+    let empty = || Buf::new(0, 0, ());
+    let make_dev = |arena_on: bool, budget: usize| {
+        let mut d = Dev { arena_override: Some(arena_on), ..Dev::default() };
+        d.parts.push(Part {
+            index: 0, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
+            bytes: 0, budget, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+            free_ts: Default::default(), arena: vec![], dense: None,
+        });
+        d
+    };
+
+    // 1. Standalone F16 expert (1024 B raw -> 2048 B expanded F32): release must subtract 1024 B, not 2048 B.
+    let mut d = make_dev(false, 64 * MIB);
+    let f16_only = vec![1u8; 1024];
+    let id_f16 = d.upload_expert(0, &f16_only, GgmlType::F16, 16, 32, 1.0).unwrap();
+    assert_eq!(d.tensor(id_f16).ty, GgmlType::F32);
+    assert_eq!(d.tensor(id_f16).bytes(), 2048);
+    assert_eq!(d.parts[0].bytes, 1024);
+    d.ex.insert(f16_only.as_ptr() as usize, 0);
+    d.exs.push((id_f16, f16_only.as_ptr() as usize, 1, 1.0));
+    assert_eq!(d.release(0, usize::MAX), 1024);
+    assert_eq!(d.parts[0].bytes, 0);
+    assert_eq!(d.slot_charges.len(), 0);
+    // Repeated release must be a no-op.
+    assert_eq!(d.release(0, usize::MAX), 0);
+    assert_eq!(d.parts[0].bytes, 0);
+
+    // 2. Mixed F16 + F32 standalone allocations: releasing only the older F16 expert must NOT
+    //    silently undercount the surviving F32 expert's charge.
+    let mut dm = make_dev(false, 64 * MIB);
+    let f16_old = vec![2u8; 1024]; // charges 1024 B, expands to 2048 B F32
+    let f32_new = vec![3u8; 2048]; // charges 2048 B, stays 2048 B F32
+    let id_old = dm.upload_expert(0, &f16_old, GgmlType::F16, 16, 32, 1.0).unwrap();
+    let id_new = dm.upload_expert(0, &f32_new, GgmlType::F32, 16, 32, 1.0).unwrap();
+    assert_eq!(dm.parts[0].bytes, 3072);
+    dm.ex.insert(f16_old.as_ptr() as usize, 0);
+    dm.exs.push((id_old, f16_old.as_ptr() as usize, 1, 1.0));
+    dm.ex.insert(f32_new.as_ptr() as usize, 1);
+    dm.exs.push((id_new, f32_new.as_ptr() as usize, 2, 1.0));
+    assert_eq!(dm.release(0, 1024), 1024);
+    assert_eq!(dm.parts[0].bytes, 2048, "surviving F32 charge must remain exact");
+    assert_eq!(dm.release(0, usize::MAX), 2048);
+    assert_eq!(dm.parts[0].bytes, 0);
+
+    // 3. Shared HIP arena chunk + standalone F16 + deduplicated upload + pinned chunk retention.
+    let mut da = make_dev(true, 128 * MIB);
+    let a1 = vec![4u8; 4 * MIB];
+    let a2 = vec![5u8; 4 * MIB];
+    let f16_s = vec![6u8; 1024];
+    let ida1 = da.upload_expert(0, &a1, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    let ida2 = da.upload_expert(0, &a2, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    let idfs = da.upload_expert(0, &f16_s, GgmlType::F16, 16, 32, 1.0).unwrap();
+    // Deduplicated upload via upload() must not double-charge or allocate a second slot.
+    let dense_w = vec![7u8; 1024];
+    let dw1 = da.upload(&dense_w, GgmlType::F16, 16, 32, 1.0).unwrap();
+    let dw2 = da.upload(&dense_w, GgmlType::F16, 16, 32, 1.0).unwrap();
+    assert_eq!(dw1, dw2);
+    assert_eq!(da.parts[0].bytes, CHUNK + 2048);
+
+    da.ex.insert(a1.as_ptr() as usize, 0);
+    da.exs.push((ida1, a1.as_ptr() as usize, 1, 1.0));
+    da.ex.insert(a2.as_ptr() as usize, 1);
+    da.exs.push((ida2, a2.as_ptr() as usize, 2, 1.0));
+    da.ex.insert(f16_s.as_ptr() as usize, 2);
+    da.exs.push((idfs, f16_s.as_ptr() as usize, 3, 1.0));
+
+    // Pin one expert inside the shared chunk: chunk must stay alive, only standalone F16 releases.
+    da.pinned.insert(a1.as_ptr() as usize);
+    assert_eq!(da.release(0, usize::MAX), 1024);
+    assert_eq!(da.parts[0].bytes, CHUNK + 1024);
+    da.pinned.remove(&(a1.as_ptr() as usize));
+    // Releasing remaining unpinned chunk frees the whole 64 MiB chunk once (not 8 MiB or 2x).
+    assert_eq!(da.release(0, usize::MAX), CHUNK);
+    assert_eq!(da.parts[0].bytes, 1024); // dense_w stays resident
+    assert_eq!(da.release(0, usize::MAX), 0);
+    assert_eq!(da.parts[0].bytes, 1024);
+}
+#[test]
 fn stage_range_only_joins_adjacent_bytes_in_the_same_block() {
     let a: Vec<u8> = (0..100).collect();
     let mut copies = vec![];
