@@ -89,6 +89,8 @@ pub struct Gguf {
     files: Vec<(Map, usize)>,
     /// Optional background sequential reader for `STRATA_PRELOAD_PLE=1`, cancelled non-blockingly on drop.
     ple_preload: Option<PlePreload>,
+    /// `mlock_experts` locked every expert range.
+    experts_locked: std::sync::atomic::AtomicBool,
     /// Active / deferred background page-cache preload handles, cancelled non-blockingly on drop.
     preloads: std::sync::Mutex<PreloadState>,
 }
@@ -493,12 +495,16 @@ impl Gguf {
             locked += len;
         }
         if locked > 0 {
+            self.experts_locked.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::say!("expert pages: locked {} MB of {} ranges (STRATA_MLOCK_EXPERTS; mlocked pages are not evictable)",
                 locked >> 20, ranges.len());
         }
         locked
     }
 
+    /// Whether `mlock_experts` locked the expert pages. `STRATA_MLOCK_EXPERTS` alone does not say so: a model larger than
+    /// RAM is not locked, and `mlock` can fail (`ulimit -l`).
+    pub fn experts_locked(&self) -> bool { self.experts_locked.load(std::sync::atomic::Ordering::Relaxed) }
 
     /// A handle that keeps every shard's bytes mapped while it lives: a thread that reads the model's pages after the
     /// caller returns holds one, so dropping the model (or forgetting its owner) cannot unmap them under it.
@@ -593,7 +599,7 @@ impl Gguf {
         if use_arena {
             mmap.0 = Bytes::Anon(std::sync::Arc::new(read_anon(&f, mmap.0.len(), path)?));
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::new(preload_state) })
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, experts_locked: false.into(), preloads: std::sync::Mutex::new(preload_state) })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -1417,7 +1423,7 @@ mod tests {
         ].into_iter().map(|(name, dims)| {
             (name.into(), TensorInfo { name: name.into(), dims, ty: 0, offset: 0, file: 0 })
         }).collect();
-        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None, preloads: std::sync::Mutex::new(PreloadState::default()) };
+        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None, experts_locked: false.into(), preloads: std::sync::Mutex::new(PreloadState::default()) };
         assert!(ModelConfig::from_gguf(&gguf).is_ok());
 
         let bias = gguf.tensors.get_mut(BIAS).unwrap();
@@ -1563,7 +1569,9 @@ mod tests {
         assert!(r[1].1 > base, "second range is in the mapped file");
         assert!(r.iter().all(|&(_, s, _)| s % ps == 0));
         let want: usize = r.iter().map(|x| x.2).sum();
+        assert!(!g.experts_locked(), "nothing is locked before the call");
         assert_eq!(g.mlock_experts(), want, "every range locks, and returns its bytes");
+        assert!(g.experts_locked());
         drop(g);
         std::fs::remove_file(&p).ok();
     }
