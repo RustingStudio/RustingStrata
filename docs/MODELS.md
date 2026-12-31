@@ -912,31 +912,3 @@ Limits:
 
 Quality: same top token as llama.cpp c622f62 at 24 of 24 steps on a short prompt. At most one of 48 differs on a
 prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
-
-## Test and tuning switches
-
-| Name | What it does |
-|---|---|
-| `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
-| `STRATA_NEMO_FP8` | `1` or `2` rounds NemoChonk Nano's BF16 matrices to MXFP8 at load |
-| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano; goes before `--chunk` |
-| `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
-| `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
-| `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token. With `STRATA_G4_RESIDENT=1` it also sizes the prefill scratch on the card |
-| `STRATA_G4_PROF` | `1` prints the prefill and decode times of Gemma 4 |
-| `STRATA_G4_RESIDENT` | `1` runs Gemma 4 prefill and decode on the card with an expert pool ([details](#run-the-whole-model-on-the-card-experimental)) |
-| `STRATA_G4_LAYERS` | Gemma 4 runs only the first N layers, on the host and the resident path. For tests on a card that cannot hold the model |
-| `STRATA_G4_DUMP` | Directory: Gemma 4 appends the per-layer hidden states (`attn_out`, `ffn_mlp`, `ffn_moe`, `l_out`, ...) there as raw f32. The host path then takes the prompt one token at a time; the resident path keeps its chunks, writes a row per token, and syncs after each point. `STRATA_G4_CHUNK=1` gives the one-token path |
-| `STRATA_G4_LOGITS_DUMP` | File: Gemma 4 appends every logit row it returns as raw f32 |
-| `STRATA_DS_PROF` | `1` prints prefill timings |
-| `STRATA_DS_CPU_SHARE` | Share of the missed experts that the CPU takes. 0 sends every expert to the GPU |
-| `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts` |
-| `STRATA_DS_DEVICE` | `0` runs a decoded token of Inkling 2 on the host |
-| `STRATA_DS_LFU`, `STRATA_DS_NOEVICT` | Expert cache policy. Nothing measurable changed on Hy4-flash |
-| `STRATA_KOL_CPU_ATTN` | `1` keeps the attention of a Kolibri 1.1 prompt chunk on the CPU |
-| `STRATA_GIGA_CPU_ATTN` | `1` runs the attention and the indexer of GigaChat 4 on the CPU |
-| `STRATA_Q4K_X8` | `0` turns off the 8-row CPU kernels for Q4_K and Q6_K experts |
-| `STRATA_NO_PAGEOUT` | `1` keeps uploaded experts in the page cache |
-| `STRATA_BENCH_LAYER` | Layer of the ignored test `gemm_expert_throughput` in `tests/kernels.rs` |
-| `STRATA_HY41_MODEL` | First AngelSlim Hy4.1-flash shard for the tokenizer and metadata test |
-| `STRATA_QWEN4_TOKENIZER`, `STRATA_HY4_MODEL`, `STRATA_INKLING2_MODEL` | Files for `tests/qwen4_tokenizer.rs`, `tests/hy4_forward.rs` and `tests/inkling2_forward.rs` |
