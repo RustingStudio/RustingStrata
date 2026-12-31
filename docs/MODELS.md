@@ -598,7 +598,7 @@ On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent
 choice (`idx_select`, with the CPU path's order and tie-break), the attention over the chosen rows (`attn_sel_wmma`; within
 the first 2,048 keys a list of all of them) and the router. MXFP4 experts run on 8-bit float matrix cores on gfx1200 and gfx1201, elsewhere on the int8 GEMM. A prompt borrows the
 expert cache with `--arena`, and also with `STRATA_MLOCK_EXPERTS=1` and a model that fits in RAM: the copies then read the
-registered pages of the file, and no expert moves. At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
+registered pages of the file, and no expert moves. Decode tokens past 2,048 keys read the same rows (`nemo_score_dec`, `idx_select`, `attn_sel_split_wmma`). At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
 `STRATA_MLOCK_EXPERTS=1`), measured on 2026-12-20, before this path and Vulkan's fast mode were merged. The weight budget
 keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
 allocation, and the experts then ran on the CPU (about 70 tok/s).
