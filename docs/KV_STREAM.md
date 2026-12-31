@@ -8,33 +8,16 @@ store after loading succeeds. Inkling 2 and devices that decline registration us
 
 ## How it works
 
-- **Paged layers only.** The model's full-attention layers take their KV from the pool; recurrent and
-  DeltaNet layers keep their fixed state. The MTP draft head (`--mtp`) keeps its own contiguous cache by
-  default — `--mtp` composes with `--kv-stream`, and the graphed head decodes faster at 450K+ context —
-  but `--kv-stream-mtp` pages it into the pool as one more logical layer, saving its full-context cache
-  (~512 MB at ctx 524288 q8 hd 256) for the expert cache.
-- **Two model families.** `gpu_model` (the dense/MoE Qwen family) and Inkling 2 both drive the pool. Inkling 2's
-  full-attention layers page on all three backends: its clip + store, decode and prefill attention. A paged
-  Inkling 2 layer runs outside the execution graphs — paging the decode inside them (`ink_attn_paged_pos`) is a
-  perf follow-on — and the sliding-window (SWA) layers stay contiguous, since their `kc_new`/`vc_new` staging has
-  no place in the pool.
-- **Stream-ins ride the copy engine.** A page the context needs but VRAM does not hold is DMA'd
-  host→device into a ring slot on a side queue, ordered against compute with GPU-side event waits, so
-  the transfer overlaps the kernels instead of stopping them. Two ping-pong ring banks are shared by
-  the layers alternately (even layers bank 0, odd bank 1), so a layer's stream-in never writes the bank
-  another layer's attention is still reading.
-- **Two resident budgets.** The pool is sized to the larger of the prefill and decode budgets; prefill
-  keeps the smaller of the two as its active cap. During decode, the pages the previous ubatch attended
-  are promoted into the pool's free slots at placement time (selection moves slowly between steps), and
-  demoted again when a prefill runs. The host store keeps every evicted page, so a re-promoted page
-  comes back with its cells, not zeros.
-- **QSA models qualify.** Each layer streams its selected pages into the ring slot just before its
-  attention; the selection masks and the page tables drive the same kernels.
-- **KV formats.** f16, q8, q4 and q2 (`--kv`); the turbo modes are not paged yet — the paged store has no
-  WHT rotation on CUDA/HIP, and Vulkan's turbo is refused outright (see below).
-- **Fallbacks are loud.** With `--parallel` slots, a draft model without an MTP head, host-KV layers or
-  a turbo mode — or a pool that does not fit — the run says so and uses the contiguous caches. The
-  per-run memory line prints the KV total and both resident caps, so the accounting is visible.
+- **Paged layers only.** Full-attention layers take their KV from the pool; recurrent and DeltaNet layers keep
+  their fixed state. The MTP draft head keeps its own contiguous cache by default — `--mtp` composes with
+  `--kv-stream` — unless `--kv-stream-mtp` pages it too.
+- **Stream-ins ride the copy engine** on a side queue, ordered against compute with GPU-side event waits, so the
+  transfer overlaps the kernels instead of stopping them.
+- **QSA models qualify.** Selection masks and page tables drive the same kernels.
+- **KV formats** f16, q8, q4 and q2 (`--kv`); the turbo modes are not paged yet (below).
+- **Fallbacks are loud.** With `--parallel` slots, a draft model without an MTP head, host-KV layers or a turbo
+  mode — or a pool that does not fit — the run says so and uses the contiguous caches. The per-run memory line
+  prints the KV total and both resident caps.
 
 ## Parameters
 
@@ -51,18 +34,13 @@ use. The sweet spot depends on the model and the context — the results below a
 
 ## Results — RX 9070 XT (gfx1201, wave32, 16 GB, ROCm 10.2)
 
-The HIP runs need a `libamdhip64` carrying [ROCm/rocm-systems#16099](https://github.com/ROCm/rocm-systems/pull/16099):
-stock runtime builds of the 10.x line compiled with AVX code allocate the over-aligned `roc::VirtualGPU` with the
-16-byte heap default and take a general protection fault at the process's first stream creation — before any work —
-and the backend creates two streams at startup. The card here runs a patched build (installed 2026-12-08) with that
-fix; the numbers below are with it.
+The HIP runs need a `libamdhip64` carrying [ROCm/rocm-systems#16099](https://github.com/ROCm/rocm-systems/pull/16099);
+see [HIP.md](HIP.md#requirements).
 
 Correctness first: the paged store and the paged attention kernels are bit-exact against the contiguous
-ones on Vulkan; on HIP they match within last-bits FMA-contraction drift (separate kernel
-instantiations), and an addressing error would be orders of magnitude past that tolerance. End to end,
-a whole model run produces the same prompt logits and the same greedy tokens paged or contiguous, and
-`serve` stays on the paged pool for multi-turn chats, with and without `--mtp 2` — no fallback, no
-panics.
+ones on Vulkan; on HIP they match within last-bits FMA-contraction drift. End to end, a whole model run
+produces the same prompt logits and the same greedy tokens paged or contiguous, and `serve` stays on the
+paged pool for multi-turn chats, with and without `--mtp 2` — no fallback, no panics.
 
 Speed, clean-GPU sweeps on Qwen4-35B-A3B (q8 KV, 128 generated tokens, one rep per cell — single reps
 carry roughly ±20% noise):

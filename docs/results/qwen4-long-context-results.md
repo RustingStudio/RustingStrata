@@ -6,7 +6,7 @@ One client reads a deployment registry, submits three ordered checksums from the
 
 ## Controlled results
 
-Median (min–max), three trials per row. Cold TTFT runs from HTTP request start to the first nonempty text, tool name or tool argument in the stream. Prefill and decode use the server's token counts and phase timings. Warm code TTFT uses the same client clock after the tool result. Warm code TTFT and code decode summarize replies that passed the full function check. The per-trial data retain timings for failed answers too. Loading, CUDA compilation and built-in warm-up finished before timing.
+Median (min–max), three trials per row. Cold TTFT runs from HTTP request start to the first nonempty text, tool name or tool argument in the stream. Prefill and decode use the server's token counts and phase timings. Warm code TTFT uses the same client clock after the tool result. Warm code TTFT and code decode summarize replies that passed the full function check. Per-trial data, including failed answers, are in [results.jsonl](../../tools/qwen4_long_context/results.jsonl). Loading, CUDA compilation and built-in warm-up finished before timing.
 
 | Window | Chunk | Actual cold input | Cold TTFT (s) | Prefill (tok/s) | Warm code TTFT (s) | Code decode (tok/s) | Tool + code passed |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -20,23 +20,6 @@ The registry tool returned all three requested checksums in 12/12 trials. The en
 At 512K the original 4096-token chunk failed three fresh server starts: the planner reported 244, 225 and 225 MiB free before expert placement against a 512 MiB reserve. With chunk 2048 the same Q8 KV and MTP 1 configuration fit. The 512K timings therefore cover both the larger context and a smaller chunk.
 
 The second 512K follow-up contained two Python functions and explanatory prose. The first function failed on a present key; the final block passed when checked by itself. The full response failed the single-function check. Its 46.04 tok/s is retained in the raw response timings and excluded from the valid-code median.
-
-| Window / trial | Cold TTFT (s) | Cached / total second input | Generated tokens, tool / code | MTP tool accepted / drafted | MTP code accepted / drafted | Whole follow-up (s) | Code check |
-|---|---:|---:|---:|---:|---:|---:|---|
-| 64K / 1 | 87.69 | 64,221 / 64,466 | 117 / 107 | 55/63 (87.3%) | 49/56 (87.5%) | 2.88 | pass |
-| 64K / 2 | 38.47 | 64,221 / 64,466 | 117 / 104 | 54/61 (88.5%) | 49/55 (89.1%) | 2.47 | pass |
-| 64K / 3 | 38.17 | 64,221 / 64,466 | 117 / 76 | 56/62 (90.3%) | 37/40 (92.5%) | 2.23 | pass |
-| 128K / 1 | 90.94 | 130,300 / 130,545 | 117 / 83 | 52/60 (86.7%) | 35/42 (83.3%) | 2.64 | pass |
-| 128K / 2 | 89.39 | 130,300 / 130,545 | 117 / 128 | 51/61 (83.6%) | 60/66 (90.9%) | 3.11 | pass |
-| 128K / 3 | 91.22 | 130,300 / 130,545 | 117 / 93 | 44/56 (78.6%) | 41/49 (83.7%) | 2.80 | pass |
-| 256K / 1 | 231.44 | 260,674 / 260,920 | 118 / 126 | 44/56 (78.6%) | 58/65 (89.2%) | 3.91 | pass |
-| 256K / 2 | 229.58 | 260,674 / 260,920 | 118 / 113 | 50/60 (83.3%) | 54/59 (91.5%) | 3.67 | pass |
-| 256K / 3 | 232.38 | 260,674 / 260,920 | 118 / 136 | 46/57 (80.7%) | 59/68 (86.8%) | 4.12 | pass |
-| 512K / 1 | 757.11 | 522,601 / 522,849 | 120 / 96 | 57/63 (90.5%) | 45/52 (86.5%) | 4.86 | pass |
-| 512K / 2 | 753.80 | 522,601 / 522,849 | 120 / 268 | 56/64 (87.5%) | 129/140 (92.1%) | 8.47 | fail |
-| 512K / 3 | 753.39 | 522,601 / 522,849 | 120 / 159 | 57/63 (90.5%) | 76/83 (91.6%) | 6.14 | pass |
-
-**Separate deployed-server check.** At 256K the deployed server used its existing adaptive expert profile. The 260,679-token first request had zero cached tokens, took 228.75 s to first output and processed the prompt at 1,141.83 tok/s. The code turn reused 260,674 tokens (99.998% of the original input; 99.906% of the second input), streamed its first code at 1.64 s, decoded at 56.13 tok/s and finished in 3.86 s. This observation is excluded from the three controlled trials.
 
 ## Hardware and placement
 

@@ -11,11 +11,9 @@ The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in 
 
 - A ROCm runtime with hiprtc: `libamdhip64.so` and `libhiprtc.so`.
 - A runtime carrying [ROCm/rocm-systems#16099](https://github.com/ROCm/rocm-systems/pull/16099) when it is built with
-  AVX2/AVX-512 code (the 10.x distribution packages are): `roc::VirtualGPU` has 64-byte-aligned members, but
-  `ReferenceCountedObject`'s class-scope `operator new` hides C++17's aligned allocation, so the object lands on the
-  16-byte heap default and the constructor's aligned vector stores fault. The first stream of a process dies with a
-  general protection fault — RustingStrata creates two streams at startup, so an affected runtime stops the backend
-  before any work — and depending on the build the same fault surfaces from `hipMemcpyAsync` or `hipGraphInstantiate`.
+  AVX2/AVX-512 code (the 10.x distribution packages are). Without it the first stream of a process dies with a general
+  protection fault from a misaligned `roc::VirtualGPU` allocation, before any work; depending on the build the same
+  fault surfaces from `hipMemcpyAsync` or `hipGraphInstantiate`.
 - An RDNA card (wave32, gfx10+).
 - For the matrix cores: a gfx11 or gfx12 target. Other targets run the slower CUDA-core paths.
 
@@ -124,9 +122,9 @@ expert slots against 6060 with `--chunk 2048`, and its prompts prefill 15-21 % f
 
 With a `--vram-margin` the arena leaves the margin free and, on top of it, room for the buffers made after it: the QSA
 scratch, the int8 activation scratch the first long prompt grows (`lazy_scratch`) and the prefill buffers outside the
-slab, each rounded up to the 2 MiB that `hipMalloc` hands out. Before, those buffers came out of the margin, the check
-after the load refused it, and the load halved the chunk down to 256 and then failed: Qwen4-35B-A3B at `--ctx 36864
---vram-margin 3000` did not load with `--chunk dynamic`. Now it holds a 16384-token buffer. Qwen4-35B-A3B UD-Q4_K_XL,
+slab, each rounded up to the 2 MiB that `hipMalloc` hands out. Without that room the post-load check refuses the margin
+and the load halves the chunk down to 256 and fails. Now `--chunk dynamic` holds a 16384-token buffer for Qwen4-35B-A3B
+at `--ctx 36864 --vram-margin 3000`. Qwen4-35B-A3B UD-Q4_K_XL,
 `--mtp 2`, 3 GB margin, automatic expert budget, `STRATA_MLOCK_EXPERTS=1`, three rounds of two reps, against the
 default `--chunk 4096`:
 
@@ -194,16 +192,8 @@ close. A passphrase placed at 35 % of a 32K and a 64K prompt was recalled in 3 o
 ## Qwen4-35B-A3B on a 16 GB card
 
 `Qwen4-35B-A3B-UD-Q4_K_XL` (36 GB in two files) does not fit in VRAM; most experts run on the CPU. On the RX 9070 XT,
-`--ctx 8192 --mtp 0`, against `origin/main` of 2026-12-07 (prefill 4096, decode 64, two runs a row):
-
-| | main | this branch |
-|---|---|---|
-| weights and state | 4348 MB | 3841 MB |
-| experts resident | 4800 | 5051 |
-| prefill, pp 4096 | 2427 tok/s | 2494 tok/s |
-| decode, tg 64 | 76.2 tok/s | 91.8 tok/s |
-
-Four changes carry the difference:
+`--ctx 8192 --mtp 0`, prefill 4096 lands at 2494 tok/s and decode at 91.8 tok/s (two runs a row), with 3841 MB of
+weights and state and 5051 resident experts. Four things carry it:
 
 - The dense weights come from 64 MiB chunks instead of one `hipMalloc` each. `hipMalloc` rounds to 2 MiB, and Qwen4
   has 487 dense tensors under 2 MiB, so the one-each plan spent 4281 MB where Vulkan's spent 3715. The arena takes
@@ -327,13 +317,7 @@ Decode is the decode after the prompt of each column. With the pool, greedy text
 `--fixed-experts` keeps the slabs, and its text is. `STRATA_INK_SLABS=1` keeps the slabs and pools only the layers
 they leave out.
 
-A slab is a layer with all 128 experts in VRAM. The first row above is this older layout. Its decode, with
-`bench --pp 512 --tg 64`, before and after changes to the expert split and the VRAM cache:
-
-| | 18 slabs (desktop holds 3.3 GB) | 22 slabs (desktop idle) |
-|---|---|---|
-| before | 34.5 tok/s | 48.2 tok/s |
-| after | 39.5 tok/s | 51.8 tok/s |
+A slab is a layer with all 128 experts in VRAM. The first row above is this older layout.
 
 ### Prompt chunk size
 
@@ -364,8 +348,8 @@ On WMMA cards `STRATA_DS_ATTN_WM=1` runs the prompt attention as `ink_attn_prefi
 with the decode chunk partials merged warp-strided (`ink_attn_merge_ws`). Both run the `q8` cache format on either
 side, so `--kv` pairs like `f16-q8` and `q8` work with them: q8 K rows ride through shared memory as packed 8-byte
 units and are expanded there, halving the KV memory for 1038 pp / 48.1 tok/s against f16's 1200 / 50.4. The two sum
-in another order than the kernels before this RDNA3 work, and the default path must not change greedy output, so
-both are opt-in: unset, greedy text and speed stay as they were. With both on, `Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_S`
+in another order than the default kernels, and the default path must not change greedy output, so both are opt-in:
+unset, greedy text and speed stay as they were. With both on, `Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_S`
 on a 7800 XT gains with the context length (`bench --pp 512,4096,20480 --tg 64`, means; prefill / decode tok/s):
 
 | | pp 512 | pp 4096 | pp 20480 |
@@ -417,7 +401,7 @@ Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S (Ryzen AI Max+ PRO 395, 64 GB), HIP r
 |---|---|---|---|
 | 12 GB weight budget (`--vram-margin 8192`), 3851 of 10240 experts in the pool | 1014 | 34.6 | 12.0 GB |
 | `STRATA_MAP_EXPERTS=1`, every expert in place | 1031 | 34.9 | 4.3 GB |
-| the same, with the launch-count fusions of this release | | 39 | |
+| the same, with the launch-count fusions | | 39 | |
 | Vulkan backend, same machine and model | 20% below HIP | 44 | |
 
 Decode on this machine is bound by the gaps between launches, not by the kernels. The fused launches cut the launch
