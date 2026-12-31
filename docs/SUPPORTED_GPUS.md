@@ -3,7 +3,7 @@
 Find your card in the first table. "Tested" means a person ran RustingStrata on that card. "Compiles" means the
 source builds for that architecture but nobody has run it there.
 
-AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an RX 9070 XT, is in [HIP.md](HIP.md).
+AMD notes are in the [AMD section](#amd-gpus) below. The experimental HIP backend, brought up on an RX 9070 XT, is in [HIP.md](HIP.md).
 
 ## Tested
 
@@ -14,8 +14,8 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 | NVIDIA RTX 3060 12 GB | Ampere, sm_86 | Vulkan | Full test suite passes | maintainer | Prefill is slower than CUDA. |
 | NVIDIA Tesla V100-SXM2 32 GB | Volta, sm_70 | CUDA | Runs, parity measured | TheBrutalX | Needs the CUDA 12.x NVRTC (CUDA 13 dropped sm_70). See [results/v100-results.md](results/v100-results.md). |
 | NVIDIA Tesla V100-SXM2 32 GB | Volta, sm_70 | Vulkan | Runs, parity measured | TheBrutalX | No cooperative matrices. Run the kernel tests with `STRATA_VK_F16_TRUNC=1` on this driver. |
-| AMD Radeon VII (Vega 20) | GCN5, wave64 | Vulkan | Runs | masanork (PR #5) | RADV Mesa 26.0.8. See [AMD.md](AMD.md). |
-| AMD Radeon RX 9070 XT | RDNA 4 | Vulkan | Runs, known issues | user reports | Linux (RADV) and Windows (AMD driver). See [AMD.md](AMD.md) for the issues and what to send. |
+| AMD Radeon VII (Vega 20) | GCN5, wave64 | Vulkan | Runs | masanork (PR #5) | RADV Mesa 26.0.8. See the [AMD section](#amd-gpus). |
+| AMD Radeon RX 9070 XT | RDNA 4 | Vulkan | Runs, known issues | user reports | Linux (RADV) and Windows (AMD driver). See the [AMD section](#amd-gpus) for the issues and what to send. |
 | NVIDIA Turing card | Turing, sm_75 | CUDA | Runs | x-Pepsy (PR #6) | The GPU model was not recorded in the PR. |
 | NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116, no tensor cores) | CUDA | Runs | PedroRossi | MTP pays here but is off unless asked (`mtp 0 (default)`). With 1.8.8 (stock clocks, 125 W cap, `--ctx 32768 --kv q8`), `--mtp 1` decodes 15 to 16% faster: 51.2 to 59.6 tok/s on Qwen4-35B-A3B UD-IQ2_XXS, 42.1 to 48.4 on UD-Q2_K_XL and 61.4 to 70.9 on Qwen3.6-35B-A3B UD-Q2_K_XL. More drafts add 1% at best, and `--mtp 3` is 3% slower than none on Qwen4 UD-Q2_K_XL. With 1.8.2, `--mtp 4` was 13% slower than none on Qwen3.6 after a 28K prompt. |
 | NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116) | Vulkan | Runs | PedroRossi | No cooperative matrices. |
@@ -106,9 +106,139 @@ tile. The diagnostic `--llama-numerics` prefill path uses the full `64×32` tile
 | Volta | sm_70 | CUDA | Same with an NVRTC 12.x. Skipped on CUDA 13. |
 | Pascal | sm_61 | CUDA | `nvrtc_compiles_full_source_for_sm61` with an NVRTC 12.x (`MMA_FMA`, f16 and kv_q8). Skipped on CUDA 13. |
 
-## Intel Arc (Vulkan, experimental)
+## AMD GPUs
 
-Intel Arc (Alchemist, DG2) has no `shaderFloat64`; the FP64-free kernel variants (`*_nofp64.spv`) run on it. Tested on an Arc A770 with Mesa 26.2.5: see [INTEL_ARC.md](INTEL_ARC.md) for numbers, tuning flags and known limits.
+An AMD card runs on Vulkan or on HIP. Without `--backend`, a machine without CUDA opens Vulkan.
+
+| Backend | Flags | Needs |
+|---|---|---|
+| Vulkan | `--gpu --backend vulkan` | Vulkan 1.3 driver, subgroup size 32 or a fixed subgroup size 64 |
+| HIP (experimental) | `--gpu --backend hip` | ROCm and an RDNA card. See [HIP.md](HIP.md). |
+
+On an integrated GPU (Strix Halo), HIP with `STRATA_MAP_EXPERTS=1` prefills about 25% faster and Vulkan decodes faster (44 against 39 tok/s on Qwen4) but locks the experts in RAM, which HIP does not. See [Integrated GPUs](HIP.md#integrated-gpus).
+
+Vulkan on AMD is known from user reports only: RX 9070 XT on Linux with RADV, and on Windows with AMD's driver. The
+wave64 path was tested on Radeon VII (Vega 20) with RADV Mesa 26.0.8. Expect problems. Tested cards are in the table
+above. The README benchmarks are from an NVIDIA RTX 3060.
+
+`--chunk 0` prefills token by token. It is slower, and agrees more closely with the CPU reference at near ties.
+
+### What the driver offers
+
+`STRATA_VERBOSE=1` prints one line with what the driver has:
+
+```
+vulkan: AMD Radeon RX 9070 XT (radv Mesa 26.2.5), device-coherent memory yes, cooperative matrix f16 yes int8 yes (16x16x16), conditional rendering yes
+```
+
+- If `device-coherent memory` is `no` and some experts run on the CPU, try
+  `STRATA_VK_EXPLICIT_HANDOFF=1` on a discrete GPU. Compare decode speed and
+  worker stalls with and without `STRATA_VK_HOST_MAILBOX=1` on the same prompt.
+- `cooperative matrix` speeds up prefill. On RADV, `int8 yes (16x16x16)` is normal on RDNA4 and `int8 no` on RDNA2 and older.
+- `conditional rendering`: with `no`, a slow CPU expert worker is an error.
+
+Current builds add `int8 dot product` and `maxComputeSharedMemorySize` to the line.
+
+### Known issues
+
+| Symptom | What to do |
+|---|---|
+| Slow decode with experts on the CPU, and hundreds of `worker stalls` at the end of the run | Look for the `no VK_AMD_device_coherent_memory` warning at start. A few stalls on a busy CPU are normal. |
+| The GPU resets during a long prefill | Halve `STRATA_VK_ATTN_BUDGET`, or lower `--chunk`. amdgpu resets a job that runs past its `lockup_timeout` (2 s on recent kernels); `amdgpu.lockup_timeout=10000` on the kernel command line also helps. With `STRATA_VK_ATTN_ADAPTIVE=1` the slices are sized to the card's own probed throughput, so this should not happen; the `vk attn adaptive` journal lines show the measured rates. |
+| `the forward pass produced NaN or infinite logits` | Rerun with `STRATA_NAN_TRACE=1` and attach the output. Seen once on Qwen3-Next 80B with a 15K prompt. |
+| A split over two cards (`--device 0,1`) is slower than expected | amdgpu clocks a waiting card down. The command below took one report from 44 to 57 tok/s decode. |
+| `note: RADV has no transfer queue here` | Set `RADV_EXPERIMENTAL=transfer_queue` (Mesa 24.0 to 26.0: `RADV_PERFTEST=transfer_queue`; Mesa calls it experimental). RADV offers the card's copy engines only with it; experts are then copied while the GPU computes. NemoChonk with `STRATA_NEMO_FAST=1 --arena` on an RX 9070 XT: prefill 3874 instead of 2190 tok/s at 8K, 3776 instead of 2095 at 64K. |
+| Load fails for lack of VRAM | Lower `--ctx`, use `--kv q8`, or lower `--chunk`. |
+
+```bash
+# "device-coherent memory no": send this output
+vulkaninfo | grep -i coherent
+# two cards: as root, for each card ("auto" restores the default)
+echo high > /sys/class/drm/cardN/device/power_dpm_force_performance_level
+```
+
+### Switches for testing
+
+Environment variables. If one of them makes a problem go away, say which one in the issue.
+
+| Variable | What it does |
+|---|---|
+| `STRATA_VK_NO_COOP` | No cooperative matrices. |
+| `STRATA_VK_EXPLICIT_HANDOFF=1` | Opt into the integrated GPU's explicit MoE synchronization on discrete GPUs without AMD device-coherent memory. The CPU waits for the route submission before reading the mailbox. |
+| `STRATA_VK_HOST_MAILBOX=1` | With explicit handoff, prefer host memory for the mailbox instead of the device BAR. This can reduce CPU readback costs. Both overrides default to off. |
+| `STRATA_VK_ATTN_ADAPTIVE=1` | Adaptive slice sizing, opt-in. A small probe dispatch (1/8 of the fixed budget) measures the card's prefill-attention rate once per attention shape (head dim, heads, GQA ratio, QSA — a first call too small to time keeps the fixed default until a bigger call probes); every later slice is sized to `STRATA_VK_ATTN_TARGET_MS` of that rate — inside the driver's job timeout at any depth. Journal lines (`vk attn adaptive: probe ...`) give the measured rates. |
+| `STRATA_VK_ATTN_TARGET_MS=T` | Slice target for adaptive sizing: milliseconds of the measured rate per dispatch, default 1000. Zero or unparseable stays at the default. Raising it packs more work per submit; keep it at or below about half the driver's job timeout (2 s on recent kernels) so throttling and a stale probe still fit. |
+| `STRATA_VK_ATTN_BUDGET=N` | Query-key pairs of prefill attention per submit. Always wins over the adaptive sizing above, and setting it skips the measurement and its journal line. `0` turns slicing off. Without adaptive sizing the defaults are 268435456 with cooperative matrices and 33554432 without; Inkling 2 always uses 33554432. |
+| `STRATA_VK_ATTN_DOTK=1` | int8-dot QK prefill attention on the hardware 4x8 dot products: Q is quantized per query row to int8, the K cache's own codes feed the dots losslessly — one kernel, `attn_prefill_tile_dot`, whose K-mode algebra is a spec-constant branch (the exact +8 / −16 / affine-min corrections of the q4/q5/q2 paths included) — so only Q adds noise. Needs the tiled path (no cooperative matrices), a q8/q4/q2/q5 K cache (`--kv q8/q4/q2/q5`), a non-turbo V cache and head_dim 128 or 256; anything else falls back to the f16 tile. Numeric by design (Q quantization noise the f16 path does not have), so default off; one journal line (`vk attn int8-dot`) says whether it engaged. |
+| `STRATA_VK_DP_OLD` | The old per-query prefill attention fallback instead of the tiled one. |
+| `STRATA_VK_QSA_GATHER=N` | Experimental Vulkan-only Qwen4 (QSA) prefill opt-in: from prompt position N on, attention reads only each token's selected cells instead of sweeping every key up to the diagonal; unset or `0` keeps the tile sweep. Flat at depth: 7.5x less attention time per chunk at 61K on an RX 9070 XT; 2.9x faster prefill at 245K. Not with a turbo K/V cache. |
+| `STRATA_VK_NO_COND` | No conditional rendering. |
+| `STRATA_VK_DP4=0` or `1` | Float GEMM (`0`) or int8 dot-product GEMM (`1`) on a card without int8 cooperative matrices. |
+| `STRATA_VK_NO_TQ` | No separate transfer queue for expert uploads. On RADV there is one only with `RADV_EXPERIMENTAL=transfer_queue`. |
+| `STRATA_VK_GFX_QUEUE` | Runs on the graphics queue family, as earlier versions did, instead of a compute-only one (AMD's async compute). On the graphics queue a long prefill dispatch holds the desktop's frames back. |
+| `STRATA_VK_PRIORITY=low` | Runs the compute queue at low priority, so the desktop on the same GPU stays smooth (`medium`, `high` also work). Needs a driver with queue priorities. |
+| `STRATA_VK_SMEM_LIMIT=49152` | Treats the device as allowing this much workgroup shared memory. |
+| `radv_device_coherent_memory=false` | Undoes the RADV option RustingStrata sets. RADV hides device-coherent memory on RDNA4 (RX 9000) without it. |
+
+- A card without cooperative matrices (RDNA2 and older) prints `prefill attention: tiled`.
+- `STRATA_VK_DP4` defaults to int8 when the card has int8 dot products in hardware, and always on RADV. Vega 10
+  (gfx900) on the AMD proprietary driver takes the float GEMM, about 11x faster there. On RADV, a Vega 64 hung in
+  long agentic runs with the float GEMM.
+- `STRATA_VK_SMEM_LIMIT`: the AMD proprietary driver reports 32768 on an RX 9070 XT although the card has 64 KB.
+  RustingStrata raises that to 49152 itself. Never set it above what the card has.
+
+### What to send in an issue
+
+- GPU model, OS, driver and version (Mesa version on Linux).
+- The output of `vulkaninfo --summary`.
+- The full output of the failing command, including the first `vulkan:` line.
+- If decode is slow, the output of this with the same model:
+
+```bash
+rustingstrata bench --model <file> --gpu --backend vulkan --pp 1024 --tg 128
+```
+
+## Intel Arc (Vulkan)
+
+Tested on an Arc A770 16 GB (DG2), Mesa 26.2.5, with `Qwen4-35B-A3B` (IQ2_S / IQ2_XXS / IQ3_XXS experts,
+Q4_K / Q6_K / Q8_0 dense), `--backend vulkan`, `--gpu`: prefill of 1024 tokens at ~460 tok/s, decode ~39 tok/s
+with `STRATA_VK_FAST_SUM=1`.
+
+### What differs on Intel
+
+Native subgroup sums change floating-point reduction order. Enable them with `STRATA_VK_FAST_SUM=1` on Intel. The default and `--llama-numerics` keep the original order.
+
+- No `shaderFloat64`: the kernels that use `double` have `_nofp64` variants (float-float RoPE angles, plain division for
+  the quantizer reciprocals). `tools/gen_spirv.sh` builds both; the runtime picks them when the device has no FP64.
+- `gemmi_mm` / `gemm_f_mm`: llama.cpp-style tiled GEMMs (subgroup 8, no cooperative matrices). Their summation order equals
+  `gemmi_dp` / `gemm_f_dp`.
+- deltanet runs at subgroup size 16 with 2 chunks per lane (SIMD32 spills registers); `gemv_q` splits short matrices over
+  several subgroups.
+- `gemm_f_xmx` (opt-in, `STRATA_VK_XMX=1`): the f16 GEMM (the MoE expert matrices of the float-path types) runs on the XMX matrix
+  units through `VK_KHR_cooperative_matrix` (8 x 8 x 16 f16, f32 accumulate, subgroup size 8). It takes `gemm_f_mm`'s push
+  constants and tile lists. The hardware sums 16 products per operation, so the bits differ from `gemm_f_mm`'s fma order;
+  it is therefore off by default and never used with `--llama-numerics`.
+- `gemmi_xmx` (opt-in, `STRATA_VK_XMX_I8=1`, independent of `STRATA_VK_XMX`): the int8 GEMM (`gemmi_mm`'s k-quant dense matrices) on the XMX units
+  (8 x 8 x 32 s8 -> s32, subgroup size 8). Same 512 invocations, 128 position x 64 row tile and q8 activations as `gemmi_mm`; the exact
+  int32 sum of every scale block comes from the matrix unit and is scaled in the same order as `gemmi_mm`. Q6_K, Q8_0 and Q3_K give the
+  same bits as `gemmi_mm`; the types with a min (Q4_K, Q5_K, Q2_K) differ in the last bit of ~9 % of the outputs.
+- `attn_prefill_xmx` (with `STRATA_VK_XMX=1`): prefill attention on the XMX units (8 x 8 x 16 f16 cooperative matrix) for f16 KV caches and
+  head_dim >= 128: `S = Q K^T` and `O += P V` on the matrix units, the online softmax one row per subgroup. Close to `attn_prefill_tile`, not
+  the same bits (f16 Q and P). `STRATA_VK_NO_XMX_ATTN=1` runs `attn_prefill_tile`. Other KV types, turbo caches and `--llama-numerics` use
+  the old kernels.
+
+### Environment flags
+
+| Flag | |
+|---|---|
+| `STRATA_VK_NO_FP64=1` | run the `_nofp64` kernels on a device that has FP64 (to test them) |
+| `STRATA_VK_MM=0/1` | `gemmi_mm` / `gemm_f_mm` off / on (on by default on Intel) |
+| `STRATA_VK_XMX=1` | `gemm_f_xmx` on the XMX units (opt-in; Intel, 8x8x16 cooperative matrix) |
+| `STRATA_VK_XMX_I8=1` | `gemmi_xmx` on the XMX units (opt-in; needs the 8x8x32 int8 shape; never with `--llama-numerics`) |
+
+Profiling: `STRATA_NO_GRAPH=1 STRATA_VK_PROF=1` prints per-kernel times; `STRATA_VK_TRACE=file` writes every dispatch
+of each flush (label, microseconds, gap before it, host wall clock per flush); `STRATA_VK_HOSTTIME=1` prints the time
+the host waited for the GPU and worked between flushes; `STRATA_VK_STATS=1` prints the compiler statistics of every pipeline.
 
 ## Not supported
 

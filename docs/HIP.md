@@ -5,7 +5,7 @@ an RX 9070 XT (gfx1201) with ROCm 7.2.3. Every number in this file was measured 
 10.2 with a patched `libamdhip64` carrying [ROCm/rocm-systems#16099](https://github.com/ROCm/rocm-systems/pull/16099)
 — see the requirement below.
 
-The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
+The Vulkan backend on AMD cards is in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md#amd-gpus). The tested cards are in the same file.
 
 ## Requirements
 

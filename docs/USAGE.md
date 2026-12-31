@@ -814,7 +814,7 @@ cards run one after the other: one request gets more memory, not twice the speed
 - `--rpc HOST:PORT` runs the first layers on a GPU in another machine. See [RPC.md](RPC.md).
 - `calibrate` ignores `--split` with a note. Each device order has its own file (`strata-<model>-dev0-1.json`,
   `-dev1-0.json`), so calibrate `--device 1,0` too to compare orders.
-- AMD cards clock down while the other card works. The fix is in [AMD.md](AMD.md). It took a two-card split from 44 to
+- AMD cards clock down while the other card works. The fix is in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md#amd-gpus). It took a two-card split from 44 to
   57 tok/s in one report.
 
 ### Inkling 2 on several GPUs

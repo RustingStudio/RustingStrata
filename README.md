@@ -93,7 +93,7 @@ updated with that package manager.
 | Backend | Needs |
 |---|---|
 | CUDA | An NVIDIA driver with the CUDA NVRTC library. Pascal (sm_61), Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
-| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/INTEL_ARC.md](docs/INTEL_ARC.md). |
+| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md#intel-arc-vulkan). |
 | HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
 
 - The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
@@ -195,7 +195,7 @@ high utilization; it trips only near the floor or on detected spill, pagefile gr
 - [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
 - [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
   [benchmark history](docs/README.md#benchmark-history).
-- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
+- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
   AMD notes, the HIP backend.
 - [KV_STREAM.md](docs/KV_STREAM.md): `--kv-stream` — the KV cache paged between host RAM and VRAM, the two
   resident budgets, and the measured results on an RX 9070 XT.

@@ -11,10 +11,8 @@ current behavior and knobs only — history lives in git and pull requests, raw 
 
 - [USAGE.md](USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs. Start here.
 - [MODELS.md](MODELS.md): which GGUF files run, with which command, and what is limited per model.
-- [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.
+- [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far, the AMD notes and known issues, Intel Arc.
 - [HIP.md](HIP.md): the HIP (ROCm) backend for AMD cards.
-- [AMD.md](AMD.md): known AMD issues and what to send in a report.
-- [INTEL_ARC.md](INTEL_ARC.md): notes for Intel Arc cards.
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on multi-GPU hosts, not yet measured on that machine.
 - [HOSTING.md](HOSTING.md): running a server for other people — keys, TLS, systemd, usage log.
 - [CALIBRATION.md](CALIBRATION.md): `rustingstrata calibrate` and the file it writes.

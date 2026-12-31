@@ -833,7 +833,7 @@ impl Runner<'_> {
             let tokens = sum(&|p| p.tokens);
             let busy: f64 = g.parts().map(|p| p.cpu_time.as_secs_f64()).sum();
             let stalls = sum(&|p| p.resumed.get());
-            // Stalls are a problem the user can act on (see docs/AMD.md), so a run that had some says so.
+            // Stalls are a problem the user can act on (see docs/SUPPORTED_GPUS.md#amd-gpus), so a run that had some says so.
             if stalls > 0 || term::verbose() { say!("worker busy {:.1} µs/token, worker stalls {stalls}", if tokens > 0 { 1e6 * busy / tokens as f64 } else { 0.0 }); }
             let mode = if !st.cached { "no expert cache".to_string() }
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
