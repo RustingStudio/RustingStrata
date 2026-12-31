@@ -135,6 +135,17 @@ key. Without keys they answer only requests from the same computer that name it 
 and carry no proxy header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). Behind a reverse proxy or a tunnel always set
 `--api-key`: a proxy that adds no such header looks like a local browser.
 
+### Chat attachments and workspace files
+
+Use **Attach**, paste, or drop files into the chat to include them in your next message. UTF-8 text and code
+(up to 256 KB each) count toward the model's context. Images need a vision model. A message accepts up to
+12 attachments including up to four images, with a combined limit of 5 MB. You can remove attachments before sending.
+
+Open **Files** to create, upload, filter, edit or download workspace files before the first message. This works
+without Docker. Drop files into the panel to store them on the server (32 MB each). To share a supported file
+with the model, open it and choose **Attach**. Tools can also read workspace files when enabled.
+Workspace access follows the same key and local access rules as the MCP routes above.
+
 ### Run commands
 
 The model can run shell commands and keep files for each chat. Each command runs in a new Docker container, so Docker

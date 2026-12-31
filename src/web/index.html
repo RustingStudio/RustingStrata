@@ -275,14 +275,25 @@ mark { background: var(--accent-soft); color: var(--accent); }
 @keyframes pulse { 50% { opacity: .25; transform: scale(.7); } }
 @keyframes shine { to { background-position: -150% 0; } }
 /* Empty states: a new chat, no model, no server. */
-.hello { margin: 8vh auto 0; width: 100%; max-width: 620px; animation: fade var(--mid) var(--ease); }
-.hello h2 { font-size: 16px; margin: 0 0 6px; color: var(--accent); }
-.hello h2::before { content: "> "; color: var(--muted); }
-.hello > p { color: var(--muted); margin: 0 0 18px; }
+#msgs:has(> .hello) { min-height: 100%; justify-content: center; }
+.hello { margin: 0 auto 4vh; width: 100%; max-width: 660px; animation: fade var(--mid) var(--ease); }
+.hello h2 { font: 600 clamp(23px, 4.6cqw, 32px)/1.2 system-ui, sans-serif; letter-spacing: -.035em; margin: 0 0 10px; }
+.hello > p { color: var(--muted); margin: 0 0 22px; }
 .hello.bad h2 { color: var(--bad); }
-.can { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 18px; padding: 0; list-style: none; }
-.can li { padding: 8px 12px; border: 1px solid var(--line); background: var(--raised); font-size: 12px; color: var(--muted); }
-.can li b { display: block; color: var(--ink); margin-bottom: 2px; }
+.strata { float: right; width: 23%; max-height: 96px; color: var(--accent); margin: -10px 0 12px 12px; }
+.quick { clear: both; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 24px; }
+.quick button { justify-content: flex-start; align-items: start; flex-direction: column; white-space: normal; text-align: left; padding: 16px; background: var(--raised); box-shadow: var(--shadow); gap: 4px; }
+.quick .icon { width: 20px; height: 20px; color: var(--accent); margin-bottom: 10px; }
+.quick small { font-size: 12px; color: var(--muted); }
+.quick button:hover { background: var(--accent-soft); border-color: var(--accent); }
+.chips h3 { margin: 0 0 4px; font-size: 11px; color: var(--muted); letter-spacing: .12em; text-transform: uppercase; }
+@container (max-width: 540px) {
+  .quick { grid-template-columns: 1fr; gap: 6px; margin-bottom: 16px; }
+  .quick button { display: grid; grid-template-columns: auto 1fr; gap: 0 12px; padding: 9px 12px; }
+  .quick .icon { grid-row: span 2; align-self: center; margin: 0; }
+  .hello > p { margin-bottom: 14px; }
+  .strata { width: 17%; margin-top: 0; }
+}
 .chips { display: grid; gap: 6px; }
 .chips button { justify-content: flex-start; white-space: normal; text-align: left; padding: 8px 12px; background: var(--raised); }
 .chips button:not(.primary)::before { content: ">"; color: var(--accent); font-weight: 700; }
@@ -371,9 +382,23 @@ body:not(.showfiles) #fpanel, body:not(.showfiles) #fclose, body:not(.showpanel)
 #send { min-width: 64px; margin-left: auto; }
 #preview { display: flex; gap: 8px; flex-wrap: wrap; padding: 6px 0 2px; }
 #preview[hidden] { display: none; }
-.thumb { position: relative; width: 64px; height: 64px; }
-.thumb img { width: 100%; height: 100%; object-fit: cover; border: 1px solid var(--line); }
-.thumb button { position: absolute; top: -7px; right: -7px; width: 18px; height: 18px; padding: 0; line-height: 1; background: var(--surface); border-color: var(--line); }
+.attachment { display: flex; align-items: center; gap: 6px; padding: 4px 6px; background: var(--accent-soft); max-width: 100%; font-size: 12px; }
+.attachment span { max-width: 22ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.attachment img { width: 36px; height: 36px; object-fit: cover; }
+.attachment small { white-space: nowrap; color: var(--muted); }
+#attachnote, #fnote { overflow-wrap: anywhere; max-height: 16vh; overflow-y: auto; }
+#attachnote { color: var(--bad); font-size: 12px; }
+#main.dropping .box { outline: 2px dashed var(--accent); background: var(--accent-soft); }
+#fhelp { padding: 10px 12px; background: var(--bg); border-left: 2px solid var(--accent); }
+#fpanel header button { padding: 6px 12px; }
+#fpanel #fup, #new { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+#fpanel #fup:hover, #new:hover { filter: brightness(1.1); }
+#jump { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); box-shadow: var(--shadow); background: var(--raised); z-index: 1; }
+#form { position: relative; }
+#preview { max-height: 20vh; overflow-y: auto; }
+.u.long { max-height: 12em; overflow-y: auto; }
+.umsg .expand { margin-top: 6px; }
+#fpanel:has(#fview:not([hidden])) header { display: none; }
 /* Slash commands: the list above the composer, the goal and loop bars, the context meter, a summary card. */
 .box { position: relative; }
 #cmdlist { top: auto; bottom: calc(100% + 4px); left: -1px; right: -1px; width: auto; max-width: none; max-height: 46vh; }
@@ -502,7 +527,16 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   .wide, .tools .hint { display: none; }
   .msg .meta > button.act { opacity: 1; }
   .msg { padding: 8px 10px 6px; }
-  .can { grid-template-columns: 1fr; }
+  #top { flex-wrap: wrap; padding: 6px; gap: 4px; }
+  #top .drop { flex: 1; }
+  #top > button.act { padding: 6px; }
+  #top #status:not(:empty) { flex: 1 0 100%; text-align: left; padding-left: 6px; }
+  #top #status:empty { display: none; }
+  #top .droplist { position: fixed; top: 48px; left: 3vw; width: 94vw; }
+  #input { font-size: 16px; }
+  .tools > button, .tools .opt { min-height: 32px; }
+  #dock { width: 100%; }
+  .docktabs button[role=tab] { padding: 8px 6px; }
   .hello { margin-top: 3vh; }
   .cmp { width: 100%; } .cols { grid-template-columns: minmax(0, 1fr); }
 }
@@ -538,19 +572,21 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   </div>
   <div id="chat"><div id="msgs"></div></div>
   <form id="form">
+    <button id="jump" type="button" class="act" data-ic="chev" hidden>Latest message</button>
     <div id="bars" hidden></div>
     <div class="box">
-      <div class="line"><span aria-hidden="true">&gt;</span><textarea id="input" rows="1" placeholder="message, or / for commands" aria-label="Message"></textarea></div><div id="cmdlist" class="droplist" role="listbox" aria-label="Commands" hidden></div>
-      <div id="preview" hidden></div>
+      <div class="line"><span aria-hidden="true">&gt;</span><textarea id="input" rows="1" placeholder="Message, drop a file, or type / for commands" aria-label="Message"></textarea></div><div id="cmdlist" class="droplist" role="listbox" aria-label="Commands" hidden></div>
+      <div id="preview" aria-label="Message attachments" hidden></div>
+      <div id="attachnote" role="status"></div>
       <div class="tools">
-        <button id="attach" type="button" title="Attach an image" data-ic="image">image</button>
-        <input id="file" type="file" accept="image/*" hidden>
+        <button id="attach" type="button" title="Attach text, code or images to your message" data-ic="clip">attach</button>
+        <input id="file" type="file" multiple hidden>
         <span class="opt"><label>think<select id="think" aria-label="Thinking"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><button class="info" type="button" aria-label="About think" aria-describedby="tip-think">i<span class="tip" id="tip-think" role="tooltip"><b>think</b>How much the model reasons before it answers. Higher is slower and often better on hard questions. The lowest level turns thinking off.</span></button></span>
         <span class="opt" id="cvecl" hidden><label><input id="cvec" type="checkbox">cvec</label><button class="info" type="button" aria-label="About cvec" aria-describedby="tip-cvec">i<span class="tip" id="tip-cvec" role="tooltip"><b>control vector</b>Applies the loaded control vector at runtime without reloading the model. Toggle off for stock weights, on to steer.</span></button></span>
         <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>The model may run commands and write files in this chat's folder, and call the tools of your MCP servers. Choose which under "run", Tools. Each call asks you first unless you turn that off there.</span></button></span>
         <span class="opt"><label><input id="cmpon" type="checkbox">compare</label><button class="info" type="button" aria-label="About compare" aria-describedby="tip-cmp">i<span class="tip" id="tip-cmp" role="tooltip"><b>compare</b>Answers your next message twice and shows both side by side. A uses the model and settings in use. B uses the ones you choose in the row below.</span></button></span>
         <button id="ctxm" type="button" hidden aria-describedby="tip-ctx"><span id="ctxv"></span><i class="cbar"><i></i></i><span class="tip" id="tip-ctx" role="tooltip"><b>context</b>How much of the model's memory this chat fills, from its last reply. When it is full the model cannot read the start of the chat. Auto compact sums up older messages at the mark set in settings, chat. Click for details.</span></button>
-        <span class="hint">Enter sends, Shift+Enter adds a line, / for commands</span>
+        <span class="hint">Shift+Enter for a new line</span>
         <button id="send" class="primary" type="submit" data-ic="send">send</button>
       </div>
       <div id="cmprow" class="choose" hidden></div>
@@ -574,11 +610,14 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <button id="fup" class="act" type="button" data-ic="up">upload</button>
     <input id="fupfile" type="file" multiple hidden>
   </header>
-  <p class="note" id="fnote"></p>
+  <p class="note" id="fhelp">Drop files here to store them in the workspace (32 MB each). Open a file and choose Attach to include it in a message.</p>
+  <p class="note" id="fnote" role="status"></p>
+  <input id="ffind" type="search" placeholder="Filter files" aria-label="Filter files" hidden>
   <div id="flist"></div>
   <div id="fview" hidden>
     <div class="fbar">
       <b id="fname"></b>
+      <button id="fattach" type="button" class="act" data-ic="clip">attach</button>
       <button id="fedit" class="act" type="button" data-ic="edit">edit</button>
       <button id="fsave" class="act" type="button" data-ic="check">save</button>
       <button id="fdown" class="act" type="button" data-ic="down">download</button>
@@ -808,7 +847,14 @@ const store = {
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 // A streamed reply keeps the chat at its bottom only while the reader is there: a scroll up stops the follow.
 let stick = true;
-document.getElementById('chat')?.addEventListener('scroll', e => { const c = e.target; stick = c.scrollHeight - c.scrollTop - c.clientHeight < 8; });
+function followChat() {
+  const c = $('chat'), distance = c.scrollHeight - c.scrollTop - c.clientHeight;
+  stick = distance < 8;
+  $('jump').hidden = distance < 100 || !$('msgs').querySelector('.msg');
+}
+$('chat').addEventListener('scroll', followChat);
+new ResizeObserver(followChat).observe($('chat'));
+$('jump').onclick = () => { $('chat').scrollTop = $('chat').scrollHeight; $('input').focus(); };
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const gb = n => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1) + ' GB' : (n / 2 ** 20).toFixed(0) + ' MB';
 const num = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'k' : String(Math.round(n));
@@ -820,6 +866,7 @@ const dl = rows => rows.filter(r => r && r[1] != null && r[1] !== '').map(([k, v
 // Settings kept in this browser.
 // Icons: 24 px grid, drawn with the text colour.
 const IC = {
+  clip: '<path d="M21 11 12 20a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>', check: '<path d="M5 12l5 5 9-10"/>', chev: '<path d="M6 9l6 6 6-6"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="1"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/>', edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
   regen: '<path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v7h-7"/>', cont: '<path d="M5 5l9 7-9 7zM19 5v14"/>', trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
@@ -1154,12 +1201,20 @@ async function diskStart() {
   if (!ok) { status('Some chats could not be moved to this computer\'s disk; they stay in this browser', true); return; }
   try { localStorage.removeItem('strata.chats'); } catch {}
   disk = true;
+  // Install the index before awaiting more requests so an early upload can't lose its new chat.
+  // Keep the full local objects when they're current. Index entries have no nodes until opened.
+  const local = new Map(chats.map(c => [c.id, c]));
+  chats = index.map(c => local.get(c.id)?.at >= c.at ? local.get(c.id) : c);
+  const previous = cur, want = cur?.id || store.get('cur', '');
+  const target = chats.find(c => c.id === want);
   await projLoad();
   $('chatsl').textContent = 'Chats (kept on the server\'s disk)';
-  const want = cur?.id || store.get('cur', '');
-  chats = index;
-  cur = chats.find(c => c.id === want) || null;
-  try { await opened(cur); } catch { cur = null; }
+  if (target && target !== previous) {
+    try {
+      await opened(target);
+      if (cur === previous && store.get('cur', '') === want && !busy && !pending.length) cur = target;
+    } catch (e) { status('Could not restore the chat. ' + e.message, true); }
+  }
   if (!busy) show(); else list();
 }
 // Deletes a chat and its files.
@@ -1388,41 +1443,81 @@ $('impfile').onchange = async e => {
   } catch (err) { datanote('Import failed: ' + err.message, true); }
 };
 
-let pendingImages = [];
-function renderPreview() {
-  const p = $('preview');
-  p.replaceChildren(...pendingImages.map((url, i) => {
-    const d = el('div', 'thumb');
-    const img = el('img'); img.src = url; img.alt = 'Attached image';
-    const b = el('button', 'ghost', '×'); b.type = 'button'; b.title = 'Remove'; b.onclick = () => { pendingImages.splice(i, 1); renderPreview(); };
-    d.append(img, b);
-    return d;
-  }));
-  p.hidden = !pendingImages.length;
-}
-function addImage(url) {
-  if (pendingImages.length >= 4) { status('At most 4 images per message', true); return; }
-  if (!url.startsWith('data:image/')) return;
-  pendingImages.push(url);
+// Message attachments are read locally. Only the Files panel writes to the workspace.
+const dataURL = file => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result);
+  r.onerror = r.onabort = () => reject(new Error('Could not read the file.'));
+  r.readAsDataURL(file);
+});
+let pending = [], draftOwner = '';
+function resetAttachments() {
+  pending = [];
+  $('attachnote').textContent = '';
   renderPreview();
 }
-$('attach').onclick = () => $('file').click();
-$('file').onchange = e => {
-  for (const f of e.target.files || []) {
-    const r = new FileReader();
-    r.onload = () => addImage(r.result);
-    r.readAsDataURL(f);
-  }
-  e.target.value = '';
-};
-document.addEventListener('paste', e => {
-  for (const item of e.clipboardData?.items || []) {
-    if (item.type.startsWith('image/')) {
-      const f = item.getAsFile();
-      if (f) { const r = new FileReader(); r.onload = () => addImage(r.result); r.readAsDataURL(f); e.preventDefault(); }
+function renderPreview() {
+  const p = $('preview');
+  p.replaceChildren(...pending.map(a => {
+    const d = el('div', 'attachment', ic('file'));
+    if (a.url) { const img = el('img'); img.src = a.url; img.alt = ''; d.replaceChildren(img); }
+    const label = el('span'); label.textContent = a.name; label.title = a.name;
+    const b = act('x', '', 'Remove ' + a.name);
+    b.disabled = a.reading;
+    b.onclick = () => { pending.splice(pending.indexOf(a), 1); renderPreview(); };
+    d.append(label, el('small', '', kb(a.size)), b);
+    return d;
+  }));
+  p.hidden = !pending.length;
+}
+async function attachFiles(list) {
+  const batch = pending, errors = [];
+  $('attachnote').textContent = '';
+  for (const f of list) {
+    const image = f.type.startsWith('image/') && f.type !== 'image/svg+xml';
+    const a = { name: f.name, size: f.size, image, reading: true };
+    try {
+      if (image && batch.filter(x => x.image).length >= 4) throw Error('Up to four images per message.');
+      if (!image && f.size > 256 * 1024) throw Error('Text attachments can be up to 256 KB. Use Files for larger files.');
+      if (batch.length >= 12 || batch.reduce((n, x) => n + x.size, f.size) > 5 << 20) throw Error('Up to 12 attachments and 5 MB per message.');
+      batch.push(a);
+      renderPreview();
+      if (image) a.url = await dataURL(f);
+      else {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        if (bytes.includes(0) || f.type === 'application/pdf') throw Error('Use Files for binary documents.');
+        a.text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      }
+      a.reading = false;
+    } catch (e) {
+      if (batch.includes(a)) batch.splice(batch.indexOf(a), 1);
+      errors.push(f.name + ' · ' + (e instanceof TypeError ? 'Attach UTF-8 text or use Files for binary documents.' : e.message));
     }
+    if (batch !== pending) return;
+    renderPreview();
   }
+  $('attachnote').textContent = errors.join(' ');
+  $('input').focus();
+}
+const withTextFiles = (text, files) => [text, ...files.filter(f => !f.image)
+  .map(f => 'File ' + JSON.stringify(f.name) + '\n' + f.text)].filter(Boolean).join('\n\n');
+$('attach').onclick = () => $('file').click();
+$('file').onchange = e => { attachFiles([...e.target.files]); e.target.value = ''; };
+document.addEventListener('paste', e => {
+  if (e.target !== $('input') && e.target.closest?.('input, textarea, dialog, [contenteditable]')) return;
+  if (e.clipboardData?.files.length) { e.preventDefault(); attachFiles([...e.clipboardData.files]); }
 });
+function fileDrop(target, accept) {
+  target.addEventListener('dragover', e => {
+    if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); target.classList.add('dropping'); }
+  });
+  target.addEventListener('dragleave', e => { if (!target.contains(e.relatedTarget)) target.classList.remove('dropping'); });
+  target.addEventListener('drop', e => {
+    target.classList.remove('dropping');
+    if (e.dataTransfer.files.length) { e.preventDefault(); accept([...e.dataTransfer.files]); }
+  });
+}
+fileDrop($('main'), attachFiles);
 
 function list() {
   const q = $('find').value.trim().toLowerCase(), today = new Date(new Date().toDateString());
@@ -1596,22 +1691,51 @@ async function sfetch(path, body) {
   e.busy = r.status === 409; throw e;
 }
 const fq = (c, p) => `/api/sandbox/file?chat=${c}&path=${encodeURIComponent(p)}`;
-let fretry = 0;
+let fretry = 0, fileVersion = 0, listedFolder;
+function filterFiles() {
+  const q = $('ffind').value.toLowerCase();
+  let matches = 0;
+  for (const b of $('flist').children) {
+    b.hidden = !b.firstChild.textContent.toLowerCase().includes(q);
+    if (!b.hidden) matches++;
+  }
+  if ($('flist').children.length) fnote(matches ? '' : 'No matching files.');
+}
+$('ffind').oninput = filterFiles;
+function ensureFolder() {
+  if (!fkey()) {
+    fresh('New chat');
+    draftOwner = cur.id;
+    save(); list(); projTag();
+  }
+  return fkey();
+}
 async function files() {
   if (!fopenp()) return;
   const k = fkey();
-  $('fnew').disabled = $('fup').disabled = !k;
+  const version = ++fileVersion;
+  clearTimeout(fretry);
+  if (k !== listedFolder) {
+    fnote('');
+    listedFolder = k;
+    $('ffind').value = '';
+    $('ffind').hidden = true;
+    $('flist').replaceChildren();
+  }
   if (fsel && fsel.chat !== k) fview(null);
-  if (!k) { $('flist').replaceChildren(); return fnote('Each chat has its own folder of files. Send a first message, then add files here.'); }
+  if (!k) return fnote('Upload or create a file to start a chat.');
   try {
     const j = await (await sfetch('/api/sandbox/files?chat=' + k)).json();
-    if (k !== fkey()) return;
-    fnote(j.files.length ? '' : 'No files yet. Upload or make one here, or let the model write them (turn on tools). A branched chat starts with no files.');
+    if (k !== fkey() || version !== fileVersion) return;
+    fnote(j.files.length || fsel ? '' : 'This folder is empty.');
+    $('ffind').hidden = !!fsel || !j.files.length;
     $('flist').replaceChildren(...j.files.map(f => {
       const b = el('button', 'fitem', `<span>${esc(f.path)}</span><small>${kb(f.bytes)}</small>`); b.type = 'button';
       b.onclick = () => fopen(f.path); return b;
     }));
+    filterFiles();
   } catch (e) {
+    if (k !== fkey() || version !== fileVersion) return;
     fbusy(e);
     if (e.busy) { clearTimeout(fretry); fretry = setTimeout(files, 2000); }
   }
@@ -1620,24 +1744,27 @@ async function fopen(path) {
   const k = fkey();
   let blob;
   try { blob = await (await sfetch(fq(k, path))).blob(); } catch (e) { return fbusy(e); }
-  if (k !== fkey()) return;
   let text;
   if (fkind(path) !== 'image' && blob.size <= 2 << 20) try { text = new TextDecoder('utf-8', { fatal: true }).decode(await blob.arrayBuffer()); } catch {}
+  if (k !== fkey()) return;
   fsel = { chat: k, path, blob, text, kind: fkind(path), saved: true };
   fnote(''); fview('view');
 }
 // Shows `fsel`: mode 'view' or 'edit', or null for the list.
 function fview(mode) {
   URL.revokeObjectURL(furl); furl = '';
+  $('fhelp').hidden = !!mode;
+  $('ffind').hidden = !!mode || !$('flist').children.length;
   $('fview').hidden = !mode; $('flist').hidden = !!mode;
   const b = $('fbody'), f = fsel;
   if (!mode) { fsel = null; b.replaceChildren(); return; }
   const text = typeof f.text === 'string';
   $('fname').textContent = f.path;
+  $('fattach').hidden = mode === 'edit' || !f.blob || !(text || f.kind === 'image');
   $('fedit').hidden = mode === 'edit' || !text; $('fsave').hidden = mode !== 'edit';
   $('fdown').hidden = !f.blob; $('fdel').hidden = !f.saved;
   if (mode === 'edit') { const t = el('textarea'); t.id = 'ftext'; t.spellcheck = false; t.value = f.text; t.setAttribute('aria-label', 'Text of ' + f.path); b.replaceChildren(t); t.focus(); return; }
-  if (f.kind === 'image') { const i = el('img'); i.alt = f.path; i.src = furl = URL.createObjectURL(f.blob); b.replaceChildren(i); return; }
+  if (f.kind === 'image' && f.blob.type.startsWith('image/')) { const i = el('img'); i.alt = f.path; i.src = furl = URL.createObjectURL(f.blob); b.replaceChildren(i); return; }
   if (f.kind === 'page' && text) {
     // Never allow-same-origin: with it the page's script could reach this page and its API key.
     const fr = el('iframe'); fr.setAttribute('sandbox', 'allow-scripts'); fr.title = 'Preview of ' + f.path; fr.srcdoc = f.text;
@@ -1657,24 +1784,50 @@ async function fwrite(f, body) {
   try { await sfetch('/api/sandbox/file', { chat: f.chat, path: f.path, ...body }); return true; } catch (e) { fbusy(e); return false; }
 }
 async function fupload(list) {
-  const k = fkey();
-  if (!k) return;
-  for (const f of list) {
-    if (f.size > 32 << 20) { fnote(`${f.name} is over 32 MB.`, true); continue; }
-    const b64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result.slice(fr.result.indexOf(',') + 1)); fr.readAsDataURL(f); });
-    if (!await fwrite({ chat: k, path: f.name }, { base64: b64 })) return;
+  if (!list.length || $('fup').disabled) return;
+  if (fsel && !$('fview').hidden) {
+    if ($('ftext') && !confirm('Discard edits and upload files?')) return;
+    fview(null);
   }
-  files();
+  const valid = list.filter(f => f.size <= 32 << 20);
+  const errors = list.filter(f => f.size > 32 << 20).map(f => f.name + ' exceeds 32 MB.');
+  if (!valid.length) return fnote(errors.join(' '), true);
+  const k = ensureFolder();
+  $('fup').disabled = true;
+  try {
+    const j = await (await sfetch('/api/sandbox/files?chat=' + k)).json();
+    const names = new Set(j.files.map(f => f.path));
+    for (const [i, f] of valid.entries()) {
+      if (k !== fkey()) return;
+      if (names.has(f.name) && !confirm('Replace ' + f.name + '?')) continue;
+      fnote('Uploading ' + (i + 1) + '/' + valid.length + ' · ' + f.name);
+      try {
+        const base64 = (await dataURL(f)).split(',')[1];
+        await sfetch('/api/sandbox/file', { chat: k, path: f.name, base64 });
+        names.add(f.name);
+      } catch (e) { errors.push(f.name + ' · ' + e.message); }
+    }
+    if (k !== fkey()) return;
+    $('ffind').value = '';
+    await files();
+    if (k === fkey() && errors.length) fnote(errors.join(' '), true);
+  } catch (e) { if (k === fkey()) fbusy(e); }
+  finally { $('fup').disabled = false; }
 }
 $('fbtn').onclick = () => fopenp() ? document.body.classList.remove('showfiles') : filesOpen();
 $('fclose').onclick = () => document.body.classList.remove('showfiles');
 $('sbar').addEventListener('click', () => document.body.classList.remove('showfiles'));
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.target.closest?.('#ftext')) document.body.classList.remove('showfiles'); });
 $('fback').onclick = () => { fview(null); files(); };
+$('fattach').onclick = () => {
+  const f = fsel;
+  attachFiles([new File([f.blob], f.path, { type: f.blob.type })]);
+  if (matchMedia('(max-width: 1099px)').matches) $('fclose').click();
+};
 $('fedit').onclick = () => fview('edit');
 $('fsave').onclick = async () => {
   const f = fsel, t = $('ftext').value;
-  if (!await fwrite(f, { content: t })) return;
+  if (!await fwrite(f, { content: t }) || f !== fsel || f.chat !== fkey()) return;
   fsel = { ...f, text: t, blob: new Blob([t], { type: 'text/plain' }), saved: true };
   fnote(''); fview('view');
 };
@@ -1687,14 +1840,14 @@ $('fdel').onclick = async () => {
 };
 $('fnew').onclick = () => {
   const p = prompt('Name of the new file', 'notes.txt')?.trim();
-  if (!p || !fkey()) return;
-  fsel = { chat: fkey(), path: p, text: '', kind: fkind(p) }; fview('edit');
+  if (!p) return;
+  if ([...$('flist').children].some(b => b.firstChild.textContent === p)) return fnote('Open the existing file to edit it.', true);
+  fnote('');
+  fsel = { chat: ensureFolder(), path: p, text: '', kind: fkind(p) }; fview('edit');
 };
 $('fup').onclick = () => $('fupfile').click();
 $('fupfile').onchange = e => { fupload([...e.target.files]); e.target.value = ''; };
-$('fpanel').addEventListener('dragover', e => { if (cur && e.dataTransfer.types.includes('Files')) { e.preventDefault(); $('fpanel').classList.add('dropping'); } });
-$('fpanel').addEventListener('dragleave', e => { if (!$('fpanel').contains(e.relatedTarget)) $('fpanel').classList.remove('dropping'); });
-$('fpanel').addEventListener('drop', e => { e.preventDefault(); $('fpanel').classList.remove('dropping'); fupload([...e.dataTransfer.files]); });
+fileDrop($('fpanel'), fupload);
 // Code blocks of a reply: "preview" (HTML, SVG) shows the code in the panel, "save to files" writes it to the folder.
 const EXT = { javascript: 'js', python: 'py', rust: 'rs', bash: 'sh', shell: 'sh', zsh: 'sh', typescript: 'ts', markdown: 'md', yaml: 'yml', text: 'txt', code: 'txt', plain: 'txt' };
 document.addEventListener('click', async e => {
@@ -1828,10 +1981,13 @@ function delMsg(m) {
 }
 const suggestions = ['Explain in simple words how a graphics card runs a language model', 'Write a Python script that renames photos by the date they were taken', 'Plan three days in Lisbon on a small budget'];
 function show() {
+  const owner = cur?.id || projNow()?.id || '';
+  if (owner !== draftOwner) { resetAttachments(); draftOwner = owner; }
   list(); files(); projList(); projTag();
   $('csystem').value = cur ? cur.system || '' : nextSystem; sysMark();
   const box = $('msgs');
   box.replaceChildren();
+  $('jump').hidden = true;
   const p = path(cur);
   if (!cur && projNow()) { box.append(projView(projNow())); return; }
   bars(); ctxShow();
@@ -1848,14 +2004,30 @@ function show() {
       if (known.length) go('Choose a model', () => $('model').nextElementSibling.querySelector('.dropbtn').click(), 'primary');
       else go('Download a model', () => openSettings('models'), 'primary');
     } else {
-      h.innerHTML = '<h2>start a chat</h2><p>Everything runs on this computer. Nothing you type leaves it.</p>';
-      const can = el('ul', 'can');
-      for (const [b, t] of [['Ask and write', 'Markdown, code, tables and math come out formatted.'], ['Attach images', 'With a model that reads them: "image" below.'],
-        ['Run commands', 'Turn on tools: the model works in a folder of its own, see "files".'], ['Compare', 'Answer twice, side by side, with another model or settings.']]) {
-        const li = el('li'), x = el('b'); x.textContent = b; li.append(x, t); can.append(li);
-      }
-      h.append(can);
-      for (const s of suggestions) go(s, () => send(s));
+      h.innerHTML = `<svg class="strata" viewBox="0 0 144 96" aria-hidden="true">
+        <g fill="var(--bg)" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5">
+          ${Array.from({ length: 7 }, (_, i) => `<path transform="translate(0 ${42 - i * 7})" d="M4 28 70 3l70 22-68 25Z"/>`).join('')}
+          <path fill="var(--accent-soft)" d="M4 28 70 3l70 22-68 25Z"/>
+          <path d="m38 39 67-25M21 33 88 8M55 45l67-25M36 16l69 22M53 9l69 23M20 22l69 22"/>
+        </g></svg><h2>Start a conversation</h2><p>Write a message or start with a file.</p>`;
+      const quick = el('div', 'quick');
+      const action = (icon, name, desc, fn) => {
+        const b = el('button', '', ic(icon));
+        b.type = 'button'; b.append(el('b', '', name), el('small', '', desc)); b.onclick = fn; quick.append(b);
+      };
+      action('clip', 'Attach a file', 'Text, code or images', () => $('attach').click());
+      action('file', 'Workspace', 'Store and edit files', () => filesOpen());
+      action('cmp', 'Compare replies', 'Try two configurations', () => {
+        if (!$('cmpon').checked) $('cmpon').click();
+        $('input').focus();
+      });
+      h.append(quick);
+      chips.append(el('h3', '', 'Try a prompt'));
+      for (const s of suggestions) go(s, () => {
+        const input = $('input');
+        input.value += (input.value ? '\n' : '') + s;
+        input.oninput(); input.focus();
+      });
     }
     h.append(chips);
     box.append(h);
@@ -1895,8 +2067,18 @@ function draw(box, list, end, pick) {
     if (m.role === 'user') {
       card = null;
       const c = head('you', 'you', m), w = el('div', 'umsg' + (m === end ? ' last' : '')), d = el('div', 'u'); d.textContent = m.content;
+      if (m.content?.length > 1200 || m.content?.split('\n', 16).length > 15) {
+        d.classList.add('long');
+        const expand = el('button', 'act expand', 'Show full message');
+        expand.type = 'button';
+        expand.onclick = () => {
+          expand.textContent = d.classList.toggle('long') ? 'Show full message' : 'Collapse message';
+          followChat();
+        };
+        w.append(d, expand);
+      } else w.append(d);
       for (const url of m.images || []) { const img = el('img'); img.src = url; img.alt = 'Attached image'; d.append(img); }
-      w.append(d, metaLine(m, m === end, pick));
+      w.append(metaLine(m, m === end, pick));
       c.append(w); if (fresh) c.classList.add('enter'); return;
     }
     const start = !card;
@@ -1955,7 +2137,7 @@ function compare(u, [a, b], end) {
   if (isNew({ nid: `cmp ${u.nid} ${a.nid} ${b.nid}`, at: Date.now() })) w.classList.add('enter');
   return w;
 }
-$('new').onclick = () => { halt(); cur = null; pendingImages = []; renderPreview(); save(); show(); $('input').focus(); document.body.classList.remove('showside'); };
+$('new').onclick = () => { halt(); cur = null; resetAttachments(); save(); show(); $('input').focus(); document.body.classList.remove('showside'); };
 
 // Asks for a reply to the chat. `cont` continues the last reply instead: the server takes an assistant message at the
 // end of the request as the start of its answer and returns only the new text.
@@ -2177,15 +2359,19 @@ const fresh = title => { cur = { id: chatId(), title, at: Date.now(), system: ne
 // met, it goes on by itself. `auto`: the page sent it (a goal or loop round). Returns whether the last reply ended normally.
 async function send(text, auto) {
   if (busy) return false;
-  const images = pendingImages.splice(0);
-  renderPreview();
-  if (!text && !images.length) return false;
+  const attachments = auto ? [] : pending;
+  if (!text && !attachments.length) return false;
+  if (!auto) resetAttachments();
+  const images = attachments.filter(a => a.image).map(a => a.url);
   if (!await autoCompact()) {
-    if (!auto) { $('input').value = text; pendingImages = images; renderPreview(); }
+    if (!auto) { $('input').value = text; pending = attachments; renderPreview(); }
     if (!$('status').classList.contains('bad')) status('Not sent: the summary did not finish. Send again, or turn off auto compact in settings, chat.', true);
     return false;
   }
-  if (!cur) fresh(cutText(text, 60) || 'image');
+  const title = cutText(text, 60) || attachments[0]?.name || 'image';
+  if (!cur) fresh(title);
+  else if (!cur.nodes.length && cur.title === 'New chat') cur.title = title;
+  text = withTextFiles(text, attachments);
   const chat = cur, g = chat.goal;
   if (g && !auto) g.round = 0;   // a message of yours starts the goal's rounds again
   const u = add(chat, { role: 'user', content: text, images });
@@ -2243,7 +2429,8 @@ $('form').onsubmit = e => {
   // Enter ignores a disabled submit button.
   if (unloading) { status('Unloading: wait for it to finish before sending.'); return; }
   const t = $('input').value.trim();
-  if (!t && !pendingImages.length) return;
+  if (!t && !pending.length) return;
+  if (pending.some(a => a.reading)) { $('attachnote').textContent = 'Still reading attachments…'; return; }
   const c = parse(t);
   if (c.bad) return status(`No command /${c.bad}. Type /help.`);
   $('input').value = ''; $('input').style.height = ''; cmdShow();
@@ -2877,6 +3064,17 @@ function selftest() {
     return { c, u, a1, u2, a2, b };
   };
   const tests = [
+    ['new chat can create or upload files before sending', () => {
+      const was = cur, project = proj, classes = document.body.className;
+      try {
+        cur = null; proj = ''; filesOpen();
+        return !fkey() && !$('fup').disabled && !$('fnew').disabled && $('fupfile').multiple;
+      } finally { cur = was; proj = project; document.body.className = classes; }
+    }],
+    ['text attachments preserve source and skip images', () =>
+      withTextFiles('read', [{ name: 'α.rs', text: '  a\n' }, { image: true }, { name: 'b', text: '<b>' }])
+      === 'read\n\nFile "α.rs"\n  a\n\n\nFile "b"\n<b>' && withTextFiles('hello', []) === 'hello'],
+
     ['tool names', () => toolName('my files', 'read.file') === 'my_files__read_file'],
     ['toolset skips what is off', () => {
       const sv = [{ name: 'a', tools: [{ name: 'x', description: 'd', inputSchema: { type: 'object' } }, { name: 'y' }] }, { name: 'b', tools: [{ name: 'x' }] }];
