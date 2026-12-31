@@ -149,8 +149,9 @@ and the CPU computes them at a different precision. Two default runs can differ 
 
 ### Faster prefill
 
-- `STRATA_DS_PIN=1` page-locks the experts in the mapped model file at load (93 tensors, 21.2 GB, 2.0 s). The pages
-  stay locked in RAM until the model is unloaded, so it is off by default. Greedy output does not change.
+- `STRATA_MLOCK_EXPERTS=1` page-locks the experts in the mapped model file at load (93 tensors, 21.2 GB, 2.0 s), if the
+  model fits in RAM. `STRATA_DS_PIN=1` is the older name and does not check the size. The pages stay locked in RAM until
+  the model is unloaded, so it is off by default. Greedy output does not change.
 - `STRATA_DS_CHUNK` sets the prompt chunk in tokens (default 1024). With `STRATA_DS_PIN=1` and budget 4, more than
   1536 does not help: 447.2 tok/s at 2048, 448.1 at 3072 and 411.8 at 4096.
 
@@ -202,8 +203,9 @@ VRAM per 1024 rows. The chunk halves when it does not fit.
 
 The code clamps `STRATA_DS_PF_TOKENS` to 2048, so this build cannot repeat the 4096 row.
 
-`STRATA_INK_PIN=1` page-locks the pooled experts in the mapped file (15.8 GB in 1.8 s): pp 4096 855 tok/s, decode
-51-53. That much RAM stays locked while the model is loaded, so it is off by default.
+`STRATA_MLOCK_EXPERTS=1` page-locks the pooled experts in the mapped file (15.8 GB in 1.8 s): pp 4096 855 tok/s, decode
+51-53 (measured with `STRATA_INK_PIN=1`, the older name). That much RAM stays locked while the model is loaded, so it
+is off by default.
 
 ### Faster attention kernels
 

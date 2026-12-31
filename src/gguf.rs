@@ -640,9 +640,10 @@ impl Gguf {
     }
 }
 
-/// Whether a tensor name is one of the routed experts' matrices (`expert_cache::MATS`, which names the same three).
+/// Whether a tensor name is one of the routed experts' matrices: the three of `expert_cache::MATS`, or gate and up in one
+/// tensor (Gemma 4, Inkling 2).
 fn is_expert(name: &str) -> bool {
-    ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().any(|s| name.ends_with(s))
+    ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps.weight"].iter().any(|s| name.ends_with(s))
 }
 
 /// System virtual-memory page size in bytes (`sysconf(_SC_PAGESIZE)` on Unix, `4096` fallback).
@@ -1495,12 +1496,12 @@ mod tests {
         assert_eq!(got, vec![0, 3, 1, 4, 2, 5]);
     }
 
-    /// Only the three `*_exps` kinds are expert tensors; dense weights, norms and the n-gram table are not.
+    /// Only the four `*_exps` kinds are expert tensors; dense weights, norms and the n-gram table are not.
     #[test]
-    fn expert_filter_names_three_tensors() {
-        for n in ["blk.0.ffn_gate_exps.weight", "blk.47.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight"] { assert!(is_expert(n), "{n}"); }
+    fn expert_filter_names_the_expert_tensors() {
+        for n in ["blk.0.ffn_gate_exps.weight", "blk.47.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight", "blk.1.ffn_gate_up_exps.weight"] { assert!(is_expert(n), "{n}"); }
         for n in ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", "blk.0.attn_q.weight",
-            "token_embd.weight", "output.weight", "per_layer_token_embd.weight", "ffn_gate_exps.bias"] { assert!(!is_expert(n), "{n}"); }
+            "token_embd.weight", "output.weight", "per_layer_token_embd.weight", "ffn_gate_exps.bias", "blk.1.ffn_gate_up_exps.scale"] { assert!(!is_expert(n), "{n}"); }
     }
 
     /// A file with the nextn block and no layer 0 is an MTP head; a model that carries its own head is not.

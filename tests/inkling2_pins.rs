@@ -1,5 +1,5 @@
-//! `STRATA_INK_PIN` on Inkling 2: the pooled experts' pages are registered with the GPU while the model lives and not
-//! after, also when the K/V rows outgrow the pool and it is rebuilt, and the output does not change. Gated by
+//! `STRATA_MLOCK_EXPERTS=1` and `STRATA_INK_PIN` on Inkling 2: the pooled experts' pages are registered with the GPU
+//! while the model lives and not after, also when the K/V rows outgrow the pool and it is rebuilt, and the output does not change. Gated by
 //! STRATA_INKLING2_MODEL (path to an Inkling 2 GGUF) and a GPU with an expert pool. Skips when unset.
 use rusting_strata::{deepseek::{host_pins::is_registered, mat}, gguf::Gguf, inkling2::forward::Inkling2Model, ops::argmax, tokenizer::Tokenizer};
 
@@ -8,8 +8,8 @@ use rusting_strata::{deepseek::{host_pins::is_registered, mat}, gguf::Gguf, inkl
 const TURNS: [usize; 2] = [2048, 58000];
 
 /// Loads the model, reads the prompt, decodes, and unloads. Returns the tokens.
-fn run(path: &str, pin: bool) -> Vec<u32> {
-    unsafe { if pin { std::env::set_var("STRATA_INK_PIN", "1") } else { std::env::remove_var("STRATA_INK_PIN") } };
+fn run(path: &str, switch: Option<&str>) -> Vec<u32> {
+    for k in ["STRATA_MLOCK_EXPERTS", "STRATA_INK_PIN"] { unsafe { if switch == Some(k) { std::env::set_var(k, "1") } else { std::env::remove_var(k) } } }
     // VRAM left free for the desktop; closing the device clears it.
     let mb = std::env::var("STRATA_TEST_MARGIN_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
     mat::dev_set_margin_mb(&[mb]);
@@ -20,7 +20,8 @@ fn run(path: &str, pin: bool) -> Vec<u32> {
         .filter(|t| { let b = g.bytes(t); is_registered(&b[b.len() / 2..][..1]) }).count();
     let mut m = Inkling2Model::new_with_ctx(&g, 65536).unwrap();
     let backend = mat::dev_info().expect("the test needs a GPU").0;
-    // Vulkan registers no host memory.
+    // Vulkan registers no host memory, and CUDA only with the older variable.
+    let pin = switch.is_some_and(|k| backend != "cuda" || k != "STRATA_MLOCK_EXPERTS");
     if backend != "vulkan" { assert_eq!(registered() > 0, pin, "registered expert tensors after the load"); }
     let ids: Vec<u32> = tok.encode("The history of the printing press began in Mainz. ").unwrap().into_iter().cycle().take(TURNS[0] + TURNS[1]).collect();
     m.prefill(&ids[..TURNS[0]]);
@@ -47,7 +48,7 @@ fn registered_pages_go_with_the_model() {
     rusting_strata::deepseek::chat::gpu_defaults();
     // Without a saved profile the pool moves experts between the GPU and the CPU as it runs, and they round
     // differently. This run saves one, and the runs compared below keep its placement.
-    run(&p, false);
-    let plain = run(&p, false);
-    for _ in 0..2 { assert_eq!(run(&p, true), plain); }
+    run(&p, None);
+    let plain = run(&p, None);
+    for k in ["STRATA_MLOCK_EXPERTS", "STRATA_INK_PIN"] { assert_eq!(run(&p, Some(k)), plain, "{k}"); }
 }

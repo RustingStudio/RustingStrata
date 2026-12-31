@@ -663,7 +663,7 @@ impl Device {
             let need: Vec<usize> = (0..c.n_layer).filter(|&ip| layers[ip].full_exps.is_none()).collect();
             let pooling = one_gpu && !need.is_empty() && cpu_share <= 0.0 && std::env::var_os("STRATA_FIXED_EXPERTS").is_none();
             // Before the pool, whose first fill copies from these pages.
-            if pooling && std::env::var_os("STRATA_INK_PIN").is_some() && dev::get().unwrap().lock().unwrap().parts[0].be.ink_pool() { m.pin_experts(&need); }
+            if pooling && HostPins::wanted(std::env::var_os("STRATA_INK_PIN").is_some()) && dev::get().unwrap().lock().unwrap().parts[0].be.ink_pool() { m.pin_experts(&need); }
             let pool = pooling.then(|| {
                 let runs = run_order(c).into_iter().filter(|r| need.contains(&r.1)).collect();
                 let state = {
