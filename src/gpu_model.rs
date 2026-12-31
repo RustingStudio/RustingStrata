@@ -5929,7 +5929,7 @@ impl<'a> GpuModel<'a> {
                 g.rms_norm_q(df.x.addr(), ne, dl.post_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, post_res)?;
                 let m_in = conv_prepare(dl.mlp_conv.as_ref(), df.h.addr(), false, true)?;
                 g.batch(&mut || g.gemvq2(&dl.gate, &dl.up, m_in, ne, hq, df.ge.addr(), df.ue.addr(), b_len))?;
-                let dq = if dl.down.ty.float_x() {
+                let dq = if dl.down.ty.float_x() || (g.name() == "vulkan" && g.gemv_input(dl.down.ty) == crate::backend::GemvInput::F32) {
                     g.swiglu(df.ge.addr(), df.ue.addr(), b_len * dc.n_ff)?;
                     0
                 } else {
