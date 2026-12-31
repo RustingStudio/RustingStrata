@@ -348,8 +348,8 @@ The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `
 overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp` and no `--temp` is given (with
 `STRATA_VERBOSE=1` a line says so), and with `--temp 0`. A bare `serve` on a model whose GGUF sets `temp` (Qwen4's sets
 1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily, and so skips the GPU's greedy decode
-step. The models with their own decoder (`gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
-`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2 and NemoChonk Nano use them. The
+step. The models with their own decoder (`glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
+`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2, NemoChonk Nano and Gemma 4 use them. The
 penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
 call.
 
@@ -858,7 +858,7 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. `--ple-rows` decides instead of it: `ram` reads the table in, `disk` and `auto` do not. |
 | `STRATA_PLE_RANDOM=0` | Keeps the old rule for the n-gram table: `MADV_RANDOM` only when the model does not fit in RAM. By default the table always gets it (not when `--ple-rows ram` or `STRATA_PRELOAD_PLE` reads it in), because each row fault read a read-ahead window and pushed the prompt's rows out of the page cache. |
 | `STRATA_PLE_AHEAD=0` | Does not read the n-gram table rows of a whole prompt ahead of its prefill chunks. By default a background thread pulls them into the page cache while the chunks run. |
-| `STRATA_PLE_TILE=N` | Qwen4 and Qwen3.8 Flash-Next share prefill buffers between per-layer embeddings (PLE) and hyper-connections. Set N to process PLE in slices of N rows. This can free more VRAM for experts if PLE still determines the buffer size. Default 0 processes the whole chunk. |
+| `STRATA_PLE_TILE=N` | Qwen3.8 Flash-Next prefill: runs the PLE block N rows at a time, so its temporaries take N rows of the prefill buffer instead of the whole chunk (about 34 % less buffer per token). With `--chunk dynamic` the saved VRAM becomes expert slots. The output is bit-identical. Default 0 (off); 1024 was the value measured. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. `--ple-rows` decides instead of it: `disk` as `1`, `ram` as `0`, `auto` as unset. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |

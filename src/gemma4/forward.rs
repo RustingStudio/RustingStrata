@@ -627,6 +627,14 @@ impl<'a> Gemma4Model<'a> {
         g.draft(self, next, self.toks.len(), k, go).unwrap_or_else(|e| panic!("MTP drafter: {e:#}"))
     }
 
+    /// One draft of the token after `next`, which the model has not been fed: the drafter's best when it gives it at
+    /// least `MTP_MIN_P`, as a `greedy_step` run weighs one, else none.
+    pub fn draft_one(&self, next: u32) -> Option<u32> {
+        if self.mtp == 0 { return None; }
+        let top = self.draft(next, 1, &mut |_, _| true).into_iter().next()?;
+        (gpu::draft_prob(&top) >= MTP_MIN_P).then_some(top[0].0)
+    }
+
     /// The probability the drafter gives the first of a draft's candidates.
     pub fn draft_prob(top: &[(u32, f32)]) -> f32 { gpu::draft_prob(top) }
 
@@ -640,6 +648,9 @@ impl<'a> Gemma4Model<'a> {
 
     /// Drafts checked and accepted so far.
     pub fn drafts(&self) -> (usize, usize) { self.drafts }
+
+    /// Count a draft as checked, and accepted when the token taken was it (a sampled run checks its drafts itself).
+    pub fn note_draft(&mut self, accepted: bool) { self.drafts.0 += 1; self.drafts.1 += usize::from(accepted); }
 
     /// Resident decode: routed picks found in a VRAM slot, picks computed on the CPU, and steps that ran again after
     /// a combine gave up waiting for the CPU. None on the host forward.

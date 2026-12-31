@@ -1608,12 +1608,12 @@ impl Engine {
     }
     /// Take the sampling defaults of a loaded GGUF (`general.sampling.*`) for the samplers built from here on, and
     /// say so once. A GGUF that sets no temperature stays greedy unless a flag says otherwise (a note with
-    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2 and NemoChonk) decode greedily and
-    /// never read the sampler, so they print neither line.
+    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2, NemoChonk and Gemma 4) decode
+    /// greedily and never read the sampler, so they print neither line.
     fn take_sampling(&mut self, g: &Gguf) {
         self.sampling = rusting_strata::sampling::Sampling::from_meta(&g.meta);
         let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) && arch != rusting_strata::nemochonk::ARCH { return; }
+        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) && arch != rusting_strata::nemochonk::ARCH && arch != "gemma4" { return; }
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
         if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rusting_strata::detail!("{line}"); }
     }
@@ -3524,11 +3524,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let aux_g = open_mtp_gguf(engine.g4_mtp_path())?;
                 let mtp = engine.g4_mtp(&aux_g);
                 let _live = term::Live::start();
-                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n, mtp); }
+                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n, engine.sampler(), mtp); }
                 let mmproj = engine.mmproj_for(&model);
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 let input = load_images(mmproj, &image)?;
-                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n, mtp);
+                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n, engine.sampler(), mtp);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for muse-glimmer");
@@ -4114,8 +4114,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mtp = engine.g4_mtp(&aux_g);
                 let _live = term::Live::start();
                 return match &input {
-                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings)), mtp),
-                    None => rusting_strata::gemma4::chat(&g, system, n, think, None, mtp),
+                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings)), engine.sampler(), mtp),
+                    None => rusting_strata::gemma4::chat(&g, system, n, think, None, engine.sampler(), mtp),
                 };
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
@@ -7345,7 +7345,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
-            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref(), engine.g4_mtp(&aux_g))?,
+            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref(), engine.g4_mtp(&aux_g), engine.sampler(), engine.seed)?,
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
             "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
