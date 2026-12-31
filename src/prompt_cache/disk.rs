@@ -38,6 +38,14 @@ use crate::gguf::fnv1a64;
 const STORE_VERSION: u64 = 1;
 const OBJECT_MAGIC: &[u8; 8] = b"STRAPOBJ";
 
+/// No single payload object may exceed this size. A corrupt descriptor claiming a
+/// larger block must be treated as a miss, not as an allocation request.
+const MAX_OBJECT_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Recovery processes at most this many entry descriptors; a store with more is
+/// treated as corrupt rather than allocating unbounded memory.
+const MAX_ENTRIES: usize = 1_000_000;
+
 /// Object type tags (select the subdirectory; content is raw bytes, no prefix).
 pub const OBJ_BLOCK: u8 = 0;
 pub const OBJ_TAIL: u8 = 1;
@@ -268,6 +276,9 @@ impl DiskStore {
         let dir = self.dir.join("entries");
         let mut out = Vec::new();
         for item in fs::read_dir(dir)? {
+            if out.len() >= MAX_ENTRIES {
+                bail!("too many entry descriptors: {}", MAX_ENTRIES);
+            }
             let item = item?;
             if !item.file_type()?.is_file() { continue; }
             let name = item.file_name();
@@ -321,8 +332,10 @@ impl DiskStore {
                 }
                 let len = u64::from_le_bytes(len);
                 let checksum = u64::from_le_bytes(checksum);
-                if len > usize::MAX as u64 || len != file_len - 24 { return Ok(None); }
-                let mut buf = vec![0u8; len as usize];
+                if len > MAX_OBJECT_SIZE || len != file_len - 24 { return Ok(None); }
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len as usize).context("object too large to allocate")?;
+                buf.resize(len as usize, 0);
                 if r.read_exact(&mut buf).is_err() || fnv1a64(&buf) != checksum { return Ok(None); }
                 let mut extra = [0u8; 1];
                 if r.read(&mut extra)? != 0 { return Ok(None); }

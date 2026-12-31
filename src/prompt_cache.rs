@@ -1184,6 +1184,9 @@ fn serialize_entry(e: &Entry) -> Vec<u8> {
 }
 
 fn deserialize_entry(b: &[u8]) -> Option<Entry> {
+    // An entry descriptor is small (layout hashes and stats only); a multi-megabyte
+    // descriptor is corrupt and must be rejected, not allocated.
+    if b.len() > 16 * 1024 * 1024 { return None; }
     struct Read<'a> { b: &'a [u8], i: usize }
     impl<'a> Read<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
