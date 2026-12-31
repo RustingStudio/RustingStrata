@@ -151,7 +151,6 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 .pview .srv > header .drop { flex: 0 1 280px; margin-left: auto; }
 .pview .srv > header .drop + .state { margin-left: 0; }
 .pview .srv > header .info { align-self: center; height: 20px; border: 1px solid var(--line); }
-.pview .srv > header .tip { left: auto; right: 0; }
 .pview textarea { display: block; min-height: 88px; resize: vertical; border-width: 1px 0 0; }
 .pview .prow { display: flex; gap: 6px; padding: 0 10px 8px; }
 .pview .prow input { flex: 1; }
@@ -335,13 +334,17 @@ body.still .cosmos * { animation: none; }
 .opt:has(:focus-visible) { border-color: var(--accent); }
 .opt:has(input:checked), .opt:has(option:checked:not([value="off"], [value="none"])) { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .opt .dropbtn { width: auto; gap: 4px; padding: 0; border: 0; background: none; color: inherit; }
-/* The "i" beside an option: what the option does, shown above the row on hover, focus or tap. */
+/* Each tooltip is positioned relative to its own trigger. */
+.info, #ctxm { position: relative; }
 .info { align-self: stretch; width: 20px; padding: 0; border: 0; border-left: 1px solid color-mix(in srgb, currentColor 35%, transparent); background: none; color: inherit; font-size: 11px; font-weight: 700; cursor: help; }
 .info:hover:not(:disabled), .info:focus-visible { background: var(--solid); color: var(--accent-ink); }
 .info:active:not(:disabled) { transform: none; }
-.tip { display: none; position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 9; width: max-content; max-width: min(440px, 100%); padding: 8px 10px; white-space: normal; text-align: left; font-weight: 400; font-size: 12px; line-height: 1.5; color: var(--ink); background: var(--surface); border: 1px solid var(--accent); box-shadow: var(--shadow-up); cursor: default; }
+.tip { display: none; position: absolute; bottom: calc(100% + 8px); z-index: 9; width: max-content; max-width: min(310px, 82cqw); padding: 8px 10px; white-space: normal; text-align: left; font-weight: 400; font-size: 12px; line-height: 1.5; color: var(--ink); background: var(--surface); border: 1px solid var(--accent); box-shadow: var(--shadow-up); cursor: default; }
 .tip b { display: block; color: var(--accent); }
-.info:hover .tip, .info:focus .tip { display: block; animation: pop var(--fast) var(--ease); }
+.tip.open { display: block; animation: fade var(--fast) var(--ease); }
+.tip.below { top: calc(100% + 8px); bottom: auto; }
+.tip::after { content: ""; position: absolute; left: var(--pointer); bottom: -5px; width: 8px; height: 8px; background: var(--surface); border: solid var(--accent); border-width: 0 1px 1px 0; transform: translateX(-50%) rotate(45deg); }
+.tip.below::after { top: -5px; bottom: auto; transform: translateX(-50%) rotate(225deg); }
 .tools .hint { flex: 1; min-width: 0; color: var(--muted); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: .8; }
 @container (max-width: 660px) { .tools .hint { display: none; } }
 .fchips { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -444,7 +447,6 @@ body:not(.showfiles) #fpanel, body:not(.showfiles) #fclose, body:not(.showpanel)
 #ctxm .cbar i { display: block; height: 100%; background: currentColor; transition: width .4s ease; }
 .tools > #ctxm.hot { color: var(--num); border-color: var(--num); }
 .tools > #ctxm.over { color: var(--bad); border-color: var(--bad); }
-#ctxm:hover .tip, #ctxm:focus-visible .tip { display: block; animation: pop var(--fast) var(--ease); }
 @container (max-width: 640px) { .tools { flex-wrap: wrap; } #ctxm .cbar { display: none; } }
 .msg.old { opacity: .5; transition: opacity var(--fast); }
 .msg.old:hover { opacity: .85; }
@@ -640,7 +642,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 #attach .icon, #send .icon { width: 19px; height: 19px; }
 .tools .opt { min-height: 32px; }
 .opt label { gap: 6px; padding: 4px 3px 4px 7px; }
-.opt .info { border: 0; border-radius: 5px; width: 17px; opacity: .8; }
+.opt .info { border: 0; border-radius: 5px; width: 17px; }
 .modelpick { min-width: 100px; max-width: 42%; flex: 0 1 auto; margin-left: auto; }
 .modelpick .drop { position: static; }
 .modelpick .dropbtn { padding: 5px 7px; }
@@ -1115,6 +1117,40 @@ function drop(sel, row = o => esc(o.textContent)) {
   sel.sync();
 }
 document.addEventListener('click', e => { for (const l of document.querySelectorAll('.droplist:not([hidden])')) if (!l.parentElement.contains(e.target)) { l.hidden = true; l.previousSibling.setAttribute('aria-expanded', false); } });
+
+// Keep the arrow on the trigger when a panel edge prevents centering the bubble.
+function placeTip(tip) {
+  const button = tip.parentElement, rect = button.getBoundingClientRect();
+  const bounds = button.closest('#chat, #form').getBoundingClientRect();
+  const origin = rect.left + button.clientLeft, center = rect.left + rect.width / 2;
+  const left = Math.max(bounds.left + 8, Math.min(center - tip.offsetWidth / 2, bounds.right - tip.offsetWidth - 8));
+  tip.style.left = (left - origin) + 'px';
+  tip.style.setProperty('--pointer', (center - left - tip.clientLeft) + 'px');
+  const top = button.closest('#chat') ? bounds.top : 0;
+  tip.classList.toggle('below', rect.top - top < tip.offsetHeight + 10 && innerHeight - rect.bottom > rect.top - top);
+}
+function closeTip() { document.querySelector('.tip.open')?.classList.remove('open'); }
+for (const event of ['pointerover', 'focusin', 'click']) document.addEventListener(event, e => {
+  const tip = e.target.closest('.info, #ctxm')?.querySelector('.tip');
+  if (!tip) {
+    if (event !== 'pointerover') closeTip();
+    return;
+  }
+  if (tip.classList.contains('open')) return;
+  closeTip();
+  tip.classList.add('open');
+  placeTip(tip);
+});
+for (const event of ['pointerout', 'focusout']) document.addEventListener(event, e => {
+  const button = e.target.closest('.info, #ctxm');
+  if (!button || button.contains(e.relatedTarget)) return;
+  if (event === 'pointerout' && button.matches(':focus-visible')) return;
+  button.querySelector('.tip').classList.remove('open');
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeTip(); });
+const tipLayout = new ResizeObserver(() => document.querySelectorAll('.tip.open').forEach(placeTip));
+tipLayout.observe($('form'));
+tipLayout.observe($('chat'));
 
 // Sliders show their value next to the label; top_p and top_k at 0 mean "not sent".
 const SHOW = { ectx: v => v + ' tokens', emtp: v => v || 'off', temp: v => v ? v.toFixed(2) : '0 (greedy)', topp: v => v ? v.toFixed(2) : 'server', topk: v => v || 'server' };
