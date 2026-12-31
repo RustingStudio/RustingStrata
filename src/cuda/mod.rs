@@ -648,6 +648,9 @@ pub(crate) const fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
     attn_prefill_smem_bq_bk(hd, FA_BQ, bk)
 }
 
+// 128 queries and two 32-row K/V tiles. sm_80+ needs no Volta P staging tile.
+const WIDE_FA_SMEM: usize = 2 * (128 + 2 * FA_BK) * (256 + ATTN_SMEM_PAD);
+
 /// Host launch geometry `(bq, bk, threads, dynamic_smem)` for `attn_prefill_{hd}`, matching `FA_BQ_FOR`, `FA_BK_FOR`,
 /// and `FA_THREADS_FOR` in `kernels.cu`.
 pub(crate) const fn attn_prefill_geom(hd: usize, pascal: bool, turing: bool, llama: bool) -> (usize, usize, u32, usize) {
@@ -1252,6 +1255,14 @@ impl Gpu {
                 e.2 = e.2.max(co);
             }
             fns.insert(n, f);
+        }
+        if maj >= 8 && kv_k_mode == 0 && kv_v_mode == 0 && optin >= WIDE_FA_SMEM
+            && !llama_numerics() && std::env::var("STRATA_CUDA_WIDE_FA").as_deref() != Ok("0") {
+            let f = module.load_function("attn_wide_256")?;
+            if f.shared_size_bytes()?.max(0) as usize + WIDE_FA_SMEM <= optin {
+                f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, WIDE_FA_SMEM as i32)?;
+                fns.insert("attn_wide_256".into(), f);
+            }
         }
         for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
         if chain {
@@ -3170,6 +3181,12 @@ impl Backend for Gpu {
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        if hd == 256 && nh == 16 && nkv == 2 && t >= 1024 && qm == 0 && sink == 0 && win == 0
+            && self.fns.contains_key("attn_wide_256") {
+            launch!(self, "attn_wide_256", cfg((t.div_ceil(128) as u32, nh as u32), 256, WIDE_FA_SMEM as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale);
+            return Ok(());
+        }
         let llama = llama_numerics();
         let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, llama);
         let name = format!("attn_prefill_{hd}");

@@ -3078,6 +3078,55 @@ mod avx2 {
             bits7 | ((p & 0x0101010101010101) << 7)
         }
 
+        // Each pair of 32-byte groups shares the same high-bit mask. Form
+        // unsigned 0..7 weights for VNNI, then remove the +4 bias with the
+        // activation sums. Reduce in integers before the AVX2 float step.
+        pub fn dot_q3k(row: &[u8], xq: &[Q8K]) -> f32 {
+            #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+            unsafe fn run(row: &[u8], xq: &[Q8K]) -> f32 { unsafe {
+                let mut sum = 0f32;
+                let blocks = xq.len().min(row.len() / 110);
+                for i in 0..blocks {
+                    // SAFETY: blocks bounds both the Q8_K input and the complete 110-byte weight.
+                    let b = row.get_unchecked(i * 110..i * 110 + 110);
+                    let y = xq.get_unchecked(i);
+                    let high = _mm512_broadcast_i64x4(ld(b, 0));
+                    // Packed scales use eight low nibbles per word pair and four
+                    // pairs of high bits per byte. Load from 92 so the 16-byte
+                    // read ends at 108 even in the final block.
+                    let packed = _mm_loadu_si128(b.as_ptr().add(92).cast());
+                    let lo = _mm_srlv_epi32(_mm_shuffle_epi32::<0x99>(packed), _mm_setr_epi32(0, 0, 4, 4));
+                    let hi = _mm_srlv_epi32(_mm_shuffle_epi32::<0xff>(packed), _mm_setr_epi32(0, 2, 4, 6));
+                    let sc = _mm_or_si128(_mm_and_si128(lo, _mm_set1_epi8(15)),
+                        _mm_slli_epi16::<4>(_mm_and_si128(hi, _mm_set1_epi8(3))));
+                    let scales = _mm256_sub_epi16(_mm256_cvtepi8_epi16(sc), _mm256_set1_epi16(32));
+                    let bias = _mm256_madd_epi16(_mm256_loadu_si256(y.bs.as_ptr().cast()), scales);
+                    // Four products fit in i16. Zero the upper scale word so
+                    // dpwssd ignores the sign extension of a negative dot.
+                    let scales = _mm512_cvtepu16_epi32(scales);
+                    let mut acc = _mm512_setzero_si512();
+                    for n in 0..2 {
+                        let bits = _mm512_broadcast_i64x4(ld(b, 32 + n * 32));
+                        for j in 0..2 {
+                            let i = n * 2 + j;
+                            let shifts = _mm512_inserti64x4::<1>(_mm512_set1_epi32((4*j) as i32), _mm256_set1_epi32((4*j+2) as i32));
+                            let lo = _mm512_and_si512(_mm512_srlv_epi32(bits, shifts), _mm512_set1_epi8(3));
+                            let mask = _mm512_inserti64x4::<1>(_mm512_set1_epi8(1 << (2*i)), _mm256_set1_epi8(2 << (2*i)));
+                            let w = _mm512_mask_add_epi8(lo, _mm512_test_epi8_mask(high, mask), lo, _mm512_set1_epi8(4));
+                            let dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, q8z(y, i * 64));
+                            let index = _mm512_add_epi32(_mm512_set1_epi32((4*i) as i32), _mm512_setr_epi32(0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3));
+                            acc = _mm512_dpwssd_epi32(acc, dots, _mm512_permutexvar_epi32(index, scales));
+                        }
+                    }
+                    let dot = _mm256_sub_epi32(fold(acc), _mm256_slli_epi32::<2>(bias));
+                    sum += d16(&b[108..]) * y.d * hsum_i32(dot) as f32;
+                }
+                sum
+            } }
+            // SAFETY: int_dot dispatch checks has_avx512_vl before selecting this kernel.
+            unsafe { run(row, xq) }
+        }
+
         /// The eight 32-bit lanes of the AVX2 kernel's `sumi`: lanes j and j + 8 of `v` added.
         #[inline(always)]
         unsafe fn fold(v: __m512i) -> __m256i { unsafe { _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v)) } }
@@ -4785,6 +4834,10 @@ pub fn int_dot_with_policy(ty: GgmlType, policy: KQuantAccumPolicy) -> Option<fn
             GgmlType::TQK7 => return Some(avx2::dot_tq_i::<30>),
             _ => {}
         }
+    }
+    #[cfg(target_feature = "avx2")]
+    if ty == GgmlType::Q3K && avx2::has_avx512_vl() && std::env::var_os("STRATA_SCALAR").is_none() {
+        return Some(avx2::z::dot_q3k);
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && avx2::z::has() {
@@ -6912,6 +6965,30 @@ mod tests {
         }
         assert!(affine_dot1::<false>(GgmlType::TQK7).is_none());
         assert!(affine_dot1::<false>(GgmlType::F16).is_none());
+    }
+
+    #[test]
+    #[cfg(target_feature = "avx2")]
+    fn q3k_vnni_matches_avx2_bits() {
+        if !avx2::has_avx512_vl() { return; }
+        let mut seed = 41u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for blocks in [1, 2, 8, 16] {
+            for mask in [Some(0), Some(255), Some(0x55), None] {
+                let mut w = vec![0; 110 * blocks];
+                for b in w.chunks_exact_mut(110) {
+                    b.iter_mut().for_each(|v| *v = byte());
+                    if let Some(m) = mask { b[..32].fill(m); }
+                    b[108..].copy_from_slice(&f16::from_f32(0.03125).to_le_bytes());
+                }
+                let x = (0..256 * blocks).map(|_| byte() as f32 - 84.).collect::<Vec<_>>();
+                let q = quantize_q8k(&x);
+                assert_eq!(avx2::z::dot_q3k(&w, &q).to_bits(), avx2::dot_q3k(&w, &q).to_bits());
+            }
+        }
     }
 
     /// Every integer kernel (scalar and, when built, AVX2) equals the f32 dequantized dot on random blocks.

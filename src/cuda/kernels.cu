@@ -9343,13 +9343,13 @@ __device__ __forceinline__ bool qsa_bit(const unsigned* qm, int mw, int t, int k
 // PAGED: kc/vc are the layer's pool bases and each key position resolves through the page table to a pool slot
 // (>= 0) or the ring slab (-1 - ring) — the physical position feeds the same flat phys * kvd + kvh * HD addressing
 // (paged_kv_row's math); a separate instantiation, so the contiguous codegen is untouched.
-template <int HD, bool PAGED = false>
+template <int HD, bool PAGED = false, int BQ = FA_BQ_FOR(HD)>
 __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, const u16* vc, const float* qg, float* out,
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
                                                const float* sink, int win, int ts,
                                                const u16* ring_k, const u16* ring_v, const int* page_table, int page_size) {
     constexpr int PQ = HD + 8;
-    constexpr int FA_BQL = FA_BQ_FOR(HD);
+    constexpr int FA_BQL = BQ;
     constexpr int FA_BKL = FA_BK_FOR(HD);
     constexpr int FA_WARPS = FA_BQL / 16;
     constexpr int FA_THREADS = FA_WARPS * 32;
@@ -10111,6 +10111,16 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
         else attn_prefill_t<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ts, nullptr, nullptr, nullptr, 0); \
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
+
+// Double the number of queries sharing each K/V tile on Ampere and newer.
+// The key order and each warp's 16-row computation stay unchanged.
+#if __CUDA_ARCH__ >= 800 && K_MODE == 0 && V_MODE == 0
+extern "C" __global__ void __launch_bounds__(256) attn_wide_256(const float* q, const u16* kc, const u16* vc,
+        const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale) {
+    attn_prefill_t<256, false, 128>(q, kc, vc, qg, out, step, T, nh, nkv, scale,
+        nullptr, 0, nullptr, 0, 0, nullptr, nullptr, nullptr, 0);
+}
+#endif
 
 // The paged prefill entries: kc/vc are the layer's pool bases, each key position resolving through the page table
 // (attn_prefill_t's PAGED instantiation); the QSA mask, sink and window are attn_prefill_'s. Llama numerics are not

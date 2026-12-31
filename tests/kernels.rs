@@ -777,6 +777,36 @@ fn gemm_expert_throughput() {
     }
 }
 
+#[test]
+fn cuda_wide_attention_matches_short_tiles() {
+    // A non-multiple of 128 at a nonzero offset covers the masked tail.
+    let (pos, t, nh, nkv, hd) = (137usize, 1031usize, 16, 2, 256);
+    for (name, gpu) in common::backends() {
+        if name != "cuda" { continue; }
+        let g = &*gpu;
+        let n = (pos + t) * nkv * hd;
+        let kv: Vec<_> = xs(n + 11).iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+        let (k, v) = (up(g, &kv[..n]), up(g, &kv[11..]));
+        let q = up(g, &xs(t * nh * hd));
+        let gate = up(g, &xs(t * nh * hd * 2));
+        for gated in [false, true] {
+            let run = |batch: usize| {
+                let out = g.zeros::<f32>(t * nh * hd).unwrap();
+                for first in (0..t).step_by(batch) {
+                    let step = up(g, &[(pos + first) as i32]);
+                    let off = (first * nh * hd * 4) as u64;
+                    g.attn_prefill(q.addr() + off, k.addr(), v.addr(),
+                        if gated { gate.addr() + 2 * off } else { 0 }, out.addr() + off, step.addr(),
+                        batch.min(t - first), nh, nkv, hd, 1.0 / 16.0).unwrap();
+                }
+                down::<f32>(g, &out)
+            };
+            let (wide, reference) = (run(t), run(512));
+            assert!(wide.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()), "gate={gated}");
+        }
+    }
+}
+
 /// Decode attention (both kernels) matches a CPU softmax over the f16 cache that kv_store writes; prefill attention
 /// (tensor cores, f16 Q and P, 64-query tiles), where the backend has it, matches decode attention at every position,
 /// with keys cached before the chunk, a chunk that does not fill its last tile, and early positions that leave decode
