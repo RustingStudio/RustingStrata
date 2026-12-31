@@ -254,11 +254,9 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
         if eos.contains(&next) { break; }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
+        if let Some(s) = tok.next_piece(&out, &mut shown)? {
+            print!("{s}");
             std::io::stdout().flush()?;
-            shown = s.len();
         }
         if i + 1 < n { logits = m.step(next); }
     }
@@ -351,12 +349,7 @@ fn decode_greedy(m: &mut forward::GlmModel, tok: &crate::tokenizer::Tokenizer, e
         if eos.contains(&next) { done = "stop"; break; }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            let ok = emit(&s[shown..]);
-            shown = s.len();
-            if !ok { break; }
-        }
+        if let Some(s) = tok.next_piece(&out, &mut shown).unwrap_or_default() && !emit(&s) { break; }
         if i + 1 < n { logits = m.step(next); }
     }
     (out, done)

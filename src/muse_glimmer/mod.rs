@@ -595,12 +595,7 @@ fn decode_tokens(
     if !has_drafter { m.take_pending_feats(); }
     let (mut out, mut shown) = (Vec::new(), 0usize);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
-        let s = tok.decode(out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > *shown && s.is_char_boundary(*shown) {
-            if !piece(&s[*shown..]) { return false; }
-            *shown = s.len();
-        }
-        true
+        tok.next_piece(out, shown).unwrap_or_default().is_none_or(|s| piece(&s))
     };
     while out.len() < n {
         let next = crate::grammar::greedy(lim, &mut logits);

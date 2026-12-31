@@ -222,12 +222,7 @@ fn decode(m: &mut GigaChat4Model, tok: &Tokenizer, lim: &mut Option<crate::gramm
     let stopped = greedy_run(m, lim, logits, &tok.eos_ids(), n, |next| {
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            if !piece(&s[shown..]) { return false; }
-            shown = s.len();
-        }
-        true
+        tok.next_piece(&out, &mut shown).unwrap_or_default().is_none_or(|s| piece(&s))
     });
     (out, stopped)
 }

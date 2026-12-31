@@ -468,11 +468,7 @@ fn decode_greedy(
     let done = greedy_run(m, lim, logits, stop, n, &mut |next| {
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if s.ends_with('\u{FFFD}') || s.len() <= shown || !s.is_char_boundary(shown) { return true; }
-        let ok = emit(&s[shown..]);
-        shown = s.len();
-        ok
+        tok.next_piece(&out, &mut shown).unwrap_or_default().is_none_or(|s| emit(&s))
     });
     (out, done)
 }
@@ -506,11 +502,9 @@ fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut l
     let forced: Vec<u32> = std::env::var("STRATA_G4_FORCE").or_else(|_| std::env::var("STRATA_FORCE")).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
     let mut show = |next: u32| -> anyhow::Result<()> {
         out.push(next);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
+        if let Some(s) = tok.next_piece(&out, &mut shown)? {
+            print!("{s}");
             std::io::stdout().flush()?;
-            shown = s.len();
         }
         Ok(())
     };
