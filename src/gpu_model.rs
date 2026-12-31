@@ -933,6 +933,8 @@ impl Checkpoint {
 /// Any rollback with `keep <= SNAP_MAX` restores directly via `dtod`; `keep > SNAP_MAX` restores `snap[SNAP_MAX - 1]`
 /// and replays the remaining `keep - SNAP_MAX` accepted tokens in one batch pass.
 pub const SNAP_MAX: usize = 16;
+/// The longest n-gram drafts beside an MTP head on a DeltaNet model, where each one needs a snapshot.
+const HYBRID_DRAFTS: usize = 3;
 /// `--ctx-checkpoints` and `--checkpoint-min-step` defaults: on, 8 per slot, 4096 tokens apart.
 pub const CK_DEFAULT: usize = 8;
 pub const CK_STEP: usize = 4096;
@@ -1884,7 +1886,10 @@ impl<'a> GpuModel<'a> {
         if paged_kv && head_paged { kv_pl.push(Some(n_pl)); }
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
-        let nsnap = if k > 0 {
+        let nsnap = if k > 0 && snap && c.n_nextn > 0 {
+            // N-grams beside the head (`hybrid_spec_step`) may draft past `--mtp`.
+            k.max(HYBRID_DRAFTS.min(gpu.verify_rows() - 1)).min(SNAP_MAX)
+        } else if k > 0 {
             k.min(SNAP_MAX)
         } else if snap {
             SNAP_MAX.min(gpu.verify_rows() - 1)
@@ -6450,6 +6455,9 @@ impl<'a> GpuModel<'a> {
         Ok((toks, next, n))
     }
 
+    /// The most tokens `hybrid_spec_step` drafts on a DeltaNet model; `--mtp` elsewhere.
+    pub fn hybrid_drafts(&self) -> usize { if self.has_delta() { self.k.max(self.nsnap) } else { self.k } }
+
     /// Hybrid speculative decode combining context suffix/N-gram bursts (`NgramDrafter`) with DFlash / MTP / EAGLE3 drafting:
     /// uses zero-cost high-confidence suffix bursts when matched, falls back to `dflash_spec_step` / `spec_step` on misses,
     /// keeps DFlash KV / `MtpHead` synchronized across N-gram steps, and feeds verified tokens back into `NgramDrafter`.
@@ -6490,13 +6498,22 @@ impl<'a> GpuModel<'a> {
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
         }
-        let draft = match self.ngram.as_mut() {
-            Some(ng) if room > 0 => ng.draft(t, room),
-            _ => Vec::new(),
-        };
+        // On DeltaNet models n-grams draft only after a run of right guesses by the head (`Takeover`).
+        let gated = self.has_delta() && self.tail().mtp.is_some();
+        let mut draft = Vec::new();
+        if let Some(ng) = self.ngram.as_mut() {
+            let room = if gated { room.min(ng.takeover.room()) } else { room };
+            draft = ng.draft(t, room);
+            if room > 0 && draft.is_empty() { ng.takeover.ngram(0, 0); }
+        }
         if draft.is_empty() {
+            let before = self.drafts;
             let (toks, next, rw) = self.spec_step(t, row, smp)?;
-            if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
+            let (drafted, accepted) = (self.drafts.0 - before.0, self.drafts.1 - before.1);
+            if let Some(ng) = self.ngram.as_mut() {
+                ng.takeover.head(drafted, accepted);
+                ng.accept(&toks);
+            }
             return Ok((toks, next, rw));
         }
         if self.tail().ext_draft.is_some() {
@@ -6550,7 +6567,10 @@ impl<'a> GpuModel<'a> {
             h.adapt_skip = 0;
         }
         toks.truncate(n + 1);
-        if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
+        if let Some(ng) = self.ngram.as_mut() {
+            ng.takeover.ngram(m, n);
+            ng.accept(&toks);
+        }
         Ok((toks, next, n))
     }
 

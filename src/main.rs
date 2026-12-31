@@ -6301,7 +6301,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             g.mark_reply(fed.len(), row)?;
         }
         let toks = match r {
-            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
+            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.hybrid_drafts() + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks

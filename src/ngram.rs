@@ -917,6 +917,35 @@ pub fn ngram_cache_filter_vocab(cache: &mut NgramCacheMap, n_vocab: usize) -> us
 // Unified Drafter (`NgramDrafter`) owned by `GpuModel`
 // ---------------------------------------------------------------------------
 
+/// Right guesses in a row by the MTP head before n-grams take over (`Takeover`).
+const TAKEOVER_AFTER: usize = 8;
+
+/// When n-grams draft instead of the MTP head: once the head guessed `TAKEOVER_AFTER` tokens in a row right, the text
+/// is probably a copy, which n-grams draft without running the head. They start at two tokens and go one longer after each
+/// full match; a miss or no match gives the text back to the head.
+#[derive(Default)]
+pub struct Takeover {
+    right: usize,
+    len: usize,
+}
+
+impl Takeover {
+    /// The most n-gram tokens to draft now, 0 while the head drafts.
+    pub fn room(&self) -> usize { self.len }
+
+    /// The head drafted `drafted` tokens, of which `accepted` were right.
+    pub fn head(&mut self, drafted: usize, accepted: usize) {
+        if drafted == 0 { return; }
+        self.right = if accepted == drafted { self.right + accepted } else { 0 };
+        if self.right >= TAKEOVER_AFTER { self.len = 2; }
+    }
+
+    /// An n-gram step, with `drafted` 0 where nothing matched.
+    pub fn ngram(&mut self, drafted: usize, accepted: usize) {
+        if drafted > 0 && accepted == drafted { self.len += 1; } else { *self = Self::default(); }
+    }
+}
+
 pub struct NgramDrafter {
     pub cfg: NgramConfig,
     pub history: Vec<u32>,
@@ -932,6 +961,7 @@ pub struct NgramDrafter {
     last_draft_len: usize,
     last_matched_n: usize,
     short_cooldown: usize,
+    pub takeover: Takeover,
 }
 
 impl NgramDrafter {
@@ -981,6 +1011,7 @@ impl NgramDrafter {
             last_draft_len: 0,
             last_matched_n: 0,
             short_cooldown: 0,
+            takeover: Takeover::default(),
         })
     }
 
@@ -1006,6 +1037,7 @@ impl NgramDrafter {
         self.last_draft_len = 0;
         self.last_matched_n = 0;
         self.short_cooldown = 0;
+        self.takeover = Takeover::default();
         if let Some(m) = &mut self.map_k {
             m.begin(&[]);
         }
@@ -1027,6 +1059,7 @@ impl NgramDrafter {
         self.last_draft_len = 0;
         self.last_matched_n = 0;
         self.short_cooldown = 0;
+        self.takeover = Takeover::default();
         if let Some(m) = &mut self.map_k {
             m.begin(&self.history);
         }
@@ -1205,6 +1238,27 @@ impl Drop for NgramDrafter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ngrams_take_over_after_a_run_of_right_guesses() {
+        let mut t = Takeover::default();
+        for _ in 0..TAKEOVER_AFTER - 1 { t.head(1, 1); }
+        t.head(1, 0);
+        for _ in 0..TAKEOVER_AFTER - 1 { t.head(1, 1); }
+        // A step without a draft (the head pauses) neither counts nor breaks the run.
+        t.head(0, 0);
+        assert_eq!(t.room(), 0);
+        t.head(1, 1);
+        assert_eq!(t.room(), 2);
+        t.ngram(2, 2);
+        assert_eq!(t.room(), 3);
+        t.ngram(3, 2);
+        assert_eq!(t.room(), 0);
+        for _ in 0..TAKEOVER_AFTER / 2 { t.head(2, 2); }
+        assert_eq!(t.room(), 2);
+        t.ngram(0, 0);
+        assert_eq!(t.room(), 0);
+    }
 
     #[test]
     fn ngram_simple_finds_exact_match_and_respects_draft_max() {
