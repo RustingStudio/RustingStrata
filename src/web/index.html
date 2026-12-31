@@ -84,6 +84,8 @@ input[type=checkbox]:disabled { opacity: .45; cursor: default; }
 /* Dropdown that stands in for a <select> */
 .drop { position: relative; flex: 1; min-width: 0; }
 .dropbtn { width: 100%; justify-content: space-between; background: var(--bg); }
+.dropbtn > .icon { transition: transform var(--mid) var(--ease); }
+.dropbtn[aria-expanded=true] > .icon { transform: rotate(180deg); }
 .dropbtn span { overflow: hidden; text-overflow: ellipsis; }
 .droplist { position: absolute; left: 0; top: calc(100% + 2px); z-index: 8; min-width: 100%; max-width: min(640px, 94vw); width: max-content; max-height: 56vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--accent); padding: 3px; box-shadow: var(--shadow-up); animation: pop var(--fast) var(--ease); }
 .droplist[hidden] { display: none; }
@@ -301,17 +303,15 @@ mark { background: var(--accent-soft); color: var(--accent); }
 .plain .cosmos, .plain #motionRow { display: none; }
 body.still .cosmos * { animation: none; }
 @media (prefers-reduced-motion: reduce) { #motionRow { display: none; } }
-.cosmos .planet { animation: hoverPlanet 8s ease-in-out infinite alternate; }
-.cosmos .moon { animation: driftMoon 12s ease-in-out infinite alternate; }
-.cosmos .stars { animation: starlight 4s ease-in-out infinite alternate; }
-.cosmos .glint { animation: orbitLight 18s linear infinite; }
-@keyframes hoverPlanet { from { transform: translateY(4px); } to { transform: translateY(-4px); } }
-@keyframes driftMoon { to { transform: translate(-16px, 8px); } }
-@keyframes starlight { from { opacity: .3; } to { opacity: 1; } }
-@keyframes orbitLight { from { stroke-dashoffset: 10; } to { stroke-dashoffset: -190; } }
+.cosmos .stars { animation: starlight 5s ease-in-out infinite alternate; }
+.cosmos .orbit { animation: orbitLight 24s linear infinite; }
+.cosmos .outer { animation-duration: 36s; animation-delay: -16s; }
+@keyframes starlight { from { opacity: .4; } to { opacity: 1; } }
+@keyframes orbitLight { to { stroke-dashoffset: 100; } }
 .quick { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
 .quick button, .quick button.act { padding: 8px 13px; font-size: 13px; font-weight: 450; background: transparent; color: var(--ink); border-radius: 12px; }
 .quick .icon, .quick .act .icon { color: var(--accent); width: 16px; height: 16px; }
+.chips:not([hidden]) { animation: rise var(--mid) var(--ease); }
 .chips { display: grid; gap: 4px; max-width: 540px; margin: 16px auto 0; justify-items: center; }
 .chips button:not(.primary) { justify-content: flex-start; width: 100%; white-space: normal; text-align: left; padding: 7px 12px; background: var(--raised); }
 @container (max-width: 560px) {
@@ -648,6 +648,11 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .modelpick .droplist { left: auto; right: 0; max-width: 100%; width: min(490px, 100%); max-height: 45vh; }
 #send { min-width: 36px; width: 36px; height: 36px; padding: 0; margin-left: 4px; border-radius: 11px; }
 #send .icon { stroke-width: 2.3; }
+@media (hover: hover) {
+  .quick button, .sampleUI, #send .icon { transition: transform var(--mid) var(--ease), background var(--fast), border-color var(--fast); }
+  .quick button:hover:not(:active), #themes button:hover .sampleUI { transform: translateY(-2px); }
+  #send[aria-label="Send message"]:hover:not(:disabled) .icon { transform: translateY(-2px); }
+}
 #sbar { min-height: 32px; padding: 6px 16px; max-width: 760px; margin: 0 auto; border: 0; justify-content: center; gap: 14px; font-size: 11px; }
 #sbar .dev { margin-left: 0; }
 #dock { background: var(--surface); border: 0; }
@@ -718,7 +723,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
   .sampleUI { height: 76px; padding-top: 7px; }
 }
 
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after, dialog::backdrop { animation: none !important; transition: none !important; } }
 </style>
 </head>
 <body>
@@ -2205,10 +2210,6 @@ function spaceScene() {
     }
     return `<g class="stars" style="animation-delay:-${i * 2.7}s">${dots}</g>`;
   }).join('');
-  // Draw the far side of the rings behind the globe and the near side over it.
-  const rings = side => [[99,16,1,.6],[114,20,6,.25],[125,23,2,.75],[134,26,1,.55],[155,33,.7,.35]].map(
-    ([x,y,width,opacity]) => `<path d="M-${x} 0a${x} ${y} 0 0 ${side} ${2*x} 0" stroke-width="${width}" opacity="${opacity}"/>`
-  ).join('');
   sky = el('div', '', `<svg class="cosmos" viewBox="0 0 560 220" aria-hidden="true">
     <defs>
       <radialGradient id="nebula">
@@ -2230,6 +2231,9 @@ function spaceScene() {
         <stop stop-color="var(--sky)"/><stop offset=".46" stop-color="var(--light)"/>
         <stop offset="1" stop-color="var(--sky)"/>
       </linearGradient>
+      <clipPath id="visibleRings">
+        <path clip-rule="evenodd" d="M-165 -75H165V75H-165Z M-65 0a65 65 0 0 1 130 0Z"/>
+      </clipPath>
       <clipPath id="disk"><circle r="65"/></clipPath>
       <path id="spark" d="M0 -7Q.6 -.6 5 0Q.6 .6 0 7Q-.6 .6 -5 0Q-.6 -.6 0 -7"/>
     </defs>
@@ -2242,7 +2246,6 @@ function spaceScene() {
     <g class="planet">
       <circle cx="172" cy="57" r="7" fill="url(#globe)"/>
       <g transform="translate(280 110) rotate(-17)" stroke="url(#ice)" fill="none">
-        ${rings(1)}
         <g stroke="none" clip-path="url(#disk)">
           <circle r="65" fill="url(#globe)" transform="rotate(17)"/>
           <g fill="var(--light)" opacity=".14">
@@ -2252,8 +2255,18 @@ function spaceScene() {
           <path fill="var(--night)" opacity=".28" d="M-70 -13Q-9 11 70 -17Q24 9 -70 -13M-70 12Q0 40 70 12Q0 49 -70 12"/>
           <circle r="65" fill="url(#limb)"/>
         </g>
-        ${rings(0)}
-        <path class="glint" d="M-125 0a125 23 0 0 0 250 0" pathLength="100" stroke="white" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 198"/>
+        <g clip-path="url(#visibleRings)">
+          <ellipse rx="99" ry="16" opacity=".6"/>
+          <ellipse rx="114" ry="20" stroke-width="6" opacity=".25"/>
+          <ellipse rx="125" ry="23" stroke-width="2" opacity=".65"/>
+          <ellipse rx="134" ry="26" opacity=".55"/>
+          <ellipse rx="155" ry="33" stroke-width=".7" opacity=".35"/>
+          <!-- Each dash pattern spans one complete orbit, so the loop joins seamlessly. -->
+          <ellipse class="orbit" rx="125" ry="23" pathLength="100" stroke="var(--light)"
+                   stroke-dasharray="6 1 1 37 2 53" stroke-linecap="round" stroke-width="2"/>
+          <ellipse class="orbit outer" rx="155" ry="33" pathLength="100" stroke="var(--sky)"
+                   stroke-dasharray="1 2 9 44 4 40" stroke-linecap="round" stroke-width="1.5"/>
+        </g>
       </g>
     </g>
   </svg>`).firstElementChild;
