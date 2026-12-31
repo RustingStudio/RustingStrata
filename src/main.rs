@@ -1324,7 +1324,6 @@ impl Engine {
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
-        set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         if self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0 || self.kv_stream_mtp {
             set_kv_stream_env(true, self.kv_resident_mib, self.kv_resident_mib_decode, self.kv_stream_mtp);  // omitted flags leave STRATA_KV_STREAM* from the environment intact
         }
