@@ -619,6 +619,9 @@ impl CalibSetup {
 /// `serve` options for a server that other people use (docs/HOSTING.md).
 #[derive(clap::Args, Clone, Debug)]
 struct Hosting {
+    /// Experimental Qwen4 shared KV cache codec (.kvb). Single CUDA device, one slot, text only.
+    #[arg(long, value_name = "FILE", requires = "model", conflicts_with = "router")]
+    kv_codec: Option<PathBuf>,
     /// File of customer keys, one `name key` pair a line (`#` comments). These keys reach only the chat APIs and
     /// the model list, and each key's cached conversations are kept apart from the others'. `--api-key` stays
     /// the admin key for every route. A changed file is read again before the next request.
@@ -3406,6 +3409,11 @@ fn start() -> anyhow::Result<()> {
         unsafe { std::env::set_var("STRATA_PLE", p) };
     }
     let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit());
+    if let Some(Cmd::Serve { host, .. }) = &cli.cmd && host.kv_codec.is_some() {
+        // Compaction replaces F16 buffers captured by CUDA graphs.
+        // SAFETY: like the CLI overrides above, this runs before worker threads.
+        unsafe { std::env::set_var("STRATA_NO_GRAPH", "1") };
+    }
     // Opt-in RAM guards (default off): enable before run() on every path,
     // including the no-subcommand default-serve fallback below (which
     // re-parses from scratch and would lose the original argv flag).
@@ -4430,6 +4438,20 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine } => {
             rusting_strata::update::notice();
+            let kv_codec = host.kv_codec.as_deref().map(|file| {
+                anyhow::ensure!(host.parallel == 1 && engine.device.len() <= 1 && engine.mtp() == 0
+                    && engine.aux_model_path().is_none() && engine.lora.is_empty()
+                    && matches!(engine.kv.as_str(), "auto" | "f16") && engine.k.is_none() && engine.v.is_none()
+                    && !engine.kv_stream && engine.kv_host.is_none() && matches!(engine.backend.as_deref(), None | Some("cuda")),
+                    "--kv-codec needs one CUDA device, --parallel 1, F16 KV and no adapters or drafts");
+                engine.gpu = true;
+                engine.cpu_fallback = false;
+                engine.backend = Some("cuda".into());
+                engine.kv = "f16".into();
+                engine.mtp = Some(0);
+                rusting_strata::gpu_model::qwen4_codec::Codec::load(file)
+                    .with_context(|| format!("loading --kv-codec {}", file.display()))
+            }).transpose()?;
             let (interval, pretty, graph) = engine.status_options()?;
             let _server_status = term::server_status(interval, pretty, graph);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
@@ -4785,7 +4807,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let _ = tx.send((c, q, i, hold));
                 });
             });
-            let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
+            let s = Serving { kv_codec, rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
@@ -6352,7 +6374,25 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
 /// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
 /// while still inside a `<think>` block. The close must match the next turn’s rendered history.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
-fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
+fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, logits: Vec<f32>, n: usize,
+          think_cap: Option<(bool, usize, bool)>,
+          emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
+    decode_from(&mut Decode::Regular(r), tok, mtp, smp, logits, n, think_cap, emit)
+}
+
+// Packed history supports single-token steps only. The ordinary sampler, stop
+// handling, streaming and thinking budget still run through the same loop.
+enum Decode<'a, 'm> {
+    Regular(&'a mut Runner<'m>),
+    Packed(&'a mut dyn FnMut(u32) -> anyhow::Result<Vec<f32>>),
+}
+impl Decode<'_, '_> {
+    fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        match self { Self::Regular(r) => r.step(token), Self::Packed(step) => step(token) }
+    }
+}
+
+fn decode_from(r: &mut Decode, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
           think_cap: Option<(bool, usize, bool)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
     let eos = tok.eos_ids();
@@ -6399,7 +6439,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let mut feed = false;
         // The first token goes out before the forward that feeds it (time to first token); each step below returns
         // it first. A stop on it leaves it unfed, so no reply is kept. Not for `--parallel`, which has its own order.
-        let first = out.is_empty() && !matches!(r, Runner::Slot(_));
+        let first = out.is_empty() && !matches!(r, Decode::Regular(Runner::Slot(_)));
         if first {
             out.push(next);
             term::decoded(1);
@@ -6408,18 +6448,18 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         // Near the token limit, whitespace after text may end the reply, and the next history trims it: save the
         // state before it, as the last `spec_step` may not reach back that far (`keep_reply`).
         // ponytail: a trailing run longer than 16 tokens still keeps the whole reply (the next turn misses).
-        if let Runner::Gpu(g) = r && n - out.len() <= 16 && !fed.is_empty()
+        if let Decode::Regular(Runner::Gpu(g)) = r && n - out.len() <= 16 && !fed.is_empty()
             && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty())
             && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
             g.mark_reply(fed.len(), row)?;
         }
         let toks = match r {
-            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.hybrid_drafts() + 1 => {
+            Decode::Regular(Runner::Gpu(g)) if free && mtp && g.ngram.is_some() && n - out.len() > g.hybrid_drafts() + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if free && mtp => {
+            Decode::Regular(Runner::Gpu(g)) if free && mtp => {
                 // The first token is already in out. Every later step still needs room for next.
                 let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - usize::from(!first)) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
@@ -6438,21 +6478,21 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if free && g.ngram.is_some() => {
+            Decode::Regular(Runner::Gpu(g)) if free && g.ngram.is_some() => {
                 let (toks, nx) = g.ngram_spec_step(next, smp)?;
                 ahead = Some(nx);
                 toks
             }
             // Pure greedy without MTP or active penalties: GPU argmax avoids copying full logits.
-            Runner::Gpu(g) if free && smp.is_raw_greedy() => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            Decode::Regular(Runner::Gpu(g)) if free && smp.is_raw_greedy() => { ahead = Some(g.step_greedy(next)?); vec![next] }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
-            Runner::Slot(_) => { feed = true; vec![next] }
+            Decode::Regular(Runner::Slot(_)) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
         fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
-            Runner::Slot(c) if free && smp.is_raw_greedy() => ahead = Some(c.step(next, false)?.0),
+            Decode::Regular(Runner::Slot(c)) if free && smp.is_raw_greedy() => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
         for t in toks.into_iter().skip(first as usize) {
@@ -6473,8 +6513,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 if let Some(c) = smp.limit.as_mut() { for &ct in &close_ids { if !c.waiting() { break; } c.accept(ct); } }
                 ahead = None;
                 match r {
-                    Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
-                    Runner::Spark(_) | Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
+                    Decode::Regular(Runner::Gpu(g)) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
+                    _ => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
                 }
@@ -6492,10 +6532,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             smp.temp = smp.phase_temp(false, base_temp);
         }
     }
-    if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
+    if let Decode::Regular(Runner::Gpu(g)) = r && let Some(ng) = g.ngram.as_mut() {
         let _ = ng.save_dynamic();
     }
-    if let Runner::Gpu(g) = r {
+    if let Decode::Regular(Runner::Gpu(g)) = r {
         let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
@@ -6681,6 +6721,7 @@ impl ModelTarget {
 
 /// What `serve` keeps across model loads.
 struct Serving {
+    kv_codec: Option<rusting_strata::gpu_model::qwen4_codec::Codec>,
     /// Complete requests, with their key's place when `--max-per-key` counts it (freed once answered).
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<(TcpStream, anyhow::Result<serve::Request>, usize, Option<serve::Hold>)>>,
     waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -7562,6 +7603,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.ram_cap = engine.ram_cap();
     }
     let g = engine.open_model_with_defer(model, rusting_strata::gguf::preload_defer_in_serve())?;
+    if let Some(codec) = &s.kv_codec { codec.validate_model(&g)?; }
     engine.take_sampling(&g);
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
@@ -7607,6 +7649,11 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         m = engine.load_text_model(&g, aux_g.as_ref())?;
         engine.text_runner(&m, model)?
     };
+    if let Some(codec) = &s.kv_codec {
+        let Runner::Gpu(gpu) = &r else { anyhow::bail!("--kv-codec requires CUDA") };
+        gpu.validate_codec(codec)?;
+        say!("KV codec: Q4SHR001, 2048 bytes per historical token, fresh F16 prefill per request");
+    }
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
     #[cfg(feature = "cvec")]
     {
@@ -8457,6 +8504,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            if s.kv_codec.is_some() && vision_prompt.is_some() {
+                return send(&mut w, "400 Bad Request", json!({"error":{"message":"--kv-codec supports text only","type":"invalid_request_error"}}));
+            }
             let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             let id = format!("chatcmpl-{i}");
@@ -8517,6 +8567,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, n_sys, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
+                    None if s.kv_codec.is_some() => {
+                        r.reset()?;
+                        (ids.clone(), r.prefill(&ids)?, 0)
+                    }
                     None => r.chat(ids.clone(), &hist_ids,
                                    if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
                 });
@@ -8549,7 +8603,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
                 let mut last_stream_activity = Instant::now();
                 let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
-                decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
+                let mut emit = |t: &str| -> anyhow::Result<bool> {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
                     k += 1;
@@ -8572,7 +8626,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         }
                     }
                     Ok(hold.stopped)
-                })
+                };
+                if let Some(codec) = &s.kv_codec && ids.len() > 132 {
+                    let Runner::Gpu(gpu) = r else { anyhow::bail!("--kv-codec requires CUDA") };
+                    gpu.with_codec(codec, |step, bytes| {
+                        say!("KV codec: {} historical tokens, {:.1} MiB at decode start", ids.len() - 132, bytes as f64 / 1048576.0);
+                        decode_from(&mut Decode::Packed(step), tok, false, &mut smp, logits, n, think_cap, &mut emit)
+                    })
+                } else {
+                    decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut emit)
+                }
             })();
             let draft_counts = match r { Runner::Gpu(g) => { checkpoint_profiles(g); Some(g.drafts) }, _ => None };
             term::server_quality(hits(r), draft_counts);
@@ -9468,6 +9531,15 @@ mod flag_tests {
     }
     #[cfg(target_os = "linux")]
     use super::cpu_topology_groups;
+
+    #[test]
+    fn serve_kv_codec_requires_a_model() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["rs", "serve", "--model", "m.gguf", "--kv-codec", "m.kvb"]).unwrap();
+        let Some(super::Cmd::Serve { host, .. }) = cli.cmd else { panic!() };
+        assert_eq!(host.kv_codec.as_deref(), Some(std::path::Path::new("m.kvb")));
+        assert!(super::Cli::try_parse_from(["rs", "serve", "--kv-codec", "m.kvb"]).is_err());
+    }
 
     #[test]
     fn serve_takes_an_mcp_file() {

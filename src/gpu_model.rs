@@ -1,6 +1,7 @@
 //! GPU decode forward for the architectures in `config::arch`. Routed experts resident in the expert cache run on the GPU; the
 //! rest run on the CPU (`cpu_moe`) while the GPU computes hits and the shared expert. Mirrors `model.rs`.
 
+pub mod qwen4_codec;
 pub mod kvbits;
 use crate::config::LayerKind;
 use crate::cpu_worker::{CpuWorker, TMAX};
@@ -1010,6 +1011,7 @@ pub struct GpuModel<'a> {
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
     kvbits: Option<Box<kvbits::Cache>>,
+    qwen4_direct: Option<Box<qwen4_codec::shared::Direct>>,
     layers: Vec<Layer>,
     output_norm: Option<GpuTensor>,
     /// Hyper-connection read before the head (qwen4exp, in place of output_norm).
@@ -2895,7 +2897,7 @@ impl<'a> GpuModel<'a> {
         }
         let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
         let card = gpu.card_id();
-        Ok(GpuModel { m, kvbits: None, _expert_reg: expert_reg, _held: held, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, needs_reload: Default::default(), failing: Default::default(), card, #[cfg(test)] fail_after_layer: Default::default(), graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, kvbits: None, qwen4_direct: None, _expert_reg: expert_reg, _held: held, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, needs_reload: Default::default(), failing: Default::default(), card, #[cfg(test)] fail_after_layer: Default::default(), graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
@@ -7258,9 +7260,11 @@ impl<'a> GpuModel<'a> {
                     // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
                     // The fused norm+rope+store kernel writes the contiguous cache; paged layers take the separate
                     // norm/rope/store path below (its store is the paged one).
+                    let packed_qsa = self.qwen4_direct.is_some();
+                    ensure!(!packed_qsa || (nt==1 && use_rope && self.rope_offset==0 && !self.mrope && kw==0 && !paged && !kv_only), "unsupported packed Qwen4 cache write");
                     if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 && !paged {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
-                                                           hd, eps, c.n_rot, step, c.rope_base, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
+                                                           hd, eps, c.n_rot, step, c.rope_base, p("v"), if packed_qsa { 0 } else { kc[self.cur].addr() }, if packed_qsa { 0 } else { vc[self.cur].addr() }))?;
                     } else {
                         g.batch(&mut || {
                             g.rms_norm(p("qg"), qs, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
@@ -7361,7 +7365,11 @@ impl<'a> GpuModel<'a> {
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), &kc[self.cur], &vc[self.cur], if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let attq = if !host && decode_needs_attq(g.gemv_input(o.ty), o.ty, g.name(), out_gemm, dense.is_some()) { p("attq") } else { 0 };
-                    let aq = if host { 0 } else if paged {
+                    let aq = if let Some(cache) = &self.qwen4_direct {
+                        ensure!(nt==1 && !paged && win==0 && sink_addr==0 && c.q_gate && hd==256 && nkv==2,"shared Qwen4 attention geometry");
+                        cache.attend(il,p("q"),p("k"),p("v"),p("qg"),p("att"),step,sel,sst,nh)?;
+                        0
+                    } else if host { 0 } else if paged {
                         g.attn_decode_q_paged(p("q"), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                             1.0 / (hd as f32).sqrt(), gq, nt, page_size, attq, sel, sst, sink_addr, win)?
                     } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,

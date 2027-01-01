@@ -258,7 +258,7 @@ impl GpuModel<'_> {
 
     /// Refuse every forward and reset from now on, on every part, and keep the other threads that use a card off it: the
     /// image encoder and the one that registers expert pages.
-    fn refuse_until_reload(&mut self) {
+    pub(super) fn refuse_until_reload(&mut self) {
         self.needs_reload.store(true, Relaxed);
         crate::vision::close_gpu();
         for p in self.parts() { if let Some(r) = &p._expert_reg { r.stop.store(true, Relaxed); } }

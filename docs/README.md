@@ -24,6 +24,7 @@ chat page. If you already have a GGUF file, [start from the terminal](../README.
 - [Calibrate for this machine](CALIBRATION.md) or [compare measured speeds](BENCHMARKS.md).
 - [Set the context size](USAGE.md#context-and-memory), [reuse a prompt](USAGE.md#prompt-caching) or [stream the KV cache to RAM](KV_STREAM.md).
 - [Split a model across GPUs](USAGE.md#several-gpus) or [use another machine](RPC.md).
+- [Serve Qwen4 with a smaller KV cache](QWEN4-KV-CODEC.md) using a matching codec.
 - [Test KVBits with Qwen3-4B](KVBITS.md) using the experimental CPU and CUDA examples.
 
 [Developer guides](dev/README.md) · [Benchmark records](results/README.md)

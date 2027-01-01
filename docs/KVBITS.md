@@ -1,5 +1,7 @@
 # Try KVBits with Qwen3-4B
 
+For Qwen4, see [Serve Qwen4 with a smaller KV cache](QWEN4-KV-CODEC.md).
+
 These are experimental examples for **one sequence on the original Qwen3-4B**.
 Use the CPU example to try a completion or the CUDA example to compare speed,
 VRAM and next-token predictions. The regular chat and server commands are

@@ -2011,6 +2011,7 @@ fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
 }
 
 impl Backend for Gpu {
+    fn cuda_device(&self) -> Option<&Gpu> { Some(self) }
     fn card_id(&self) -> Option<[u8; 16]> { device_uuids().get(self.ctx.ordinal()).copied().flatten() }
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }

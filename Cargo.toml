@@ -29,6 +29,7 @@ path = "src/main.rs"
 anyhow = "1"
 memmap2 = "0.9"
 rayon = "1"
+ring = "0.17"
 half = "2"
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 serde = { version = "1", features = ["derive"] }

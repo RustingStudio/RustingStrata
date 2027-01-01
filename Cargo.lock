@@ -990,6 +990,7 @@ dependencies = [
  "objc2-metal",
  "percent-encoding",
  "rayon",
+ "ring",
  "serde",
  "serde_json",
  "socket2",
