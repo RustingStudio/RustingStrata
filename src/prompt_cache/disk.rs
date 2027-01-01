@@ -453,9 +453,30 @@ impl DiskStore {
     }
 
     /// Record that an entry no longer references `obj_hashes`.
-    pub fn note_unrefs(&self, obj_hashes: &[u64]) -> anyhow::Result<()> {
-        for &oh in obj_hashes { let _ = self.dec_ref(oh); }
-        Ok(())
+    /// Returns `true` if at least one object's reference count reached zero.
+    pub fn note_unrefs(&self, obj_hashes: &[u64]) -> anyhow::Result<bool> {
+        let mut any_zero = false;
+        for &oh in obj_hashes {
+            if self.dec_ref(oh) { any_zero = true; }
+        }
+        Ok(any_zero)
+    }
+
+    /// Remove orphaned ranking sidecars whose generation no longer matches any live entry descriptor.
+    pub fn gc_stats(&self, live_gens: &std::collections::HashSet<u64>) -> anyhow::Result<usize> {
+        let mut removed = 0usize;
+        let dir = self.dir.join("stats");
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if !item.file_type()?.is_file() { continue; }
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else { continue };
+            let Ok(g) = u64::from_str_radix(&name, 16) else { continue };
+            if !live_gens.contains(&g) {
+                let _ = fs::remove_file(item.path());
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Path of the small ranking sidecar for one entry, keyed by durable generation identity.

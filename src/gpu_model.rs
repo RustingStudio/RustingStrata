@@ -5351,23 +5351,45 @@ impl<'a> GpuModel<'a> {
             }
         }
         // 3. Transfer
+        let mut began_transfer = false;
         let transfer = (|| -> anyhow::Result<()> {
             let mut q = Some(&mut *self);
             for c in parts {
                 let Some(m) = q else { break };
-                for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-                for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+                for (b, d) in m.slot().iter().zip(&c.slot) {
+                    began_transfer = true;
+                    m.gpu.put(d, b, 0)?;
+                }
+                for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) {
+                    began_transfer = true;
+                    m.gpu.put(d, b, 0)?;
+                }
                 (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner, m.saved_cvec) = (n, c.ple_prev, ids.clone(), owner, cvec);
                 q = m.next.as_deref_mut();
             }
             Ok(())
         })();
         if let Err(e) = transfer {
+            if began_transfer {
+                // Slot/KV VRAM may be partially overwritten: invalidate saved metadata so it is never reused.
+                let mut q = Some(&mut *self);
+                while let Some(m) = q {
+                    m.saved_pos = 0;
+                    m.saved_ids.clear();
+                    q = m.next.as_deref_mut();
+                }
+            }
             unpin_gen(&mut self.parked, entry_gen);
             return Err(e);
         }
         // 4. Restore
         if let Err(e) = self.restore_state() {
+            let mut q = Some(&mut *self);
+            while let Some(m) = q {
+                m.saved_pos = 0;
+                m.saved_ids.clear();
+                q = m.next.as_deref_mut();
+            }
             unpin_gen(&mut self.parked, entry_gen);
             return Err(e);
         }

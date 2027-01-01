@@ -2152,11 +2152,22 @@ mod tests {
 
     struct StubBackend {
         next_addr: AtomicU64,
+        htod_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        dtod_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl StubBackend {
         fn new() -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000) })
+            Self::with_faults(
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            )
+        }
+        fn with_faults(
+            htod_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            dtod_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Box<dyn Backend> {
+            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), htod_left, dtod_left })
         }
     }
 
@@ -2168,9 +2179,19 @@ mod tests {
             let addr = self.next_addr.fetch_add((len as u64).next_multiple_of(256), Ordering::Relaxed);
             Ok(Buf::new(addr, len, ()))
         }
-        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> {
+            let n = self.htod_left.load(Ordering::Relaxed);
+            if n > 0 && self.htod_left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                anyhow::bail!("injected htod failure");
+            }
+            Ok(())
+        }
         fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
         fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+            let n = self.dtod_left.load(Ordering::Relaxed);
+            if n > 0 && self.dtod_left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                anyhow::bail!("injected dtod failure");
+            }
             anyhow::ensure!(bytes > 0, "dtod: zero bytes");
             anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
             Ok(())
@@ -3360,5 +3381,79 @@ mod tests {
             assert_eq!(std::fs::read(&file).unwrap(), bytes);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpark_failure_atomic_before_during_and_restore() {
+        let path = write_tiny_mtp_gguf("pc_unpark_atomic", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let ids: Vec<u32> = (10..30).collect();
+
+        // 1. Failure BEFORE transfer (parked index missing): checkpoints stay intact.
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+            gm.checkpoints = vec![fake_checkpoint(&ids, 8, 64)];
+            assert!(gm.unpark_with_parts(0, vec![]).is_err());
+            assert_eq!(gm.checkpoints.len(), 1, "checkpoints must survive pre-transfer validation failure");
+        }
+
+        // 2. Failure DURING transfer (htod): entry is kept & unpinned, checkpoints stay intact, saved metadata invalidated.
+        {
+            let htod_fault = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dtod_fault = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut gm = GpuModel::load(&m, StubBackend::with_faults(htod_fault.clone(), dtod_fault), 64, 2, 0, 0).unwrap();
+            gm.cache_ram = 8 << 20;
+            gm.save_state().unwrap();
+            let slot_lens = gm.slot_lens();
+            let kv_lens: Vec<usize> = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 4).collect();
+            let snap = crate::prompt_cache::Snapshot {
+                ids: vec![1, 2, 3, 4], owner: 0, sys: false, cvec: false,
+                parts: vec![crate::prompt_cache::PartSnap {
+                    ple_prev: [0, 0],
+                    slot: slot_lens.iter().map(|&n| vec![1u8; n]).collect(),
+                    kv: kv_lens.iter().map(|&n| vec![2u8; n]).collect(),
+                }],
+            };
+            gm.insert_snapshot(snap.clone()).unwrap();
+            gm.checkpoints = vec![fake_checkpoint(&ids, 8, 64)];
+            htod_fault.store(1, Ordering::Relaxed);
+            assert!(gm.unpark_with_parts(0, snap.parts).is_err());
+            assert_eq!(gm.checkpoints.len(), 1, "checkpoints must survive mid-transfer failure");
+            assert_eq!(gm.parked.len(), 1, "target entry must remain parked on failure");
+            assert!(!gm.parked.is_pinned(0), "target entry must be unpinned on failure");
+            assert_eq!(gm.saved_pos, 0, "saved_pos must be invalidated after partial transfer");
+            assert!(gm.saved_ids.is_empty(), "saved_ids must be invalidated after partial transfer");
+        }
+
+        // 3. Failure DURING restore_state (dtod): entry is kept & unpinned, checkpoints stay intact, saved metadata invalidated.
+        {
+            let htod_fault = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dtod_fault = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut gm = GpuModel::load(&m, StubBackend::with_faults(htod_fault, dtod_fault.clone()), 64, 2, 0, 2).unwrap();
+            assert!(gm.mtp.is_some(), "tiny MTP model with k=2 must have mtp buffer for restore_state dtod");
+            gm.cache_ram = 8 << 20;
+            gm.save_state().unwrap();
+            let slot_lens = gm.slot_lens();
+            let kv_lens: Vec<usize> = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 4).collect();
+            let snap = crate::prompt_cache::Snapshot {
+                ids: vec![1, 2, 3, 4], owner: 0, sys: false, cvec: false,
+                parts: vec![crate::prompt_cache::PartSnap {
+                    ple_prev: [0, 0],
+                    slot: slot_lens.iter().map(|&n| vec![1u8; n]).collect(),
+                    kv: kv_lens.iter().map(|&n| vec![2u8; n]).collect(),
+                }],
+            };
+            gm.insert_snapshot(snap.clone()).unwrap();
+            gm.checkpoints = vec![fake_checkpoint(&ids, 8, 64)];
+            // 1st dtod is save_state() (because saved is empty on pure-attn model); 2nd dtod is restore_state().
+            dtod_fault.store(2, Ordering::Relaxed);
+            assert!(gm.unpark_with_parts(0, snap.parts).is_err());
+            assert_eq!(gm.checkpoints.len(), 1, "checkpoints must survive restore failure");
+            assert_eq!(gm.parked.len(), 1, "target entry must remain parked on restore failure");
+            assert!(!gm.parked.is_pinned(0), "target entry must be unpinned on restore failure");
+            assert_eq!(gm.saved_pos, 0, "saved_pos must be invalidated after restore failure");
+            assert!(gm.saved_ids.is_empty(), "saved_ids must be invalidated after restore failure");
+        }
     }
 }

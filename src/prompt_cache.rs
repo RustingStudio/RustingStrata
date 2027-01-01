@@ -302,7 +302,11 @@ impl Store {
         s.entries = recovered.into_iter().map(|(_, e)| e).collect();
         s.next_generation = next_gen;
         s.disk = Some(disk);
-        if let Some(disk) = &s.disk { disk.gc()?; }
+        if let Some(disk) = &s.disk {
+            let live_gens: HashSet<u64> = s.entries.iter().map(|e| e.generation).collect();
+            let _ = disk.gc_stats(&live_gens);
+            disk.gc()?;
+        }
         // Enforce the default disk budget after recovery: a reopened store may exceed it.
         if let Err(e) = s.enforce_disk_budget() { crate::detail!("prompt store: startup budget enforcement: {e:#}"); }
         Ok(s)
@@ -621,20 +625,30 @@ impl Store {
         if blocks.len() != e.blocks.len() { bail!("missing block in RAM for entry {i}"); }
         let tail = self.tails.get(&e.tail).map(|b| b.data.clone()).ok_or_else(|| anyhow::anyhow!("missing tail in RAM"))?;
         let ckpt = self.ckpts.get(&e.ckpt).map(|b| b.data.clone()).ok_or_else(|| anyhow::anyhow!("missing ckpt in RAM"))?;
-        for (id, data) in &blocks {
-            disk.put_obj(OBJ_BLOCK, *id, data)?;
-        }
-        disk.put_obj(OBJ_TAIL, e.tail, &tail)?;
-        disk.put_obj(OBJ_CKPT, e.ckpt, &ckpt)?;
-        let record = serialize_entry(e);
-        let entry_hash = disk_id_of(e);
-        let mut hashes = e.blocks.clone();
-        hashes.extend([e.tail, e.ckpt]);
-        disk.put_obj(OBJ_ENTRY, entry_hash, &record)?;
-        if let Err(e) = disk.note_refs(entry_hash, &hashes) {
-            let _ = disk.remove_entry(entry_hash);
-            return Err(e);
-        }
+        let write_res = (|| -> anyhow::Result<u64> {
+            for (id, data) in &blocks {
+                disk.put_obj(OBJ_BLOCK, *id, data)?;
+            }
+            disk.put_obj(OBJ_TAIL, e.tail, &tail)?;
+            disk.put_obj(OBJ_CKPT, e.ckpt, &ckpt)?;
+            let record = serialize_entry(e);
+            let entry_hash = disk_id_for_record(e.generation, &record);
+            let mut hashes = e.blocks.clone();
+            hashes.extend([e.tail, e.ckpt]);
+            disk.put_obj(OBJ_ENTRY, entry_hash, &record)?;
+            if let Err(err) = disk.note_refs(entry_hash, &hashes) {
+                let _ = disk.remove_entry(entry_hash);
+                return Err(err);
+            }
+            Ok(entry_hash)
+        })();
+        let entry_hash = match write_res {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = disk.gc();
+                return Err(err);
+            }
+        };
         self.entries[i].disk_id = Some(entry_hash);
         Ok(())
     }
@@ -716,8 +730,8 @@ impl Store {
             let Some(i) = candidate else { break };
             let e = self.entries.remove(i);
             self.pinned_shift_after_removal(i);
-            self.release_entry(&e)?;
-            if let Some(disk) = &self.disk { disk.gc()?; }
+            let any_zero = self.release_entry(&e)?;
+            if any_zero && let Some(disk) = &self.disk { disk.gc()?; }
             dropped += 1;
         }
         self.evicted = self.evicted.saturating_add(dropped as u64);
@@ -880,9 +894,15 @@ impl Store {
     /// New objects are written to disk (if `--prompt-store-dir` is set).
     fn register(&mut self, layout: &Layout, s: &Snapshot, tier: Tier, observations: u16) -> anyhow::Result<Entry> {
         anyhow::ensure!(!s.ids.is_empty(), "cannot cache an empty prompt state");
+        anyhow::ensure!(!s.parts.is_empty(), "cannot cache a prompt state with no parts");
+        let n = s.ids.len();
+        for p in &s.parts {
+            for kv in &p.kv {
+                anyhow::ensure!(kv.len() % n == 0, "KV buffer length {} is not divisible by token count {n}", kv.len());
+            }
+        }
         self.admitted = self.admitted.saturating_add(1);
         let mut persist = self.disk.is_some();
-        let n = s.ids.len();
         // Encode structural layout boundaries (owner, cvec, part count, per-part vector count, and per-row widths)
         // so two layouts with identical flattened byte counts but different part/vector boundaries never share blobs.
         let mut tag = s.owner.to_le_bytes().to_vec();
@@ -962,7 +982,7 @@ impl Store {
             let mut hashes: Vec<u64> = entry.blocks.clone();
             hashes.extend([entry.tail, entry.ckpt]);
             let record = serialize_entry(&entry);
-            let entry_hash = disk_id_of(&entry);
+            let entry_hash = disk_id_for_record(entry.generation, &record);
             if disk.put_obj(OBJ_ENTRY, entry_hash, &record).is_ok() {
                 if disk.note_refs(entry_hash, &hashes).is_ok() {
                     entry.disk_id = Some(entry_hash);
@@ -980,7 +1000,8 @@ impl Store {
         Ok(entry)
     }
 
-    fn release_entry(&mut self, e: &Entry) -> anyhow::Result<()> {
+    fn release_entry(&mut self, e: &Entry) -> anyhow::Result<bool> {
+        let mut any_zero = false;
         if let (Some(disk), Some(id)) = (&self.disk, e.disk_id) {
             let hashes: Vec<u64> = e.blocks.iter().copied().chain([e.tail, e.ckpt]).collect();
             // The entry descriptor is authoritative on startup. Remove it before
@@ -988,14 +1009,14 @@ impl Store {
             // references were already released.
             disk.remove_entry(id)?;
             disk.remove_stats(e.generation);
-            disk.note_unrefs(&hashes)?;
+            any_zero = disk.note_unrefs(&hashes)?;
         }
         if e.resident {
             for &id in &e.blocks { release_blob(&mut self.blocks, id, &mut self.bytes); }
             release_blob(&mut self.tails, e.tail, &mut self.bytes);
             release_blob(&mut self.ckpts, e.ckpt, &mut self.bytes);
         }
-        Ok(())
+        Ok(any_zero)
     }
 
     /// Release a shadowed entry's host-RAM references without touching its on-disk descriptor or object refs. Used by
@@ -1258,9 +1279,8 @@ fn decode_stats(b: &[u8]) -> Option<StatsSidecar> {
     Some(StatsSidecar { hits, last_access, tokens_reused, observations, estimated_prefill_ms_saved: estimated, consecutive_hits: consecutive })
 }
 
-fn disk_id_of(entry: &Entry) -> u64 {
-    let record = serialize_entry(entry);
-    key(ENTRY_SALT, &entry.generation.to_le_bytes(), None, &record)
+fn disk_id_for_record(generation: u64, record: &[u8]) -> u64 {
+    key(ENTRY_SALT, &generation.to_le_bytes(), None, record)
 }
 
 /// Encode the immutable entry descriptor. KV payloads remain in their own immutable objects.
@@ -2381,5 +2401,23 @@ mod tests {
         assert_same_parts(&st.restore(e_sys_a).unwrap(), &sys_a.parts);
         assert_same_parts(&st.restore(e_s1_comp).unwrap(), &s1_comp.parts);
         assert_same_parts(&st.restore(st.iter().find(|e| e.ids == s2_ids).unwrap()).unwrap(), &s2.parts);
+    }
+
+    #[test]
+    fn orphaned_stats_sidecars_gc_on_open() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-stats-gc-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let orphan = dir.join("stats").join(format!("{:016x}", 0xdeadbeefu64));
+        {
+            let mut st = Store::with_disk(&dir).unwrap();
+            st.insert(snap(1, &ids(17), &[2u8; 17])).unwrap();
+            st.flush_to_disk().unwrap();
+            std::fs::write(&orphan, vec![0u8; 56]).unwrap();
+            assert!(orphan.exists());
+        }
+        let st = Store::with_disk(&dir).unwrap();
+        assert_eq!(st.len(), 1);
+        assert!(!orphan.exists(), "orphan stats sidecar must be removed on reopen");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
