@@ -157,6 +157,17 @@ pub struct Call { pub name: String, pub args: Json }
 impl Msg {
     pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![], texts: None } }
 
+    /// `content` for a template that puts nothing between an image and its text: without the line breaks that joined
+    /// the parts there. Line breaks between two text parts stay, and so do typed ones and a content that was a string.
+    fn content_tight(&self) -> std::borrow::Cow<'_, str> {
+        if self.texts.is_none() || !self.content.contains(IMAGE_MARK) { return self.content.as_str().into(); }
+        let runs: Vec<&str> = self.content.split(IMAGE_MARK).collect();
+        runs.iter().enumerate().map(|(i, run)| {
+            let run = if i > 0 { run.strip_prefix('\n').unwrap_or(run) } else { run };
+            if i + 1 < runs.len() { run.strip_suffix('\n').unwrap_or(run) } else { run }
+        }).collect::<Vec<_>>().join(IMAGE_MARK).into()
+    }
+
     /// Parses one OpenAI message. Roles are limited to the ones the templates know, because the role goes into the
     /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (#136).
     pub fn from_json(m: &Json) -> anyhow::Result<Msg> {
@@ -375,7 +386,7 @@ fn render_qwen4(msgs: &[Msg], tools: &[Json], effort: Option<&str>, think: bool,
     let last_user = if preserve { None } else { msgs.iter().rposition(|m| m.role == "user") };
     for (i, m) in msgs.iter().enumerate() {
         match m.role.as_str() {
-            "system" | "user" => s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content),
+            "system" | "user" => s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content_tight()),
             "assistant" => {
                 let (r, c) = split_think(m, &m.content);
                 let r = if last_user.is_some_and(|u| i < u) { "" } else { r.trim() };
@@ -389,7 +400,7 @@ fn render_qwen4(msgs: &[Msg], tools: &[Json], effort: Option<&str>, think: bool,
                 }
                 s += "<|im_end|>\n";
             }
-            "tool" => s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content),
+            "tool" => s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content_tight()),
             _ => {}
         }
     }
@@ -879,6 +890,11 @@ impl Template {
     pub fn prompt(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> anyhow::Result<String> {
         let effort = if let Template::Qwen4 { effort } = self { *effort } else { None };
         match j {
+            // The Jinja template gets each content as one string, so Qwen4's goes in the way its template joins parts.
+            Some(j) if matches!(self, Template::Qwen4 { .. }) && msgs.iter().any(|m| !m.images.is_empty()) => {
+                let msgs: Vec<Msg> = msgs.iter().map(|m| Msg { content: m.content_tight().into_owned(), texts: None, ..m.clone() }).collect();
+                j.render(&msgs, tools, think, preserve, effort, generate)
+            }
             Some(j) => j.render(msgs, tools, think, preserve, effort, generate),
             None => Ok(self.render(msgs, tools, think, preserve, generate)),
         }
@@ -1689,6 +1705,37 @@ mod think_tests {
         let m = &q(r#"{"type":"input_video","input_video":{"data":"/etc/hostname"}}"#).unwrap().messages[0];
         assert!(video_source(&m.images[0]).unwrap().starts_with("data:video/mp4;base64,"), "a path-shaped `data` is only ever base64");
         assert!(video_source("data:image/png;base64,AA==").is_none());
+    }
+
+    /// Qwen4's template puts nothing between an image and the text beside it, so the line breaks that join the parts go
+    /// there. Typed line breaks and the join of two texts stay, and other templates keep the content as it was.
+    #[test]
+    fn qwen4_images_get_no_line_break() {
+        let image = r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}"#;
+        let msg = |content: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":{content}}}]}}"#).as_bytes()).unwrap().messages;
+        let jinja = Jinja::new("qwen4", include_str!("../tools/qwen4_ref/template.jinja").into(), "", "", false).unwrap();
+        let user = |m: &[Msg]| {
+            let p = Template::Qwen4 { effort: None }.render(m, &[], false, false, true);
+            let p = p.split_once("<|im_start|>user\n").unwrap().1;
+            p.split_once("<|im_end|>\n<|im_start|>assistant").unwrap().0.replace(IMAGE_MARK, "#")
+        };
+        for (parts, want) in [
+            (vec!["#", "What is this?"], "#What is this?"),
+            (vec!["a", "b", "#", "c", "#", "#", "d"], "a\nb#c##d"),
+            (vec!["a\\n", "#", "\\nb"], "a\n#\nb"),
+            (vec!["", "#", "", "#"], "##"),
+        ] {
+            let list: Vec<String> = parts.iter().map(|&t| if t == "#" { image.into() } else { format!(r#"{{"type":"text","text":"{t}"}}"#) }).collect();
+            let m = msg(&format!("[{}]", list.join(",")));
+            assert_eq!(user(&m), want, "{parts:?}");
+            // The same prompt through the model's own template (`--jinja`).
+            let t = Template::Qwen4 { effort: None };
+            assert_eq!(t.prompt(Some(&jinja), &m, &[], false, false, true).unwrap(), t.render(&m, &[], false, false, true), "{parts:?}");
+        }
+        let m = msg(&format!(r#"[{image},{{"type":"text","text":"What is this?"}}]"#));
+        assert!(Template::Xml.render(&m, &[], false, false, true).contains(&format!("{IMAGE_MARK}\nWhat is this?")));
+        // A content that was a string, with a mark of its own, stays as it is.
+        assert_eq!(user(&[Msg::new("user", &format!("{IMAGE_MARK}\nx"))]), "#\nx");
     }
 
     #[test]
