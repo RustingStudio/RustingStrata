@@ -277,17 +277,15 @@ impl Store {
                 disk.seed_refs(&refs);
                 // Recover ranking popularity from the sidecar, keyed by stable generation identity.
                 // A missing or corrupt sidecar leaves the entry at zero hits: the KV entry itself is unaffected.
-                if let Some(disk) = &s.disk {
-                    if let Ok(Some(raw)) = disk.read_stats(entry.generation) {
-                        if let Some(side) = decode_stats(&raw) {
-                            entry.stats.hits = side.hits;
-                            entry.stats.tokens_reused = side.tokens_reused;
-                            entry.stats.observations = side.observations;
-                            entry.stats.estimated_prefill_ms_saved = side.estimated_prefill_ms_saved;
-                            entry.stats.consecutive_hits = side.consecutive_hits;
-                            // last_access comes from the descriptor (always persisted); the sidecar echoes it.
-                            entry.stats.last_access = side.last_access.max(entry.stats.last_access);
-                        }
+                if let Ok(Some(raw)) = disk.read_stats(entry.generation) {
+                    if let Some(side) = decode_stats(&raw) {
+                        entry.stats.hits = side.hits;
+                        entry.stats.tokens_reused = side.tokens_reused;
+                        entry.stats.observations = side.observations;
+                        entry.stats.estimated_prefill_ms_saved = side.estimated_prefill_ms_saved;
+                        entry.stats.consecutive_hits = side.consecutive_hits;
+                        // last_access comes from the descriptor (always persisted); the sidecar echoes it.
+                        entry.stats.last_access = side.last_access.max(entry.stats.last_access);
                     }
                 }
                 recovered.push((hash, entry));
@@ -2042,6 +2040,89 @@ mod tests {
         assert_eq!(summary.tiers.system, 1);
         assert_eq!(summary.tiers.chat, 1);
         assert_eq!(summary.owners, 2);
+    }
+
+    /// Two identical snapshots pushed separately share deduped blocks; removing one
+    /// must not invalidate the other (shared-reference accounting stays correct).
+    #[test]
+    fn shared_references_removed_independently() {
+        let mut st = Store::new().with_policy(Policy::Ranked);
+        let s = snap(1, &ids(17), &[1u8; 17]);
+        st.push(s.clone()).unwrap();
+        st.push(s.clone()).unwrap();
+        assert_eq!(st.len(), 2, "two logical entries are kept even though they share blocks");
+        // Removing one duplicate leaves the other fully restorable.
+        st.remove(0).unwrap();
+        assert_eq!(st.len(), 1);
+        assert_same_parts(&st.restore(st.get(0).unwrap()).unwrap(), &s.parts);
+    }
+
+    /// All entries pinned: eviction must terminate and evict nothing.
+    #[test]
+    fn evict_all_pinned_terminates_and_evicts_nothing() {
+        let mut st = Store::new().with_policy(Policy::Ranked);
+        st.push(snap(1, &ids(17), &[1; 17])).unwrap();
+        st.push(snap(2, &ids(17), &[2; 17])).unwrap();
+        st.pin(0);
+        st.pin(1);
+        let before = st.len();
+        let dropped = st.evict_to(0).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(st.len(), before);
+    }
+
+    /// Ranked statistics (hits, tokens_reused) survive a clean shutdown + restart.
+    #[test]
+    fn ranked_stats_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-stats-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sys = snap_slot(0, &ids(17), &[1u8; 17], 1);
+        {
+            let mut st = Store::with_disk(&dir).unwrap().with_policy(Policy::Ranked);
+            st.insert(sys.clone()).unwrap();
+            st.hit(0, 17).unwrap();
+            st.hit(0, 17).unwrap();
+            let e = st.get(0).unwrap();
+            assert_eq!(e.stats.hits, 2);
+            assert_eq!(e.stats.tokens_reused, 34);
+            st.flush_to_disk().unwrap();
+        }
+        let st = Store::with_disk(&dir).unwrap();
+        let e = st.get(0).unwrap();
+        assert_eq!(e.stats.hits, 2, "ranked popularity must survive restart");
+        assert_eq!(e.stats.tokens_reused, 34);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reopening under a smaller disk budget enforces it immediately.
+    #[test]
+    fn disk_budget_smaller_on_reopen_enforced() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-budget-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut st = Store::with_disk(&dir).unwrap().with_policy(Policy::Lru).with_disk_mb(8192);
+            let a = snap_slot(1, &ids(17), &[1u8; 17], 1);
+            let b = snap_slot(2, &ids(17), &[2u8; 17], 2);
+            st.insert(a.clone()).unwrap();
+            st.insert(b.clone()).unwrap();
+            let before = st.disk_bytes();
+            assert!(before > 0);
+        }
+        let st = Store::with_disk(&dir).unwrap().with_disk_mb(1);
+        assert!(st.disk_bytes() <= 1 << 20, "reopened store must respect smaller budget, got {} B", st.disk_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Disk accounting is nonzero after inserts (objects + meta; no journal).
+    #[test]
+    fn disk_accounting_is_nonzero_after_inserts() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-acct-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = snap(5, &ids(17), &[1u8; 17]);
+        let mut st = Store::with_disk(&dir).unwrap();
+        st.insert(s.clone()).unwrap();
+        assert!(st.disk_bytes() > 0, "disk accounting must count persisted objects");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// True LRU: a hit refreshes the entry, so the just-hit entry is not evicted before an older, unhit one.
