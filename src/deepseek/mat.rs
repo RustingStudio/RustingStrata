@@ -234,6 +234,10 @@ pub(crate) mod dev {
         pending: std::collections::HashSet<u32>,
         /// Unresolved device error during slot restoration; callers discard logits and reset (`take_lost`).
         lost: Option<String>,
+        /// A card whose work could not be waited for (`exact::Dev::drain`): no request runs on these GPUs again.
+        broken: Option<String>,
+        /// `STRATA_DS_REPRODUCIBLE`: slots are given up only when every card has said its work has ended.
+        confirmed: bool,
         /// Rows kept on a GPU: caller key -> (buffer, rows uploaded). Under a key of `ranges` the buffer is the part of
         /// the range that has memory.
         kv: std::collections::HashMap<usize, (Buf, usize)>,
@@ -304,7 +308,7 @@ pub(crate) mod dev {
     }
 
     fn sample_vram(dev: &Mutex<Dev>) -> Option<(u64, u64)> {
-        let d = dev.try_lock().ok()?;
+        let d = dev.try_lock().ok().filter(|d| d.broken.is_none())?;
         let (free, total) = d.parts.first()?.be.mem_info().ok()?;
         Some((total.saturating_sub(free) as u64, total as u64))
     }
@@ -926,6 +930,8 @@ pub(crate) mod dev {
     /// Whether device address `a` lies in the expert arena.
     fn in_tier(a: u64) -> bool { tier().is_some_and(|t| t.lock().unwrap_or_else(|e| e.into_inner()).holds(a)) }
     mod attn;
+    #[expect(dead_code, reason = "decode and prompts use the rest next")]
+    pub(in crate::deepseek) mod exact;
     mod gdn;
     mod rows;
     #[cfg(test)]
@@ -3538,10 +3544,15 @@ pub fn matvec_many_cpu<'a>(ms: &[Mat<'a>], xs: &[&[f32]]) -> Option<Vec<f32>> {
     Some(y)
 }
 
+/// Whether matrices on one input share a GPU round trip: `STRATA_DS_BATCH` as it was when first asked.
+pub(super) fn batching() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_DS_BATCH").ok().as_deref() != Some("0"))
+}
+
 /// The batched path of `matvec_many`, or None when the matrices cannot share one GPU batch (or batching is off).
 pub fn matvec_many_opt(ms: &[Mat], x: &[f32], xs: usize) -> Option<Vec<f32>> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("STRATA_DS_BATCH").ok().as_deref() != Some("0")) { return None; }
+    if !batching() { return None; }
     dev::get().and_then(|d| d.lock().unwrap().batch_mats(ms, x, xs))
 }
 
@@ -3860,10 +3871,11 @@ fn nemo_gdp_sizes(h: usize, dk: usize, dv: usize, r: usize) -> [usize; 7] {
 pub fn nemo_gdp_floats(h: usize, dk: usize, dv: usize, r: usize) -> usize { nemo_gdp_sizes(h, dk, dv, r).iter().sum() }
 /// For tests: the margin at which the first GPU has no room left (`Dev::room_left`), set while the margin is 0.
 #[doc(hidden)]
-pub fn dev_full_margin() -> usize { dev::get().map_or(0, |d| { let d = d.lock().unwrap(); let all = d.room_left() + d.room_kept(); d.parts[0].be.free_now().map_or(all, |f| all.min(f)) }) }
+pub fn dev_full_margin() -> usize { dev::get().map_or(0, |d| { let d = d.lock().unwrap(); if d.given_up() { return 0; } let all = d.room_left() + d.room_kept(); d.parts[0].be.free_now().map_or(all, |f| all.min(f)) }) }
 /// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.
 pub fn dev_stats() -> Option<(&'static str, String, Option<(u64, u64)>)> {
-    dev::get().map(|d| { let b = &d.lock().unwrap().parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) })
+    // Nothing is asked of cards that were given up on.
+    dev::get().and_then(|d| { let d = d.lock().unwrap(); (!d.given_up()).then(|| { let b = &d.parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) }) })
 }
 
 /// Row-major weight: `rows` rows of `cols` elements (ggml dims[0] = cols, dims[1] = rows).
@@ -3885,6 +3897,7 @@ pub struct Mat<'a> {
 
 impl<'a> Mat<'a> {
     pub fn load(g: &'a Gguf, name: &str) -> anyhow::Result<Self> {
+        dev::exact::usable()?;
         let t: &TensorInfo = g.tensors.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
         let ty = GgmlType::from_u32(t.ty)?;
         let cols = t.dims[0] as usize;
@@ -3899,6 +3912,7 @@ impl<'a> Mat<'a> {
 
     /// Like `load`, but places the tensor explicitly on GPU part `part` (when a device is open).
     pub fn load_on(g: &'a Gguf, name: &str, part: usize) -> anyhow::Result<Self> {
+        dev::exact::usable()?;
         let t: &TensorInfo = g.tensors.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
         let ty = GgmlType::from_u32(t.ty)?;
         let cols = t.dims[0] as usize;
@@ -3926,6 +3940,7 @@ impl<'a> Mat<'a> {
 
     /// Like `load` for a matrix used as `n` row groups (grouped output projection): each group gets its own VRAM copy.
     pub fn load_groups(g: &'a Gguf, name: &str, n: usize) -> anyhow::Result<Self> {
+        dev::exact::usable()?;
         // From the host: `load` would upload the whole matrix too, a second copy no one reads.
         let mut m = Self::load_host(g, name)?;
         if let Some(d) = dev::get() {

@@ -90,6 +90,21 @@ impl Gkv {
 /// Image marker for prefill_images. Outside the vocabulary so an image also breaks the next text n-gram.
 pub const IMAGE: u32 = u32::MAX;
 
+/// What `STRATA_DS_REPRODUCIBLE` has checked at load and keeps for the model's life, whatever the environment says later.
+struct Exact {
+    /// Tokens in a chunk.
+    chunk: usize,
+    /// The values of `KNOBS`.
+    knobs: [Option<std::ffi::OsString>; KNOBS.len()],
+}
+/// Variables that the CUDA backend reads at every launch and that choose a kernel or its blocks. A prompt or step after a change is refused.
+const KNOBS: [&str; 12] = ["STRATA_CUDA_BLAS", "STRATA_LLAMA_NUMERICS", "STRATA_MMQ", "STRATA_RPW", "STRATA_RPW_MOE", "STRATA_RPW_DENSE", "STRATA_RPW_TQ",
+    "STRATA_GEMV_BLOCK", "STRATA_GEMV_BLOCK_MOE", "STRATA_GEMV_BLOCK_DENSE", "STRATA_SK", "STRATA_MLA_SIMT"];
+
+/// A decode step that was given up (`exact::fail` has the reason). Nothing may run on a GPU for it any more.
+#[derive(Debug)]
+struct Failed;
+
 pub struct DsModel<'a> {
     pub cfg: DsConfig,
     tok_embd: Mat<'a>,
@@ -109,6 +124,8 @@ pub struct DsModel<'a> {
     cpu_share: std::cell::Cell<f32>,
     host: host::Workspace,
     prefill_chain_enabled: bool,
+    /// `STRATA_DS_REPRODUCIBLE`: a prompt or step has the arithmetic of one card on any split and budget, or it is an error.
+    exact: Option<Exact>,
     #[cfg(feature = "cvec")]
     cvec: Option<crate::cvec::CvecHost>,
     #[cfg(feature = "cvec")]
@@ -123,6 +140,7 @@ fn act(gate: f32, up: f32, limit: f32) -> f32 {
 
 impl<'a> DsModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
+        super::mat::dev::exact::usable()?;
         let cfg = DsConfig::from_gguf(g)?;
         let rope_for = |k: AttnKind| match k {
             AttnKind::Window => Rope::new(cfg.rope_base, 1.0, 0.0, cfg.n_rot, 0, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
@@ -175,6 +193,7 @@ impl<'a> DsModel<'a> {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(),
             cpu_share: std::cell::Cell::new(0.5), gkv, card, host: Default::default(),
+            exact: None,
             prefill_chain_enabled: on && host::enabled("STRATA_DS_PREFILL_CHAIN")
                 && super::mat::dev::get().is_some_and(|g| g.lock().unwrap().chain_enabled()),
             #[cfg(feature = "cvec")]
@@ -263,7 +282,10 @@ impl<'a> DsModel<'a> {
         self.toks.clear();
     }
 
+    /// Whether `tr` writes anything.
+    fn dumps(&self) -> bool { self.exact.is_none() && (self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some()) }
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
+        if self.exact.is_some() { return; }
         if let Ok(dir) = std::env::var("STRATA_DS_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
@@ -318,7 +340,7 @@ impl<'a> DsModel<'a> {
     /// The hyper-connection coefficients of each stream set in `xs`, and the matrices `extra` on the rows `nrms`
     /// ([matrix][token][rows], as `rows`). The rows do not depend on the coefficients, so a decode step runs both in
     /// one GPU round trip.
-    fn hc_mix(&self, h: &Hcw<'a>, xs: &[Vec<f32>], extra: &[Mat<'a>], nrms: &[Vec<f32>]) -> (Vec<Hc>, Vec<Vec<f32>>) {
+    fn hc_mix(&self, h: &Hcw<'a>, xs: &[Vec<f32>], extra: &[Mat<'a>], nrms: &[Vec<f32>]) -> Result<(Vec<Hc>, Vec<Vec<f32>>), Failed> {
         let xn: Vec<Vec<f32>> = xs.iter().map(|x| { let mut xn = vec![0f32; x.len()]; rms_norm(x, self.cfg.eps, &mut xn); xn }).collect();
         let (mixes, ys) = if xs.len() == 1 {
             // Job i reads x[i * w..]: the normed streams, then a padded copy of the row for each extra matrix.
@@ -334,7 +356,7 @@ impl<'a> DsModel<'a> {
             let mixes = rows(&[h.f], &xn.iter().map(|x| x.as_slice()).collect::<Vec<_>>()).swap_remove(0);
             (mixes, rows(extra, &nrms.iter().map(|x| x.as_slice()).collect::<Vec<_>>()))
         };
-        (mixes.chunks_exact(24).map(|m| hc_coeffs(m, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)).collect(), ys)
+        Ok((mixes.chunks_exact(24).map(|m| hc_coeffs(m, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)).collect(), ys))
     }
 
     /// The matrices that read attention's normed row: wq_a, wkv and the compressor's kv and gate.
@@ -347,7 +369,7 @@ impl<'a> DsModel<'a> {
 
     /// Attention of layer `il` for `nt` tokens at `p0..`, given `ys`, the matrices of `first` on their normed rows:
     /// their outputs, token after token. Empty when the prefill chain left them in `dest` on the layer's GPU.
-    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>, dest: Option<&crate::backend::Buf>) -> Vec<f32> {
+    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>, dest: Option<&crate::backend::Buf>) -> Result<Vec<f32>, Failed> {
         use rayon::prelude::*;
         let profile = nt > 1 && std::env::var_os("STRATA_DS_PROF").is_some();
         let mut last = profile.then(std::time::Instant::now);
@@ -431,8 +453,8 @@ impl<'a> DsModel<'a> {
         shape(p0, il, "key_list_with_sink", nt, 1 + keys);
         shape(p0, il, "attention", qr.len() / ql, nh * hd);
         // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
-        if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
-        let optimize = nt > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_none();
+        if nt == 1 && !self.dumps() && let Some(y) = self.attn_chain(il, p0, &qr) { return Ok(y); }
+        let optimize = nt > 1 && !self.dumps();
         if self.prefill_chain_enabled && optimize && nt == 512 {
             let result = self.prefill_chain(il, p0, &qr, dest);
             if host::enabled("STRATA_DS_PROF") {
@@ -441,11 +463,11 @@ impl<'a> DsModel<'a> {
             if let Some(y) = result {
                 shape(p0, il, "wo_a", nt, nh * hd / self.cfg.o_groups);
                 shape(p0, il, "wo_b", nt, self.layers[il].wo_b.cols);
-                return y;
+                return Ok(y);
             }
         }
         let cfg = &self.cfg;
-        let fast = optimize && reuse_buffers(std::env::var("STRATA_DS_PREFILL_HOST").ok().as_deref(), self.prefill_chain_enabled && nt <= 512);
+        let fast = optimize && self.reuses_buffers(nt);
         let l = &self.layers[il];
         let nr = l.rope.n_dims;
         let cs = if fast { host::coefficients(&l.rope, p0, nt) } else { vec![] };
@@ -463,7 +485,7 @@ impl<'a> DsModel<'a> {
                     g.sent = g.rows.len() / g.w;
                     shape(p0, il, "wo_a", nt, nh * hd / cfg.o_groups);
                     shape(p0, il, "wo_b", nt, l.wo_b.cols);
-                    return rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0);
+                    return Ok(rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0));
                 }
             }
         }
@@ -545,8 +567,11 @@ impl<'a> DsModel<'a> {
             // Wall time, including copies. The host stage includes attention itself on CPU fallback.
             eprintln!("DS_ATTN pos={p0} layer={il} nt={nt} path={path} ms prep={prep_ms:.2} query_rope={query_ms:.2} gpu_with_copies={device_ms:.2} host_derope={host_ms:.2} output={:.2}", elapsed());
         }
-        output
+        Ok(output)
     }
+
+    /// Whether the attention of a chunk of `nt` tokens goes through reused host buffers (`host_prefill`), which fall back by themselves.
+    fn reuses_buffers(&self, nt: usize) -> bool { self.exact.is_none() && reuse_buffers(std::env::var("STRATA_DS_PREFILL_HOST").ok().as_deref(), self.prefill_chain_enabled && nt <= 512) }
 
     /// Attention of layer `il` on the GPU (`mla_attn`) for the roped queries `q` of the tokens at `p0..`, their keys
     /// already in the caches: [token][head][vd], before the de-rope. None without GPU attention or on failure.
@@ -630,14 +655,14 @@ impl<'a> DsModel<'a> {
     }
 
     /// The MoE FFN of one token: `cur` its normed row, `logits` the router's on it.
-    fn ffn(&self, il: usize, token: u32, cur: &[f32], logits: &[f32]) -> Vec<f32> {
+    fn ffn(&self, il: usize, token: u32, cur: &[f32], logits: &[f32]) -> Result<Vec<f32>, Failed> {
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
         let l = &self.layers[il];
         self.tr("ffn_moe_logits", il as i32, &logits);
         let mut sel = route(&logits, self.router_bias(il, token), cfg.n_used, cfg.weights_norm, cfg.weights_scale);
         // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
-        if let Some(dir) = std::env::var_os("STRATA_DS_FORCE_TOPK") {
+        if self.exact.is_none() && let Some(dir) = std::env::var_os("STRATA_DS_FORCE_TOPK") {
             let pos = self.cache[0].raw.len().saturating_sub(1);
             if let Ok(b) = std::fs::read(std::path::Path::new(&dir).join(format!("ffn_moe_topk-{il}.f32"))) {
                 if (pos + 1) * 24 <= b.len() {
@@ -698,7 +723,7 @@ impl<'a> DsModel<'a> {
         for j in 0..n { out[j] += a[j] + b[j]; }
         PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        if !apart { return out; }
+        if !apart { return Ok(out); }
         self.tr("ffn_moe_out", il as i32, &out);
         let ts = std::time::Instant::now();
         let fs = cfg.n_ff_exp * cfg.n_shared;
@@ -710,12 +735,101 @@ impl<'a> DsModel<'a> {
         prof(4, ts);
         self.tr("ffn_shexp", il as i32, &d);
         for j in 0..n { out[j] += d[j]; }
-        out
+        Ok(out)
+    }
+
+    /// Check once, at load, that prompts and steps can run on the cards with one card's arithmetic, and take the room they need.
+    #[expect(dead_code, reason = "switched on with the prompts")]
+    fn set_exact(&mut self) -> Result<()> {
+        use super::mat::dev::{STAGED, get, gpu_of};
+        let set = |k: &str| std::env::var_os(k).is_some();
+        for k in ["STRATA_DS_TRACE", "STRATA_DS_DUMP", "STRATA_DUMP", "STRATA_DS_FORCE_TOPK", "STRATA_DS_CPU_ATTN"] { anyhow::ensure!(!set(k), "not with {k}"); }
+        // Ways to run a prompt that round otherwise, or fall back to one that does.
+        for k in ["STRATA_DS_PREFILL_CHAIN", "STRATA_DS_PREFILL_RESIDENT", "STRATA_DS_PREFILL_HOST"] { anyhow::ensure!(!host::enabled(k), "not with {k}=1"); }
+        let number = |k: &str, unset: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(unset).max(1);
+        anyhow::ensure!(number("STRATA_DS_PREFILL_GROUP", 1) == 1, "STRATA_DS_PREFILL_GROUP={} (only 1)", number("STRATA_DS_PREFILL_GROUP", 1));
+        // Asked here, so that a change before the first step comes too late.
+        anyhow::ensure!(super::mat::batching() && std::env::var("STRATA_DS_BATCH").as_deref() != Ok("0"), "not with STRATA_DS_BATCH=0");
+        // Taken only by GEMMs of 1,024 rows and more, and only where its 128 MiB fit beside the experts.
+        anyhow::ensure!(std::env::var("STRATA_CUDA_BLAS").as_deref() != Ok("1"), "not with STRATA_CUDA_BLAS=1");
+        let share = std::env::var("STRATA_DS_CPU_SHARE").ok();
+        anyhow::ensure!(share.as_ref().is_none_or(|v| v.parse() == Ok(0f32)), "STRATA_DS_CPU_SHARE={} (only 0)", share.unwrap());
+        let gpus = get().ok_or_else(|| anyhow::anyhow!("no GPU"))?;
+        let cuda = gpus.lock().unwrap().equal_cuda_cards();
+        anyhow::ensure!(cfg!(test) || cuda, "CUDA cards of one kind only");
+        anyhow::ensure!(!self.gkv.is_empty(), "attention cannot run on these cards");
+        let on = |what: &str, m: &Mat| match m.gpu.filter(|&i| i != STAGED) {
+            Some(i) => Ok(gpu_of(i)),
+            None => Err(anyhow::anyhow!("{what} did not fit in VRAM")),
+        };
+        on("output.weight", &self.out_w)?;
+        let (nt, room) = (number("STRATA_DS_CHUNK", 512), gpus.lock().unwrap().most_tokens(self.cfg.n_embd));
+        anyhow::ensure!(nt <= room, "STRATA_DS_CHUNK={nt} (at most {room})");
+        let (mut most, mut projections, mut experts) = (0, vec![], vec![]);
+        for (il, l) in self.layers.iter().enumerate() {
+            let name = |n: &str| format!("blk.{il}.{n}");
+            for (n, m) in [("attn_q_b", &l.wq_b), ("attn_output_a", &l.wo_a), ("attn_output_b", &l.wo_b)] {
+                anyhow::ensure!(on(&name(n), m)? == self.card[il], "{} is not on its layer's card", name(n));
+            }
+            for (n, m) in [("attn_q_a", &l.wq_a), ("attn_kv", &l.wkv), ("hc_attn_fn", &l.hc_attn.f), ("hc_ffn_fn", &l.hc_ffn.f), ("ffn_gate_inp", &l.gate_inp),
+                ("ffn_gate_shexp", &l.gsh), ("ffn_up_shexp", &l.ush), ("ffn_down_shexp", &l.dsh)] { on(&name(n), m)?; }
+            if let Some(c) = &l.comp { on(&name("attn_compressor_kv"), &c.kv)?; if let Some(g) = &c.gate { on(&name("attn_compressor_gate"), g)?; } }
+            if let Some((kv, _)) = &l.engram { on(&name("engram_kv"), kv)?; }
+            anyhow::ensure!(self.cfg.clamp_exp[il] > 0.0, "layer {il} has no activation clamp");
+            let expert = [&l.gexps, &l.uexps, &l.dexps];
+            // Such a matrix is converted when it gets a slot, and copied as it is when it gets none.
+            for m in expert { anyhow::ensure!(crate::backend::upload_type(m.ty) == m.ty, "layer {il}: {} experts", m.ty.name()); }
+            // The tile GEMMs of a prompt know no scale.
+            let shared = [&l.gsh, &l.ush, &l.dsh];
+            anyhow::ensure!(expert.iter().chain(shared.iter().filter(|_| self.joins(il))).all(|m| m.scale == 1.0), "layer {il} has scaled experts");
+            projections.extend([l.wq_a, l.wkv, l.wq_b, l.wo_b, l.hc_attn.f, l.hc_ffn.f, l.gate_inp, l.gsh, l.ush, l.dsh]);
+            projections.extend((0..self.cfg.o_groups).map(|g| l.wo_a.group(g, self.cfg.o_groups)));
+            if let Some(c) = &l.comp { projections.push(c.kv); projections.extend(c.gate); }
+            projections.extend(l.engram.as_ref().map(|e| e.0));
+            experts.push(expert.map(|m| m.expert_host(0, self.cfg.n_expert)));
+            let bytes = |m: &Mat| m.data.len().next_multiple_of(64);
+            most = most.max(expert.map(|m| bytes(&m.expert_host(0, self.cfg.n_expert))).iter().sum::<usize>() * self.cfg.n_used + [&l.gsh, &l.ush, &l.dsh].map(bytes).iter().sum::<usize>());
+        }
+        let (nh, lists) = (self.cfg.n_head, 1 + self.cfg.window + nt);
+        let attention: Vec<_> = self.gkv.iter().enumerate().map(|(d, g)| self.card.contains(&d).then_some([4 * nt * nh * g.w, 4 * nt * lists, 4 * nt, 4 * nt * nh * g.vd])).collect();
+        let mut d = gpus.lock().unwrap();
+        d.reserve_chunk(nt, &projections, &experts, &attention)?;
+        // Room for a token's experts, which is more than the smallest wave of a chunk needs: one expert.
+        d.reserve_staging(most)?;
+        drop(d);
+        self.exact = Some(Exact { chunk: nt, knobs: KNOBS.map(|k| std::env::var_os(k)) });
+        crate::say!("STRATA_DS_REPRODUCIBLE: identical model, settings, token history, chunk boundaries and prefix construction produce identical logits across supported GPU counts and budgets; a prompt or step that cannot is an error");
+        Ok(())
+    }
+
+    /// Whether a request with this many images can start: an error before anything of it is encoded or sent to a GPU.
+    pub(super) fn takes(&mut self, images: usize) -> Result<()> {
+        anyhow::ensure!(self.exact.is_none() || images == 0, "STRATA_DS_REPRODUCIBLE: no images");
+        self.ready()
+    }
+
+    /// An error if the GPUs were given up on (`Dev::drain`).
+    fn ready(&mut self) -> Result<()> {
+        if let Some(e) = &self.exact && let Some(i) = (0..KNOBS.len()).find(|&i| std::env::var_os(KNOBS[i]) != e.knobs[i]) {
+            self.reset();
+            anyhow::bail!("STRATA_DS_REPRODUCIBLE: {} changed after the load", KNOBS[i]);
+        }
+        let Some(why) = super::mat::dev::exact::broken() else { return Ok(()) };
+        self.reset();
+        anyhow::bail!("{why}")
+    }
+
+    /// Whether the shared expert of layer `il` runs in the batch of a chunk's routed ones, where it lies on a card: one type a projection, and
+    /// one clamp.
+    fn joins(&self, il: usize) -> bool {
+        let (cfg, l) = (&self.cfg, &self.layers[il]);
+        cfg.n_shared == 1 && cfg.clamp_exp[il] == cfg.clamp_shexp[il] && [l.gsh.ty, l.ush.ty, l.dsh.ty] == [l.gexps.ty, l.uexps.ty, l.dexps.ty]
     }
 
     /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or `STRATA_DS_CPU_SHARE`;
     /// `--fixed-experts` is 0: every expert on the GPU).
     fn share(&self) -> (f32, bool) {
+        if self.exact.is_some() { return (0.0, true); }
         static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
         let fixed = *FIXED.get_or_init(|| {
             let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
@@ -809,7 +923,14 @@ impl<'a> DsModel<'a> {
     }
 
     /// Feed one token at the next position; returns logits.
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], 1, true, &mut std::iter::empty(), &mut []) }
+    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.try_step(tok).unwrap_or_else(|e| panic!("{e:#}")) }
+
+    /// `step`, or why it has no logits; the sequence is forgotten then.
+    pub fn try_step(&mut self, tok: u32) -> Result<Vec<f32>> {
+        if self.exact.is_some() { self.ready()?; }
+        let logits = self.forward(&[tok], 1, true, &mut std::iter::empty(), &mut []);
+        if self.exact.is_some() { self.usable(logits) } else { Ok(logits) }
+    }
 
     /// `logits`, unless an unresolved device error invalidated this prompt or step.
     /// Clears sequence state when invalid so no partial KV cache survives.
@@ -823,8 +944,8 @@ impl<'a> DsModel<'a> {
     /// tokens (default 512, or 1 with a trace or tensor dump). STRATA_DS_PREFILL_GROUP=N visits N
     /// chunks per layer on CPU or with all misses assigned to the GPU. The default is one chunk.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let logits = self.prefill_rows(toks, &[]);
-        self.usable(logits).unwrap_or_else(|e| panic!("{e:#}"))
+        let logits = self.ready().map(|_| self.prefill_rows(toks, &[])).and_then(|l| self.usable(l));
+        logits.unwrap_or_else(|e| panic!("{e:#}"))
     }
 
     /// Feed one projection row per IMAGE position, in prompt order, including delimiters and newlines.
@@ -832,6 +953,7 @@ impl<'a> DsModel<'a> {
         anyhow::ensure!(toks.iter().filter(|&&id| id == IMAGE).count() == images.len(), "image token count mismatch");
         anyhow::ensure!(images.is_empty() || self.supports_images(), "missing DeepSeek vision routing bias");
         anyhow::ensure!(images.iter().all(|row| row.len() == self.cfg.n_embd), "wrong DeepSeek image embedding width");
+        self.takes(images.len())?;
         let logits = self.prefill_rows(toks, images);
         self.usable(logits)
     }
@@ -839,10 +961,11 @@ impl<'a> DsModel<'a> {
     fn prefill_rows(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
         let mut features = images.iter().map(Vec::as_slice);
         let Some((&last, head)) = toks.split_last() else { return vec![] };
-        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
-        let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 512 });
+        let kept = self.exact.as_ref().map(|e| e.chunk);
+        let dump = self.dumps();
+        let chunk: usize = kept.or_else(|| std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok())).unwrap_or(if dump { 1 } else { 512 });
         let chunk = chunk.max(1);
-        let requested = std::env::var("STRATA_DS_PREFILL_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        let requested = if kept.is_some() { 1 } else { std::env::var("STRATA_DS_PREFILL_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1) };
         // Cache hits can change with the visit order. Keep the original schedule when misses
         // can move between CPU and GPU, or when tracing the order of individual tokens.
         let (mut group, mut fallback_why, mut snapshot) = (1usize, None, None);
@@ -889,6 +1012,7 @@ impl<'a> DsModel<'a> {
             if chunks > 1 { groups_formed += 1; grouped_chunks += chunks; } else { single_chunks += 1; }
             self.forward(batch, chunk, false, &mut features, &mut order[offset..]);
             if snapshot.is_some() { offset += chunks * self.cfg.n_layer; }
+            if self.exact.is_some() && super::mat::dev::has_lost() { self.host.finish(); return vec![]; }
             crate::term::prefilled(batch.len());
         }
         if requested > 1 && std::env::var_os("STRATA_DS_PROF").is_some() {
@@ -918,7 +1042,7 @@ impl<'a> DsModel<'a> {
     /// When asked for but not possible, says why once.
     fn resident(&self, group: usize) -> Option<super::mat::dev::resident::Body> {
         use super::mat::dev::{STAGED, gpu_of, resident::Body};
-        if !host::enabled("STRATA_DS_PREFILL_RESIDENT") { return None; }
+        if self.exact.is_some() || !host::enabled("STRATA_DS_PREFILL_RESIDENT") { return None; }
         let fits = |il: usize| {
             let (l, first) = (&self.layers[il], self.first(il));
             Body::fits(self.cfg.n_embd, &first, l.gate_inp.rows, ([&l.wq_b, &l.wo_a, &l.wo_b], [self.cfg.n_head, self.gkv[0].w, self.gkv[0].vd]))
@@ -973,7 +1097,7 @@ impl<'a> DsModel<'a> {
         let out = body.output().ok_or(Short::Layer)?;
         prof(5, th);
         let ta = std::time::Instant::now();
-        let att = self.attention(il, p0, toks.len(), ys, Some(&out));
+        let att = self.attention(il, p0, toks.len(), ys, Some(&out)).expect("nothing is given up here");
         prof(2, ta);
         debug_assert_eq!(self.gkv[d].rows.len() / self.gkv[d].w, rows);
         let th = std::time::Instant::now();
@@ -994,7 +1118,7 @@ impl<'a> DsModel<'a> {
     }
 
     /// The FFN half of layer `il` on the host, after the attention's `hc_post`: `a` that sublayer's coefficients.
-    fn ffn_half(&mut self, il: usize, p0: usize, toks: &[u32], xs: &mut [Vec<f32>], pre: &mut [[f32; 4]], a: &[Hc], order: Option<&mut Vec<usize>>) {
+    fn ffn_half(&mut self, il: usize, p0: usize, toks: &[u32], xs: &mut [Vec<f32>], pre: &mut [[f32; 4]], a: &[Hc], order: Option<&mut Vec<usize>>) -> Result<(), Failed> {
         let (n, nt, eps) = (self.cfg.n_embd, toks.len(), self.cfg.eps);
         let th = std::time::Instant::now();
         let curs: Vec<Vec<f32>> = xs.iter().zip(a).map(|(x, a)| { let mut o = vec![0f32; n]; hc_collapse(x, &a.pre, &mut o); o }).collect();
@@ -1006,11 +1130,11 @@ impl<'a> DsModel<'a> {
         shape(p0, il, "hc_ffn_mix", xs.len(), 4 * n);
         if nt == 1 { self.tr("ffn_norm", il as i32, &nrms[0]); }
         // The router reads the normed row with the hyper-connection mix: one round trip.
-        let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, xs, &[self.layers[il].gate_inp], &nrms);
+        let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, xs, &[self.layers[il].gate_inp], &nrms)?;
         prof(5, th);
         let lg = lg.swap_remove(0);
         shape(p0, il, "router", lg.len() / self.cfg.n_expert, self.cfg.n_expert);
-        let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms.iter().map(|c| c.as_slice()).collect::<Vec<_>>(), &lg, order) };
+        let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg)? } else { self.ffn_batch(il, toks, &nrms.iter().map(|c| c.as_slice()).collect::<Vec<_>>(), &lg, order) };
         if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
         let th = std::time::Instant::now();
         shape(p0, il, "hc_ffn_post", ff.len() / n, 4 * n);
@@ -1028,10 +1152,15 @@ impl<'a> DsModel<'a> {
         }
         prof(5, th);
         if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
+        Ok(())
     }
 
-    /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
+    /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step. Given up, it has
+    /// none, and `usable` says why.
     fn forward<'b>(&mut self, toks: &[u32], chunk: usize, want: bool, features: &mut dyn Iterator<Item = &'b [f32]>, order: &mut [Vec<usize>]) -> Vec<f32> {
+        self.pass(toks, chunk, want, features, order).unwrap_or_default()
+    }
+    fn pass<'b>(&mut self, toks: &[u32], chunk: usize, want: bool, features: &mut dyn Iterator<Item = &'b [f32]>, order: &mut [Vec<usize>]) -> Result<Vec<f32>, Failed> {
         let t_all = std::time::Instant::now();
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         debug_assert!(nt != 1 || self.host.is_empty());
@@ -1131,7 +1260,7 @@ impl<'a> DsModel<'a> {
                 }
             }
             if let Some(a) = ffn_only {
-                self.ffn_half(il, p0, toks, xs, pre, &a, order.get_mut(start / chunk * self.cfg.n_layer + il));
+                self.ffn_half(il, p0, toks, xs, pre, &a, order.get_mut(start / chunk * self.cfg.n_layer + il))?;
                 continue;
             }
             let th = std::time::Instant::now();
@@ -1143,10 +1272,10 @@ impl<'a> DsModel<'a> {
             shape(p0, il, "hc_attn_rms", xs.len(), 4 * n);
             shape(p0, il, "hc_attn_mix", xs.len(), 4 * n);
             if nt == 1 { self.tr("attn_norm", il as i32, &nrms[0]); }
-            let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, xs, &self.first(il), &nrms);
+            let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, xs, &self.first(il), &nrms)?;
             prof(5, th);
             let ta = std::time::Instant::now();
-            let att = self.attention(il, p0, nt, ys, None);
+            let att = self.attention(il, p0, nt, ys, None)?;
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();
@@ -1158,7 +1287,7 @@ impl<'a> DsModel<'a> {
             }
             if nt == 1 { self.tr("hc_attn_post", il as i32, &xs[0]); }
             prof(5, th);
-            self.ffn_half(il, p0, toks, xs, pre, &a, order.get_mut(start / chunk * self.cfg.n_layer + il));
+            self.ffn_half(il, p0, toks, xs, pre, &a, order.get_mut(start / chunk * self.cfg.n_layer + il))?;
         }
         if let Some(body) = resident {
             let th = std::time::Instant::now();
@@ -1203,7 +1332,7 @@ impl<'a> DsModel<'a> {
                 rb >> 20, g(0), g(1), g(4), g(2), g(5), g(6), g(7), super::mat::TRIPS.swap(0, Relaxed),
                 super::mat::EX_LOOKUPS[0].swap(0, Relaxed), super::mat::EX_LOOKUPS[1].swap(0, Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
         }
-        logits
+        Ok(logits)
     }
 
 }

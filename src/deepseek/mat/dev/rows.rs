@@ -19,6 +19,9 @@ impl Dev {
         *f = n;
         Some(b.addr())
     }
+    /// What a new buffer for `n` rows takes: room for a quarter more (at least 4096). Doubling overshot --ctx by up to 2x and ran a long prompt
+    /// out of VRAM.
+    pub(super) fn rows_bytes(n: usize, per: usize) -> usize { per * (n + n / 4).max(4096) }
     /// The buffer under `key` on GPU `d` for `n` rows of `per` bytes: kept when it holds them, else allocated anew.
     /// Returns the first row to upload: `new`, or an earlier one not yet up, or 0 for a new buffer. The rows from
     /// there on count as stale until the caller's copy is through. None too for rows in an address range that lacks
@@ -28,12 +31,12 @@ impl Dev {
             Some((b, f)) if b.len() >= n * per => (*f).min(new),
             _ if self.ranges.contains_key(&key) => return None,
             _ => {
-                // Room for a quarter more rows (at least 4096): doubling overshot --ctx by up to 2x and ran a long
-                // prompt out of VRAM. Short of VRAM, give back expert slots first.
+                // Short of VRAM, give back expert slots first. With `confirmed` the caller does, once for all that its attention lacks.
                 self.kv.remove(&key);
-                let bytes = per * (n + n / 4).max(4096);
+                let bytes = Self::rows_bytes(n, per);
                 let b = match self.parts.get(d)?.be.alloc(bytes) {
                     Ok(b) => b,
+                    Err(_) if self.confirmed => return None,
                     Err(_) => { self.release(d, bytes); self.parts[d].be.alloc(bytes).ok()? }
                 };
                 self.kv.insert(key, (b, 0));
