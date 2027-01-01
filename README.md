@@ -130,6 +130,10 @@ that the chat page found in the Hugging Face or llama.cpp cache stay there.
 
 ## Quick start
 
+Want to test KVBits? [Try the Qwen3-4B examples](docs/KVBITS.md) to compare
+decode speed, VRAM and next-token agreement on CUDA, or run the CPU reference.
+KVBits is experimental and currently available through the examples only.
+
 Run `rustingstrata` with no arguments, or double-click `rustingstrata.exe` on Windows. It starts a server on
 http://127.0.0.1:8080 and opens the chat page. The chat page downloads models from Hugging Face and switches between
 the models in your models folder.

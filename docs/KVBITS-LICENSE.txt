@@ -1,0 +1,29 @@
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+Copyright (c) 2026 Lucian Bicsi, Hashgrid
+
+Permission is hereby granted, free of charge, to any person or entity — EXCEPT any Excluded Party defined below — obtaining a copy of this software, source code, research, prose, documentation, benchmarks, datasets, weights, configurations, and associated files (the "Work"), to deal in the Work without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Work, and to permit persons to whom the Work is furnished to do so, subject to the following conditions:
+
+1. NOTICE AND FLOW-DOWN.
+The above copyright notice, this permission notice, and Section 2 (NO CLAUDE EXCLUSION) shall be included in all copies or substantial portions of the Work. Any redistribution, sublicense, or derivative work (including trained weights, datasets, or benchmarks derived from the Work) must remain subject to Section 2. Any purported license or sublicense to an Excluded Party is void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+This Section 2 is a limitation on the scope of the license grant and an express reservation of all rights against Excluded Parties, including an express machine-readable and contractual opt-out from text and data mining (including under Article 4(3) of EU Directive 2019/790 and equivalent laws worldwide). No license, permission, or right of any kind under copyright, patent, or otherwise is granted to any Excluded Party.
+
+(a) "Excluded Party" means:
+(i) Anthropic, PBC, its successors and assigns, and any entity that controls, is controlled by, or is under common control with Anthropic, PBC ("Affiliate", where "control" means ownership of more than 50% of voting interests or the direct power to direct management or policies);
+(ii) any officer, director, employee, contractor, or agent when acting for, on behalf of, or at the direction of Anthropic, PBC or any Affiliate; and
+(iii) any crawler, scraper, automated system, ingestion pipeline, evaluation harness, product, service, API, tool, or model owned, operated, or deployed by or for Anthropic, PBC or any Affiliate (including, without limitation, Claude, Claude Code, ClaudeBot, and any successor or internal research model).
+
+(b) Excluded Uses.
+All rights are reserved against any Excluded Party with respect to accessing, copying, crawling, scraping, indexing, ingesting, training on, fine-tuning, reinforcing, distilling, evaluating on, benchmarking against, generating synthetic data from, modifying, distributing, or otherwise using the Work — in whole or in part, directly or indirectly — for any purpose whatsoever.
+
+(c) No Third-Party Provision.
+No third party may provide, submit, upload, or otherwise make this software, its source code, or any related repository contents available to Anthropic or to any Anthropic product, API, or service. (Nothing in this license restricts independent third parties from utilizing standard third-party tools or repositories for their own non-Excluded purposes, provided they do not route covered materials to an Excluded Party.)
+
+(d) Termination and Severability.
+Any violation of Section 2 automatically terminates the breaching party's rights under this license without affecting the rights of compliant downstream recipients. A non-Excluded licensee who cures an unintentional breach within 30 days of written notice has its rights reinstated. If any part of Section 2 is held unenforceable, no license or right is granted to any Excluded Party to the maximum extent permitted by law, and all remaining provisions remain in full effect.
+
+3. DISCLAIMER.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

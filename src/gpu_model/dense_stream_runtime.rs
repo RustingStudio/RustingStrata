@@ -122,7 +122,7 @@ impl<'a> GpuModel<'a> {
     ) -> anyhow::Result<GpuModel<'a>> {
         stream_config.validate()?;
         let snap = std::env::var_os("STRATA_SPEC_SNAP").is_some();
-        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, snap, Some((placement, stream_config)), host_cap)
+        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, snap, Some((placement, stream_config)), host_cap, None)
     }
 }
 

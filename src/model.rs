@@ -150,6 +150,7 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
 }
 
 mod cpu_kv;
+pub mod kvbits;
 mod flash_attention;
 mod rollback;
 mod swa;
@@ -493,7 +494,7 @@ impl<'a> Model<'a> {
                 let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
                 let mut out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
-                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, window, &cells, pos + t, rope[t])
+                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, window, &cells, pos + t, rope[t], None)
                 }).collect();
                 if self.cfg.arch == "minicpm5_moe" {
                     for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
@@ -1067,7 +1068,7 @@ impl<'a> Model<'a> {
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
         for il in 0..self.cfg.n_layer {
-            self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
+            self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos, None);
             self.apply_cvec(&mut x, il, 1);
         }
         st.pos += 1;
@@ -1085,7 +1086,7 @@ impl<'a> Model<'a> {
         for il in 0..c.n_layer {
             let mk = c.mhc_layer_kinds.get(il).copied().unwrap_or(0);
             if mk == 0 {
-                self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
+                self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos, None);
                 self.apply_cvec(&mut x, il, 1);
                 continue;
             }
@@ -1097,7 +1098,7 @@ impl<'a> Model<'a> {
             ops::rms_norm(&branch, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
             let attn_out = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s: dstate } => self.deltanet(il, &h, conv, dstate),
-                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, kv_pos, rope_pos),
+                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, kv_pos, rope_pos, None),
             };
             Self::mhc_merge(&mut r, &attn_out, &post, &mix, s);
             let (branch_f, post_f, mix_f) = self.mhc_route(il, "mhc_ffn", &r, s);
@@ -1195,7 +1196,7 @@ impl<'a> Model<'a> {
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
             let mix = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, st.pos, rope_pos),
+                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, st.pos, rope_pos, None),
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
@@ -1436,14 +1437,14 @@ impl<'a> Model<'a> {
     }
 
     /// One decoder block (mixer and FFN, each with residual) on x at position `pos`.
-    fn block(&self, il: usize, x: &mut [f32], ls: &mut LayerState, pos: usize, rope_pos: [i32; 4]) {
+    fn block(&self, il: usize, x: &mut [f32], ls: &mut LayerState, pos: usize, rope_pos: [i32; 4], history: Option<&kvbits::History>) {
         let c = &self.cfg;
         let norm_prec = self.reduction_policy().rms_norm;
         let mut h = vec![0f32; c.n_embd];
         ops::reductions::rms_norm_with(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h, norm_prec);
         let mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-            LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, pos, rope_pos),
+            LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, pos, rope_pos, history),
         };
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
         ops::reductions::rms_norm_with(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h, norm_prec);
@@ -1483,7 +1484,7 @@ impl<'a> Model<'a> {
         ops::rms_norm(hid, &self.f(il, "nextn.hnorm.weight"), c.eps, &mut eh[n..]);
         let mut x = self.mv(&self.t(il, "nextn.eh_proj.weight"), &eh);
         let rope_pos = [ms.pos as i32; 4];
-        self.block(il, &mut x, &mut ms.kv, ms.pos, rope_pos);
+        self.block(il, &mut x, &mut ms.kv, ms.pos, rope_pos, None);
         ms.pos += 1;
         (self.head(&x, &self.f(il, "nextn.shared_head_norm.weight")), x)
     }
@@ -1527,7 +1528,7 @@ impl<'a> Model<'a> {
         let mut r = self.project_streams(&proj, &e, &hn);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
         let LayerState::Attn { k, v, ik, window } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
-        Self::hc_write(&mut r, &self.attention(il, &h, k, v, *window, ik, ms.pos, [ms.pos as i32; 4]), &inj);
+        Self::hc_write(&mut r, &self.attention(il, &h, k, v, *window, ik, ms.pos, [ms.pos as i32; 4], None), &inj);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
         Self::hc_write(&mut r, &self.moe(il, &h), &inj);
         ms.pos += 1;
@@ -1824,15 +1825,17 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4], history: Option<&kvbits::History>)
         -> Vec<f32> {
-        let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
+        let cells = if history.is_some() { Vec::new() } else {
+            self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos))
+        };
         let h = &*self.dense_rot(il, h);
         let q = cpu_moe::q8o::MvCache::new();
         let qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
-        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, window, &cells, pos, rope_pos);
+        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, window, &cells, pos, rope_pos, history);
         if self.cfg.arch == "minicpm5_moe" {
             for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
         }
@@ -1847,7 +1850,7 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, cells: &[usize], pos: usize, rope_pos: [i32; 4], history: Option<&kvbits::History>) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1881,6 +1884,9 @@ impl<'a> Model<'a> {
         }
         kc.write_row(pos, &k, window);
         vc.write_row(pos, v, window);
+        if let Some(history) = history {
+            return history.attend(il, &q, kc, vc);
+        }
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four

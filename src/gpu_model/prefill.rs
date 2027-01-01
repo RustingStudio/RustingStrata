@@ -436,6 +436,10 @@ impl GpuModel<'_> {
         drop(ple_pre);
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
+        self.prefill_logits()
+    }
+
+    pub(super) fn prefill_logits(&mut self) -> anyhow::Result<Vec<f32>> {
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();
@@ -1098,6 +1102,8 @@ impl GpuModel<'_> {
         };
         self.prefetch_first_stream_layer(self.first)?;
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            // A layer-wise KVBits pass reuses one KV allocation across layers.
+            if let Some(only) = self.kvbits.as_ref().and_then(|c| c.only_layer) && only != il { continue; }
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
             let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
@@ -1352,6 +1358,9 @@ impl GpuModel<'_> {
                         g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
                     } else {
                         g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                        if let Some(cache) = &self.kvbits {
+                            cache.observe(at(l.b), kc[self.cur].addr(), self.pos, t)?;
+                        }
                     }
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
