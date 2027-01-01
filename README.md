@@ -2,12 +2,25 @@
 
 [![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
 
-[Quick start](#quick-start) · [Models](docs/MODELS.md#architectures) · [GPUs](docs/SUPPORTED_GPUS.md) · [All guides](docs/README.md)
+[Quick start](#quick-start) · [Models](#supported-models) · [GPUs](docs/SUPPORTED_GPUS.md) · [All guides](docs/README.md)
 
 RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
 that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
 step and no ggml for language inference. It has a chat page and an OpenAI-compatible server.
 [MiniCPM-o speech output](docs/MINICPM_VOICE.md) uses an optional native Token2Wav library.
+
+## Supported models
+
+| A–Z | Model guides |
+|---|---|
+| D–G | [DeepSeek-V4.1-Flash](docs/MODELS.md#deepseek-v41-flash-iq2_xxs-249-gb) · [Gemma 4](docs/MODELS.md#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) · [GigaChat 4](docs/MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb) · [GLM-5.3-Flash](docs/MODELS.md#glm-53-flash-ud-q2_k_xl-119-gb) |
+| H–K | [Hy4-flash](docs/MODELS.md#hy4-flash-iq2_siq2_xxs-85-gb) · [Hy4.1-flash](docs/MODELS.md#hy41-flash) · [Inkling 2 Mini](docs/MODELS.md#inkling-2-mini-iq4_nl-176-gb) · [Kolibri 1.1](docs/MODELS.md#kolibri-11-q4_k_m-434-gb) |
+| M | [Mellum 2.1 Instruct](docs/MODELS.md#mellum-21-12b-a25b-instruct) · [MiniCPM-o 5.5](docs/MODELS.md#minicpm-o-55) · [MiniCPM5-15B-A2.5B](docs/MODELS.md#minicpm5-15b-a25b) · [Muse Glimmer 1.5 30B](docs/MODELS.md#muse-glimmer-15-30b) |
+| N | [NemoChonk Nano 95B-A7B](docs/MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) · [Nemotron Labs Cascade 3 30B-A3B](docs/MODELS.md#nemotron-labs-cascade-3-30b-a3b) |
+| Q | [Qwen3](docs/MODELS.md#qwen-models) · [Qwen3-Next](docs/MODELS.md#qwen-models) · [Qwen3.5](docs/MODELS.md#qwen-models) · [Qwen3.6](docs/MODELS.md#qwen-models) · [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models) · [Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb) |
+| R–T | [Raon-1 mini](docs/MODELS.md#raon-1-mini) · [Recursive Flint](docs/MODELS.md#recursive-flint) · [SenseNova-Loop](docs/MODELS.md#sensenova-loop) · [Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m) · [Spark V1.1 50M Chat](docs/MODELS.md#sparkv11-50m-chat) · [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0) |
+
+See the [support table](docs/MODELS.md#architectures) for GPU compatibility, decoding options and model limits.
 
 ## Install
 
@@ -103,16 +116,6 @@ file. Neither file fits in VRAM.
 One 3090 serving the same 35B model decodes 49 tok/s for one client and 129 tok/s across 64 streamed chats at once.
 Every model, every card and the method behind these numbers are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-## What it runs
-
-Twenty model families, from 50M to 975B parameters: the Qwen lines (Qwen3, 3-Next, 3.5, 3.6, 3.8-Flash-Next, 4),
-Gemma 3 / 3n / 4, MiniCPM5 and MiniCPM-o 5.5, Inkling 2, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4 and Hy4.1, KoliBri
-1.1, GigaChat 4, Raon, Muse Glimmer, NemoChonk Nano, Nemotron Cascade 3, Mellum, Ternary Bonsai, Recursive Flint,
-SenseNova-Loop and Spark.
-
-For each one the file to download, the memory it needs and the flags it wants:
-[docs/MODELS.md](docs/MODELS.md), with the [model table](docs/MODELS.md#architectures) for GPU support and limits.
 
 ## Uninstall
 
