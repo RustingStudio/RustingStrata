@@ -589,6 +589,9 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
         if c.mrope_sections.is_none() { return Ok(0); }
+        // The draft head has no entry for the sequence's first row, which would shift its rows against the segments:
+        // a prompt that starts with an image runs that row alone.
+        if self.pos == 0 && self.image_mtp() { return Ok(0); }
         let min = self.pf_chunk_min();
         let chunk = if min == 0 { chunk } else { min.min(chunk) }.max(1);
         let n = embs.len().min(chunk).min(pos.len().saturating_sub(1));
@@ -603,9 +606,10 @@ impl GpuModel<'_> {
         } else {
             vec![]
         };
+        self.pf_image_emb = self.image_mtp().then(|| embs[..n].concat());
         self.pf_mrope = Some((segs, first));
         let r = self.prefill_chunk(&ids[..n], Some((&emb, &pe)), None);
-        self.pf_mrope = None;
+        (self.pf_mrope, self.pf_image_emb) = (None, None);
         r?;
         crate::term::prefilled(n);
         Ok(n)
@@ -613,13 +617,14 @@ impl GpuModel<'_> {
 
     /// `rope_neox` of `t` tokens' heads at `x` (`per` a token, `stride` floats apart). Image rows (`pf_mrope`) turn
     /// each M-RoPE section by its own position: in each segment a section that moves turns token by token, one that
-    /// stays turns the segment's rows as one token.
-    fn rope_chunk(&self, x: u64, stride: usize, t: usize, per: usize, rope: u64) -> anyhow::Result<()> {
+    /// stays turns the segment's rows as one token. `head`: the draft head's layer, with positions of its own.
+    fn rope_chunk(&self, x: u64, stride: usize, t: usize, per: usize, rope: u64, head: bool) -> anyhow::Result<()> {
         let c = &self.m.cfg;
         let (Some((segs, _)), Some(sec), Some(buf)) = (&self.pf_mrope, c.mrope_sections, &self.pf_mrope_buf) else {
             return self.gpu.rope_neox(x, stride, t * per, per, c.n_rot, rope, c.rope_base);
         };
-        crate::backend::rope_mrope_segments(&*self.gpu, x, stride, per, segs, buf.addr(), c.n_rot, c.rope_base, sec)
+        let pos = buf.addr() + if head { 32 * self.pf_rows_max() as u64 } else { 0 };
+        crate::backend::rope_mrope_segments(&*self.gpu, x, stride, per, segs, pos, c.n_rot, c.rope_base, sec)
     }
 
     /// A dense rotated file (`config::Hadamard::dense`): the head reads H(s·h), in place over `nr` rows at `h`.
@@ -924,6 +929,13 @@ impl GpuModel<'_> {
                 if fill && ch.len() > 1 { let r = self.row_ptr(0); self.mtp_run(&ch[1..], r, false)?; }
                 last = ch.len() - 1;
             }
+            // Short text runs between images: the head's entry for the next image row reads the last stack in row 0
+            // of `x`, where `prefill_chunk` and `step_embed` leave theirs.
+            if last > 0 && self.image_mtp() {
+                let w = self.row_width();
+                let t = self.tail();
+                t.gpu.dtod(&t.x, 4 * last * w, &t.x, 0, 4 * w)?;
+            }
             return Ok(logits);
         }
         for &t in tokens {
@@ -970,8 +982,15 @@ impl GpuModel<'_> {
         }
         let t_compute = std::time::Instant::now();
         if let Some((_, first)) = &self.pf_mrope {
-            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
-            self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
+            // The positions for the layers, then for the draft head (`head_mrope`), 8 values a segment each.
+            let half = 8 * self.pf_rows_max();
+            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(2 * half)?); }
+            let buf = self.pf_mrope_buf.as_ref().unwrap();
+            self.gpu.put(first, buf, 0)?;
+            if self.image_mtp() {
+                let head: Vec<i32> = first.chunks(8).flat_map(|p| super::head_mrope([p[0], p[2], p[4], p[6]]).map(|p| [p, 0]).concat()).collect();
+                self.gpu.put(&head, buf, half)?;
+            }
         }
         // Missed experts are read from the mapped weights in the order the staging copies take them.
         let pre = (self.cache.is_some() && !(crate::weights::fits_ram() && crate::weights::preloaded())).then(Prefetch::start);
@@ -1032,11 +1051,12 @@ impl GpuModel<'_> {
         let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
-        // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
-        let fill = self.mtp_synced() && self.pf_mrope.is_none();
+        // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP),
+        // unless the head stays on for images (`image_mtp`): then image rows fill it with their input embedding.
+        let fill = self.mtp_synced() && (self.pf_mrope.is_none() || self.image_mtp());
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
         // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
-        let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
+        let hc_step = c.hc_n > 0 && self.pf_mrope.is_none() && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
         let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && !hc_step);
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
@@ -1143,7 +1163,11 @@ impl GpuModel<'_> {
                     t = 0;
                     break;
                 }
-                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                // Image rows: their own input embeddings, not the placeholder token's.
+                let emb: Vec<f32> = match &self.pf_image_emb {
+                    Some(x) => x[skip * ne..].to_vec(),
+                    None => toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect(),
+                };
                 g.put(&emb, &pf.slab, l.emb)?;
                 g.rms_norm(at(l.emb), ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, tm, eps)?;
                 for s in 0..c.hc_n {
@@ -1180,7 +1204,11 @@ impl GpuModel<'_> {
                 if skip == 0 { g.dtod(&self.x, 0, &pf.slab, 4 * l.h, 4 * ne)?; }
                 if t > 1 { g.dtod(&pf.slab, 0, &pf.slab, 4 * (l.h + (1 - skip) * ne), 4 * (t - 1) * ne)?; }
                 g.dtod(&pf.slab, 4 * (t - 1) * ne, &self.x, 0, 4 * ne)?;
-                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                // Image rows: their own input embeddings, not the placeholder token's.
+                let emb: Vec<f32> = match &self.pf_image_emb {
+                    Some(x) => x[skip * ne..].to_vec(),
+                    None => toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect(),
+                };
                 g.put(&emb, &pf.slab, 0)?;
                 t = tm;
                 g.rms_norm(x, ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, t, eps)?;
@@ -1293,8 +1321,8 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.gemm_dense(gate, t, hm, ne, at(l.a), nh * hd, SAME_X)?;
                     if c.rope_layer.get(il).copied().unwrap_or(true) {
-                        self.rope_chunk(at(l.b), hd, t, nh, rope)?;
-                        self.rope_chunk(kk, hd, t, nkv, rope)?;
+                        self.rope_chunk(at(l.b), hd, t, nh, rope, il == c.n_layer)?;
+                        self.rope_chunk(kk, hd, t, nkv, rope, il == c.n_layer)?;
                     }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
@@ -1341,11 +1369,11 @@ impl GpuModel<'_> {
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
-                    if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
+                    if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope, il == c.n_layer)?; }
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
-                    if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
+                    if use_rope { self.rope_chunk(kk, hd, t, nkv, rope, il == c.n_layer)?; }
                     if paged {
                         // The store runs before the QSA block below: that block's indexer scratch aliases this
                         // layer's k/v scratch (region c, free only after the store), so the store must read kk/vv
@@ -1383,7 +1411,7 @@ impl GpuModel<'_> {
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
-                                self.rope_chunk(iqn, dq, t, super::QSA_H, rope)?;
+                                self.rope_chunk(iqn, dq, t, super::QSA_H, rope, false)?;
                                 pp.mark(&**g, pf_prof::QSA_IDX)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
                                     let rows = super::QSA_ROWS.min(t - r0);
@@ -1961,12 +1989,12 @@ impl GpuModel<'_> {
             return Ok(());
         }
         let Some(nx) = self.next.as_deref_mut() else { pp.report(self.first, pos0, toks.len()); return Ok(()) };
-        (nx.rope_offset, nx.pf_mrope) = (self.rope_offset, self.pf_mrope.clone());
+        (nx.rope_offset, nx.pf_mrope, nx.pf_image_emb) = (self.rope_offset, self.pf_mrope.clone(), self.pf_image_emb.take());
         let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
         pp.mark(&*self.gpu, pf_prof::OUT)?;
         pp.report(self.first, pos0, toks.len());
         let r = nx.prefill_chunk(toks, Some((&xs, pe)), None);
-        nx.pf_mrope = None;
+        (nx.pf_mrope, nx.pf_image_emb) = (None, None);
         r
     }
 
