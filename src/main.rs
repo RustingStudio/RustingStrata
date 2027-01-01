@@ -7174,9 +7174,8 @@ impl Sched {
         let cap = if big { g.batch_cap() } else { rusting_strata::gpu_model::step_rows_max() };
         let batch: Vec<_> = self.steps.drain(..self.steps.len().min(cap)).collect();
         self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
-        // Shifted image slots and architectures without batched decode use the single-slot forward. The scheduler
-        // may still serve multiple requests, interleaving their independent slot states.
-        let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.serial_decode_only() || g.slot_shifted(b.0));
+        // Keep shifted slots on the single-slot path unless the small row forward can handle them.
+        let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.serial_decode_only() || (g.slot_shifted(b.0) && !g.can_step_image_row(b.0)));
         for (sl, token, want, back) in lone {
             g.use_slot(sl);
             let _ = back.send(g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
@@ -7185,7 +7184,7 @@ impl Sched {
         batch.retain(|b| match g.kv_step(b.0) { Ok(()) => true, Err(err) => { let _ = b.3.send(Err(err)); false } });
         if batch.is_empty() { return; }
         batch.sort_by_key(|s| s.0);
-        // The batched forwards read the current slot's RoPE offset: make an unshifted slot current.
+        // The large forward still requires unshifted slots.
         g.use_slot(batch[0].0);
         let big = big && batch.len() >= min;
         if !big && batch.len() > rusting_strata::gpu_model::step_rows_max() {

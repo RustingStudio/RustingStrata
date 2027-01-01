@@ -92,6 +92,10 @@ An `http(s)` image is fetched only from a public address:
 
 With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CUDA or Vulkan. HIP runs Qwen3-VL's (Qwen4's projector) and NemoChonk's on the GPU, and the others were not run there.
 
+With `STRATA_IMAGE_BATCH=1` (experimental, off by default), Qwen4 image and text slots can share a
+small CUDA decode forward with separate rotary offsets. This requires multiple slots, no speculative head,
+no sliding window and no large GEMM batch. Greedy tokens can change at near ties.
+
 - A 1024x768 image with the Qwen3.6-35B-A3B mmproj-BF16 on the RTX 3060 encodes in 4.1 to 4.5 s with CUDA and 3.8 to
   4.7 s with Vulkan, against 24 s on the CPU (12 threads).
 - When GPU 0 has less free VRAM than the encoder needs (for example with `--vram-margin 0`), an MoE model's expert
