@@ -885,6 +885,7 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
 | `STRATA_CPU_PREFETCH=1` | The thread that reads missed experts ahead from the drive starts before the CPU workers are pinned (`--pin`), and runs even when the model is taken to fit in RAM. `0`: no such thread. |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
+| `STRATA_EXPERT_TIERING=1` | CPU experts: those already in the page cache are computed first, while the drive reads the others. Same bits. Linux only, and only for a model file the user may write: otherwise `mincore` reports every page as cached and nothing changes. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |
 | `STRATA_NO_AVXVNNI=1` | Stock AVX2 K-quant kernels on a CPU that has AVX-VNNI and no AVX-512VL. `calibrate` measures this and writes `avx_vnni` to the calibration file; the variable wins over the file. |

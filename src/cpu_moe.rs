@@ -5545,6 +5545,10 @@ pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> V
 /// `avx_vnni::select_span_dot` so the whole chunk stays inside one
 /// `#[target_feature]` frame.
 pub struct DecodeExpertScratch {
+    /// `STRATA_EXPERT_TIERING` (after Expert Tiering, arXiv 2612.15161): experts whose weights are still
+    /// being read from the drive. They are computed last; the sums stay in the routed order, so the result has the same
+    /// bits. Empty: as without it.
+    pub late: Vec<usize>,
     gate_up: Vec<f32>,
     output: Vec<f32>,
     combined: Vec<f32>,
@@ -5561,6 +5565,7 @@ pub struct DecodeExpertScratch {
 impl DecodeExpertScratch {
     pub fn new() -> Self {
         Self {
+            late: Vec::new(),
             gate_up: Vec::new(), output: Vec::new(), combined: Vec::new(),
             input: Vec::new(), input_q8o: Vec::new(),
             #[cfg(target_feature = "avx2")]
@@ -5626,6 +5631,11 @@ impl DecodeExpertScratch {
         self.left.resize_with(self.left.len().max(k), || AtomicUsize::new(0));
         self.down_chunks.resize_with(self.down_chunks.len().max(k), || AtomicUsize::new(0));
         let (left, down_chunks) = (&self.left[..k], &self.down_chunks[..k]);
+        // Position in the order of work -> position in `sel`: the experts that are there first, `split` of them.
+        let mut seq: Vec<usize> = (0..k).collect();
+        seq.sort_by_key(|&j| self.late.contains(&sel[j].0));
+        let split = seq.iter().filter(|&&j| !self.late.contains(&sel[j].0)).count();
+        let seq = &seq;
         for counter in left { counter.store(ga, Relaxed); }
         for counter in down_chunks { counter.store(usize::MAX, Relaxed); }
         let (ap, op, aq, aq8o) = (
@@ -5634,7 +5644,7 @@ impl DecodeExpertScratch {
             SendPtr(self.activation.as_mut_ptr()),
             SendPtr(self.act_q8o.as_mut_ptr()),
         );
-        let next_a = AtomicUsize::new(0);
+        let next_a = [AtomicUsize::new(0), AtomicUsize::new(split * ga)];
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
         #[cfg(target_feature = "avx2")]
         let use_iq4xs = !gate_q8o && !gate_partial && gate.ty == GgmlType::IQ4XS && uses_avx2_dot(dg, avx2::dot_iq4xs);
@@ -5662,10 +5672,12 @@ impl DecodeExpertScratch {
         let vnni_dn_span = avx_vnni::select_span_dot(down.ty, dd);
         on_pool(|| {
             let (ap, op, aq, aq8o) = (ap, op, aq, aq8o);
+            for (part, next_a) in [0..split, split..k].into_iter().zip(&next_a) {
             loop {
                 let i = next_a.fetch_add(1, Relaxed);
-                if i >= k * ga { break; }
-                let (j, ch) = (i / ga, i % ga);
+                if i >= part.end * ga { break; }
+                let (at, ch) = (i / ga, i % ga);
+                let j = seq[at];
                 let e = sel[j].0;
                 let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
                 let r_start = ch * gu_rows;
@@ -5718,7 +5730,7 @@ impl DecodeExpertScratch {
                         unsafe { *ap.0.add(2 * j * ff + r) = dg(&t.data[rr * rbg..(rr + 1) * rbg], xq) * t.scale; }
                     }
                 }
-                if left[j].fetch_sub(1, AcqRel) == 1 {
+                if left[at].fetch_sub(1, AcqRel) == 1 {
                     let g = unsafe { std::slice::from_raw_parts(ap.0.add(2 * j * ff), 2 * ff) };
                     let (gate, up) = g.split_at(ff);
                     if down_q8o {
@@ -5736,11 +5748,12 @@ impl DecodeExpertScratch {
                             *dst = quantize_q8k_block(&values[..gate.len()]);
                         }
                     }
-                    down_chunks[j].store(da, Release);
+                    down_chunks[at].store(da, Release);
                 }
             }
             let mut cursor = 0;
-            while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
+            while let Some((at, ch)) = claim_down(&down_chunks[part.clone()], &mut cursor, da) {
+                let j = seq[part.start + at];
                 let de = down.expert(sel[j].0, n);
                 let r_start = ch * down_rows;
                 let r_end = ((ch + 1) * down_rows).min(ne);
@@ -5777,6 +5790,7 @@ impl DecodeExpertScratch {
                     #[cfg(not(target_feature = "avx2"))]
                     for r in r_start..r_end { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
                 }
+            }
             }
         });
         if !m.loras.is_empty() {
@@ -5898,6 +5912,10 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
 /// [`MultiExpertScratch::run_fused_pairs`] scores the row chunk with the VNNI
 /// span kernel. Groups with `gl > 1` keep `int_dot4` / `int_dot8`.
 pub struct MultiExpertScratch {
+    /// `STRATA_EXPERT_TIERING` (after Expert Tiering, arXiv 2612.15161): experts whose weights are still
+    /// being read from the drive. They are computed last; the sums stay in the routed order, so the result has the same
+    /// bits. Empty: as without it.
+    pub late: Vec<usize>,
     pairs: Vec<(usize, usize, f32)>,
     order: Vec<usize>,
     g_exp: Vec<usize>,
@@ -5922,6 +5940,7 @@ pub struct MultiExpertScratch {
 impl MultiExpertScratch {
     pub fn new() -> Self {
         Self {
+            late: Vec::new(),
             pairs: Vec::new(), order: Vec::new(), g_exp: Vec::new(), g_start: Vec::new(), g_len: Vec::new(),
             toks_flat: Vec::new(), loc: Vec::new(), gate_up: Vec::new(), down_out: Vec::new(), ys: Vec::new(),
             xq: Vec::new(), xqf: Vec::new(), inputs_q8o: Vec::new(),
@@ -5965,7 +5984,7 @@ impl MultiExpertScratch {
 
         self.order.clear();
         self.order.extend(0..k);
-        self.order.sort_by_key(|&p| pairs[p].1);
+        self.order.sort_by_key(|&p| (self.late.contains(&pairs[p].1), pairs[p].1));
 
         self.g_exp.clear();
         self.g_start.clear();
@@ -5991,6 +6010,7 @@ impl MultiExpertScratch {
             idx = end;
         }
         let ng = self.g_exp.len();
+        let split = self.g_exp.iter().filter(|e| !self.late.contains(e)).count(); // the groups that are there come first
 
         let gate_layout = projection(m, &gate, q8o_on, true);
         let down_layout = projection(m, &down, q8o_on, true);
@@ -6120,7 +6140,7 @@ impl MultiExpertScratch {
             SendPtr(self.activation.as_mut_ptr()),
             SendPtr(self.act_q8o.as_mut_ptr()),
         );
-        let next_a = AtomicUsize::new(0);
+        let next_a = [AtomicUsize::new(0), AtomicUsize::new(split * ga)];
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
         let (g_exp, g_start, g_len, toks_flat) = (&self.g_exp, &self.g_start, &self.g_len, &self.toks_flat);
         let xq = if gate_q8o { &[] } else { &self.xq[..hs.len()] };
@@ -6131,9 +6151,10 @@ impl MultiExpertScratch {
 
         on_pool(|| {
             let (tp, dp, aq, aq8o) = (tp, dp, aq, aq8o);
+            for (part, next_a) in [0..split, split..ng].into_iter().zip(&next_a) {
             loop {
                 let i = next_a.fetch_add(1, Relaxed);
-                if i >= ng * ga { break; }
+                if i >= part.end * ga { break; }
                 let (gi, ch) = (i / ga, i % ga);
                 let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
                 let gtoks = &toks_flat[at..at + gl];
@@ -6266,7 +6287,8 @@ impl MultiExpertScratch {
                 }
             }
             let mut cursor = 0;
-            while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
+            while let Some((gi, ch)) = claim_down(&down_chunks[part.clone()], &mut cursor, da) {
+                let gi = part.start + gi;
                 let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
                 let de = down.expert(e, n);
                 let r_start = ch * ch_dn;
@@ -6354,6 +6376,7 @@ impl MultiExpertScratch {
                     row_group_with(&de.data[r * rbd..(r + 1) * rbd], gl, |j| &act[j * act_blocks..(j + 1) * act_blocks], o, de.scale, dd, dd4, dd8, None, dd16);
                 }
                 }
+            }
             }
         });
     }
@@ -7855,7 +7878,14 @@ mod tests {
                 vec![vec![(1, 0.3), (2, 0.7)], vec![(1, 0.4), (0, 0.6)], vec![(1, 0.5), (2, 0.5)], vec![(1, 0.8), (3, 0.2)]],
                 vec![vec![(2, 0.5), (0, 0.5)], vec![(2, 0.4), (1, 0.6)], vec![(2, 0.3), (3, 0.7)], vec![(2, 0.2), (0, 0.8)], vec![(2, 0.9), (1, 0.1)]],
             ];
-            for sels in &cases {
+            // Whichever experts are still being read, the bits are the same.
+            for late in [vec![0], vec![2], vec![0, 2], vec![1]] {
+                dec_scratch.late = late.clone();
+                let got: Vec<u32> = dec_scratch.run(&m, 0, &all_hs[0], &sel0).iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got, want_dec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{tag} decode, late {late:?}");
+            }
+            for (round, sels) in cases.iter().chain(&cases).chain(&cases).enumerate() {
+                multi_scratch.late = [vec![], vec![0, 3], vec![0, 1, 2, 3]][round / cases.len()].clone();
                 let hs = &all_hs[..sels.len()];
                 let want = experts_multi(&m, 0, hs, sels);
                 let got_flat = multi_scratch.run(&m, 0, hs, sels).expect("fused path supported");
