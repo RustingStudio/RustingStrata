@@ -2886,18 +2886,36 @@ impl Backend for Vk {
             return self.6.after(self, w, x, x_stride, y, y_stride, nt);
         }
         if w.ty.float_x() || self.q8_0_float_gemv(w.ty, w.cols, nt) {
+            // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
+            let vec_x = x % 16 == 0 && x_stride % 4 == 0;
+            // Split wide few-row float projections across 3 or 4 warps/row on discrete GPUs to saturate CUs and hide DRAM latency.
+            if !self.0.igpu && w.rows <= 384 && w.cols >= 2048 {
+                let split = if (w.cols / 256) % 3 == 0 { 3u32 } else { 4u32 };
+                spec.extend([32 * split, vec_x as u32, split]);
+                self.run("gemv_f", &spec, [w.rows, 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale])?;
+                return self.6.after(self, w, x, x_stride, y, y_stride, nt);
+            }
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
             spec.push(32 * wpb as u32);
-            // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
-            if x % 16 == 0 && x_stride % 4 == 0 { spec.push(1); }
+            if vec_x { spec.push(1); }
             self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale])?;
             return self.6.after(self, w, x, x_stride, y, y_stride, nt);
         }
         let xq = self.gemv_xq(w.ty, x, x_stride, w.cols, nt, xq)?;
         let split = self.gemv_split(w.rows, w.cols);
-        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])?;
+        let (rpw, xlds) = self.gemv_q_cfg(w.ty, w.rows, w.cols, nt, split, false);
+        let spec = if xlds > 0 {
+            [&spec[..], &[1u32, rpw, xlds]].concat()
+        } else if rpw > 1 {
+            [&spec[..], &[1u32, rpw]].concat()
+        } else if split > 1 {
+            [&spec[..], &[split]].concat()
+        } else {
+            spec
+        };
+        let rows_per_wg = (8 / split as usize) * rpw as usize;
+        self.run("gemv_q", &spec, [w.rows.div_ceil(rows_per_wg), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])?;
         self.6.after(self, w, x, x_stride, y, y_stride, nt)
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
@@ -2908,9 +2926,20 @@ impl Backend for Vk {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (self.projection_cols(a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
         let xq = self.gemv_xq(a.ty, x, x_stride, a.cols, nt, xq)?;
-        let split = self.gemv_split(a.rows + b.rows, a.cols);
-        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
+        let tot = a.rows + b.rows;
+        let split = self.gemv_split(tot, a.cols);
+        let (rpw, xlds) = self.gemv_q_cfg(a.ty, tot, a.cols, nt, split, true);
+        let spec = if xlds > 0 {
+            [&spec[..], &[1u32, rpw, xlds]].concat()
+        } else if rpw > 1 {
+            [&spec[..], &[1u32, rpw]].concat()
+        } else if split > 1 {
+            [&spec[..], &[split]].concat()
+        } else {
+            spec
+        };
+        let rows_per_wg = (8 / split as usize) * rpw as usize;
+        self.run("gemv_q", &spec, [tot.div_ceil(rows_per_wg), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &0.0f32])?;
         self.6.after(self, a, x, x_stride, ya, a.rows, nt)?;
         self.6.after(self, b, x, x_stride, yb, b.rows, nt)
@@ -2925,9 +2954,20 @@ impl Backend for Vk {
         if (xq == 0 || self.uses_q8_1(a.ty)) && nt * a.cols * 9 / 8 > XQ { return Ok(false); }
         let spec = [&self.wspec(a.ty)[..], &[nt as u32]].concat();
         let xq = self.gemv_xq(a.ty, x, a.cols, a.cols, nt, xq)?;
-        let split = self.gemv_split(a.rows + b.rows, a.cols);
-        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
+        let tot = a.rows + b.rows;
+        let split = self.gemv_split(tot, a.cols);
+        let (rpw, xlds) = self.gemv_q_cfg(a.ty, tot, a.cols, nt, split, true);
+        let spec = if xlds > 0 {
+            [&spec[..], &[1u32, rpw, xlds]].concat()
+        } else if rpw > 1 {
+            [&spec[..], &[1u32, rpw]].concat()
+        } else if split > 1 {
+            [&spec[..], &[split]].concat()
+        } else {
+            spec
+        };
+        let rows_per_wg = (8 / split as usize) * rpw as usize;
+        self.run("gemv_q", &spec, [tot.div_ceil(rows_per_wg), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &sc])?;
         Ok(true)
     }
@@ -2940,7 +2980,15 @@ impl Backend for Vk {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (self.projection_cols(w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         let xq = self.gemv_xq(w.ty, x, x_stride, w.cols, nt, xq)?;
-        self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
+        let (rpw, xlds) = self.gemv_q_cfg(w.ty, n_rows, w.cols, nt, 1, false);
+        let spec = if xlds > 0 {
+            [&spec[..], &[1u32, rpw, xlds]].concat()
+        } else if rpw > 1 {
+            [&spec[..], &[1u32, rpw]].concat()
+        } else {
+            spec
+        };
+        self.run("gemv_q", &spec, [n_rows.div_ceil(8 * rpw as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
@@ -4215,6 +4263,31 @@ impl Vk {
         }
         None
     }
+    /// Choose `(rpw, xlds)` for `gemv_q` when `split == 1`: caches quantized `x` (+ precomputed `MIN` sums) in LDS
+    /// to eliminate repeated L1/global `xq` loads and `sx` dot products across multi-token dense, `gemvq2`, `gemvq2_silu`, and LM-head calls.
+    fn gemv_q_cfg(&self, ty: GgmlType, tot_rows: usize, cols: usize, nt: usize, split: u32, dual: bool) -> (u32, u32) {
+        if split != 1 || cols % 32 != 0 { return (1, 0); }
+        if !dual && nt == 1 && cols == 256 && tot_rows >= 16384 {
+            return (4, 0); // register-only fast path in gemv_q (requires rows2 == 0)
+        }
+        let has_tbl = matches!(ty, GgmlType::IQ1S | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S);
+        // On RDNA2, Q6_K disables shfl32 and 2x unroll under XLDS, so non-XLDS beats XLDS
+        // on dense projections (<= 16384 rows); keep XLDS RPW=4 only for huge LM heads (> 16384 rows).
+        if has_tbl || (ty == GgmlType::Q6K && tot_rows <= 16384) || cols < 1024 || cols > 3072 || nt > 8 { return (1, 0); }
+        let has_min = matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K);
+        let xlds = if cols <= 2304
+            && ((tot_rows >= 6144 && (nt <= 4 || (!has_min && nt <= 8 && self.0.smem_limit >= 24576)))
+                || (nt >= 2 && nt <= 4 && (has_min || (cols <= 2048 && tot_rows >= 2048))))
+        {
+            1u32
+        } else {
+            0u32
+        };
+        if xlds == 0 { return (1, 0); }
+        let rpw = if tot_rows >= 6144 { 4u32 } else if tot_rows >= 2048 { 2u32 } else { 1u32 };
+        (rpw, xlds)
+    }
+
     fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, ntok) = (self.projection_cols(ty, cols)?, self.wspec(ty), k / xg);
@@ -7137,6 +7210,281 @@ fn vulkan_batch_quant_xq_scratch_ordering() {
         }
         gpu.graph_clear().unwrap();
     }
+}
+
+#[test]
+fn gemv_q_xlds_shared_memory_fits() {
+        let q5k_sbb = GgmlType::Q5K.block_bytes() as u32;
+        let sm1 = spv_smem::shared_bytes("gemv_q", &[0, GgmlType::Q5K as u32, q5k_sbb, 0, 0, 4, 1, 4, 1], 0).unwrap();
+        assert!(sm1 <= 16384, "gemv_q XLDS=1 NT=4 Q5_K needs {sm1} B (> 16 KB)");
+        let sm2 = spv_smem::shared_bytes("gemv_q", &[0, GgmlType::Q5K as u32, q5k_sbb, 0, 0, 4, 1, 4, 2], 0).unwrap();
+        assert!(sm2 <= 24576, "gemv_q XLDS=2 NT=4 Q5_K needs {sm2} B (> 24 KB)");
+    }
+
+    #[test]
+    fn vulkan_qw_sb_and_gemv_opt_match_dequant() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let mut s = 0x1357_9bdf_2468_ace0u64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        let fill_w = |ty: GgmlType, rows: usize, cols: usize, next: &mut dyn FnMut() -> u64| -> (Vec<u8>, usize) {
+            let rb = ty.row_bytes(cols as u64);
+            let mut raw = vec![0u8; rows * rb];
+            for r in 0..rows {
+                let row = &mut raw[r * rb..(r + 1) * rb];
+                let sb_b = ty.block_bytes();
+                let nb = cols / ty.block_elems();
+                for bi in 0..nb {
+                    let blk = &mut row[bi * sb_b..(bi + 1) * sb_b];
+                    for b in blk.iter_mut() { *b = (next() & 0xff) as u8; }
+                    let d = half::f16::from_f32(0.02 + ((next() & 0xff) as f32) * 0.0005).to_le_bytes();
+                    let dm = half::f16::from_f32(0.01 + ((next() & 0xff) as f32) * 0.0003).to_le_bytes();
+                    match ty {
+                        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::IQ1S | GgmlType::IQ4NL | GgmlType::IQ4XS | GgmlType::IQ3XXS | GgmlType::IQ3S => {
+                            blk[0..2].copy_from_slice(&d);
+                        }
+                        GgmlType::Q4K | GgmlType::Q5K => {
+                            blk[0..2].copy_from_slice(&d);
+                            blk[2..4].copy_from_slice(&dm);
+                        }
+                        GgmlType::Q6K => {
+                            blk[208..210].copy_from_slice(&d);
+                        }
+                        GgmlType::IQ1M => {
+                            let bits = half::f16::from_f32(0.03 + ((next() & 0x7f) as f32) * 0.0004).to_bits();
+                            for j in 0..4 {
+                                let lo12 = (next() & 0x0fff) as u16;
+                                let w16 = lo12 | (((bits >> (4 * j)) & 0xf) << 12);
+                                blk[48 + 2 * j..50 + 2 * j].copy_from_slice(&w16.to_le_bytes());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (raw, rb)
+        };
+        let deq_xq = |vk: &Vk, xqb: &Buf, cols: usize, nt: usize| -> Vec<f32> {
+            let mut xq_raw = vec![0u8; nt * cols * 9 / 8];
+            vk.dtoh(xqb, 0, &mut xq_raw).unwrap();
+            let mut x_deq = vec![0f32; nt * cols];
+            for t in 0..nt {
+                for sb in 0..(cols / 32) {
+                    let sc_off = nt * cols + (t * (cols / 32) + sb) * 4;
+                    let sc = f32::from_le_bytes(xq_raw[sc_off..sc_off + 4].try_into().unwrap());
+                    for j in 0..32 {
+                        x_deq[t * cols + sb * 32 + j] = (xq_raw[t * cols + sb * 32 + j] as i8) as f32 * sc;
+                    }
+                }
+            }
+            x_deq
+        };
+        // 1. Direct & partial-superblock coverage for qw_sb_opt (Q4_0, IQ1_S, IQ1_M, Q6_K, Q4_K, Q5_K, IQ4_XS, IQ4_NL)
+        for &(ty, rows, cols) in &[
+            (GgmlType::Q4_0,   19usize, 288usize),
+            (GgmlType::Q4_0,   32,      512),
+            (GgmlType::IQ1S,   17,      512),
+            (GgmlType::IQ1M,   17,      512),
+            (GgmlType::Q6K,    17,      512),
+            (GgmlType::Q4K,    17,      512),
+            (GgmlType::Q5K,    17,      512),
+            (GgmlType::IQ4XS,  17,      512),
+            (GgmlType::IQ4NL,  19,      288),
+        ] {
+            let (raw, rb) = fill_w(ty, rows, cols, &mut next);
+            let wb = vk.alloc(raw.len()).unwrap();
+            vk.htod(&raw, &wb, 0).unwrap();
+            let wt = GpuTensor::new(ty, rows, cols, wb);
+            let nt = 3usize;
+            let x: Vec<f32> = (0..nt * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+            let xb = vk.alloc(x.len() * 4).unwrap();
+            vk.htod(to_bytes(&x), &xb, 0).unwrap();
+            let xqb = vk.alloc(nt * cols * 9 / 8).unwrap();
+            vk.quant_xq(xb.addr(), cols, cols, nt, xqb.addr()).unwrap();
+            let x_deq = deq_xq(&vk, &xqb, cols, nt);
+            let yb = vk.alloc(nt * rows * 4).unwrap();
+            vk.gemvq(&wt, xb.addr(), cols, xqb.addr(), yb.addr(), rows, nt).unwrap();
+            let yg = read_f32(&vk, &yb, nt * rows);
+            let mut deq_row = vec![0f32; cols];
+            for r in 0..rows {
+                crate::quant::dequant_row(ty, &raw[r * rb..(r + 1) * rb], &mut deq_row);
+                for t in 0..nt {
+                    let exp: f32 = deq_row.iter().zip(&x_deq[t * cols..(t + 1) * cols]).map(|(&a, &b)| a * b).sum();
+                    let diff = (yg[t * rows + r] - exp).abs();
+                    assert!(diff <= exp.abs() * 1e-4 + 1e-3, "{ty:?} {rows}x{cols} r={r} t={t}: got={} exp={exp} diff={diff}", yg[t * rows + r]);
+                }
+            }
+        }
+        // 2. XLDS + RPW coverage including PARTIAL SUPERBLOCKS (cols = 1152 = 4*256 + 128 and cols = 2176 = 8*256 + 128)
+        //    plus full superblocks (cols = 2304), testing gemvq, gemvq2, gemvq2_silu, and gemv_rows_n.
+        for &(ty, rows, cols, nt) in &[
+            (GgmlType::Q5K,   6144usize, 2304usize, 4usize),
+            (GgmlType::Q4_0,  2048,      1152,      3), // partial superblock (4*256 + 128), XLDS=1 RPW=2
+            (GgmlType::IQ4NL, 2048,      1152,      3), // partial superblock + SHARED_TABLES s_iq4
+            (GgmlType::Q4K,   2048,      2048,      3),
+            (GgmlType::Q4_0,  6144,      2176,      3), // partial superblock (8*256 + 128), XLDS=1 RPW=4
+        ] {
+            let (raw, rb) = fill_w(ty, rows, cols, &mut next);
+            let wb = vk.alloc(raw.len()).unwrap();
+            vk.htod(&raw, &wb, 0).unwrap();
+            let wt = GpuTensor::new(ty, rows, cols, wb);
+            let x: Vec<f32> = (0..nt * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+            let xb = vk.alloc(x.len() * 4).unwrap();
+            vk.htod(to_bytes(&x), &xb, 0).unwrap();
+            let xqb = vk.alloc(nt * cols * 9 / 8).unwrap();
+            vk.quant_xq(xb.addr(), cols, cols, nt, xqb.addr()).unwrap();
+            let x_deq = deq_xq(&vk, &xqb, cols, nt);
+            let yb = vk.alloc(nt * rows * 4).unwrap();
+            vk.gemvq(&wt, xb.addr(), cols, xqb.addr(), yb.addr(), rows, nt).unwrap();
+            let yg = read_f32(&vk, &yb, nt * rows);
+            let mut deq_row = vec![0f32; cols];
+            for &r in &[0usize, 1, 7, 8, 31, 32, rows / 2, rows - 2, rows - 1] {
+                crate::quant::dequant_row(ty, &raw[r * rb..(r + 1) * rb], &mut deq_row);
+                for t in 0..nt {
+                    let exp: f32 = deq_row.iter().zip(&x_deq[t * cols..(t + 1) * cols]).map(|(&a, &b)| a * b).sum();
+                    let diff = (yg[t * rows + r] - exp).abs();
+                    assert!(diff <= exp.abs() * 1e-4 + 1e-3, "XLDS gemvq {ty:?} {rows}x{cols} nt={nt} r={r} t={t}: got={} exp={exp}", yg[t * rows + r]);
+                }
+            }
+            // Dual-matrix gemvq2 & gemvq2_silu under XLDS (including partial superblock cols=1152!)
+            if cols == 1152 && ty == GgmlType::Q4_0 {
+                let half_r = rows / 2;
+                let (raw_b, _) = fill_w(ty, half_r, cols, &mut next);
+                let wa_b = vk.alloc(half_r * rb).unwrap();
+                let wb_b = vk.alloc(raw_b.len()).unwrap();
+                vk.htod(&raw[..half_r * rb], &wa_b, 0).unwrap();
+                vk.htod(&raw_b, &wb_b, 0).unwrap();
+                let ta = GpuTensor::new(ty, half_r, cols, wa_b);
+                let tb = GpuTensor::new(ty, half_r, cols, wb_b);
+                let ya_b = vk.alloc(nt * half_r * 4).unwrap();
+                let yb_b = vk.alloc(nt * half_r * 4).unwrap();
+                let hsc = 0.5f32;
+                assert!(vk.gemvq2_silu(&ta, &tb, xb.addr(), xqb.addr(), ya_b.addr(), yb_b.addr(), hsc, nt).unwrap());
+                let ya = read_f32(&vk, &ya_b, nt * half_r);
+                let yb2 = read_f32(&vk, &yb_b, nt * half_r);
+                for &r in &[0usize, 1, 7, 31, half_r / 2, half_r - 1] {
+                    crate::quant::dequant_row(ty, &raw[r * rb..(r + 1) * rb], &mut deq_row);
+                    for t in 0..nt {
+                        let dot_a: f32 = deq_row.iter().zip(&x_deq[t * cols..(t + 1) * cols]).map(|(&a, &b)| a * b).sum();
+                        let s_in = dot_a * hsc;
+                        let exp_a = s_in / (1.0 + (-s_in).exp());
+                        assert!((ya[t * half_r + r] - exp_a).abs() <= exp_a.abs() * 1e-4 + 1e-3,
+                            "XLDS gemvq2_silu partial sb A r={r} t={t}: got={} exp={exp_a}", ya[t * half_r + r]);
+                    }
+                    crate::quant::dequant_row(ty, &raw_b[r * rb..(r + 1) * rb], &mut deq_row);
+                    for t in 0..nt {
+                        let exp_b: f32 = deq_row.iter().zip(&x_deq[t * cols..(t + 1) * cols]).map(|(&a, &b)| a * b).sum();
+                        assert!((yb2[t * half_r + r] - exp_b).abs() <= exp_b.abs() * 1e-4 + 1e-3,
+                            "XLDS gemvq2_silu partial sb B r={r} t={t}: got={} exp={exp_b}", yb2[t * half_r + r]);
+                    }
+                }
+            }
+            // Indexed gemv_rows_n under XLDS (full + partial superblocks)
+            if rows >= 6144 && (cols == 2304 || cols == 2176) {
+                let n_sub = 6144usize;
+                let ids: Vec<i32> = (0..n_sub).map(|i| ((i * 37) % rows) as i32).collect();
+                let ids_b = vk.alloc(n_sub * 4).unwrap();
+                let ids_bytes = unsafe { std::slice::from_raw_parts(ids.as_ptr().cast::<u8>(), n_sub * 4) };
+                vk.htod(ids_bytes, &ids_b, 0).unwrap();
+                let y_sub = vk.alloc(nt * n_sub * 4).unwrap();
+                vk.gemv_rows_n(&wt, xb.addr(), cols, xqb.addr(), ids_b.addr(), n_sub, y_sub.addr(), nt).unwrap();
+                let y_sub_got = read_f32(&vk, &y_sub, nt * n_sub);
+                for &i in &[0usize, 1, 7, 31, 32, n_sub / 2, n_sub - 1] {
+                    let r = ids[i] as usize;
+                    for tt in 0..nt {
+                        let diff = (y_sub_got[tt * n_sub + i] - yg[tt * rows + r]).abs();
+                        assert!(diff <= 1e-4, "{ty:?} cols={cols} gemv_rows_n RPW=4 mismatch i={i} r={r} t={tt}: got={} exp={}", y_sub_got[tt * n_sub + i], yg[tt * rows + r]);
+                    }
+                }
+            }
+        }
+        // 3. Regression test: gemvq2 with cols=256, nt=1, tot>=16384 must compute every row of both matrices
+        //    (gemv_q's cols=256 RPW=4 fast path requires rows2==0, so gemv_q_cfg must return (1, 0) for dual calls).
+        {
+            let (ty, rows_a, rows_b, cols) = (GgmlType::Q8_0, 8192usize, 8192usize, 256usize);
+            let (wa_raw, rb) = fill_w(ty, rows_a, cols, &mut next);
+            let (wb_raw, _) = fill_w(ty, rows_b, cols, &mut next);
+            let wa_b = vk.alloc(wa_raw.len()).unwrap();
+            let wb_b = vk.alloc(wb_raw.len()).unwrap();
+            vk.htod(&wa_raw, &wa_b, 0).unwrap();
+            vk.htod(&wb_raw, &wb_b, 0).unwrap();
+            let ta = GpuTensor::new(ty, rows_a, cols, wa_b);
+            let tb = GpuTensor::new(ty, rows_b, cols, wb_b);
+            let x: Vec<f32> = (0..cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+            let xb = vk.alloc(cols * 4).unwrap();
+            vk.htod(to_bytes(&x), &xb, 0).unwrap();
+            let xqb = vk.alloc(cols * 9 / 8).unwrap();
+            vk.quant_xq(xb.addr(), cols, cols, 1, xqb.addr()).unwrap();
+            let x_deq = deq_xq(&vk, &xqb, cols, 1);
+            let ya_b = vk.alloc(rows_a * 4).unwrap();
+            let yb_b = vk.alloc(rows_b * 4).unwrap();
+            vk.gemvq2(&ta, &tb, xb.addr(), cols, xqb.addr(), ya_b.addr(), yb_b.addr(), 1).unwrap();
+            let ya = read_f32(&vk, &ya_b, rows_a);
+            let yb = read_f32(&vk, &yb_b, rows_b);
+            let mut deq_row = vec![0f32; cols];
+            for (lbl, raw, got) in [("a", &wa_raw, &ya), ("b", &wb_raw, &yb)] {
+                for &r in &[0usize, 1, 2047, 2048, 4095, 4096, 8190, 8191] {
+                    crate::quant::dequant_row(ty, &raw[r * rb..(r + 1) * rb], &mut deq_row);
+                    let exp: f32 = deq_row.iter().zip(&x_deq).map(|(&a, &b)| a * b).sum();
+                    assert!((got[r] - exp).abs() <= exp.abs() * 1e-4 + 1e-3,
+                        "gemvq2 cols=256 nt=1 tot=16384 {lbl}[{r}]: got={} exp={exp}", got[r]);
+                }
+            }
+        }
+        // 4. Verify gemv_f SPLIT on full AND partial superblocks (cols = 2304, 2048, 2176 = 8*256 + 128),
+        //    exercising aligned VEC_X=true as well as strided & offset unaligned VEC_X=false fallbacks (F32 & BF16).
+        for &(rows, cols, nt) in &[(128usize, 2304usize, 3usize), (384, 2048, 4), (128, 2176, 3)] {
+            let w_f32: Vec<f32> = (0..rows * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+            let x_f32: Vec<f32> = (0..nt * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+            let wb = vk.alloc(w_f32.len() * 4).unwrap();
+            vk.htod(to_bytes(&w_f32), &wb, 0).unwrap();
+            let wt = GpuTensor::new(GgmlType::F32, rows, cols, wb);
+            let xb = vk.alloc((nt * (cols + 4) + 1) * 4).unwrap();
+            let yb = vk.alloc(nt * rows * 4).unwrap();
+            for &(offset, xs, cur_nt) in &[(0usize, cols, nt), (0, cols + 1, nt), (1, cols, 1)] {
+                let mut x_pad = vec![0f32; offset + cur_nt * xs];
+                for t in 0..cur_nt {
+                    x_pad[offset + t * xs..offset + t * xs + cols].copy_from_slice(&x_f32[t * cols..(t + 1) * cols]);
+                }
+                vk.htod(to_bytes(&x_pad), &xb, 0).unwrap();
+                vk.gemvn(&wt, xb.addr() + (offset * 4) as u64, xs, yb.addr(), rows, cur_nt).unwrap();
+                let yg = read_f32(&vk, &yb, cur_nt * rows);
+                for t in 0..cur_nt {
+                    for r in [0usize, 1, rows / 2, rows - 1] {
+                        let exp: f32 = w_f32[r * cols..(r + 1) * cols].iter().zip(&x_f32[t * cols..(t + 1) * cols]).map(|(&a, &b)| a * b).sum();
+                        let diff = (yg[t * rows + r] - exp).abs();
+                        assert!(diff <= exp.abs() * 1e-4 + 1e-3,
+                            "gemv_f SPLIT F32 {rows}x{cols} off={offset} xs={xs} nt={cur_nt} r={r} t={t}: got={} exp={exp}", yg[t * rows + r]);
+                    }
+                }
+            }
+            if cols == 2176 {
+                let w_bf16: Vec<u16> = w_f32.iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+                let wb_bf = vk.alloc(w_bf16.len() * 2).unwrap();
+                let bf_bytes = unsafe { std::slice::from_raw_parts(w_bf16.as_ptr().cast::<u8>(), w_bf16.len() * 2) };
+                vk.htod(bf_bytes, &wb_bf, 0).unwrap();
+                let wt_bf = GpuTensor::new(GgmlType::BF16, rows, cols, wb_bf);
+                vk.htod(to_bytes(&x_f32), &xb, 0).unwrap();
+                vk.gemvn(&wt_bf, xb.addr(), cols, yb.addr(), rows, nt).unwrap();
+                let yg = read_f32(&vk, &yb, nt * rows);
+                for t in 0..nt {
+                    for r in [0usize, 1, rows / 2, rows - 1] {
+                        let exp: f32 = w_bf16[r * cols..(r + 1) * cols].iter()
+                            .zip(&x_f32[t * cols..(t + 1) * cols])
+                            .map(|(&h, &b)| f32::from_bits((h as u32) << 16) * b).sum();
+                        let diff = (yg[t * rows + r] - exp).abs();
+                        assert!(diff <= exp.abs() * 1e-4 + 1e-3,
+                            "gemv_f SPLIT BF16 partial sb {rows}x{cols} nt={nt} r={r} t={t}: got={} exp={exp}", yg[t * rows + r]);
+                    }
+                }
+            }
+        }
 }
 
 #[cfg(test)]
