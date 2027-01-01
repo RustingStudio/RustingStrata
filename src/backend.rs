@@ -436,6 +436,15 @@ pub trait Backend: Send {
     /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
     /// to read from the GPU; the default is `alloc_host`.
     fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
+    /// `alloc_host` of which only the first `start` bytes are backed by RAM now (`STRATA_KV_STEPS`); `host_need` brings
+    /// more, `host_trim` gives it back. A backend without steps takes all of it.
+    fn alloc_host_steps(&self, bytes: usize, _start: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
+    /// Back the first `bytes` of a cache of `alloc_host_steps`. Its address and its contents stay.
+    fn host_need(&self, _b: &Buf, _bytes: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Give back the RAM past the first `bytes` of a cache of `alloc_host_steps`. The caller has waited for the device.
+    fn host_trim(&self, _b: &Buf, _bytes: usize) {}
+    /// RAM that a cache of `alloc_host_steps` holds now; `None` for any other buffer.
+    fn host_ready(&self, _b: &Buf) -> Option<usize> { None }
     /// `bytes` of host RAM, with its host address, that the host reads at full speed and that a `htod` copies from in
     /// place, without the staging buffer: a home for experts outside VRAM (`--arena`). Not zeroed. Its bytes must not
     /// change while a copy from it may be queued. Ok(None): the backend has no such memory (the default) or no room.
