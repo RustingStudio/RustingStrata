@@ -80,6 +80,10 @@ The chat page has an attach button, paste and previews. It sends `image_url` par
 `serve` keeps encoded images in a 512 MiB LRU cache, skips encoding images already covered by the KV prefix cache, and
 reads only image headers on `POST /v1/messages/count_tokens` without running the vision encoder.
 
+With `STRATA_VISION_JOIN=1` (experimental, off by default), concurrent single-image requests for the
+same uncached image wait for one encode. Unrelated keys can occasionally wait on the same lock stripe.
+The cache key, size and lifetime stay the same. Audio, video and multi-image prompts skip the lock.
+
 An `http(s)` image is fetched only from a public address:
 
 - Loopback, private, link-local, 100.64.0.0/10 and reserved addresses are refused. This also holds for IPv4-mapped,
