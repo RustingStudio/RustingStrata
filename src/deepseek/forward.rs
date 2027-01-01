@@ -210,6 +210,7 @@ impl<'a> DsModel<'a> {
         }).collect();
         super::mat::plan_deepseek(&groups);
         m.gkv_build();
+        if host::enabled("STRATA_DS_REPRODUCIBLE") { m.set_exact().map_err(|e| anyhow::anyhow!("STRATA_DS_REPRODUCIBLE: {e:#}"))?; }
         Ok(m)
     }
 
@@ -353,8 +354,8 @@ impl<'a> DsModel<'a> {
             let mut ys: Vec<Vec<f32>> = ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect();
             (ys.remove(0), ys)
         } else {
-            let mixes = rows(&[h.f], &xn.iter().map(|x| x.as_slice()).collect::<Vec<_>>()).swap_remove(0);
-            (mixes, rows(extra, &nrms.iter().map(|x| x.as_slice()).collect::<Vec<_>>()))
+            let mixes = self.rows(&[h.f], &xn.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?.swap_remove(0);
+            (mixes, self.rows(extra, &nrms.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?)
         };
         Ok((mixes.chunks_exact(24).map(|m| hc_coeffs(m, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)).collect(), ys))
     }
@@ -491,7 +492,7 @@ impl<'a> DsModel<'a> {
             }
         }
         let prep_ms = elapsed();
-        let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
+        let mut q = self.rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>())?.swap_remove(0);
         let rope = l.rope;
         let angles = (nt > 1).then(|| rope.angles(p0, nt));
         let rotate = |h: &mut [f32], t, inverse| match &angles {
@@ -507,7 +508,8 @@ impl<'a> DsModel<'a> {
         }
         if nt == 1 { self.tr("q", il as i32, &q); }
         let query_ms = elapsed();
-        let gpu = self.attn_gpu(il, p0, &q);
+        let mut gpu = self.attn_gpu(il, p0, &q);
+        if self.exact.is_some() && gpu.is_none() { gpu = Some(self.attn_again(il, p0, nt, |m| m.attn_gpu(il, p0, &q))?); }
         let device_ms = elapsed();
         let path = if gpu.is_some() { "gpu" } else if self.gkv.is_empty() { "cpu" } else { "cpu-fallback" };
 
@@ -549,21 +551,21 @@ impl<'a> DsModel<'a> {
         } else if fast {
             let mut x = vec![0.; out.len()];
             host::transpose(&out, &mut x, nt, og, gsz);
-            let y = matvec_rows_many(&subs.iter().map(|m| (*m, nt)).collect::<Vec<_>>(), &x);
+            let y = self.rows_many(&subs.iter().map(|m| (*m, nt)).collect::<Vec<_>>(), &x)?;
             let mut oa = vec![0.; y.len()];
             host::transpose(&y, &mut oa, og, nt, subs[0].rows);
             oa
         } else {
             // Group g reads its slice of every token's heads; the outputs come back group-major.
             let x: Vec<f32> = (0..og).flat_map(|g| out.chunks_exact(nh * hd).flat_map(move |o| o[g * gsz..(g + 1) * gsz].iter().copied())).collect();
-            let y = matvec_rows_many(&subs.iter().map(|m| (*m, nt)).collect::<Vec<_>>(), &x);
+            let y = self.rows_many(&subs.iter().map(|m| (*m, nt)).collect::<Vec<_>>(), &x)?;
             let r = subs[0].rows;
             (0..nt).flat_map(|t| (0..og).flat_map(move |g| (g * nt + t) * r..(g * nt + t + 1) * r)).map(|i| y[i]).collect()
         };
         shape(p0, il, "wo_a", out.len() / (nh * hd), gsz);
         shape(p0, il, "wo_b", oa.len() / l.wo_b.cols, l.wo_b.cols);
         if nt == 1 { self.tr("attn_wo_a", il as i32, &oa); }
-        let output = rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0);
+        let output = self.rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>())?.swap_remove(0);
         if profile {
             // Wall time, including copies. The host stage includes attention itself on CPU fallback.
             eprintln!("DS_ATTN pos={p0} layer={il} nt={nt} path={path} ms prep={prep_ms:.2} query_rope={query_ms:.2} gpu_with_copies={device_ms:.2} host_derope={host_ms:.2} output={:.2}", elapsed());
@@ -747,7 +749,6 @@ impl<'a> DsModel<'a> {
     }
 
     /// Check once, at load, that prompts and steps can run on the cards with one card's arithmetic, and take the room they need.
-    #[expect(dead_code, reason = "switched on with the prompts")]
     fn set_exact(&mut self) -> Result<()> {
         use super::mat::dev::{STAGED, get, gpu_of};
         let set = |k: &str| std::env::var_os(k).is_some();
@@ -836,9 +837,22 @@ impl<'a> DsModel<'a> {
         })
     }
 
-    /// `rows`, a single row through `many`.
+    /// `f` on the cards, which are free again when it has failed and the prompt or step is given up.
+    fn on_cards<R>(&self, f: impl FnOnce(&mut super::mat::dev::Dev) -> Result<R>) -> Result<R, Failed> {
+        let y = f(&mut super::mat::dev::get().unwrap().lock().unwrap());
+        y.map_err(|e| { super::mat::dev::exact::fail(format!("{e:#}")); Failed })
+    }
+
+    /// `matvec_rows_many`; with `exact` only on the cards and with the kernels of each whole projection, else the prompt fails.
+    fn rows_many(&self, jobs: &[(Mat, usize)], x: &[f32]) -> Result<Vec<f32>, Failed> {
+        if self.exact.is_none() { return Ok(matvec_rows_many(jobs, x)); }
+        self.on_cards(|d| d.rows_many_exact(jobs, x))
+    }
+
+    /// `rows`; with `exact` a single row through `many`, and several as in `rows_many`.
     fn rows(&self, ms: &[Mat], xs: &[&[f32]]) -> Result<Vec<Vec<f32>>, Failed> {
-        if self.exact.is_none() || xs.len() != 1 { return Ok(rows(ms, xs)); }
+        if self.exact.is_none() { return Ok(rows(ms, xs)); }
+        if xs.len() != 1 { return ms.iter().map(|m| self.on_cards(|d| d.rows_exact(m, xs))).collect(); }
         let y = self.many(ms, xs[0], 0)?;
         let mut at = 0;
         Ok(ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect())
@@ -914,7 +928,7 @@ impl<'a> DsModel<'a> {
 
     /// `ffn` for the rows of a prefill chunk, token-major. A routed expert is read once for every token that picked
     /// it; experts are split between the GPU and the CPU like the misses in `ffn` (as `gigachat4::forward::ffn_batch`).
-    fn ffn_batch(&self, il: usize, tokens: &[u32], xs: &[&[f32]], logits: &[f32], record: Option<&mut Vec<usize>>) -> Vec<f32> {
+    fn ffn_batch(&self, il: usize, tokens: &[u32], xs: &[&[f32]], logits: &[f32], record: Option<&mut Vec<usize>>) -> Result<Vec<f32>, Failed> {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
@@ -942,16 +956,35 @@ impl<'a> DsModel<'a> {
         }
         // swiglu_chunk needs one weight type per projection. On 1214 the shared
         // Q5_K expert would force every routed IQ expert back to individual calls.
-        let sh = (cfg.n_shared == 1 && lim == lim_sh && l.gsh.gpu.is_some_and(|i| i != u32::MAX)
-            && [l.gsh.ty, l.ush.ty, l.dsh.ty] == [l.gexps.ty, l.uexps.ty, l.dexps.ty])
-            .then_some([l.gsh, l.ush, l.dsh]);
+        let sh = (self.joins(il) && l.gsh.gpu.is_some_and(|i| i != u32::MAX)).then_some([l.gsh, l.ush, l.dsh]);
         let rows_of = |e: usize| -> Vec<&[f32]> { by_e[&e].iter().map(|&(t, _)| xs[t]).collect() };
+        // (token, place, weight) of each expert's rows; the shared one's place is the last.
+        let pairs_of = |experts: &[(usize, [Mat<'a>; 3])]| -> Vec<Vec<(usize, usize, f32)>> {
+            let routed = experts.iter().map(|(e, _)| by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect());
+            routed.chain(sh.map(|_| (0..xs.len()).map(|t| (t, cfg.n_used, 1.0)).collect())).collect()
+        };
+        if self.exact.is_some() {
+            // No slot is given up between the lookups above and the end of this: their addresses stay good.
+            let experts: Vec<[Mat; 3]> = on_gpu.iter().map(|g| g.1).chain(sh).collect();
+            let mut out = self.on_cards(|d| d.chunk_exact(&experts, &pairs_of(&on_gpu), &xs.concat(), cfg.n_used + 1, lim))?;
+            PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            if sh.is_none() {
+                // Apart, as on one card: the host's activation, and its sum after the others'.
+                let ts = std::time::Instant::now();
+                let (g, u) = (self.rows(&[l.gsh], xs)?.swap_remove(0), self.rows(&[l.ush], xs)?.swap_remove(0));
+                let a = activate(g, &u, l.gsh.rows, lim_sh);
+                let d = self.rows(&[l.dsh], &a.chunks_exact(l.gsh.rows).collect::<Vec<_>>())?.swap_remove(0);
+                for (o, d) in out.iter_mut().zip(&d) { *o += d; }
+                prof(4, ts);
+            }
+            return Ok(out);
+        }
         let gpu = || {
             let t = std::time::Instant::now();
             if on_gpu.is_empty() { return (vec![], None, 0.0); }
             let col = |i: usize| -> Vec<Mat<'a>> { on_gpu.iter().map(|g| g.1[i]).chain(sh.map(|s| s[i])).collect() };
-            let mut pairs: Vec<Vec<(usize, usize, f32)>> = on_gpu.iter().map(|(e, _)| by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect()).collect();
-            if sh.is_some() { pairs.push((0..xs.len()).map(|t| (t, cfg.n_used, 1.0)).collect()); }
+            let pairs = pairs_of(&on_gpu);
             if let Some(sum) = super::mat::swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1, lim) {
                 return (vec![], Some((sum, sh.is_some())), t.elapsed().as_secs_f32());
             }
@@ -987,7 +1020,7 @@ impl<'a> DsModel<'a> {
             for (o, d) in out.iter_mut().zip(&d) { *o += d; }
             prof(4, ts);
         }
-        out
+        Ok(out)
     }
 
     /// Feed one token at the next position; returns logits.
@@ -1177,7 +1210,7 @@ impl<'a> DsModel<'a> {
         let f = coeffs(&l.hc_ffn, &mix);
         prof(5, th);
         // The same expert visit record as the host path's: a grouped prefill replays it to restore the slots.
-        let ff = self.ffn_batch(il, toks, &nrms.chunks_exact(self.cfg.n_embd).collect::<Vec<_>>(), &lg[0], order);
+        let ff = self.ffn_batch(il, toks, &nrms.chunks_exact(self.cfg.n_embd).collect::<Vec<_>>(), &lg[0], order).expect("nothing is given up here");
         let th = std::time::Instant::now();
         body.post(&f, Some(&ff)).expect(FAULT);
         for (p, f) in pre.iter_mut().zip(&f) { *p = f.pre; }
@@ -1202,7 +1235,7 @@ impl<'a> DsModel<'a> {
         prof(5, th);
         let lg = lg.swap_remove(0);
         shape(p0, il, "router", lg.len() / self.cfg.n_expert, self.cfg.n_expert);
-        let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg)? } else { self.ffn_batch(il, toks, &nrms.iter().map(|c| c.as_slice()).collect::<Vec<_>>(), &lg, order) };
+        let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg)? } else { self.ffn_batch(il, toks, &nrms.iter().map(|c| c.as_slice()).collect::<Vec<_>>(), &lg, order)? };
         if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
         let th = std::time::Instant::now();
         shape(p0, il, "hc_ffn_post", ff.len() / n, 4 * n);
@@ -1398,6 +1431,12 @@ impl<'a> DsModel<'a> {
             if self.exact.is_some() && nt == 1 {
                 let [experts, split, cards, rows, held, staged] = super::mat::dev::exact::RAN.each_ref().map(|c| c.swap(0, Relaxed));
                 eprintln!("DS_REPRODUCIBLE {p0} experts {experts} split {split} cards {cards} bytes of rows moved {rows} of matrices held {held} staged {staged}");
+            }
+            if self.exact.is_some() && nt > 1 {
+                use super::mat::dev::exact::{chunk::CHUNKS, rows::LAUNCHED};
+                let [experts, rows, waves, moved, staged, cheaper, together, down, up, gate, three, few, some, tile, more] = CHUNKS.each_ref().map(|c| c.swap(0, Relaxed));
+                let [cut, pieces, short, gemvn] = LAUNCHED.each_ref().map(|c| c.swap(0, Relaxed));
+                eprintln!("DS_REPRODUCIBLE {p0} chunks of {nt} experts {experts} rows {rows} waves {waves} bytes of rows moved {moved} staged {staged} matrices smaller than their rows {cheaper} together {together} down apart {down} up {up} gate {gate} on three cards {three} experts of up to 4 rows {few} 32 {some} 128 {tile} more {more} projections cut {cut} pieces {pieces} GEMMs of up to 4 rows {short} gemvn {gemvn}");
             }
             let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
             eprintln!("{nt} tok at {p0}: disk_read_MB {} prof ms: route {:.1} experts {:.1} shexp {:.1} attn {:.1} hc {:.1} engram {:.1} head {:.1} gpu-round-trips {} vram-expert-lookups hit {} miss {} total {:.1}",

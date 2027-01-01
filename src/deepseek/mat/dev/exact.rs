@@ -1,11 +1,14 @@
-//! The experts of a decode token with the arithmetic of one card, wherever their matrices lie (`STRATA_DS_REPRODUCIBLE`).
+//! Experts and projections with the arithmetic of one card, wherever their matrices lie (`STRATA_DS_REPRODUCIBLE`). Here a token's, in `chunk`
+//! and `rows` a prompt's.
 //! Placement decides where a launch runs. The token's whole batch decides which kernels run.
 
 use super::*;
 use crate::backend::GEMM_BM;
 use anyhow::{Context, Result, ensure};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+pub(in crate::deepseek) mod chunk;
 mod load;
+pub(in crate::deepseek) mod rows;
 
 /// What the decode steps since the last `STRATA_DS_PROF` line ran: experts, experts whose matrices lay on several cards, cards that had
 /// work, summed over the layers, the bytes of rows that went from one card to another, of matrices a card held, and of matrices copied up
@@ -63,7 +66,16 @@ fn plan(held: &[[Option<usize>; 3]], bytes: &[[usize; 3]], cards: usize) -> Vec<
     }).collect()
 }
 
-/// A card's part of a token's experts, by expert number, and where it lies in the output scratch, in floats:
+/// How a batch runs its matrices. The whole batch decides it, never a card's part of it.
+#[derive(Clone, Copy)]
+enum Kernels<'a> {
+    /// A token: one launch for the gates with the ups and one for the downs, where each may be one, else a `gemv` each.
+    Token([bool; 2]),
+    /// Rows of a prompt chunk: tile GEMMs, however few rows an expert has. Per expert the rows of the chunk it reads, of `.1` there are.
+    Chunk(&'a [Vec<i32>], usize),
+}
+
+/// A card's part of a batch of experts, by expert number, and where it lies in the output scratch, in floats:
 /// [gates of `near`][rows to send][ups of `near`][activations of `far`][ups of `far`][down rows of `near` that end here, of `far`].
 /// Nothing in it is written again before what reads it has run: a card's launches and copies keep their order, and the rows to send have
 /// been read when the first row of another card comes in.
@@ -75,6 +87,8 @@ struct Card {
     send: Vec<(usize, usize)>,
     /// Down here, activation or its input from elsewhere: [activation comes][gate here, up comes][up here, gate comes][both come].
     far: [Vec<usize>; 4],
+    /// Rows of each expert, this card's or not.
+    rows: Vec<usize>,
     nf: usize,
     nl: usize,
     /// The card's matrices by expert and side, and the copied-up ones' memory, kept until the results are read.
@@ -86,41 +100,75 @@ struct Card {
 type Rows = std::collections::HashMap<(usize, usize), Vec<f32>>;
 
 impl Card {
-    fn new(c: usize, at: &[[usize; 3]], nf: usize, nl: usize) -> Card {
+    fn new(c: usize, at: &[[usize; 3]], rows: Vec<usize>, nf: usize, nl: usize) -> Card {
         let of = |f: &dyn Fn(&[usize; 3]) -> bool| (0..at.len()).filter(|&i| f(&at[i])).collect::<Vec<_>>();
         let mut near = of(&|&[g, u, d]| g == c && u == c && d == c);
         let whole = near.len();
         near.extend(of(&|&[g, u, d]| g == c && u == c && d != c));
         let send = [0, 1].into_iter().flat_map(|k| of(&|p| p[0] != p[1] && p[k] == c && p[2] != c).into_iter().map(move |i| (i, k))).collect();
         let far = [of(&|&[g, u, d]| d == c && g == u && g != c), of(&|&[g, u, d]| d == c && g == c && u != c), of(&|&[g, u, d]| d == c && g != c && u == c), of(&|&[g, u, d]| d == c && g != c && u != c && g != u)];
-        Card { near, whole, send, far, nf, nl, ts: Default::default(), owned: None }
+        Card { near, whole, send, far, rows, nf, nl, ts: Default::default(), owned: None }
     }
     fn runs(&self) -> bool { self.near.len() + self.send.len() + self.away() > 0 }
-    /// Experts whose down waits for rows of another card.
-    fn away(&self) -> usize { self.far.iter().map(Vec::len).sum() }
+    /// Rows whose down waits for another card.
+    fn away(&self) -> usize { self.far.iter().map(|f| self.span(f)).sum() }
+    fn span(&self, ids: &[usize]) -> usize { ids.iter().map(|&i| self.rows[i]).sum() }
+    fn sent(&self) -> usize { self.send.iter().map(|s| self.rows[s.0]).sum() }
     /// Where these begin: rows to send, ups of `near`, activations of `far`, ups of `far`, down rows; and the end.
     fn layout(&self) -> [usize; 6] {
-        let (nf, n, f) = (self.nf, self.near.len(), self.away());
+        let (nf, n, f) = (self.nf, self.span(&self.near), self.away());
         let send = n * nf;
-        let ups = send + self.send.len() * nf;
+        let ups = send + self.sent() * nf;
         let act = ups + n * nf;
         let up = act + f * nf;
-        let out = up + (f - self.far[0].len()) * nf;
-        [send, ups, act, up, out, out + (self.whole + f) * self.nl]
+        let out = up + (f - self.span(&self.far[0])) * nf;
+        [send, ups, act, up, out, out + (self.span(&self.near[..self.whole]) + f) * self.nl]
     }
     fn of(&self, ids: impl IntoIterator<Item = (usize, usize)>) -> Vec<&GpuTensor> { ids.into_iter().map(|k| &self.ts[&k]).collect() }
-    /// Everything that needs no other card: queued, not waited for.
-    fn start(&mut self, d: &Dev, p: &Part, experts: &[[Mat; 3]], x: &[f32], lim: f32, [gates_ups, downs]: [bool; 2]) -> Result<()> {
-        let (nf, n) = (self.nf, self.near.len());
+    /// Queue the products of these matrices: their rows in the output scratch from float `y` on, their input there from `x` on, or the
+    /// batch's own for the gates and ups.
+    fn products(&self, p: &Part, how: Kernels, ids: &[(usize, usize)], x: Option<usize>, y: usize) -> Result<()> {
+        if ids.is_empty() { return Ok(()); }
+        let at = |i: usize| p.y.addr() + 4 * i as u64;
+        let tokens = match how {
+            Kernels::Token([gates_ups, downs]) => {
+                let ws = self.of(ids.iter().copied());
+                return match x { None => products(p, &ws, gates_ups, p.x.addr(), 0, ws.len(), at(y)), Some(x) => products(p, &ws, downs, at(x), self.nf, 1, at(y)) };
+            }
+            Kernels::Chunk(tokens, _) => tokens,
+        };
+        let (nt, meta) = (if let Kernels::Chunk(_, nt) = how { nt } else { 1 }, self.layout()[5].next_multiple_of(2));
+        let mut done = 0;
+        // Gates and ups may be of two types: a launch each.
+        for run in ids.chunk_by(|a, b| { let (a, b) = (&self.ts[a], &self.ts[b]); (a.ty, a.rows, a.cols) == (b.ty, b.rows, b.cols) }) {
+            let (w, mut tiles, mut n) = (&self.ts[&run[0]], vec![], 0);
+            for id in run {
+                let (a, rows) = (self.ts[id].ptr, self.rows[id.0]);
+                for from in (0..rows).step_by(GEMM_BM) { tiles.extend([a as u32, (a >> 32) as u32, (n + from) as u32, GEMM_BM.min(rows - from) as u32]); }
+                n += rows;
+            }
+            let (n_tiles, from) = (tiles.len() / 4, tiles.len());
+            if x.is_none() { tiles.extend(run.iter().flat_map(|id| &tokens[id.0]).map(|&t| t as u32)); }
+            ensure!(meta + tiles.len() <= p.y.len() / 4, "the tiles of {n} rows do not fit the scratch");
+            p.be.put(&tiles, &p.y, meta)?;
+            let (from_x, stride, n_x, xrow) = match x { None => (p.x.addr(), w.cols, nt, at(meta + from)), Some(x) => (at(x + done * self.nf), self.nf, n, 0) };
+            p.be.gemm(w.ty, w.rows, w.cols, at(meta), n_tiles, from_x, stride, n_x, xrow, at(y + done * w.rows), w.rows, 0)?;
+            done += n;
+        }
+        Ok(())
+    }
+    /// Everything that needs no other card: queued, not waited for. `x`: the input, unless the card has it already.
+    fn start(&mut self, d: &Dev, p: &Part, experts: &[[Mat; 3]], x: Option<&[f32]>, lim: f32, how: Kernels) -> Result<()> {
+        let (nf, n) = (self.nf, self.span(&self.near));
         let [send, ups, act, up, out, end] = self.layout();
-        ensure!(x.len() <= p.x.len() / 4 && end <= p.y.len() / 4 - IDS, "{} experts do not fit the scratch", n + self.away());
+        ensure!(x.is_none_or(|x| x.len() <= p.x.len() / 4) && end + if matches!(how, Kernels::Token(_)) { IDS } else { 0 } <= p.y.len() / 4, "{} experts do not fit the scratch", n + self.away());
         let side = |ids: &[usize], k: usize| ids.iter().map(|&i| (i, k)).collect::<Vec<_>>();
         let [come, gate, upper, both] = &self.far;
         let all: Vec<(usize, usize)> = [side(&self.near, 0), side(&self.near, 1), side(&self.near[..self.whole], 2), self.send.clone(), side(gate, 0), side(upper, 1),
             side(come, 2), side(gate, 2), side(upper, 2), side(both, 2)].concat();
         let ms: Vec<Mat> = all.iter().map(|&(i, k)| experts[i][k]).collect();
         debug_assert!(ms.iter().all(|m| m.gpu == Some(STAGED) || d.part_of(m) == Some(p.index)));
-        if !all.iter().all(|k| k.1 == 2) { p.be.put(x, &p.x, 0)?; }
+        if let Some(x) = x && !all.iter().all(|k| k.1 == 2) { p.be.put(x, &p.x, 0)?; }
         let bytes = Dev::stage_bytes(&[&ms]);
         let owned = {
             let mut s = p.slots.lock().unwrap();
@@ -131,27 +179,28 @@ impl Card {
         self.ts = all.into_iter().zip(Dev::as_tensors(&p.ts, &[&ms], ptrs)).collect();
         self.owned = Some(owned);
         let y = |i: usize| p.y.addr() + 4 * i as u64;
-        let first = |ids: Vec<(usize, usize)>, to: usize| if ids.is_empty() { Ok(()) } else { let k = ids.len(); products(p, &self.of(ids), gates_ups, p.x.addr(), 0, k, y(to)) };
+        let first = |ids: Vec<(usize, usize)>, to: usize| self.products(p, how, &ids, None, to);
         // One launch where the gates and ups lie together, as on one card.
         let (g, u) = (side(&self.near, 0), side(&self.near, 1));
         if self.send.is_empty() { first([g, u].concat(), 0)?; } else { first(g, 0)?; first(self.send.clone(), send)?; first(u, ups)?; }
-        first(side(gate, 0), act + come.len() * nf)?;
-        first(side(upper, 1), up + gate.len() * nf)?;
+        first(side(gate, 0), act + self.span(come) * nf)?;
+        first(side(upper, 1), up + self.span(gate) * nf)?;
         if n > 0 { p.be.swiglu_clamp(y(0), y(ups), n * nf, lim)?; }
-        if self.whole > 0 { products(p, &self.of(side(&self.near[..self.whole], 2)), downs, y(0), nf, 1, y(out))?; }
-        Ok(())
+        self.products(p, how, &side(&self.near[..self.whole], 2), Some(0), out)
     }
     /// Read the rows other cards wait for, in one copy.
     fn send(&self, p: &Part, rows: &mut Rows) -> Result<()> {
         let ids: Vec<(usize, usize)> = self.near[self.whole..].iter().map(|&i| (i, 2)).chain(self.send.iter().copied()).collect();
         if ids.is_empty() { return Ok(()); }
         trip();
-        let r: Vec<f32> = p.be.get(&p.y, self.whole * self.nf, ids.len() * self.nf)?;
-        for (id, r) in ids.into_iter().zip(r.chunks_exact(self.nf)) { rows.insert(id, r.to_vec()); }
+        let n = self.span(&self.near[self.whole..]) + self.sent();
+        let r: Vec<f32> = p.be.get(&p.y, self.span(&self.near[..self.whole]) * self.nf, n * self.nf)?;
+        let mut r = &r[..];
+        for id in ids { let (a, b) = r.split_at(self.rows[id.0] * self.nf); rows.insert(id, a.to_vec()); r = b; }
         Ok(())
     }
     /// Put the other cards' rows in their places and queue what waited for them.
-    fn finish(&self, p: &Part, rows: &Rows, lim: f32, downs: bool) -> Result<()> {
+    fn finish(&self, p: &Part, rows: &Rows, lim: f32, how: Kernels) -> Result<()> {
         if self.away() == 0 { return Ok(()); }
         let (nf, [_, _, act, up, out, _], [come, gate, upper, both]) = (self.nf, self.layout(), &self.far);
         let put = |ids: Vec<(usize, usize)>, to: usize| -> Result<()> {
@@ -161,22 +210,21 @@ impl Card {
         };
         let side = |ids: &[usize], k: usize| ids.iter().map(|&i| (i, k)).collect::<Vec<_>>();
         put(side(come, 2), act)?;
-        put([side(upper, 0), side(both, 0)].concat(), act + (come.len() + gate.len()) * nf)?;
+        put([side(upper, 0), side(both, 0)].concat(), act + (self.span(come) + self.span(gate)) * nf)?;
         put(side(gate, 1), up)?;
-        put(side(both, 1), up + (gate.len() + upper.len()) * nf)?;
+        put(side(both, 1), up + (self.span(gate) + self.span(upper)) * nf)?;
         let y = |i: usize| p.y.addr() + 4 * i as u64;
-        let n = self.away() - come.len();
-        if n > 0 { p.be.swiglu_clamp(y(act + come.len() * nf), y(up), n * nf, lim)?; }
-        products(p, &self.of(self.far.iter().flatten().map(|&i| (i, 2))), downs, y(act), nf, 1, y(out + self.whole * self.nl))
+        let n = self.away() - self.span(come);
+        if n > 0 { p.be.swiglu_clamp(y(act + self.span(come) * nf), y(up), n * nf, lim)?; }
+        self.products(p, how, &self.far.iter().flatten().map(|&i| (i, 2)).collect::<Vec<_>>(), Some(act), out + self.span(&self.near[..self.whole]) * self.nl)
     }
-    /// Wait for the card and put its down rows where their experts are.
-    fn results(&self, p: &Part, y: &mut [f32]) -> Result<()> {
+    /// Wait for the card: the experts whose downs ran here, and their down rows, one expert's after another's.
+    fn results(&self, p: &Part) -> Result<(Vec<usize>, Vec<f32>)> {
         let ids: Vec<usize> = self.near[..self.whole].iter().chain(self.far.iter().flatten()).copied().collect();
-        if ids.is_empty() { return Ok(()); }
+        if ids.is_empty() { return Ok((ids, vec![])); }
         trip();
-        let r: Vec<f32> = p.be.get(&p.y, self.layout()[4], ids.len() * self.nl)?;
-        for (i, r) in ids.into_iter().zip(r.chunks_exact(self.nl)) { y[i * self.nl..(i + 1) * self.nl].copy_from_slice(r); }
-        Ok(())
+        let r = p.be.get(&p.y, self.layout()[4], self.span(&ids) * self.nl)?;
+        Ok((ids, r))
     }
 }
 
@@ -260,16 +308,12 @@ impl Dev {
         let alike = |ms: &[&Mat]| ms.len() <= IDS / 4 && ms.iter().all(|m| (m.ty, m.rows, m.cols) == (ms[0].ty, ms[0].rows, ms[0].cols) && m.scale == 1.0);
         let gates_ups = alike(&experts.iter().flat_map(|e| [&e[0], &e[1]]).collect::<Vec<_>>());
         let downs = alike(&experts.iter().map(|e| &e[2]).collect::<Vec<_>>());
-        let mut cards: Vec<(&Part, Card)> = self.parts.iter().enumerate().map(|(c, p)| (p, Card::new(c, &at, nf, nl))).filter(|(_, c)| c.runs()).collect();
-        // Every card's gates, ups, activations and downs that need nothing from another card.
-        for (p, c) in &mut cards { c.start(self, p, experts, x, lim, [gates_ups, downs]).with_context(|| format!("GPU {}: experts", p.device))?; }
-        // The rows that another card needs, then the rest.
-        let mut rows = std::collections::HashMap::new();
-        for (p, c) in &cards { c.send(p, &mut rows).with_context(|| format!("GPU {}: expert rows", p.device))?; }
-        for (p, c) in &cards { c.finish(p, &rows, lim, downs).with_context(|| format!("GPU {}: experts of several cards", p.device))?; }
-        let mut y = vec![0f32; experts.len() * nl];
-        for (p, c) in &cards { c.results(p, &mut y).with_context(|| format!("GPU {}: expert results", p.device))?; }
-        let mut ran = [experts.len() as u64, 0, cards.len() as u64, (rows.len() * 4 * nf) as u64, 0, 0];
+        let (mut y, mut cards) = (vec![0f32; experts.len() * nl], 0);
+        let moved = self.run_batch(experts, &at, vec![1; experts.len()], |_| Some(x), lim, Kernels::Token([gates_ups, downs]), &mut |ids, r| {
+            cards += 1;
+            for (i, r) in ids.into_iter().zip(r.chunks_exact(nl)) { y[i * nl..(i + 1) * nl].copy_from_slice(r); }
+        })?;
+        let mut ran = [experts.len() as u64, 0, cards, moved as u64, 0, 0];
         for e in experts {
             let on: Vec<usize> = e.iter().filter_map(|m| m.gpu.filter(|&i| i != STAGED).map(gpu_of)).collect();
             ran[1] += on.iter().any(|&c| c != on[0]) as u64;
@@ -277,6 +321,20 @@ impl Dev {
         }
         for (a, n) in RAN.iter().zip(ran) { a.fetch_add(n, Relaxed); }
         Ok(y)
+    }
+    /// Run a batch: expert i with `rows[i]` rows, its matrices on the cards `at[i]`. `done` gets every card's experts with their down rows,
+    /// once all of its work has ended. `input`: what a card still has to be given of it. Returns the bytes of rows that went to another card.
+    fn run_batch<'x>(&self, experts: &[[Mat; 3]], at: &[[usize; 3]], rows: Vec<usize>, input: impl Fn(usize) -> Option<&'x [f32]>, lim: f32, how: Kernels, done: &mut dyn FnMut(Vec<usize>, Vec<f32>)) -> Result<usize> {
+        let (nf, nl) = (experts[0][0].rows, experts[0][2].rows);
+        let mut cards: Vec<(&Part, Card)> = self.parts.iter().enumerate().map(|(c, p)| (p, Card::new(c, at, rows.clone(), nf, nl))).filter(|(_, c)| c.runs()).collect();
+        // Every card's gates, ups, activations and downs that need nothing from another card.
+        for (p, c) in &mut cards { c.start(self, p, experts, input(p.index), lim, how).with_context(|| format!("GPU {}: experts", p.device))?; }
+        // The rows that another card needs, then the rest.
+        let mut rows = Rows::new();
+        for (p, c) in &cards { c.send(p, &mut rows).with_context(|| format!("GPU {}: expert rows", p.device))?; }
+        for (p, c) in &cards { c.finish(p, &rows, lim, how).with_context(|| format!("GPU {}: experts of several cards", p.device))?; }
+        for (p, c) in &cards { let (ids, r) = c.results(p).with_context(|| format!("GPU {}: expert results", p.device))?; done(ids, r); }
+        Ok(rows.values().map(|r| 4 * r.len()).sum())
     }
 }
 
