@@ -930,7 +930,6 @@ pub(crate) mod dev {
     /// Whether device address `a` lies in the expert arena.
     fn in_tier(a: u64) -> bool { tier().is_some_and(|t| t.lock().unwrap_or_else(|e| e.into_inner()).holds(a)) }
     mod attn;
-    #[expect(dead_code, reason = "decode and prompts use the rest next")]
     pub(in crate::deepseek) mod exact;
     mod gdn;
     mod rows;

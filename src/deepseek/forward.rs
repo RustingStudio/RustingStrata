@@ -348,7 +348,7 @@ impl<'a> DsModel<'a> {
             let mut x = xn[0].clone();
             for _ in extra { x.extend(&nrms[0]); x.resize(x.len() + w - nrms[0].len(), 0.0); }
             let ms: Vec<Mat<'a>> = std::iter::once(h.f).chain(extra.iter().copied()).collect();
-            let y = matvec_many(&ms, &x, w);
+            let y = self.many(&ms, &x, w)?;
             let mut at = 0;
             let mut ys: Vec<Vec<f32>> = ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect();
             (ys.remove(0), ys)
@@ -454,6 +454,7 @@ impl<'a> DsModel<'a> {
         shape(p0, il, "attention", qr.len() / ql, nh * hd);
         // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
         if nt == 1 && !self.dumps() && let Some(y) = self.attn_chain(il, p0, &qr) { return Ok(y); }
+        if nt == 1 && self.exact.is_some() { return self.attn_again(il, p0, nt, |m| m.attn_chain(il, p0, &qr)); }
         let optimize = nt > 1 && !self.dumps();
         if self.prefill_chain_enabled && optimize && nt == 512 {
             let result = self.prefill_chain(il, p0, &qr, dest);
@@ -692,6 +693,13 @@ impl<'a> DsModel<'a> {
             side.push((g, u, d, w));
         }
         PROF[3].fetch_add(1000 * on_gpu.iter().filter(|x| x.0.gpu.is_some_and(|i| i != u32::MAX)).count() as u64, std::sync::atomic::Ordering::Relaxed);
+        // On the cards alone, with one card's kernels: the host's activation rounds otherwise.
+        if self.exact.is_some() {
+            let y = self.ffn_exact(il, cur, &on_gpu);
+            PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            return y;
+        }
         // The shared expert rides with the routed ones on the GPU (weight 1) when it has their shape and clamp: no
         // round trips of its own. A trace keeps it apart, for its own dump.
         let apart = self.trace || super::mat::dev_info().is_none() || cfg.n_shared != 1 || lim != cfg.clamp_shexp[il]
@@ -817,6 +825,66 @@ impl<'a> DsModel<'a> {
         let Some(why) = super::mat::dev::exact::broken() else { return Ok(()) };
         self.reset();
         anyhow::bail!("{why}")
+    }
+
+    /// `matvec_many`; with `exact` only in one batch on the cards, else the step fails.
+    fn many(&self, ms: &[Mat], x: &[f32], xs: usize) -> Result<Vec<f32>, Failed> {
+        if self.exact.is_none() { return Ok(matvec_many(ms, x, xs)); }
+        super::mat::matvec_many_opt(ms, x, xs).ok_or_else(|| {
+            super::mat::dev::exact::fail("a GPU refused a decode step's matrices".into());
+            Failed
+        })
+    }
+
+    /// `rows`, a single row through `many`.
+    fn rows(&self, ms: &[Mat], xs: &[&[f32]]) -> Result<Vec<Vec<f32>>, Failed> {
+        if self.exact.is_none() || xs.len() != 1 { return Ok(rows(ms, xs)); }
+        let y = self.many(ms, xs[0], 0)?;
+        let mut at = 0;
+        Ok(ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect())
+    }
+
+    /// The attention of the `nt` tokens at `p0..` once more, by `run`, after giving up expert slots for its key rows and buffers. Refused again, the prompt or
+    /// step fails. No expert has been looked up for this layer yet, so no address of a slot is held.
+    fn attn_again(&mut self, il: usize, p0: usize, nt: usize, run: impl FnOnce(&mut Self) -> Option<Vec<f32>>) -> Result<Vec<f32>, Failed> {
+        let (d, nh) = (self.card[il], self.cfg.n_head);
+        let g = &self.gkv[d];
+        // What `mla_with` puts side by side, with the lists of keys; the attention of one token takes less.
+        let keys = self.key_lists(il, p0, nt).map_or(0, |l| l.1);
+        let scratch = 4 * nt * nh * (g.w + g.vd) + 4 * nt * (keys + 1) + 64;
+        // Once for everything it lacks, and not on a card that could not say its work has ended. What the kernel allocates itself is less.
+        let room = super::mat::dev::get().is_some_and(|dev| {
+            let mut dev = dev.lock().unwrap();
+            let lacks = dev.attention_lacks(d, &**g as *const Gkv as usize, g.rows.len() / g.w, 2 * g.w, scratch);
+            dev.give_up_slots(d, lacks.max(super::mat::dev::SLOT))
+        });
+        if room && let Some(y) = run(self) { return Ok(y); }
+        super::mat::dev::exact::fail(format!("GPU {} refused the attention of layer {il}", self.card[il]));
+        Err(Failed)
+    }
+
+    /// The end of `ffn` with `exact`: the routed experts and the shared one on their cards, summed on the host in the router's order, the
+    /// shared one last, as `ffn` sums a batch of one card.
+    fn ffn_exact(&self, il: usize, cur: &[f32], routed: &[(Mat, Mat, Mat, f32)]) -> Result<Vec<f32>, Failed> {
+        let (l, n, lim, lim_sh) = (&self.layers[il], self.cfg.n_embd, self.cfg.clamp_exp[il], self.cfg.clamp_shexp[il]);
+        let mut experts: Vec<[Mat; 3]> = routed.iter().map(|e| [e.0, e.1, e.2]).collect();
+        let joins = self.cfg.n_shared == 1 && lim == lim_sh;
+        if joins { experts.push([l.gsh, l.ush, l.dsh]); }
+        let mut out = vec![0f32; n];
+        let y = super::mat::dev::get().unwrap().lock().unwrap().experts_exact(&experts, cur, lim);
+        match y {
+            Ok(y) => for (d, w) in y.chunks_exact(n).zip(routed.iter().map(|e| e.3).chain([1.0])) {
+                for (o, v) in out.iter_mut().zip(d) { *o += w * v; }
+            },
+            Err(e) => { super::mat::dev::exact::fail(format!("{e:#}")); return Err(Failed); }
+        }
+        if joins { return Ok(out); }
+        // A shared expert of another width or clamp runs apart, as on one card.
+        let y = self.many(&[l.gsh, l.ush], cur, 0)?;
+        let (g, u) = y.split_at(l.gsh.rows);
+        let a: Vec<f32> = g.iter().zip(u).map(|(g, u)| act(*g, *u, lim_sh)).collect();
+        for (o, v) in out.iter_mut().zip(self.many(&[l.dsh], &a, 0)?) { *o += v; }
+        Ok(out)
     }
 
     /// Whether the shared expert of layer `il` runs in the batch of a chunk's routed ones, where it lies on a card: one type a projection, and
@@ -1225,7 +1293,7 @@ impl<'a> DsModel<'a> {
                 if text.len() == 1 { fill((0, &mut rs[..])); }
                 else { rs.par_chunks_mut(kvw.cols).enumerate().for_each(fill); }
                 shape(p0, il, "engram", rs.len() / kvw.cols, kvw.cols);
-                let kv = rows(&[kvw], &rs.chunks_exact(kvw.cols).collect::<Vec<_>>()).swap_remove(0);
+                let kv = self.rows(&[kvw], &rs.chunks_exact(kvw.cols).collect::<Vec<_>>())?.swap_remove(0);
                 for (&i, kv) in text.iter().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, &mut xs[i - start]); }
                 prof(6, t);
                 if nt == 1 { self.tr("engram_out", il as i32, &xs[0]); }
@@ -1316,7 +1384,7 @@ impl<'a> DsModel<'a> {
             shape(p0, self.cfg.n_layer, "hc_out", 1, cur.len());
             shape(p0, self.cfg.n_layer, "result_norm", 1, nrm.len());
             shape(p0, self.cfg.n_layer, "head", 1, logits.len());
-            self.out_w.matvec(&nrm, &mut logits);
+            if self.exact.is_some() { logits = self.many(&[self.out_w], &nrm, 0)?; } else { self.out_w.matvec(&nrm, &mut logits); }
             if nt == 1 { self.tr("result_output", -1, &logits); }
             logits
         } else { vec![] };
@@ -1326,6 +1394,10 @@ impl<'a> DsModel<'a> {
             let g = |i: usize| PROF[i].swap(0, Relaxed) as f64 / 1e3;
             if let Some(d) = super::mat::dev::get() {
                 d.lock().unwrap().profile_parts(if self.gkv.is_empty() { &[] } else { &self.card });
+            }
+            if self.exact.is_some() && nt == 1 {
+                let [experts, split, cards, rows, held, staged] = super::mat::dev::exact::RAN.each_ref().map(|c| c.swap(0, Relaxed));
+                eprintln!("DS_REPRODUCIBLE {p0} experts {experts} split {split} cards {cards} bytes of rows moved {rows} of matrices held {held} staged {staged}");
             }
             let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
             eprintln!("{nt} tok at {p0}: disk_read_MB {} prof ms: route {:.1} experts {:.1} shexp {:.1} attn {:.1} hc {:.1} engram {:.1} head {:.1} gpu-round-trips {} vram-expert-lookups hit {} miss {} total {:.1}",
