@@ -1,0 +1,10 @@
+#version 460
+layout(local_size_x=256) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args { U16 src; U16 dst; uint base; uint mode; } p;
+void main(){
+    uint t=gl_WorkGroupID.x, j=gl_WorkGroupID.y*256+gl_LocalInvocationID.x;
+    uint pos=t<4 ? t : p.base+t-4;
+    float value=ldkv(p.src,pos*512+j,256,p.mode);
+    p.dst.v[t*512+j]=uint16_t(packHalf2x16(vec2(value,0)));
+}

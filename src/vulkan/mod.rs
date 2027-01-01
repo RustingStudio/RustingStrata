@@ -136,6 +136,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("shared_center", spv!("shared_center.spv")),
     ("shared_fold", spv!("shared_fold.spv")),
     ("shared_global", spv!("shared_global.spv")),
+    ("shared_keep", spv!("shared_keep.spv")),
     ("shared_merge", spv!("shared_merge.spv")),
     ("shared_output", spv!("shared_output.spv")),
     ("shared_pack", spv!("shared_pack.spv")),

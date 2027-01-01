@@ -16,6 +16,33 @@ const PLANES: usize = 20;
 const LAYERS: [usize; 10] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39];
 const SINKS: usize = 4;
 const TAIL: usize = 128;
+// The encoder reads the native attention cache in place. Each quantized
+// head stores 256 codes followed by eight half-precision scale factors.
+#[derive(Clone, Copy)]
+struct Input {
+    mode: u32,
+    bytes: usize,
+}
+
+impl Input {
+    fn new(model: &GpuModel<'_>) -> Result<Self> {
+        let mode = model.kv_kind.0.parse::<u32>()?;
+        let bytes = match mode {
+            0 => ROW,
+            1 => WIDTH + WIDTH / 16,
+            2 => WIDTH / 2 + WIDTH / 16,
+            _ => anyhow::bail!("unsupported codec input format"),
+        };
+        ensure!(
+            model.kv_kind.0 == model.kv_kind.1
+                && model.gpu.kv_words(WIDTH, 256) * 2 == bytes
+                && model.gpu.kv_words_v(WIDTH, 256) * 2 == bytes,
+            "codec input must use matching F16, Q8 or Q4 keys and values"
+        );
+        Ok(Self { mode, bytes })
+    }
+}
+
 pub struct Codec {
     data: Vec<u8>,
     fingerprint: (u64, u64),
@@ -219,8 +246,9 @@ impl GpuModel<'_> {
                 && self.layers.len() == c.n_layer
                 && self.ctx <= 524288 + 1024
                 && std::env::var_os("STRATA_NO_GRAPH").is_some(),
-            "--kv-codec needs one CUDA or Vulkan device, one slot and the unmodified Qwen4 model with contiguous F16 KV"
+            "--kv-codec needs one CUDA or Vulkan device, one slot and the unmodified Qwen4 model with contiguous F16, Q8 or Q4 KV"
         );
+        let input = Input::new(self)?;
         let index = self.qsa.as_ref().context("missing QSA indexer")?;
         ensure!(
             index.sst == 2053 && index.top == 512,
@@ -234,8 +262,8 @@ impl GpuModel<'_> {
                         && (self.gpu.name() == "cuda" || !crate::host_attn::on_host(il))
                         && [kc, vc]
                             .iter()
-                            .all(|v| v.len() == 1 && v[0].len() == self.ctx * ROW),
-                    "--kv-codec needs single-slot F16 device KV at layer {il}"
+                            .all(|v| v.len() == 1 && v[0].len() == self.ctx * input.bytes),
+                    "--kv-codec needs single-slot contiguous KV at layer {il}"
                 );
             } else {
                 ensure!(!LAYERS.contains(&il), "unexpected attention layout");
@@ -256,6 +284,7 @@ impl GpuModel<'_> {
             self.pos > SINKS + TAIL && self.pos < self.ctx,
             "invalid codec prompt length"
         );
+        let input = Input::new(self)?;
         self.gpu.sync()?;
         self.gpu.graph_clear()?;
         let mut guard = Restore {
@@ -265,8 +294,28 @@ impl GpuModel<'_> {
         let m = &mut *guard.model;
         let mut restore_budget = None;
         let result = (|| {
+            // The first pair must be encoded before any input buffers can
+            // be released. Borrow expert slots for that peak when necessary.
+            // The default load margin already covers small prompts. Do not
+            // rebuild multi-GiB pools to reserve that space a second time.
+            let keep = shared::packing_reserve(m.pos)
+                + if crate::backend::margin_floor() || m.pos >= 131_072 {
+                    m.vram_margin
+                } else {
+                    0
+                };
+            if m.gpu.mem_info()?.0 < keep
+                && m.pf_arena.is_none()
+                && let Some(cache) = m.cache.as_ref()
+                && cache.can_resize_pools()
+                && !cache.indirect()
+                && !cache.fully_resident()
+            {
+                restore_budget = Some(cache.slot_bytes_total());
+                m.vram_reserve(Some(keep))?;
+            }
             let free_before = m.gpu.mem_info()?.0;
-            let d = shared::Direct::compact(m, &codec.data)?;
+            let d = shared::Direct::compact(m, &codec.data, input)?;
             let bytes = d.bytes();
             m.qwen4_direct = Some(Box::new(d));
             // The contiguous expert cache must be rebuilt to change size.
@@ -281,11 +330,11 @@ impl GpuModel<'_> {
                 let free = m.gpu.mem_info()?.0;
                 let gain = free.saturating_sub(free_before.max(m.vram_margin));
                 // Leave room for the growing reply and for transient allocations.
-                let extra = (gain * 3 / 4).min(m.pos * ROW * PLANES * 3 / 4);
+                let extra = (gain * 3 / 4).min(m.pos * input.bytes * PLANES * 3 / 4);
                 if extra >= 512 << 20 {
                     let before = cache.slot_bytes_total();
                     let slots = cache.slots();
-                    restore_budget = Some(before);
+                    restore_budget.get_or_insert(before);
                     super::finish_cache_update(
                         &*m.gpu,
                         cache.resize_for_codec(m.m, &*m.gpu, before + extra, &mut m.ledger),
@@ -319,8 +368,8 @@ impl GpuModel<'_> {
         for il in LAYERS {
             if let Mixer::Attn { kc, vc, .. } = &mut m.layers[il].mixer {
                 for buf in [&mut kc[0], &mut vc[0]] {
-                    if buf.len() != m.ctx * ROW {
-                        *buf = super::kv_alloc(&*m.gpu, il, m.ctx * ROW, false)?;
+                    if buf.len() != m.ctx * input.bytes {
+                        *buf = super::kv_alloc(&*m.gpu, il, m.ctx * input.bytes, false)?;
                     }
                 }
             }

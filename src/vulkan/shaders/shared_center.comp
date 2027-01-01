@@ -1,7 +1,7 @@
 #version 460
 layout(local_size_x=256) in;
 #include "shared_kv.glsl"
-layout(push_constant) uniform Args { U16 src; F32 mean; F32 dst; uint start; uint key; } p;
+layout(push_constant) uniform Args { U16 src; F32 mean; F32 dst; uint start; uint key; uint mode; } p;
 void main(){
     uint i=gl_LocalInvocationID.x, j=gl_WorkGroupID.y*256+i, t=gl_WorkGroupID.x, pos=p.start+t;
     float bias=p.mean.v[j];
@@ -10,5 +10,5 @@ void main(){
         rope_cs(float(pos),KV_FREQ,i&31u,sn,cs);
         bias=bias*cs+(i<32 ? -sn : sn)*p.mean.v[j^32u];
     }
-    p.dst.v[t*512+j]=unpackHalf2x16(uint(p.src.v[pos*512+j])).x-bias;
+    p.dst.v[t*512+j]=ldkv(p.src,pos*512+j,256,p.mode)-bias;
 }

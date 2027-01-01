@@ -26,9 +26,25 @@ __device__ float rotated(const float *mean, int i, int pos) {
     sincos((double)pos*pow(1.e7,-(double)(i&31)/32.),&sn,&cs);
     return mean[i]*(float)cs + (i&32 ? 1.f:-1.f)*mean[i^32]*(float)sn;
 }
-extern "C" __global__ void shared_center(const H *src,const float *mean,float *out,int start,int key) {
+// Same head-major byte layout and half rounding as ldkv in kernels.cu.
+// Only the sinks and tail are materialized. Other values feed the current tile.
+__device__ H read_input(const H *src, unsigned index, unsigned mode) {
+    if(mode==0)return src[index];
+    unsigned col=index%256, bytes=mode==1?256:128;
+    const U *head=(const U*)src+(index/256)*(bytes+16);
+    float scale=to_float(((const H*)(head+bytes))[col/32]);
+    int q=mode==1?(int)((const signed char*)head)[col]
+                 :(int)((head[col/2]>>((col&1)*4))&15)-8;
+    return to_half(scale*q);
+}
+extern "C" __global__ void shared_keep(const H *src,H *dst,unsigned base,unsigned mode) {
+    unsigned t=blockIdx.x,col=blockIdx.y*256+threadIdx.x;
+    unsigned pos=t<4?t:base+t-4;
+    dst[t*512+col]=read_input(src,pos*512+col,mode);
+}
+extern "C" __global__ void shared_center(const H *src,const float *mean,float *out,int start,int key,unsigned mode) {
     int col=blockIdx.y*256+threadIdx.x, pos=start+blockIdx.x;
-    out[blockIdx.x*512+col]=to_float(src[pos*512+col])-(key?rotated(mean,col,pos):mean[col]);
+    out[blockIdx.x*512+col]=to_float(read_input(src,pos*512+col,mode))-(key?rotated(mean,col,pos):mean[col]);
 }
 extern "C" __global__ void shared_pack(const float *src,U *dst,int start,unsigned width) {
     int j=blockIdx.x*blockDim.x+threadIdx.x;

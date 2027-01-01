@@ -4441,13 +4441,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let kv_codec = host.kv_codec.as_deref().map(|file| {
                 anyhow::ensure!(host.parallel == 1 && engine.device.len() <= 1 && engine.mtp() == 0
                     && engine.aux_model_path().is_none() && engine.lora.is_empty()
-                    && matches!(engine.kv.as_str(), "auto" | "f16") && engine.k.is_none() && engine.v.is_none()
+                    && matches!(engine.kv.as_str(), "auto" | "f16" | "q8" | "q4") && engine.k.is_none() && engine.v.is_none()
                     && !engine.kv_stream && matches!(engine.backend.as_deref(), None | Some("cuda" | "vulkan"))
                     && (engine.kv_host.is_none() || engine.backend.as_deref()!=Some("vulkan")),
-                    "--kv-codec needs one CUDA or Vulkan device, --parallel 1, F16 KV and no adapters or drafts");
+                    "--kv-codec needs one CUDA or Vulkan device, --parallel 1, F16, Q8 or Q4 KV and no adapters or drafts");
                 engine.gpu = true;
                 engine.cpu_fallback = false;
-                engine.kv = "f16".into();
+                if engine.kv == "auto" { engine.kv = "q8".into(); }
                 engine.mtp = Some(0);
                 rusting_strata::gpu_model::qwen4_codec::Codec::load(file)
                     .with_context(|| format!("loading --kv-codec {}", file.display()))
@@ -7652,7 +7652,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     if let Some(codec) = &s.kv_codec {
         let Runner::Gpu(gpu) = &r else { anyhow::bail!("--kv-codec requires CUDA or Vulkan") };
         gpu.validate_codec(codec)?;
-        say!("KV codec: Q4SHR001, 2048 bytes per historical token, fresh F16 prefill per request");
+        say!("KV codec: Q4SHR001, 2048 bytes per historical token, fresh {} prefill per request", engine.kv);
     }
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
     #[cfg(feature = "cvec")]

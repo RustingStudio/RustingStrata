@@ -9,6 +9,15 @@ pub(super) const SIZE: usize = DEC + 4 * (W * (G + B) + 5 * G * B);
 const TILE: usize = 1024;
 const CELLS: usize = 2052;
 
+pub(super) fn packing_reserve(pos: usize) -> usize {
+    // All weights, the global and first residual bands, two projection
+    // tiles, the initial reply buffers, and room for the BLAS workspace.
+    SIZE + (pos - SINKS - TAIL) * (G + B) / 2
+        + TILE * (WIDTH + B) * 4
+        + (SINKS + TAIL + 256) * ROW * PLANES
+        + (128 << 20)
+}
+
 pub(in crate::gpu_model) struct Direct {
     fold: Kernel,
     phases: Kernel,
@@ -32,6 +41,8 @@ pub(in crate::gpu_model) struct Direct {
 }
 
 struct Encoder<'a> {
+    input: Input,
+    keep: Kernel,
     project: Projector<'a>,
     center: Kernel,
     pack: Kernel,
@@ -85,7 +96,8 @@ impl Encoder<'_> {
                     mean + (p * WIDTH * 4) as u64,
                     self.x.addr(),
                     start as i32,
-                    (p % 2 == 0) as i32
+                    (p % 2 == 0) as i32,
+                    self.input.mode
                 );
                 let offset = if band.is_some() {
                     W * G + p * WIDTH * B
@@ -120,7 +132,7 @@ impl Encoder<'_> {
 }
 
 impl Direct {
-    pub(super) fn compact(model: &mut GpuModel<'_>, data: &[u8]) -> Result<Self> {
+    pub(super) fn compact(model: &mut GpuModel<'_>, data: &[u8], input: Input) -> Result<Self> {
         let c = &model.m.cfg;
         ensure!(
             c.q_gate
@@ -140,6 +152,8 @@ impl Direct {
         let weights = g.alloc(DEC)?;
         g.put(&data[..DEC], &weights, 0)?;
         let enc = Encoder {
+            input,
+            keep: module.load_function("shared_keep")?,
             project: match &module {
                 Program::Cuda(stream, _) => Projector::Cuda(CudaBlas::new(stream.clone())?),
                 Program::Vulkan => Projector::Vulkan(g.vulkan_device().unwrap()),
@@ -165,8 +179,18 @@ impl Direct {
             };
             for raw in [&mut kc[0], &mut vc[0]] {
                 let b = g.alloc((TAIL + SINKS + (model.ctx - model.pos).min(256)) * ROW)?;
-                g.dtod(raw, 0, &b, 0, SINKS * ROW)?;
-                g.dtod(raw, base * ROW, &b, SINKS * ROW, TAIL * ROW)?;
+                launch!(
+                    enc,
+                    g,
+                    keep,
+                    SINKS + TAIL,
+                    2,
+                    256,
+                    raw.addr(),
+                    b.addr(),
+                    base as u32,
+                    input.mode
+                );
                 exact.push(b);
                 src.push(std::mem::replace(raw, empty.clone()));
             }
@@ -395,8 +419,84 @@ fn vulkan_packed_attention_matches_explicit_rows() -> Result<()> {
     check_attention(&crate::vulkan::Vk::new(0)?)
 }
 #[cfg(test)]
+fn check_inputs(g: &dyn Backend, module: &Program) -> Result<()> {
+    struct Read {
+        keep: Kernel,
+        center: Kernel,
+    }
+    let read = Read {
+        keep: module.load_function("shared_keep")?,
+        center: module.load_function("shared_center")?,
+    };
+    let zero = g.alloc(WIDTH * 4)?;
+    g.put(&[0f32; WIDTH], &zero, 0)?;
+    for mode in 0u32..=2 {
+        // Six positions, skip position 4 when retaining the suffix.
+        let mut bytes = vec![];
+        let mut expected = vec![];
+        for head in 0..12 {
+            let swap = head % 3 == 0;
+            let values = if swap {
+                [0x3e00u16, 0xbc00]
+            } else {
+                [0xbc00, 0x3e00]
+            };
+            let half = values.repeat(128);
+            expected.extend_from_slice(&half);
+            match mode {
+                0 => bytes.extend(half.iter().flat_map(|x| x.to_le_bytes())),
+                1 => bytes.extend(if swap { [3u8, 254] } else { [254u8, 3] }.repeat(128)),
+                _ => bytes.extend([if swap { 0x6b } else { 0xb6 }; 128]),
+            }
+            if mode != 0 {
+                bytes.extend([0u8, 0x38].repeat(8)); // 0.5 per 32 values
+            }
+        }
+        let src = g.alloc(bytes.len())?;
+        g.put(&bytes, &src, 0)?;
+        let exact = g.alloc(5 * ROW)?;
+        let tile = g.alloc(2 * WIDTH * 4)?;
+        launch!(
+            read,
+            g,
+            keep,
+            5,
+            2,
+            256,
+            src.addr(),
+            exact.addr(),
+            5u32,
+            mode
+        );
+        launch!(
+            read,
+            g,
+            center,
+            2,
+            2,
+            256,
+            src.addr(),
+            zero.addr(),
+            tile.addr(),
+            4i32,
+            0i32,
+            mode
+        );
+        let got = g.get::<u16>(&exact, 0, 5 * WIDTH)?;
+        assert_eq!(&got[..4 * WIDTH], &expected[..4 * WIDTH]);
+        assert_eq!(&got[4 * WIDTH..], &expected[5 * WIDTH..]);
+        let got = g.get::<f32>(&tile, 0, 2 * WIDTH)?;
+        for (&value, &bits) in got.iter().zip(&expected[4 * WIDTH..]) {
+            assert_eq!(value, if bits == 0xbc00 { -1.0 } else { 1.5 });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn check_attention(g: &dyn Backend) -> Result<()> {
     let module = Program::new(g)?;
+    check_inputs(g, &module)?;
     let upload = |x: &[f32]| -> Result<Buf> {
         let b = g.alloc(x.len() * 4)?;
         g.put(x, &b, 0)?;

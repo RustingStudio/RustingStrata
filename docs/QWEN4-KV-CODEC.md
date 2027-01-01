@@ -30,18 +30,35 @@ Open [the chat page](http://127.0.0.1:8080) or use the
 logs the number of packed historical tokens and the cache size when
 decode starts. Remove `--kv-codec` to return to regular serving.
 
+## Choose a prefill cache
+
+The GGUF name describes model weights. The `--kv` flag independently selects
+the cache used while reading the prompt. With `--kv-codec` the default is Q8.
+
+| Prefill cache | Bytes per prompt token across ten attention layers |
+|---|---:|
+| `--kv q8` (default) | 10,880 |
+| `--kv q4` | 5,760 |
+| `--kv f16` | 20,480 |
+
+After prefill the encoder reads those buffers directly in tiles of up to
+1,024 positions. Q8 and Q4 never expand into a full F16 cache. The encoder
+packs older positions into 2,048 bytes each. It copies the first four and
+last 128 positions into F16 for decode. This preserves the precision of
+the prefill cache, including any quantization error. Reply tokens use F16.
+Prompts of 132 tokens or fewer use the selected cache without packing.
+
 ## When it helps
 
-- The full prompt must fit in F16 during prefill. The server processes
-  the whole conversation on each turn. Repeated turns lose prefix reuse.
-- The first four and last 128 prompt tokens stay in F16. Shorter prompts
-  stay entirely in F16. New reply tokens use F16 and the cache grows
-  as the answer gets longer.
+- Allow space for the selected prefill cache and packing workspace. The
+  server processes the whole conversation on each turn without prefix reuse.
+- Q4 prefill uses the least memory. Check accuracy on your own prompts,
+  especially with codecs calibrated on F16 rows.
 - Small prompts can take more space because of the decoder weights.
   The measured memory savings apply to the KV cache during decode.
   Total VRAM also includes model weights, expert storage and recurrent state.
-- Use one CUDA or Vulkan device, one slot and text requests. Keep F16 KV and
-  leave speculative decoding, LoRA and KV streaming off. Only CUDA supports
+- Use one CUDA or Vulkan device, one slot and text requests. Leave
+  speculative decoding, LoRA and KV streaming off. Only CUDA supports
   placing some prefill layers in system RAM with `--kv-host`.
   A different quantization requires its own [matching codec](https://huggingface.co/collections/rusting-studio/specific-codecs-6b380a3299d3dc65db53730f).
 

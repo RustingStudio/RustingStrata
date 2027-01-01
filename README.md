@@ -30,7 +30,8 @@ See the [support table](docs/MODELS.md#architectures) for GPU compatibility, dec
 - Qwen4-35B-A3B [UD-Q5_K_M](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q5-K-M-codec)
 
 Match the codec to your GGUF. Older prompt tokens use 2 KiB each during decode, down from 20 KiB in F16.
-Prefill still uses F16. Short prompts can use more memory, and accuracy and speed can change.
+Codec prefill defaults to Q8. Use `--kv q4` to save more space or `--kv f16` for the original path.
+Short prompts can use more memory, and accuracy and speed can change.
 
 ## Install
 
