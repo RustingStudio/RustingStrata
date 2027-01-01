@@ -599,8 +599,9 @@ fn decode_tokens(
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
         tok.next_piece(out, shown).unwrap_or_default().is_none_or(|s| piece(&s))
     };
+    let mut next_opt: Option<u32> = None;
     while out.len() < n {
-        let next = crate::grammar::greedy(lim, &mut logits);
+        let next = next_opt.take().unwrap_or_else(|| crate::grammar::greedy(lim, &mut logits));
         if eos.contains(&next) { return (out, true); }
         out.push(next);
         if !emit(&out, &mut shown) { break; }
@@ -630,8 +631,12 @@ fn decode_tokens(
                 continue;
             }
         }
-        logits = m.step(next);
-        if !has_drafter { m.take_pending_feats(); }
+        if lim.is_none() && !has_drafter {
+            next_opt = Some(m.step_greedy(next));
+        } else {
+            logits = m.step(next);
+            if !has_drafter { m.take_pending_feats(); }
+        }
     }
     (out, false)
 }

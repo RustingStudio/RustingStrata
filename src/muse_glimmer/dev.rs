@@ -7,7 +7,7 @@
 //! reads its whole history every token, so its cache grows with the conversation: in VRAM while there is room, then,
 //! layer by layer, in pinned host memory the kernels read over PCIe. Keeping only the newest rows of such a layer in
 //! VRAM would save nothing: the bytes read over PCIe are the bytes that do not fit, whichever layers they belong to.
-use crate::backend::{ATT_SPLITS, Backend, Buf};
+use crate::backend::{ATT_SPLITS, Backend, Buf, GemvInput, GpuTensor, SAME_X};
 use crate::deepseek::mat::{Mat, dev::{Dev, STAGED}};
 use super::forward::MuseConfig;
 
@@ -46,6 +46,8 @@ pub(super) struct MuseDev {
     part: Vec<Option<Buf>>,
     /// Four rows of logits on `out_part`.
     logits: Buf,
+    /// Up to four greedy argmax token IDs on `out_part`.
+    amax: Buf,
     /// Bytes of a K and of a V row.
     row: (usize, usize),
     /// Bytes of global K/V that may sit in VRAM (`STRATA_MUSE_KV_MB`).
@@ -63,16 +65,25 @@ fn grown(rows: usize, need: usize, ctx: usize) -> usize {
     (rows + rows / 2).max(need).next_multiple_of(ROWS0).min(ctx.max(need))
 }
 
-/// Floats of the scratch sections for `nt` tokens: x, normed x (then a layer's output), q, gate, attention, k, v, FFN
-/// gate, up.
-fn sections(cfg: &MuseConfig, nt: usize) -> [usize; 9] {
+/// Bytes a `quant_xq` / `rms_norm_q` / `swiglu_q` Q8_32 activation buffer takes for `rows` rows of `width` floats.
+fn xq_bytes(width: usize, rows: usize) -> usize { rows * (width + width.div_ceil(32) * 4) }
+
+/// Byte sizes of the scratch sections for `nt` tokens: x, normed x (then a layer's output), q, gate, attention, k, v,
+/// FFN gate, up, and Q8_32 activation scratch for decode GEMVs (up to four tokens at a time).
+fn section_bytes(cfg: &MuseConfig, nt: usize) -> [usize; 10] {
     let (n, qw, kvw) = (cfg.n_embd, cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim);
-    [n, n, qw, qw, qw, kvw, kvw, cfg.n_ff, cfg.n_ff].map(|w| w * nt)
+    let xq = xq_bytes(n.max(cfg.n_ff).max(qw), nt.min(4));
+    [4 * n * nt, 4 * n * nt, 4 * qw * nt, 4 * qw * nt, 4 * qw * nt, 4 * kvw * nt, 4 * kvw * nt, 4 * cfg.n_ff * nt, 4 * cfg.n_ff * nt, xq]
 }
 
 /// Bytes of scratch a chunk of `nt` tokens takes.
 pub(super) fn scratch_bytes(cfg: &MuseConfig, nt: usize) -> usize {
-    sections(cfg, nt).iter().map(|n| (4 * n).next_multiple_of(16)).sum()
+    section_bytes(cfg, nt).iter().map(|n| n.next_multiple_of(16)).sum()
+}
+
+enum HeadOut {
+    Logits(Vec<f32>),
+    Argmax(u32),
 }
 
 /// Return the single non-staged GPU part holding every matrix in `ms`, or `None` if any matrix is missing/staged or split.
@@ -149,6 +160,7 @@ impl MuseDev {
             norms, out_norm: d.small_f32_on(out_part, out_norm)?, layer_part, out_part, kv: vec![], base: 0,
             steps, part,
             logits: out_be.zeros::<f32>(4 * out_w.rows).ok()?,
+            amax: out_be.zeros::<u32>(4).ok()?,
             row, vram_max,
         };
         // The window layers first: their size is fixed, and every token reads them whole.
@@ -273,14 +285,33 @@ impl MuseDev {
     /// output rows of each layer in `capture`, in layer order.
     #[allow(clippy::too_many_arguments)]
     pub fn forward(&mut self, d: &Dev, cfg: &MuseConfig, layers: &[LayerRef], out_w: &Mat, x: &[f32], p0: usize, nt: usize,
-                   verify: bool, rows: std::ops::Range<usize>, capture: &[usize], mut captured: impl FnMut(Vec<f32>)) -> anyhow::Result<Vec<f32>> {
+                   verify: bool, rows: std::ops::Range<usize>, capture: &[usize], captured: impl FnMut(Vec<f32>)) -> anyhow::Result<Vec<f32>> {
+        match self.forward_inner(d, cfg, layers, out_w, x, p0, nt, verify, rows, false, capture, captured)? {
+            HeadOut::Logits(v) => Ok(v),
+            HeadOut::Argmax(_) => unreachable!(),
+        }
+    }
+
+    /// Single-token greedy step on the GPU: runs the full forward and `argmax_rows` on the head logits, reading back
+    /// only the winning token ID (4 bytes). Valid whenever `logit_scale > 0` (softcap is strictly monotonic).
+    pub fn forward_argmax(&mut self, d: &Dev, cfg: &MuseConfig, layers: &[LayerRef], out_w: &Mat, x: &[f32], p0: usize) -> anyhow::Result<u32> {
+        match self.forward_inner(d, cfg, layers, out_w, x, p0, 1, false, 0..1, true, &[], |_| {})? {
+            HeadOut::Argmax(id) => Ok(id),
+            HeadOut::Logits(_) => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(&mut self, d: &Dev, cfg: &MuseConfig, layers: &[LayerRef], out_w: &Mat, x: &[f32], p0: usize, nt: usize,
+                     verify: bool, rows: std::ops::Range<usize>, argmax: bool, capture: &[usize], mut captured: impl FnMut(Vec<f32>)) -> anyhow::Result<HeadOut> {
         use anyhow::Context;
         self.make_room(d, cfg, p0, nt)?;
         let (n, nh, nkv, hd) = (cfg.n_embd, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
         let (qw, kvw) = (nh * hd, nkv * hd);
         let decode = verify || nt <= 4;
         anyhow::ensure!(!decode || nt <= STEPS, "a verify batch of {nt} tokens (at most {STEPS})");
-        let sizes = sections(cfg, nt).map(|n| 4 * n);
+        anyhow::ensure!(!argmax || rows.len() == 1, "forward_argmax expects 1 output row, got {}", rows.len());
+        let sizes = section_bytes(cfg, nt);
         let row_of = |start: usize| (0..nt.min(STEPS)).flat_map(move |t| [(start + t) as i32, 0]);
         let mut steps_data: Vec<i32> = row_of(p0).collect();
         steps_data.resize(2 * STEPS, 0);
@@ -290,12 +321,20 @@ impl MuseDev {
         }
         let scale = 1.0 / (hd as f32).sqrt();
         let mut cur_p: Option<usize> = None;
-        let mut cur_scr: Option<(Buf, [u64; 9])> = None;
+        let mut cur_scr: Option<(Buf, [u64; 10])> = None;
+        // Pending post-FFN residual (`na`) from the previous layer on `cur_p`, fused into the next `rms_norm_q`.
+        let mut res = 0u64;
         for (il, l) in layers.iter().enumerate() {
             let p = self.layer_part[il];
             if cur_p != Some(p) {
+                if let (Some(prev_p), Some((_, prev_addrs))) = (cur_p, cur_scr.as_ref())
+                    && res != 0
+                {
+                    d.parts[prev_p].be.add(prev_addrs[0], res, nt * n)?;
+                    res = 0;
+                }
                 let (nb, no) = d.scratch_on(p, &sizes).context("no VRAM for the prompt scratch")?;
-                let addrs: [u64; 9] = std::array::from_fn(|i| nb.addr() + no[i] as u64);
+                let addrs: [u64; 10] = std::array::from_fn(|i| nb.addr() + no[i] as u64);
                 if let (Some(prev_p), Some((prev_b, _))) = (cur_p, cur_scr.as_ref()) {
                     let h: Vec<f32> = d.parts[prev_p].be.get(prev_b, 0, nt * n)?;
                     d.parts[p].be.put(&h, &nb, 0)?;
@@ -306,25 +345,51 @@ impl MuseDev {
                 cur_scr = Some((nb, addrs));
             }
             let be = &*d.parts[p].be;
-            let (ref b, [xa, na, qa, ga, aa, ka, va, fa, ua]) = *cur_scr.as_ref().unwrap();
+            let (ref b, [xa, na, qa, ga, aa, ka, va, fa, ua, xqa]) = *cur_scr.as_ref().unwrap();
             let steps_buf = self.steps[p].as_ref().context("missing steps buffer")?;
             let part_buf = self.part[p].as_ref().context("missing attention partials buffer")?;
-            let mv = |m: &Mat, x: u64, y: u64, nt: usize| -> anyhow::Result<()> {
-                let w = d.tensor(m.gpu.context("a matrix left the GPU")?);
-                if !decode { return be.gemm_dense(w, nt, x, m.cols, y, m.rows, 0); }
-                for t in (0..nt).step_by(4) {
-                    be.gemvn(w, x + (4 * t * m.cols) as u64, m.cols, y + (4 * t * m.rows) as u64, m.rows, (nt - t).min(4))?;
-                }
-                Ok(())
-            };
+            let ten = |m: &Mat| -> anyhow::Result<&GpuTensor> { Ok(d.tensor(m.gpu.context("a matrix left the GPU")?)) };
             let [wq, wk, wv, wg, wo, fg, fu, fd] = l.ms;
+            let [twq, twk, twv, twg, two, tfg, tfu, tfd] = [
+                ten(wq)?, ten(wk)?, ten(wv)?, ten(wg)?, ten(wo)?, ten(fg)?, ten(fu)?, ten(fd)?,
+            ];
+            let q8 = |t: &GpuTensor| t.cols.is_multiple_of(32) && be.gemv_input(t.ty) == GemvInput::Q8_32;
+            let mv_pair = |a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, k: usize| -> anyhow::Result<()> {
+                let (qa_xq, qb_xq) = (if q8(a) { xq } else { 0 }, if q8(b) { xq } else { 0 });
+                if qa_xq == qb_xq {
+                    be.gemvq2(a, b, x, x_stride, qa_xq, ya, yb, k)
+                } else {
+                    be.gemvq(a, x, x_stride, qa_xq, ya, a.rows, k)?;
+                    be.gemvq(b, x, x_stride, qb_xq, yb, b.rows, k)
+                }
+            };
             let w: [u64; 6] = std::array::from_fn(|i| self.norms[il][i].addr());
             let (kc, vc) = (self.kv[il].k.addr(), self.kv[il].v.addr());
-            be.rms_norm(xa, n, w[0], na, n, n, nt, cfg.eps)?;
-            mv(wq, na, qa, nt)?;
-            mv(wk, na, ka, nt)?;
-            mv(wv, na, va, nt)?;
-            mv(wg, na, ga, nt)?;
+            let in_res = res;
+            if !decode {
+                be.rms_norm_q(xa, n, w[0], na, n, n, nt, cfg.eps, 0, in_res)?;
+                be.gemm_dense(twq, nt, na, n, qa, qw, 0)?;
+                be.gemm_dense(twk, nt, na, n, ka, kvw, SAME_X)?;
+                be.gemm_dense(twv, nt, na, n, va, kvw, SAME_X)?;
+                be.gemm_dense(twg, nt, na, n, ga, qw, SAME_X)?;
+            } else {
+                let any_qkv = q8(twq) || q8(twk) || q8(twv) || q8(twg);
+                if nt <= 4 {
+                    let xq = if any_qkv { xqa } else { 0 };
+                    be.rms_norm_q(xa, n, w[0], na, n, n, nt, cfg.eps, xq, in_res)?;
+                    mv_pair(twq, twg, na, n, xq, qa, ga, nt)?;
+                    mv_pair(twk, twv, na, n, xq, ka, va, nt)?;
+                } else {
+                    be.rms_norm_q(xa, n, w[0], na, n, n, nt, cfg.eps, 0, in_res)?;
+                    for t in (0..nt).step_by(4) {
+                        let k = (nt - t).min(4);
+                        let na_t = na + (4 * t * n) as u64;
+                        let xq = if any_qkv { be.quant_xq(na_t, n, n, k, xqa)?; xqa } else { 0 };
+                        mv_pair(twq, twg, na_t, n, xq, qa + (4 * t * qw) as u64, ga + (4 * t * qw) as u64, k)?;
+                        mv_pair(twk, twv, na_t, n, xq, ka + (4 * t * kvw) as u64, va + (4 * t * kvw) as u64, k)?;
+                    }
+                }
+            }
             let base = if cfg.rope[il] { cfg.rope_base } else { 0.0 };
             be.rms_norm_rope_pairs(qa, w[1], hd, nt * nh, nh, cfg.eps, p0, base)?;
             be.rms_norm_rope_pairs(ka, w[2], hd, nt * nkv, nkv, cfg.eps, p0, base)?;
@@ -341,26 +406,80 @@ impl MuseDev {
                 be.attn_prefill_m(qa, kc, vc, 0, aa, step, nt, nh, nkv, hd, scale, 0, 0, 0, win)?;
             }
             be.sigmoid_mul(aa, ga, nt * qw)?;
-            mv(wo, aa, na, nt)?;
+            if !decode {
+                be.gemm_dense(two, nt, aa, qw, na, n, 0)?;
+            } else {
+                let wo_q8 = q8(two);
+                for t in (0..nt).step_by(4) {
+                    let k = (nt - t).min(4);
+                    let aa_t = aa + (4 * t * qw) as u64;
+                    let xq = if wo_q8 { be.quant_xq(aa_t, qw, qw, k, xqa)?; xqa } else { 0 };
+                    be.gemvq(two, aa_t, qw, xq, na + (4 * t * n) as u64, n, k)?;
+                }
+            }
             be.rms_norm(na, n, w[3], na, n, n, nt, cfg.post_eps)?;
-            be.add(xa, na, nt * n)?;
-            be.rms_norm(xa, n, w[4], na, n, n, nt, cfg.eps)?;
-            mv(fg, na, fa, nt)?;
-            mv(fu, na, ua, nt)?;
-            be.swiglu(fa, ua, nt * cfg.n_ff)?;
-            mv(fd, fa, na, nt)?;
+            if !decode {
+                be.rms_norm_q(xa, n, w[4], na, n, n, nt, cfg.eps, 0, na)?;
+                be.gemm_dense(tfg, nt, na, n, fa, cfg.n_ff, 0)?;
+                be.gemm_dense(tfu, nt, na, n, fa, cfg.n_ff, 1 | SAME_X)?;
+                be.gemm_dense(tfd, nt, fa, cfg.n_ff, na, n, 0)?;
+            } else {
+                let any_gu = q8(tfg) || q8(tfu);
+                let fd_q8 = q8(tfd);
+                if nt <= 4 {
+                    let xq = if any_gu { xqa } else { 0 };
+                    be.rms_norm_q(xa, n, w[4], na, n, n, nt, cfg.eps, xq, na)?;
+                    mv_pair(tfg, tfu, na, n, xq, fa, ua, nt)?;
+                    let xq_fd = if fd_q8 {
+                        be.swiglu_q(fa, ua, cfg.n_ff, nt, xqa)?
+                    } else {
+                        be.swiglu(fa, ua, nt * cfg.n_ff)?;
+                        0
+                    };
+                    be.gemvq(tfd, fa, cfg.n_ff, xq_fd, na, n, nt)?;
+                } else {
+                    be.rms_norm_q(xa, n, w[4], na, n, n, nt, cfg.eps, 0, na)?;
+                    for t in (0..nt).step_by(4) {
+                        let k = (nt - t).min(4);
+                        let na_t = na + (4 * t * n) as u64;
+                        let fa_t = fa + (4 * t * cfg.n_ff) as u64;
+                        let ua_t = ua + (4 * t * cfg.n_ff) as u64;
+                        let xq = if any_gu { be.quant_xq(na_t, n, n, k, xqa)?; xqa } else { 0 };
+                        mv_pair(tfg, tfu, na_t, n, xq, fa_t, ua_t, k)?;
+                        let xq_fd = if fd_q8 {
+                            be.swiglu_q(fa_t, ua_t, cfg.n_ff, k, xqa)?
+                        } else {
+                            be.swiglu(fa_t, ua_t, k * cfg.n_ff)?;
+                            0
+                        };
+                        be.gemvq(tfd, fa_t, cfg.n_ff, xq_fd, na_t, n, k)?;
+                    }
+                }
+            }
             be.rms_norm(na, n, w[5], na, n, n, nt, cfg.post_eps)?;
-            be.add(xa, na, nt * n)?;
-            if capture.contains(&il) { captured(be.get(b, 0, nt * n)?); }
+            if capture.contains(&il) {
+                be.add(xa, na, nt * n)?;
+                captured(be.get(b, 0, nt * n)?);
+                res = 0;
+            } else {
+                res = na;
+            }
         }
         if rows.is_empty() {
             if let Some(p) = cur_p { d.parts[p].be.sync()?; }
-            return Ok(vec![]);
+            return Ok(HeadOut::Logits(vec![]));
         }
         let op = self.out_part;
         if cur_p != Some(op) {
+            if let (Some(prev_p), Some((_, prev_addrs))) = (cur_p, cur_scr.as_ref())
+                && res != 0
+            {
+                let off = (4 * rows.start * n) as u64;
+                d.parts[prev_p].be.add(prev_addrs[0] + off, res + off, rows.len() * n)?;
+                res = 0;
+            }
             let (nb, no) = d.scratch_on(op, &sizes).context("no VRAM for the head scratch")?;
-            let addrs: [u64; 9] = std::array::from_fn(|i| nb.addr() + no[i] as u64);
+            let addrs: [u64; 10] = std::array::from_fn(|i| nb.addr() + no[i] as u64);
             if let (Some(prev_p), Some((prev_b, _))) = (cur_p, cur_scr.as_ref()) {
                 let h: Vec<f32> = d.parts[prev_p].be.get(prev_b, rows.start * n, rows.len() * n)?;
                 d.parts[op].be.put(&h, &nb, rows.start * n)?;
@@ -370,16 +489,31 @@ impl MuseDev {
             cur_scr = Some((nb, addrs));
         }
         let out_be = &*d.parts[op].be;
-        let (_, [xa, na, ..]) = *cur_scr.as_ref().unwrap();
-        // The head, as many rows at a time as the FFN sections hold.
+        let (_, [xa, na, _, _, _, _, _, _, _, xqa]) = *cur_scr.as_ref().unwrap();
+        let tout = d.tensor(out_w.gpu.context("the head left the GPU")?);
+        let out_q8 = tout.cols.is_multiple_of(32) && out_be.gemv_input(tout.ty) == GemvInput::Q8_32;
+        let row_off = (4 * rows.start * n) as u64;
+        let out_res = if res != 0 { res + row_off } else { 0 };
+        if rows.len() <= 4 {
+            let out_xq = if out_q8 { xqa } else { 0 };
+            out_be.rms_norm_q(xa + row_off, n, self.out_norm.addr(), na + row_off, n, n, rows.len(), cfg.eps, out_xq, out_res)?;
+            out_be.gemvq(tout, na + row_off, n, out_xq, self.logits.addr(), out_w.rows, rows.len())?;
+            if argmax {
+                out_be.argmax_rows(self.logits.addr(), out_w.rows, 1, self.amax.addr())?;
+                return Ok(HeadOut::Argmax(out_be.get::<u32>(&self.amax, 0, 1)?[0]));
+            }
+            return Ok(HeadOut::Logits(out_be.get::<f32>(&self.logits, 0, rows.len() * out_w.rows)?));
+        }
         let mut out = Vec::with_capacity(rows.len() * out_w.rows);
-        out_be.rms_norm(xa + (4 * rows.start * n) as u64, n, self.out_norm.addr(), na, n, n, rows.len(), cfg.eps)?;
+        out_be.rms_norm_q(xa + row_off, n, self.out_norm.addr(), na + row_off, n, n, rows.len(), cfg.eps, 0, out_res)?;
         for t in (0..rows.len()).step_by(4) {
             let k = (rows.len() - t).min(4);
-            out_be.gemvn(d.tensor(out_w.gpu.context("the head left the GPU")?), na + (4 * t * n) as u64, n, self.logits.addr(), out_w.rows, k)?;
+            let na_t = na + row_off + (4 * t * n) as u64;
+            let xq = if out_q8 { out_be.quant_xq(na_t, n, n, k, xqa)?; xqa } else { 0 };
+            out_be.gemvq(tout, na_t, n, xq, self.logits.addr(), out_w.rows, k)?;
             out.extend(out_be.get::<f32>(&self.logits, 0, k * out_w.rows)?);
         }
-        Ok(out)
+        Ok(HeadOut::Logits(out))
     }
     #[cfg(test)]
     pub(super) fn debug_cache_state(&self) -> (usize, Vec<usize>) {
@@ -414,6 +548,13 @@ mod tests {
         for nt in [1, 7, chunk] { assert!(window_rows(win, chunk) - nt + 1 - win >= win); }
         // A verify batch with a chunk of one token.
         assert!(window_rows(win, 1) - STEPS + 1 - win >= win);
+    }
+
+    #[test]
+    fn xq_section_sizes_q8_32_rows() {
+        assert_eq!(xq_bytes(6656, 1), 6656 + 6656 / 8);
+        assert_eq!(xq_bytes(19968, 4), 4 * (19968 + 19968 / 8));
+        assert_eq!(xq_bytes(40, 2), 2 * (40 + 8));
     }
 
     #[test]

@@ -871,6 +871,15 @@ fn gpu_forward_parity_when_supported() {
         assert_logits_close(&format!("{bk}-verify-all"), &truth_logits[5], &nl_all, GPU_LOGIT_TOL, true);
         assert_feats_close(&format!("{bk}-verify-all-feats"), &cpu_spec_feats, &gm.take_pending_feats(), GPU_FEAT_TOL);
 
+        // 5. GPU argmax_rows greedy fast path (`step_greedy`) matches CPU argmax on every token.
+        gm.reset();
+        gm.set_capture_layers(Vec::new());
+        for (pos, &id) in ids_short.iter().enumerate() {
+            let got = gm.step_greedy(id);
+            let want = crate::ops::argmax(&cpu_short_seq[pos]) as u32;
+            assert_eq!(got, want, "{bk}-step-greedy-pos{pos}");
+        }
+
         drop(gm);
         eprintln!("EXECUTED: {bk} full Muse GPU forward parity (dev.is_some() == true)");
         executed.push(bk.to_string());

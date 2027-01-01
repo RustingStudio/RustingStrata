@@ -5153,7 +5153,16 @@ bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4M
     k
 }, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
-bench_tokenwise!(bench_muse, rusting_strata::muse_glimmer::forward::MuseModel);
+bench_tokenwise!(bench_muse, rusting_strata::muse_glimmer::forward::MuseModel, |m: &mut rusting_strata::muse_glimmer::forward::MuseModel, logits: Vec<f32>, eos: &[u32], tg: usize| {
+    let mut n = 0;
+    let mut next = ops::argmax(&logits) as u32;
+    for i in 0..tg {
+        if eos.contains(&next) { break; }
+        n += 1;
+        if i + 1 < tg { next = m.step_greedy(next); }
+    }
+    n
+}, 0);
 
 fn gemma_bench_backend(resident: Option<&'static str>, shared: impl FnOnce() -> Option<&'static str>) -> &'static str {
     resident.or_else(shared).unwrap_or("cpu")
