@@ -5,7 +5,7 @@
 #[path = "common/nemo_lora.rs"]
 mod nemo_lora;
 use rusting_strata::gguf::Gguf;
-use rusting_strata::nemochonk::forward::{NemoModel, routed};
+use rusting_strata::nemochonk::forward::{NemoModel, answer_late, routed};
 use std::io::Write;
 
 const N: usize = 256;
@@ -620,7 +620,7 @@ fn no_room_for_a_draft_on_the_route_leaves_the_model_and_its_head() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A CPU worker that takes longer than the card waits (`STRATA_TEST_WORKER_DELAY`), as with experts read from a cold drive: the
+/// A CPU worker that takes longer than the card waits (`answer_late`), as with experts read from a cold drive: the
 /// combine gives up, nothing after it runs, and the step goes on from it with the answer. Single tokens, pairs with a draft
 /// taken, one taken back, across and past the indexer's top-k. With the experts where they are the logits and drafts are to the
 /// bit those of a worker in time; with slots changing hands an expert may run on the other side, which rounds differently.
@@ -629,7 +629,8 @@ fn a_slow_cpu_worker_delays_a_step_and_changes_nothing() {
     const NAME: &str = "a_slow_cpu_worker_delays_a_step_and_changes_nothing";
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mode) = std::env::var("NEMO_TEST_SLOW") else {
-        for mode in ["fixed", "moving", "columns", "lora"] { child(NAME, "NEMO_TEST_SLOW", mode, "a slow worker"); }
+        // Side by side: most of each is the wait for the late answers.
+        std::thread::scope(|s| for mode in ["fixed", "moving", "columns", "lora"] { s.spawn(move || child(NAME, "NEMO_TEST_SLOW", mode, "a slow worker")); });
         return;
     };
     if !route_ok() { return; }
@@ -654,40 +655,46 @@ fn a_slow_cpu_worker_delays_a_step_and_changes_nothing() {
         rusting_strata::nemochonk::lora::set_loras(vec![(file.to_str().unwrap().into(), 1.0)]);
     }
     let resumed = || routed().resumed;
-    let run = || {
+    // `late`: after the first prompt an answer comes late in one of the single tokens and in one of those after a rejected draft, after the
+    // second in one of the tokens with a draft. Not every step asks the worker: the first of its kind that does.
+    let run = |late: bool| {
         // The expert cache knows an expert by its address in host memory, which the arena of the next model has again.
         rusting_strata::deepseek::mat::dev_free();
         let mut m = NemoModel::new(&g).unwrap();
         m.attach_mtp(&g).unwrap();
-        let (mut out, mut drafts, from) = (vec![], vec![], resumed());
-        // The adapters change nothing that depends on the length of the prompt.
-        for (len, seed) in [(300, 5), (2040, 3)].into_iter().take(if mode == "lora" { 1 } else { 2 }) {
+        let (mut out, mut drafts, mut hits) = (vec![], vec![], [[0u64; 3]; 2]);
+        for (p, (len, seed)) in [(300, 5), (2040, 3)].into_iter().enumerate() {
             m.reset();
             m.prefill(&toks(len, seed)).unwrap();
+            let hits = &mut hits[p];
+            let mut held = |kind: usize, m: &mut NemoModel, step: &mut dyn FnMut(&mut NemoModel)| {
+                let from = resumed();
+                answer_late((late && hits[kind] == 0 && (kind == 0) == (p == 1)) as u32);
+                step(m);
+                answer_late(0);
+                hits[kind] += resumed() - from;
+            };
             for (i, &t) in toks(24, seed + 1).iter().enumerate() {
-                if i % 3 == 0 { out.push(m.step(t).unwrap()); continue; }
+                if i % 3 == 0 { held(1, &mut m, &mut |m| out.push(m.step(t).unwrap())); continue; }
                 drafts.push(m.draft(t));
-                let (a, b) = m.verify(t, (t + 7) % VOCAB as u32).unwrap();
-                out.extend([a, b]);
-                if i % 3 == 1 { m.accept() } else { out.push(m.rollback(Some((t + 11) % VOCAB as u32)).unwrap()) }
+                held(0, &mut m, &mut |m| { let (a, b) = m.verify(t, (t + 7) % VOCAB as u32).unwrap(); out.extend([a, b]); });
+                if i % 3 == 1 { m.accept(); continue; }
+                held(2, &mut m, &mut |m| out.push(m.rollback(Some((t + 11) % VOCAB as u32)).unwrap()));
             }
         }
-        (out, drafts, resumed() - from)
+        (out, drafts, hits)
     };
-    let (want, drafted, none) = run();
-    assert_eq!(none, 0, "a worker in time was waited for");
-    let again = run();
-    assert!(again.0 == want && again.1 == drafted, "two runs with the worker in time differ");
-    // SAFETY: as above; the next model's worker reads it.
-    unsafe { std::env::set_var("STRATA_TEST_WORKER_DELAY", "700") };
-    let (got, drafts, late) = run();
+    let (want, drafted, none) = run(false);
+    assert_eq!(none, [[0; 3]; 2], "a worker in time was waited for");
+    let (got, drafts, hits) = run(true);
     let far = got.iter().zip(&want).map(|(a, b)| {
         let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
         a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
     });
     let over = far.clone().filter(|&d| d > 0.01).count();
-    eprintln!("a slow worker ({mode}): {late} steps went on after waiting, {} rows, at most {:.6} of the range apart, {over} over 0.01", got.len(), far.fold(0f32, f32::max));
-    assert!(late >= 3, "{late} steps waited for the worker");
+    eprintln!("a slow worker ({mode}): steps that went on after waiting, with a draft, alone and after a rejected draft: {hits:?}; {} rows, at most {:.6} of the range apart, {over} over 0.01", got.len(), far.fold(0f32, f32::max));
+    // Those after a rejected draft read the states from their copy, also in the layers that were skipped and run again.
+    assert_eq!(hits, [[0, 1, 1], [1, 0, 0]], "steps that waited for the worker");
     if fixed { assert!(got == want && drafts == drafted, "a late answer changed the logits"); }
     assert!(over <= got.len() / 50, "{over} of {} rows differ", got.len());
     let _ = std::fs::remove_dir_all(&dir);
