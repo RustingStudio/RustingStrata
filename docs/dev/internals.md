@@ -149,8 +149,11 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
   available. Replies are generated one after the other, unless `--parallel 2` is given.
 - `serve --parallel 2` answers two requests at once, in fast mode where the card chooses the experts (Vulkan, HIP); a
   higher number counts as 2. Each step feeds one token of both replies, without MTP drafts; a reply that is alone drafts
-  as usual. While a prompt is read the other reply waits and its stream is silent, about 7 s for 10,000 tokens. A reply
-  beside another can differ at near-ties from the same request run alone.
+  as usual. Two replies together came to about 80 tokens/s on HIP and 95 on Vulkan, against 65 and 75 for one at a time
+  with `--mtp 3` (RX 9070 XT, MXFP8, prompts of 10,000-12,000 tokens), so each one alone is slower. A prompt that comes
+  while a reply is being written is read in pieces of 4096 tokens, and the reply goes on for a second between them: its
+  stream is silent for 3 to 5 s at a time, and the prompt takes a few seconds longer. A reply beside another can differ
+  at near-ties from the same request run alone.
 - 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay free of weights: about
   4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
   larger fixed chunk 8192. On Vulkan only the dense weights keep this free: the expert cache fills the card up to

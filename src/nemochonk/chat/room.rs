@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 /// How long a reply's token waits for the other reply's to share its step.
 const GATHER: Duration = Duration::from_millis(2);
+/// While a reply is being written, a prompt is read in pieces of this many tokens, and the reply goes on for `PAUSE` between them. On an
+/// RX 9070 XT a prompt of 10,000 tokens then stops the reply for 3 s at a time instead of 7.5 s, and takes 2.5 s longer; 2048 tokens
+/// and half a second: 2 s at a time, 4 s longer.
+const PIECE: usize = 4096;
+const PAUSE: Duration = Duration::from_secs(1);
 
 /// What feeds a reply's tokens to the model (`decode`).
 pub(super) trait Feed {
@@ -98,6 +103,10 @@ impl Floor<'_> {
     /// The prompt in seat `i` is read.
     pub fn reply(&mut self, i: usize) { self.seats[i].decoding = true; }
 
+    /// The tokens that the prompt in seat `i` reads before the other seat's reply has a turn (`Room::pause`), of `left`: all of them
+    /// where no reply waits.
+    pub fn piece(&self, i: usize, left: usize) -> usize { if self.both(i) && left >= PIECE + PIECE / 4 { PIECE } else { left } }
+
     /// Whether the other seat's reply is being written too.
     fn both(&self, i: usize) -> bool { self.seats.len() == 2 && self.seats[1 - i].decoding }
 
@@ -131,6 +140,18 @@ impl<'a> Room<'a> {
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Floor<'a>> { self.floor.lock().unwrap() }
+
+    /// Between two pieces of the prompt in seat `i`: the other seat's reply goes on for a while.
+    pub fn pause<'r>(&'r self, mut f: MutexGuard<'r, Floor<'a>>, i: usize) -> MutexGuard<'r, Floor<'a>> {
+        let end = Instant::now() + PAUSE;
+        while f.both(i) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() { break; }
+            f = self.turn.wait_timeout(f, left).unwrap().0;
+        }
+        f.sit(i);
+        f
+    }
 
     /// A seat for the prompt `ids`, once one is free and the requests before this one have theirs. An error when the client leaves.
     /// The guard goes before the chair, whose end takes the lock.

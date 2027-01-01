@@ -990,12 +990,29 @@ fn two_conversations_decode_together_as_each_alone() {
             let steps = (0..20).map(|t| m.step(tok(i, t)).unwrap()).collect();
             (steps, tail(&mut m, i))
         }).collect();
+        // A prompt in two pieces, as a server reads it while the other conversation goes on in between.
+        let long = toks(LENS[1].0, LENS[1].1);
+        m.reset();
+        m.expect_prompt(long.len());
+        let pieces = [m.prefill(&long[..1200]).unwrap(), m.prefill(&long[1200..]).unwrap(), m.step(tok(1, 0)).unwrap()];
         m.reset();
         if !m.open_second() { return eprintln!("SKIP {}: no second conversation on this card", backend_name()); }
         let experts = m.experts_on_card();
         let before = rusting_strata::nemochonk::forward::routed();
         let mut worst = 0f32;
         let (resumed, mut late) = (|| rusting_strata::nemochonk::forward::routed().resumed, 0);
+        m.prefill(&toks(LENS[0].0, LENS[0].1)).unwrap();
+        m.swap_seats();
+        m.reset();
+        m.expect_prompt(long.len());
+        for (k, want) in pieces.iter().enumerate() {
+            let got = match k { 0 => m.prefill(&long[..1200]), 1 => m.prefill(&long[1200..]), _ => m.step(tok(1, 0)) }.unwrap();
+            worst = worst.max(near(&got, want, &format!("piece {k} of a prompt beside 0")));
+            m.swap_seats();
+            for t in 5 * k..5 * k + 5 { worst = worst.max(near(&m.step(tok(0, t)).unwrap(), &alone[0].0[t], &format!("token {t} of 0 between the pieces"))); }
+            m.swap_seats();
+        }
+        m.swap_seats();
         // [what conversation 0 gave beside each of the others]
         let mut first: Vec<Vec<Vec<f32>>> = vec![];
         for j in [1, 2, 3] {

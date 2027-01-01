@@ -815,8 +815,13 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             let mut at = keep;
             f.m.expect_prompt(ids.len());
             for p in if keeps { ckpt_points(tok, &ids, keep) } else { vec![ids.len()] } {
-                let l = read(&mut f.m, &ids[at..p], ids.len())?;
-                at = p;
+                let l = loop {
+                    let n = f.piece(chair.i, p - at);
+                    let l = read(&mut f.m, &ids[at..at + n], ids.len())?;
+                    at += n;
+                    if at == p { break l; }
+                    f = room.pause(f, chair.i);
+                };
                 let end = p == ids.len();
                 if keeps { let c = f.m.checkpoint(); f.ckpts(chair.i).add(c, end.then(|| l.clone()), req); }
                 if end { logits = Some(l); }
