@@ -1226,7 +1226,8 @@ pub struct GpuModel<'a> {
     /// The (slot, position) of each token of the `step_rows` forward being run (empty otherwise).
     rows: Vec<(usize, usize)>,
     /// Graph keys of the `step_rows` forwards, one per (slot, attention regime) list.
-    row_keys: HashMap<Vec<(usize, bool)>, u64>,
+    row_keys: HashMap<(bool, Vec<(usize, bool)>), u64>,
+    rows_shifted: bool,
     /// Tokens `step_rows` ran, for the placement cadence.
     row_tokens: usize,
     /// Share of a batch step's or prompt chunk's missed experts that the CPU runs (`prefill_chunk`).
@@ -2900,7 +2901,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, kvbits: None, qwen4_direct: None, _expert_reg: expert_reg, _held: held, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, needs_reload: Default::default(), failing: Default::default(), card, #[cfg(test)] fail_after_layer: Default::default(), graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], rows_shifted: false, row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
                       kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
                       kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
     }
@@ -3254,10 +3255,25 @@ impl<'a> GpuModel<'a> {
         }
     }
 
+    fn slot_rope_offset(&self, s: usize) -> i32 {
+        if self.cur == s { self.rope_offset } else { self.seqs[s].rope }
+    }
+
+    /// The small row forward can use per-slot rotary offsets. Keep sliding
+    /// windows, paged KV, speculative paths and the GEMM batch out of it.
+    pub fn can_step_image_row(&self, s: usize) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            std::env::var("STRATA_IMAGE_BATCH").as_deref() == Ok("1"));
+        *ON && self.m.cfg.arch == "qwen4exp" && self.batch_cap() == 0
+            && self.rpc.is_empty() && !self.paged_kv() && !self.windowed(s)
+            && self.parts().all(|p| p.gpu.name() == "cuda" && p.stream.is_none() && p.mtp.is_none()
+                && p.dflash.is_none() && p.ext_draft.is_none() && p.kvbits.is_none() && p.qwen4_direct.is_none())
+    }
+
     /// Whether slot `s` holds an image prompt (its RoPE positions are offset from its KV rows) or a sliding K/V window
-    /// (its rows are offset from its positions): `step_rows` and `step_batch` do not take it.
+    /// (its rows are offset from its positions): the large batch path takes neither.
     pub fn slot_shifted(&self, s: usize) -> bool {
-        (if s == self.cur { self.rope_offset != 0 } else { self.seqs[s].rope != 0 }) || self.windowed(s)
+        self.slot_rope_offset(s) != 0 || self.windowed(s)
     }
 
     /// Current position, including any prefix reused for this prompt.
@@ -3723,7 +3739,10 @@ impl<'a> GpuModel<'a> {
             }).collect();
             self.gpu.put(&pe, &self.bufs["emb"], 0)?;
         }
-        let res = self.rows_pass(rows, &pos).and_then(|_| {
+        // The first part owns the prompt's offsets. Pass those same offsets
+        // down the split, including zero for text rows in a mixed group.
+        let offsets: Vec<_> = rows.iter().map(|r| self.slot_rope_offset(r.0)).collect();
+        let res = self.rows_pass(rows, &pos, &offsets).and_then(|_| {
             let t = self.tail();
             let g = &t.gpu;
             g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
@@ -3741,6 +3760,7 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             q.rows.clear();
+            q.rows_shifted = false;
             if res.is_ok() {
                 for &(s, ..) in rows { *q.slot_pos(s) += 1; }
                 q.row_tokens += nt;
@@ -3756,7 +3776,7 @@ impl<'a> GpuModel<'a> {
 
     /// The forward of `step_rows` (input in `x`) through this part and the parts after it, as `pass`. Each forward
     /// is graphed by its slots and attention regimes; the last part's is left running.
-    fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize]) -> anyhow::Result<()> {
+    fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize], offsets: &[i32]) -> anyhow::Result<()> {
         self.ensure_expert_caches_available()?;
         let nt = rows.len();
         #[cfg(feature = "cvec")]
@@ -3768,11 +3788,19 @@ impl<'a> GpuModel<'a> {
         }
         let seq = self.begin_seq();
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32, seq as i32]).collect::<Vec<_>>(), &self.step_buf, 0)?;
-        self.gpu.put(&pos.iter().flat_map(|&p| [p as i32 + self.rope_offset, seq as i32]).collect::<Vec<_>>(), &self.rope_buf, 0)?;
+        self.rows_shifted = offsets.iter().any(|&v| v != 0);
+        if self.rows_shifted && nt > 1 {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| crate::say!("Qwen4 image decode sharing a forward across {nt} slots"));
+        }
+        let rope = row_rotary_positions(pos, offsets, seq as i32);
+        self.gpu.put(&rope, &self.rope_buf, 0)?;
         self.rows = rows.iter().zip(pos).map(|(r, &p)| (r.0, p)).collect();
         let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
         let n = self.row_keys.len() as u64;
-        let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n);
+        // A text-only graph uses a fused rotation with physical KV positions.
+        // Shifted graphs read the independent rotary positions at replay time.
+        let key = 1 << 63 | *self.row_keys.entry((self.rows_shifted, id)).or_insert(n);
         if self.forward_graph_allowed() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
@@ -3784,7 +3812,7 @@ impl<'a> GpuModel<'a> {
         let nx = self.next.as_deref_mut().unwrap();
         nx.gpu.put(&xs, &nx.x, 0)?;
         if !pe.is_empty() { nx.gpu.put(&pe, &nx.bufs["emb"], 0)?; }
-        nx.rows_pass(rows, pos)
+        nx.rows_pass(rows, pos, offsets)
     }
 
     /// This part and the parts after it.
@@ -7205,7 +7233,7 @@ impl<'a> GpuModel<'a> {
                         let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
                         g.batch(&mut || {
                             for (r, &(sl, _)) in self.rows.iter().enumerate() {
-                                if use_rope && self.rope_offset == 0 {
+                                if use_rope && !self.rows_shifted {
                                     g.rms_norm_rope_qk(at("qg", r, nh * qs), qs, qn.ptr, at("q", r, nh * hd), nh, nh, at("kraw", r, kv), kn.ptr, at("k", r, kv), nkv, nkv,
                                                        hd, eps, c.n_rot, step + 8 * r as u64, c.rope_base, at("v", r, kv), kc[sl].addr(), vc[sl].addr())?;
                                 } else {
@@ -7215,7 +7243,7 @@ impl<'a> GpuModel<'a> {
                             }
                             Ok(())
                         })?;
-                        if use_rope && self.rope_offset != 0 {
+                        if use_rope && self.rows_shifted {
                             g.batch(&mut || {
                                 for r in 0..self.rows.len() {
                                     g.rope_neox(at("q", r, nh * hd), hd, nh, nh, c.n_rot, rope + 8 * r as u64, c.rope_base)?;
@@ -7224,7 +7252,7 @@ impl<'a> GpuModel<'a> {
                                 Ok(())
                             })?;
                         }
-                        if !(use_rope && self.rope_offset == 0) {
+                        if !(use_rope && !self.rows_shifted) {
                             g.batch(&mut || {
                                 for (r, &(sl, _)) in self.rows.iter().enumerate() {
                                     g.kv_store(at("k", r, kv), at("v", r, kv), kc[sl].addr(), vc[sl].addr(), kv, 1, step + 8 * r as u64, hd)?;
@@ -9925,4 +9953,16 @@ fn slot_state_bytes(
             LayerKind::Attn => attn_kv_bytes,
         })
         .sum()
+}
+
+fn row_rotary_positions(pos: &[usize], offsets: &[i32], seq: i32) -> Vec<i32> {
+    debug_assert_eq!(pos.len(), offsets.len());
+    pos.iter().zip(offsets).flat_map(|(&p, &off)| [p as i32 + off, seq]).collect()
+}
+
+#[test]
+fn row_rotary_positions_mix_text_and_distinct_grids() {
+    let pos = [1040, 29, 781];
+    assert_eq!(row_rotary_positions(&pos, &[-972, 0, -728], 7), [68, 7, 29, 7, 53, 7]);
+    assert_eq!(row_rotary_positions(&pos, &[0; 3], 8), [1040, 8, 29, 8, 781, 8]);
 }
