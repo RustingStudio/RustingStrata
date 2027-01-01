@@ -1090,10 +1090,8 @@ const HA_T: usize = 64;
 const HA_W: usize = 64 * 514;
 // Registered pages can have a separate device address on Windows. The CPU callback
 // needs the original mapping for both the KV cache and its staging buffers.
-struct HostKv { _map: memmap2::MmapMut, host: usize }
-impl Drop for HostKv {
-    fn drop(&mut self) { unsafe { let _ = sys::cuMemHostUnregister(self.host as *mut _); } }
-}
+mod host_steps;
+use host_steps::HostKv;
 struct HostStage { buf: Buf, host: usize }
 
 /// Queries, partials, positions, the mailbox (mapped) and the sequence counter (device).
@@ -1835,10 +1833,29 @@ impl Gpu {
 }
 
 impl Gpu {
+    /// The copies (source offset, destination offset, bytes) that move `bytes` from `src` to `dst`: one, unless a cache in
+    /// host memory came in steps (`host_steps`); a copy may not cross from one registration into the next.
+    fn pieces(src: &Buf, so: usize, dst: &Buf, d_o: usize, bytes: usize) -> anyhow::Result<Vec<(usize, usize, usize)>> {
+        let run = |b: &Buf, at: usize| b.owner::<HostKv>().map_or(usize::MAX, |h| h.run(at));
+        let (mut v, mut i) = (Vec::with_capacity(1), 0);
+        while i < bytes {
+            let n = (bytes - i).min(run(src, so + i)).min(run(dst, d_o + i));
+            anyhow::ensure!(n > 0, "a copy past the K/V rows in host memory that are ready ({} of {bytes} bytes)", i);
+            v.push((so + i, d_o + i, n));
+            i += n;
+        }
+        Ok(v)
+    }
+
     /// `htod` on stream `st`.
     fn htod_to(&self, src: &[u8], dst: &Buf, off: usize, st: &CudaStream) -> anyhow::Result<()> {
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         self.ctx.bind_to_thread()?;
+        // Into a cache in host memory that came in steps (a parked chat): each copy stays inside one of them.
+        if dst.owner::<HostKv>().is_some_and(|h| h.run(off) < src.len()) {
+            for (at, _, n) in Self::pieces(dst, off, dst, off, src.len())? { self.htod_to(&src[at - off..at - off + n], dst, at, st)?; }
+            return Ok(());
+        }
         // No stream sync: from pageable memory the driver has staged `src` when the call returns. Copies on the copy
         // stream use the pinned ring even when small, to avoid pageable staging on that stream.
         if src.len() < RING_MIN && !std::ptr::eq(st, &*self.copy) { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
@@ -2180,7 +2197,9 @@ impl Backend for Gpu {
         self.ctx.bind_to_thread()?;
         // A copy into pageable memory waits for the stream inside the call, spinning; wait for the work first.
         self.wait()?;
-        unsafe { result::memcpy_dtoh_async(dst, src.addr() + off as u64, self.stream.cu_stream()) }?;
+        for (at, _, n) in Self::pieces(src, off, src, off, dst.len())? {
+            unsafe { result::memcpy_dtoh_async(&mut dst[at - off..at - off + n], src.addr() + at as u64, self.stream.cu_stream()) }?;
+        }
         Ok(self.stream.synchronize()?)
     }
 
@@ -2218,12 +2237,20 @@ impl Backend for Gpu {
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
         anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
         self.ctx.bind_to_thread()?;
-        Ok(unsafe { result::memcpy_dtod_async(dst.addr() + dst_off as u64, src.addr() + src_off as u64, bytes, self.stream.cu_stream()) }?)
+        for (s, d, n) in Self::pieces(src, src_off, dst, dst_off, bytes)? {
+            unsafe { result::memcpy_dtod_async(dst.addr() + d as u64, src.addr() + s as u64, n, self.stream.cu_stream()) }?;
+        }
+        Ok(())
     }
 
     fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
-        Ok(unsafe { result::memset_d8_async(dst.addr(), 0, dst.len(), self.stream.cu_stream()) }?)
+        // Of a cache in host memory, the part that is backed.
+        let len = self.host_ready(dst).map_or(dst.len(), |n| n.min(dst.len()));
+        for (at, _, n) in Self::pieces(dst, 0, dst, 0, len)? {
+            unsafe { result::memset_d8_async(dst.addr() + at as u64, 0, n, self.stream.cu_stream()) }?;
+        }
+        Ok(())
     }
 
     /// `cuMemGetInfo` counts memory that `cuMemFreeAsync` returned to the stream-ordered allocator as used, although
@@ -2400,26 +2427,23 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host_steps(bytes, bytes) }
+    fn host_need(&self, b: &Buf, bytes: usize) -> anyhow::Result<()> {
+        let Some(h) = b.owner::<HostKv>() else { return Ok(()) };
+        self.ctx.bind_to_thread()?;
+        h.need(bytes)
+    }
+    fn host_trim(&self, b: &Buf, bytes: usize) {
+        if let Some(h) = b.owner::<HostKv>() && self.ctx.bind_to_thread().is_ok() { h.trim(bytes); }
+    }
+    fn host_ready(&self, b: &Buf) -> Option<usize> { b.owner::<HostKv>().map(HostKv::ready) }
+
+    fn alloc_host_steps(&self, bytes: usize, start: usize) -> anyhow::Result<Buf> {
         // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
         // TLB misses), then pinned and mapped into the device with cuMemHostRegister.
-        const HP: usize = 2 << 20;
-        let len = bytes.max(1).next_multiple_of(HP);
-        let mut m = memmap2::MmapMut::map_anon(len + HP)?;
-        #[cfg(target_os = "linux")]
-        let _ = m.advise(memmap2::Advice::HugePage);
-        let base = m.as_mut_ptr() as usize;
-        let h = base.next_multiple_of(HP);
-        unsafe { std::ptr::write_bytes(h as *mut u8, 0, len) };
         self.ctx.bind_to_thread()?;
-        let r = unsafe { sys::cuMemHostRegister_v2(h as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE) };
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostRegister: {r:?}");
-        // From here a failure drops `reg`, which unregisters the range before the mapping goes.
-        let reg = HostKv { _map: m, host: h };
-        let mut dev = 0;
-        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, h as *mut _, 0) };
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
-        let b = Buf::new(dev, bytes, reg);
+        let (kv, dev) = HostKv::new(bytes, start)?;
+        let b = Buf::new(dev, bytes, kv);
         // The staging of `attn_host`, made here at load time: allocating inside a graph capture breaks it.
         let mut st = HA_STAGE.lock().unwrap();
         if st.is_none() {

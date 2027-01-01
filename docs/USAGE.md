@@ -311,6 +311,12 @@ the whole cache each token.
   on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
   whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
   instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
+- `STRATA_KV_STEPS=1` (CUDA; off by default) takes and pins that memory as a chat grows instead: each slot starts
+  with RAM for 16384 positions and takes more in steps of 8192, or of an eighth of what it holds once that is more
+  (from about 65K positions). When a new chat starts and the slot holds 32768 positions or more, it gives the rest
+  back; on Linux the memory is freed, on Windows it is only unpinned. The whole address range is reserved at the
+  load. Another number than 0 or 1 sets the first size (the steps are half of it). If the driver maps such memory
+  at an address other than the host's, the load says so and takes all of it at once.
 - On CUDA it asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about
   30% in TLB misses. On HIP the cache is `hipHostMalloc` memory: a layer the CPU decodes (dense, no sinks or
   window) is allocated coherent, while a layer only the GPU reads (sparse) is allocated non-coherent — the GPU may
@@ -905,6 +911,7 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. `--ple-rows` decides instead of it: `disk` as `1`, `ram` as `0`, `auto` as unset. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_KV_STEPS=1` | CUDA, with the KV cache in host RAM: its RAM is taken and pinned as a chat grows, not all at the load. See [KV cache in host RAM](#kv-cache-in-host-ram). |
 | `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
 | `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
