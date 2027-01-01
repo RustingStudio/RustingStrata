@@ -75,8 +75,8 @@ const KV_LADDER: usize = 4;
 /// bits of the next 4 blocks; a drop of 32 moved where that lands and changed the output).
 const KV_DROP_STEP: usize = 128;
 /// `STRATA_KV_STEPS=1`: a K/V cache in host memory (`STRATA_KV_HOST`) holds RAM for this many positions at the start and
-/// after a new chat, and takes more in steps of half as many as a chat grows (`Backend::alloc_host_steps`). Another
-/// number than 0 or 1 is the count itself (small ones for tests).
+/// after a new chat, and takes more as a chat grows: half as many, or an eighth of what it has once that is more
+/// (`Backend::alloc_host_steps`, CUDA only). Another number than 0 or 1 is the count itself (small ones for tests).
 const KV_HOST_FIRST: usize = 16384;
 fn kv_steps() -> Option<usize> {
     match std::env::var("STRATA_KV_STEPS").ok()?.trim().parse().ok()? { 0 => None, 1 => Some(KV_HOST_FIRST), n => Some(n) }
@@ -1790,7 +1790,7 @@ impl<'a> GpuModel<'a> {
         let grow = (ns > 1 && !c.is_moe() || grow_one) && ctx > KV_START
             && !(0..c.n_layer).any(crate::host_attn::on_host);
         let mut kv0 = if grow { KV_START } else { ctx };
-        let steps = kv_steps().filter(|&n| ctx > n && range.clone().any(|il| kv_off_card(c.n_layer, il) && c.layers[il] != LayerKind::Delta));
+        let steps = kv_steps().filter(|&n| gpu.name() == "cuda" && ctx > n && range.clone().any(|il| kv_off_card(c.n_layer, il) && c.layers[il] != LayerKind::Delta));
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;

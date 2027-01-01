@@ -1,8 +1,8 @@
 //! A K/V cache in host memory (`STRATA_KV_HOST`), all at once or, with `STRATA_KV_STEPS=1`, in steps:
 //! address space for the whole window is reserved at the load, but RAM is taken and page-locked only as far as the chat
-//! has come, and given back when a new one starts. Otherwise a long window takes all of its
-//! RAM for a chat of any length, and again for every slot of `--parallel`. The idea follows Strata (`kv_lazy.hpp`,
-//! `host_ranges.hpp`, MIT, github.com/Niko1221/Strata).
+//! has come, and given back when a new one starts (on Linux; elsewhere the pages are only unpinned). Otherwise a long
+//! window takes all of its RAM for a chat of any length, and again for every slot of `--parallel`. The idea follows
+//! Strata (`kv_lazy.hpp`, `host_ranges.hpp`, MIT, github.com/Niko1221/Strata).
 //!
 //! The kernels see one array: every step is registered with the driver on its own, and the device address of a registered
 //! page is its host address (checked for each step). A copy may not cross from one registration into the next, so
@@ -64,7 +64,8 @@ impl HostKv {
         let _ = map.advise(memmap2::Advice::HugePage);
         let host = (map.as_mut_ptr() as usize).next_multiple_of(HP);
         let unit = if start < HP { 4096 } else { HP };
-        let first = start.max(1).next_multiple_of(unit).min(len);
+        // All of it asked for: the whole registration, up to the end of the last huge page.
+        let first = if start >= bytes { len } else { start.max(1).next_multiple_of(unit).min(len) };
         unsafe { std::ptr::write_bytes(host as *mut u8, 0, first) };
         let mut dev = register(host, first)?;
         // From here a failure drops `kv`, which unregisters the ranges before the mapping goes.
