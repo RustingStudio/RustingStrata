@@ -3871,7 +3871,7 @@ impl<'a> GpuModel<'a> {
             let mut part = Some(&mut *self);
             while let Some(g) = part {
                 g.forget_saved();
-                g.parked.clear();
+                let _ = g.parked.clear();
                 g.reply_base.clear();
                 g.reply_mark = 0;
                 g.reply_kept = false;
