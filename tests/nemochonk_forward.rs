@@ -438,7 +438,9 @@ fn fresh() -> std::sync::MutexGuard<'static, ()> {
 fn iq2xxs_prompt_path_matches_host() {
     if std::env::var_os("NEMO_TEST_IQ2XXS").is_none() {
         if !backend_open() { return; }
-        // The expert cache of the tests before holds the card's free memory; the runs below need some of it.
+        // The expert cache of the tests before holds the card's free memory; the runs below need some of it, and the tests after
+        // must not take it meanwhile.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         rusting_strata::deepseek::mat::dev_free();
         for mode in ["all", "staged", "arena", "mixed"] {
             if backend_name() == "cuda" && matches!(mode, "arena" | "mixed") { continue; }  // CUDA lends no expert cache
@@ -1304,7 +1306,8 @@ fn lora_session(m: &mut NemoModel, long: bool) -> (Vec<(&'static str, Vec<f32>)>
 /// dense matrix: on the CPU, and on every GPU backend here in fast mode, without it, and in fast mode with half of the matrices on the host and a
 /// part of the experts on the CPU. The kernels have their own test in `lora.rs`, over all types and shapes. The dense matrices are F32, and BF16 on the FP8 grid as in the real file, this one with MXFP4 experts in an arena and the MTP head, so that a
 /// card that can chooses the experts of a decode step itself. Two adapters add up, strength 0 gives the bits of no adapter, and so does the
-/// model loaded after one with an adapter. With an adapter every step runs where it runs without. Each way of running is a process: it opens the GPU path once.
+/// model loaded after one with an adapter. With an adapter every step runs where it runs without. Each way of running is a process: it opens
+/// the GPU path once. The CPU's are one a file and run beside those on a card, which follow one another.
 /// `STRATA_TEST_BACKENDS` or `NEMO_TEST_BACKEND` leaves the other backends out; the CPU always runs.
 #[test]
 fn lora_at_run_time_matches_changed_weights() {
@@ -1314,7 +1317,7 @@ fn lora_at_run_time_matches_changed_weights() {
         let dir = std::env::temp_dir().join(format!("strata_nemochonk_lora_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = |n: String| dir.join(n);
-        let mut dense = 0;
+        let (mut dense, mut all) = (0, 0);
         // Seeds and prompts under which no expert choice is near a tie: another rounding of the weights alone can turn one.
         for (f, grid, seed) in [("f32", false, [11, 12]), ("fp8", true, [22, 122])] {
             let make = |p: &std::path::Path, add: &HashMap<String, Vec<f32>>| build_with(p, 7, if grid { Exps::Mxfp4 } else { Exps::F32 }, NE, NUSED, LAT, NFE, true, grid, add);
@@ -1325,35 +1328,52 @@ fn lora_at_run_time_matches_changed_weights() {
             names.sort();
             assert_eq!(names.len(), 46, "{names:?}");
             if !grid { dense = names.iter().map(|n| g.bytes(&g.tensors[n]).len()).sum(); }
+            all = all.max(g.tensors.values().map(|t| g.bytes(t).len()).sum::<usize>());
             // One adapter on every matrix and one on a few, of ranks that are no multiple of anything.
             let mut d = write_lora(&file(format!("{f}-all.lora")), &g, &names, 5, 0.3, seed[0]);
             let few: Vec<String> = names.iter().step_by(3).cloned().collect();
             for (n, e) in write_lora(&file(format!("{f}-few.lora")), &g, &few, 70, 0.4, seed[1]) { for (d, e) in d.get_mut(&n).unwrap().iter_mut().zip(e) { *d += 0.5 * e; } }
             make(&file(format!("{f}-changed.gguf")), &d);
         }
-        let mut ways: Vec<(String, Vec<(&str, String)>)> = vec![("cpu".into(), vec![("STRATA_DS_GPU", "0".into())])];
+        let mut ways: Vec<(String, Vec<(&str, String)>)> = ["f32", "fp8"].map(|f| (format!("cpu, {f}"), vec![("STRATA_DS_GPU", "0".into()), ("NEMO_TEST_FILE", f.into())])).into();
+        // The runs on a card take their turn with the other tests of this file, as those do among themselves.
+        let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rusting_strata::deepseek::mat::dev_free();
         let only = common::selected_backends().or_else(|| std::env::var("NEMO_TEST_BACKEND").ok().map(|b| vec![b]));
         for bk in ["vulkan", "hip", "cuda"] {
             if only.as_ref().is_some_and(|o| !o.iter().any(|b| b == bk)) { eprintln!("SKIP: {bk} (filtered)"); continue; }
             let route = match rusting_strata::backend::open(Some(bk), 0) { Ok(g) => g.nemo_dev_route_ok(), Err(e) => { eprintln!("SKIP: {bk}: {e:#}"); continue; } };
             let on = |more: &[(&'static str, String)]| [&[("STRATA_DS_GPU", "1".to_string()), ("STRATA_DS_BACKEND", bk.to_string())], more].concat();
-            ways.push((format!("{bk}, fast"), on(&[("STRATA_NEMO_FAST", "1".into()), ("NEMO_TEST_ROUTE", (route as u8).to_string())])));
-            ways.push((bk.into(), on(&[])));
+            // Room for the whole model. Without a budget the expert cache takes most of the card's free memory.
+            let room = ("STRATA_DS_GPU_EXPERTS", format!("{}", (all + (64 << 20)) as f64 / 1e9));
+            ways.push((format!("{bk}, fast"), on(&[room.clone(), ("STRATA_NEMO_FAST", "1".into()), ("NEMO_TEST_ROUTE", (route as u8).to_string())])));
+            ways.push((bk.into(), on(&[room])));
             // The budget bounds the routed experts alone.
             ways.push((format!("{bk}, fast, half of the matrices and a part of the experts on the CPU"), on(&[("STRATA_NEMO_FAST", "1".into()), ("NEMO_TEST_HOST", "2".into()), ("STRATA_DS_GPU_EXPERTS", format!("{}", dense as f64 / 2e9))])));
         }
-        let mut bad = vec![];
-        for (way, vars) in ways {
+        let command = |vars: Vec<(&str, String)>| {
             let mut c = std::process::Command::new(std::env::current_exe().unwrap());
             c.args(["--exact", NAME, "--nocapture"]).env("NEMO_TEST_LORA", &dir).env("STRATA_NEMO_CHUNK", "512").env("STRATA_FIXED_EXPERTS", "1").env("STRATA_NEMO_MTP_MIN_P", "0");
             // Two threads, as the servers in tests/serve.rs: these matrices are too small for more, and other tests run beside this one.
             c.env("RAYON_NUM_THREADS", "2");
-            for v in ["STRATA_DS_BACKEND", "STRATA_NEMO_FAST", "STRATA_DS_GPU_EXPERTS"] { c.env_remove(v); }
-            let out = c.envs(vars).output().unwrap();
+            for v in ["STRATA_DS_BACKEND", "STRATA_NEMO_FAST", "STRATA_DS_GPU_EXPERTS", "NEMO_TEST_FILE"] { c.env_remove(v); }
+            c.envs(vars);
+            c
+        };
+        let mut bad = vec![];
+        let mut done = |way: String, out: std::process::Output| {
             let err = String::from_utf8_lossy(&out.stderr);
             eprintln!("== {way}\n{err}");
             if !(out.status.success() && err.contains("lora: compared")) { bad.push(way); }
-        }
+        };
+        let (host, card): (Vec<_>, Vec<_>) = ways.into_iter().partition(|w| w.0.starts_with("cpu"));
+        let beside: Vec<_> = host.into_iter().map(|(way, vars)| {
+            let mut c = command(vars);
+            (way, std::thread::spawn(move || c.output().unwrap()))
+        }).collect();
+        for (way, vars) in card { done(way, command(vars).output().unwrap()); }
+        drop(env);
+        for (way, run) in beside { done(way, run.join().unwrap()); }
         let _ = std::fs::remove_dir_all(&dir);
         return assert!(bad.is_empty(), "failed: {bad:?}");
     };
@@ -1382,13 +1402,14 @@ fn lora_at_run_time_matches_changed_weights() {
     // step is within 0.001 with a top-k that takes every key. Where the CPU runs MXFP4 experts, on 8-bit inputs, another rounding of these
     // moves a step as much, and with less room the model with F32 weights has other experts there.
     let most = |step: usize, on_cpu: bool| if step < 5 || on_cpu { 0.01 } else { 0.002 };
-    let roomy = std::env::var_os("STRATA_DS_GPU_EXPERTS").is_none();
     let on_host = std::env::var("NEMO_TEST_HOST").map_or(0, |n| n.parse().unwrap());
     rusting_strata::nemochonk::forward::leave_on_host(on_host);
+    let roomy = on_host == 0;
     // The steps past the top-k take seconds on the host and run only in fast mode, which has them on the card.
     let long = gpu && on_host == 0 && std::env::var_os("STRATA_NEMO_FAST").is_some();
     let first = if long { 0 } else { LORA_LONG };
-    for f in ["f32", "fp8"] {
+    let only = std::env::var("NEMO_TEST_FILE").ok();
+    for f in ["f32", "fp8"].into_iter().filter(|f| only.as_deref().is_none_or(|o| o == *f)) {
         let (plain, _, plain_ran) = run(f, vec![], long);
         if on_host == 0 { same("strength 0", &run(f, vec![spec(&format!("{f}-all.lora"), 0.0)], long).0, &plain); }
         let (got, drafts, ran) = run(f, vec![spec(&format!("{f}-all.lora"), 1.0), spec(&format!("{f}-few.lora"), 0.5)], long);
