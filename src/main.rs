@@ -2097,6 +2097,32 @@ fn media_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Resu
     Ok(m)
 }
 
+// Bounded stripes. Unrelated colliding keys may wait but never share a value.
+fn image_encoder_guard(key: u64) -> std::sync::MutexGuard<'static, ()> {
+    static STRIPES: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+    STRIPES[key as usize % STRIPES.len()].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn image_encoder_guard_rechecks_after_failure_and_publication() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let produced = AtomicUsize::new(0);
+    let attempts = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let _guard = image_encoder_guard(107);
+                if produced.load(SeqCst) != 0 { return; }
+                if attempts.fetch_add(1, SeqCst) == 0 { return; } // first encode fails
+                std::thread::yield_now();
+                produced.fetch_add(1, SeqCst);
+            });
+        }
+    });
+    assert_eq!(attempts.load(SeqCst), 2);
+    assert_eq!(produced.load(SeqCst), 1);
+}
+
 /// Encode only the spans marked `needed` that are not already in `IMAGE_CACHE`, calling `reserve_vram` once with
 /// the peak VRAM required (when GPU vision is enabled) so `--vram-margin 0` can still run on the GPU.
 /// A video is decoded and encoded whole, once, and every one of its groups is cached.
@@ -2112,6 +2138,16 @@ where
 {
     let (grids, hashes) = (&media.grids, &media.hashes);
     let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); grids.len()];
+    // One lock per single-image request at most, always before the LRU
+    // and before reserving VRAM. A follower rechecks the cache after the
+    // producer has published its value or returned an error.
+    let encoder = if images.len() == 1 && hashes.len() == 1 && needed == [true]
+        && std::env::var("STRATA_VISION_JOIN").as_deref() == Ok("1")
+        && !vision::audio::is_audio(&images[0]) && rusting_strata::chat::video_source(&images[0]).is_none()
+    {
+        Some(image_encoder_guard(hashes[0]))
+    } else { None };
+    let mut hits = Vec::new();
     let mut missing: Vec<usize> = Vec::new();
     {
         let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2120,12 +2156,15 @@ where
             if let Some((grid, feats)) = cache.get(key) {
                 anyhow::ensure!(grid == grids[i] && feats.len() == grids[i].0 * grids[i].1,
                     "cached image grid {}x{} does not match prompt grid {}x{}", grid.0, grid.1, grids[i].0, grids[i].1);
-                out[i] = (*feats).clone();
+                if encoder.is_some() { hits.push((i, feats)); } else { out[i] = (*feats).clone(); }
             } else {
                 missing.push(i);
             }
         }
     }
+    // Copy joined hits outside the LRU and the encoder lock.
+    if missing.is_empty() { drop(encoder); }
+    for (i, features) in hits { out[i] = (*features).clone(); }
     if missing.is_empty() { return Ok(out); }
     // Deduplicate missing images by cache key so repeated images in one prompt are encoded once.
     let mut unique: Vec<usize> = Vec::new();
