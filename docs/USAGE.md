@@ -883,7 +883,12 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
 | `STRATA_STAGE_EARLY=N`, `STRATA_STAGE_EARLY_SCALE=1` | Prefill (HIP): copy up to N of the next layer's predicted missed experts on a copy queue of their own while its attention or DeltaNet runs; with `_SCALE`, N is the window at a 16384-token chunk and shrinks with the chunk. `448` with `_SCALE` gave +5 % prefill on Qwen3.8-Flash-Next with `--chunk dynamic` (8K and 32K); without `_SCALE`, 448 slowed a `--chunk 4096` run by 4-6 %. Unset: no early copies on HIP. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
+| `STRATA_CPU_PREFETCH=1` | The thread that reads missed experts ahead from the drive starts before the CPU workers are pinned (`--pin`), and runs even when the model is taken to fit in RAM. `0`: no such thread. |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
+| `STRATA_EXPERT_TIERING=1` | CPU experts: those already in the page cache are computed first, while the drive reads the others. Same bits. Linux only, and only for a model file the user may write: otherwise `mincore` reports every page as cached and nothing changes. |
+| `STRATA_ROW_PF=BYTES` | CPU experts: request a weight row this many bytes before it is needed (1568 is a tested value). x86-64. |
+| `STRATA_IQ3_FAST=1` | CPU experts of IQ3_XXS, IQ2_XXS and (AMD only) IQ3_S files on a CPU with AVX2 but without AVX-512: unpack a block's signs and scales together, and once for 2 or 3 tokens of a draft check. Same bits. |
+| `STRATA_FORCE_AVX2=1`, `STRATA_IQ3_FAST_ALL=1` | For tests: the AVX2 kernels on a newer CPU, and the IQ3_S kernel of `STRATA_IQ3_FAST` on a CPU that is not AMD. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |
 | `STRATA_NO_AVXVNNI=1` | Stock AVX2 K-quant kernels on a CPU that has AVX-VNNI and no AVX-512VL. `calibrate` measures this and writes `avx_vnni` to the calibration file; the variable wins over the file. |

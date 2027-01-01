@@ -148,6 +148,13 @@ impl Mailbox {
     }
 }
 
+/// `STRATA_CPU_PREFETCH`, for the thread that asks the drive for a layer's missed experts. `1`: it starts before the
+/// worker's pool is built, so with `--pin` it does not inherit the core of an expert thread, and it also runs when the
+/// model is taken to fit in RAM (other programs may have pushed it out). `0`: no such thread. Unset or anything else:
+/// it starts on a pool thread, and only when the model does not fit. Idea and name: helton-godoy/RustingStrata, commit
+/// 3f899655.
+fn reader_asked(v: Option<&str>) -> Option<bool> { match v { Some("1") => Some(true), Some("0") => Some(false), _ => None } }
+
 /// What a worker computes, on its thread: the weighted sum of a layer's missed experts. `new` runs Qwen's experts
 /// (`cpu_moe`), `with` those of a model `cpu_moe` does not know (Gemma 4).
 pub trait HostExperts {
@@ -159,6 +166,9 @@ pub trait HostExperts {
     /// `one` for each token of a request at once (flat, a row of `n` each), reading each expert's weights once for
     /// all of them; None: the worker runs `one` per token.
     fn many(&mut self, _il: usize, _hs: &[Vec<f32>], _sels: &[Vec<(usize, f32)>]) -> Option<&[f32]> { None }
+    /// The experts of the next call whose weights are still being read, to be computed last. The result must
+    /// have the same bits.
+    fn late(&mut self, _experts: &[usize]) {}
 }
 
 /// Qwen's experts through `cpu_moe`. `'static`: the worker is joined before the model drops (see `CpuWorker::new`).
@@ -178,6 +188,11 @@ impl HostExperts for ModelExperts {
             .filter_map(|s| m.w.layer(il, s).ok())
             .flat_map(|t| experts.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
             .collect()
+    }
+
+    fn late(&mut self, experts: &[usize]) {
+        experts.clone_into(&mut self.one.late);
+        experts.clone_into(&mut self.multi.late);
     }
 
     fn one(&mut self, il: usize, h: &[f32], sel: &[(usize, f32)]) -> &[f32] {
@@ -332,6 +347,8 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
+        let asked = reader_asked(std::env::var("STRATA_CPU_PREFETCH").ok().as_deref());
+        let reader = (asked == Some(true)).then(crate::weights::Prefetch::start);
         let pool = worker_pool("strata-experts", pin)?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
             let mut ex = make();
@@ -339,7 +356,9 @@ impl CpuWorker {
             // the reads in flight together instead of one page fault at a time per compute thread.
             // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
-            let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
+            let pre = reader.or_else(|| (asked.is_none() && !crate::weights::fits_ram()).then(crate::weights::Prefetch::start));
+            // Compute the experts that are in RAM while the drive reads the others.
+            let tiering = std::env::var_os("STRATA_EXPERT_TIERING").is_some_and(|v| v == "1");
             let mut route_words = Vec::new();
             let mut selected = Vec::new();
             let mut hidden_words = vec![0; n.next_multiple_of(4)];
@@ -412,17 +431,30 @@ impl CpuWorker {
                     let v = &route_words;
                     let keep = tail_select(v, kt, k);
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
-                    if let Some(pre) = &pre {
+                    if pre.is_some() || tiering {
                         let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
                         missed.sort_unstable();
                         missed.dedup();
+                        if tiering {
+                            let late: Vec<_> = missed.iter().copied()
+                                .filter(|&e| !ex.ranges(il, &[e]).into_iter().all(|(p, n)| crate::weights::cached(p, n)))
+                                .collect();
+                            ex.late(&late);
+                            // With the reader thread, all missed experts are asked for, as without tiering. Without it,
+                            // only those still on the drive.
+                            if pre.is_none() { missed = late; }
+                        }
                         let rs = ex.ranges(il, &missed);
                         // A verify of more than two tokens reads many experts: queueing all their reads before the
                         // compute threads fault on them reads a cold drive about twice as fast as racing them (the
                         // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).
                         // Not on Windows: there each PrefetchVirtualMemory call stalls the worker even when the pages
                         // are in RAM, and MTP 2/3 decode lost 25-30% with it.
-                        if nt > 2 && !cfg!(windows) { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
+                        match &pre {
+                            Some(pre) if nt <= 2 || cfg!(windows) => if !rs.is_empty() { pre.send(rs) },
+                            _ if !cfg!(windows) => for (p, n) in rs { crate::weights::will_need(p, n) },
+                            _ => {}
+                        }
                     }
                     let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
@@ -799,6 +831,11 @@ impl Drop for CpuWorker {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    #[test]
+    fn the_reader_thread_is_as_before_unless_asked() {
+        assert_eq!([None, Some("1"), Some("0"), Some("x")].map(reader_asked), [None, Some(true), Some(false), None]);
+    }
 
     /// A request that never comes (#141): after 2 ms of spinning the wait naps, so it checks the word a few
     /// thousand times a second instead of millions.

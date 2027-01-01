@@ -99,7 +99,7 @@ fn chunk(a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize, q8_fast: 
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (q8_fast, heads);
     #[cfg(target_arch = "x86_64")]
-    if a.mode == 2 && a.hd % 32 == 0 && std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+    if a.mode == 2 && a.hd % 32 == 0 && !crate::cpu_moe::force_avx2() && std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
         let grp = a.nh / a.nkv;
         macro_rules! go { ($($g:literal),*; $($t:literal),*) => { go!(@g [$($g),*] [$($t),*]) };
             (@g [$($g:literal),*] $ts:tt) => { match grp { $( $g => go!(@t $g $ts), )* _ => None } };
@@ -212,7 +212,7 @@ mod avx512 {
         let mut sc = vec![f32::NEG_INFINITY; rows * n];
         let qp = q.as_ptr();
         unsafe {
-            if nb == 8 && std::is_x86_feature_detected!("avx512vnni") {
+            if nb == 8 && !crate::cpu_moe::force_avx2() && std::is_x86_feature_detected!("avx512vnni") {
                 kscores_vnni::<G, T>(a, q, lim, p0, p1, &mut sc);
             } else {
                 for p in p0..p1 {

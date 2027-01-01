@@ -660,6 +660,26 @@ pub fn trim_working_set() {
     }
 }
 
+/// Whether the pages of the mapped bytes p..p + n are in the page cache (mincore). Linux tells it to a user
+/// who may write the file and says "all there" to others; elsewhere always true.
+pub fn cached(p: usize, n: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" { fn mincore(addr: *mut u8, length: usize, vec: *mut u8) -> i32; }
+        const PAGES: usize = 256; // 1 MB a call
+        let (mut a, end) = (p & !4095, p + n);
+        let mut seen = [0u8; PAGES];
+        while a < end {
+            let l = (end - a).min(PAGES * 4096);
+            if unsafe { mincore(a as *mut u8, l, seen.as_mut_ptr()) } != 0 { return true; }
+            if seen[..l.div_ceil(4096)].iter().any(|&v| v & 1 == 0) { return false; }
+            a += l;
+        }
+    }
+    let _ = (p, n);
+    true
+}
+
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
     // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
