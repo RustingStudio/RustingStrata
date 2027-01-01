@@ -148,6 +148,13 @@ impl Mailbox {
     }
 }
 
+/// `STRATA_CPU_PREFETCH`, for the thread that asks the drive for a layer's missed experts. `1`: it starts before the
+/// worker's pool is built, so with `--pin` it does not inherit the core of an expert thread, and it also runs when the
+/// model is taken to fit in RAM (other programs may have pushed it out). `0`: no such thread. Unset or anything else:
+/// it starts on a pool thread, and only when the model does not fit. Idea and name: helton-godoy/RustingStrata, commit
+/// 3f899655.
+fn reader_asked(v: Option<&str>) -> Option<bool> { match v { Some("1") => Some(true), Some("0") => Some(false), _ => None } }
+
 /// What a worker computes, on its thread: the weighted sum of a layer's missed experts. `new` runs Qwen's experts
 /// (`cpu_moe`), `with` those of a model `cpu_moe` does not know (Gemma 4).
 pub trait HostExperts {
@@ -332,6 +339,8 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
+        let asked = reader_asked(std::env::var("STRATA_CPU_PREFETCH").ok().as_deref());
+        let reader = (asked == Some(true)).then(crate::weights::Prefetch::start);
         let pool = worker_pool("strata-experts", pin)?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
             let mut ex = make();
@@ -339,7 +348,7 @@ impl CpuWorker {
             // the reads in flight together instead of one page fault at a time per compute thread.
             // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
-            let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
+            let pre = reader.or_else(|| (asked.is_none() && !crate::weights::fits_ram()).then(crate::weights::Prefetch::start));
             let mut route_words = Vec::new();
             let mut selected = Vec::new();
             let mut hidden_words = vec![0; n.next_multiple_of(4)];
@@ -799,6 +808,11 @@ impl Drop for CpuWorker {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    #[test]
+    fn the_reader_thread_is_as_before_unless_asked() {
+        assert_eq!([None, Some("1"), Some("0"), Some("x")].map(reader_asked), [None, Some(true), Some(false), None]);
+    }
 
     /// A request that never comes (#141): after 2 ms of spinning the wait naps, so it checks the word a few
     /// thousand times a second instead of millions.
