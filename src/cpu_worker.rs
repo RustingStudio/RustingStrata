@@ -436,8 +436,13 @@ impl CpuWorker {
                         missed.sort_unstable();
                         missed.dedup();
                         if tiering {
-                            missed.retain(|&e| !ex.ranges(il, &[e]).into_iter().all(|(p, n)| crate::weights::cached(p, n)));
-                            ex.late(&missed);
+                            let late: Vec<_> = missed.iter().copied()
+                                .filter(|&e| !ex.ranges(il, &[e]).into_iter().all(|(p, n)| crate::weights::cached(p, n)))
+                                .collect();
+                            ex.late(&late);
+                            // With the reader thread, all missed experts are asked for, as without tiering. Without it,
+                            // only those still on the drive.
+                            if pre.is_none() { missed = late; }
                         }
                         let rs = ex.ranges(il, &missed);
                         // A verify of more than two tokens reads many experts: queueing all their reads before the
