@@ -667,6 +667,8 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 - From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
   load can then differ at near-ties from the same request run alone.
 - An image request (`--mmproj`) takes a slot too. See [VISION.md](VISION.md).
+- Of the [models outside the main engine](#models-outside-the-main-engine) only NemoChonk Nano takes it, for
+  [two requests at once](dev/internals.md#prompt-and-decode).
 - `STRATA_PIPE_DECODE=1` (off by default, experimental): on a `--device` split the cards decode for different requests at
   the same time, each request's step passing from card to card. Every request then runs the forward it would run alone,
   not the batched one.

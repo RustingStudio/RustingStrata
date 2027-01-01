@@ -2,7 +2,7 @@
 //! router's choice, the experts in VRAM and their sums stay on the card, a worker thread runs the other experts, and the host
 //! reads the step's results at its end.
 use super::*;
-use super::super::dev::{NemoDev, together};
+use super::super::dev::{CardSeq, NemoDev, together};
 use super::super::route::{DevRoute, LOGITS, PICKS};
 use crate::deepseek::mat::dev::{self, Beside, Dev, STAGED};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -138,7 +138,7 @@ impl NemoModel<'_> {
         // The token's streams must not get a write that belongs to the step before, nor lose one of these layers when they are skipped.
         nd.settle(d).expect("nemochonk: stream write");
         let id = self.route.as_mut().unwrap().wait_token(d, nd.xs.addr(), nd.n).expect("nemochonk: wait for a token");
-        for il in 0..self.first_experts() { self.route_layer(d, nd, il, p0, 1, card, 0, false).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card")); }
+        for il in 0..self.first_experts() { self.route_layer(d, nd, il, p0, 1, card, false, 0, false).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card")); }
         nd.settle(d).expect("nemochonk: stream write");
         d.parts[0].be.nemo_token_end();
         self.ahead = Some(Ahead { p0, id, card });
@@ -174,7 +174,31 @@ impl NemoModel<'_> {
     /// A step of `toks` at `p0` whose experts are chosen on the card. `card`: past the indexer's `top_k` keys, with the attention
     /// over the card's caches. `begun`: the wait of a step whose start the card has already, its token given (`ahead_begin`). None, and nothing
     /// done, where the route could not be set up. `work` (`step_best_while`) runs once the card has the step.
-    pub(super) fn forward_route(&mut self, toks: &[u32], want: bool, p0: usize, card: bool, mut begun: Option<u32>, t0: std::time::Instant, work: &mut dyn FnMut()) -> Option<Vec<f32>> {
+    pub(super) fn forward_route(&mut self, toks: &[u32], want: bool, p0: usize, card: bool, begun: Option<u32>, t0: std::time::Instant, work: &mut dyn FnMut()) -> Option<Vec<f32>> {
+        let (logits, row) = self.route_step(toks, want, p0, card, false, begun, work)?;
+        if card { (self.kv_card, self.card_rows) = (true, p0 + toks.len()); } else { self.dev_rows = p0 + toks.len(); }
+        self.rows = if self.mtp.is_some() { (0..toks.len()).map(|t| super::super::dev::Row::Card(row + t)).collect() } else { vec![] };
+        self.route_over(t0, toks.len(), p0);
+        Some(logits)
+    }
+
+    /// One token of this conversation and one of the other, both past their `seat_ready`: the logits after each, one after the other, or with
+    /// `best_range` the best of each in `bests`. None, and nothing done, where the route could not be set up.
+    pub(super) fn forward_both(&mut self, toks: [u32; 2], t0: std::time::Instant) -> Option<Vec<f32>> {
+        let p0 = self.toks.len();
+        let (logits, row) = self.route_step(&toks, true, p0, true, true, None, &mut || ())?;
+        let head = self.mtp.is_some();
+        let hs = |t: usize| if head { vec![super::super::dev::Row::Card(row + t)] } else { vec![] };
+        self.toks.push(toks[0]);
+        (self.kv_card, self.card_rows, self.rows) = (true, p0 + 1, hs(0));
+        self.other.as_mut().unwrap().fed(toks[1], hs(1));
+        self.route_over(t0, 2, p0);
+        Some(logits)
+    }
+
+    /// The step of both, with the place of the first token's row in `NemoDev::rows`. `both`: the second token is the other conversation's.
+    #[allow(clippy::too_many_arguments)]
+    fn route_step(&mut self, toks: &[u32], want: bool, p0: usize, card: bool, both: bool, mut begun: Option<u32>, work: &mut dyn FnMut()) -> Option<(Vec<f32>, usize)> {
         let nt = toks.len();
         let seq = self.route_begin(nt)?;
         let mut d = dev::get().unwrap().lock().unwrap();
@@ -185,13 +209,13 @@ impl NemoModel<'_> {
         };
         self.ndev.as_ref().unwrap().joins.store(true, Relaxed);
         if begun.is_none() { embed(self, &d); }
-        let first = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
+        let first = if !want { nt } else if self.all_logits || both { 0 } else { nt - 1 };
         // An MTP head reads the normed trunk row of every token.
         let all = self.mtp.is_some();
         // The admission needs only the experts' choice, which stands before the output projection.
         let beside = want && self.route.as_ref().unwrap().reports(&d);
         // With a head the best logits come through the mailbox, as with a step begun ahead: its next draft need not wait for the submission to end.
-        let near = self.best_range.filter(|_| beside && all);
+        let near = self.best_range.filter(|_| beside && (all || both));
         // The layer a pass starts at, and whether it goes on from that layer's combine, which had given up waiting for the CPU.
         let (mut from, mut resumed) = (if begun.is_some() { self.first_experts() } else { 0 }, false);
         let mut admitted = false;
@@ -201,7 +225,7 @@ impl NemoModel<'_> {
         let (logits, row) = loop {
             let (nd, rt) = (self.ndev.as_ref().unwrap(), self.route.as_ref().unwrap());
             for il in from..self.cfg.n_layer {
-                self.route_layer(&mut d, nd, il, p0, nt, card, seq, resumed && il == from).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card"));
+                self.route_layer(&mut d, nd, il, p0, nt, card, both, seq, resumed && il == from).unwrap_or_else(|| panic!("nemochonk: layer {il} on the card"));
                 // The card starts while the rest of the step is recorded, which takes a sixth of the time to run it: the layers sent so far always last
                 // until the next ones come. No more often than that, for the card stands still some 35 us from one submission to the next.
                 if if begun.is_some() { il + 1 == from + 8 } else { matches!(il - from, 0 | 3 | 11) } { d.parts[0].be.kick().expect("nemochonk: kick"); }
@@ -253,32 +277,34 @@ impl NemoModel<'_> {
             // The answer was there the last time.
             assert!(!resumed || il != from, "nemochonk: the card does not see what the CPU computed for the experts of layer {il}");
             // The layers after it were skipped, and with them what they made of the states.
-            for g in self.gdev[il + 1..].iter().flatten() { d.nemo_gdp_skipped(g); }
+            let other = self.other.as_ref().filter(|_| both).map_or(&[][..], |o| &o.gdev[il + 1..]);
+            for g in self.gdev[il + 1..].iter().chain(other).flatten() { d.nemo_gdp_skipped(g); }
             (from, resumed) = (il, true);
         };
         self.ndev.as_ref().unwrap().joins.store(false, Relaxed);
-        if card { (self.kv_card, self.card_rows) = (true, p0 + nt); } else { self.dev_rows = p0 + nt; }
-        self.rows = if all { (0..nt).map(|t| super::super::dev::Row::Card(row + t)).collect() } else { vec![] };
         // A step that took too long to report has its picks in the mailbox now.
         if !admitted { self.route_admit(&mut d, beside); }
-        self.route_end(&mut d);
-        drop(d);
+        Some((logits, row))
+    }
+
+    /// The end of a step, whose rows are counted.
+    fn route_over(&mut self, t0: std::time::Instant, nt: usize, p0: usize) {
+        self.route_end(&mut dev::get().unwrap().lock().unwrap());
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             let (hits, total) = prof_hits_delta();
             prof_refused();
             eprintln!("PROF {nt} at {p0}: {:.1} ms (admission {:.1}), {} GPU round trips [experts chosen on the card], experts in VRAM {} of {}, admitted {}, CPU worker {:.1} ms so far", t0.elapsed().as_secs_f64() * 1e3,
                 ADMIT_NS.swap(0, Relaxed) as f64 / 1e6, crate::deepseek::mat::TRIPS.swap(0, Relaxed), hits, total, ADMITS.swap(0, Relaxed), WORKER_NS.load(Relaxed) as f64 / 1e6);
         }
-        Some(logits)
     }
 
     /// Layer `il` of that step, queued. A MoE layer's router reads the streams before the mixer, so the CPU has its experts while
     /// the card runs the mixer. `resumed`: only from the combine on.
     #[allow(clippy::too_many_arguments)]
-    fn route_layer(&self, d: &mut Dev, nd: &NemoDev, il: usize, p0: usize, nt: usize, card: bool, seq: u32, resumed: bool) -> Option<()> {
+    fn route_layer(&self, d: &mut Dev, nd: &NemoDev, il: usize, p0: usize, nt: usize, card: bool, both: bool, seq: u32, resumed: bool) -> Option<()> {
         let (cfg, l) = (&self.cfg, &self.layers[il]);
         let Some((_, _, Ffn::Moe { gate_inp, lat_down, lat_up, up_sh, down_sh, .. })) = &l.ffn else {
-            self.route_mixer(d, nd, il, p0, nt, card, true, None)?;
+            self.route_mixer(d, nd, il, p0, nt, card, both, true, None)?;
             return match &l.ffn { Some((_, _, Ffn::Dense { up, down })) => nd.ffn_dense(d, il, up, down, nt, cfg.eps), _ => Some(()) };
         };
         let rt = self.route.as_ref()?;
@@ -298,7 +324,7 @@ impl NemoModel<'_> {
                 1 => rt.route(d, m, bias, cfg.weights_scale, seq).and_then(|()| rt.experts(d, m, 0, RELU_CLAMP)),
                 _ => rt.experts(d, m, step - 1, RELU_CLAMP),
             };
-            self.route_mixer(d, nd, il, p0, nt, card, false, Some(&beside))?;
+            self.route_mixer(d, nd, il, p0, nt, card, both, false, Some(&beside))?;
             let next = self.layers.get(il + 1).map_or(vec![], |l| match (&l.ffn, &l.mixer) {
                 (Some((_, _, Ffn::Moe { gate_inp, lat_down, .. })), _) => vec![gate_inp, lat_down],
                 (_, Mixer::Gdp { q, k, v, gate, .. }) => vec![q, k, v, gate],
@@ -331,15 +357,18 @@ impl NemoModel<'_> {
 
     /// Layer `il`'s mixer, queued, with `beside` its steps. `read`: its block inputs are not there yet (`NemoDev::block_in`).
     #[allow(clippy::too_many_arguments)]
-    fn route_mixer(&self, d: &mut Dev, nd: &NemoDev, il: usize, p0: usize, nt: usize, card: bool, read: bool, beside: Option<Beside>) -> Option<()> {
+    fn route_mixer(&self, d: &mut Dev, nd: &NemoDev, il: usize, p0: usize, nt: usize, card: bool, both: bool, read: bool, beside: Option<Beside>) -> Option<()> {
         let cfg = &self.cfg;
+        let other = if both { Some(self.other.as_ref()?) } else { None };
         match &self.layers[il].mixer {
             Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
-                nd.mix_gdp(d, il, self.gdev[il].as_ref()?, [q, k, v, alpha, beta, gate], o, nt, nt > 1, true, read, (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER), cfg.eps, cfg.decay_min, beside),
+                nd.mix_gdp(d, il, self.gdev[il].as_ref()?, other.map(|s| s.gdev[il].as_ref().expect("nemochonk: states of both")), [q, k, v, alpha, beta, gate], o, nt, nt > 1 && !both, true, read, (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER), cfg.eps, cfg.decay_min, beside),
             Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } if card => {
-                let kv = &self.kv[il];
-                nd.mix_attn_card(d, il, [q, k, v, o, idx_k, idx_q, idx_w], (self.card_key(il, 1), self.card_key(il, 0)), (&kv.k, &kv.v, &kv.idx),
-                    cfg.norm_eps, self.attn_dims(), p0, nt, read, cfg.eps, beside)
+                let at = |id: usize, pos: usize| (pos, (Self::key_of(id, il, 1), Self::key_of(id, il, 0)));
+                let mut seqs = vec![(at(self.id, p0), &self.kv[il])];
+                seqs.extend(other.map(|s| (at(s.id, s.next()), &s.kv[il])));
+                let seqs: Vec<_> = seqs.into_iter().map(|((pos, keys), kv)| CardSeq { pos, keys, host: (&kv.k, &kv.v, &kv.idx) }).collect();
+                nd.mix_attn_card(d, il, [q, k, v, o, idx_k, idx_q, idx_w], &seqs, cfg.norm_eps, self.attn_dims(), nt, read, cfg.eps, beside)
             }
             Mixer::Attn { q, k, v, o, idx_k, .. } => nd.mix_attn(d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, nt, read, cfg.eps, beside),
         }

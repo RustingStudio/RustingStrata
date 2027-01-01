@@ -51,6 +51,17 @@ pub(super) struct Head<'a> {
 /// A `verify` of `nt` tokens at `p`, of which the first `kept` hold so far; the recurrent layers after the first token unless the device keeps them.
 struct Snap { p: usize, nt: usize, kept: usize, rec: Option<Vec<Rec>> }
 
+/// What the head keeps of a conversation, while another has its place (`seat.rs`).
+#[derive(Default)]
+pub(super) struct HeadSeat {
+    kv: Kv, done: usize, hs: Vec<Row>, snap: Option<Snap>, undo: Option<HeadAt>, drafts: (usize, usize),
+    policy: super::super::drafting::Drafting, chances: std::collections::VecDeque<f32>,
+}
+
+impl HeadSeat {
+    pub(super) fn on_card(&self) -> bool { self.hs.iter().any(|r| matches!(r, Row::Card(_))) }
+}
+
 /// Where the head stands: the rows it has run and its pending trunk rows (`Head::done`, `Head::hs`). Rows on the card are there until some steps later.
 #[derive(Clone)]
 pub(super) struct HeadAt { done: usize, hs: Vec<Row> }
@@ -61,6 +72,17 @@ impl HeadAt {
 }
 
 impl Head<'_> {
+    pub(super) fn swap(&mut self, o: &mut HeadSeat) {
+        use std::mem::swap;
+        swap(&mut self.kv, &mut o.kv);
+        swap(&mut self.done, &mut o.done);
+        swap(&mut self.hs, &mut o.hs);
+        swap(&mut self.snap, &mut o.snap);
+        swap(&mut self.undo, &mut o.undo);
+        swap(&mut self.drafts, &mut o.drafts);
+        swap(&mut self.policy, &mut o.policy);
+        swap(&mut self.chances, &mut o.chances);
+    }
     pub fn reset(&mut self) {
         self.kv = Kv::default();
         (self.done, self.snap, self.undo) = (0, None, None);
@@ -169,6 +191,9 @@ impl<'a> NemoModel<'a> {
         }
     }
 
+    /// Before a step that leaves a row of each of two conversations on the card: this one's do not pile up past half of what it keeps.
+    pub(super) fn head_make_room(&mut self) { if self.mtp.as_ref().is_some_and(|mt| mt.hs.len() >= WAITING / 2) { self.head_run_but(1); } }
+
     /// Run the head over its pending rows with the tokens that follow them (`next` after the last): its greedy guess at the token after `next`
     /// with the probability its logits give it, when `want`.
     fn head_run(&mut self, next: u32, want: bool) -> (u32, f32) {
@@ -258,6 +283,8 @@ impl<'a> NemoModel<'a> {
         use crate::deepseek::mat::dev::{self, STAGED};
         // Nothing of the head goes behind a step that waits for its token.
         self.ahead_end();
+        // Its guess takes the place of the trunk's logits.
+        if want { self.other_down(); }
         let il = self.cfg.n_layer;
         let (rows, done) = { let h = self.mtp.as_ref()?; (h.hs.len(), h.done) };
         if !(1..=ROWS).contains(&rows) || !self.card_decode() || !self.can_route(1) || self.lend.lock().unwrap().is_some() { return None; }
@@ -401,7 +428,7 @@ impl<'a> NemoModel<'a> {
     }
 
     /// Hand the head the trunk rows of the last forward.
-    fn head_take_rows(&mut self) {
+    pub(super) fn head_take_rows(&mut self) {
         if let Some(mt) = &mut self.mtp { mt.hs.append(&mut self.rows); mt.undo = None; }
     }
 
@@ -423,6 +450,12 @@ impl<'a> NemoModel<'a> {
     pub(super) fn head_park(&mut self) -> Option<(HeadAt, Kv)> {
         let at = self.head_saved()?;
         Some((at, self.mtp.as_mut()?.kv.take_host()))
+    }
+
+    /// Its part of `NemoModel::copy_at`.
+    pub(super) fn head_copy(&self, at: Option<&HeadAt>) -> Option<(HeadAt, Kv)> {
+        let (mt, at) = self.mtp.as_ref().zip(at)?;
+        Some((at.clone(), mt.kv.first(at.done, mt.done)))
     }
 
     /// Its part of `NemoModel::resume`, after a `reset`.
@@ -591,6 +624,7 @@ impl<'a> NemoModel<'a> {
         if r.is_err() { self.head_undo(); }
         let rows = r?;
         self.at_row = 0;
+        self.near = (0, bests.len());
         if !bests.is_empty() { return Ok(bests.into_iter().enumerate().map(|(t, b)| self.near_or_row(t, b, range.unwrap())).collect()); }
         Ok(rows.chunks_exact(self.out_w.rows).map(|l| Logits::Row(l.to_vec())).collect())
     }

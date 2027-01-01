@@ -84,6 +84,10 @@ pub(super) struct NemoDev {
     pub layers: Vec<DevLayer>,
 }
 
+/// A sequence in `mix_attn_card`: the position of its next token, the keys of its rows on the card (indexer keys, K/V), and the host's rows
+/// (K, V, indexer keys), read only for those the card lacks.
+pub(super) struct CardSeq<'a> { pub pos: usize, pub keys: (usize, usize), pub host: (&'a [f32], &'a [f32], &'a [f32]) }
+
 /// What the MTP head needs on the device beside `NemoDev`'s buffers: its norm weights, the joined input rows (`2 n` floats
 /// each) and its residual rows.
 pub(super) struct HeadDev {
@@ -454,11 +458,11 @@ impl NemoDev {
     }
 
     /// Recurrent layer `il`, queued. `snap`: keep the state after the first token (`Dev::nemo_gdp_restore`); `scan`: with the prompt chunk's
-    /// kernels; `beside` as there (`Dev::nemo_gdp_dev`).
+    /// kernels; `beside` as there (`Dev::nemo_gdp_dev`). `with`: the second of two tokens is of another sequence, whose states these are.
     #[allow(clippy::too_many_arguments)]
-    pub fn mix_gdp(&self, d: &Dev, il: usize, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, nt: usize, snap: bool, scan: bool, read: bool, dims: (usize, usize, usize, usize), eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
+    pub fn mix_gdp(&self, d: &Dev, il: usize, g: &NemoGdp, with: Option<&NemoGdp>, ms: [&Mat; 6], o: &Mat, nt: usize, snap: bool, scan: bool, read: bool, dims: (usize, usize, usize, usize), eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
         let (h, dk, dv, r) = dims;
-        self.mixer_io(d, il, nt, read, eps, &|| d.nemo_gdp_dev(g, ms, o, Self::a(&self.cur), Self::a(&self.upd), self.n, nt, snap, scan, h, dk, dv, r, eps, 1e-6, dmin, beside))
+        self.mixer_io(d, il, nt, read, eps, &|| d.nemo_gdp_dev(g, with, ms, o, Self::a(&self.cur), Self::a(&self.upd), self.n, nt, snap, scan, h, dk, dv, r, eps, 1e-6, dmin, beside))
     }
 
     /// Attention layer `il` on the tokens at `pos..pos + nt`, queued: q, k, v and the indexer key from the block inputs, then
@@ -492,15 +496,15 @@ impl NemoDev {
         Some(())
     }
 
-    /// Attention layer `il` on the tokens at `pos..pos + nt` past the indexer's `top_k` keys, queued, over the caches the prompt path keeps on the card
-    /// under `keys` (indexer keys, K/V; `Dev::idx_attn_card`): q, k, v, the indexer key, query and weights from the block
+    /// Attention layer `il` on the next `nt` tokens of a sequence, or on one token of each of two (`seqs`), queued, over the caches the prompt path
+    /// keeps on the card (`Dev::idx_attn_card`): q, k, v, the indexer key, query and weights from the block
     /// input, the token's cache rows into the caches there, the indexer's scores over all `pos + 1` keys, the pick of
-    /// the top `dims.top` and the attention over them, the output projection. `host`: the host's cache rows (K, V,
-    /// indexer keys), read only for rows the card lacks. None when a matrix is not in VRAM or a kernel refuses before
+    /// the top `dims.top` and the attention over them, the output projection. None when a matrix is not in VRAM or a kernel refuses before
     /// anything is queued. `beside` as in `mix_attn`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mix_attn_card(&self, d: &mut Dev, il: usize, ms: [&Mat; 7], keys: (usize, usize), host: (&[f32], &[f32], &[f32]), norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32, beside: Option<Beside>) -> Option<()> {
+    pub fn mix_attn_card(&self, d: &mut Dev, il: usize, ms: [&Mat; 7], seqs: &[CardSeq], norm_eps: f32, dims: AttnDims, nt: usize, read: bool, eps: f32, beside: Option<Beside>) -> Option<()> {
         let [q, k, v, o, idx_k, idx_q, idx_w] = ms;
+        let each = nt / seqs.len();
         if !resident(d, &ms) { return None; }
         let (l, kv) = (&self.layers[il], self.layers[il].kv.as_ref()?);
         let AttnDims { nh, hd, id, ih, top } = dims;
@@ -523,9 +527,12 @@ impl NemoDev {
             })?;
             drop(owned);
         }
-        let src = KvSrc { k_at: Self::a(&self.k), v_at: Self::a(&self.v), ik_at: Self::a(&self.ik), iq_at: Self::a(&self.iq), w_at: Self::a(&self.iw),
-            nw: Self::a(&kv.nw), nb: Self::a(&kv.nb), eps: norm_eps, wscale: 1.0 / ((id * ih) as f32).sqrt(), k: host.0, v: host.1, ik: host.2, host: None };
-        d.idx_attn_card(keys.0, keys.1, pos, nt, &src, Self::a(&self.q), Self::a(&self.att), nh, hd, ih, id, top)?;
+        for (t, s) in seqs.iter().enumerate() {
+            let t = t * each;
+            let src = KvSrc { k_at: Self::row(&self.k, t, hd), v_at: Self::row(&self.v, t, hd), ik_at: Self::row(&self.ik, t, id), iq_at: Self::row(&self.iq, t, ih * id), w_at: Self::row(&self.iw, t, ih),
+                nw: Self::a(&kv.nw), nb: Self::a(&kv.nb), eps: norm_eps, wscale: 1.0 / ((id * ih) as f32).sqrt(), k: s.host.0, v: s.host.1, ik: s.host.2, host: None };
+            d.idx_attn_card(s.keys.0, s.keys.1, s.pos, each, &src, Self::row(&self.q, t, nh * hd), Self::row(&self.att, t, nh * hd), nh, hd, ih, id, top)?;
+        }
         let p = &d.parts[0];
         let (owned, ts) = d.tensors(p, &[&[*o][..]])?;
         Self::mv(d, &ts[0], Self::a(&self.att), nh * hd, upd, nt)?;

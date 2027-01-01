@@ -3042,6 +3042,15 @@ pub(crate) mod dev {
             let snap = if snaps > 0 { Some((zeros(snaps * conv_len)?, zeros(snaps * state_len)?)) } else { None };
             Some(NemoGdp { from: Default::default(), was: Default::default(), snap, conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
         }
+        /// The layer of `g` for a second sequence: states of its own (zero), the weights and the work space shared.
+        pub fn nemo_gdp_beside(&self, g: &NemoGdp) -> Option<NemoGdp> {
+            let be = &*self.parts.first()?.be;
+            let zero = |b: &Buf| self.small_f32(&vec![0f32; b.len() / 4]);
+            // Written before they are read.
+            let copies = |b: &Buf| if b.len() > 1 << 20 { dev::big_alloc(be, b.len()).ok() } else { zero(b) };
+            let snap = match &g.snap { Some((c, s)) => Some((copies(c)?, copies(s)?)), None => None };
+            Some(NemoGdp { from: Default::default(), was: Default::default(), snap, conv_w: g.conv_w.clone(), a: g.a.clone(), dtb: g.dtb.clone(), norm: g.norm.clone(), conv: zero(&g.conv)?, state: zero(&g.state)?, work: g.work.clone() })
+        }
         /// Replace the device conv state and delta-net state of `g` (host values are authoritative after a CPU forward).
         pub fn nemo_gdp_set(&self, g: &NemoGdp, conv: &[f32], state: &[f32]) -> Option<()> {
             let p = self.parts.first()?;
@@ -3206,7 +3215,7 @@ pub(crate) mod dev {
             let yo = x.len() + nt * (2 * h * (dk + r * (dk + dv)) + h + r * h + 2 * h * dv);
             if (yo + nt * o.rows) * 4 > g.work.len() { return None; }
             p.be.put(x, &g.work, 0).ok()?;
-            self.nemo_gdp_dev(g, ms, o, g.work.addr(), g.work.addr() + 4 * yo as u64, x.len() / nt, nt, snap, scan && nt == 1, h, dk, dv, r, eps, conv_eps, dmin, None)?;
+            self.nemo_gdp_dev(g, None, ms, o, g.work.addr(), g.work.addr() + 4 * yo as u64, x.len() / nt, nt, snap, scan && nt == 1, h, dk, dv, r, eps, conv_eps, dmin, None)?;
             trip();
             p.be.get(&g.work, yo, nt * o.rows).ok()
         }
@@ -3217,10 +3226,12 @@ pub(crate) mod dev {
         /// chunk's kernels where they take it, else token by token. Scratch is
         /// the part of `g.work` after its first `nt * n_in` floats. None unless all seven matrices are in VRAM on the
         /// first GPU. `beside`: see `Beside`; its steps are 0 before the projections, 1 the projections, 2 the conv and all up to the read
-        /// (`nemo_gdp_token`) and 3 the output projection, or without that kernel 2 the conv and 3 its state.
+        /// (`nemo_gdp_token`) and 3 the output projection, or without that kernel 2 the conv and 3 its state. `with`: the second of the two
+        /// rows is a token of another sequence, whose states these are (`nemo_gdp_beside`).
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
+        pub fn nemo_gdp_dev(&self, g: &NemoGdp, with: Option<&NemoGdp>, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
             let p = self.parts.first()?;
+            if with.is_some() && (nt != 2 || snap) { return None; }
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
@@ -3231,7 +3242,7 @@ pub(crate) mod dev {
             // The prompt chunk's kernels at nt = 1 or 2: nemo_gdp runs one workgroup per head with a state row per invocation,
             // uncoalesced, and took ~165 us a layer; the scan spreads the rows over h * dv / 4 waves. Its records per token
             // and head go to the end of `g.work`, where `nemo_gdp_new`'s caller leaves them room.
-            let scan = scan && (nt == 1) != snap && matches!(p.be.name(), "vulkan" | "hip") && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3;
+            let scan = scan && ((nt == 1) != snap || with.is_some()) && matches!(p.be.name(), "vulkan" | "hip") && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3;
             if used + if scan { 16 * nt * h } else { 0 } > g.work.len() / 4 { return None; }
             let at = |i: usize| g.work.addr() + 4 * (nt * sizes[..i].iter().sum::<usize>()) as u64;
             let (qkv, mixed, al, be, gt, rd) = (at(1), at(2), at(3), at(4), at(5), at(6));
@@ -3247,20 +3258,40 @@ pub(crate) mod dev {
             if scan || beside.is_some() { step(1, &six)?; } else { six().ok()?; }
             if scan && p.be.nemo_gdp_token_ok(dk, dv, r) {
                 let snaps = if snap { let (c, s) = g.snap.as_ref()?; (c.addr(), s.addr()) } else { (0, 0) };
-                let at = g.from.swap(0, std::sync::atomic::Ordering::Relaxed);
-                g.was.store(at, std::sync::atomic::Ordering::Relaxed);
-                let from = match (at, &g.snap) {
-                    (i, Some((c, s))) if i > 0 => (c.addr() + ((i - 1) * g.conv.len()) as u64, s.addr() + ((i - 1) * g.state.len()) as u64),
-                    _ => (g.conv.addr(), g.state.addr()),
-                };
-                step(2, &|| p.be.nemo_gdp_token(qkv, g.conv.addr(), g.conv_w.addr(), al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snaps, from, h, nt, 1.0 / (dk as f32).sqrt(), eps, dmin))?;
+                // Two sequences: a row each, with its own states.
+                let seqs: Vec<(&NemoGdp, (u64, u64))> = [Some(g), with].into_iter().flatten().map(|g| {
+                    let at = g.from.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    g.was.store(at, std::sync::atomic::Ordering::Relaxed);
+                    (g, match (at, &g.snap) {
+                        (i, Some((c, s))) if i > 0 => (c.addr() + ((i - 1) * g.conv.len()) as u64, s.addr() + ((i - 1) * g.state.len()) as u64),
+                        _ => (g.conv.addr(), g.state.addr()),
+                    })
+                }).collect();
+                step(2, &|| {
+                    for (t, &(s, from)) in seqs.iter().enumerate() {
+                        let row = |a: u64, n: usize| a + 4 * (t * n) as u64;
+                        p.be.nemo_gdp_token(row(qkv, ch), s.conv.addr(), g.conv_w.addr(), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), s.state.addr(), row(rd, h * dv), snaps, from, h, nt / seqs.len(), 1.0 / (dk as f32).sqrt(), eps, dmin)?;
+                    }
+                    Ok(())
+                })?;
                 step(3, &|| mv(&ts[6], rd, h * dv, y, o.rows))?;
                 drop(owned);
                 return Some(());
             }
             self.nemo_gdp_settle(g)?;
+            if let Some(g) = with { self.nemo_gdp_settle(g)?; }
             if beside.is_some() && !scan { for i in 2..4 { step(i, &|| Ok(()))?; } }
-            if scan {
+            let row = |a: u64, t: usize, n: usize| a + 4 * (t * n) as u64;
+            if let Some(g2) = with.filter(|_| scan) {
+                let two = [g, g2];
+                step(2, &|| { for (t, s) in two.iter().enumerate() { p.be.nemo_conv_chunk(row(qkv, t, ch), s.conv.addr(), g.conv_w.addr(), row(mixed, t, ch), ch, 1, h * (1 + r))?; } Ok(()) })?;
+                step(3, &|| { for (t, s) in two.iter().enumerate() { p.be.nemo_conv_state(row(qkv, t, ch), s.conv.addr(), ch, 1)?; } Ok(()) })?;
+                for (t, s) in two.iter().enumerate() {
+                    let rec = g.work.addr() + (g.work.len() / 4 - 16 * (nt - t) * h) as u64 * 4;
+                    p.be.nemo_gdp_ring(row(mixed, t, ch), row(al, t, h), row(be, t, r * h), row(gt, t, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), s.state.addr(), row(rd, t, h * dv), rec, 0,
+                        h, dk, dv, r, 1, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                }
+            } else if scan {
                 step(2, &|| p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)))?;
                 // The states after the first token: the conv's from its old one, the delta net's from within the scan.
                 let mut mid = 0;
@@ -3274,9 +3305,10 @@ pub(crate) mod dev {
                 let rec = g.work.addr() + (g.work.len() / 4 - 16 * nt * h) as u64 * 4;
                 p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, mid, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             } else { for t in 0..nt {
-                let row = |a: u64, n: usize| a + 4 * (t * n) as u64;
-                p.be.conv_silu(row(qkv, ch), g.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 4, 0, conv_eps).ok()?;
-                p.be.nemo_gdp(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), row(rd, h * dv), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                let row = |a: u64, n: usize| row(a, t, n);
+                let s = with.filter(|_| t == 1).unwrap_or(g);
+                p.be.conv_silu(row(qkv, ch), s.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 4, 0, conv_eps).ok()?;
+                p.be.nemo_gdp(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), s.state.addr(), row(rd, h * dv), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
                 if snap && t == 0 {
                     let (c, s) = g.snap.as_ref()?;
                     p.be.dtod(&g.conv, 0, c, 0, g.conv.len()).ok()?;
