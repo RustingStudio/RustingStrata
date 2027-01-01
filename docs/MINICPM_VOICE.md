@@ -3,7 +3,9 @@
 `rustingstrata voice` can read text into a WAV file or run an experimental duplex session over PCM pipes.
 The language model, Whisper input encoder, semantic projector and 20-layer speech decoder run in Rust.
 An optional shared library runs OpenBMB's Token2Wav flow model and causal HiFT vocoder in the same process.
-This uses the model's bundled voice prompt. No external speech service or second language server is needed.
+This uses the model's bundled voice prompt. No external speech service or second language server is needed. Speech
+works out of the box on the CPU; a one-time native build is needed to run the waveform backend on the GPU or Vulkan,
+[below](#build-the-waveform-backend).
 
 ## Files
 
@@ -41,8 +43,9 @@ export VOICE_LIB="$PWD/target/voice/librusting_voice.so"
 export MODEL=/path/to/MiniCPM-o-5_5-mix_q3gud_im.gguf
 ```
 
-For CUDA, add `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` to the configure command on an RTX 3060.
-Choose your card's architecture on other devices. Then add `--voice-device cuda` at runtime.
+For CUDA, add `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` to the configure command: 86 is the compute
+capability of an RTX 30-series card, 89 an RTX 40-series and 75 an RTX 20-series, and a 3090 also takes 86. Then add
+`--voice-device cuda` at runtime.
 
 For Vulkan, install the Vulkan development headers and loader, glslc and SPIRV-Headers.
 Add `-DGGML_VULKAN=ON` to the configure command and rebuild the adapter. For example,
@@ -90,11 +93,9 @@ voice cloning. Latency depends on the voice backend and available memory.
 
 ## Time a reply
 
-For a repeatable microphone-free check, record a short question in mono 16 kHz PCM16 WAV.
-The script warms up with a silent second, sends one second of input per second and appends five seconds
-of silence. It reports the time from the last input sample above amplitude 800 to the first returned
-PCM bytes. This includes packetization, model decisions and synthesis. It excludes playback buffering.
-A negative value means the model answered before the question ended. Listen to the result to check quality.
+`tools/minicpm-voice/bench_duplex.py` answers a microphone-free question file with a repeatable latency: record a
+short question in mono 16 kHz PCM16 WAV and it reports the time from the last input sample to the first returned
+bytes, which is what you hear after you stop talking.
 
 ```sh
 OMP_NUM_THREADS=5 RAYON_NUM_THREADS=6 python3 tools/minicpm-voice/bench_duplex.py \
@@ -105,4 +106,4 @@ OMP_NUM_THREADS=5 RAYON_NUM_THREADS=6 python3 tools/minicpm-voice/bench_duplex.p
 
 With a GPU language model and GPU speech, expert placement leaves an extra 2816 MiB for text to speech
 or 4096 MiB for duplex on top of any requested VRAM margin. GPU speech uses device 0.
-See the [RTX 3060 measurements](MINICPM_BENCH.md).
+See the [RTX 3060 measurements](results/minicpm-bench.md).

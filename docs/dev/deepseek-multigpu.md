@@ -1,8 +1,9 @@
-# DeepSeek-V4.1 on 2x L40S + 1 TB RAM
+# DeepSeek-V4.1 on several cards
 
-Not yet measured on L40S. The settings follow from the code and from the synthetic 2-layer test
-(`tests/deepseek_synthetic.rs`, run on one RTX 3060 listed twice). Measure on the real host before you trust them, and
-add the numbers to [BENCHMARKS.md](BENCHMARKS.md) with their conditions.
+The settings for `--device 0,1`, derived from the code and from a synthetic 2-layer test on one RTX 3060 listed twice.
+Nothing here is measured on a multi-card host. What the model supports is in
+[MODELS.md](../MODELS.md#deepseek-v41-flash-iq2_xxs-249-gb); measure on your host before trusting a number, and add it
+to [BENCHMARKS.md](../BENCHMARKS.md) with its conditions.
 
 ## Starting configuration
 
@@ -16,7 +17,7 @@ rustingstrata serve --model "$M" --gpu --device 0,1 --addr 127.0.0.1:18236
 STRATA_DS_PROF=1 rustingstrata bench --model "$M" --gpu --device 0,1 --pp 512,4096 --tg 128 --reps 3
 ```
 
-What the model supports is in [MODELS.md](MODELS.md). All flags are in [USAGE.md](USAGE.md).
+All flags are in [USAGE.md](../USAGE.md).
 
 ## Settings
 
@@ -34,7 +35,7 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 | `STRATA_DS_ROOM_GB` | automatic whole-layer split | GB of plain weights a GPU takes before the layers move on to the next GPU. |
 | `STRATA_DS_CHUNK` | `512` | Prefill tokens per chunk. Larger means fewer weight passes and more scratch memory. |
 | `STRATA_DS_PREFILL_CHAIN` | off | Set to `1` to keep attention projections, rotations and intermediate rows on CUDA for full 512-token chunks. Shorter chunks then take `STRATA_DS_PREFILL_HOST`'s path. The first run compiles an extra kernel. |
-| `STRATA_DS_PREFILL_RESIDENT` | off | Set to `1` with `STRATA_DS_PREFILL_CHAIN=1` and `STRATA_DS_CPU_SHARE=0` on two or more CUDA cards to keep the hyper-connection residuals of full 512-token chunks on the cards. During a layer's attention it uses about 40 MiB more VRAM on that layer's card, and during the prompt 40 MiB of pinned host memory. With `STRATA_DS_PREFILL_GROUP` it covers groups of up to 16 chunks, which wait in pinned host memory between layers: about 40 MiB a chunk plus 20 MiB. A short last chunk and larger groups keep the host path. When a card runs short of memory, the prompt continues on the host path. No effect with `--vram-margin` or while a control vector is on. |
+| `STRATA_DS_PREFILL_RESIDENT` | off | Keep the hyper-connection residuals of full chunks on the cards. See [below](#the-prefill-chain). |
 | `STRATA_DS_PREFILL_HOST` | on with the chain for chunks of up to 512 tokens, else off | `1` reuses host buffers and parallelizes layout copies, `0` does not. Applies to multi-token chunks that do not use the CUDA chain. During a prompt it holds about 140 MiB of pinned host memory for chunks of 512 tokens. |
 | `STRATA_DS_PREFILL_GROUP` | `1` | Try `2` or `4` to reuse a layer's weights across adjacent chunks. On GPU set `STRATA_DS_CPU_SHARE=0`. Split runs need a stable expert cache and restore chunk-order placement before decode (on CUDA, matrices already resident on their destination GPU are moved in VRAM before remaining slots are uploaded). |
 | `STRATA_DS_CPU_SHARE` | adapts per layer | Share of the VRAM misses that the CPU computes, 0 to 1. Set it only to test a fixed split. |
@@ -65,19 +66,34 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
   Record per-device uploads and hits alongside prompt and decode speeds. Running two device entries on one card
   tests placement and output, but cannot measure scaling across physical cards.
 
+## The prefill chain
+
+`STRATA_DS_PREFILL_CHAIN=1` keeps attention projections, rotations and intermediate rows on CUDA for full 512-token
+chunks; the first run compiles an extra kernel, and shorter chunks take `STRATA_DS_PREFILL_HOST`'s path.
+`STRATA_DS_PREFILL_RESIDENT=1` with it and `STRATA_DS_CPU_SHARE=0` on two or more CUDA cards also keeps the
+hyper-connection residuals on the cards: about 40 MiB more VRAM on that layer's card during its attention, and 40 MiB
+of pinned host memory during the prompt. With `STRATA_DS_PREFILL_GROUP` it covers groups of up to 16 chunks, which wait
+in pinned host memory between layers, about 40 MiB a chunk plus 20 MiB. A short last chunk, a larger group,
+`--vram-margin` or a control vector keeps the host path, and so does a card that runs short of memory mid-prompt.
+`STRATA_DS_PREFILL_HOST` (on by default with the chain for chunks up to 512 tokens) reuses host buffers and
+parallelizes layout copies, holding about 140 MiB of pinned host memory for 512-token chunks.
+`STRATA_DS_PREFILL_GROUP=1` reuses a layer's weights across adjacent chunks; try 2 or 4 with `STRATA_DS_CPU_SHARE=0`.
+Split runs need a stable expert cache and restore chunk-order placement before decode, moving matrices already
+resident on their destination GPU in VRAM before the remaining slots upload.
+
 ## CPU threads
 
 The CPU and GPU can share cache misses. Time the CPU expert kernels on the serving host before tuning the split.
 
 ```bash
-cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <threads> 8
+cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K 8 8
 ```
 
 It needs no model file and no GPU. It prints three numbers per quant type: the one-thread dot rate, the decode expert
 step and the prefill step. Run it with the physical cores of one socket, of both sockets, and with the logical count.
 Then try the same counts with `rustingstrata bench ... --threads N` and keep the fastest.
 
-Measured on the development machine only (Ryzen 5 7600X, 6 cores and 12 threads):
+These two are from a 6-core 12-thread Ryzen 5 7600X and transfer poorly; measure on your host.
 
 - The SMT threads made the CPU expert step 4% to 16% faster in decode and 9% to 21% faster in prefill. The full
   DeepSeek model with SMT threads is not measured.
@@ -86,12 +102,13 @@ Measured on the development machine only (Ryzen 5 7600X, 6 cores and 12 threads)
 ## NUMA
 
 Not measured on two nodes. `numactl --interleave=all` is the reliable way to spread the model's pages over both
-sockets. Try it against one socket alone:
+sockets. Compare against one socket with the same initial page cache state.
 
 ```bash
-numactl --interleave=all rustingstrata serve ...
-numactl --cpunodebind=0 --membind=0 rustingstrata serve ... --threads <cores of node 0>
-echo 3 > /proc/sys/vm/drop_caches     # between the two runs, so the second reads the file under its own policy
+N=8  # use the physical core count of node 0
+numactl --interleave=all rustingstrata serve --model "$M" --gpu --device 0,1
+# Stop the first server before starting the second.
+numactl --cpunodebind=0 --membind=0 rustingstrata serve --model "$M" --gpu --device 0,1 --threads "$N"
 ```
 
 Choose the second only if the model fits in the RAM of one node.
@@ -102,19 +119,9 @@ should then spread over both sockets, but the scheduler decides where the reader
 ## Build
 
 The release binary is built for x86-64-v3 (AVX2). On a CPU with AVX-512VL and VNNI it picks a copy of the prefill
-kernels for those features at run time, with the same result bits. A local build uses `-C target-cpu=native`.
-
-Prefill step of `ds_cpu_bench` on the development machine, 6 threads, 48 experts x 8 tokens. The columns are the
-release binary's AVX2 kernels alone, the release binary with the run-time copy, and a native build:
-
-| Quant | x86-64-v3 kernels | With the run-time AVX-512VL copy | Native build |
-|---|---|---|---|
-| Q2_K | 27.7-27.8 ms | 21.6-22.1 ms | 19.0-20.3 ms |
-| IQ1_M | 42.0-42.4 ms | 36.0 ms | 34.9-35.0 ms |
-| IQ2_XXS | 30.2-31.1 ms | 29.1-29.5 ms | 27.3-27.5 ms |
-| Q4_K | 32.9-34.6 ms | 35.2-35.5 ms | 28.5-29.2 ms |
-
-The build does not change decode: the memory bandwidth limits it.
+kernels for those features at run time, with the same result bits. A local build uses `-C target-cpu=native`. The build
+does not change decode: memory bandwidth limits it. The run-time AVX-512VL copy closed most of the gap to a native
+build for the compute-bound quants and nothing for the bandwidth-bound ones.
 
 ## Problems
 
@@ -126,8 +133,9 @@ The build does not change decode: the memory bandwidth limits it.
 | Decode is much slower than llama.cpp on the same host | Collect the output below. |
 
 ```bash
-STRATA_DS_PROF=1 rustingstrata bench --model $M --gpu --device 0,1 --pp 512 --tg 64 --threads <N>
-cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <N> 8
+N=8  # adjust for your CPU
+STRATA_DS_PROF=1 rustingstrata bench --model "$M" --gpu --device 0,1 --pp 512 --tg 64 --threads "$N"
+cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K "$N" 8
 ```
 
 Run both with N = the physical cores of one socket, of both sockets, and the logical count. Compare the decode GB/s

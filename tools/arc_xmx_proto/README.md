@@ -8,5 +8,5 @@ They are measurement tools, not part of the engine. Build: `glslc --target-env=v
 - `xmxf.c` + `xmxf.comp`: f16 expert GEMM over a ragged tile list (about 40 positions per expert, as in MoE prefill).
 
 Findings (1024 x 8192 x 2048 int8: 17.1 TOPS with scaling vs 7.9 for `gemmi_mm`; 205 experts x 512 rows x K 2048 f16:
-4.8 ms vs 16 ms for `gemm_f_mm`): see docs/INTEL_ARC.md. The accumulator layout on Intel is component e of lane l = C[row e][column l].
+4.8 ms vs 16 ms for `gemm_f_mm`): see docs/SUPPORTED_GPUS.md#intel-arc-vulkan. The accumulator layout on Intel is component e of lane l = C[row e][column l].
 A 8x8 int32 / f32 accumulator takes 8 GRFs, so more than 2 x 2 accumulators per subgroup spill (128 GRF).

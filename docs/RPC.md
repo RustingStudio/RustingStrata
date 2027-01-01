@@ -58,5 +58,5 @@ main engine (DeepSeek, GLM, Hy4, Inkling 2, Gemma 4 and the others in MODELS.md)
 
 ## Why the worker does not hold experts for the main machine
 
-A worker could also hold experts that do not fit on the main card. Then every MoE layer waits for one network round
-trip per token, dozens of waits per token. Whole layers on the worker cost one round trip per token.
+Whole layers only: a worker could hold experts that do not fit on the main card, but then every MoE layer would wait
+for a network round trip per token.

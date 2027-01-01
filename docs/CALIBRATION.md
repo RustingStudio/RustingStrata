@@ -2,6 +2,8 @@
 
 `rustingstrata calibrate` measures which prefill chunk, MTP draft count, short-prompt threshold and CPU thread count are fastest for one
 model on this machine. It writes them to `strata-<model>.json` in the cache folder, and later runs read that file.
+It is optional — without the file every run uses the defaults — and it costs up to `--minutes` of the machine,
+30 by default.
 
 ```bash
 rustingstrata calibrate --model model.gguf
@@ -56,7 +58,9 @@ A prompt shorter than `short` prefills one token at a time. Context length and K
 
 The CPU thread count is not part of the search. After it, with the winner's chunk, MTP count and short threshold held, each candidate (half the physical cores up to all of them; 6 cores: `3,4,5,6`; none below 3 cores) is measured once on the same workloads, all cores included. The file gets `threads` only when a candidate beats all cores by 2 % (`MIN_GAIN`), so a thread count never rides on a chunk or MTP win. Main engine only; skipped when the runs pass `--threads`. It adds one sample per candidate to the run.
 
-AVX-VNNI is not part of the joint search either. After the thread pass, on a CPU that has AVX-VNNI and no AVX-512VL, calibrate measures the winner twice: VNNI on (`avx_vnni=1`) and the stock AVX2 path (`avx_vnni=0`, `STRATA_NO_AVXVNNI=1`). The file gets `avx_vnni`. VNNI stays on unless AVX2 beats it by 2 %. Later runs read that field and set `STRATA_NO_AVXVNNI=1` when the file says `0`. An explicit `STRATA_NO_AVXVNNI` wins over the file. The pass is skipped when that variable is already set, and on CPUs that cannot run the kernels.
+AVX-VNNI is not part of the joint search either. On a CPU that has AVX-VNNI and no AVX-512VL, calibrate also measures
+the winner with the stock AVX2 path and records the faster one in the file; an explicit `STRATA_NO_AVXVNNI` always
+wins over the file. The precedence rules and the 2% threshold are in [dev/ENV-VARS.md](dev/ENV-VARS.md).
 
 Each candidate is scored against the baseline, a run without a calibration file:
 
@@ -133,30 +137,3 @@ wins over the file.
 | `STRATA_GLM_CHUNK` | GLM |
 | `STRATA_DS_CHUNK` | Hy4, Kolibri, Inkling 2 |
 | `STRATA_NEMO_CHUNK` | NemoChonk Nano (not in its fast mode on Vulkan or HIP, where the chunk follows the free VRAM) |
-
-## Comparing two cards for long prompts and long replies
-
-Use separate reports for both workloads. The second calibration replaces the active settings for this model
-and device order. The margins below are examples in MiB for GPU 0 and GPU 1 respectively.
-
-```bash
-rustingstrata calibrate --model model.gguf --device 0,1 --vram-margin 768,512 --ctx 16384 --kv q8 --pp 512,2048,4096,8192 --tg 32 --out ./long-prompts
-rustingstrata calibrate --model model.gguf --device 0,1 --vram-margin 768,512 --ctx 16384 --kv q8 --pp 512 --tg 512 --out ./long-replies
-```
-
-Use `bench` to compare explicit splits. For example, repeat this command with `--split 80,20`.
-Keep the model, prompt file, thread count, chunk size and draft settings the same in both runs.
-
-```bash
-rustingstrata bench --model model.gguf --gpu --device 0,1 --split 75,25 --vram-margin 768,512 --ctx 16384 --kv q8 --chunk 1792 --mtp 0 --threads 4 --fixed-experts --prompt-file prompt.txt --pp 512,2048,4096,8192 --tg 128 --reps 3
-```
-
-Record each card's free memory before load, margin, weights and state, prefill buffer, expert count and
-pool size separately. Compare prompt and generation rates separately and check output agreement on the same
-requests. For QSA, include lengths below and above the gather threshold when context permits.
-
-For a Qwen PLE tiling comparison, keep the split fixed and set `STRATA_EXPERT_MB` to the same conservative
-integer in both runs. This is a pool budget **per card**, with the same value applied to each. Choose a value
-that fits the tighter card with tiling off and on. Use a fixed chunk, keep `--fixed-experts` and the explicit
-margins, and vary only `STRATA_PLE_TILE`. Verify the loaded counts on both cards and check for retries or
-cache resizing. If either pool shrinks, lower the budget and repeat both runs. Dynamic chunks size their own pools.

@@ -1,6 +1,6 @@
 """Replay a RustingStrata text benchmark on an isolated local llama-server.
 
-Run after stopping RustingStrata. See docs/MINICPM_BENCH.md. The server
+Run after stopping RustingStrata. See docs/results/minicpm-bench.md. The server
 receives prompt token IDs and must have the same GGUF loaded.
 """
 import json

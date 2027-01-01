@@ -1,4 +1,8 @@
-# Compare RustingStrata with llama.cpp
+# Compare RustingStrata with another engine
+
+How to produce a benchmark entry, and the commands to run beside llama.cpp on your own machine.
+What the published tables measure is in [BENCHMARKS.md](../BENCHMARKS.md); the runs themselves are in
+[results/](../results/).
 
 Use the same GGUF on the same machine. Start with a dense model that fits on one GPU, such as Qwen3-0.6B
 Q8_0. The first example compares raw text generation. The second checks the next token each engine picks
@@ -7,7 +11,8 @@ when both see exactly the same token IDs.
 ## Generate from the same prompt
 
 Run these Bash commands from the RustingStrata checkout. Set `M` to your file and `L` to the directory
-containing a CUDA build of llama.cpp. The commands below use the llama.cpp b9819 flags.
+containing a CUDA build of llama.cpp. The flags below are those of the build the release this shipped
+with; check `llama-completion --version` against them.
 
 ```bash
 cargo build --release --locked
@@ -34,6 +39,11 @@ grep -E 'cuda device|GPU memory|settings|prompt .* tok' target/strata.log
 grep -E 'offloaded|n_ctx +|temp =|eval time' target/llama.log
 diff -u target/strata.txt target/llama.txt
 ```
+
+A llama.cpp server works too: start `llama-server -m "$M" -ngl 99 -c 4096 -ctk f16 -ctv f16 -t 6 -np 1`,
+then POST the same text without a chat template to `/completion`
+(`{"prompt":..."n_predict":32,"temperature":0,"repeat_penalty":1,"cache_prompt":false}`) and compare
+`content`, `tokens_evaluated` and `timings`.
 
 Check the logs before comparing the text or speed.
 
@@ -74,7 +84,7 @@ kill "$server_pid"
 wait "$server_pid"
 ```
 
-[parity.py](../tools/parity.py) takes two prompts from [prompts.json](../tools/prompts.json), gets up to
+[parity.py](../../tools/parity.py) takes two prompts from [prompts.json](../../tools/prompts.json), gets up to
 eight greedy tokens each from llama.cpp and passes the prompt and continuation IDs to RustingStrata
 `score`. At each position both engines see the same prefix, even after a disagreement. This tests different
 prompts from the single sentence above.
@@ -108,3 +118,53 @@ sidecar weights. To approximate the same number of experts in RAM, add `-ncmoe N
 arguments. Start with the number of nonresident experts divided by experts per layer, rounded to the
 nearest whole layer. RustingStrata can keep individual experts on the GPU, so the two placements can
 still have different hit rates.
+
+## Measure a chat workload
+
+This is the method [BENCHMARKS.md](../results/comparisons.md#adding-an-entry) points at for its own numbers; it is
+stated once, here.
+
+Use both engines as servers for latency comparisons. Run the same client against each with the same request body,
+chat template, system prompt, thinking setting, output limit and sampling parameters. Check the client's overrides.
+For example, compare `--kv q8-q4` with `-ctk q8_0 -ctv q4_0`. Keep MTP off in both for the baseline.
+Report a second run with MTP separately.
+
+1. Warm up each server. Run at least three measured requests at each prompt length. Specify the number of input,
+   cached and generated tokens. Keep cold prompts and reused prefixes in separate results.
+2. Measure time to first generated token from request start. Count reasoning tokens too. For a reply of N tokens,
+   decode speed is (N - 1) divided by the seconds from the first to the last token.
+3. Report the median and range at each depth. Include the prompt, exact commands, memory settings and whether
+   the model fit in RAM. A long prompt with a cold page cache can spend much of its time reading the model.
+
+The `generate` summary and llama.cpp's `timings` describe work inside each engine. Client timings also include
+request handling, queueing and transport. Keep these measurements separate.
+
+
+## Tokenization and scoring
+
+`tokenize` encodes text with the model's GGUF tokenizer and prints `{"tokens": [...]}`:
+
+```bash
+rustingstrata tokenize --model model.gguf --input "Hello, world!"
+printf '<|im_start|>user\nhi<|im_end|>\n' | rustingstrata tokenize --model model.gguf --input - --parse-special
+```
+
+`score` teacher-forces `{"prompt": [ids], "continuation": [ids]}` (`--input -` reads stdin) and prints `{"argmax": [...], "top5": [[id, logprob], ...]}` for each continuation position.
+
+With `--full-logits PATH`, `score` also streams the raw unnormalized logits incrementally to `PATH` (refusing to overwrite or truncate an existing file):
+
+The file is raw `f32` little-endian (`<f4`), no header, `[n_positions, vocab]` row-major, row `i` the
+distribution predicting `continuation[i]`, columns in GGUF token-ID order.
+
+```bash
+rustingstrata score --model model.gguf --input prompt.json --full-logits logits.bin
+python3 - <<'PY'
+import json
+import numpy as np
+
+with open("prompt.json") as prompt:
+    positions = len(json.load(prompt)["continuation"])
+logits = np.fromfile("logits.bin", dtype="<f4").reshape(positions, -1)
+print(logits.shape)
+PY
+```

@@ -1231,7 +1231,7 @@ pub fn preload(b: &[u8], read: bool) {
             let _permit = permit;
             // One reader per CPU, taking 2 MB pieces in file order. A page cache page lands on the NUMA node of the
             // thread that reads it, so on a two-socket host the model spreads over both nodes instead of filling the
-            // first. Not measured on two nodes; `numactl --interleave=all` is the sure way (docs/DEEPSEEK_L40S.md).
+            // first. Not measured on two nodes; `numactl --interleave=all` is the sure way (docs/dev/deepseek-multigpu.md).
             let next = std::sync::atomic::AtomicUsize::new(0);
             let k = std::thread::available_parallelism().map_or(1, |k| k.get());
             std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {

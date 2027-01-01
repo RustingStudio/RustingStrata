@@ -5,34 +5,32 @@ GGUF). The general flag reference is in [USAGE.md](USAGE.md).
 
 ## Models that take images
 
-| Model | Checked with |
+| Model | Projector that works |
 |---|---|
-| [MiniCPM-o 5.5](MODELS.md#minicpm-o-55) (`minicpmo5`) | OpenBMB F16 vision encoder with mixed Q3 text weights, including multi-image and sampled video input |
-| Qwen3-VL projectors (`qwen3vl_merger`) | `qwen3.5-2b` with `qwen3.5-2b-mmproj.gguf`, and the Qwen3.6-35B-A3B mmproj |
-| Qwen3.8 Flash-Next (`qwen4exp`, same projector, `projection_dim` 2560) | unsloth's UD-IQ2_XS with `mmproj-F16.gguf` |
+| [MiniCPM-o 5.5](MODELS.md#minicpm-o-55) (`minicpmo5`) | OpenBMB F16 vision encoder, with mixed Q3 text weights; multi-image and sampled video input |
+| Qwen3-VL projectors (`qwen3vl_merger`) | `qwen3.5-2b-mmproj.gguf`, and the Qwen3.6-35B-A3B mmproj |
+| Qwen3.8 Flash-Next (`qwen4exp`, same projector) | unsloth's UD-IQ2_XS with `mmproj-F16.gguf` |
 | Gemma 4 (`gemma4v`) | the `gemma-4-26B-A4B` mmproj-F16 |
 | Gemma 4 unified (`gemma4uv`) | the `gemma-4-unified-0.8B-tiny` mmproj-f16 with its Q2_K text GGUF |
 | Inkling 2 | the Inkling 2 mmproj-F16 |
-| NemoChonk Nano (`pixtral`) | BF16 projector made by llama.cpp's converter, against Mistral's formulas in FP32 |
-| DeepSeek-V4.1-Flash-1214 (`deepseek41v`) | AtomicChat BF16 projector against PyTorch, synthetic decoder tests |
+| NemoChonk Nano (`pixtral`) | a BF16 projector made by llama.cpp's converter |
+| DeepSeek-V4.1-Flash-1214 (`deepseek41v`) | the AtomicChat BF16 projector |
 
 DeepSeek needs the 1214 text shards and matching projector. The older 1017 text weights lack the image routing bias.
 Use `--image` on the first chat turn or send `image_url` blocks to `/v1/chat/completions`. The server recomputes
 image prompts so different images of the same size cannot share stale attention state. Video is unsupported.
 The default limit is 1024 tokens per image, including a start token, one newline per row and an end token.
 
-Run the projector check with the [AtomicChat GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF).
+NemoChonk Nano takes images in all three commands, in `serve` in user and tool messages, without video. An image keeps its
+size up to 1540 pixels on its longest side, which is 3025 tokens for a square, plus one for each line but the last and an
+end token; `STRATA_IMAGE_MAX_TOKENS` lowers that.
 
-```bash
-STRATA_DS_MMPROJ=mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf cargo test --release --test vision deepseek41v_projector
-```
-
-NemoChonk Nano takes images in all three commands, in `serve` in user and tool messages, without video. An image keeps its size up to
-1540 pixels on its longest side, which is 3025 tokens for a square, plus one for each line but the last and an end token
-(`STRATA_IMAGE_MAX_TOKENS` lowers that). It is prepared as mistral-common does it: turned as its EXIF orientation says, area
-averaging, transparent areas over white. A `data:` image travels in the request body, which `--max-body` limits (8 MiB by default, so
-about 6 MB of image). The projector is not part of the model's file: `convert_hf_to_gguf.py <release> --mistral-format --mmproj` makes it.
-With `--gpu` the encoder runs on the card. It takes up to 0.93 GB of VRAM during an image, which the expert cache lends it.
+- It is prepared as mistral-common does it: turned as its EXIF orientation says, area averaging, transparent areas over
+  white.
+- A `data:` image travels in the request body, which `--max-body` limits (8 MiB by default, so about 6 MB of image).
+- The projector is not part of the model's file: `convert_hf_to_gguf.py <release> --mistral-format --mmproj` makes it.
+- With `--gpu` the encoder runs on the card, taking up to 0.93 GB of VRAM during an image, which the expert cache
+  lends it.
 
 - CUDA (RTX 30 and later), HIP and Vulkan with Mesa's RADV driver have kernels for it. An image of 1540 x 1540 takes a second on an RX
   9070 XT. The weights (3.3 GB) stay in RAM where at least 3 GB more are free; else they are made ready from the file for each
@@ -42,10 +40,8 @@ With `--gpu` the encoder runs on the card. It takes up to 0.93 GB of VRAM during
   `STRATA_IMAGE_MAX_TOKENS` helps there.
 - Without `--gpu` the CPU takes 33 s and 5 minutes for these two (12 threads).
 
-Not tested: RX 7000. Its driver offers the same 16 x 16 matrices, and at the start a test asks where it keeps their elements
-(`layout_test`). If they are where the RX 9070 XT has them, the kernels for it run; if not, the slow way does.
-
-The target is the whole Qwen family: `qwen35`, `qwen35moe`, `qwen4exp`, `qwen3next`, `qwen3`, `qwen3moe`.
+RX 7000 is not tested; expect the slow path until it is. The startup check finds out where the driver keeps its 16 x 16
+matrix elements and picks the fast kernels only where that is known good.
 
 ## Commands
 
@@ -107,18 +103,12 @@ With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CU
 
 ## Video input (prototype)
 
-`generate` and `chat` take one video per run with `--video FILE` (a local file, not together with `--image`). The
-video goes where the prompt has `<video>`, else before it; `chat` attaches it to the first turn. Only
-`qwen3vl_merger` projectors are supported. `serve` takes video in requests, see below.
-
-- `ffmpeg` and `ffprobe` must be on `PATH`. The file is read through the `file`/`pipe` protocols only.
-- Frames are sampled at 2 fps, clamped to 4..768 frames, and resized with the Qwen3-VL video rule (keep the aspect
-  ratio, align to 32, shortest edge 4096 pixels).
-- Every group of two frames is encoded as one image token group: `v.patch_embd.weight` on the first frame,
-  `v.patch_embd.weight.1` on the second. A lone last frame is encoded like a still image.
-- Each group is preceded by its timestamp, `<%.1f seconds>`, the midpoint of its two source-frame times; the text
-  around the video is tokenized separately.
-- Token cost follows 2 fps and the resize: 10 s of 720p is about 8800 tokens.
+`generate` and `chat` take one video per run with `--video FILE` (a local file, not together with `--image`); `chat`
+attaches it to the first turn. `serve` takes video in requests. With `qwen3vl_merger` projectors frames are sampled at
+2 fps, 4..768 frames, and 10 s of 720p is about 8800 tokens. With Gemma 4 only `serve` takes video, at
+`STRATA_VIDEO_FPS` (4 by default), and a video costs at most `STRATA_VIDEO_MAX_TOKENS`, so a long one is sampled
+lower. `ffmpeg` and `ffprobe` must be on `PATH`. The layout, the frame rules and the request parts are llama.cpp's, so
+the token count matches its server.
 
 ### Video in `serve`
 
@@ -139,18 +129,9 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
 - The prompt layout, sampling (2 fps, 4..768 frames) and frame sizing are llama.cpp's for Qwen3-VL, so the token
   count matches. A video and images may share a request. The Anthropic `/v1/messages` route has no video block.
 - Each group of the video is cached under its own key, so a repeated video is not decoded or encoded again and
-  the KV prefix cache covers it like an image. The size and stamps of a video are probed once and kept for 32 videos.
-- `POST /v1/messages/count_tokens` probes the video with ffprobe but does not decode its frames.
-- Gemma 4 takes the same request parts, with llama.cpp's generic layout for a projector that has no video template:
-  ffmpeg resamples to `STRATA_VIDEO_FPS` (4 by default) at the video's own size, `Video:` comes first, each frame is
-  its own image, and a `[XmY.YYs]` mark follows the first frame at or past each 5 s. The frames of one video may
-  take at most `STRATA_VIDEO_MAX_TOKENS` (half the context by default): a longer video gets a lower rate, and a
-  frame that alone is over the limit gets a `400`. The limit depends only on the server, so a video in the history
-  gives the same tokens every turn. Frames are encoded on every request; Gemma 4's `serve` has no image cache.
-  To check whether it can reuse the KV prefix, it retains up to 64 MiB of projector rows.
-- Not done: video in `generate` and `chat` for Gemma 4, `--video-fps` as a flag (an environment variable for now),
-  the `video` entry in the models' input modalities, and a video button on the chat page. Qwen3-VL stays at 2 fps,
-  as in llama.cpp, whatever `--video-fps` says.
+  the KV prefix cache covers it like an image. `POST /v1/messages/count_tokens` probes the video with ffprobe but does
+  not decode its frames.
+- `STRATA_VIDEO_FPS` is an environment variable, not a flag, and Qwen3-VL stays at 2 fps whatever it says.
 
 ## Limits and errors
 

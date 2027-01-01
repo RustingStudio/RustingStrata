@@ -122,44 +122,14 @@ A request alone on a `--parallel 4` server decodes at 105 tok/s (106 with `--par
 - `--parallel 4` gives the most total speed. More slots let more users stream at once, each at a lower speed.
 - A free slot goes to the waiting request whose key holds the fewest slots, oldest first.
 - MTP drafting is off (`--mtp` is ignored). Without `--gpu`, `--parallel` is ignored.
-- `--ctx` is per slot. N slots take N times the KV memory, so fewer experts fit in VRAM. The `GPU memory:` line at start
-  shows the split. `--kv q8` gets much of it back.
+- `--ctx` is per slot. N slots take N times the KV memory, so fewer experts fit in VRAM. The `GPU memory:` line at
+  start shows the split, and `--kv q8` buys most of it back at a few percent of speed. The per-`--ctx` tables, and the
+  runs on models much bigger than RAM, are in [results/host-parallel.md](results/host-parallel.md).
 
-`--parallel 4`, 4 short requests at once on the 3060:
-
-| `--ctx` | `--kv` | KV for 4 slots | Resident experts | Total |
-|---|---|---|---|---|
-| 16384 | f16 | 1280 MB | 6876 of 10240 | 160 tok/s |
-| 32768 | f16 | 2560 MB | 5567 | 114 tok/s |
-| 32768 | q8 | 1360 MB | 6779 | 154 tok/s |
-
-`--kv q8` is about 6% slower to decode and 14% slower to prefill at 32K of actual context. Greedy output can differ
-from `--kv f16` at near-ties.
-
-A model much bigger than RAM gains little: decode waits on the disk. Qwen4-35B-A3B Q5_K_M (44 GB file) on a 12 GB GPU
-and 30 GB of RAM, `--parallel 16 --ctx 4096 --kv q8`, 2266 of 10240 experts on the GPU, 256-token replies, best of
-2 runs:
-
-| Requests | Total | Each request |
-|---|---|---|
-| 1 | 44 tok/s | 45 tok/s |
-| 2 | 62 tok/s | 31 tok/s |
-| 4 | 73 tok/s | 18 tok/s |
-| 8 | 72 tok/s | 9 tok/s |
-| 16 | 67 tok/s | 4 tok/s |
-
-A model whose experts mostly do not fit in VRAM gains less. Qwen3-Next-80B-A3B IQ1_S on the same 3060 (9199 of 24576
-experts resident with 4 slots), 4 requests: 56.5 tok/s with `--parallel 1`, 77.5 tok/s with `--parallel 4`.
+A model whose experts mostly do not fit in VRAM gains less.
 
 Prompts are prefilled one at a time, in chunks (`--chunk`, from `rustingstrata calibrate`), and the streams decode
-between chunks. A smaller `--chunk` gives shorter pauses and a slower prefill. A 10K-token prompt that arrives while
-3 requests stream, on the 3060 with `--parallel 4`:
-
-| `--chunk` | Longest pause of a stream | First token of the long prompt |
-|---|---|---|
-| 4096 (calibrated) | 2.2 s | 10.2 s |
-| 1024 | 0.7 s | 13.9 s |
-| 512 | 0.4 s | 16.4 s |
+between chunks. A smaller `--chunk` gives shorter pauses and a slower prefill.
 
 Prefilled in one piece, the same prompt took 6.5 s to its first token, and the three streams stopped for all of it.
 
@@ -283,13 +253,6 @@ journalctl -u strata -f
 
 ## Docker
 
-**v1.9.1 and earlier** predate the image workflow. For v1.9.1, run the following command and then
-skip to `docker run` below.
-
-```bash
-docker build -t rustingstrata 'https://github.com/RustingStudio/RustingStrata.git#v1.9.1'
-```
-
 For later releases, the [image workflow](https://github.com/RustingStudio/RustingStrata/actions/workflows/image.yml)
 builds and checks a Linux x86-64-v3 image for GHCR.
 Use the release tag including its `v` prefix. After the image job succeeds you can replace the build step below
@@ -341,15 +304,16 @@ disable MTP. In `/api/stats`, expert counters belong to the loaded model. Reques
 `waiting` counts the requests being read, generated or queued besides this one. `slots` is the `--parallel` value. A
 load balancer can send the next request to the server with the lowest `waiting / slots`.
 
-`GET /metrics` gives the same and more in Prometheus text format. It needs the admin key, like `/api/stats`:
-`strata_up`, `strata_uptime_seconds`, `strata_slots`, `strata_busy`, `strata_waiting`, `strata_requests_total`,
-`strata_prompt_tokens_total`, `strata_cached_prompt_tokens_total`, `strata_completion_tokens_total`,
-`strata_vram_used_bytes`, `strata_vram_total_bytes`, `strata_ram_cap_bytes` and, for MoE models,
-`strata_expert_hits_total` and `strata_expert_misses_total` (these two restart at each model load).
+`GET /metrics` gives the same and more in Prometheus text format. It needs the admin key, like `/api/stats`.
 
-While a model is loaded, `strata_model_info{model="..."} 1` gives its public name (including a router name or
-`--alias`) and `strata_context_limit_tokens` gives its context limit when known. Both disappear during loading
-and after an unload, including `--auto-unload`. Request and token totals still count across model changes.
+| Metric | Notes |
+|---|---|
+| `strata_up`, `strata_uptime_seconds` | |
+| `strata_slots`, `strata_busy`, `strata_waiting` | |
+| `strata_requests_total`, `strata_prompt_tokens_total`, `strata_cached_prompt_tokens_total`, `strata_completion_tokens_total` | count across model reloads |
+| `strata_vram_used_bytes`, `strata_vram_total_bytes`, `strata_ram_cap_bytes` | |
+| `strata_expert_hits_total`, `strata_expert_misses_total` | MoE models only; restart at each model load |
+| `strata_model_info{model="..."}`, `strata_context_limit_tokens` | only while a model is loaded, including a router name or `--alias`; gone during loading and after an unload, `--auto-unload` included |
 
 ```yaml
 scrape_configs:

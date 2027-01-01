@@ -3,9 +3,6 @@
 `--lora` applies a GGUF LoRA adapter when the model loads. The base GGUF is not changed. The main use is abliteration:
 an adapter that removes the refusal direction.
 
-Contributed by [@jazir555](https://github.com/jazir555) in
-[#15](https://github.com/RustingStudio/RustingStrata/pull/15).
-
 ## Usage
 
 ```bash
@@ -47,15 +44,16 @@ slice for that tensor is applied to every expert.
 
 ## Cost and limits
 
-- With `--fast-cpu` an adapter costs almost nothing: 8.7 tok/s against 8.5 without it (Ternary Bonsai 2B, rank-1
-  adapter on 48 tensors, i5-8365U).
-- With `--gpu` on CUDA, Vulkan and HIP an adapter is added at run time, y = W x + m B (A x), and the matrix keeps its
-  quantization. The factors take VRAM as F32, B with the rank rounded up to 64. The load prints their size.
-- A target is held as an F32 copy instead where that takes less than its factors, where it is F32 already, and where the GPU
-  has no run-time step: the hyper-connections (`hc_*`), `ple_value`, and every target of a file with rotated inputs. So are
-  all targets but `output.weight` on Metal, and on the CPU without `--fast-cpu`. The copies are made in host RAM and count
-  toward `--max-ram`. The load prints the tensor count and the MB, and stops with an error when they do not fit. On the CPU
-  an adapter for every projection of a dense 27B model takes about 100 GB.
-- On CUDA the per-expert `ffn_down_exps` part runs on the GPU, so prefill and decode keep their normal paths. On Vulkan and
-  HIP an adapter with that part, and on files with rotated experts any adapter, makes prefill run token by token and decode
-  slower. MTP drafts still work.
+- With `--fast-cpu` an adapter costs almost nothing.
+- With `--gpu` on CUDA, Vulkan and HIP an adapter is added at run time and the matrix keeps its quantization. The load
+  prints how much VRAM the factors take.
+- A target the GPU cannot take as a run-time step is held as an F32 copy instead, which counts toward `--max-ram`. That
+  is the case for the hyper-connections, `ple_value`, every target of a file with rotated inputs, every target but
+  `output.weight` on Metal, and every target on the CPU without `--fast-cpu`. The load prints the MB and stops with an
+  error when they do not fit; on the CPU an adapter for every projection of a dense 27B model takes about 100 GB.
+- On CUDA the per-expert `ffn_down_exps` part runs on the GPU, so prefill and decode keep their normal paths. On Vulkan
+  and HIP an adapter with that part, and on files with rotated experts any adapter, makes prefill run token by token and
+  decode slower. MTP drafts still work.
+
+Which target is applied to the weights and which is held as a copy, down to the tensor names, is in
+[internals.md](dev/internals.md#lora).
