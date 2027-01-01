@@ -61,7 +61,7 @@ impl Dev {
             STAGED => {
                 let b = be.alloc(m.data.len()).ok()?;
                 be.htod(m.data, &b, 0).ok()?;
-                Some(Some(GpuTensor::new(m.ty, m.rows, m.cols, b).with_scale(m.scale)))
+                Some(Some(GpuTensor::new(m.ty, m.rows, m.cols, b).with_scale(m.scale).with_adapter(crate::deepseek::mat::lora::on_gpu(m.data, 0))))
             }
             _ => Some(None),
         }).collect::<Option<_>>()?;

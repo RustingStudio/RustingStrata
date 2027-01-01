@@ -62,7 +62,7 @@ use rusting_strata::backend::{Backend, Buf, Plain};
 
 /// The backend names in `STRATA_TEST_BACKENDS` (comma-separated, case-insensitive), or `None` when it is absent or
 /// empty. A selection lets GPU tests run on one backend while another cannot open (the CUDA sm_70 NVRTC panic).
-fn selected_backends() -> Option<Vec<String>> {
+pub fn selected_backends() -> Option<Vec<String>> {
     let v = std::env::var("STRATA_TEST_BACKENDS").ok()?;
     let names: Vec<String> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
     (!names.is_empty()).then_some(names)
