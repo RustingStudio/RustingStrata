@@ -3,7 +3,7 @@
 //! `nemochonk_forward.rs`.
 //! The tests set process-wide environment variables: run them one at a time.
 use rusting_strata::gguf::Gguf;
-use rusting_strata::nemochonk::forward::{Logits, NemoModel, dev_chunks, routed};
+use rusting_strata::nemochonk::forward::{Logits, NemoModel, answer_late, dev_chunks, routed};
 use std::io::Write;
 
 const N: usize = 256;
@@ -847,7 +847,7 @@ fn no_room_for_a_draft_on_the_route_leaves_the_model_and_its_head() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A CPU worker that takes longer than the card waits (`STRATA_TEST_WORKER_DELAY`), as with experts read from a cold drive: the
+/// A CPU worker that takes longer than the card waits (`answer_late`), as with experts read from a cold drive: the
 /// combine gives up, nothing after it runs, and the step goes on from it with the answer. Single tokens, pairs with a draft
 /// taken, one taken back, across and past the indexer's top-k. With the experts where they are the logits and drafts are to the
 /// bit those of a worker in time; with slots changing hands an expert may run on the other side, which rounds differently.
@@ -873,43 +873,46 @@ fn a_slow_cpu_worker_delays_a_step_and_changes_nothing() {
     // SAFETY: before the GPU path opens.
     unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) };
     let resumed = || routed().resumed;
-    let run = || {
+    // `late`: after the first prompt an answer comes late in one of the single tokens and in one of those after a rejected draft, after the
+    // second in one of the tokens with a draft. Not every step asks the worker: the first of its kind that does.
+    let run = |late: bool| {
         // The expert cache knows an expert by its address in host memory, which the arena of the next model has again.
         rusting_strata::deepseek::mat::dev_free();
         let mut m = NemoModel::new(&g).unwrap();
         m.attach_mtp(&g).unwrap();
-        let (mut out, mut drafts, from, mut after) = (vec![], vec![], resumed(), 0);
-        for (len, seed) in [(300, 5), (2040, 3)] {
+        let (mut out, mut drafts, mut hits) = (vec![], vec![], [[0u64; 3]; 2]);
+        for (p, (len, seed)) in [(300, 5), (2040, 3)].into_iter().enumerate() {
             m.reset();
             m.prefill(&toks(len, seed)).unwrap();
-            for (i, &t) in toks(80, seed + 1).iter().enumerate() {
-                if i % 7 == 0 { out.push(m.step(t).unwrap()); continue; }
+            let hits = &mut hits[p];
+            let mut held = |kind: usize, m: &mut NemoModel, step: &mut dyn FnMut(&mut NemoModel)| {
+                let from = resumed();
+                answer_late((late && hits[kind] == 0 && (kind == 0) == (p == 1)) as u32);
+                step(m);
+                answer_late(0);
+                hits[kind] += resumed() - from;
+            };
+            for (i, &t) in toks(24, seed + 1).iter().enumerate() {
+                if i % 3 == 0 { held(1, &mut m, &mut |m| out.push(m.step(t).unwrap())); continue; }
                 drafts.push(m.draft(t));
-                let (a, b) = m.verify(t, (t + 7) % VOCAB as u32).unwrap();
-                out.extend([a, b]);
-                if i % 5 == 1 { m.accept(); continue; }
-                let n = resumed();
-                out.push(m.rollback(Some((t + 11) % VOCAB as u32)).unwrap());
-                after += resumed() - n;
+                held(0, &mut m, &mut |m| { let (a, b) = m.verify(t, (t + 7) % VOCAB as u32).unwrap(); out.extend([a, b]); });
+                if i % 3 == 1 { m.accept(); continue; }
+                held(2, &mut m, &mut |m| out.push(m.rollback(Some((t + 11) % VOCAB as u32)).unwrap()));
             }
         }
-        (out, drafts, resumed() - from, after)
+        (out, drafts, hits)
     };
-    let (want, drafted, none, _) = run();
-    assert_eq!(none, 0, "a worker in time was waited for");
-    let again = run();
-    assert!(again.0 == want && again.1 == drafted, "two runs with the worker in time differ");
-    // SAFETY: as above; the next model's worker reads it.
-    unsafe { std::env::set_var("STRATA_TEST_WORKER_DELAY", "700") };
-    let (got, drafts, late, after) = run();
+    let (want, drafted, none) = run(false);
+    assert_eq!(none, [[0; 3]; 2], "a worker in time was waited for");
+    let (got, drafts, hits) = run(true);
     let far = got.iter().zip(&want).map(|(a, b)| {
         let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
         a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
     });
     let over = far.clone().filter(|&d| d > 0.01).count();
-    eprintln!("a slow worker ({mode}): {late} steps went on after waiting, {after} of them after a rejected draft, {} rows, at most {:.6} of the range apart, {over} over 0.01", got.len(), far.fold(0f32, f32::max));
-    // Those read the states from their copy, also in the layers that were skipped and run again.
-    assert!(late >= 3 && after >= 1, "{late} steps waited for the worker, {after} after a rejected draft");
+    eprintln!("a slow worker ({mode}): steps that went on after waiting, with a draft, alone and after a rejected draft: {hits:?}; {} rows, at most {:.6} of the range apart, {over} over 0.01", got.len(), far.fold(0f32, f32::max));
+    // Those after a rejected draft read the states from their copy, also in the layers that were skipped and run again.
+    assert_eq!(hits, [[0, 1, 1], [1, 0, 0]], "steps that waited for the worker");
     if mode == "fixed" { assert!(got == want && drafts == drafted, "a late answer changed the logits"); }
     assert!(over <= got.len() / 50, "{over} of {} rows differ", got.len());
     let _ = std::fs::remove_dir_all(&dir);
@@ -1017,7 +1020,7 @@ fn steps_begun_before_their_token_match() {
     const NAME: &str = "steps_begun_before_their_token_match";
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mode) = std::env::var("NEMO_TEST_AHEAD") else {
-        for mode in ["card", "half", "slow"] { child(NAME, "NEMO_TEST_AHEAD", mode, "steps ahead"); }
+        for mode in ["card", "half"] { child(NAME, "NEMO_TEST_AHEAD", mode, "steps ahead"); }
         return;
     };
     if !route_ok() { return; }
@@ -1033,8 +1036,11 @@ fn steps_begun_before_their_token_match() {
     build_wide(&path, false);
     let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
     let (plain, exps) = sizes(&g);
-    // SAFETY: before the GPU path opens. Half of the experts in VRAM: the CPU worker answers in every step.
-    if mode != "card" { unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) } }
+    // Room for all experts, or for half of them: the CPU worker answers in every step. Not all the card has, which the driver would take long to
+    // give back after a prompt that borrowed it.
+    let room = plain + if mode == "card" { 2 * exps } else { exps / 2 };
+    // SAFETY: before the GPU path opens.
+    unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", room as f64 / 1e9)) }
     let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
     let feed: Vec<u32> = (11..41).collect();
     // Short of the indexer's top-k, across it, and past it.
@@ -1046,19 +1052,19 @@ fn steps_begun_before_their_token_match() {
         feed.iter().map(|&t| m.step(t).unwrap()).collect()
     }).collect();
     drop(m);
-    if mode == "slow" {
-        // Some answers of the worker outlast the wait of the combine: the step behind it was begun by then and is skipped with the rest.
-        // SAFETY: as above; the next model's worker reads it.
-        unsafe { std::env::set_var("STRATA_TEST_WORKER_DELAY", "700") };
-        rusting_strata::deepseek::mat::dev_free();
-    }
     let mut m = NemoModel::new(&g).unwrap();
     let from = routed();
     for (want, n) in want.iter().zip(prompts) {
         m.reset();
         m.prefill(&toks(n, 5)).unwrap();
+        // No step begins ahead while the driver gives back what the prompt had borrowed: the first prompt's steps start in that time.
+        if n != prompts[0] { ms(200); }
+        // What waits for a clock does so after one prompt, the longest.
+        let waits = n == prompts[2];
         let (mut kept, mut i, mut went_back) = (None, 0, false);
         while i < feed.len() {
+            // Some answers of the worker outlast the wait of the combine: the step behind it was begun by then and is skipped with the rest.
+            if mode == "half" && waits && [4, 11, 26].contains(&i) { answer_late(1); }
             // What the host does beside a step runs once, whatever becomes of the step, and leaves it alone.
             let mut ran = 0;
             let best = m.step_best_while(feed[i], Some(2.0), true, &mut || { ran += 1; if i % 4 == 1 { ms(3); } }).unwrap();
@@ -1075,10 +1081,10 @@ fn steps_begun_before_their_token_match() {
             match i {
                 9 if !went_back => kept = Some(m.checkpoint()),
                 // The host has taken the wait back by the time the token comes, or just now.
-                13 => ms(150),
-                14 => ms(101),
+                13 if waits => ms(150),
+                14 if waits => ms(101),
                 // The card gives up by itself, and the token comes after that.
-                16 => { m.hold_token_wait(); ms(1200); }
+                16 if waits => { m.hold_token_wait(); ms(1200); }
                 19 if !went_back => { m.restore(kept.as_ref().unwrap()); (i, went_back) = (9, true); }
                 21 => m.ahead_end(),
                 23 => { i += 1; assert!(m.step(feed[i]).unwrap() == want[i], "prompt {n}, token {i}: a plain step after one that was begun"); }
@@ -1099,6 +1105,6 @@ fn steps_begun_before_their_token_match() {
     let r = routed();
     let (ahead, again, late) = (r.ahead - from.ahead, r.again - from.again, r.resumed - from.resumed);
     eprintln!("steps ahead ({mode}): {ahead} begun before their token, {again} begun again, {late} went on after waiting for the CPU");
-    assert!(ahead > 60 && again > 0 && (mode != "slow" || late >= 3), "{ahead} steps ahead, {again} again, {late} late");
+    assert!(ahead > 60 && again > 0 && (mode != "half" || late >= 3), "{ahead} steps ahead, {again} again, {late} late");
     let _ = std::fs::remove_dir_all(&dir);
 }

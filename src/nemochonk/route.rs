@@ -279,14 +279,12 @@ impl DevRoute {
         let (st, bn, ex) = (stop.clone(), busy_ns.clone(), exps.clone());
         let token = std::sync::Arc::new(TokenWait { open: AtomicU32::new(0), since: AtomicU64::new(0), base: std::time::Instant::now() });
         let tk = token.clone();
-        // As for Qwen4's worker (`cpu_worker.rs`): some answers come that many ms late, as from a cold drive.
-        let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis);
         // The worker runs in a pool of its own, so the single dispatch of `cpu_picks_rows` starts on it at once and it takes part
         // in it (as the Qwen4 `cpu_worker` does).
         let pool = crate::cpu_worker::worker_pool("strata-nemochonk-experts", pin).ok()?;
         let thread = std::thread::Builder::new().name("strata-nemochonk-experts".into()).spawn(move || pool.install(move || {
             let abort = (host_ptr + 4 * lay.abort) as *mut u32;
-            let run = std::panic::AssertUnwindSafe(|| worker_loop(&ex, lay, host_ptr, rx, &st, &bn, &tk, delay));
+            let run = std::panic::AssertUnwindSafe(|| worker_loop(&ex, lay, host_ptr, rx, &st, &bn, &tk));
             if std::panic::catch_unwind(run).is_err() {
                 // SAFETY: `mbox` lives in the model that owns the route, whose drop joins this thread.
                 unsafe { abort.write_volatile(1) };
@@ -819,11 +817,16 @@ impl WorkerScratch {
     }
 }
 
+static LATE: AtomicU32 = AtomicU32::new(0);
+/// For tests: the worker answers the `n`th request from now later than the card waits, as with experts read from a cold drive.
+#[doc(hidden)]
+pub fn answer_late(n: u32) { LATE.store(n, Ordering::Relaxed); }
+
 /// The CPU worker: waits for a layer's request (REQ == seq) of the current step, computes its CPU picks for all rows of
 /// the request in one pooled dispatch (an expert both rows routed to is read once for them), writes the rows' weighted
 /// sums to the mailbox and raises DONE with the step's sequence number. Layers are answered in model order; a newer
 /// step skips the rest of the old one. It also gives up a step that has waited too long for its token (`TokenWait`).
-fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mpsc::Receiver<u32>, stop: &AtomicBool, busy: &AtomicU64, token: &TokenWait, delay: Option<std::time::Duration>) {
+fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mpsc::Receiver<u32>, stop: &AtomicBool, busy: &AtomicU64, token: &TokenWait) {
     let l = exps.len();
     let at = |m: usize, o: usize| host_ptr + 4 * (m * lay.stride + o);
     let req = |m: usize, seq: u32| unsafe { (at(m, REQ) as *const u32).read_volatile() } == seq;
@@ -842,7 +845,7 @@ fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mps
         // SAFETY: a word of the mailbox, as the layers' above.
         if let Some(id) = token.late() { unsafe { ((host_ptr + 4 * (lay.step + STOP)) as *mut u32).write_volatile(id) }; fence(Ordering::SeqCst); }
         if let Some(sl) = (next..l).find(|&sl| req(sl, seq)) {
-            if let Some(d) = delay && (seq as usize * 31 + sl) % 17 == 0 { std::thread::sleep(d) }
+            if LATE.load(Ordering::Relaxed) > 0 && LATE.fetch_sub(1, Ordering::Relaxed) == 1 { std::thread::sleep(std::time::Duration::from_millis(700)) }
             process_layer(exps, lay, at(sl, 0), sl, seq, busy, &mut sc);
             next = sl + 1;
             last = std::time::Instant::now();

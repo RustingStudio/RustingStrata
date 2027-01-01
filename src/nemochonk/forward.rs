@@ -21,6 +21,8 @@ mod devroute;
 mod mtp;
 #[doc(hidden)]
 pub use devroute::{Routed, routed};
+#[doc(hidden)]
+pub use super::route::answer_late;
 pub(super) use devroute::count;
 
 /// Weights of one residual-stream read and write.
