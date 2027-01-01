@@ -455,6 +455,41 @@ pub(crate) fn map_wanted(m: &Model) -> bool {
     true
 }
 
+/// Maximum bytes of sequential readahead kept ahead of `htod` during `ExpertCache::fill`, preventing
+/// `Prefetch` from overrunning host RAM on models larger than RAM.
+const FILL_PREFETCH_AHEAD: usize = 64 << 20;
+/// Target size of each coalesced `Prefetch` batch pushed while filling pools.
+const FILL_PREFETCH_BATCH: usize = 16 << 20;
+
+/// One expert tensor upload scheduled by `ExpertCache::fill`.
+struct FillUpload<'m> {
+    data: &'m [u8],
+    pool: usize,
+    slot: usize,
+    mat_off: usize,
+    pages: Pages,
+}
+
+/// Collect up to `budget` bytes of `(ptr, len)` ranges starting at `*idx`, coalescing contiguous
+/// slices so `Prefetch` issues sequential readahead over merged spans.
+fn next_prefetch_batch(uploads: &[FillUpload<'_>], idx: &mut usize, budget: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut bytes = 0usize;
+    while *idx < uploads.len() && (bytes == 0 || bytes + uploads[*idx].data.len() <= budget) {
+        let p = uploads[*idx].data.as_ptr() as usize;
+        let len = uploads[*idx].data.len();
+        *idx += 1;
+        bytes += len;
+        if len == 0 { continue; }
+        if let Some(last) = ranges.last_mut() && last.0 + last.1 == p {
+            last.1 += len;
+        } else {
+            ranges.push((p, len));
+        }
+    }
+    (ranges, bytes)
+}
+
 impl ExpertCache {
     /// Allocate slots worth at most `budget` bytes for the layers in `range` (up to n_layer, or n_layer + 1 with the
     /// MTP layer) and fill them from the saved routing profile, or in layer order. `margin` is the `--vram-margin` of
@@ -574,25 +609,23 @@ impl ExpertCache {
         Ok(cache)
     }
 
-    /// Fill the empty pools, hottest expert first by `counts` (the profile at the load); ties (and no profile) keep
+    /// Fill the empty pools, assigning slots hottest-first by `counts` (the profile at load; ties and no profile keep
+    /// layer/expert order), then streaming disk-backed tensors in ascending source-address order for sequential I/O.
     fn fill(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, load: bool) -> anyhow::Result<()> {
         debug_assert!(!self.mapped, "a mapped cache has no pools to fill");
         let n = self.n_expert;
         let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
         order.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
-        // The experts that fit, read ahead in upload order.
+        // Select the hottest experts that fit in each pool, preserving exact hottest-first slot and page policy.
         let mut room: Vec<usize> = self.pools.iter().map(|p| p.slot_cap()).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
-        let pre = crate::weights::Prefetch::start();
-        let mut rs = Vec::new();
-        for &i in &order {
-            for t in m.expert(i / n, i % n)? { rs.push((t.data.as_ptr() as usize, t.data.len())); }
-        }
-        pre.send(rs);
         let hot = order.len() * 2 / 3;
         let mut next_slot = vec![0usize; self.pools.len()];
+        let mut from_disk: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(order.len());
+        let mut uploads: Vec<FillUpload<'_>> = Vec::with_capacity(order.len() * 3);
         for (k, i) in order.into_iter().enumerate() {
-            let p = self.layers[i / n].as_ref().unwrap().pool;
+            let (il, e) = (i / n, i % n);
+            let p = self.layers[il].as_ref().unwrap().pool;
             let slot = next_slot[p];
             next_slot[p] += 1;
             if self.pools[p].is_indirect() {
@@ -600,8 +633,46 @@ impl ExpertCache {
             } else {
                 self.pools[p].owner.push(None);
             }
-            self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
-            self.pools[p].owner[slot] = Some((i / n, i % n));
+            let pages = if load && k < hot { Pages::Drop } else { Pages::Cold };
+            if self.evict.as_ref().is_some_and(|ev| ev.at.contains_key(&(il, e))) {
+                self.place(m, gpu, il, e, slot, false, pages)?;
+                self.pools[p].owner[slot] = Some((il, e));
+                continue;
+            }
+            let mats = self.layers[il].as_ref().unwrap().mats;
+            for (t, mat) in m.expert(il, e)?.into_iter().zip(&mats) {
+                debug_assert_eq!(t.data.len(), mat.bytes);
+                uploads.push(FillUpload { data: t.data, pool: p, slot, mat_off: mat.off, pages });
+            }
+            from_disk.push((il, e, p, slot));
+        }
+        // Upload individual tensors in strictly monotonic mmap/file offset order (gate -> up -> down per layer)
+        // with a rolling readahead window so cold NVMe loads stream sequentially without thrashing host RAM.
+        uploads.sort_by_key(|u| (u.data.as_ptr() as usize, u.pool, u.slot, u.mat_off));
+        let pre = crate::weights::Prefetch::start();
+        let (mut pref_idx, mut pref_bytes, mut done_bytes) = (0usize, 0usize, 0usize);
+        for u in &uploads {
+            while pref_idx < uploads.len() && pref_bytes.saturating_sub(done_bytes) < FILL_PREFETCH_AHEAD {
+                let (batch, n_bytes) = next_prefetch_batch(&uploads, &mut pref_idx, FILL_PREFETCH_BATCH);
+                if !batch.is_empty() { pre.send(batch); }
+                pref_bytes += n_bytes;
+            }
+            let (buf, base_off) = self.pools[u.pool].slot_buf_and_off(u.slot)?;
+            gpu.htod(u.data, buf, base_off + u.mat_off)?;
+            self.weight_htod_bytes += u.data.len() as u64;
+            done_bytes += u.data.len();
+            match u.pages {
+                Pages::Drop => crate::weights::drop_cached(u.data),
+                Pages::Cold => crate::weights::cold(u.data),
+            }
+        }
+        for (il, e, p, slot) in from_disk {
+            let (buf, base_off) = self.pools[p].slot_buf_and_off(slot)?;
+            if self.pools[p].is_indirect() {
+                self.pools[p].slot_addrs[slot] = buf.addr() + base_off as u64;
+            }
+            self.layers[il].as_mut().unwrap().table[e] = slot as i32;
+            self.pools[p].owner[slot] = Some((il, e));
         }
         for p in 0..self.pools.len() { sync_addr_table_at(&self.pools, gpu, p, &mut self.metadata_htod_bytes)?; }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
@@ -2326,6 +2397,7 @@ pub(crate) mod tests {
         fail_pool_htod_at: std::sync::atomic::AtomicUsize,
         fail_addr: std::sync::atomic::AtomicU64,
         graph_clears: std::sync::atomic::AtomicUsize,
+        htod_log: std::sync::Mutex<Vec<(u64, usize, usize, usize)>>,
     }
     impl FaultBackend {
         fn new() -> Self {
@@ -2337,6 +2409,7 @@ pub(crate) mod tests {
                 fail_pool_htod_at: std::sync::atomic::AtomicUsize::new(usize::MAX),
                 fail_addr: std::sync::atomic::AtomicU64::new(0),
                 graph_clears: std::sync::atomic::AtomicUsize::new(0),
+                htod_log: Default::default(),
             }
         }
         fn track_pools(&self, cache: &ExpertCache) {
@@ -2376,6 +2449,7 @@ pub(crate) mod tests {
             let mut guard = self.mem.lock().unwrap();
             let buf = guard.get_mut(&addr).expect("buffer exists");
             buf[off..off + src.len()].copy_from_slice(src);
+            self.htod_log.lock().unwrap().push((addr, src.as_ptr() as usize, off, src.len()));
             Ok(())
         }
         fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
@@ -2623,5 +2697,78 @@ pub(crate) mod tests {
         // Idempotent second call must not double-unpin.
         c.unpin_mapped(&stub);
         assert_eq!(stub.left_pinned(), 0);
+    }
+
+    #[test]
+    fn coalesce_upload_ranges_merges_adjacent_and_respects_budget() {
+        let backing = vec![0u8; 1024];
+        let mk = |off: usize, len: usize| FillUpload {
+            data: &backing[off..off + len],
+            pool: 0,
+            slot: 0,
+            mat_off: 0,
+            pages: Pages::Cold,
+        };
+        let uploads = [mk(0, 100), mk(100, 150), mk(400, 100), mk(500, 200)];
+        let base = backing.as_ptr() as usize;
+        let mut idx = 0;
+        let (b1, n1) = next_prefetch_batch(&uploads, &mut idx, 360);
+        assert_eq!(idx, 3);
+        assert_eq!(n1, 350);
+        assert_eq!(b1, vec![(base, 250), (base + 400, 100)]);
+        let (b2, n2) = next_prefetch_batch(&uploads, &mut idx, 50);
+        // Must still advance past a single slice larger than `budget`.
+        assert_eq!(idx, 4);
+        assert_eq!(n2, 200);
+        assert_eq!(b2, vec![(base + 500, 200)]);
+    }
+
+    #[test]
+    fn fill_uploads_in_source_address_order_and_preserves_hot_slots() {
+        let (p, g, stub) = make_partial_moe_cache("fill-seq-order");
+        let m = Model::load(&g).unwrap();
+        let n = m.cfg.n_expert;
+        let nl = m.cfg.n_layer;
+        let one_slot: usize = MATS.iter().map(|name| m.w.layer(0, name).unwrap().expert(0, n).data.len()).sum::<usize>().next_multiple_of(16);
+        let cap = (nl * n * 3 / 4).max(3).min(nl * n);
+        let mut cache = ExpertCache::new(&m, &stub, cap * one_slot, 0, 0..nl).unwrap();
+        // Scramble popularity counts so hottest experts are in reverse layer/expert order, then rebuild via `fill`.
+        for il in 0..nl {
+            for e in 0..n {
+                cache.counts[il * n + e] = (il * n + e + 1) as f32;
+            }
+        }
+        for l in cache.layers.iter_mut().flatten() { l.table.fill(-1); }
+        for pool in &mut cache.pools { pool.owner.clear(); }
+        stub.htod_log.lock().unwrap().clear();
+        cache.fill(&m, &stub, true).unwrap();
+
+        // Pool htod uploads must be in strictly non-decreasing source-pointer order.
+        let pool_addrs: std::collections::HashSet<u64> = cache.pools.iter().map(|pool| pool.buf.addr()).collect();
+        let pool_srcs: Vec<usize> = stub.htod_log.lock().unwrap().iter()
+            .filter(|(addr, ..)| pool_addrs.contains(addr))
+            .map(|&(_, src, _, _)| src)
+            .collect();
+        assert_eq!(pool_srcs.len(), cache.resident_count() * 3);
+        assert!(pool_srcs.windows(2).all(|w| w[0] <= w[1]), "pool uploads must follow ascending source address order");
+
+        // Slot assignment must still be hottest-first (reverse `(il, e)` order here).
+        assert_eq!(cache.pools[0].owner[0], Some((nl - 1, n - 1)));
+        let mem = stub.mem.lock().unwrap();
+        for (il, lx) in cache.layers.iter().enumerate() {
+            let Some(lx) = lx else { continue };
+            let pool = &cache.pools[lx.pool];
+            let dev = mem.get(&pool.buf.addr()).unwrap();
+            for (e, &slot) in lx.table.iter().enumerate() {
+                if slot < 0 { continue; }
+                let slot = slot as usize;
+                assert_eq!(pool.owner[slot], Some((il, e)));
+                let base = slot * pool.slot_bytes;
+                for (t, mat) in m.expert(il, e).unwrap().into_iter().zip(&lx.mats) {
+                    assert_eq!(&dev[base + mat.off..base + mat.off + mat.bytes], t.data, "layer {il} expert {e} mismatch");
+                }
+            }
+        }
+        std::fs::remove_file(&p).ok();
     }
 }
