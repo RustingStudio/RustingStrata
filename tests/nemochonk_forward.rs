@@ -923,6 +923,115 @@ fn dense_fp8_repack_matches_bf16() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `score --request` writes the log-softmax of the logits `score --full-logits` gives for the same positions, token by token on the CPU:
+/// on the CPU, and on the card in the default and in fast mode. Chunks of 100 tokens, so the prompt of 201 ends in a chunk of one.
+/// Every position is asked for with other ids, from none to the whole vocabulary. Every token uses both experts of the model: where the
+/// card's rounding turns a near tie between experts, the logits jump, and no bound would hold for all positions.
+#[test]
+fn requested_logprobs_match_the_logits() {
+    let _env = fresh();
+    let bk = backend_name();
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_request_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    build_impl(&dir.join("model.gguf"), 7, Exps::F32, 2, 2, LAT, NFE, false);
+    let file = |name: &str| dir.join(name).into_os_string().into_string().unwrap();
+    let run = |model: &str, mode: &str, args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        c.args(["score", "--model", model]).args(args).env("STRATA_NEMO_CHUNK", "100").env("STRATA_DS_PROF", "1").env_remove("STRATA_NEMO_FAST");
+        if mode == "cpu" { c.env("STRATA_DS_GPU", "0"); } else { c.args(["--gpu", "--backend", bk]).env("STRATA_DS_GPU", "1"); }
+        if mode == "fast" { c.env("STRATA_NEMO_FAST", "1"); }
+        let out = c.output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let model = file("model.gguf");
+
+    let convs = [toks(201, 1), toks(30, 2)];
+    let ids = |at: usize| -> Vec<usize> { (0..at % (VOCAB + 1)).map(|i| (i + at) % VOCAB).collect() };
+    let mut req = vec![convs.len() as i32];
+    let mut want: Vec<Vec<f32>> = vec![];
+    for (c, conv) in convs.iter().enumerate() {
+        req.push(conv.len() as i32);
+        req.extend(conv.iter().map(|&t| t as i32));
+        req.push(conv.len() as i32);
+        for at in 0..conv.len() {
+            req.extend([at as i32, ids(at).len() as i32]);
+            req.extend(ids(at).iter().map(|&i| i as i32));
+        }
+        // The continuation's last token is not run: any id gives the logits after the last one of the conversation.
+        let (input, logits) = (file(&format!("{c}.json")), file(&format!("{c}.logits")));
+        std::fs::write(&input, format!("{{\"prompt\":{:?},\"continuation\":{:?}}}", &conv[..1], [&conv[1..], &[0]].concat())).unwrap();
+        let (ok, err) = run(&model, "cpu", &["--input", &input, "--full-logits", &logits]);
+        assert!(ok, "{err}");
+        let raw: Vec<f32> = std::fs::read(&logits).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(raw.len(), conv.len() * VOCAB);
+        want.extend(raw.chunks_exact(VOCAB).map(|l| l.to_vec()));
+    }
+    let bytes: Vec<u8> = req.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let request = file("req.bin");
+    std::fs::write(&request, &bytes).unwrap();
+
+    for mode in ["cpu", "default", "fast"] {
+        let out = file(&format!("{mode}.bin"));
+        let (ok, err) = run(&model, mode, &["--request", &request, "--logprobs", &out]);
+        assert!(ok, "{mode}: {err}");
+        // Seen from the child: NVIDIA's driver opens only about 20 devices in one process, and the other tests here need them.
+        if err.contains("running without it") { eprintln!("SKIP: {bk}, {mode}"); continue; }
+        assert_eq!(err.contains("[chunk on the card]"), mode == "fast", "{mode}: {err}");
+        let got = std::fs::read(&out).unwrap();
+        let mut got = got.chunks_exact(4).map(|b| <[u8; 4]>::try_from(b).unwrap());
+        let (mut worst, mut ties, mut wrong) = (0f64, 0, vec![]);
+        for (i, (at, l)) in convs.iter().flat_map(|c| 0..c.len()).zip(&want).enumerate() {
+            let max = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
+            let range = max - l.iter().cloned().fold(f32::MAX, f32::min) as f64;
+            // A logit may differ by 0.002 of the range, as in `gpu_prompt_path_matches_host`. The logarithm of the sum moves by no more
+            // than the logits do, so a log-probability may differ by twice that.
+            let (dl, dp) = (0.002 * range, 0.004 * range);
+            let lse = max + l.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln();
+            let (ids, mut far) = (ids(at), 0f64);
+            for &id in &ids {
+                let (g, w) = (f32::from_le_bytes(got.next().unwrap()) as f64, l[id] as f64 - lse);
+                far = far.max(if g.is_finite() { (g - w).abs() / range } else { f64::INFINITY });
+            }
+            worst = worst.max(far);
+            let rest: f64 = (0..VOCAB).filter(|id| !ids.contains(id)).map(|id| (l[id] as f64 - lse).exp()).sum();
+            let g = f32::from_le_bytes(got.next().unwrap()) as f64;
+            let rest_far = !((g - rest).abs() <= (dp.exp() - 1.0) * rest + 1e-6);
+            let top = i32::from_le_bytes(got.next().unwrap()) as usize;
+            ties += (l[top] as f64 != max) as usize;
+            let top_far = (l[top] as f64) < max - 2.0 * dl;
+            if far * range > dp || rest_far || top_far { wrong.push(format!("row {i}: log-probabilities {far:.1e} of the range off, {g} left for {rest}, top {top} {:.1e} below", max - l[top] as f64)); }
+        }
+        assert!(got.next().is_none(), "{mode}: more rows than asked for");
+        eprintln!("{mode}: {} rows, log-probabilities within {worst:.1e} of the logit range, {ties} near ties", want.len());
+        assert!(wrong.is_empty(), "{mode}: {} rows off: {wrong:#?}", wrong.len());
+    }
+
+    // What cannot run is an error that says why, and leaves no output and no existing file changed.
+    let out = file("none.bin");
+    let fails = |model: &str, req: &str, out: &str, say: &str| {
+        let (ok, err) = run(model, "cpu", &["--request", req, "--logprobs", out]);
+        assert!(!ok && err.contains(say) && !err.contains("panicked"), "{say}: {err}");
+    };
+    let bad = file("bad.bin");
+    std::fs::write(&bad, &bytes[..bytes.len() - 4]).unwrap();
+    fails(&model, &bad, &out, "conversation 1: the file ends early");
+    std::fs::write(&bad, [1, 1, VOCAB as i32, 0].map(i32::to_le_bytes).concat()).unwrap();
+    fails(&model, &bad, &out, "token id 96 out of range");
+    std::fs::write(&bad, [1, 1, 0, 1, 0, 1, VOCAB as i32].map(i32::to_le_bytes).concat()).unwrap();
+    fails(&model, &bad, &out, "token id 96 out of range");
+    let other = file("other.gguf");
+    let mut gguf = [&b"GGUF"[..], &3u32.to_le_bytes(), &0u64.to_le_bytes(), &1u64.to_le_bytes()].concat();
+    write_str(&mut gguf, "general.architecture");
+    gguf.extend_from_slice(&8u32.to_le_bytes());
+    write_str(&mut gguf, "qwen3");
+    std::fs::write(&other, &gguf).unwrap();
+    fails(&other, &request, &out, "--request works with NemoChonk only, this model is qwen3");
+    assert!(!std::path::Path::new(&out).exists());
+    fails(&model, &request, &bad, "already exists");
+    assert_eq!(std::fs::read(&bad).unwrap().len(), 28);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The largest difference of two logit rows over the range of the second.
 fn apart(a: &[f32], b: &[f32]) -> f32 {
     let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);

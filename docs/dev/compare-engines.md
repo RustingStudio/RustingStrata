@@ -168,3 +168,17 @@ logits = np.fromfile("logits.bin", dtype="<f4").reshape(positions, -1)
 print(logits.shape)
 PY
 ```
+
+With `--request FILE --logprobs FILE` instead of `--input`, `score` runs many conversations as prompts and writes only the
+log-probabilities asked for (NemoChonk only). The files are those of Basalt's quality suite, which compares a model with its
+original; [comparisons.md](../results/comparisons.md#quality-vs-the-original-model-nemochonk-nano) has the whole procedure. Both are
+little-endian without a header:
+
+- **Request**, all `i32`: the number of conversations. For each one, its token count and tokens, then its row count and the rows.
+  A row is a position, the number of token ids and the ids. Position `i` is the distribution after tokens `0..=i`.
+- **Output**, for each row in the same order: the log-probability of each id (`f32`), the probability left for all other tokens
+  (`f32`) and the most likely token (`i32`). An existing file is not overwritten.
+
+```bash
+rustingstrata score --model NemoChonk-Nano.gguf --request req.bin --logprobs test.bin
+```

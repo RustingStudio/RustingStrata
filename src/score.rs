@@ -1,5 +1,6 @@
 use anyhow::Context;
-use rusting_strata::ops;
+use rayon::prelude::*;
+use rusting_strata::{nemochonk::forward::NemoModel, ops};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -39,6 +40,84 @@ pub fn parse_score_input(text: &str) -> anyhow::Result<ScoreInput> {
     Ok(ScoreInput { prompt, continuation })
 }
 
+/// A conversation of `score --request`: its tokens, and the positions to score with the token ids asked for at each. Position `i` is the
+/// distribution after tokens `0..=i`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Conversation {
+    pub tokens: Vec<u32>,
+    pub rows: Vec<(usize, Vec<u32>)>,
+}
+
+/// Parse a request file of Basalt's quality suite (`make_req.py`), all little-endian `i32`: the number of conversations, then for each
+/// one its token count and tokens, its row count and for each row the position, the number of ids and the ids.
+pub fn parse_request(raw: &[u8]) -> anyhow::Result<Vec<Conversation>> {
+    /// The next `n` values, which must not be negative.
+    fn take(raw: &mut &[u8], n: usize) -> anyhow::Result<Vec<u32>> {
+        let (head, rest) = n.checked_mul(4).and_then(|n| raw.split_at_checked(n)).context("the file ends early")?;
+        *raw = rest;
+        head.chunks_exact(4).map(|b| {
+            let v = i32::from_le_bytes(b.try_into().unwrap());
+            u32::try_from(v).ok().with_context(|| format!("negative value {v}"))
+        }).collect()
+    }
+    fn one(raw: &mut &[u8]) -> anyhow::Result<usize> { Ok(take(raw, 1)?[0] as usize) }
+    let mut left = raw;
+    let n = one(&mut left)?;
+    anyhow::ensure!(n > 0, "no conversations");
+    let convs = (0..n).map(|c| (|| {
+        let len = one(&mut left)?;
+        anyhow::ensure!(len > 0, "no tokens");
+        let tokens = take(&mut left, len)?;
+        let rows = (0..one(&mut left)?).map(|_| {
+            let (at, k) = (one(&mut left)?, one(&mut left)?);
+            anyhow::ensure!(at < len, "position {at} of {len} tokens");
+            Ok((at, take(&mut left, k)?))
+        }).collect::<anyhow::Result<_>>()?;
+        Ok(Conversation { tokens, rows })
+    })().with_context(|| format!("conversation {c}"))).collect::<anyhow::Result<_>>()?;
+    anyhow::ensure!(left.is_empty(), "{} bytes after the last conversation", left.len());
+    Ok(convs)
+}
+
+/// Whether the model can run `convs`: every token in its vocabulary of `n_vocab`, every conversation within its context of `n_ctx`.
+pub fn check_request(convs: &[Conversation], n_vocab: usize, n_ctx: usize) -> anyhow::Result<()> {
+    for (c, conv) in convs.iter().enumerate() {
+        anyhow::ensure!(conv.tokens.len() <= n_ctx, "conversation {c} has {} tokens, the context {n_ctx} (--ctx)", conv.tokens.len());
+        if let Some(t) = conv.tokens.iter().chain(conv.rows.iter().flat_map(|r| &r.1)).find(|&&t| t as usize >= n_vocab) {
+            anyhow::bail!("conversation {c}: token id {t} out of range (vocabulary has {n_vocab} tokens)");
+        }
+    }
+    Ok(())
+}
+
+/// What `--logprobs` holds for one position: the log-probabilities at `ids`, the probability left for all other tokens, both `f32`, and
+/// the likeliest token as `i32`.
+fn logprob_row(logits: &[f32], ids: &[u32]) -> Vec<u8> {
+    let top = ops::argmax(logits);
+    let max = logits[top] as f64;
+    let lse = max + logits.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln();
+    let lp: Vec<f64> = ids.iter().map(|&i| logits[i as usize] as f64 - lse).collect();
+    let rest = (1.0 - lp.iter().map(|p| p.exp()).sum::<f64>()).max(0.0);
+    lp.iter().chain([&rest]).flat_map(|&v| (v as f32).to_le_bytes()).chain((top as i32).to_le_bytes()).collect()
+}
+
+/// Run each conversation as one prompt and write a `logprob_row` for every position asked for, in the order of the request.
+pub fn write_logprobs(m: &mut NemoModel, convs: &[Conversation], w: &mut impl Write) -> anyhow::Result<()> {
+    let (mut tokens, mut scored) = (0, 0);
+    for (c, conv) in convs.iter().enumerate() {
+        m.reset();
+        let hidden = m.prefill_hidden(&conv.tokens).with_context(|| format!("conversation {c}"))?;
+        for rows in conv.rows.chunks(64) {
+            let logits = m.logits_of(&rows.iter().map(|r| &hidden[r.0][..]).collect::<Vec<_>>());
+            let lines: Vec<Vec<u8>> = logits.par_chunks_exact(logits.len() / rows.len()).zip(rows).map(|(l, r)| logprob_row(l, &r.1)).collect();
+            for l in lines { w.write_all(&l).context("writing --logprobs")?; }
+        }
+        (tokens, scored) = (tokens + conv.tokens.len(), scored + conv.rows.len());
+        if c % 20 == 19 || c + 1 == convs.len() { rusting_strata::say!("score: {} of {} conversations, {tokens} tokens, {scored} positions", c + 1, convs.len()); }
+    }
+    w.flush().context("writing --logprobs")
+}
+
 /// Write one row of raw IEEE-754 `f32` little-endian logits.
 pub fn write_logits_f32_le(w: &mut impl Write, logits: &[f32]) -> std::io::Result<()> {
     for &v in logits { w.write_all(&v.to_le_bytes())?; }
@@ -72,6 +151,21 @@ pub fn record_score_position(
     Ok(())
 }
 
+/// An error if the output file of `option` already exists.
+pub fn ensure_new(option: &str, p: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !p.try_exists().with_context(|| format!("checking {option} {}", p.display()))?,
+        "creating {option} {}: file already exists (refusing to overwrite)",
+        p.display()
+    );
+    Ok(())
+}
+
+/// Create the output file of `option`, never an existing one.
+pub fn create_new(option: &str, p: &Path) -> anyhow::Result<BufWriter<File>> {
+    Ok(BufWriter::new(OpenOptions::new().write(true).create_new(true).open(p).with_context(|| format!("creating {option} {}", p.display()))?))
+}
+
 /// Incremental writer for `score --full-logits`. Never overwrites or truncates an existing file.
 pub struct ScoreWriter {
     path: Option<PathBuf>,
@@ -81,27 +175,12 @@ pub struct ScoreWriter {
 
 impl ScoreWriter {
     /// Fail fast before model loading if `--full-logits` already exists.
-    pub fn preflight(path: Option<&Path>) -> anyhow::Result<()> {
-        if let Some(p) = path {
-            anyhow::ensure!(
-                !p.try_exists().with_context(|| format!("checking --full-logits {}", p.display()))?,
-                "creating --full-logits {}: file already exists (refusing to overwrite)",
-                p.display()
-            );
-        }
-        Ok(())
-    }
+    pub fn preflight(path: Option<&Path>) -> anyhow::Result<()> { path.map_or(Ok(()), |p| ensure_new("--full-logits", p)) }
 
     /// Create the `--full-logits` output file exclusively (`create_new`), after model and input validation.
     pub fn create(path: Option<&Path>) -> anyhow::Result<Self> {
         let out = match path {
-            Some(p) => Some(BufWriter::new(
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(p)
-                    .with_context(|| format!("creating --full-logits {}", p.display()))?,
-            )),
+            Some(p) => Some(create_new("--full-logits", p)?),
             None => None,
         };
         Ok(Self { path: path.map(Path::to_path_buf), out, expected_vocab: None })
@@ -138,7 +217,7 @@ impl ScoreWriter {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_score_input, read_score_input, record_score_position, write_logits_f32_le, ScoreInput, ScoreWriter};
+    use super::{check_request, logprob_row, parse_request, parse_score_input, read_score_input, record_score_position, write_logits_f32_le, ScoreInput, ScoreWriter};
     use rusting_strata::ops;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -168,6 +247,56 @@ mod tests {
         assert!(parse_score_input(r#"{"continuation":[1]}"#).is_err());
         assert!(parse_score_input(r#"{"prompt":[],"continuation":[1]}"#).is_err());
         assert!(parse_score_input(r#"{"prompt":[1],"continuation":[]}"#).is_err());
+    }
+
+    #[test]
+    fn parse_request_reads_what_it_should_and_nothing_else() {
+        let parse = |v: &[i32]| parse_request(&v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        // Two conversations: tokens 5 6 7 with positions 0 (ids 1 2) and 2 (no ids), and token 8 with nothing to score.
+        let good = [2, 3, 5, 6, 7, 2, 0, 2, 1, 2, 2, 0, 1, 8, 0];
+        let convs = parse(&good).unwrap();
+        assert_eq!(convs.len(), 2);
+        assert_eq!((&convs[0].tokens[..], &convs[0].rows[..]), (&[5, 6, 7][..], &[(0, vec![1, 2]), (2, vec![])][..]));
+        assert_eq!((&convs[1].tokens[..], convs[1].rows.len()), (&[8][..], 0));
+        for n in 0..good.len() { assert!(parse(&good[..n]).is_err(), "{n} values"); }
+        assert!(parse_request(&[1, 0, 0]).is_err());
+        let says = |v: &[i32], what: &str| { let e = format!("{:#}", parse(v).unwrap_err()); assert!(e.contains(what), "{e}"); };
+        says(&[&good[..], &[0]].concat(), "4 bytes after the last conversation");
+        says(&[0], "no conversations");
+        says(&[-1], "negative value -1");
+        says(&[i32::MAX], "conversation 0: the file ends early");
+        says(&[1, 0], "no tokens");
+        says(&[1, -1], "negative value -1");
+        says(&[1, i32::MAX, 5], "the file ends early");
+        says(&[1, 1, -5, 0], "negative value -5");
+        says(&[1, 1, 5, -1], "negative value -1");
+        says(&[1, 1, 5, i32::MAX], "the file ends early");
+        says(&[1, 1, 5, 1, -1, 0], "negative value -1");
+        says(&[1, 1, 5, 1, 1, 0], "position 1 of 1 tokens");
+        says(&[1, 1, 5, 1, 0, -1], "negative value -1");
+        says(&[1, 1, 5, 1, 0, 1, -7], "negative value -7");
+
+        assert!(check_request(&convs, 9, 3).is_ok());
+        assert!(check_request(&convs, 8, 3).unwrap_err().to_string().contains("conversation 1: token id 8 out of range"));
+        assert!(check_request(&convs, 9, 2).unwrap_err().to_string().contains("conversation 0 has 3 tokens, the context 2"));
+    }
+
+    #[test]
+    fn logprob_row_gives_the_rest_and_the_likeliest_token() {
+        // Probabilities 1/8, 1/2, 1/4, 1/8, with logits shifted by a constant.
+        let logits = [0.125f32, 0.5, 0.25, 0.125].map(|p| p.ln() + 20.0);
+        let row = |ids: &[u32]| {
+            let b = logprob_row(&logits, ids);
+            let (f, top) = b.split_at(b.len() - 4);
+            (f.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>(), i32::from_le_bytes(top.try_into().unwrap()))
+        };
+        // The logits near 20 are `f32`, in steps of 1.9e-6.
+        let near = |got: &[f32], want: &[f32]| assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 4e-6), "{got:?} for {want:?}");
+        let (got, top) = row(&[2, 0]);
+        near(&got, &[0.25f32.ln(), 0.125f32.ln(), 0.625]);
+        assert_eq!(top, 1);
+        near(&row(&[]).0, &[1.0]);
+        near(&row(&[0, 1, 2, 3]).0, &[0.125f32.ln(), 0.5f32.ln(), 0.25f32.ln(), 0.125f32.ln(), 0.0]);
     }
 
     #[test]

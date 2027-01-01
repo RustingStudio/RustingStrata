@@ -2746,15 +2746,24 @@ enum Cmd {
     /// Input JSON: {"prompt": [ids], "continuation": [ids]} ("-" reads stdin).
     /// With --full-logits PATH, writes raw FP32 little-endian logits [n_positions, vocab] row-major
     /// in continuation position order (0..continuation.len()) and GGUF vocabulary order (0..vocab).
+    /// With --request and --logprobs (NemoChonk only), scores the conversations of a request file of Basalt's quality suite instead.
     Score {
         #[arg(long)]
         model: PathBuf,
-        #[arg(long)]
-        input: String,
+        #[arg(long, required_unless_present = "request")]
+        input: Option<String>,
         /// Optional path to write full raw FP32 little-endian logits ([n_positions, vocab], row-major).
         /// Fails without modifying an existing file.
         #[arg(long)]
         full_logits: Option<PathBuf>,
+        /// Conversations to run as prompts, with the positions and token ids to score: the file `make_req.py` of Basalt's quality suite
+        /// writes. NemoChonk only.
+        #[arg(long, value_name = "FILE", requires = "logprobs")]
+        request: Option<PathBuf>,
+        /// Where --request writes each position's log-probabilities at those ids, the probability left for the other tokens and the
+        /// likeliest token: the file `score.py` of that suite reads. Fails without modifying an existing file.
+        #[arg(long, value_name = "FILE", requires = "request", conflicts_with_all = ["input", "full_logits"])]
+        logprobs: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -3531,7 +3540,24 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let ids = tok.encode_special(&text, parse_special)?;
             println!("{}", serde_json::json!({"tokens": ids}));
         }
-        Cmd::Score { model, input, full_logits, mut engine } => {
+        Cmd::Score { model, request: Some(request), logprobs: Some(out), mut engine, .. } => {
+            use rusting_strata::nemochonk::{chat, forward::NemoModel, NemoConfig, ARCH};
+            score::ensure_new("--logprobs", &out)?;
+            if let Some(arch) = Gguf::arch(&model) { anyhow::ensure!(arch == ARCH, "--request works with NemoChonk only, this model is {arch}"); }
+            let convs = std::fs::read(&request).map_err(anyhow::Error::from).and_then(|raw| score::parse_request(&raw))
+                .with_context(|| format!("--request {}", request.display()))?;
+            let g = engine.open_model(&model)?;
+            engine.prepare_own_kv(false)?;
+            engine.ds_env()?;
+            engine.own_reserve(&g);
+            let cfg = NemoConfig::from_gguf(&g)?;
+            score::check_request(&convs, cfg.n_vocab, cfg.n_ctx).with_context(|| format!("--request {}", request.display()))?;
+            chat::gpu_defaults();
+            let mut m = NemoModel::new(&g)?;
+            score::write_logprobs(&mut m, &convs, &mut score::create_new("--logprobs", &out)?)?;
+        }
+        Cmd::Score { model, input, full_logits, mut engine, .. } => {
+            let input = input.context("--input is missing")?;
             let parsed = score::read_score_input(&input)?;
             score::ScoreWriter::preflight(full_logits.as_deref())?;
             let (prompt, cont) = (parsed.prompt, parsed.continuation);
@@ -11323,6 +11349,21 @@ mod tokenize_score_tests {
         match cli.cmd {
             Some(Cmd::Score { full_logits, .. }) => assert_eq!(full_logits, Some(PathBuf::from("logits.bin"))),
             _ => panic!("expected Score"),
+        }
+    }
+
+    #[test]
+    fn score_cli_takes_an_input_or_a_request_with_its_output() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["rs", "score", "--model", "m.gguf"], args].concat());
+        match parse(&["--request", "req.bin", "--logprobs", "out.bin"]).unwrap().cmd {
+            Some(Cmd::Score { input: None, full_logits: None, request, logprobs, .. }) =>
+                assert_eq!((request, logprobs), (Some(PathBuf::from("req.bin")), Some(PathBuf::from("out.bin")))),
+            _ => panic!("expected Score"),
+        }
+        for bad in [&[][..], &["--request", "req.bin"], &["--logprobs", "out.bin"], &["--input", "in.json", "--logprobs", "out.bin"],
+                    &["--input", "in.json", "--request", "req.bin", "--logprobs", "out.bin"],
+                    &["--request", "req.bin", "--logprobs", "out.bin", "--full-logits", "logits.bin"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 }
