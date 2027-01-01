@@ -706,3 +706,36 @@ fn minicpm_o55_audio_matches_reference_across_chunk_boundary() {
         }
     }
 }
+
+/// The GPU encoder gives the CPU's features, also with a quantized projector (`STRATA_QWEN4_MMPROJ`, a Qwen3-VL one):
+/// its GEMMs must not round the activations to int8. The picture is a page with lines of "text" and a dark box, which
+/// makes the large activations that a plain color does not.
+#[test]
+fn qwen3vl_gpu_features_match_cpu() {
+    let Some(mm) = std::env::var_os("STRATA_QWEN4_MMPROJ").map(PathBuf::from).filter(|p| p.exists()) else {
+        eprintln!("SKIP: no STRATA_QWEN4_MMPROJ"); return
+    };
+    let _l = common::gpu_lock();
+    let p = VisionProjector::open(&mm).unwrap();
+    let img = image::RgbImage::from_fn(640, 640, |x, y| {
+        let ink = (40..600).contains(&x) && y % 32 < 14 && (x * 7 + (y / 32) * 13) % 11 < 5;
+        let boxed = (380..600).contains(&x) && (480..600).contains(&y);
+        image::Rgb(if boxed { [20, 60, 140] } else if ink { [10; 3] } else { [250; 3] })
+    });
+    let pre = p.preprocess(&img).unwrap();
+    rusting_strata::vision::projector::close_gpu();
+    let want = p.encode(&pre).unwrap();
+    for (bk, gpu) in common::backends() {
+        drop(gpu);
+        rusting_strata::vision::use_gpu(Some(bk.into()), 0, 256 << 20);
+        let got = p.encode(&pre).unwrap();
+        rusting_strata::vision::projector::close_gpu();
+        let sq = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+        let off: Vec<f64> = got.iter().zip(&want).map(|(g, w)| sq(&g.iter().zip(w).map(|(a, b)| a - b).collect::<Vec<_>>())).collect();
+        let all = (off.iter().sum::<f64>() / want.iter().map(|w| sq(w)).sum::<f64>()).sqrt();
+        let worst = off.iter().zip(&want).map(|(d, w)| (d / sq(w)).sqrt()).fold(0.0, f64::max);
+        eprintln!("{bk}: features {:.2}% off the CPU's, the worst {:.1}%", 100.0 * all, 100.0 * worst);
+        assert!(all > 0.0, "{bk}: the CPU encoded the image");
+        assert!(all <= 0.01, "{bk}: {:.2}% off", 100.0 * all);
+    }
+}

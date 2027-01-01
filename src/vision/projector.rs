@@ -1198,9 +1198,12 @@ fn get(b: &dyn Backend, buf: &crate::backend::Buf, out: &mut [f32]) -> anyhow::R
 /// `w` on the GPU and the column count it has there. The GEMM takes columns in steps of 64; a weight with other widths
 /// (Qwen3-VL's ffn_down: 4304) goes up with zero columns added (BF16 and F32 as they are, other types as F32), and x
 /// needs them too.
+/// A quantized type whose GEMM rounds x to int8 (128 columns at a time, one scale per 32 values) goes up as F32 as
+/// well: a few values of a vision transformer's rows are far larger than the rest, which then lose most of their bits.
+/// On a Q8_0 Qwen3-VL projector the features came out 2.5% off the CPU's, single ones 40%; with float x 0.2%.
 fn upload_weight(b: &dyn Backend, w: &Tensor) -> anyhow::Result<(GpuTensor, usize)> {
     let cols = w.cols.next_multiple_of(64);
-    Ok(if w.cols % 64 == 0 { (b.upload_with_use(w, crate::backend::WeightUse::Matrix)?, w.cols) } else if matches!(w.ty, GgmlType::BF16 | GgmlType::F32) {
+    Ok(if w.cols % 64 == 0 && !(b.int8_gemm(w.ty) && w.cols % 128 == 0) { (b.upload_with_use(w, crate::backend::WeightUse::Matrix)?, w.cols) } else if matches!(w.ty, GgmlType::BF16 | GgmlType::F32) {
         let (rb, pb) = (w.data.len() / w.rows, w.data.len() / w.rows / w.cols * cols);
         let mut raw = vec![0u8; w.rows * pb];
         for (d, s) in raw.chunks_exact_mut(pb).zip(w.data.chunks_exact(rb)) { d[..rb].copy_from_slice(s); }
