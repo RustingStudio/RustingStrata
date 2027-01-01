@@ -376,6 +376,158 @@ fn qwen4_an_image_prompt_keeps_another_conversations_parked_state() {
     }
 }
 
+/// With `STRATA_IMAGE_MTP=1` the draft head takes the rows of an image prompt, one row a forward (chunk 0) or batched. Text
+/// passed as an "image" shows that both ways give it the right entry: with the text's own embeddings and positions the
+/// rows are the same rows, so the logits and the draft after them must be those of the plain text prompt. With
+/// another id in their place, as the placeholder of a real image, the two ways must still agree: the head reads the
+/// rows' embeddings, not the placeholder's.
+#[test]
+fn qwen4_image_rows_fill_the_mtp_head_as_text_does() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let _env = [ common::EnvVar::set(&_gpu, "STRATA_FIXED_EXPERTS", "1"), common::EnvVar::set(&_gpu, "STRATA_IMAGE_MTP", "1")];
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let ids = Tokenizer::from_gguf(&g).unwrap().encode(CAPITALS).unwrap();
+    let (n, mut exact, mut worst) = (ids.len(), 0f32, 0f32);
+    for (a, w) in [(5, 1), (5, 2), (5, n - 10), (1, n - 2)] {
+        let mut drafts: Vec<Vec<f32>> = vec![];
+        let prompt = rusting_strata::vision::Prompt { ids: ids.clone(), positions: (0..n as i32).map(|i| [i; 4]).collect(),
+            images: vec![rusting_strata::vision::ImageSpan { start: a, width: w, height: 1 }], next_position: n as i32 };
+        let mut placeholder = prompt.clone();
+        placeholder.ids[a..a + w].fill(ids[0]);
+        let rows: Vec<Vec<f32>> = ids[a..a + w].iter().map(|&t| m.embed(t)).collect();
+        for (split, chunk, bk) in image_mtp_cases() {
+            let mut gm = load_image_mtp(&m, bk, split, chunk);
+            // The text in the runs an image prompt makes of it (an image's last row always runs alone), so that both
+            // take the same kernels and any difference is the head's input or its positions.
+            let mut text = vec![];
+            for r in [0..a, a..a + w - 1, a + w - 1..a + w, a + w..n] {
+                if !r.is_empty() { text = gm.prefill(&ids[r]).unwrap(); }
+            }
+            let next = ops::argmax(&text) as u32;
+            let want = gm.mtp_draft(next, 0).unwrap();
+            let image = gm.prefill_image(&prompt, &[rows.clone()]).unwrap();
+            let got = gm.mtp_draft(next, 0).unwrap();
+            let what = format!("{bk} split {split} chunk {chunk}, rows {a}..{}", a + w);
+            let (dl, dd) = (max_diff(&image, &text) / spread(&text), max_diff(&got, &want) / spread(&want));
+            eprintln!("{what}: logits {:.2}% and draft {:.2}% of the range off", 100.0 * dl, 100.0 * dd);
+            exact = exact.max(dl).max(dd);
+            gm.prefill_image(&placeholder, &[rows.clone()]).unwrap();
+            drafts.push(gm.mtp_draft(next, 0).unwrap());
+        }
+        for d in &drafts[1..] {
+            let dd = max_diff(d, &drafts[0]) / spread(&drafts[0]);
+            eprintln!("rows {a}..{} with a placeholder id: {:.2}% of the range apart", a + w, 100.0 * dd);
+            worst = worst.max(dd);
+        }
+    }
+    assert!(exact <= 0.002, "image rows and the same text: {:.2}% of the range off", 100.0 * exact);
+    assert!(worst <= 0.1, "one row a forward and batched rows: {:.1}% of the range off", 100.0 * worst);
+}
+
+/// After an image the text goes on at a RoPE position that is not its K/V row, for the draft head as for the layers.
+/// The text after it prefilled with the prompt (the head takes several rows at once, or a chunk) and the same text
+/// decoded (one row a draft) must end in the same draft: nearly bit for bit when the prefill takes the decode kernels
+/// (chunk 0), within the batched kernels' own error otherwise.
+#[test]
+fn qwen4_mtp_drafts_after_an_image_as_its_prefill_does() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let _env = [ common::EnvVar::set(&_gpu, "STRATA_FIXED_EXPERTS", "1"), common::EnvVar::set(&_gpu, "STRATA_IMAGE_MTP", "1")];
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let ids = Tokenizer::from_gguf(&g).unwrap().encode(CAPITALS).unwrap();
+    // Rows 5..11 are the image; the text after it starts 100 positions later.
+    let (n, a, w, jump) = (ids.len(), 5, 6, 100);
+    let upto = |n: usize| rusting_strata::vision::Prompt { ids: ids[..n].to_vec(),
+        positions: (0..n).map(|i| [(i + if i < a + w { 0 } else { jump }) as i32; 4]).collect(),
+        images: vec![rusting_strata::vision::ImageSpan { start: a, width: w, height: 1 }], next_position: (n + jump) as i32 };
+    let rows: Vec<Vec<f32>> = ids[a..a + w].iter().map(|&t| m.embed(t)).collect();
+    let mut worst = [0f32; 2];
+    for (split, chunk, bk) in image_mtp_cases() {
+        let mut gm = load_image_mtp(&m, bk, split, chunk);
+        let next = ops::argmax(&gm.prefill_image(&upto(n), &[rows.clone()]).unwrap()) as u32;
+        let want = gm.mtp_draft(next, 0).unwrap();
+        for from in [a + w + 1, a + w + 4, n - 1] {
+            gm.prefill_image(&upto(from), &[rows.clone()]).unwrap();
+            for &t in &ids[from..] {
+                gm.mtp_draft(t, 0).unwrap();
+                gm.step(t).unwrap();
+            }
+            let d = max_diff(&gm.mtp_draft(next, 0).unwrap(), &want) / spread(&want);
+            eprintln!("{bk} split {split} chunk {chunk}, decoded from {from} of {n}: {:.2}% of the range off", 100.0 * d);
+            worst[(chunk > 0) as usize] = d.max(worst[(chunk > 0) as usize]);
+        }
+    }
+    assert!(worst[0] <= 0.002, "chunk 0: {:.2}% of the range off", 100.0 * worst[0]);
+    assert!(worst[1] <= 0.1, "chunk 16: {:.1}% of the range off", 100.0 * worst[1]);
+}
+
+/// The next turn of a conversation with an image finds the image's rows in the cache while the draft head is loaded:
+/// `cached_image_prefix` says so, which spares `serve` encoding the image again, and the prompt then runs without the
+/// image's embeddings. Logits and draft must be those of the whole prompt run as a fresh sequence.
+#[test]
+fn qwen4_image_mtp_reuses_a_cached_image() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let _env = [ common::EnvVar::set(&_gpu, "STRATA_FIXED_EXPERTS", "1"), common::EnvVar::set(&_gpu, "STRATA_IMAGE_MTP", "1")];
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let ids = Tokenizer::from_gguf(&g).unwrap().encode(CAPITALS).unwrap();
+    let (n, a, w, keep) = (ids.len(), 5, 6, 15);
+    let upto = |n: usize| rusting_strata::vision::Prompt { ids: ids[..n].to_vec(), positions: (0..n as i32).map(|i| [i; 4]).collect(),
+        images: vec![rusting_strata::vision::ImageSpan { start: a, width: w, height: 1 }], next_position: n as i32 };
+    let rows: Vec<Vec<f32>> = ids[a..a + w].iter().map(|&t| m.embed(t)).collect();
+    for (split, chunk, bk) in image_mtp_cases() {
+        let mut gm = load_image_mtp(&m, bk, split, chunk);
+        let keys = upto(n).cache_keys(&[7]);
+        assert_eq!(gm.cached_image_prefix(&keys, keep), 0, "nothing is cached yet");
+        gm.prefill_image_with(&upto(keep + 2), &[rows.clone()], &[7], keep, &mut |_| Ok(())).unwrap();
+        assert_eq!(gm.cached_image_prefix(&keys, keep), keep, "{bk} split {split} chunk {chunk}");
+        assert_eq!(gm.cached_image_prefix(&upto(n).cache_keys(&[8]), keep), 0, "another image in its place");
+        let (got, reused) = gm.prefill_image_with(&upto(n), &[vec![]], &[7], keep, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, keep);
+        let next = ops::argmax(&got) as u32;
+        let draft = gm.mtp_draft(next, 0).unwrap();
+        gm.reset().unwrap();
+        // The same runs as above, so that both take the same kernels.
+        let want = gm.prefill_image_with(&upto(n), &[rows.clone()], &[9], keep, &mut |_| Ok(())).unwrap().0;
+        let fresh = gm.mtp_draft(next, 0).unwrap();
+        let (dl, dd) = (max_diff(&got, &want) / spread(&want), max_diff(&draft, &fresh) / spread(&fresh));
+        eprintln!("{bk} split {split} chunk {chunk}: logits {:.2}% and draft {:.2}% of the range off", 100.0 * dl, 100.0 * dd);
+        assert!(dl.max(dd) <= 0.002, "{bk} split {split} chunk {chunk}");
+    }
+}
+
+/// One device and the layers split in two parts (the draft head is on the last), one row a forward and batched.
+fn image_mtp_cases() -> Vec<(bool, usize, &'static str)> {
+    let names: Vec<_> = common::backends().iter().map(|b| b.0).collect();
+    [false, true].into_iter().flat_map(|s| [0, 16].map(|c| (s, c))).flat_map(|(s, c)| names.iter().map(move |&b| (s, c, b)).collect::<Vec<_>>()).collect()
+}
+
+/// `m` (with `STRATA_IMAGE_MTP=1` set), the experts where they are and runs of 2 tokens up in the chunked prefill.
+fn load_image_mtp<'a>(m: &'a Model<'a>, bk: &str, split: bool, chunk: usize) -> GpuModel<'a> {
+    let gpu = || common::backends().into_iter().find(|b| b.0 == bk).unwrap().1;
+    let mut gm = if split {
+        // Both parts are on one GPU here: the first must not fill it with experts.
+        // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
+        unsafe { std::env::set_var("STRATA_EXPERT_MB", "1024") };
+        let gm = GpuModel::load_split(m, vec![gpu(), gpu()], 256, chunk, 512 << 20, 1, 1);
+        unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+        gm.unwrap()
+    } else {
+        GpuModel::load(m, gpu(), 256, chunk, 512 << 20, 1).unwrap()
+    };
+    (gm.adapt_every, gm.short) = (0, 2);
+    gm
+}
+
+const CAPITALS: &str = "The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of";
+
+/// The range of some logits, the scale for a difference between two of them.
+fn spread(l: &[f32]) -> f32 { l.iter().fold(f32::MIN, |a, &b| a.max(b)) - l.iter().fold(f32::MAX, |a, &b| a.min(b)) }
+
 /// Qwen4 (hyper-connections, PLE, QSA) in `--parallel` slots: `step_rows` over three slots gives each slot the tokens
 /// and logits it gets alone in one slot. Slot 2's prompt passes 2052 positions, where QSA starts selecting blocks, so
 /// each row's PLE ring, QSA ring and pooled keys must be its own slot's. Also with the layers split in two parts.

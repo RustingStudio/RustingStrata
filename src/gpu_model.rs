@@ -796,6 +796,10 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
     Ok(Some(Shortlist { buf, ids, in_set }))
 }
 
+/// The draft head's M-RoPE positions of an image row at `pos`. The head's entry for the token at position p is its row
+/// p - 1 (`mtp_synced`) and turns by that, so an image row goes one back too.
+fn head_mrope(pos: [i32; 4]) -> [i32; 4] { pos.map(|p| p - 1) }
+
 struct MtpHead {
     /// Declared first so the worker thread is joined before any MTP GPU buffer is dropped.
     worker: Option<CpuWorker>,
@@ -804,6 +808,9 @@ struct MtpHead {
     /// stream: hc_n times as wide.
     head_norm: Option<GpuTensor>, hc_head: Option<HcRead>,
     step_buf: Buf, emb: Buf, eh: Buf, x: Buf, pos: usize,
+    /// The RoPE position of each row of `step_buf` (`[position, worker sequence]` pairs too). The two differ after an
+    /// image, where the text positions no longer follow the K/V rows (`GpuModel::rope_offset`).
+    rope_buf: Buf,
     eagle: Option<Eagle3Gpu>,
     /// Row 0 of the main model's `x` (or `eagle.cur_g`) at `save_state`.
     saved_x: Buf,
@@ -1047,6 +1054,9 @@ pub struct GpuModel<'a> {
     /// else stays) and each segment's first M-RoPE positions as four [position, 0] pairs, put in `pf_mrope_buf`.
     pf_mrope: Option<(Vec<(usize, usize, [bool; 4])>, Vec<i32>)>,
     pf_mrope_buf: Option<Buf>,
+    /// With `image_mtp`, set with `pf_mrope`: the image rows' input embeddings, which the draft head reads (the last
+    /// part of a split only gets the rows' hidden states).
+    pf_image_emb: Option<Vec<f32>>,
     /// DeltaNet (conv, s) copies per recurrent layer and the position, for `restore_state`.
     saved: Vec<(Buf, Buf)>,
     saved_pos: usize,
@@ -1107,6 +1117,9 @@ pub struct GpuModel<'a> {
     pub cache: Option<ExpertCache>,
     /// Swap experts every this many tokens (0 = fixed placement).
     pub adapt_every: usize,
+    /// Qwen4 image prompts keep the model's own MTP head instead of setting it aside (`STRATA_IMAGE_MTP=1`, off by
+    /// default; see `image_mtp`).
+    mtp_images: bool,
     /// Experts one `adapt` may swap per pool (default 64; `STRATA_ADAPT_SWAPS`).
     pub adapt_swaps: usize,
     /// Serve policy: a prefill may move only a few experts and leaves decode's routing counts as they were, so each
@@ -2269,6 +2282,7 @@ impl<'a> GpuModel<'a> {
                     hc_head: None,
                     worker: None,
                     step_buf: gpu.zeros::<i32>(2 * TMAX)?,
+                    rope_buf: gpu.zeros::<i32>(2 * TMAX)?,
                     emb: gpu.zeros::<f32>(TMAX * c.n_embd)?,
                     eh: gpu.zeros::<f32>(TMAX * 2 * c.n_embd)?,
                     x: gpu.zeros::<f32>(TMAX * c.n_embd)?,
@@ -2299,6 +2313,7 @@ impl<'a> GpuModel<'a> {
                     // ends, and any early error in `load_part` drops `mtp_head` before returning.
                     worker: if c.is_moe_layer(c.n_layer) { Some(unsafe { CpuWorker::new(m, &*gpu, vec![c.n_layer])? }) } else { None },
                     step_buf: gpu.zeros::<i32>(2 * TMAX)?,
+                    rope_buf: gpu.zeros::<i32>(2 * TMAX)?,
                     emb: gpu.zeros::<f32>(TMAX * c.n_embd)?,
                     eh: gpu.zeros::<f32>(TMAX * 2 * hcn * c.n_embd)?,
                     x: gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?,
@@ -2848,6 +2863,7 @@ impl<'a> GpuModel<'a> {
         loras.all_used(c.n_layer)?;
         let mtp = mtp_head;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let mtp_images = std::env::var_os("STRATA_IMAGE_MTP").is_some_and(|v| v == "1");
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
@@ -2895,7 +2911,7 @@ impl<'a> GpuModel<'a> {
         }
         let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
         let card = gpu.card_id();
-        Ok(GpuModel { m, kvbits: None, _expert_reg: expert_reg, _held: held, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, needs_reload: Default::default(), failing: Default::default(), card, #[cfg(test)] fail_after_layer: Default::default(), graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, kvbits: None, _expert_reg: expert_reg, _held: held, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, pf_image_emb: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, mtp_images, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, needs_reload: Default::default(), failing: Default::default(), card, #[cfg(test)] fail_after_layer: Default::default(), graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
@@ -3055,14 +3071,25 @@ impl<'a> GpuModel<'a> {
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
         // aside until the next text prompt (`drafts_back`).
+        // With `image_mtp` the MTP head stays: the image rows fill it (`prefill_chunk_to`, `step_embed`) and it drafts
+        // the reply. DFlash, EAGLE and an external draft model are set aside as before.
+        let keep_head = self.image_mtp();
         let t = self.tail();
-        let head = t.mtp.is_some() || t.dflash.is_some();
+        let head = (t.mtp.is_some() && !keep_head) || t.dflash.is_some();
         if head || t.ext_draft.is_some() {
             // At the start size, the head's KV cache stays the size of the slot's while it is aside (`kv_resize`
             // changes both). The prompt starts over anyway: the saved states go below.
             if head { self.reset()?; }
             let t = self.tail_mut();
             t.drafts_off = Some((t.mtp.take(), t.dflash.take(), t.ext_draft.take()));
+        }
+        if keep_head {
+            // As a text prompt, by its text alone: the placeholder ids say nothing about the reply.
+            self.reset_shortlist();
+            let (mut text, mut at) = (vec![], 0);
+            for s in &p.images { text.extend_from_slice(&p.ids[at..s.start]); at = s.start + s.n_tokens(); }
+            text.extend_from_slice(&p.ids[at..]);
+            self.note_short_tokens(&text);
         }
         self.tail_mut().ext_draft_pend.clear();
         // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
@@ -3196,6 +3223,8 @@ impl<'a> GpuModel<'a> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_need(self.cur, self.pos + 1)?;
         ensure!(!self.windowed(self.cur), "an image token into a sliding K/V window");
+        // With `image_mtp` the head takes this row too, as `step_all` does for text: the previous row's state in x[0].
+        if self.image_mtp() && self.pos > 0 && self.mtp_synced() { self.mtp_run_image(id, x, pos)?; }
         let seq = self.begin_seq();
         self.gpu.put(&x.repeat(self.m.cfg.hc_n.max(1)), &self.x, 0)?;
         if self.ple_ring.is_some() {
@@ -3294,6 +3323,14 @@ impl<'a> GpuModel<'a> {
 
 /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
     pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
+
+    /// Whether image prompts keep the MTP head (`STRATA_IMAGE_MTP=1`): Qwen4 with its own head only. Other
+    /// families, EAGLE, DFlash and an external draft model set the drafters aside for images as before.
+    pub(crate) fn image_mtp(&self) -> bool {
+        let t = self.tail();
+        self.mtp_images && self.m.cfg.arch == "qwen4exp" && t.mtp.as_ref().is_some_and(|h| h.eagle.is_none())
+            && t.dflash.is_none() && t.ext_draft.is_none()
+    }
 
     pub fn has_cvec(&self) -> bool {
         #[cfg(feature = "cvec")]
@@ -4184,13 +4221,14 @@ impl<'a> GpuModel<'a> {
     /// Number of prefix rows `prefill_image_with` would reuse from the saved, stashed or parked states for `tokens`
     /// and `keep`, without mutating any state. Lets callers skip encoding images whose rows are already cached.
     ///
-    /// A lower bound, never an over-estimate: `image_reuse_keys` asks nothing of a prompt with the draft head
-    /// present, and a windowed slot's rows are not positions, so both report nothing here while `cache_begin` (which
-    /// takes the head aside, and resets a window) may still find a state. Encoding an image this misses is wasteful,
-    /// skipping one it claims is not: the fit predicate below is the same one `cache_begin` selects with.
+    /// A lower bound, never an over-estimate: `image_reuse_keys` asks nothing of a prompt that takes the draft head
+    /// aside (`image_mtp` keeps it), and a windowed slot's rows are not positions, so both report nothing here while
+    /// `cache_begin` (which runs with the head aside, and resets a window) may still find a state. Encoding an image
+    /// this misses is wasteful, skipping one it claims is not: the fit predicate below is the same one `cache_begin`
+    /// selects with.
     pub fn cached_image_prefix(&self, tokens: &[u32], keep: usize) -> usize {
         let t = self.tail();
-        let keys = image_reuse_keys(tokens, keep, t.mtp.is_some() || t.dflash.is_some());
+        let keys = image_reuse_keys(tokens, keep, (t.mtp.is_some() && !self.image_mtp()) || t.dflash.is_some());
         // As `cache_begin`: a slot whose K/V slid starts over.
         if keys.is_empty() || self.windowed(self.cur) { return 0; }
         let (hit, own, cv) = (self.saved_ids.len(), self.owner, self.cvec_enabled());
@@ -6745,8 +6783,29 @@ impl<'a> GpuModel<'a> {
     }
 
     fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
+        self.mtp_run_row(tokens, None, hid, head, allow_short)
+    }
+
+    /// The draft head's entry for one image row `id`, as the chunked prefill writes it: the head reads the row's input
+    /// embedding `x` (the projector's row, not the placeholder token's) and turns by its M-RoPE positions `pos`.
+    fn mtp_run_image(&mut self, id: u32, x: &[f32], pos: [i32; 4]) -> anyhow::Result<()> {
+        let hid = self.row_ptr(0);
+        self.tail_mut().mrope = true;
+        let r = self.mtp_run_row(&[id], Some((x, pos)), hid, false, true);
+        self.tail_mut().mrope = false;
+        r.map(|_| ())
+    }
+
+    /// `mtp_run_inner`; `image`: the input embedding and M-RoPE positions of an image row (`mtp_run_image`).
+    fn mtp_run_row(&mut self, tokens: &[u32], image: Option<(&[f32], [i32; 4])>, hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
         self.ensure_expert_caches_available()?;
-        if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short); }
+        if self.next.is_some() {
+            // The last part's own are those of its last forward.
+            let offset = self.rope_offset;
+            let t = self.tail_mut();
+            (t.rope_offset, t.mrope) = (offset, image.is_some());
+            return t.mtp_run_row(tokens, image, hid, head, allow_short);
+        }
         let nt = tokens.len();
         // The head's KV grows with the slot's (#150); under a paged pool with the head in it (kv_pl covers layer
         // n_layer), its written cells' pages go resident at the head's own position base instead — the eviction
@@ -6766,20 +6825,24 @@ impl<'a> GpuModel<'a> {
         let short_on = head && allow_short && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
         let seq = match h.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 };
         let g = &self.gpu;
-        let emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t)).collect();
+        let emb: Vec<f32> = image.map_or_else(|| tokens.iter().flat_map(|&t| self.m.embed(t)).collect(), |(x, _)| x.to_vec());
         g.put(&emb, &h.emb, 0)?;
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(h.pos + t) as i32, seq as i32]).collect();
         g.put(&steps, &h.step_buf, 0)?;
         // The paged head's attention takes the non-fused rope path (the paged store splits it from the fused
-        // norm+rope+store kernel), which reads its positions from `rope_buf`: the head's own history positions,
-        // offset like the main model's rope buffer.
-        if head_paged {
+        // norm+rope+store kernel), which reads its positions from the head's `rope_buf`: the head's own history
+        // positions, offset like the main model's rope buffer. So does an unpaged head's after an image, where the
+        // offset is not 0.
+        if head_paged || self.rope_offset != 0 {
             let rp: Vec<i32> = (0..nt).flat_map(|t| [(h.pos + t) as i32 + self.rope_offset, seq as i32]).collect();
-            g.put(&rp, &self.rope_buf, 0)?;
+            g.put(&rp, &h.rope_buf, 0)?;
         }
+        if let Some((_, pos)) = image { g.put(&head_mrope(pos).map(|p| [p, seq as i32]).concat(), &self.mrope_buf, 0)?; }
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
-        let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
+        // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops, as in `run`.
+        let rope = if self.mrope { 2u8 } else { (self.rope_offset != 0) as u8 };
+        let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on, rope).hash(&mut s); s.finish() | 1 << 63 };
         let handoff = h.worker.is_some() && !fast && g.moe_explicit_handoff();
         // A paged head's run carries host copies (the ubatch's placement, the page-table upload) that a recorded
         // graph cannot carry: it records directly, as the paged model's forward does.
@@ -6908,12 +6971,6 @@ impl<'a> GpuModel<'a> {
         // about half of a three-row call's time.
         let (xl, sl) = (x + 4 * ((nt - 1) * d) as u64, h.step_buf.addr() + 8 * (nt - 1) as u64);
         if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, &h.x, 0, h.step_buf.addr(), None, nt - 1, 0, gq, false, true, Some(h.pos))?; }
-        // The final-row call reads `rope_buf` from row 0 (one row at `sl`): after the kv-only run consumed rows 0..nt-1,
-        // put the last row's entry back at 0 so its RoPE uses the last row's position.
-        if nt > 1 && self.kv_pl.get(c.n_layer).is_some_and(|x| x.is_some()) {
-            let rp = [(h.pos + nt - 1) as i32 + self.rope_offset, 0i32];
-            self.gpu.put(&rp, &self.rope_buf, 0)?;
-        }
         let res = self.layer(c.n_layer, &h.layer, &h.x, (nt - 1) * d, sl, h.worker.as_ref(), 1, 0, gq, resume, false, Some(h.pos + nt - 1))?;
         if res != 0 { g.add(xl, res, ne)?; }
         if head {
@@ -6967,7 +7024,11 @@ impl<'a> GpuModel<'a> {
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
-        let rope = self.rope_buf.addr();
+        // The draft head (`kv_pos`) has its own RoPE positions, a row for each of its `step_buf`, where `step` points.
+        let rope = match (kv_pos, &self.mtp) {
+            (Some(_), Some(h)) => h.rope_buf.addr() + (step - h.step_buf.addr()),
+            _ => self.rope_buf.addr(),
+        };
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read "h" read its rotation "hr" (and "hq"
         // quantizes "hr"); ssm_beta and ssm_alpha read the plain "h". `rot` rotates n wide rows of `src` into "hr".
         // The MTP draft block (il = n_layer) is stored plain (`config::Hadamard::from_gguf`).
