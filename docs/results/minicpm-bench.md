@@ -42,13 +42,18 @@ RAYON_NUM_THREADS=6 target/release/rustingstrata bench --model "$MODEL" \
   --json-out target/minicpm.json
 ```
 
-The corpus SHA256 is `0022f61984968ade589087e45586ed0b89bcbfa8dbc4c7d2ac089b626974b7fa`.
+The corpus is the engine's own docs and model loader at that commit, not a public text, so these numbers are
+historical rather than repeatable from the release. Its SHA256 is
+`0022f61984968ade589087e45586ed0b89bcbfa8dbc4c7d2ac089b626974b7fa`.
 The [per-run JSON](minicpm-o55-3060.json) includes FNV-1a fingerprints of little-endian
 32-bit prompt and output token IDs. These check repeatability within the engine.
 All 16 runs generated 64 tokens. Both prompt and output fingerprints matched within each pair.
 The expert hit rate was 51.2% with no swaps.
 
 ## RustingStrata vs llama.cpp
+
+Indicative, not a controlled A/B: the two configurations are reported as run, and the server had processed short setup
+requests before the warmup. It is the only llama.cpp comparison on this card.
 
 llama.cpp was faster on all eight text prompts on this machine. Its smallest prefill lead
 was 3.4% at 2048 tokens. At 65536 tokens it averaged 23.5% faster prefill and 20.9% faster
@@ -132,32 +137,19 @@ RAYON_NUM_THREADS=6 python3 tools/minicpm_llama_bench.py target/minicpm.json tar
 
 ## Voice
 
-CUDA language, speech decoder and Token2Wav, device 0, 2048 context, no MTP, six threads,
-`--cache-ram 0`, automatic voice reserve. See [setup and replay](../MINICPM_VOICE.md).
+CUDA language model, speech decoder and Token2Wav on device 0, 2048 context, no MTP, six threads, `--cache-ram 0`,
+automatic voice reserve. See [setup and replay](../MINICPM_VOICE.md).
 
-Two paced replays of a synthesized question, “What is the capital of France?”, returned the
-first PCM bytes **3.04 s and 2.91 s** after the last active input sample. The engine read one
-second of input at a time after a silent warmup second. Output lasted 2.00 s and 1.92 s.
-An independent Whisper base.en transcription of each reply was “The capital of France is Paris.”
-This measures the PCM pipe with recorded input. It excludes microphone and playback latency.
+- Duplex: two paced replays of a synthesized question returned the first PCM bytes 2.91 and 3.04 s after the last
+  active input sample, with 1.9-2.0 s of audio. Whisper base.en transcribed "The capital of France is Paris."
+- `--text` to `--output`, three fresh processes on "The quick brown fox jumps over the lazy dog.": first PCM 0.42-0.59 s,
+  synthesis 0.85-1.03 s for 2.6-3.1 s of audio, so faster than real time once conditioned. The first eight words matched
+  on all three transcripts and the last word did not, which cannot separate a pronunciation error from a recognition
+  error.
 
-Three fresh processes read “The quick brown fox jumps over the lazy dog.” using `--text` and
-`--output` with the same device settings. Synthesis includes speech conditioning from the
-language hidden states, acoustic decoding and waveform generation. It excludes process startup,
-model loading and the language forward. First PCM measures the first internal batch. WAV files
-are written on completion.
+Both exclude loading and the language forward; the duplex figure excludes microphone and playback latency.
 
-| Run | First PCM (s) | Synthesis (s) | Audio (s) | Whisper base.en final word |
-| ---: | ---: | ---: | ---: | --- |
-| 1 | 0.445 | 0.901 | 2.96 | dark |
-| 2 | 0.590 | 1.026 | 2.64 | dock |
-| 3 | 0.421 | 0.854 | 3.08 | dog |
-
-All three were faster than real time once conditioned. The first eight words matched on all
-three transcripts. The last word varied. This check alone cannot distinguish pronunciation
-errors from recognition errors.
-
-## Vulkan voice on the RTX 3060
+oice on the RTX 3060
 
 Linux, device 0, same model and 2048 context, six threads, no MTP, fixed experts,
 `--cache-ram 0 --gpu --backend vulkan --voice-device vulkan`. The [adapter](../MINICPM_VOICE.md)

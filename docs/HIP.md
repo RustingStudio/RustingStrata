@@ -20,12 +20,9 @@ The Vulkan backend on AMD cards is in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md#amd-
 You do not need `hipcc`, ROCm headers or a C++ build step. `cargo build --release` is the whole build. hiprtc compiles
 the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata/<hash>.amdgcn`.
 
-RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
-and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
-On Windows it looks for the HIP SDK's `amdhip64_7.dll` (or `_6`) and `hiprtc0702.dll` (down to `0601`) on
-`PATH`, then in the `bin` and `lib` folders of `%ROCM_PATH%`, `%HIP_PATH%`, `%ROCM_HOME%` and `%HIP_ROOT%`. A
-versioned library the fixed list does not know, such as the TheRock tree's `hiprtc0717.dll`, is found by scanning
-those folders for the `hiprtc*`/`amdhip64*` name. Tested on TheRock 10.2 on Windows 11 with an RX 7900 XTX.
+The two libraries are found on the loader path and in the usual ROCm install folders, on Linux and on Windows. If
+the load cannot find them, point `STRATA_HIP` and `STRATA_HIPRTC` at them; `STRATA_VERBOSE=1` prints the path it
+tried.
 
 | Variable | What it does |
 |---|---|
@@ -77,13 +74,8 @@ Not supported:
 
 ## Output compared with Vulkan
 
-For a repeatable run use `--fixed-experts --mtp 0`. With these two flags:
-
-- Decode: greedy output is bit-identical to Vulkan on the first four models above.
-- Batched prefill: output can differ at a near-tie. Of long prose prompts (64-79 tokens), 4 of 5 agree token for
-  token on the 35B, 2 of 2 on the dense 9B and 1 of 2 on the dense 27B.
-
-With the calibrated MTP drafts on, the two backends verify different batch shapes, and 1 of 7 such probes flips too.
+For a repeatable run use `--fixed-experts --mtp 0`, which gives decode bit-identical to Vulkan. Without them greedy
+text can differ at a near tie, and the longer the prompt the more often.
 
 Inkling 2 output under `--fixed-experts` must stay bit-identical to Vulkan. For that reason the flag keeps the older
 kernels and the expert slabs. Without it, greedy text can differ at a near tie. See [Inkling 2](#inkling-2).
@@ -137,11 +129,8 @@ Decode after a prompt is slower while the experts the buffer pushed out come bac
 2.3 points higher, and the host copy of the pushed-out experts costs 4.7 GB of RAM. A fixed `--chunk 8192` gains about
 as much prefill but decodes 8 % slower, since its buffer keeps the slots all the time.
 
-Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
-activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
-On gfx1200 and gfx1201 (RDNA4) `gemmi_r_*` runs the large ones: it unpacks each weight straight into the registers of the
-matrix cores instead of through shared memory, with the same bits.
-It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:
+Prefill runs on the int8 matrix cores wherever the card has them, which beats the f16 GEMM on every card checked.
+Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:
 
 | | pp 512 | pp 4096 |
 |---|---|---|
@@ -151,80 +140,28 @@ It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0
 Qwen4-35B-A3B UD-Q4_K_XL on the same card: 1959 / 1873 tok/s (pp 4096 / 16384) against 1839 / 1767. Decode is
 unchanged (it runs the int8 GEMV-N, not this GEMM), and so are MTP and DFlash.
 
-Two producers write the int8 rows themselves, so the GEMM after them skips `quant_q8`. The hyper-connection read's
-norm (`rms_norm_streams_q8`) leaves its 8192-column output quantized for `hc_*_down_inject` and the inject GEMM after
-it (`SAME_X`). The routed experts' gate and up read their input from a second q8 slot (`MOE_GATE_X`, as on CUDA),
-which the down GEMMs between them do not overwrite. Both share `q8_row16` with `quant_q8`, so the rows and the output
-are the same bits (perplexity 4.2083 both, `--fixed-experts`). Per Qwen4 prefill chunk the quantized elements drop by
-78 % and the launches from 1366 to 795. Prefill is 2.7 % faster at pp 4096 and 2.3 % at 32768; decode is unchanged.
-The 515 quantizes a chunk still runs are the routed down projections'.
 
 `STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
 int8 path needs a multiple of 128 columns, and a card with an int8 branch: gfx11/gfx12 with `STRATA_HIP_WMMA` on
 (8-bit WMMA), or gfx1030..gfx1032 with `STRATA_HIP_RDNA2=1` on the native `__dp4a` (`v_dot4_i32_i8`; `STRATA_NO_DP4A=1` keeps the f16 GEMM).
 
-With the RDNA2 int8 path enabled the gather runs the wave32 kernel (`attn_prefill_gather_w32`, f16 or q8 cache, head_dim 256, 8 query
-heads a KV head): one wave a block, a lane a selected cell, f16x2 dots for Q K and one online softmax a wave.
-QSA prompt attention past `STRATA_QSA_GATHER` positions (the gather of each query's selected cells) can run on the f16
-WMMA matrix cores on gfx12 with `STRATA_QSA_GATHER_WMMA=1` (off by default, the output is not bit-identical; `attn_prefill_gather_wmma`, after
-hipfire's gathered WMMA kernel): the query heads of a KV head are the rows of a 16-row tile, scores and P V are WMMA over 64-cell tiles, V goes through shared memory, and the
-softmax stays fp32. An f16 or q8 cache (a q8 K row is dequantized to f16 fragments in registers, a q8 V row while
-staged to shared memory), head_dim 256 and up to 16 query heads a KV head take it; a q4, q2 or turbo cache keeps
-the scalar fp32 gather. Qwen4-35B-A3B UD-Q4_K_XL, `--mtp 0`, three rounds against the fp32 gather: prefill
-+12.1 % at pp 16384 and +13.9 % at 32768; decode after the prompt -0.8 % at 16K (hit rate 0.3 points lower) and
-within noise at 32K. Qwen3.8-Flash-Next UD-IQ4_XS with `--kv q8`, chunk 8192, three rounds: prefill +14.4 % at pp 32768 and +14.3 % at 65536, decode within noise. Without the variable the fp32 gather runs.
+`STRATA_QSA_GATHER_WMMA=1` (gfx12, an f16 or q8 K/V cache, head_dim 256, up to 16 query heads a KV head) runs the QSA
+prefill gather on the f16 matrix cores instead of in fp32: about 12-14 % faster prefill at 16K-64K positions and
+decode within noise. The output is not bit-identical, so it is off by default, and a q4, q2 or turbo cache keeps the
+fp32 gather either way.
 
-The output is not bit-identical, so it was compared with `--fixed-experts` and both kernels from 1024 positions on.
-Mean KLD per scored token (the second half of each chunk, decoded after the first half was prefilled):
-
-| text, context | fp32 gather vs WMMA gather | llama.cpp (CPU) vs fp32 gather | llama.cpp vs WMMA gather |
-|---|---|---|---|
-| prose (wikitext-2), 32K, 2 chunks | 0.0151 | 0.0171 | 0.0172 |
-| code (llama.cpp sources), 32K, 2 chunks | 0.0072 | 0.0080 | 0.0081 |
-| prose, 64K | 0.0129 | 0.0153 | 0.0157 |
-| code, 64K | 0.0059 | 0.0068 | 0.0069 |
-
-Two runs of the fp32 gather with the same flags differ by as much as fp32 and WMMA do (0.015-0.019 on prose): the
-engine is not run-to-run deterministic with the CPU computing part of the experts, while the kernel itself returns
-the same bits launch after launch (`attn_prefill_gather_wmma_matches`). Against llama.cpp both kernels are equally
-close. A passphrase placed at 35 % of a 32K and a 64K prompt was recalled in 3 of 3 runs with either kernel.
 
 ## Qwen4-35B-A3B on a 16 GB card
 
 `Qwen4-35B-A3B-UD-Q4_K_XL` (36 GB in two files) does not fit in VRAM; most experts run on the CPU. On the RX 9070 XT,
-`--ctx 8192 --mtp 0`, prefill 4096 lands at 2494 tok/s and decode at 91.8 tok/s (two runs a row), with 3841 MB of
-weights and state and 5051 resident experts. Four things carry it:
+`--ctx 8192 --mtp 0`, prefill 4096 lands at 2494 tok/s and decode at 91.8 tok/s (two runs a row). Two things to keep:
 
-- The dense weights come from 64 MiB chunks instead of one `hipMalloc` each. `hipMalloc` rounds to 2 MiB, and Qwen4
-  has 487 dense tensors under 2 MiB, so the one-each plan spent 4281 MB where Vulkan's spent 3715. The arena takes
-  the tensors' own bytes; `STRATA_WEIGHT_ARENA=0` turns it off.
-- The dense GEMV sizes its rows a warp by the card's CU count, about two blocks a CU, instead of fixed row thresholds.
-  The old rule missed the small shapes: `hc_attn_up` 8192x256 Q8_0 runs 12.9/25.5/22.5/6.7/9.2 us at rows a warp
-  1/2/4/8/16. The MoE GEMV follows the same rule, and its down projection keeps 2.
-- The expert pools leave 16 MiB above `--vram-margin` for what is allocated after them (the cache's tables, the
-  worker's mailbox, HIP's 2 MiB rounding of each buffer). Without it the after-load check failed by a few MB.
+- The dense weight arena, which the engine uses by default and `STRATA_WEIGHT_ARENA=0` turns off.
 - `STRATA_KV_HOST=all` works on HIP as on CUDA ([USAGE.md](USAGE.md#kv-cache-in-host-ram)), which frees the cache's
-  VRAM for experts. The cache is `hipHostMalloc` memory: a sparse layer only the GPU reads gets the non-coherent
-  allocation (the GPU caches the pages; scattered reads cost 433-461 us a decode launch against 151-194), and a
-  dense layer the CPU decodes stays coherent.
+  VRAM for experts.
 
-The warp reductions (`warp_sum`, `warp_max`, `warp_min` and the unsigned forms, `warp_sum_scatter`) are written out
-with the xor offset as a template argument (`xor_lanes<M>` in `compat.h`): offsets 1 to 8 become a DPP `row_xmask`
-move and 16 a `v_permlanex16`, where `__shfl_xor` goes through `ds_bpermute` and the LDS crossbar. Both are plain data
-moves in the same order, so the output is bit-identical (also checked on gfx1151). Qwen4-35B-A3B at `--mtp 2`, three
-rounds: decode +1.1 % after pp 512 and +2.0 % after pp 4096 (noise 0.4 %), prefill unchanged. The other
-`__shfl_xor_sync` sites (softmax, flash attention, the `quant8` groups, top-k) still use `ds_bpermute`.
-
-Decode with experts on the CPU leaves the GPU waiting in `moe_combine` until the worker's result is in. On gfx12 a
-kernel launched before the combine reads the next layer's dense weights in that wait (its hyper-connection read, then
-the mixer's projections, the first 48 MiB), one dword per 128-byte line, so they are in L2 and the 64 MB Infinity
-Cache when that layer's GEMVs run. It returns at once when every expert of the token is resident and stops when the
-worker's done flag shows up, so it does not delay the combine. Qwen4-35B-A3B UD-Q4_K_XL, `--mtp 2`, 6000 MB of expert
-slots, three rounds, decode against no prefetch (noise 0.6 %; prefill unchanged):
-
-| `STRATA_DENSE_PREFETCH` | decode after pp 512 | decode after pp 4096 |
-|---|---|---|
-| 48 (default) | +1.7 % | +2.3 % |
+`STRATA_DENSE_PREFETCH=48` (the default) reads the next layer's dense weights while the CPU finishes the experts:
++1.7 % decode after a short prompt and +2.3 % after a long one. `0` turns it off.
 | 64 | +2.0 % | +2.3 % |
 | 96 | +1.9 % | +2.2 % |
 
@@ -337,34 +274,23 @@ The code clamps `STRATA_DS_PF_TOKENS` to 2048, so this build cannot repeat the 4
 `STRATA_INK_PIN=1` page-locks the pooled experts in the mapped file (15.8 GB in 1.8 s): pp 4096 855 tok/s, decode
 51-53. That much RAM stays locked while the model is loaded, so it is off by default.
 
-### Faster kernels
+### Faster attention kernels
 
 By default HIP runs Inkling 2 on the faster attention and controller kernels. They sum in another order, so greedy
 text can differ from the older kernels and from Vulkan at a near tie. `--fixed-experts` keeps the older kernels.
 `STRATA_DS_FAST_KERNELS=0` selects the older kernels, and `1` the faster ones under `--fixed-experts` too.
 
-On WMMA cards `STRATA_DS_ATTN_WM=1` runs the prompt attention as `ink_attn_prefill_128_wm` and
-`STRATA_DS_ATTN_G3=1` the decode attention as `ink_attn_128_g3` (three query heads sharing a KV head in one block),
-with the decode chunk partials merged warp-strided (`ink_attn_merge_ws`). Both run the `q8` cache format on either
-side, so `--kv` pairs like `f16-q8` and `q8` work with them: q8 K rows ride through shared memory as packed 8-byte
-units and are expanded there, halving the KV memory for 1038 pp / 48.1 tok/s against f16's 1200 / 50.4. The two sum
-in another order than the default kernels, and the default path must not change greedy output, so both are opt-in:
-unset, greedy text and speed stay as they were. With both on, `Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_S`
-on a 7800 XT gains with the context length (`bench --pp 512,4096,20480 --tg 64`, means; prefill / decode tok/s):
+On a WMMA card `STRATA_DS_ATTN_WM=1` (prompt attention on the matrix cores) and `STRATA_DS_ATTN_G3=1` (decode
+attention, three query heads of a KV head in one block) both take the `q8` cache format, so `--kv q8` and `--kv
+f16-q8` work with them and halve the KV memory. Turn them on for long prompts and long contexts. With both on,
+`Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_S` on a 7800 XT (`bench --pp 512,4096,20480 --tg 64`, means):
 
 | | pp 512 | pp 4096 | pp 20480 |
 |---|---|---|---|
 | off (default) | 1256 / 58.3 | 1501 / 52.4 | 811 / 42.4 |
 | both on | 1258 / 60.5 | 1693 / 57.3 | 1460 / 52.8 |
 
-Turn them on for long prompts and long contexts: +13% prefill and +9% decode at 4096, +80% and +25% at 20480.
-
-`bench --pp 512,4096 --tg 64`, alternating runs with a browser open on the desktop:
-
-| | pp 4096 | decode |
-|---|---|---|
-| older kernels | 701, 908, 1001 tok/s | 51-62 tok/s |
-| faster kernels | 1531, 1648, 1686 tok/s | 52-66 tok/s |
++13 % prefill and +9 % decode at 4096, +80 % and +25 % at 20480. Greedy text can differ at a near tie.
 
 ## Integrated GPUs
 
@@ -434,14 +360,15 @@ expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 w
 
 ## Switches
 
-Environment variables for tests and tuning.
+Environment variables for tests and tuning on this backend. The rest, by backend, are in
+[dev/ENV-VARS.md](dev/ENV-VARS.md).
 
 | Variable | What it does |
 |---|---|
-| `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. Prefill at pp 1024: 737 tok/s, against 1684. |
+| `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. About half the prefill speed. |
 | `STRATA_HIP_RDNA2=1` | Enable int8 prefill and wave32 QSA gather on gfx1030..gfx1032. This can change greedy output. `STRATA_NO_DP4A=1` disables both. |
 | `STRATA_MMQ=types` | The weight types the dense int8 prefill GEMM keeps for. Empty is the f16 GEMM for all. |
-| `STRATA_Q6K_REPACK=1` | Dense Q6_K weights are repacked to int8 in a scratch of at most 34 MB before the int8 prefill GEMM. No effect on RDNA4, whose default is faster. Same output; prefill about 1.5-2.5 % faster on Qwen3.8-Flash-Next, +34 MB VRAM. |
+| `STRATA_Q6K_REPACK=1` | Dense Q6_K weights are repacked to int8 in a scratch of at most 34 MB before the int8 prefill GEMM. No effect on RDNA4, whose default is faster. Same output, 1.5-2.5 % faster prefill, +34 MB VRAM. |
 | `STRATA_DS_ARENA=0` | DeepSeek-style models (NemoChonk, GigaChat 4, ...) on HIP: one allocation per cached expert matrix, dense matrix (those over 16 MiB always have their own) and small per-layer vector, instead of shared 64, 64 and 4 MiB chunks. Each allocation rounds up to 2 MiB. |
 | `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
@@ -450,14 +377,12 @@ Environment variables for tests and tuning.
 | `STRATA_DENSE_PREFETCH=N` | gfx12: MiB of the next layer's dense weights read while the combine waits for the CPU experts (default 48, `0` off). |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
 | `STRATA_KPROF=1` | Times every launch (no capture, one wait per launch) and prints the per-kernel table at exit. |
-| `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
+| `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core: far less CPU time, 0.3-0.9 tok/s slower decode. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
-| `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
+| `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). Much faster past 100K, a little slower at 8K. Not with a turbo K/V cache. |
 | `STRATA_QSA_GATHER_WMMA=1` | The QSA prefill gather runs the WMMA kernel instead of the fp32 one (gfx12, f16 or q8 cache, head_dim 256). Prefill 12-14 % faster at 16-32K; output not bit-identical. |
 | `STRATA_HIP_FP8_GEMM=1` | Prompt GEMMs of MXFP8 matrices run on the E4M3 matrix cores with the activations rounded to E4M3 (gfx12). Applies to every MXFP8 matrix; output not bit-identical. |
-| `STRATA_CUDA_QSA_GATHER=N` | Experimental CUDA-only QSA gather opt-in: from prompt position N on, eligible selected cells use the gather kernel. Unset or `0` preserves masked attention. `65536` is a measured starting threshold for Qwen4 GSQ on Ampere; measure other models and GPUs before use. `auto` resolves the model's QSA `idx_top_k` times `STRATA_CUDA_QSA_GATHER_FACTOR` with checked arithmetic; a missing top-k or overflow keeps gather off. All stored KV formats, TurboQuant K/V included. |
-| `STRATA_CUDA_QSA_GATHER_FACTOR=N` | The `auto` multiplier (default 50). A starting heuristic from Ampere/Qwen4 measurements, not a cross-GPU law; a numeric `STRATA_CUDA_QSA_GATHER` keeps precedence over it. |
-| `STRATA_QSA_PAR=N` | QSA decode: from N positions on, a step selects its blocks with 5 short launches spread over the card instead of one block a row (default: every step whose rows select, `0` off). Same cells; the select goes from 87 us to 20 us at 229K positions. |
+| `STRATA_QSA_PAR=N` | QSA decode: from N positions on, a step selects its blocks with 5 short launches spread over the card instead of one block a row (default: every step whose rows select, `0` off). Same cells, faster past 200K. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
 | `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
 | `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
@@ -469,24 +394,13 @@ Environment variables for tests and tuning.
 | `STRATA_GIGA_CPU_ATTN=1` | GigaChat 4: MLA attention on the CPU. Output matches the GPU until the first near-tie. |
 | `STRATA_DS_FAST_KERNELS` | Inkling 2: `0` older kernels, `1` faster kernels. |
 | `STRATA_CTRL_TILE=0`, `STRATA_DS_ATTN_OLD=1`, `STRATA_DS_ATTN_KP4=1` | Inkling 2: per-kernel overrides. See [USAGE.md](USAGE.md). |
-| `STRATA_DS_ATTN_G3=1`, `STRATA_DS_ATTN_WM=1` | Inkling 2 on WMMA cards: GQA-combined decode and WMMA prefill attention. Off by default; the win grows with context, +80% pp / +25% decode at 20k. |
+| `STRATA_DS_ATTN_G3=1`, `STRATA_DS_ATTN_WM=1` | Inkling 2 on WMMA cards: GQA-combined decode and WMMA prefill attention. Off by default; the win grows with context. |
 | `STRATA_INK_SLABS=1` | Inkling 2: slabs, and a pool only for the layers they leave out. |
 | `STRATA_INK_PIN=1` | Inkling 2: page-locks the pooled experts. |
 | `STRATA_DS_PF_TOKENS=N` | Inkling 2: rows of a prompt chunk. |
-| `STRATA_RPW`, `STRATA_RPW_MOE`, `STRATA_RPW_DENSE` | GEMV rows per warp: all, MoE or dense. |
+| `STRATA_RPW`, `STRATA_RPW_MOE`, `STRATA_RPW_DENSE` | GEMV rows per warp: all, MoE or dense. The default sizes them by the card's CU count. |
 | `STRATA_GEMV_BLOCK`, `STRATA_GEMV_BLOCK_MOE`, `STRATA_GEMV_BLOCK_DENSE` | Threads per block of the integer GEMV. |
 | `STRATA_GEMV_LOADW` | Load width of the GEMV kernels, `0` or `1`. |
-
-### CUDA QSA gather numerics
-
-The opt-in CUDA gather and the default masked/tile attention are not expected to be byte-identical. Gather retains Q
-and softmax weights in FP32 and sums in a different order; the masked tensor-core path rounds those operands to
-FP16 for its MMAs. This can change low-order values and eventually a greedy token choice. With
-`STRATA_CUDA_QSA_GATHER` unset or zero, dispatch stays on the masked route. The CUDA test
-`cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries` compares both routes at sparse-selection
-and causal/chunk boundaries and currently requires relative RMS error below 0.02 and maximum absolute error below
-0.01. `cuda_qsa_gather_turbo_pairs_match_masked_attention` does the same for TurboQuant K, V and K+V against the
-masked route. This is a numerical tolerance check, not a claim of bitwise parity.
 
 ## Credits
 

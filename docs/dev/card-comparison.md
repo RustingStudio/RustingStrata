@@ -19,8 +19,12 @@ Record each card's free memory before load, margin, weights and state, prefill b
 pool size separately. Compare prompt and generation rates separately and check output agreement on the same
 requests. For QSA, include lengths below and above the gather threshold when context permits.
 
-For a Qwen PLE tiling comparison, keep the split fixed and set `STRATA_EXPERT_MB` to the same conservative
-integer in both runs. This is a pool budget **per card**, with the same value applied to each. Choose a value
-that fits the tighter card with tiling off and on. Use a fixed chunk, keep `--fixed-experts` and the explicit
-margins, and vary only `STRATA_PLE_TILE`. Verify the loaded counts on both cards and check for retries or
-cache resizing. If either pool shrinks, lower the budget and repeat both runs. Dynamic chunks size their own pools.
+To compare a Qwen PLE tiling on and off:
+
+1. Keep the split fixed and set `STRATA_EXPERT_MB` to the same conservative integer in both runs.
+2. That value is a pool budget per card, applied to each. Choose one that fits the tighter card with
+   tiling both off and on.
+3. Use a fixed chunk, keep `--fixed-experts` and the explicit margins, and vary only
+   `STRATA_PLE_TILE`.
+4. Check the loaded counts on both cards and look for retries or cache resizing.
+5. If either pool shrinks, lower the budget and repeat both runs. Dynamic chunks size their own pools.

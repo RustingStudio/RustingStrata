@@ -4,8 +4,7 @@ Tesla V100-SXM2-32GB, driver 580.178.04, Vulkan 1.4.312, NVRTC 12.9, CachyOS.
 Reference model `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (10240/10240 experts resident,
 100 % hit rate, 0 cache swaps) unless noted. Bench protocol:
 `tools/bench_v100.sh` -> `strata bench --pp 512,4096,32768 --tg 128 --reps 3 --ctx 32896`,
-mean of 3 reps with min-max. This file records final measurements and device
-quirks; the milestone journal that produced them lives in git history.
+mean of 3 reps with min-max. This file records the final measurements and the device quirks.
 
 ## Speed
 
@@ -54,11 +53,7 @@ build; `-fa auto` resolves to disabled on this card):
 | Vulkan | 625/640 = 97.66 % | 629/640 = 98.28 % | 630/640 = 98.44 % | documented deviation |
 
 The Vulkan run repeats position-identical, so the gap is not placement or
-scheduling noise. It sits below the either-mode bar for two recorded reasons:
-the 3060 bar was measured against a CPU llama.cpp build (this reference is CUDA,
-with FA self-disabled), and llama.cpp's own two modes agree on only 630/640
-here, so the 634/640 gate is stricter than llama.cpp self-consistency on this
-card. The gap itself is the Vulkan int8 GEMM, see below. Artifacts:
+scheduling noise; the cause is the Vulkan int8 GEMM, see below. Artifacts:
 [parity/cuda-sm70.json](parity/cuda-sm70.json), [parity/vk-sm70.json](parity/vk-sm70.json),
 summary in [parity/cross-backend.json](parity/cross-backend.json).
 
@@ -131,7 +126,8 @@ Unsupported combinations all name the flag(s); no silent fallback:
 
 ## Dense model against llama.cpp
 
-Anonymised dense 27B-class GGUF with an MTP head, natural ~423-token prompt,
+The file was an anonymised dense 27B-class GGUF with an MTP head, so it cannot
+be re-downloaded and these two rows are a shape, not a comparison you can repeat. natural ~423-token prompt,
 greedy, 128 tokens, `ctx 4096`; two consecutive runs per config:
 
 | engine | config | prefill | decode | accepted |

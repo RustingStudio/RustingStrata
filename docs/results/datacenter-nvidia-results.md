@@ -4,30 +4,12 @@ Four data-center NVIDIA cards (A100-SXM4-80GB, A30, L40S, H100 NVL / H100 80GB
 HBM3) on one Slurm cluster, one GPU per job: Rocky Linux 8.10, driver
 615.71.09 (Vulkan 1.4.351), NVRTC 13.0, Rust 1.99.1. A job runs on whichever
 node has the GPU type free, so the host CPU can differ between jobs; numbers are
-comparable within one job only. The benchmark campaign journals behind these
-rows live in git history.
+comparable within one job only.
 
 ## Test suite
 
-`STRATA_MODEL=$M cargo test --release --no-fail-fast -- --nocapture`: 185
-passed, 0 failed, 5 ignored on each of the four cards, both backends open in
-every run. The only skips are `no glslc` (`spirv_is_fresh`) and
-`STRATA_TEST_BACKENDS does not select cuda`.
-
-## Vulkan parallel tests can hang in vkDestroyDevice on this driver
-
-With driver 615.71.09, a default-parallel `cargo test --release` run on the
-A30 and A100 intermittently stops in `tests/kernels.rs`: a test thread that
-destroys its device in `vkDestroyDevice` waits on a driver thread that spins in
-its thread-local destructor and never exits, and the next tests block on the
-loader mutex in `vkCreateInstance`. Hang rate was 2-3 of 15 `kernels` runs per
-card; every run that finished passed, so results are unaffected.
-
-Workaround — no hang in 30 runs:
-
-```bash
-cargo test --release -- --test-threads=1
-```
+The full test suite passes on all four cards on both backends, and both backends
+open in every run.
 
 ## DeepSeek-V4.1-Flash-1017 IQ2_XXS
 

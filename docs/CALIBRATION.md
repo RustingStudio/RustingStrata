@@ -2,6 +2,8 @@
 
 `rustingstrata calibrate` measures which prefill chunk, MTP draft count, short-prompt threshold and CPU thread count are fastest for one
 model on this machine. It writes them to `strata-<model>.json` in the cache folder, and later runs read that file.
+It is optional — without the file every run uses the defaults — and it costs up to `--minutes` of the machine,
+30 by default.
 
 ```bash
 rustingstrata calibrate --model model.gguf
@@ -56,7 +58,9 @@ A prompt shorter than `short` prefills one token at a time. Context length and K
 
 The CPU thread count is not part of the search. After it, with the winner's chunk, MTP count and short threshold held, each candidate (half the physical cores up to all of them; 6 cores: `3,4,5,6`; none below 3 cores) is measured once on the same workloads, all cores included. The file gets `threads` only when a candidate beats all cores by 2 % (`MIN_GAIN`), so a thread count never rides on a chunk or MTP win. Main engine only; skipped when the runs pass `--threads`. It adds one sample per candidate to the run.
 
-AVX-VNNI is not part of the joint search either. After the thread pass, on a CPU that has AVX-VNNI and no AVX-512VL, calibrate measures the winner twice: VNNI on (`avx_vnni=1`) and the stock AVX2 path (`avx_vnni=0`, `STRATA_NO_AVXVNNI=1`). The file gets `avx_vnni`. VNNI stays on unless AVX2 beats it by 2 %. Later runs read that field and set `STRATA_NO_AVXVNNI=1` when the file says `0`. An explicit `STRATA_NO_AVXVNNI` wins over the file. The pass is skipped when that variable is already set, and on CPUs that cannot run the kernels.
+AVX-VNNI is not part of the joint search either. On a CPU that has AVX-VNNI and no AVX-512VL, calibrate also measures
+the winner with the stock AVX2 path and records the faster one in the file; an explicit `STRATA_NO_AVXVNNI` always
+wins over the file. The precedence rules and the 2% threshold are in [dev/ENV-VARS.md](dev/ENV-VARS.md).
 
 Each candidate is scored against the baseline, a run without a calibration file:
 

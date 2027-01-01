@@ -2,12 +2,34 @@
 
 See [MiniCPM-o 5.5 text and speech measurements](results/minicpm-bench.md) on an RTX 3060.
 
-For commands you can run on your own model, see [Compare RustingStrata with llama.cpp](COMPARE.md).
+For commands you can run on your own model, see
+[dev/compare-engines.md](dev/compare-engines.md).
 
-Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. Raw logs and
-older runs are in the [benchmark history](README.md#benchmark-history). See [how to compare engines](COMPARE.md) for a reproducible setup.
+Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. The
+single-machine run records behind them are in [results/](results/).
 
 Rules for every entry:
+
+Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. The
+single-machine run records behind them are in [results/](results/).
+
+| Model (file) | Decode, RustingStrata | Decode, llama.cpp | Other engine | Entry |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-Q5_K_M, 4241-token prompt | 80.5 tok/s (75.1-82.0) | 64.4 (58.8-66.0) | - | [below](#qwen36-35b-a3b-ud-q5_k_m) |
+| Qwen3.6-35B-A3B UD-Q2_K_XL | 118.2 tok/s (113.4 after 4K) | 68.4 (66.5) | - | [below](#qwen36-35b-a3b-ud-q2_k_xl) |
+| Qwen3.6-35B-A3B UD-Q3_K_M, 6474-token prompt | 83.0 tok/s (108.0 with MTP) | 67.5 (101.1 with MTP) | PolyStrata 79.2 (113.3 with MTP) | [below](#qwen36-35b-a3b-ud-q3_k_m-vs-polystrata) |
+| Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), 8k prompt | 67.5 tok/s (no MTP) | 43.9 (no MTP); as servers with MTP 61.1 vs 44.7 | - | [below](#qwen4-35b-a3b-ud-q5_k_m) |
+| Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 1262-token prompt | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [below](#qwen38-flash-next-gsq-rco-iq2_xs) |
+| Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS, 1.8k-token prompt (RTX 2080 SUPER) | 38.5 tok/s default, 41.5-43.1 opt-in | - | Strata 43.2 | [below](#qwen38-flash-next-gsq-rco-iq3_xxs-rtx-2080-super) |
+| GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [below](#glm-53-flash-ud-q2_k_xl-119-gb) |
+| DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
+| Inkling 2 Mini IQ4_NL (17.6 GB), 566-token prompt | 35.8 tok/s (35.6-36.1) | 31.1 (31.0-31.1) | - | [below](#inkling-2-mini-against-llamacpp-as-servers-05k-to-32k-prompts) |
+| Kolibri 1.1 Q4_K_M (43.4 GB), 561-token prompt | 33.4 tok/s (32.0-35.8) | 27.0 (9.7-34.8) | - | [below](#kolibri-11-q4_k_m-434-gb) |
+| GigaChat 4 37B-A4B Q4_K_M (23 GB), 0.7k prompt | 32.3 tok/s (24.0-40.2) | 37.2 (29.9-39.8) | - | [below](#gigachat-4-37b-a4b-q4_k_m) |
+| Ternary Bonsai 2 9B Q2_0 (2.6 GB), 512-token prompt | 77.3 tok/s (PTQ1_0 46.1) | 98.0 (no PTQ1_0) | - | [below](#ternary-bonsai-2-ptq1_0-and-q2_0) |
+| Recursive Flint 39.8B UD-Q5_K_XL, 4102-token prompt | 64.6 tok/s (63.8-65.6) | 48.6 (47.5-49.3) | - | [below](#recursive-flint-398b-ud-q5_k_xl) |
+
+## Rules for every entry
 
 - Same machine, same GGUF file, same prompt length, greedy decoding, one session. Each entry names its machine.
 - llama.cpp is tuned for the file (`-ncmoe`, `-ub`, flash attention). The setting is written next to the number.
@@ -19,24 +41,6 @@ Reference machine unless stated: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
 Server method, for the entries that name it: both engines run as servers and answer the same streamed
 `/v1/chat/completions` request with 128 reply tokens, greedy. Prefill is the prompt tokens over the time to the first
 token. Decode is the other 127 tokens over the rest. Each server first answers one request that is not counted.
-
-## Summary
-
-| Model (file) | Decode, RustingStrata | Decode, llama.cpp | Other engine | Entry |
-|---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-Q5_K_M, 4241-token prompt | 80.5 tok/s (75.1-82.0) | 64.4 (58.8-66.0) | - | [below](#qwen36-35b-a3b-ud-q5_k_m) |
-| Qwen3.6-35B-A3B UD-Q2_K_XL | 118.2 tok/s (113.4 after 4K) | 68.4 (66.5) | - | [below](#qwen36-35b-a3b-ud-q2_k_xl) |
-| Qwen3.6-35B-A3B UD-Q3_K_M, 6474-token prompt | 83.0 tok/s (108.0 with MTP) | 67.5 (101.1 with MTP) | PolyStrata 79.2 (113.3 with MTP) | [below](#qwen36-35b-a3b-ud-q3_k_m-vs-polystrata) |
-| Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), 8k prompt | 67.5 tok/s (no MTP) | 43.9 (no MTP); as servers with MTP 61.1 vs 44.7 | - | [below](#qwen4-35b-a3b-ud-q5_k_m) |
-| Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 1262-token prompt | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [below](#qwen38-flash-next-gsq-rco-iq2_xs) |
-| Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS, 1.8k-token prompt (RTX 2080 SUPER) | 38.5 tok/s default, 41.5-43.1 opt-in | - | Strata 43.2 | [below](#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata) |
-| GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [below](#glm-53-flash-ud-q2_k_xl-119-gb) |
-| DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
-| Inkling 2 Mini IQ4_NL (17.6 GB), 566-token prompt | 35.8 tok/s (35.6-36.1) | 31.1 (31.0-31.1) | - | [below](#inkling-2-mini-against-llamacpp-as-servers-05k-to-32k-prompts) |
-| Kolibri 1.1 Q4_K_M (43.4 GB), 561-token prompt | 33.4 tok/s (32.0-35.8) | 27.0 (9.7-34.8) | - | [below](#kolibri-11-q4_k_m-434-gb) |
-| GigaChat 4 37B-A4B Q4_K_M (23 GB), 0.7k prompt | 32.3 tok/s (24.0-40.2) | 37.2 (29.9-39.8) | - | [below](#gigachat-4-37b-a4b-q4_k_m) |
-| Ternary Bonsai 2 9B Q2_0 (2.6 GB), 512-token prompt | 77.3 tok/s (PTQ1_0 46.1) | 98.0 (no PTQ1_0) | - | [below](#ternary-bonsai-2-ptq1_0-and-q2_0) |
-| Recursive Flint 39.8B UD-Q5_K_XL, 4102-token prompt | 64.6 tok/s (63.8-65.6) | 48.6 (47.5-49.3) | - | [below](#recursive-flint-398b-ud-q5_k_xl) |
 
 ## Qwen3.6-35B-A3B UD-Q5_K_M
 
@@ -243,72 +247,29 @@ llama-perplexity -m M1 -f CORPUS -c 512 --chunks 36 --kl-divergence --kl-diverge
 | RMS Δp | 3.60 +- 0.09% |
 | Correlation of log-PPL | 99.58% |
 
-## Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS vs Strata
+## Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS (RTX 2080 SUPER)
 
-- Machine: not the reference machine. RTX 2080 SUPER 8 GB, Ryzen 9 7945HX (16 cores), 61 GB RAM, model on btrfs with
-  compression.
-- File: two-shard GGUF from ISTA-DASLab (`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`, 44.9 + 28.8 GB).
-- Strata 0.2.24 (engine 0.1.72, source commit `03bb4f4`), built from source for sm_75 by its own
-  `setup.sh --build --gguf-dir`. Run with `--mtp off --low-ram off --context 8192`.
-- Strata's drafting was off (`--spec 2 --suffix-draft 0 --lookup-max-t 0`). Its log shows 0 of 0 drafts accepted.
-- RustingStrata: `serve --gpu --ctx 8192 --mtp 0`, at the commit and with the settings named in each row.
-- Prompt: 1,801 tokens (README text plus one instruction). A unique prefix makes every request a cold prefill.
-- Request: one script for both servers. Chat template with thinking off, greedy, 128 generated tokens, streaming.
-- Runs: one warm-up request, then 6 to 8 measured requests per server start. Decode and prefill are the last 3.
+Not the reference machine: RTX 2080 SUPER 8 GB, Ryzen 9 7945HX, 61 GB RAM, model on btrfs. A two-shard
+GGUF from ISTA-DASLab (44.9 + 28.8 GB), 1,801-token prompt, greedy, 128 reply tokens, one warm-up then 6 to 8
+measured requests per server start. llama.cpp was not run on this machine.
 
-| Configuration | Resident experts | Decode | Prefill |
-|---|---:|---:|---:|
-| RustingStrata `d235116` (baseline) | — | ~35.5 tok/s | ~440 tok/s |
-| RustingStrata `4dd70c8`, default settings | — | ~38.5 tok/s | ~450 tok/s |
-| RustingStrata `4dd70c8`, `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 1,073 | 42.56 tok/s (42.5-42.6) | 469.5 tok/s (466-472) |
-| RustingStrata `155f6bc`, same + `STRATA_STAGE_GROUPS=6` | — | 41.5-41.7 tok/s | 470-473 tok/s (server's own count ~495) |
-| RustingStrata `f79d72c`, `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 929 | 41.53 tok/s (41.3-41.7) | **646.4 tok/s** (642.6-651.1; server's own count 649-658) |
-| RustingStrata `f79d72c`, same + `--vram-margin 272` | 1,219 | **43.07 tok/s** (43.0-43.1) | **645.7 tok/s** (642.5-647.3) |
-| Strata 0.2.24 | ~40% hit rate | 43.1-43.3 tok/s | 536-549 tok/s |
-
-The rows name the settings of the measured commits. On the current build the tuned configuration is:
+With both engines keeping about 6 of the 10 routed experts of a layer on the CPU, `--arena --pin
+--prefill-cpu` decodes 43.1 tok/s and prefills 646 tok/s, against 38.5 / 450 for default settings:
 
 ```bash
 rustingstrata serve --model MODEL.gguf --gpu --ctx 8192 --mtp 0 --arena --pin --prefill-cpu
 ```
 
-`--arena`, `--pin`, `--prefill-cpu`, `--cpu-frac`, `--no-fused` and `--host-share` are described in
-[USAGE.md](USAGE.md#flags). `--arena` uses ~45 GB RAM, adds ~7-11 s load time and evicts the file from the page cache.
-`--host-share` measured slower on this machine.
-
-CLI `bench` on the same machine and model, warm page cache, same starting expert profile per pair. These rows are not
-directly comparable to the server rows above.
-
-```bash
-rustingstrata bench --gpu --backend cuda --ctx 8192 --mtp 0 --chunk 2048 --pp 1801 --tg 128 --prompt-file README.md
-```
-
-| Comparison | Resident experts | Decode | Prefill |
+| Configuration | Resident experts | Decode | Prefill |
 |---|---:|---:|---:|
-| Default (no `STRATA_*`, 5 reps): `origin/main` (`0da5d11`) | 1,008 | 32.5 tok/s | 476.5 tok/s |
-| Default (no `STRATA_*`, 5 reps): `81b4654` | 1,027 | 37.6 tok/s (+16%) | 485.5 tok/s (+2%) |
-| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `origin/main`, 8 threads | 1,027 | 31.4 tok/s | 473.7 tok/s |
-| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `81b4654`, 8 threads | 1,027 | 34.6 tok/s (+10%) | 485.5 tok/s |
-| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `81b4654`, 16 threads | 1,027 | 38.4 tok/s | 485.1 tok/s |
-| Matched residency A/B (tuned flags, 4 reps): pre-`f79d72c` baseline | 960 | 35.5 tok/s | 580.7 tok/s |
-| Matched residency A/B (tuned flags, 4 reps): `f79d72c` | 960 | 39.7 tok/s (+12%) | 640.8 tok/s (+10%) |
+| Default settings | — | 38.5 tok/s | 450 tok/s |
+| `--arena --pin --prefill-cpu` | 929 | 41.5 tok/s | **646.4 tok/s** |
+| The same + `--vram-margin 272` | 1,219 | **43.1 tok/s** | 645.7 tok/s |
+| Strata 0.2.24, its own expert arena in RAM | ~40% hit rate | 43.1-43.3 tok/s | 536-549 tok/s |
 
-Both engines run about 6 of the 10 routed experts of a layer on the CPU. Prefill is bound by staging the experts that
-miss VRAM over PCIe.
-
-Caveats:
-
-- The `f79d72c` server rows were measured later the same day while `/usr/bin/sunshine` held ~122 MiB VRAM. Nothing
-  else was on the GPU for the earlier rows.
-- Resident expert counts differ across the server rows, so their decode does not isolate code changes at one cache
-  size. The 960-expert CLI A/B isolates `f79d72c`.
-- The opt-in rows need ~45 GB of RAM for the arena and pin threads. They were measured on this machine only.
-- Strata keeps its own expert arena in RAM. RustingStrata's default reads the mapped file.
-- Before each non-arena RustingStrata run the page cache held all of shard 1. An arena run drops it.
-- Prompt token counts differ by 2 (1,803 for Strata, 1,801 for RustingStrata; different tokenizer files).
-- Prefill gains depend on the workload. A shorter 1,217-token prompt with a fixed 10% CPU share prefilled slower on
-  `f79d72c` (251 vs 366 tok/s in one run each).
-- llama.cpp was not run on this machine.
+`--arena` uses ~45 GB RAM, adds ~7-11 s of load time and evicts the file from the page cache;
+`--host-share` measured slower. The per-commit rows, the CLI `bench` A/B and the conditions of each run are
+in [results/qwen38-2080s-results.md](results/qwen38-2080s-results.md).
 
 ## GLM-5.3-Flash UD-Q2_K_XL (119 GB)
 
@@ -684,13 +645,7 @@ Caveats: two runs a cell. The first run of a cell includes warm-up, which gives 
 
 ## Adding an entry
 
-Write one section per model and file. Give:
-
-1. The machine.
-2. The file.
-3. The llama.cpp build and flags.
-4. The RustingStrata command.
-5. The number of runs.
-6. What is not equal between the engines.
-
-Put raw logs next to the other results in `docs/` or link them.
+One checklist for every entry lives in [dev/compare-engines.md](dev/compare-engines.md#measure-a-chat-workload):
+what to log, what to report, and what is not equal between the engines. Give the machine, the file, the other
+engine's build and flags, the RustingStrata command, the number of runs. Raw logs go in
+[results/](results/), not here.

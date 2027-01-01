@@ -1,4 +1,8 @@
-# Compare RustingStrata with llama.cpp
+# Compare RustingStrata with another engine
+
+How to produce a benchmark entry, and the commands to run beside llama.cpp on your own machine.
+What the published tables measure is in [BENCHMARKS.md](../BENCHMARKS.md); the runs themselves are in
+[results/](../results/).
 
 Use the same GGUF on the same machine. Start with a dense model that fits on one GPU, such as Qwen3-0.6B
 Q8_0. The first example compares raw text generation. The second checks the next token each engine picks
@@ -7,7 +11,8 @@ when both see exactly the same token IDs.
 ## Generate from the same prompt
 
 Run these Bash commands from the RustingStrata checkout. Set `M` to your file and `L` to the directory
-containing a CUDA build of llama.cpp. The commands below use the llama.cpp b9819 flags.
+containing a CUDA build of llama.cpp. The flags below are those of the build the release this shipped
+with; check `llama-completion --version` against them.
 
 ```bash
 cargo build --release --locked
@@ -79,7 +84,7 @@ kill "$server_pid"
 wait "$server_pid"
 ```
 
-[parity.py](../tools/parity.py) takes two prompts from [prompts.json](../tools/prompts.json), gets up to
+[parity.py](../../tools/parity.py) takes two prompts from [prompts.json](../../tools/prompts.json), gets up to
 eight greedy tokens each from llama.cpp and passes the prompt and continuation IDs to RustingStrata
 `score`. At each position both engines see the same prefix, even after a disagreement. This tests different
 prompts from the single sentence above.
@@ -115,6 +120,9 @@ nearest whole layer. RustingStrata can keep individual experts on the GPU, so th
 still have different hit rates.
 
 ## Measure a chat workload
+
+This is the method [BENCHMARKS.md](../BENCHMARKS.md#adding-an-entry) points at for its own numbers; it is
+stated once, here.
 
 Use both engines as servers for latency comparisons. Run the same client against each with the same request body,
 chat template, system prompt, thinking setting, output limit and sampling parameters. Check the client's overrides.

@@ -24,8 +24,11 @@ The second 512K follow-up contained two Python functions and explanatory prose. 
 ## Hardware and placement
 
 - Windows 11, NVIDIA driver 616.56, GeForce RTX 4070 Ti 12 GB (SM 8.9), Intel Core i5-14600KF, 64 GiB system RAM, one CUDA GPU. NVRTC 13.1.
-- Official RustingStrata v1.5.1 Windows release, commit `90fe6c89c2b42ef4a0c8840063ae1deae265ef9b`, executable SHA-256 `f39d72fe6a6171e05ba1661c9d8c19ff22e7cb650f6b3634abe4093a26f5e538`. [Source](https://github.com/RustingStudio/RustingStrata/tree/90fe6c89c2b42ef4a0c8840063ae1deae265ef9b)
-- Qwen4-35B-A3B UD-Q4_K_M, two GGUF shards (23,664,328,800 and 11,520,258,240 bytes; 35.18 GB total). SHA-256, in shard order: `e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76`, `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`. The server reports a training context of 1,048,576. All runs used the GGUF's RoPE settings. [Pinned GGUF files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_M)
+- Official RustingStrata v1.5.1 Windows release.
+  [Source](https://github.com/RustingStudio/RustingStrata/tree/90fe6c89c2b42ef4a0c8840063ae1deae265ef9b)
+- Qwen4-35B-A3B UD-Q4_K_M, two GGUF shards, 35.18 GB total. The server reports a training context of 1,048,576. All runs
+  used the GGUF's RoPE settings. [Pinned GGUF files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_M).
+  The digests of the executable, both shards and the routing seed are in the [per-run manifest](../../tools/qwen4_long_context/results.jsonl).
 
 | Window | Planned Q8 KV (MiB) | Resident experts / 10,496 | Peak dedicated GPU (GiB) | Peak shared GPU (GiB) | Peak process working set (GiB) |
 |---|---:|---:|---:|---:|---:|
@@ -38,10 +41,11 @@ Memory columns give the range of **sampled per-process maxima** for the three tr
 
 ## Workload and controls
 
-- The client generates deterministic registry rows, then selects record 17, the midpoint and the 23rd record from the end (zero-based indices). The GGUF chat template, system message, tool schema and chat framing contribute to the actual token counts in the table. Each prompt leaves room for both output turns.
-- Each trial uses one slot, a fresh server and the same [40,960-byte routing seed](../../tools/qwen4_long_context/profile-qwen4exp-40x256-912.f32) from the benchmark machine (SHA-256 `dd963dcdb0caa99cc305a782a82b619a267c9fc1bd0e9295d9f40b10b913b57f`). This resets adaptive expert placement independently of the empty prompt cache. Measured cache reuse comes only from the two turns in the same process.
-- Defaults shared by all trials: Q8 for K and V, MTP 1, six CPU threads, arena, CPU prefill, 512 MiB VRAM margin. The client sets temperature 0, thinking off, tool choice `auto`, output limits 384 then 480. The server logs top-k 0, top-p 1, min-p 0, presence/frequency penalties 0 and repeat penalty 1.
-- All twelve controlled trials come from this campaign. The original 128K and 256K controlled observations are preserved as historical rows and excluded from the medians. OS file caches and GPU clocks were not reset between trials. Historical runs, the deployed 256K run, startup probes and a separate 64K smoke test of the distributed runner are labeled separately in the data. Three observations on one machine show the measured spread on this task. llama.cpp was not benchmarked in this experiment.
+The client generates deterministic registry rows and asks two turns about three of them, through the GGUF chat template
+with a tool schema; each prompt leaves room for both output turns. Every trial is one slot on a fresh server with the
+same [routing seed](../../tools/qwen4_long_context/profile-qwen4exp-40x256-912.f32), which resets adaptive expert
+placement, so measured cache reuse comes only from the two turns in one process. Temperature 0, thinking off, Q8 KV,
+MTP 1, six threads, arena, CPU prefill, 512 MiB VRAM margin, 384 then 480 tokens of output.
 
 ## Reproduce
 
@@ -69,4 +73,9 @@ python tools/qwen4_long_context/summarize.py tools/qwen4_long_context/results.js
 python -m unittest discover -s tools/qwen4_long_context
 ```
 
-The [per-run records](../../tools/qwen4_long_context/results.jsonl) retain the user text's UTF-8 hash, exact assistant text and tool arguments, server timings, MTP acceptance counts and sampled peak bytes. Cold request validity requires zero cached tokens and the expected rendered prompt count. The checker validates the second-turn cache counters and requires reuse of at least 99% of the original prompt. After an exact tool call, the next turn must produce code without calling the tool again. A small AST interpreter checks the returned function on an iterable: given `mod_a=ab12`, `mod_b=cd34`, `mod_a=ef56`, keys `mod_b, mod_a, mod_b` must yield `cd34, ef56, cd34`; a missing key must raise `KeyError`. The summary checks the saved verdicts against the raw responses; use `--require-all-pass` to also return a nonzero status for a recorded model-answer failure. Code outside the supported subset is reported for inspection. This is one retrieval and coding workload.
+The [per-run records](../../tools/qwen4_long_context/results.jsonl) retain the prompt hash, the exact assistant text and
+tool arguments, server timings, MTP acceptance counts and sampled peak bytes. The checker verifies that the cold request
+cached nothing, that the second turn reused at least 99% of the prompt, and that the tool result was used to answer
+rather than call the tool again; a small interpreter runs the returned function. Code outside the supported subset is
+reported for inspection rather than judged. `--require-all-pass` also returns a nonzero status for a recorded
+model-answer failure.

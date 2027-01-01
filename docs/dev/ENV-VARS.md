@@ -1,14 +1,16 @@
 # Environment variables for tests and tuning
 
-Developer- and tuning-tier variables, absorbed from [USAGE.md](../USAGE.md) and
-[MODELS.md](../MODELS.md). Behavior-visible flags and the common variables are documented
-where the feature is; this page is the long tail. Backend-specific tables live in
-[HIP.md](../HIP.md#switches).
+Developer- and tuning-tier variables. Behavior-visible flags and the common variables are documented
+where the feature is ([USAGE.md](../USAGE.md), [MODELS.md](../MODELS.md),
+[HIP.md](../HIP.md#switches), [SUPPORTED_GPUS.md](../SUPPORTED_GPUS.md#switches-for-testing)); this page is the
+long tail, and where a row also appears in a user guide it stays there too — a guide is where you look first.
 
 | Name | What it does |
 |---|---|
+| `STRATA_CUDA_QSA_GATHER=N` | CUDA-only opt-in: from prompt position N on, eligible QSA selected cells use the gather kernel instead of masked attention. `65536` is a measured starting threshold for Qwen4 GSQ on Ampere; `auto` resolves the model's `idx_top_k` times `STRATA_CUDA_QSA_GATHER_FACTOR` (default 50) with checked arithmetic and keeps gather off on a missing top-k or overflow. All stored KV formats, TurboQuant included. Numerics and the two parity tests: [internals.md](internals.md#cuda-qsa-gather-numerics) |
 | `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
 | `STRATA_NEMO_FP8` | `1` or `2` rounds NemoChonk Nano's BF16 matrices to MXFP8 at load |
+| `STRATA_NEMO_FAST` | `1` enables the experimental NemoChonk Nano GPU paths. The rest of the `STRATA_NEMO_*` variables are the mechanism inventory in [internals.md](internals.md#nemochonk-nano-gpu-paths). |
 | `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano; goes before `--chunk` |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
@@ -22,7 +24,7 @@ where the feature is; this page is the long tail. Backend-specific tables live i
 | `STRATA_DS_CPU_SHARE` | Share of the missed experts that the CPU takes. 0 sends every expert to the GPU |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts` |
 | `STRATA_DS_DEVICE` | `0` runs a decoded token of Inkling 2 on the host |
-| `STRATA_DS_LFU`, `STRATA_DS_NOEVICT` | Expert cache policy. Nothing measurable changed on Hy4-flash |
+| `STRATA_DS_LFU`, `STRATA_DS_NOEVICT` | Expert cache policy, dead: nothing measurable changed on Hy4-flash. Do not tune with these. |
 | `STRATA_KOL_CPU_ATTN` | `1` keeps the attention of a Kolibri 1.1 prompt chunk on the CPU |
 | `STRATA_GIGA_CPU_ATTN` | `1` runs the attention and the indexer of GigaChat 4 on the CPU |
 | `STRATA_Q4K_X8` | `0` turns off the 8-row CPU kernels for Q4_K and Q6_K experts |
@@ -31,7 +33,7 @@ where the feature is; this page is the long tail. Backend-specific tables live i
 | `STRATA_HY41_MODEL` | First AngelSlim Hy4.1-flash shard for the tokenizer and metadata test |
 | `STRATA_QWEN4_TOKENIZER`, `STRATA_HY4_MODEL`, `STRATA_INKLING2_MODEL` | Files for `tests/qwen4_tokenizer.rs`, `tests/hy4_forward.rs` and `tests/inkling2_forward.rs` |
 
-The model-specific name wins if both names are set. Existing scripts can keep using the old names.
+The model-specific name wins if both names are set.
 
 | Shared name | Model-specific names | Meaning |
 |---|---|---|
@@ -60,15 +62,15 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |
-| `STRATA_NO_AVXVNNI=1` | Stock AVX2 K-quant kernels on a CPU that has AVX-VNNI and no AVX-512VL. `calibrate` measures this and writes `avx_vnni` to the calibration file; the variable wins over the file. |
+| `STRATA_NO_AVXVNNI=1` | Stock AVX2 K-quant kernels on a CPU that has AVX-VNNI and no AVX-512VL. `calibrate` measures both and writes `avx_vnni` to the calibration file, keeping AVX-VNNI unless the stock path is more than 2% faster (the same bar a thread count has to clear). The variable wins over the file. |
 | `STRATA_AVXVNNI_VARIANT=dpwssd` | Bit-exact AVX-VNNI scale path. Unset keeps the default packed path. |
 | `STRATA_TQ_F32=1` | f32 kernel for the CPU experts of trellis files (Gyro TQ2_T, TQK6, TQK7). Slower, and greedy output differs. |
 | `STRATA_DFLASH_Q8=1` | Writes and reads `model-dflash-q8_0.gguf` for a converted DFlash draft. |
 | `STRATA_DFLASH_RECONVERT=1`, `STRATA_DFLASH_BLOCK=N` | Converts the DFlash checkpoint again. Fixes the DFlash block size. |
 | `STRATA_BATCH_MIN` | Requests decoding at once from which `--parallel` uses the batched forward. |
 | `STRATA_PIPE_DECODE=1` | `--parallel` on a CUDA `--device` split: the cards decode for different requests at the same time. See [Parallel requests](../USAGE.md#parallel-requests). |
-| `STRATA_VISION_CPU=1` | Keeps the image encoder on the CPU with `--gpu`. See [VISION.md](VISION.md). |
-| `STRATA_IMAGE_MIN_TOKENS=N`, `STRATA_IMAGE_MAX_TOKENS=N` | Image token budget. A smaller image is scaled up to at least N tokens, a bigger one down to at most N. See [VISION.md](VISION.md). |
+| `STRATA_VISION_CPU=1` | Keeps the image encoder on the CPU with `--gpu`. See [VISION.md](../VISION.md). |
+| `STRATA_IMAGE_MIN_TOKENS=N`, `STRATA_IMAGE_MAX_TOKENS=N` | Image token budget. A smaller image is scaled up to at least N tokens, a bigger one down to at most N. See [VISION.md](../VISION.md). |
 | `STRATA_VERBOSE=1` | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
@@ -104,3 +106,30 @@ Inkling 2:
 | `STRATA_CTRL_TILE` | follows `FAST_KERNELS` | `0` forces the per-token controllers. |
 | `STRATA_DS_ATTN_OLD`, `STRATA_DS_ATTN_KP4` | off | `1` selects the old, or the four-query, attention kernels. `OLD` wins over the Q8 switches. |
 | `STRATA_DS_ATTN_Q8_SHARED`, `STRATA_DS_ATTN_Q8_HD128` | on | CUDA Q8 attention kernels for head dimension 128, prefill and decode. `0` turns one off. |
+
+Moved out of the AMD and Intel sections of [SUPPORTED_GPUS.md](../SUPPORTED_GPUS.md): kernel and queue
+switches nobody needs on a first run.
+
+| Variable | What it does |
+|---|---|
+| `STRATA_VK_ATTN_DOTK=1` | int8-dot QK prefill attention on the hardware 4x8 dot products: Q is quantized per query row to int8, the K cache's own codes feed the dots losslessly — one kernel, `attn_prefill_tile_dot`, whose K-mode algebra is a spec-constant branch (the exact +8 / −16 / affine-min corrections of the q4/q5/q2 paths included) — so only Q adds noise. Needs the tiled path (no cooperative matrices), a q8/q4/q2/q5 K cache (`--kv q8/q4/q2/q5`), a non-turbo V cache and head_dim 128 or 256; anything else falls back to the f16 tile. Numeric by design, so default off; one journal line (`vk attn int8-dot`) says whether it engaged. On an RX 9070 XT, 7.5x less attention time per chunk at 61K on Qwen4 with `STRATA_VK_QSA_GATHER`. |
+| `STRATA_VK_NO_COOP` | No cooperative matrices. |
+| `STRATA_VK_DP_OLD` | The old per-query prefill attention fallback instead of the tiled one. |
+| `STRATA_VK_NO_COND` | No conditional rendering. |
+| `STRATA_VK_GFX_QUEUE` | Runs on the graphics queue family, as earlier versions did, instead of a compute-only one (AMD's async compute). On the graphics queue a long prefill dispatch holds the desktop's frames back. |
+| `STRATA_VK_SMEM_LIMIT=49152` | Treats the device as allowing this much workgroup shared memory. The AMD proprietary driver reports 32768 on an RX 9070 XT although the card has 64 KB, and RustingStrata raises that itself; never set it above what the card has. |
+| `radv_device_coherent_memory=false` | Undoes the RADV option RustingStrata sets. RADV hides device-coherent memory on RDNA4 (RX 9000) without it. |
+| `STRATA_VK_NO_FP64=1` | Runs the `_nofp64` kernels on a device that has FP64, to test them. |
+| `STRATA_VK_MM=0/1` | `gemmi_mm` / `gemm_f_mm` off / on (on by default on Intel). |
+| `STRATA_VK_XMX=1` | `gemm_f_xmx`: the f16 GEMM (the MoE expert matrices of the float-path types) and `attn_prefill_xmx` (`S = Q K^T`, `O += P V`, online softmax one row per subgroup, f16 KV, head_dim >= 128) on the XMX units through `VK_KHR_cooperative_matrix` (8x8x16 f16, f32 accumulate, subgroup 8). The hardware sums 16 products per operation, so the bits differ from the fma order. `STRATA_VK_NO_XMX_ATTN=1` keeps `attn_prefill_tile`. |
+| `STRATA_VK_XMX_I8=1` | `gemmi_xmx`: `gemmi_mm`'s k-quant dense matrices on the XMX units (8x8x32 s8 -> s32, subgroup 8, same 512 invocations and 128x64 tile). The exact int32 sum of every scale block comes from the matrix unit and is scaled in the same order as `gemmi_mm`, so Q6_K, Q8_0 and Q3_K give the same bits; the types with a min (Q4_K, Q5_K, Q2_K) differ in the last bit of ~9 % of the outputs. |
+
+The Intel tiled GEMMs `gemmi_mm` / `gemm_f_mm` (subgroup 8, no cooperative matrices) match `gemmi_dp` /
+`gemm_f_dp` in summation order; `deltanet` runs at subgroup 16 with 2 chunks per lane (SIMD32 spills
+registers) and `gemv_q` splits short matrices over several subgroups. Kernels that use `double` have
+`_nofp64` variants (float-float RoPE angles, plain division for the quantizer reciprocals), built by
+`tools/gen_spirv.sh` and picked at start on a device without FP64.
+
+Profiling: `STRATA_NO_GRAPH=1 STRATA_VK_PROF=1` prints per-kernel times; `STRATA_VK_TRACE=file` writes every dispatch
+of each flush (label, microseconds, gap before it, host wall clock per flush); `STRATA_VK_HOSTTIME=1` prints the time
+the host waited for the GPU and worked between flushes; `STRATA_VK_STATS=1` prints the compiler statistics of every pipeline.
