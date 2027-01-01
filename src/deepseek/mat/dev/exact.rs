@@ -351,3 +351,61 @@ pub(in crate::deepseek) fn fail(why: String) {
 pub(in crate::deepseek) fn usable() -> Result<()> { broken().map_or(Ok(()), |why| Err(anyhow::anyhow!("{why}"))) }
 /// Why the GPUs take no more work, if so.
 pub(in crate::deepseek) fn broken() -> Option<String> { opened().and_then(|d| d.lock().unwrap_or_else(|e| e.into_inner()).broken.clone()) }
+
+/// Where a resident matrix lies.
+#[cfg(test)]
+pub(in crate::deepseek) fn address(m: &Mat) -> u64 { get().unwrap().lock().unwrap().tensor(m.gpu.unwrap()).ptr }
+
+#[test]
+fn rows_move_as_little_as_the_places_allow() {
+    let (b, n) = ([10usize; 3], None);
+    let one = |on: [Option<usize>; 3]| plan(&[on], &[b], 4)[0];
+    let s = Some;
+    // Held matrices stay where they are, whatever that costs.
+    for (on, want) in [([s(2), s(2), s(2)], 0), ([s(1), s(1), s(0)], 1), ([s(1), s(0), s(1)], 1), ([s(0), s(1), s(1)], 1), ([s(0), s(1), s(2)], 2)] {
+        let at = one(on);
+        assert_eq!((at.map(Some), moves(&at)), (on, want));
+    }
+    // One that no card holds joins another of its expert: no row moves for it, and of two that lie apart the first card takes it.
+    assert_eq!([one([s(3), s(3), n]), one([s(3), n, s(3)]), one([n, s(3), n]), one([n, n, n])], [[3; 3], [3; 3], [3; 3], [0; 3]]);
+    assert_eq!([one([s(2), s(1), n]), one([n, s(2), s(1)]), one([s(2), n, s(1)])], [[2, 1, 1], [1, 2, 1], [2, 1, 1]]);
+    // Experts that no card holds spread over the cards by the bytes they bring.
+    assert_eq!(plan(&[[n; 3], [n; 3], [n; 3], [n; 3]], &[[30; 3], [10; 3], [10; 3], [10; 3]], 3), [[0; 3], [1; 3], [2; 3], [1; 3]]);
+}
+
+/// The cards of each expert's gate, up and down.
+#[cfg(test)]
+pub(in crate::deepseek) fn places_of(experts: &[[Mat; 3]]) -> Vec<[usize; 3]> { get().unwrap().lock().unwrap().places(experts).unwrap() }
+
+/// `m` with its form uploaded to a card.
+#[cfg(test)]
+pub(in crate::deepseek) fn upload<'a>(card: usize, m: &Mat<'a>) -> Mat<'a> {
+    Mat { gpu: get().unwrap().lock().unwrap().upload_on(card, m.data, m.ty, m.rows, m.cols, m.scale), ..*m }
+}
+
+/// Say that the copy into slot `id` never ended, or that all have.
+#[cfg(test)]
+pub(in crate::deepseek) fn set_pending(id: Option<u32>) {
+    let mut d = get().unwrap().lock().unwrap();
+    match id { Some(id) => { d.pending.insert(id); } None => d.pending.clear() }
+}
+
+/// Whether `by_address` gives the rows of a `gemv` each.
+#[cfg(test)]
+pub(in crate::deepseek) fn table_matches(ms: &[Mat], x: &[f32]) -> bool {
+    let d = get().unwrap().lock().unwrap();
+    let (p, n) = (&d.parts[0], ms.len() * ms[0].rows);
+    let ws: Vec<&GpuTensor> = ms.iter().map(|m| d.tensor(m.gpu.unwrap())).collect();
+    p.be.put(x, &p.x, 0).unwrap();
+    let run = |far: bool| -> Vec<u32> {
+        if far { by_address(p, &ws, p.x.addr(), 0, ws.len(), p.y.addr()).unwrap() } else { products(p, &ws, false, p.x.addr(), 0, ws.len(), p.y.addr()).unwrap() }
+        p.be.get::<f32>(&p.y, 0, n).unwrap().iter().map(|v| v.to_bits()).collect()
+    };
+    let (a, b) = (run(false), run(true));
+    a == b && a.iter().any(|&v| v != 0)
+}
+#[cfg(test)]
+impl Dev {
+    /// The attention's scratch of card `d` is gone.
+    pub(in crate::deepseek) fn forget_scratch(&self, d: usize) { *self.parts[d].scr.lock().unwrap() = Buf::new(0, 0, ()); }
+}

@@ -253,6 +253,24 @@ fn expert_group_is_consumed_on_a_cache_hit() {
     assert_eq!(d.expert_grouped((0x1000, 64), &data, GgmlType::F32, 0, 0, 1.0, false), Some(0));
     assert!(d.group.is_none());
 }
+/// Test only: this process's GPUs are empty stubs, one for each (budget, room for the plain weights), with `scratch` floats of input and output.
+pub(in crate::deepseek) fn stub_cards(cards: &[(usize, usize)], scratch: usize, moe_apart: bool, log: &std::sync::Arc<Mutex<Vec<(usize, char)>>>) -> Vec<std::sync::Arc<crate::expert_cache::tests::RowsGpu>> {
+    use crate::expert_cache::tests::{RowsGpu, rows_stub};
+    let (mut d, mut seen) = (Dev { deepseek: true, ..Default::default() }, vec![]);
+    for (index, &(budget, room)) in cards.iter().enumerate() {
+        let gpu = std::sync::Arc::new(RowsGpu { name: Some(index), moe_apart, log: log.clone(), ..Default::default() });
+        gpu.left.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+        // One rounding for all: cards of one kind.
+        let (be, empty) = (rows_stub(gpu.clone()), || Buf::new(0, 0, ()));
+        let [x, y, stage] = [4 * scratch, 4 * scratch, 1 << 14].map(|n| be.alloc(n).unwrap());
+        d.parts.push(Part { index, be, ts: vec![], x, y, stage, bytes: 0, budget, room, device: index, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+        seen.push(gpu);
+    }
+    DEV.clear_poison();
+    (*OPEN.lock().unwrap(), *DEV.lock().unwrap()) = (Some(true), d);
+    seen
+}
 /// Test only: this process's GPUs are stubs with `scratch` floats of input and of output and `free` bytes each, and hold `resident[i]` = (GPU,
 /// matrix) under the ids returned.
 pub(in crate::deepseek) fn stub_gpus(gpus: usize, scratch: usize, free: usize, resident: &[(usize, Mat)], like: impl Fn(usize) -> crate::expert_cache::tests::RowsGpu) -> (Vec<u32>, Vec<std::sync::Arc<crate::expert_cache::tests::RowsGpu>>) {

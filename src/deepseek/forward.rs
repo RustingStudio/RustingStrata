@@ -1637,6 +1637,8 @@ fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
     }
 }
 #[cfg(test)]
+mod exact;
+#[cfg(test)]
 mod queued;
 
 /// Full 512-row chunks a forward can keep resident: every full chunk of a text-only prompt pass that runs 512-row

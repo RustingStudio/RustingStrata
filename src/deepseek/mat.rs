@@ -936,7 +936,7 @@ pub(crate) mod dev {
     #[cfg(test)]
     mod tests;
     #[cfg(test)]
-    pub(in crate::deepseek) use tests::stub_gpus;
+    pub(in crate::deepseek) use tests::{stub_cards, stub_gpus};
     impl Dev {
         fn reclaim(&mut self) {
             let n = self.freed.swap(0, std::sync::atomic::Ordering::Relaxed);
