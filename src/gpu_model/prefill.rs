@@ -64,6 +64,14 @@ static STAGE_EARLY_SCALE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|
 /// Chunks below this keep the three sections: a resting buffer does not pay slab bytes for the early window.
 const EARLY_MIN_CHUNK: usize = 1024;
 
+fn text_group_width(value: Option<&str>) -> usize {
+    value.and_then(|s| s.parse().ok()).filter(|n| (2..=16).contains(n)).unwrap_or(0)
+}
+
+fn text_group_span(n: usize, sys: usize, keep: usize, short: usize, chunk: usize, checkpoint: usize) -> bool {
+    keep < n && n <= chunk && n < checkpoint && keep.saturating_sub(sys) >= short.max(64)
+}
+
 /// Experts the early window holds for a chunk of `t` tokens (`STRATA_STAGE_EARLY`), at least the three sections.
 fn early_window(n: usize, t: usize) -> usize {
     let n = if *STAGE_EARLY_SCALE { n * t / 16384 } else { n };
@@ -472,6 +480,11 @@ impl GpuModel<'_> {
     /// instead of taking turns. Each part reads only its own layers' state (KV, recurrent state) from the chunks
     /// before, and it takes the chunks in order, so the result is the same as the sequential loop's.
     fn prefill_pipelined(&mut self, tokens: &[u32], chunk: usize) -> anyhow::Result<()> {
+        self.pipeline_histories(tokens, chunk, &[], &|_| false)
+    }
+
+    fn pipeline_histories(&mut self, tokens: &[u32], chunk: usize, slots: &[(usize, u64, &[u32])],
+                          cancelled: &dyn Fn(usize) -> bool) -> anyhow::Result<()> {
         use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
         type Hand = (usize, HandOut);
         type Pool = Box<dyn crate::backend::SharedHost>;
@@ -531,7 +544,14 @@ impl GpuModel<'_> {
                         let tw = std::time::Instant::now();
                         let Some((ci, mut hin)) = rx.next() else { break };
                         pf_prof::add_wait(tw.elapsed().as_secs_f64(), 0.0);
-                        let ch = &tokens[ci * chunk..((ci + 1) * chunk).min(tokens.len())];
+                        let ch = if slots.is_empty() {
+                            &tokens[ci * chunk..((ci + 1) * chunk).min(tokens.len())]
+                        } else {
+                            let (sl, owner, ids) = slots[ci];
+                            part.use_slot(sl);
+                            part.owner = owner;
+                            ids
+                        };
                         let pe = std::mem::take(&mut hin.pe);
                         let nrow = hin.n;
                         let xs: &[f32] = match hin.buf.as_mut() { Some(b) => &b.f32s()[..nrow], None => &hin.xs };
@@ -554,7 +574,18 @@ impl GpuModel<'_> {
                 }));
             }
             let mut r = Ok(());
-            for (ci, ch) in tokens.chunks(chunk).enumerate() {
+            // Chunk indices double as job indices when pipelining independent histories.
+            let count = if slots.is_empty() { tokens.len().div_ceil(chunk) } else { slots.len() };
+            for ci in 0..count {
+                let ch = if slots.is_empty() {
+                    &tokens[ci * chunk..((ci + 1) * chunk).min(tokens.len())]
+                } else {
+                    if cancelled(ci) { continue; }
+                    let (sl, owner, ids) = slots[ci];
+                    self.use_slot(sl);
+                    self.owner = owner;
+                    ids
+                };
                 // Close the input and drain already submitted chunks before reattaching the parts.
                 if let Err(e) = crate::serve::check_prefill() { r = Err(e); break; }
                 match send_chunk(|out| self.prefill_chunk_to(ch, None, None, Some(out)), ci, head_free.as_ref(), &head_tx) {
@@ -804,10 +835,88 @@ impl GpuModel<'_> {
         r
     }
 
+    /// Maximum group of independent Qwen4 histories. Keep the existing dense batch path.
+    pub fn text_group_limit(&self) -> usize {
+        static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(||
+            text_group_width(std::env::var("STRATA_TEXT_PREFILL_GROUP").ok().as_deref()));
+        if *LIMIT == 0 || self.batch_cap() > 0 || self.m.cfg.arch != "qwen4exp"
+            || self.k != 0 || self.cache_ram != 0 || self.prompt_cache_path.is_some()
+            || !self.pipe_fits() || self.has_offloaded_experts()
+            || self.parts().any(|p| p.pf.is_none() || p.pf_auto.is_some() || p.kvbits.is_some()
+                || p.qwen4_direct.is_some() || p.kv_window_on || p.drafts_off.is_some())
+            || std::env::var("STRATA_PF_PIPE").as_deref() == Ok("0")
+            || std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > 0
+        { return 0; }
+        (*LIMIT).min(self.slots())
+    }
+
+    /// Keep a reusable conversation on the serial path, including any system
+    /// checkpoint longer than the system portion of this request.
+    pub fn text_group_fits(&self, sl: usize, owner: u64, ids: &[u32], sys: usize, keep: usize) -> bool {
+        let checkpoint = if self.ck_max == 0 { usize::MAX } else { self.ck_step };
+        if sl >= self.slots() || self.slot_shifted(sl) || ids.len() >= self.ctx
+            || !text_group_span(ids.len(), sys, keep, self.short, self.pf_chunk_min(), checkpoint)
+        { return false; }
+        let ck = if sl == self.cur { &self.checkpoints } else { &self.seqs[sl].checkpoints };
+        self.slot_match(sl, ids, keep, owner, false) <= sys
+            && !ck.iter().any(|c| c.sys && c.n() > sys && c.owner == owner && ids[..keep].starts_with(&c.ids))
+    }
+
+    // Only the history crosses the pipeline. Process the system prefix and
+    // generation suffix at their usual boundaries, including state saves.
+    fn prefill_text_group(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], cancelled: &dyn Fn(usize) -> bool)
+        -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
+        let mut spans = Vec::with_capacity(jobs.len());
+        let mut reused = Vec::with_capacity(jobs.len());
+        for (i, &(sl, owner, ids, sys, keep)) in jobs.iter().enumerate() {
+            anyhow::ensure!(!jobs[..i].iter().any(|j| j.0 == sl), "duplicate prefill slot");
+            spans.push((sl, owner, &ids[sys..keep]));
+            if cancelled(i) { reused.push(0); continue; }
+            self.use_slot(sl);
+            self.owner = owner;
+            self.reset_shortlist();
+            self.note_short_tokens(ids);
+            let n = self.cache_begin(ids, keep)?;
+            anyhow::ensure!(n <= sys, "unexpected prefill prefix");
+            reused.push(n);
+            self.ck_next = self.ck_step;
+            self.kv_reserve(ids.len())?;
+            if sys > n {
+                // Group admission excludes chunk and checkpoint boundaries.
+                self.prefill_with_inner(&ids[n..sys], &mut |_| Ok(()))?;
+                self.stash(&ids[..sys])?;
+            }
+        }
+        crate::say!("Qwen4 text prefill group of {}", jobs.len());
+        self.pipeline_histories(&[], 1, &spans, cancelled)?;
+        let mut results = Vec::with_capacity(jobs.len());
+        for (i, &(sl, owner, ids, _, keep)) in jobs.iter().enumerate() {
+            self.use_slot(sl);
+            self.owner = owner;
+            if cancelled(i) {
+                self.reset()?;
+                results.push(Err(crate::serve::ClientGone.into()));
+                continue;
+            }
+            anyhow::ensure!(self.parts().all(|p| p.pos == keep), "incomplete text history");
+            self.save_state()?;
+            (self.saved_ids, self.saved_owner, self.saved_cvec) = (ids[..keep].to_vec(), owner, self.cvec_enabled());
+            let logits = self.prefill_with_inner(&ids[keep..], &mut |_| Ok(()))?;
+            self.reply_base = ids.to_vec();
+            results.push(Ok((logits, reused[i])));
+        }
+        Ok(results)
+    }
+
     fn prefill_slots_run(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)],
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancelled: &dyn Fn(usize) -> bool)
         -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
         self.ensure_expert_caches_available()?;
+        if jobs.len() >= 2 && jobs.len() <= self.text_group_limit()
+            && jobs.iter().all(|&(sl, owner, ids, sys, keep)| self.text_group_fits(sl, owner, ids, sys, keep))
+        {
+            return self.prefill_text_group(jobs, cancelled);
+        }
         use crate::backend::ATT_SPLITS;
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
         anyhow::ensure!((1..=cap).contains(&jobs.len()), "prefill_slots: {} prompts, {cap} at most", jobs.len());
@@ -2113,6 +2222,26 @@ impl GpuModel<'_> {
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
     use crate::gpu_model::Parked;
+
+    #[test]
+    fn text_group_is_opt_in_and_bounded() {
+        for arg in [None, Some("1"), Some("0"), Some("17"), Some("invalid")] {
+            assert_eq!(super::text_group_width(arg), 0);
+        }
+        assert_eq!(super::text_group_width(Some("2")), 2);
+        assert_eq!(super::text_group_width(Some("16")), 16);
+    }
+
+    #[test]
+    fn text_group_keeps_prompt_boundaries() {
+        let fits = |n, sys, keep| super::text_group_span(n, sys, keep, 32, 512, 520);
+        assert!(fits(80, 10, 74));
+        assert!(!fits(80, 11, 74));
+        assert!(!fits(80, 75, 74));
+        assert!(!fits(80, 0, 80));
+        assert!(!fits(513, 0, 500));
+        assert!(!super::text_group_span(80, 0, 79, 32, 512, 80));
+    }
 
     #[test]
     fn gather_counts_chunks_once_even_with_many_layers() {

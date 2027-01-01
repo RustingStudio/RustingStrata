@@ -661,6 +661,11 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 [HOSTING.md](HOSTING.md).
 
 - MTP drafts are off with `--parallel`. `--parallel` is lowered to the slots that fit in VRAM.
+- `STRATA_TEXT_PREFILL_GROUP=2` through `16` (experimental, off by default) lets independent Qwen4 text
+  histories pass through a resident CUDA split concurrently. Use multiple slots, fixed prefill buffers, no drafts
+  and `--cache-ram 0`. Keep `STRATA_PF_PIPE` enabled. The server groups only queued requests that fit one chunk,
+  without a checkpoint boundary or a reusable history beyond the system prefix. Other prompts use the usual path.
+  Active replies can wait for a group to drain. Cancellation can take effect after an in-flight history.
 - For a model without experts each slot's KV cache starts at 512 tokens and doubles when needed, up to `--ctx`. A
   request whose cache cannot grow for lack of VRAM fails alone, or with `STRATA_KV_WINDOW=1` keeps a sliding window
   (see [K/V cache](#kv-cache)).

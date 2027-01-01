@@ -7287,7 +7287,8 @@ impl Serving {
                 // the least recently used one.
                 s.chats.retain(|j| !matches!(j, Job::Chat { gone, .. } | Job::Image { gone, .. } if gone.load(Relaxed)));
                 // Models with a batched forward prefill the queued prompts together, one free slot each.
-                let lim = g.batch_cap().max(1);
+                let group = if s.chats.len() >= 2 && s.decoding() + 1 < n { g.text_group_limit() } else { 0 };
+                let lim = group.max(g.batch_cap()).max(1);
                 let fits = |c: &Job| matches!(c, Job::Chat { ids, .. } if ids.len() <= g.ctx());
                 let mut adm: Vec<(usize, Job)> = vec![];
                 // An image prompt runs alone, in the free slot whose saved state its cache keys extend the furthest
@@ -7321,6 +7322,13 @@ impl Serving {
                         let cvr = false;
                         (g.slot_match(i, ids, *keep, *owner, cvr), std::cmp::Reverse(s.freed[i]))
                     }) else { break };
+                    if group > 1 {
+                        let Job::Chat { sys, .. } = &s.chats[j] else { unreachable!() };
+                        if !g.text_group_fits(sl, *owner, ids, *sys, *keep) {
+                            if adm.is_empty() { adm.push((sl, s.chats.remove(j).unwrap())); }
+                            break;
+                        }
+                    }
                     // Held while the rest are chosen, so that `next_chat` counts it against its key.
                     (s.held[sl], s.who[sl]) = (true, *owner);
                     adm.push((sl, s.chats.remove(j).unwrap()));
