@@ -55,6 +55,11 @@ struct Snap { p: usize, nt: usize, kept: usize, rec: Option<Vec<Rec>> }
 #[derive(Clone)]
 pub(super) struct HeadAt { done: usize, hs: Vec<Row> }
 
+impl HeadAt {
+    pub fn done(&self) -> usize { self.done }
+    pub fn bytes(&self) -> usize { self.hs.iter().map(|h| match h { Row::Host(h) => 4 * h.len(), _ => 0 }).sum() }
+}
+
 impl Head<'_> {
     pub fn reset(&mut self) {
         self.kv = Kv::default();
@@ -412,6 +417,17 @@ impl<'a> NemoModel<'a> {
             }
         }
         Some(at)
+    }
+
+    /// The head's part of `NemoModel::park`: its place and its rows, which `kv_to_host` has brought to the host.
+    pub(super) fn head_park(&mut self) -> Option<(HeadAt, Kv)> {
+        let at = self.head_saved()?;
+        Some((at, self.mtp.as_mut()?.kv.take_host()))
+    }
+
+    /// Its part of `NemoModel::resume`, after a `reset`.
+    pub(super) fn head_resume(&mut self, (at, kv): (HeadAt, Kv)) {
+        if let Some(mt) = &mut self.mtp { (mt.done, mt.hs, mt.kv) = (at.done, at.hs, kv); }
     }
 
     /// The head goes back to `at`, a state it had since the last `reset`: its cache rows before that are as they were.

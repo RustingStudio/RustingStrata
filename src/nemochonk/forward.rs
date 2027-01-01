@@ -82,10 +82,71 @@ struct Kv {
 pub struct Checkpoint {
     pub toks: Vec<u32>,
     rec: Vec<Rec>,
-    /// The decode caches on the device held the rows (`kv_dev`), not the host `kv`.
-    kv_dev: bool,
+    /// The decode caches on the device held the rows (`kv_dev`), not the host `kv`: until the model's sequence number
+    /// (`NemoModel::seq`) changes, then another conversation has written there and `park` left the rows on the host.
+    kv_dev: Option<usize>,
     /// The MTP head's place (`head_state`); its cache rows before that are never written again either.
     head: Option<mtp::HeadAt>,
+}
+
+/// A conversation taken out of the model (`NemoModel::park`), all in host memory: its tokens, recurrent states and K, V and
+/// indexer rows, the MTP head's too. `NemoModel::resume` goes on with it.
+pub struct Session {
+    pub toks: Vec<u32>,
+    rec: Vec<Rec>,
+    kv: Vec<Kv>,
+    head: Option<(mtp::HeadAt, Kv)>,
+}
+
+impl Session {
+    /// The host memory it takes.
+    pub fn bytes(&self) -> usize {
+        let head = self.head.as_ref().map_or(0, |(at, kv)| kv.bytes() + at.bytes());
+        4 * self.toks.len() + self.rec.iter().map(Rec::bytes).sum::<usize>() + self.kv.iter().map(Kv::bytes).sum::<usize>() + head
+    }
+
+    /// For tests: a conversation of `toks` without states.
+    #[cfg(test)]
+    pub fn bare(toks: &[u32]) -> Session { Session { toks: toks.to_vec(), rec: vec![], kv: vec![], head: None } }
+
+    /// A copy of the conversation as it was at its checkpoint `c`; this one stays whole.
+    pub fn at(&self, c: &Checkpoint) -> Session {
+        let n = c.toks.len();
+        assert!(self.toks.starts_with(&c.toks), "nemochonk: a checkpoint of another sequence");
+        let head = self.head.as_ref().zip(c.head.as_ref()).map(|((now, kv), at)| (at.clone(), kv.first(at.done(), now.done())));
+        Session { toks: c.toks.clone(), rec: c.rec.clone(), kv: self.kv.iter().map(|kv| kv.first(n, self.toks.len())).collect(), head }
+    }
+}
+
+impl Checkpoint {
+    /// For tests: one after `toks` without states.
+    #[cfg(test)]
+    pub fn bare(toks: &[u32]) -> Checkpoint { Checkpoint { toks: toks.to_vec(), rec: vec![], kv_dev: None, head: None } }
+
+    /// The host memory it takes.
+    pub fn bytes(&self) -> usize { 4 * self.toks.len() + self.rec.iter().map(Rec::bytes).sum::<usize>() + self.head.as_ref().map_or(0, |h| h.bytes()) }
+}
+
+impl Rec {
+    fn bytes(&self) -> usize { 4 * (self.conv.len() + self.state.len()) }
+}
+
+impl Kv {
+    fn bytes(&self) -> usize { 4 * (self.k.len() + self.v.len() + self.idx.len()) }
+
+    /// A copy of the first `n` of its `rows` rows, on the host alone.
+    fn first(&self, n: usize, rows: usize) -> Kv {
+        let cut = |x: &[f32]| x[..x.len() / rows.max(1) * n].to_vec();
+        Kv { k: cut(&self.k), v: cut(&self.v), idx: cut(&self.idx), sparse: None }
+    }
+
+    /// Its rows without the spare capacity and the device's mirror, which leaves this cache empty.
+    fn take_host(&mut self) -> Kv {
+        let mut kv = std::mem::take(self);
+        kv.sparse = None;
+        for x in [&mut kv.k, &mut kv.v, &mut kv.idx] { x.shrink_to_fit(); }
+        kv
+    }
 }
 
 /// Token ids from here on are rows of images, which no vocabulary has.
@@ -156,6 +217,8 @@ pub struct NemoModel<'a> {
     rec: Vec<Rec>,
     kv: Vec<Kv>,
     pub toks: Vec<u32>,
+    /// Counts the sequences the model has held (`reset`): what the device's decode caches hold belongs to one of them.
+    seq: usize,
     pub trace: bool,
     /// CUDA can keep the squared activation between GEMMs on device, with different
     /// rounding from the old host path. Choose once when loading the model.
@@ -958,6 +1021,7 @@ impl<'a> NemoModel<'a> {
             layers,
             cfg,
             toks: vec![],
+            seq: 0,
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
             device_moe: crate::deepseek::mat::dev_info().is_some_and(|(backend, ..)| {
                 backend != "cuda" || fast() || std::env::var("STRATA_NEMO_CUDA_MOE").as_deref() == Ok("1")
@@ -1011,6 +1075,7 @@ impl<'a> NemoModel<'a> {
     pub fn arena_tensors(&self) -> usize { self._homes.len() }
 
     pub fn reset(&mut self) {
+        self.seq += 1;
         self.flush_route();
         for r in &mut self.rec { r.conv.fill(0.0); r.state.fill(0.0); }
         self.on_device = false;
@@ -1044,7 +1109,29 @@ impl<'a> NemoModel<'a> {
                 (rec[il].conv, rec[il].state) = d.nemo_gdp_get(g, rec[il].conv.len(), rec[il].state.len()).expect("nemochonk: read back a recurrent state");
             }
         }
-        Checkpoint { toks: self.toks.clone(), rec, kv_dev: self.kv_dev, head: self.head_saved() }
+        Checkpoint { toks: self.toks.clone(), rec, kv_dev: self.kv_dev.then_some(self.seq), head: self.head_saved() }
+    }
+
+    /// Take the conversation out of the model, which is empty after it (`reset`). Not between a `verify` and its
+    /// `accept` or `rollback`.
+    pub fn park(&mut self) -> Session {
+        self.flush_route();
+        // A prompt may still hold the loan of the expert cache.
+        self.lend_end();
+        self.kv_to_host();
+        self.rec_to_host();
+        let s = Session { toks: std::mem::take(&mut self.toks), rec: self.rec.clone(), kv: self.kv.iter_mut().map(Kv::take_host).collect(), head: self.head_park() };
+        self.reset();
+        s
+    }
+
+    /// Go on with `s`, a conversation `park` took out of this model, in place of the one it holds. The rows and states go up
+    /// to the card with the next tokens that run there.
+    pub fn resume(&mut self, s: Session) {
+        self.reset();
+        (self.toks, self.rec, self.kv) = (s.toks, s.rec, s.kv);
+        self.prompt_end = self.toks.len();
+        if let Some(h) = s.head { self.head_resume(h); }
     }
 
     /// Roll the model back to `c`, taken since its last `reset`: the cache rows past it are dropped (the card's count
@@ -1059,12 +1146,13 @@ impl<'a> NemoModel<'a> {
         self.toks.truncate(n);
         self.rec.clone_from(&c.rec);
         self.on_device = false;
+        let kv_dev = c.kv_dev == Some(self.seq);
         // With the rows on the device, `dev_rows` was `n` (`forward_dev`) and its rows below `n` are as they were; the
         // host's may be fewer. Otherwise the host held all `n`.
         let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
         for kv in &mut self.kv { kv.k.truncate(n * hd); kv.v.truncate(n * hd); kv.idx.truncate(n * id); }
-        self.kv_dev = c.kv_dev;
-        if c.kv_dev { self.dev_rows = n; }
+        self.kv_dev = kv_dev;
+        if kv_dev { self.dev_rows = n; }
         // The card's caches count rows of the dropped tokens as written: a continuation on the host puts none up, and
         // the next token on the card would read theirs at its positions.
         self.cut_card_rows(n);

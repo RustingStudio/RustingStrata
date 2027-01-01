@@ -604,6 +604,98 @@ fn restore_drops_the_rows_the_card_holds_past_the_checkpoint() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Conversations that take turns in one model (`NemoModel::park`, `resume`) against the same steps of each alone: one within the
+/// decode caches on the card (2048 tokens), whose rows the other overwrites there, and one past them; going on from the end, from a
+/// checkpoint taken before the turn of the other, and from a copy made at a checkpoint. With the MTP head, whose rows move too.
+#[test]
+fn parked_conversations_go_on_as_if_they_had_never_left() {
+    let _env = fresh();
+    let Some(bk) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_park_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_park.gguf");
+    build_mtp(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", bk);
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_MTP_MIN_P", "0");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    m.attach_mtp(&g).unwrap();
+    // Decode tokens, and one with a draft that is not taken: the logits after each.
+    let steps = |m: &mut NemoModel, from: u32| -> Vec<Vec<f32>> {
+        let mut out: Vec<Vec<f32>> = (0..3).map(|t| m.step((from + 5 * t) % VOCAB as u32).unwrap()).collect();
+        let d = m.draft(from % VOCAB as u32).expect("a draft");
+        let (a, b) = m.verify(from % VOCAB as u32, d).unwrap();
+        out.extend([a, b, m.rollback(Some((d + 1) % VOCAB as u32)).unwrap()]);
+        out
+    };
+    // (prompt, what follows) of a short and a long conversation.
+    let talks = [(toks(700, 5), toks(90, 9)), (toks(2300, 6), toks(120, 4))];
+    // Each alone: [after the prompt, gone on from the end, gone back to the checkpoint and on].
+    let alone: Vec<[Vec<Vec<f32>>; 3]> = talks.iter().map(|(prompt, more)| {
+        m.reset();
+        m.prefill(prompt).unwrap();
+        let ck = m.checkpoint();
+        let first = steps(&mut m, 40);
+        let mut on = vec![m.prefill(more).unwrap()];
+        on.extend(steps(&mut m, 7));
+        m.restore(&ck);
+        let mut back = steps(&mut m, 21);
+        back.push(m.prefill(more).unwrap());
+        [first, on, back]
+    }).collect();
+    m.reset();
+    let (mut parked, mut got) = (vec![], vec![]);
+    for (prompt, _) in &talks {
+        m.prefill(prompt).unwrap();
+        let ck = m.checkpoint();
+        got.push(vec![steps(&mut m, 40)]);
+        let s = m.park();
+        assert!(m.toks.is_empty() && s.bytes() > s.toks.len() * 4 * (2 * HD + ID));
+        parked.push((s, ck));
+    }
+    // A copy at the checkpoint, before the conversation itself goes on.
+    let copies: Vec<_> = parked.iter().map(|(s, ck)| s.at(ck)).collect();
+    let mut cks = vec![];
+    for (i, (s, ck)) in parked.into_iter().enumerate() {
+        let _ = m.park();
+        m.resume(s);
+        let mut on = vec![m.prefill(&talks[i].1).unwrap()];
+        on.extend(steps(&mut m, 7));
+        got[i].push(on);
+        cks.push((m.park(), ck));
+    }
+    for (i, (s, ck)) in cks.into_iter().enumerate() {
+        m.resume(s);
+        m.restore(&ck);
+        let mut back = steps(&mut m, 21);
+        back.push(m.prefill(&talks[i].1).unwrap());
+        got[i].push(back);
+    }
+    for (i, s) in copies.into_iter().enumerate() {
+        m.resume(s);
+        let mut back = steps(&mut m, 21);
+        back.push(m.prefill(&talks[i].1).unwrap());
+        got[i].push(back);
+    }
+    for (i, (got, want)) in got.iter().zip(&alone).enumerate() {
+        for (part, (a, b)) in got.iter().zip([&want[0], &want[1], &want[2], &want[2]]).enumerate() {
+            let far: Vec<f32> = a.iter().zip(b).map(|(x, y)| apart(x, y)).collect();
+            eprintln!("conversation {i}, part {part}: the logits differ by {far:.6?} of the range");
+            assert!(a == b, "conversation {i}, part {part}");
+        }
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_FAST", "STRATA_NEMO_MTP_MIN_P"] { std::env::remove_var(v); } }
+    drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The logits and the drafts of one session with an MTP head: a prompt in two pieces with a checkpoint after each, pairs
 /// of a token and a draft that are taken, taken back, and left pending at the reply's end; both checkpoints restored; pairs
 /// before and across the top-k; a chunk of 48 tokens, the shortest on the card. The tokens are given, so that a difference

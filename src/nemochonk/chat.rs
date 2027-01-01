@@ -602,28 +602,117 @@ const CKPT_MIN_STEP: usize = 8192;
 /// (tools/server/server-context.cpp, `create_checkpoint` and `server_prompt::get_reuse`): each is the model's state
 /// after a prefix of the tokens it holds, oldest first, with the logits there when it ends a prompt (as Inkling 2's
 /// checkpoint of the last prompt keeps them), and the request that made it.
-#[derive(Default)]
-struct Ckpts(Vec<(super::forward::Checkpoint, Option<Vec<f32>>, u64)>);
+#[derive(Default, Clone)]
+struct Ckpts(Vec<std::rc::Rc<(super::forward::Checkpoint, Option<Vec<f32>>, u64)>>);
 
 impl Ckpts {
-    /// The newest checkpoint `ids` starts with that leaves a token to read or kept its logits. The ones `ids` does not
-    /// start with go: they are no longer a prefix of what the model will hold.
-    fn best(&mut self, ids: &[u32]) -> Option<&(super::forward::Checkpoint, Option<Vec<f32>>, u64)> {
-        self.0.retain(|c| ids.starts_with(&c.0.toks));
-        self.0.iter().rev().find(|c| c.0.toks.len() < ids.len() || c.1.is_some())
+    /// The newest checkpoint `ids` starts with that leaves a token to read or kept its logits.
+    fn best(&self, ids: &[u32]) -> Option<usize> {
+        self.0.iter().rposition(|c| ids.starts_with(&c.0.toks) && (c.0.toks.len() < ids.len() || c.1.is_some()))
     }
+
+    /// The first `n`, shared with these.
+    fn first(&self, n: usize) -> Ckpts { Ckpts(self.0[..n].to_vec()) }
+
+    /// The host memory they take; one that two conversations share counts for both.
+    fn bytes(&self) -> usize { self.0.iter().map(|c| c.0.bytes() + c.1.as_ref().map_or(0, |l| 4 * l.len())).sum() }
 
     /// Add `c`, made by request `req`. As llama.cpp: of the older checkpoints that are not this request's, more than
     /// `CKPT_MIN_STEP` before `c` and not the oldest, only the newest of each `CKPT_MIN_STEP` span stays; then the
-    /// oldest go beyond `CKPT_CAP`, and one at the same token count is replaced.
+    /// oldest but the first go beyond `CKPT_CAP`, and one at the same token count is replaced.
     fn add(&mut self, c: super::forward::Checkpoint, logits: Option<Vec<f32>>, req: u64) {
         let n = c.toks.len();
         let keep = thin(&self.0.iter().map(|c| (c.0.toks.len(), c.2)).collect::<Vec<_>>(), n, req);
         let mut k = keep.into_iter();
         self.0.retain(|_| k.next().unwrap());
-        while self.0.len() >= CKPT_CAP { self.0.remove(0); }
+        // The first stays: it ends the beginning that another conversation may share.
+        while self.0.len() >= CKPT_CAP { self.0.remove(1); }
         self.0.retain(|x| x.0.toks.len() != n);
-        self.0.push((c, logits, req));
+        self.0.push(std::rc::Rc::new((c, logits, req)));
+    }
+}
+
+/// How a conversation of tokens `have` with checkpoints `ckpts` can go on as the prompt `ids`: how many of its tokens stay,
+/// and the checkpoint it goes back to for that (none: it goes on from its end).
+fn goes_on(have: &[u32], ckpts: &Ckpts, ids: &[u32]) -> (usize, Option<usize>) {
+    if have.len() < ids.len() && ids.starts_with(have) { return (have.len(), None); }
+    ckpts.best(ids).map_or((0, None), |i| (ckpts.0[i].0.toks.len(), Some(i)))
+}
+
+/// A conversation that waits in host memory while the model serves another.
+struct Parked { s: super::forward::Session, ckpts: Ckpts, owner: u64, bytes: usize }
+
+/// The parked conversations, the last used at the end, in at most `room` bytes (`--cache-ram`).
+struct Lot { parked: Vec<Parked>, room: usize }
+
+/// The RAM that parked conversations leave to the rest of the machine.
+const LOT_SPARE: u64 = 2 << 30;
+/// Shorter conversations are not parked: the recurrent states take 32 MB however few the tokens, which are soon read again.
+const LOT_MIN: usize = 256;
+
+impl Lot {
+    /// Keep a conversation; the ones unused the longest go when the room, or the machine's memory, runs out.
+    fn push(&mut self, s: super::forward::Session, ckpts: Ckpts, owner: u64) {
+        // One that this one continues adds nothing.
+        self.parked.retain(|p| p.owner != owner || !s.toks.starts_with(&p.s.toks));
+        let bytes = s.bytes() + ckpts.bytes();
+        crate::detail!("nemochonk: parked a conversation of {} tokens, {} MB, beside {}", s.toks.len(), bytes >> 20, self.parked.len());
+        self.parked.push(Parked { s, ckpts, owner, bytes });
+        while !self.parked.is_empty() && (self.parked.iter().map(|p| p.bytes).sum::<usize>() > self.room || crate::memory::available_ram().is_some_and(|a| a < LOT_SPARE)) {
+            self.parked.remove(0);
+        }
+    }
+
+    /// The conversation of `owner` that keeps the most of `ids`: its place, and what `goes_on` says.
+    fn best(&self, ids: &[u32], owner: u64) -> Option<(usize, usize, Option<usize>)> {
+        self.parked.iter().enumerate().filter(|(_, p)| p.owner == owner)
+            .map(|(i, p)| { let (n, c) = goes_on(&p.s.toks, &p.ckpts, ids); (i, n, c) }).filter(|x| x.1 > 0).max_by_key(|x| x.1)
+    }
+}
+
+/// The conversations `serve` holds: the one in the model with its checkpoints and the API key it belongs to, and the parked ones.
+struct Talks { ckpts: Ckpts, owner: u64, lot: Lot }
+
+impl Talks {
+    /// Make the model hold the longest start of `ids` that a conversation of `owner` has: the one in the model, or a
+    /// parked one that takes its place. The one that leaves is parked. So is one that `ids` leaves before the end of its
+    /// last prompt: that is another conversation with the same beginning (a system prompt), which gets a copy. After
+    /// that end only the reply is dropped, which the next request of the same conversation may send back changed.
+    /// Returns the tokens kept and, when they are all of `ids`, the logits after them.
+    fn turn_to(&mut self, m: &mut NemoModel, ids: &[u32], owner: u64) -> (usize, Option<Vec<f32>>) {
+        let (live, back) = if self.owner == owner { goes_on(&m.toks, &self.ckpts, ids) } else { (0, None) };
+        let other = self.lot.best(ids, owner).filter(|x| x.1 > live);
+        let whole = |c: &Ckpts, i: usize| (c.0[i].0.toks.len(), c.0[i].1.clone().filter(|_| c.0[i].0.toks.len() == ids.len()));
+        if live > 0 && other.is_none() {
+            let Some(i) = back else { return (live, None) };
+            if i + 1 == self.ckpts.0.len() || self.lot.room == 0 {
+                m.restore(&self.ckpts.0[i].0);
+            } else {
+                let s = m.park();
+                m.resume(s.at(&self.ckpts.0[i].0));
+                self.lot.push(s, self.ckpts.clone(), owner);
+            }
+            self.ckpts = self.ckpts.first(i + 1);
+            return whole(&self.ckpts, i);
+        }
+        let next = other.map(|(at, n, back)| {
+            let p = self.lot.parked.remove(at);
+            match back {
+                None => (p.s, p.ckpts, (n, None)),
+                Some(i) => {
+                    let (s, c, kept) = (p.s.at(&p.ckpts.0[i].0), p.ckpts.first(i + 1), whole(&p.ckpts, i));
+                    if i + 1 < p.ckpts.0.len() { self.lot.parked.push(p); }
+                    (s, c, kept)
+                }
+            }
+        });
+        let ckpts = std::mem::take(&mut self.ckpts);
+        if self.lot.room > 0 && m.toks.len() >= LOT_MIN { let s = m.park(); self.lot.push(s, ckpts, self.owner); } else { m.reset(); }
+        self.owner = owner;
+        let Some((s, c, kept)) = next else { return (0, None) };
+        m.resume(s);
+        self.ckpts = c;
+        kept
     }
 }
 
@@ -649,7 +738,9 @@ fn ckpt_points(tok: &Tokenizer, ids: &[u32], keep: usize) -> Vec<usize> {
     let starts = ["[INST]", "[TOOL_RESULTS]"].map(|t| tok.token_id(t));
     let mut at = keep;
     let mut p = vec![];
-    if let Some(u) = ids.iter().rposition(|t| starts.contains(&Some(*t))) && u >= at + CKPT_MIN_PIECE && u + CKPT_MIN_PIECE <= ids.len() { p.push(u); at = u; }
+    // A short message after a long beginning that is new: other conversations may share that beginning (a system prompt, tools).
+    let long = |u: usize| u >= at + CKPT_SHARED;
+    if let Some(u) = ids.iter().rposition(|t| starts.contains(&Some(*t))) && u >= at + CKPT_MIN_PIECE && (u + CKPT_MIN_PIECE <= ids.len() || long(u)) { p.push(u); at = u; }
     if let Some(e) = ids.len().checked_sub(4) && e >= at + CKPT_MIN_STEP { p.push(e); }
     if ids.len() > keep { p.push(ids.len()); }
     p
@@ -657,15 +748,18 @@ fn ckpt_points(tok: &Tokenizer, ids: &[u32], keep: usize) -> Vec<usize> {
 
 /// The shortest piece of a prompt that `serve` splits off for a checkpoint (`ckpt_points`).
 const CKPT_MIN_PIECE: usize = 64;
+/// From this many new tokens before the last message on, the message may be shorter than that.
+const CKPT_SHARED: usize = 2048;
 
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
 /// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images need a projector (`mmproj`). The recurrent state
 /// cannot be cut back, so the prompt is read on from the model's state when it starts with every token fed so far,
 /// else in fast mode from the newest checkpoint it starts with (`Ckpts`; a client need not send `reasoning_content`
-/// back), else from the start.
+/// back), else from the start. In fast mode the conversations of earlier requests wait in up to `cache_ram` bytes of host memory and
+/// go on the same way (`Talks`).
 #[allow(clippy::too_many_arguments)]
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mtp: Option<&'a Gguf>, mmproj: Option<&std::path::Path>) -> Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mtp: Option<&'a Gguf>, mmproj: Option<&std::path::Path>, cache_ram: usize) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = open_model(g, mtp)?;
@@ -678,7 +772,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     // The number of the request, which its checkpoints keep (`Ckpts::add`).
     let mut req = 0u64;
     // Checkpoints split a prompt into pieces, which round differently: fast mode only.
-    let (mut ckpts, keeps) = (Ckpts::default(), super::forward::fast());
+    let keeps = super::forward::fast();
+    let mut talks = Talks { ckpts: Ckpts::default(), owner: 0, lot: Lot { parked: vec![], room: if keeps { cache_ram } else { 0 } } };
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         req += 1;
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
@@ -695,16 +790,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         q.head_out.set(q.stream);
         let (keep, logits) = crate::serve::read_prompt(c, q, name, ids.len(), || -> Result<_> {
-            let (keep, mut logits) = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-                (m.toks.len(), None)
-            } else if let Some((ck, ck_logits, _)) = ckpts.best(&ids) {
-                m.restore(ck);
-                (ck.toks.len(), ck_logits.clone().filter(|_| ck.toks.len() == ids.len()))
-            } else {
-                m.reset();
-                ckpts = Ckpts::default();
-                (0, None)
-            };
+            let (keep, mut logits) = talks.turn_to(&mut m, &ids, q.owner);
             crate::term::reused(keep);
             // Whatever the model still reads is part of this prompt now.
             m.set_images(images.rows.iter().map(|(&h, r)| (h, r.clone())));
@@ -715,7 +801,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 let l = read(&mut m, &ids[at..p], ids.len())?;
                 at = p;
                 let end = p == ids.len();
-                if keeps { ckpts.add(m.checkpoint(), end.then(|| l.clone()), req); }
+                if keeps { talks.ckpts.add(m.checkpoint(), end.then(|| l.clone()), req); }
                 if end { logits = Some(l); }
             }
             Ok((keep, logits.expect("nemochonk: the prompt's logits")))
@@ -797,6 +883,41 @@ mod tests {
         assert_eq!(thin(&[(100, 1), (s + 50, 1), (s + 60, 1)], 3 * s, 3), [true, false, true]);
         assert_eq!(thin(&[(5, 1), (6, 1)], 7, 2), [true, true]);
         assert!(thin(&[], 7, 2).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_takes_the_conversation_that_keeps_the_most_of_it() {
+        use crate::nemochonk::forward::{Checkpoint, Session};
+        let ck = |toks: &[u32], logits: bool| { let mut c = Ckpts::default(); c.add(Checkpoint::bare(toks), logits.then(Vec::new), 1); c };
+        let ids: Vec<u32> = (0..100).collect();
+        // From the end; from a checkpoint; a whole prompt only where its logits were kept; not at all.
+        assert_eq!(goes_on(&ids[..60], &ck(&ids[..50], false), &ids), (60, None));
+        assert_eq!(goes_on(&[&ids[..60], &[7]].concat(), &ck(&ids[..50], false), &ids), (50, Some(0)));
+        assert_eq!(goes_on(&ids, &ck(&ids, false), &ids), (0, None));
+        assert_eq!(goes_on(&ids, &ck(&ids, true), &ids), (100, Some(0)));
+        assert_eq!(goes_on(&[9, 9], &ck(&[9], true), &ids), (0, None));
+        // After many turns a conversation can still share its beginning.
+        let mut many = Ckpts::default();
+        for (req, n) in (10..).step_by(4).take(2 * CKPT_CAP).enumerate() { many.add(Checkpoint::bare(&ids[..n]), None, req as u64); }
+        assert_eq!((many.0.len(), many.0[0].0.toks.len(), many.0.last().unwrap().0.toks.len()), (CKPT_CAP, 10, 10 + 4 * (2 * CKPT_CAP - 1)));
+        assert_eq!(goes_on(&ids[..90], &many, &[&ids[..12], &[7, 7]].concat()), (10, Some(0)));
+        let mut lot = Lot { parked: vec![], room: 1 << 20 };
+        lot.push(Session::bare(&ids[..20]), Ckpts::default(), 1);
+        lot.push(Session::bare(&ids[..40]), Ckpts::default(), 2);
+        lot.push(Session::bare(&[5, 6]), Ckpts::default(), 1);
+        assert_eq!(lot.best(&ids, 1), Some((0, 20, None)));
+        assert_eq!(lot.best(&ids, 2), Some((1, 40, None)), "a key goes on with its own conversations");
+        assert_eq!(lot.best(&ids, 3), None);
+        // The same conversation again, longer: the shorter one goes, the other key's stays.
+        lot.push(Session::bare(&ids[..50]), Ckpts::default(), 1);
+        assert_eq!(lot.parked.iter().map(|p| (p.s.toks.len(), p.owner)).collect::<Vec<_>>(), [(40, 2), (2, 1), (50, 1)]);
+        // Room for the newest alone.
+        lot.room = 4 * 60;
+        lot.push(Session::bare(&[8; 30]), Ckpts::default(), 1);
+        assert_eq!(lot.parked.iter().map(|p| p.s.toks.len()).collect::<Vec<_>>(), [30]);
+        lot.room = 0;
+        lot.push(Session::bare(&[3; 30]), Ckpts::default(), 1);
+        assert!(lot.parked.is_empty());
     }
 
     // The strings below come from rendering the GGUF's `tokenizer.chat_template` with jinja2

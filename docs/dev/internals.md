@@ -143,6 +143,10 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
   round differently and flip near ties.
 - `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what
   is new, also when the client leaves the thinking out of the history.
+- `serve` also keeps earlier conversations in RAM, up to `--cache-ram` MB (350-450 MB for one of 10,000-12,000 tokens,
+  its checkpoints included). Several clients that take turns go on where they were, and a new conversation starts behind
+  a system prompt that another one has read. The ones unused the longest go first, also when less than 2 GiB of RAM is
+  available. Replies are still generated one after the other.
 - 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay free of weights: about
   4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
   larger fixed chunk 8192. On Vulkan only the dense weights keep this free: the expert cache fills the card up to
