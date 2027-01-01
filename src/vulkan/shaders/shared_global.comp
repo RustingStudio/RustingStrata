@@ -1,0 +1,9 @@
+#version 460
+layout(local_size_x=128) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args { U8 src; F32 dst; uint start; } p;
+void main(){
+    uint j=gl_GlobalInvocationID.x, b=p.src.v[(p.start-4)*128+j];
+    p.dst.v[2*j]=level(b);
+    p.dst.v[2*j+1]=level(b>>4);
+}

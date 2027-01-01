@@ -1045,6 +1045,17 @@ impl ExpertCache {
         for k in gone { if let Some((o, len)) = ev.at.remove(&k) { ev.give(o, len); } }
     }
 
+    /// Borrow freed KV space for one decode. Keep the usual resize ceiling
+    /// for the next prompt and for the server's VRAM controls.
+    pub(crate) fn resize_for_codec(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend,
+                                   budget: usize, ledger: &mut DeviceLedger) -> anyhow::Result<bool> {
+        let limit = self.full;
+        self.uncap();
+        let result = self.resize_accounted(m, gpu, budget, ledger);
+        self.full = limit;
+        result
+    }
+
     pub fn uncap(&mut self) {
         self.full = (self.specs.iter().map(|&(b, k)| b * k).sum(), self.specs.iter().map(|&(_, k)| k).sum());
     }

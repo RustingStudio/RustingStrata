@@ -1,0 +1,25 @@
+#version 460
+layout(local_size_x=16,local_size_y=16) in;
+#include "shared_kv.glsl"
+// Each group computes a 32 x 32 tile of X W. k and m are multiples of 32.
+layout(push_constant) uniform Args { F32 w; F32 x; F32 dst; uint n; uint k; uint m; uint add; } p;
+shared float a[32][17], b[16][32];
+void main(){
+    uint i=gl_LocalInvocationID.y, j=gl_LocalInvocationID.x;
+    uint row=32*gl_WorkGroupID.y+i, col=32*gl_WorkGroupID.x+j;
+    vec4 acc=vec4(0);
+    for(uint off=0;off<p.k;off+=16) {
+        a[i][j]=row<p.n ? p.x.v[row*p.k+off+j] : 0.0;
+        a[i+16][j]=row+16<p.n ? p.x.v[(row+16)*p.k+off+j] : 0.0;
+        b[i][j]=p.w.v[(off+i)*p.m+col];
+        b[i][j+16]=p.w.v[(off+i)*p.m+col+16];
+        barrier();
+        for(uint k=0;k<16;k++)
+            acc+=vec2(a[i][k],a[i+16][k]).xxyy*vec2(b[k][j],b[k][j+16]).xyxy;
+        barrier();
+    }
+    for(uint r=0;r<2;r++) if(row+r*16<p.n) for(uint c=0;c<2;c++) {
+        uint at=(row+r*16)*p.m+col+c*16;
+        p.dst.v[at]=acc[2*r+c]+(p.add!=0 ? p.dst.v[at] : 0.0);
+    }
+}

@@ -1,4 +1,4 @@
-//! Q4SHR001 packed history for single-request Qwen4 CUDA decode.
+//! Q4SHR001 packed history for single-request Qwen4 CUDA or Vulkan decode.
 use super::{GpuModel, Mixer};
 use crate::backend::{Backend, Buf};
 use anyhow::{Context, Result, ensure};
@@ -77,19 +77,59 @@ impl Codec {
     }
 }
 
-struct Projector {
-    blas: CudaBlas,
+enum Program {
+    Cuda(Arc<CudaStream>, Arc<cudarc::driver::CudaModule>),
+    Vulkan,
+}
+enum Kernel {
+    Cuda(Arc<CudaStream>, CudaFunction),
+    Vulkan(&'static str),
+}
+impl Program {
+    fn new(g: &dyn Backend) -> Result<Self> {
+        if g.vulkan_device().is_some() {
+            return Ok(Self::Vulkan);
+        }
+        let gpu = g
+            .cuda_device()
+            .context("Q4SHR001 requires CUDA or Vulkan")?;
+        let cc = gpu.ctx.compute_capability()?;
+        let module = gpu.ctx.load_module(crate::cuda::ptx(
+            include_str!("../cuda/qwen4_shared.cu"),
+            &format!("sm_{}{}", cc.0, cc.1),
+            cc,
+        )?)?;
+        Ok(Self::Cuda(gpu.stream.clone(), module))
+    }
+    fn load_function(&self, name: &'static str) -> Result<Kernel> {
+        Ok(match self {
+            Self::Cuda(s, m) => Kernel::Cuda(s.clone(), m.load_function(name)?),
+            Self::Vulkan => Kernel::Vulkan(name),
+        })
+    }
+}
+
+enum Projector<'a> {
+    Cuda(CudaBlas),
+    Vulkan(&'a crate::vulkan::Vk),
 }
 macro_rules! launch {
-    ($self:expr,$name:ident,$x:expr,$y:expr,$threads:expr,$($arg:expr),+) => {{
-        let cfg=LaunchConfig{grid_dim:($x as u32,$y as u32,1),block_dim:($threads as u32,1,1),shared_mem_bytes:0};
-        // All pointers refer to buffers owned by this request on the backend's main stream.
-        unsafe{$self.stream.launch_builder(&$self.$name)$(.arg(&$arg))+.launch(cfg)?;}
+    ($self:expr,$g:expr,$name:ident,$x:expr,$y:expr,$threads:expr,$($arg:expr),+) => {{
+        match &$self.$name {
+            Kernel::Cuda(stream,kernel)=>{
+                let cfg=LaunchConfig{grid_dim:($x as u32,$y as u32,1),block_dim:($threads as u32,1,1),shared_mem_bytes:0};
+                // All pointers refer to buffers owned by this request on the backend's main stream.
+                unsafe{stream.launch_builder(kernel)$(.arg(&$arg))+.launch(cfg)?;}
+            }
+            Kernel::Vulkan(name)=>{
+                $g.vulkan_device().context("missing Vulkan device")?.run(name,&[],[$x,$y,1],&[$(&$arg),+])?;
+            }
+        }
     }}
 }
 
 pub(super) mod shared;
-impl Projector {
+impl Projector<'_> {
     fn project(&self, w: u64, src: u64, dst: u64, n: usize, k: usize, m: usize) -> Result<()> {
         self.matmul(w, src, dst, n, k, m, false)
     }
@@ -103,13 +143,32 @@ impl Projector {
         m: usize,
         accumulate: bool,
     ) -> Result<()> {
+        let blas = match self {
+            Self::Vulkan(vk) => {
+                return vk.run(
+                    "shared_project",
+                    &[],
+                    [m.div_ceil(32), n.div_ceil(32), 1],
+                    &[
+                        &w,
+                        &src,
+                        &dst,
+                        &(n as u32),
+                        &(k as u32),
+                        &(m as u32),
+                        &(accumulate as u32),
+                    ],
+                );
+            }
+            Self::Cuda(blas) => blas,
+        };
         let beta = if accumulate { 1f32 } else { 0f32 };
         use cb::cublasOperation_t::CUBLAS_OP_N;
         // Row-major [n,k] x [k,m], viewed as the transposed column-major product.
         // Callers reserve n*k and n*m elements in their temporary buffers.
         let status = unsafe {
             cb::cublasSgemm_v2(
-                *self.blas.handle(),
+                *blas.handle(),
                 CUBLAS_OP_N,
                 CUBLAS_OP_N,
                 m as i32,
@@ -150,18 +209,17 @@ impl GpuModel<'_> {
                 && !self.has_dflash()
                 && !self.has_ext_draft()
                 && self.rpc.is_empty()
-                && self.gpu.name() == "cuda"
+                && matches!(self.gpu.name(), "cuda" | "vulkan")
                 && self.next.is_none()
                 && self.kvrt.is_none()
                 && self.kv_cap.is_empty()
                 && self.kv_window() == (0, 0)
-                && self.kv_stage.is_none()
                 && self.stream.is_none()
                 && self.cur == 0
                 && self.layers.len() == c.n_layer
-                && self.ctx <= 262144 + 1024
+                && self.ctx <= 524288 + 1024
                 && std::env::var_os("STRATA_NO_GRAPH").is_some(),
-            "--kv-codec needs one CUDA device, one slot and the unmodified Qwen4 model with contiguous F16 KV"
+            "--kv-codec needs one CUDA or Vulkan device, one slot and the unmodified Qwen4 model with contiguous F16 KV"
         );
         let index = self.qsa.as_ref().context("missing QSA indexer")?;
         ensure!(
@@ -173,7 +231,7 @@ impl GpuModel<'_> {
                 ensure!(
                     LAYERS.contains(&il)
                         && qsa.is_some()
-                        && !crate::host_attn::on_host(il)
+                        && (self.gpu.name() == "cuda" || !crate::host_attn::on_host(il))
                         && [kc, vc]
                             .iter()
                             .all(|v| v.len() == 1 && v[0].len() == self.ctx * ROW),
@@ -205,10 +263,36 @@ impl GpuModel<'_> {
             ready: false,
         };
         let m = &mut *guard.model;
+        let mut restore_budget = None;
         let result = (|| {
+            let free_before = m.gpu.mem_info()?.0;
             let d = shared::Direct::compact(m, &codec.data)?;
             let bytes = d.bytes();
             m.qwen4_direct = Some(Box::new(d));
+            // The contiguous expert cache must be rebuilt to change size.
+            // Only pay that cost on long prompts when the user opts in.
+            if std::env::var_os("STRATA_CODEC_EXPERTS").is_some()
+                && m.pf_arena.is_none()
+                && let Some(cache) = m.cache.as_mut()
+                && cache.can_resize_pools()
+                && !cache.indirect()
+                && !cache.fully_resident()
+            {
+                let free = m.gpu.mem_info()?.0;
+                let gain = free.saturating_sub(free_before.max(m.vram_margin));
+                // Leave room for the growing reply and for transient allocations.
+                let extra = (gain * 3 / 4).min(m.pos * ROW * PLANES * 3 / 4);
+                if extra >= 512 << 20 {
+                    let before = cache.slot_bytes_total();
+                    let slots = cache.slots();
+                    restore_budget = Some(before);
+                    super::finish_cache_update(
+                        &*m.gpu,
+                        cache.resize_for_codec(m.m, &*m.gpu, before + extra, &mut m.ledger),
+                    )?;
+                    crate::say!("KV codec: {} -> {} GPU expert slots", slots, cache.slots());
+                }
+            }
             decode(
                 &mut |token| {
                     ensure!(m.pos < m.ctx, "codec context exhausted");
@@ -224,11 +308,19 @@ impl GpuModel<'_> {
         m.gpu.sync()?;
         m.qwen4_direct = None;
         m.gpu.sync_freed()?;
+        if let Some(budget) = restore_budget {
+            let cache = m.cache.as_mut().context("missing expert cache")?;
+            super::finish_cache_update(
+                &*m.gpu,
+                cache.resize_accounted(m.m, &*m.gpu, budget, &mut m.ledger),
+            )?;
+            m.gpu.sync_freed()?;
+        }
         for il in LAYERS {
             if let Mixer::Attn { kc, vc, .. } = &mut m.layers[il].mixer {
                 for buf in [&mut kc[0], &mut vc[0]] {
                     if buf.len() != m.ctx * ROW {
-                        *buf = m.gpu.alloc(m.ctx * ROW)?;
+                        *buf = super::kv_alloc(&*m.gpu, il, m.ctx * ROW, false)?;
                     }
                 }
             }

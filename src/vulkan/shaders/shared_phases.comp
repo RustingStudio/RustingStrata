@@ -1,0 +1,14 @@
+#version 460
+layout(local_size_x=256) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args { I32 sel; I32 step; F32 angles; uint base; } p;
+void main(){
+    uint t=gl_GlobalInvocationID.x/32, i=gl_GlobalInvocationID.x%32;
+    if(t>=selected_count(p.sel,p.step))return;
+    uint pos=cell(p.sel,t);
+    if(exact_row(pos,p.base)>=0)return;
+    float sn,cs;
+    rope_cs(float(pos),KV_FREQ,i,sn,cs);
+    p.angles.v[t*64+2*i]=sn;
+    p.angles.v[t*64+2*i+1]=cs;
+}

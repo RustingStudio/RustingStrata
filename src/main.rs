@@ -619,7 +619,7 @@ impl CalibSetup {
 /// `serve` options for a server that other people use (docs/HOSTING.md).
 #[derive(clap::Args, Clone, Debug)]
 struct Hosting {
-    /// Experimental Qwen4 shared KV cache codec (.kvb). Single CUDA device, one slot, text only.
+    /// Experimental Qwen4 shared KV cache codec (.kvb). Single CUDA or Vulkan device, one slot, text only.
     #[arg(long, value_name = "FILE", requires = "model", conflicts_with = "router")]
     kv_codec: Option<PathBuf>,
     /// File of customer keys, one `name key` pair a line (`#` comments). These keys reach only the chat APIs and
@@ -4442,11 +4442,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(host.parallel == 1 && engine.device.len() <= 1 && engine.mtp() == 0
                     && engine.aux_model_path().is_none() && engine.lora.is_empty()
                     && matches!(engine.kv.as_str(), "auto" | "f16") && engine.k.is_none() && engine.v.is_none()
-                    && !engine.kv_stream && engine.kv_host.is_none() && matches!(engine.backend.as_deref(), None | Some("cuda")),
-                    "--kv-codec needs one CUDA device, --parallel 1, F16 KV and no adapters or drafts");
+                    && !engine.kv_stream && matches!(engine.backend.as_deref(), None | Some("cuda" | "vulkan"))
+                    && (engine.kv_host.is_none() || engine.backend.as_deref()!=Some("vulkan")),
+                    "--kv-codec needs one CUDA or Vulkan device, --parallel 1, F16 KV and no adapters or drafts");
                 engine.gpu = true;
                 engine.cpu_fallback = false;
-                engine.backend = Some("cuda".into());
                 engine.kv = "f16".into();
                 engine.mtp = Some(0);
                 rusting_strata::gpu_model::qwen4_codec::Codec::load(file)
@@ -7650,7 +7650,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         engine.text_runner(&m, model)?
     };
     if let Some(codec) = &s.kv_codec {
-        let Runner::Gpu(gpu) = &r else { anyhow::bail!("--kv-codec requires CUDA") };
+        let Runner::Gpu(gpu) = &r else { anyhow::bail!("--kv-codec requires CUDA or Vulkan") };
         gpu.validate_codec(codec)?;
         say!("KV codec: Q4SHR001, 2048 bytes per historical token, fresh F16 prefill per request");
     }
@@ -8628,7 +8628,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Ok(hold.stopped)
                 };
                 if let Some(codec) = &s.kv_codec && ids.len() > 132 {
-                    let Runner::Gpu(gpu) = r else { anyhow::bail!("--kv-codec requires CUDA") };
+                    let Runner::Gpu(gpu) = r else { anyhow::bail!("--kv-codec requires CUDA or Vulkan") };
                     gpu.with_codec(codec, |step, bytes| {
                         say!("KV codec: {} historical tokens, {:.1} MiB at decode start", ids.len() - 132, bytes as f64 / 1048576.0);
                         decode_from(&mut Decode::Packed(step), tok, false, &mut smp, logits, n, think_cap, &mut emit)

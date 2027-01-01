@@ -1,0 +1,29 @@
+#version 460
+layout(local_size_x=256) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args {
+    F32 q; F32 folded; F32 mean; U8 global_band; U8 pair_band; U16 exact_k;
+    I32 sel; I32 step; F32 angles; F32 scores; uint base; uint heads;
+} p;
+void main(){
+    uint h=gl_WorkGroupID.y,t=gl_WorkGroupID.x*8+WARP,g=h/(p.heads/2),i=LANE;
+    if(t>=selected_count(p.sel,p.step))return;
+    uint pos=cell(p.sel,t);
+    int r=exact_row(pos,p.base);
+    float v=0;
+    if(r>=0){
+        for(uint j=i;j<256;j+=32)
+            v+=p.q.v[h*256+j]*unpackHalf2x16(uint(p.exact_k.v[uint(r)*512+g*256+j])).x;
+    }else{
+        for(uint j=i;j<512;j+=32){
+            uint b=code_at(p.global_band,p.pair_band,pos,j);
+            v+=p.folded.v[h*1024+2*j]*level(b)+p.folded.v[h*1024+2*j+1]*level(b>>4);
+        }
+        float sn=p.angles.v[t*64+2*i],cs=p.angles.v[t*64+2*i+1];
+        float a=p.mean.v[g*256+i],b=p.mean.v[g*256+i+32];
+        v+=p.q.v[h*256+i]*(a*cs-b*sn)+p.q.v[h*256+i+32]*(b*cs+a*sn);
+        for(uint j=i+64;j<256;j+=32)v+=p.q.v[h*256+j]*p.mean.v[g*256+j];
+    }
+    v=warp_sum(v);
+    if(i==0)p.scores.v[h*2052+t]=v/16.0;
+}

@@ -132,6 +132,18 @@ const SPV: &[(&str, &[u8])] = &[
     ("ple_gate", spv!("ple_gate.spv")),
     ("quant_q8", spv!("quant_q8.spv")),
     ("quant_xq", spv!("quant_xq.spv")),
+    ("shared_append", spv!("shared_append.spv")),
+    ("shared_center", spv!("shared_center.spv")),
+    ("shared_fold", spv!("shared_fold.spv")),
+    ("shared_global", spv!("shared_global.spv")),
+    ("shared_merge", spv!("shared_merge.spv")),
+    ("shared_output", spv!("shared_output.spv")),
+    ("shared_pack", spv!("shared_pack.spv")),
+    ("shared_phases", spv!("shared_phases.spv")),
+    ("shared_pool", spv!("shared_pool.spv")),
+    ("shared_project", spv!("shared_project.spv")),
+    ("shared_scores", spv!("shared_scores.spv")),
+    ("shared_softmax", spv!("shared_softmax.spv")),
     ("qsa_pool", spv!("qsa_pool.spv")),
     ("qsa_score", spv!("qsa_score.spv")),
     ("qsa_select", spv!("qsa_select.spv")),
@@ -1698,7 +1710,7 @@ impl Vk {
 }
 
 /// A push constant argument: pointers are u64, the rest 32-bit, each at its natural alignment (std430).
-trait Arg { fn put(&self, v: &mut Vec<u8>); }
+pub(crate) trait Arg { fn put(&self, v: &mut Vec<u8>); }
 impl Arg for u64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
 impl Arg for f64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
 /// The RoPE frequency step `ts`: the f64 the kernels read as `double ts`, or, for the FP64-free variants (`vec2 ts`, same 8
@@ -1759,7 +1771,7 @@ impl Vk {
         self.run("rms_norm", &[self.0.llama, 0, 1, has_kv as u32], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &Ts(ts, self.0.fp64 && self.0.fp16), &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt])
     }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
-    fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
+    pub(crate) fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
         let mut pc = Vec::with_capacity(128);
         for a in args { a.put(&mut pc) }
         assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
@@ -2300,6 +2312,7 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 
 #[allow(unused_variables)]
 impl Backend for Vk {
+    fn vulkan_device(&self) -> Option<&Vk> { Some(self) }
     fn gemv_input(&self, ty: GgmlType) -> GemvInput {
         if ty.float_x() || self.uses_q8_1(ty) { GemvInput::F32 } else { GemvInput::Q8_32 }
     }

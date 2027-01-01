@@ -10,16 +10,15 @@ const TILE: usize = 1024;
 const CELLS: usize = 2052;
 
 pub(in crate::gpu_model) struct Direct {
-    stream: Arc<CudaStream>,
-    fold: CudaFunction,
-    phases: CudaFunction,
+    fold: Kernel,
+    phases: Kernel,
     angles: Buf,
-    scores: CudaFunction,
-    softmax: CudaFunction,
-    pool: CudaFunction,
-    merge: CudaFunction,
-    output: CudaFunction,
-    append: CudaFunction,
+    scores: Kernel,
+    softmax: Kernel,
+    pool: Kernel,
+    merge: Kernel,
+    output: Kernel,
+    append: Kernel,
     weights: Buf,
     global: Buf,
     bands: Vec<Buf>,
@@ -32,20 +31,20 @@ pub(in crate::gpu_model) struct Direct {
     heads: i32,
 }
 
-struct Encoder {
-    stream: Arc<CudaStream>,
-    project: Projector,
-    center: CudaFunction,
-    pack: CudaFunction,
-    unpack: CudaFunction,
+struct Encoder<'a> {
+    project: Projector<'a>,
+    center: Kernel,
+    pack: Kernel,
+    unpack: Kernel,
     weights: Buf,
     x: Buf,
     z: Buf,
 }
 
-impl Encoder {
+impl Encoder<'_> {
     fn encode(
         &self,
+        g: &dyn Backend,
         src: &[Buf],
         mean: u64,
         global: &Buf,
@@ -61,6 +60,7 @@ impl Encoder {
             if let Some(pair) = band {
                 launch!(
                     self,
+                    g,
                     unpack,
                     rows,
                     1,
@@ -76,6 +76,7 @@ impl Encoder {
             for p in first..first + count {
                 launch!(
                     self,
+                    g,
                     center,
                     rows,
                     2,
@@ -103,13 +104,15 @@ impl Encoder {
             }
             launch!(
                 self,
+                g,
                 pack,
                 rows,
                 1,
                 rank / 2,
                 self.z.addr(),
                 out.addr(),
-                start as i32
+                start as i32,
+                (rank / 2) as u32
             );
         }
         Ok(())
@@ -132,21 +135,14 @@ impl Direct {
         );
         let heads = c.n_head;
         let g = &*model.gpu;
-        let gpu = g.cuda_device().context("Q4SHR001 needs CUDA")?;
-        let cc = gpu.ctx.compute_capability()?;
-        let module = gpu.ctx.load_module(crate::cuda::ptx(
-            include_str!("../../cuda/qwen4_shared.cu"),
-            &format!("sm_{}{}", cc.0, cc.1),
-            cc,
-        )?)?;
-        let stream = gpu.stream.clone();
+        let module = Program::new(g)?;
         let base = model.pos - TAIL;
         let weights = g.alloc(DEC)?;
         g.put(&data[..DEC], &weights, 0)?;
         let enc = Encoder {
-            stream: stream.clone(),
-            project: Projector {
-                blas: CudaBlas::new(stream.clone())?,
+            project: match &module {
+                Program::Cuda(stream, _) => Projector::Cuda(CudaBlas::new(stream.clone())?),
+                Program::Vulkan => Projector::Vulkan(g.vulkan_device().unwrap()),
             },
             center: module.load_function("shared_center")?,
             pack: module.load_function("shared_pack")?,
@@ -168,17 +164,17 @@ impl Direct {
                 unreachable!()
             };
             for raw in [&mut kc[0], &mut vc[0]] {
-                let b = g.alloc((TAIL + SINKS + (model.ctx - model.pos).min(128)) * ROW)?;
+                let b = g.alloc((TAIL + SINKS + (model.ctx - model.pos).min(256)) * ROW)?;
                 g.dtod(raw, 0, &b, 0, SINKS * ROW)?;
                 g.dtod(raw, base * ROW, &b, SINKS * ROW, TAIL * ROW)?;
                 exact.push(b);
                 src.push(std::mem::replace(raw, empty.clone()));
             }
         }
-        enc.encode(&src, weights.addr(), &global, None, base, &global)?;
+        enc.encode(g, &src, weights.addr(), &global, None, base, &global)?;
         for pair in 0..5 {
             let out = g.alloc((base - SINKS) * B / 2)?;
-            enc.encode(&src, weights.addr(), &global, Some(pair), base, &out)?;
+            enc.encode(g, &src, weights.addr(), &global, Some(pair), base, &out)?;
             bands.push(out);
             g.sync()?;
             src[4 * pair..4 * pair + 4].fill(empty.clone());
@@ -186,15 +182,12 @@ impl Direct {
         }
         drop(enc);
         g.sync_freed()?;
-        Self::new(
-            g, &module, stream, weights, global, bands, exact, base, heads,
-        )
+        Self::new(g, &module, weights, global, bands, exact, base, heads)
     }
 
     fn new(
         g: &dyn Backend,
-        module: &Arc<cudarc::driver::CudaModule>,
-        stream: Arc<CudaStream>,
+        module: &Program,
         weights: Buf,
         global: Buf,
         bands: Vec<Buf>,
@@ -203,7 +196,6 @@ impl Direct {
         heads: usize,
     ) -> Result<Self> {
         Ok(Self {
-            stream,
             fold: module.load_function("shared_fold")?,
             phases: module.load_function("shared_phases")?,
             angles: g.alloc(CELLS * 32 * 8)?,
@@ -228,6 +220,7 @@ impl Direct {
 
     pub(in crate::gpu_model) fn attend(
         &self,
+        g: &dyn Backend,
         il: usize,
         q: u64,
         k: u64,
@@ -247,18 +240,27 @@ impl Direct {
             .iter()
             .position(|&x| x == il)
             .context("not a shared attention layer")?;
+        let groups = match &self.fold {
+            Kernel::Cuda(..) => 2 * (heads / 2).div_ceil(4),
+            Kernel::Vulkan(_) => heads,
+        };
+        let pairs = match &self.scores {
+            Kernel::Cuda(..) => 2 * (heads / 2).div_ceil(2),
+            Kernel::Vulkan(_) => heads,
+        };
         let band = self.bands[i / 2].addr();
         let ek = self.exact[2 * i].addr();
         let ev = self.exact[2 * i + 1].addr();
         let mk = self.weights.addr() + (2 * i * WIDTH * 4) as u64;
         let wk = self.weights.addr() + ((W + 2 * i * WIDTH * 1024) * 4) as u64;
-        launch!(self, append, 2, 1, 256, k, ek, step, self.base);
-        launch!(self, append, 2, 1, 256, v, ev, step, self.base);
+        launch!(self, g, append, 2, 1, 256, k, ek, step, self.base);
+        launch!(self, g, append, 2, 1, 256, v, ev, step, self.base);
         launch!(
             self,
+            g,
             fold,
             128,
-            heads,
+            groups,
             256,
             q,
             wk,
@@ -267,6 +269,7 @@ impl Direct {
         );
         launch!(
             self,
+            g,
             phases,
             CELLS.div_ceil(8),
             1,
@@ -278,9 +281,10 @@ impl Direct {
         );
         launch!(
             self,
+            g,
             scores,
             CELLS.div_ceil(8),
-            heads,
+            pairs,
             256,
             q,
             self.query.addr(),
@@ -295,12 +299,23 @@ impl Direct {
             self.base,
             self.heads
         );
-        launch!(self, softmax, heads, 1, 256, self.logits.addr(), sel, step);
         launch!(
             self,
+            g,
+            softmax,
+            heads,
+            1,
+            256,
+            self.logits.addr(),
+            sel,
+            step
+        );
+        launch!(
+            self,
+            g,
             pool,
             17,
-            heads,
+            pairs,
             256,
             self.logits.addr(),
             self.global.addr(),
@@ -314,6 +329,7 @@ impl Direct {
         );
         launch!(
             self,
+            g,
             merge,
             6,
             heads,
@@ -323,9 +339,10 @@ impl Direct {
         );
         launch!(
             self,
+            g,
             output,
             32,
-            heads,
+            groups,
             256,
             self.pooled.addr(),
             wk + (WIDTH * 1024 * 4) as u64,
@@ -369,23 +386,30 @@ impl Direct {
 #[test]
 #[ignore = "requires CUDA and NVRTC"]
 fn packed_attention_matches_explicit_rows() -> Result<()> {
-    let gpu = crate::cuda::Gpu::new(0)?;
-    let g: &dyn Backend = &gpu;
-    let cc = gpu.ctx.compute_capability()?;
-    let module = gpu.ctx.load_module(crate::cuda::ptx(
-        include_str!("../../cuda/qwen4_shared.cu"),
-        &format!("sm_{}{}", cc.0, cc.1),
-        cc,
-    )?)?;
+    check_attention(&crate::cuda::Gpu::new(0)?)
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn vulkan_packed_attention_matches_explicit_rows() -> Result<()> {
+    check_attention(&crate::vulkan::Vk::new(0)?)
+}
+#[cfg(test)]
+fn check_attention(g: &dyn Backend) -> Result<()> {
+    let module = Program::new(g)?;
     let upload = |x: &[f32]| -> Result<Buf> {
         let b = g.alloc(x.len() * 4)?;
         g.put(x, &b, 0)?;
         Ok(b)
     };
     let mut w = vec![0f32; W + 2 * WIDTH * 1024];
-    let mut q = vec![0f32; 512];
+    // Five heads per KV group exercises both full and partial CUDA tiles.
+    const HEADS: usize = 10;
+    let mut q = vec![0f32; HEADS * 256];
+    for h in 0..HEADS {
+        q[h * 256] = (h + 1) as f32;
+    }
     for j in [0, 256] {
-        q[j] = 16.;
         w[j] = 0.5;
         w[WIDTH + j] = 2.;
         w[W + j] = 0.1;
@@ -402,20 +426,19 @@ fn packed_attention_matches_explicit_rows() -> Result<()> {
     let d = Direct::new(
         g,
         &module,
-        gpu.stream.clone(),
         upload(&w)?,
         global,
         vec![local],
         vec![exact.clone(), exact],
         6,
-        2,
+        HEADS,
     )?;
     let step = g.alloc(8)?;
     g.put(&[7i32, 0], &step, 0)?;
     let q = upload(&q)?;
-    let gate = upload(&[0.; 1024])?;
+    let gate = upload(&[0.; HEADS * 512])?;
     let cur = upload(&[1.; 512])?;
-    let out = g.alloc(512 * 4)?;
+    let out = g.alloc(HEADS * 256 * 4)?;
     // Repeat the two coded cells to exercise all 17 reduction blocks.
     let mut full = vec![CELLS as i32, 1, 6, 7, 0];
     for _ in 0..1024 {
@@ -429,6 +452,7 @@ fn packed_attention_matches_explicit_rows() -> Result<()> {
         let sel = g.alloc(4 * selection.len())?;
         g.put(&selection, &sel, 0)?;
         d.attend(
+            g,
             3,
             q.addr(),
             cur.addr(),
@@ -438,16 +462,46 @@ fn packed_attention_matches_explicit_rows() -> Result<()> {
             step.addr(),
             sel.addr(),
             2053,
-            2,
+            HEADS,
         )?;
-        let got = g.get::<f32>(&out, 0, 512)?;
+        let got = g.get::<f32>(&out, 0, HEADS * 256)?;
         // Explicit K,V for cells 4 and 5, plus exact zeros and the current (1,1).
-        let a = (0.5 + 0.5 * 4f32.cos()).exp();
-        let b = (-0.5 + 0.5 * 5f32.cos()).exp();
-        let (a, b) = (a * repeats, b * repeats);
-        let expected = 0.5 * (9. * a - 5. * b + 1f32.exp()) / (a + b + zeros + 1f32.exp());
-        for i in [0, 256] {
-            assert!((got[i] - expected).abs() < 1e-5, "{} vs {expected}", got[i]);
+        for h in 0..HEADS {
+            let scale = (h + 1) as f32 / 16.;
+            let a = ((0.5 + 0.5 * 4f32.cos()) * scale).exp() * repeats;
+            let b = ((-0.5 + 0.5 * 5f32.cos()) * scale).exp() * repeats;
+            let expected = 0.5 * (9. * a - 5. * b + scale.exp()) / (a + b + zeros + scale.exp());
+            let actual = got[h * 256];
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "head {h}: {actual} vs {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn vulkan_projects_partial_tile_and_accumulates() -> Result<()> {
+    let g = crate::vulkan::Vk::new(0)?;
+    let project = Projector::Vulkan(&g);
+    let g: &dyn Backend = &g;
+    let (n, k, m) = (35, 32, 64);
+    let x = g.alloc(n * k * 4)?;
+    let w = g.alloc(k * m * 4)?;
+    let y = g.alloc(n * m * 4)?;
+    let rows: Vec<f32> = (0..n * k).map(|i| (i % 71) as f32).collect();
+    let weights: Vec<f32> = (0..k * m)
+        .map(|i| if i / m == i % k { 2. } else { 0. })
+        .collect();
+    g.put(&rows, &x, 0)?;
+    g.put(&weights, &w, 0)?;
+    for add in [false, true] {
+        project.matmul(w.addr(), x.addr(), y.addr(), n, k, m, add)?;
+        let result = g.get::<f32>(&y, 0, n * m)?;
+        for (i, &v) in result.iter().enumerate() {
+            assert_eq!(v, rows[i / m * k + i % k] * if add { 4. } else { 2. });
         }
     }
     Ok(())

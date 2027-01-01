@@ -1,19 +1,20 @@
 # Serve Qwen4 with a smaller KV cache
 
-The [Qwen4 UD-Q4_K_M codec](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q4-K-M-codec)
-packs older prompt tokens into 2 KiB each during decode. On an RTX 3060 at
-256K, the cache went from 5,122.5 MiB to 559 MiB. Across the tested lengths,
-next-token accuracy dropped 1.27 percentage points on a small sample.
-Read the [measurements and limitations](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q4-K-M-codec/blob/main/benchmark.md)
-before choosing it for a workload.
+Pick the codec for the exact Unsloth GGUF you have. Each model page links
+both shards, the codec file, checksums and measurements.
+
+| Qwen4-35B-A3B weights | Codec |
+|---|---|
+| UD-Q4_K_M | [qwen4-35b-a3b-ud-q4-k-m.kvb](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q4-K-M-codec) |
+| UD-Q5_K_M | [qwen4-35b-a3b-ud-q5-k-m.kvb](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q5-K-M-codec) |
 
 ## Start the server
 
-Use a [source build](../README.md#development) with CUDA. Download the
-[codec](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q4-K-M-codec/resolve/main/qwen4-35b-a3b-ud-q4-k-m.kvb)
-and both original Unsloth GGUF shards
-([first](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf),
-[second](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf)).
+Use a [source build](../README.md#development). For AMD, pass
+`--backend vulkan`. This path is experimental and needs testing on AMD hardware.
+For NVIDIA, use `--backend cuda`. The example uses Q4. For Q5, change
+`Q4` to `Q5` and `q4` to `q5` in the filenames.
+
 If you already have this exact model, you only need the codec.
 Keep both shards together and pass the first one to `--model`.
 
@@ -39,6 +40,22 @@ decode starts. Remove `--kv-codec` to return to regular serving.
 - Small prompts can take more space because of the decoder weights.
   The measured memory savings apply to the KV cache during decode.
   Total VRAM also includes model weights, expert storage and recurrent state.
-- Use one CUDA device, one slot and text requests. Keep F16 KV and
-  leave speculative decoding, LoRA, host KV and KV streaming off.
+- Use one CUDA or Vulkan device, one slot and text requests. Keep F16 KV and
+  leave speculative decoding, LoRA and KV streaming off. Only CUDA supports
+  placing some prefill layers in system RAM with `--kv-host`.
   A different quantization requires its own [matching codec](https://huggingface.co/collections/rusting-studio/specific-codecs-6b380a3299d3dc65db53730f).
+
+## Trade some of the freed memory for faster decode
+
+For long replies on a GPU that only fits part of the model, try setting
+`STRATA_CODEC_EXPERTS=1` before starting the server. Use a fixed chunk size
+such as `--chunk 4096`. Look for the change in GPU expert slots in the log.
+
+With a resizable contiguous expert cache, the server can put up to three
+quarters of the freed space toward keeping more experts on the GPU. It
+restores the original budget after the reply. Moving weights adds time
+before and after generation. Leave this off for short replies or if
+your priority is keeping VRAM free.
+
+The [Q4 benchmark](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q4-K-M-codec/blob/main/benchmark.md)
+lists prefill, packing, decode and next-token accuracy separately.

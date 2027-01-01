@@ -397,6 +397,7 @@ pub trait Portions: Send + Sync {
 pub trait Backend: Send {
     /// Direct CUDA stream access for the Qwen4 cache codec.
     fn cuda_device(&self) -> Option<&crate::cuda::Gpu> { None }
+    fn vulkan_device(&self) -> Option<&crate::vulkan::Vk> { None }
     /// "cuda", "vulkan", "hip" or "metal".
     fn name(&self) -> &'static str;
     /// Activation representation expected by `gemvq`/`moe_gemv` when `xq == 0` for weight type `ty`.

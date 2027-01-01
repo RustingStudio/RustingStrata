@@ -7367,7 +7367,7 @@ impl<'a> GpuModel<'a> {
                     let attq = if !host && decode_needs_attq(g.gemv_input(o.ty), o.ty, g.name(), out_gemm, dense.is_some()) { p("attq") } else { 0 };
                     let aq = if let Some(cache) = &self.qwen4_direct {
                         ensure!(nt==1 && !paged && win==0 && sink_addr==0 && c.q_gate && hd==256 && nkv==2,"shared Qwen4 attention geometry");
-                        cache.attend(il,p("q"),p("k"),p("v"),p("qg"),p("att"),step,sel,sst,nh)?;
+                        cache.attend(&*self.gpu,il,p("q"),p("k"),p("v"),p("qg"),p("att"),step,sel,sst,nh)?;
                         0
                     } else if host { 0 } else if paged {
                         g.attn_decode_q_paged(p("q"), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,

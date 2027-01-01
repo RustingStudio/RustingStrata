@@ -1,0 +1,11 @@
+#version 460
+layout(local_size_x=128) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args { F32 src; U8 dst; uint start; uint width; } p;
+uint quant(float x) { return uint(clamp(roundEven((x+15.0)*0.5),0.0,15.0)); }
+void main(){
+    for(uint i=gl_LocalInvocationID.x;i<p.width;i+=128){
+        uint j=gl_WorkGroupID.x*p.width+i;
+        p.dst.v[(p.start-4)*p.width+j]=uint8_t(quant(p.src.v[2*j])|(quant(p.src.v[2*j+1])<<4));
+    }
+}

@@ -1,0 +1,31 @@
+#version 460
+layout(local_size_x=256) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args { F32 scores; I32 sel; I32 step; } p;
+shared float buf[256];
+void main(){
+    uint i=gl_LocalInvocationID.x,n=selected_count(p.sel,p.step),off=gl_WorkGroupID.x*2052;
+    float peak=-3.4e38;
+    for(uint t=i;t<n;t+=256)peak=max(peak,p.scores.v[off+t]);
+    buf[i]=peak;
+    barrier();
+    for(uint d=128;d>0;d>>=1){
+        if(i<d)buf[i]=max(buf[i],buf[i+d]);
+        barrier();
+    }
+    peak=buf[0];
+    barrier();
+    float z=0;
+    for(uint t=i;t<n;t+=256){
+        float w=exp(p.scores.v[off+t]-peak);
+        p.scores.v[off+t]=w;
+        z+=w;
+    }
+    buf[i]=z;
+    barrier();
+    for(uint d=128;d>0;d>>=1){
+        if(i<d)buf[i]+=buf[i+d];
+        barrier();
+    }
+    for(uint t=i;t<n;t+=256)p.scores.v[off+t]/=buf[0];
+}

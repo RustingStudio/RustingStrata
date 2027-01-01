@@ -1,0 +1,11 @@
+#version 460
+layout(local_size_x=256) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args { F32 partial; F32 pooled; } p;
+void main(){
+    uint j=gl_GlobalInvocationID.x,h=gl_WorkGroupID.y;
+    if(j>=1281)return;
+    float x=0;
+    for(uint r=0;r<17;r++)x+=p.partial.v[(h*17+r)*1281+j];
+    p.pooled.v[h*1281+j]=x;
+}

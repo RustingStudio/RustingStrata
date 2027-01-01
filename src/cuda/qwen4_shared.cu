@@ -30,9 +30,9 @@ extern "C" __global__ void shared_center(const H *src,const float *mean,float *o
     int col=blockIdx.y*256+threadIdx.x, pos=start+blockIdx.x;
     out[blockIdx.x*512+col]=to_float(src[pos*512+col])-(key?rotated(mean,col,pos):mean[col]);
 }
-extern "C" __global__ void shared_pack(const float *src,U *dst,int start) {
+extern "C" __global__ void shared_pack(const float *src,U *dst,int start,unsigned width) {
     int j=blockIdx.x*blockDim.x+threadIdx.x;
-    dst[(start-4)*blockDim.x+j]=quantize(src[2*j])|(quantize(src[2*j+1])<<4);
+    dst[(start-4)*width+j]=quantize(src[2*j])|(quantize(src[2*j+1])<<4);
 }
 __device__ float level(int v){return (v&15)*2-15;}
 extern "C" __global__ void shared_global(const U *src,float *dst,int start) {
@@ -59,12 +59,20 @@ __device__ U code(const U *global,const U *local,int p,int j) {
 
 // Fold the key decoder through the query once per head.
 extern "C" __global__ void shared_fold(const float *q,const float *wk,float *fold,int heads) {
-    int h=blockIdx.y,k=8*blockIdx.x+threadIdx.x/32,lane=threadIdx.x%32;
-    int g=h/(heads/2);
-    float v=0;
-    for(int i=lane;i<256;i+=32) v+=wk[k*512+g*256+i]*q[h*256+i];
-    v=sum32(v);
-    if(!lane) fold[h*1024+k]=v;
+    // Four query heads in a GQA group can reuse each decoder load.
+    int g=blockIdx.y%2, start=(blockIdx.y/2)*4, h=g*(heads/2)+start;
+    int k=8*blockIdx.x+threadIdx.x/32,lane=threadIdx.x%32;
+    float v[4]={};
+    for(int i=lane;i<256;i+=32){
+        float w=wk[k*512+g*256+i];
+        #pragma unroll
+        for(int r=0;r<4;r++)if(start+r<heads/2)v[r]+=w*q[(h+r)*256+i];
+    }
+    #pragma unroll
+    for(int r=0;r<4;r++)if(start+r<heads/2){
+        float x=sum32(v[r]);
+        if(!lane)fold[(h+r)*1024+k]=x;
+    }
 }
 // All query heads use the same RoPE angles at a selected position.
 extern "C" __global__ void shared_phases(const int *sel,const int *step,float2 *angles,int base){
@@ -81,26 +89,50 @@ extern "C" __global__ void shared_phases(const int *sel,const int *step,float2 *
 extern "C" __global__ void shared_scores(const float *q,const float *fold,const float *mean,
     const U *global,const U *local,const H *exact,const int *sel,const int *step,
     const float2 *angles,float *scores,int base,int heads){
-    int h=blockIdx.y,t=8*blockIdx.x+threadIdx.x/32,lane=threadIdx.x%32;
+    int t=8*blockIdx.x+threadIdx.x/32,lane=threadIdx.x%32;
     if(t>=count_selected(sel,step))return;
-    int g=h/(heads/2),p=cell(sel,t),r=exact_index(p,base);
-    float v=0;
+    int g=blockIdx.y%2,start=(blockIdx.y/2)*2,h=g*(heads/2)+start;
+    int p=cell(sel,t),r=exact_index(p,base);
+    bool next=start+1<heads/2;
+    float v=0,w=0;
     if(r>=0){
-        for(int i=lane;i<256;i+=32)v+=q[h*256+i]*to_float(exact[r*512+g*256+i]);
+        for(int i=lane;i<256;i+=32){
+            float x=to_float(exact[r*512+g*256+i]);
+            v+=q[h*256+i]*x;
+            if(next)w+=q[(h+1)*256+i]*x;
+        }
     }else{
+        // A pair of heads shares the gather, nibble conversion and RoPE.
+        #pragma unroll
         for(int j=lane;j<512;j+=32){
             U b=code(global,local,p,j);
-            v+=fold[h*1024+2*j]*level(b)+fold[h*1024+2*j+1]*level(b>>4);
+            float lo=level(b),hi=level(b>>4);
+            const float2 *row=(const float2*)fold+h*512+j;
+            v+=row[0].x*lo+row[0].y*hi;
+            if(next)w+=row[512].x*lo+row[512].y*hi;
         }
         float2 sc=angles[32*t+lane];
         const float *m=mean+g*256;
         const float *x=q+h*256;
-        v+=x[lane]*(m[lane]*sc.y-m[lane+32]*sc.x);
-        v+=x[lane+32]*(m[lane+32]*sc.y+m[lane]*sc.x);
-        for(int i=lane+64;i<256;i+=32)v+=x[i]*m[i];
+        float a=m[lane]*sc.y-m[lane+32]*sc.x;
+        float b=m[lane+32]*sc.y+m[lane]*sc.x;
+        v+=x[lane]*a;
+        v+=x[lane+32]*b;
+        if(next){
+            w+=x[256+lane]*a;
+            w+=x[256+lane+32]*b;
+        }
+        for(int i=lane+64;i<256;i+=32){
+            v+=x[i]*m[i];
+            if(next)w+=x[256+i]*m[i];
+        }
     }
     v=sum32(v);
-    if(!lane)scores[h*2052+t]=v*(1.f/16);
+    if(next)w=sum32(w);
+    if(!lane){
+        scores[h*2052+t]=v*(1.f/16);
+        if(next)scores[(h+1)*2052+t]=w*(1.f/16);
+    }
 }
 extern "C" __global__ void shared_softmax(float *scores,const int *sel,const int *step){
     int i=threadIdx.x,n=count_selected(sel,step);
@@ -130,23 +162,44 @@ extern "C" __global__ void shared_softmax(float *scores,const int *sel,const int
 // and the total probability assigned to historical rows.
 extern "C" __global__ void shared_pool(const float *scores,const U *global,const U *local,
     const H *exact,const int *sel,const int *step,float *partial,int base,int heads){
-    int h=blockIdx.y,g=h/(heads/2),i=threadIdx.x;
-    int begin=blockIdx.x*128,end=min(count_selected(sel,step),begin+128);
-    float a=0,b=0,c=0,d=0,y=0,mass=0;
-    for(int t=begin;t<end;t++){
-        int p=cell(sel,t),r=exact_index(p,base);
-        float w=scores[h*2052+t];
-        if(r>=0){y+=w*to_float(exact[r*512+g*256+i]);}
-        else {
+    int g=blockIdx.y%2,start=(blockIdx.y/2)*2,h=g*(heads/2)+start,i=threadIdx.x;
+    int begin=blockIdx.x*128,n=min(128,count_selected(sel,step)-begin);
+    bool next=start+1<heads/2;
+    // Load positions and probabilities in coalesced transactions once per split.
+    __shared__ int pos[128];
+    __shared__ float weight[2][128];
+    if(i<n){
+        pos[i]=cell(sel,begin+i);
+        weight[0][i]=scores[h*2052+begin+i];
+        if(next)weight[1][i]=scores[(h+1)*2052+begin+i];
+    }
+    __syncthreads();
+    float a[2]={},b[2]={},c[2]={},d[2]={},y[2]={},mass[2]={};
+    #pragma unroll 4
+    for(int t=0;t<n;t++){
+        int p=pos[t],r=exact_index(p,base);
+        if(r>=0){
+            float value=to_float(exact[r*512+g*256+i]);
+            y[0]+=weight[0][t]*value;
+            if(next)y[1]+=weight[1][t]*value;
+        }else{
             U l=code(global,local,p,i),u=code(global,local,p,256+i);
-            a+=w*level(l);b+=w*level(l>>4);c+=w*level(u);d+=w*level(u>>4);
-            mass+=w;
+            #pragma unroll
+            for(int j=0;j<2;j++)if(j==0 || next){
+                float w=weight[j][t];
+                a[j]+=w*level(l);b[j]+=w*level(l>>4);
+                c[j]+=w*level(u);d[j]+=w*level(u>>4);
+                mass[j]+=w;
+            }
         }
     }
-    float *dst=partial+(h*17+blockIdx.x)*1281;
-    dst[2*i]=a;dst[2*i+1]=b;dst[512+2*i]=c;dst[513+2*i]=d;
-    dst[1024+i]=y;
-    if(!i)dst[1280]=mass;
+    #pragma unroll
+    for(int j=0;j<2;j++)if(j==0 || next){
+        float *dst=partial+((h+j)*17+blockIdx.x)*1281;
+        dst[2*i]=a[j];dst[2*i+1]=b[j];dst[512+2*i]=c[j];dst[513+2*i]=d[j];
+        dst[1024+i]=y[j];
+        if(!i)dst[1280]=mass[j];
+    }
 }
 extern "C" __global__ void shared_merge(const float *partial,float *u){
     int j=blockIdx.x*256+threadIdx.x,h=blockIdx.y;
@@ -157,11 +210,18 @@ extern "C" __global__ void shared_merge(const float *partial,float *u){
 }
 extern "C" __global__ void shared_output(const float *u,const float *wv,const float *mean,
     const float *gate,float *out,int heads){
-    int h=blockIdx.y,g=h/(heads/2),i=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x%32;
-    const float *row=u+1281*h;
-    int j=g*256+i;
-    float v=0;
-    for(int k=lane;k<1024;k+=32)v+=row[k]*wv[1024*j+k];
-    v=sum32(v);
-    if(!lane)out[h*256+i]=(v+row[1280]*mean[j]+row[1024+i])/(1.f+expf(-gate[h*512+256+i]));
+    int g=blockIdx.y%2, start=(blockIdx.y/2)*4, h=g*(heads/2)+start;
+    int i=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x%32,j=g*256+i;
+    float v[4]={};
+    for(int k=lane;k<1024;k+=32){
+        float w=wv[1024*j+k];
+        #pragma unroll
+        for(int r=0;r<4;r++)if(start+r<heads/2)v[r]+=u[1281*(h+r)+k]*w;
+    }
+    #pragma unroll
+    for(int r=0;r<4;r++)if(start+r<heads/2){
+        float x=sum32(v[r]);
+        const float *row=u+1281*(h+r);
+        if(!lane)out[(h+r)*256+i]=(x+row[1280]*mean[j]+row[1024+i])/(1.f+expf(-gate[(h+r)*512+256+i]));
+    }
 }

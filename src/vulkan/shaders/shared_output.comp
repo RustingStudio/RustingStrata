@@ -1,0 +1,12 @@
+#version 460
+layout(local_size_x=256) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args { F32 pooled; F32 wv; F32 mean; F32 gate; F32 dst; uint heads; } p;
+void main(){
+    uint h=gl_WorkGroupID.y, i=gl_WorkGroupID.x*8+WARP, g=h/(p.heads/2), j=g*256+i;
+    uint off=1281*h;
+    float v=0;
+    for(uint k=LANE;k<1024;k+=32)v+=p.pooled.v[off+k]*p.wv.v[1024*j+k];
+    v=warp_sum(v);
+    if(LANE==0)p.dst.v[h*256+i]=(v+p.pooled.v[off+1280]*p.mean.v[j]+p.pooled.v[off+1024+i])/(1.0+exp(-p.gate.v[h*512+256+i]));
+}

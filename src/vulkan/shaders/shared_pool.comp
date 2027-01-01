@@ -1,0 +1,31 @@
+#version 460
+layout(local_size_x=256) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args {
+    F32 scores; U8 global_band; U8 pair_band; U16 exact_v;
+    I32 sel; I32 step; F32 partial; uint base; uint heads;
+} p;
+void main(){
+    uint h=gl_WorkGroupID.y,i=gl_LocalInvocationID.x,g=h/(p.heads/2);
+    uint start=gl_WorkGroupID.x*128,end=min(selected_count(p.sel,p.step),start+128);
+    vec4 acc=vec4(0);
+    float y=0,mass=0;
+    for(uint t=start;t<end;t++){
+        uint pos=cell(p.sel,t);
+        int r=exact_row(pos,p.base);
+        float w=p.scores.v[h*2052+t];
+        if(r>=0)y+=w*unpackHalf2x16(uint(p.exact_v.v[uint(r)*512+g*256+i])).x;
+        else{
+            uint a=code_at(p.global_band,p.pair_band,pos,i),b=code_at(p.global_band,p.pair_band,pos,256+i);
+            acc+=w*vec4(level(a),level(a>>4),level(b),level(b>>4));
+            mass+=w;
+        }
+    }
+    uint off=(h*17+gl_WorkGroupID.x)*1281;
+    p.partial.v[off+2*i]=acc.x;
+    p.partial.v[off+2*i+1]=acc.y;
+    p.partial.v[off+512+2*i]=acc.z;
+    p.partial.v[off+513+2*i]=acc.w;
+    p.partial.v[off+1024+i]=y;
+    if(i==0)p.partial.v[off+1280]=mass;
+}

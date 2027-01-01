@@ -1,0 +1,11 @@
+#version 460
+layout(local_size_x=256) in;
+#include "shared_kv.glsl"
+layout(push_constant) uniform Args { F32 q; F32 wk; F32 folded; uint heads; } p;
+void main(){
+    uint h=gl_WorkGroupID.y, k=gl_WorkGroupID.x*8+WARP, g=h/(p.heads/2);
+    float v=0;
+    for(uint i=LANE;i<256;i+=32) v+=p.wk.v[k*512+g*256+i]*p.q.v[h*256+i];
+    v=warp_sum(v);
+    if(LANE==0) p.folded.v[h*1024+k]=v;
+}
