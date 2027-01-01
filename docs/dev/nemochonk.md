@@ -74,7 +74,8 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 
 `perplexity` scores NemoChonk on the tokens `llama-perplexity` scores: BOS in front of the text and in place of each
 chunk's first token. `llama-perplexity --kl-divergence --kl-divergence-base FILE` reads its `--kld-base` file and
-compares llama.cpp's logits with this engine's over whole distributions.
+compares llama.cpp's logits with this engine's over whole distributions. How far the output is from Mistral's
+original model, and how to measure it, is in [comparisons.md](../results/comparisons.md#quality-vs-the-original-model-nemochonk-nano).
 
 `score` on 48 teacher-forced tokens after a 1024-token prompt gives the CPU's top token 48 times out of 48 with the
 prompt-chunk path (47 of 48 with the CPU path for the recurrent layers and attention); the mean gap of the top token's

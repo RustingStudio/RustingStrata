@@ -371,6 +371,47 @@ llama-perplexity -m M -f F -c 512 --kl-divergence --kl-divergence-base base.bin
 
 llama.cpp's batch and token-by-token modes differ by about 1.7% in top-token agreement on their own.
 
+## Quality vs the original model (NemoChonk Nano)
+
+This compares the output with Mistral's original model instead of another engine on the same GGUF. It uses the
+[quality suite](https://github.com/jesdga95/basalt/blob/main/docs/precision/quality-suite.md) of Basalt (MIT) and its published
+[reference](https://huggingface.co/datasets/jesdga/basalt-quality-v2): 417 conversations whose replies the original wrote in
+vLLM on an H200, with BF16 activations and K/V cache. `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL.gguf`, RX 9070 XT, Vulkan,
+RustingStrata 1.9.5, one run.
+
+| Metric | Result |
+|---|---:|
+| Conversations / scored positions | 417 / 491,059 |
+| Mean KLD (median) | 0.00162 +- 0.00005 (0.00009) |
+| Same top token | 98.74 +- 0.03% |
+| PPL ratio (RustingStrata / original) | 0.99992 +- 0.00008 |
+| RMS Δp | 1.75 +- 0.03% |
+
+```bash
+git clone https://github.com/jesdga95/basalt
+pip install numpy safetensors huggingface_hub
+hf download jesdga/basalt-quality-v2 mistral5-nano-preview/ref_mistral5_nano_assistant.safetensors --repo-type dataset --local-dir .
+REF=mistral5-nano-preview/ref_mistral5_nano_assistant.safetensors
+
+python3 basalt/tools/quality_suite/make_req.py $REF req.bin
+RADV_EXPERIMENTAL=transfer_queue STRATA_NEMO_FP8=1 STRATA_NEMO_FAST=1 rustingstrata score \
+  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf --gpu --backend vulkan --arena \
+  --ctx 36864 --chunk dynamic --vram-margin 1024 --threads 12 --request req.bin --logprobs test.bin
+python3 basalt/tools/quality_suite/score.py $REF test.bin
+```
+
+- This measures prefill. Each conversation runs as one prompt, and every position of the assistant's replies is scored. Decode
+  steps are not measured.
+- The KLD is computed over the original's most likely tokens, at most 256 a position, and one bucket for all others. The error
+  bars come from resampling whole conversations.
+- `STRATA_NEMO_FP8=1` rounds the BF16 matrices that the original stores in FP8. `STRATA_NEMO_FAST=1` rounds
+  differently from the default mode, which also runs this command but was not measured.
+- Basalt publishes a KLD of [0.00601](https://github.com/jesdga95/basalt/blob/main/docs/precision/mistral5.md) against the
+  same reference. It measures decode with another model file, so the two numbers are not directly comparable.
+- The KLD values against llama.cpp on this page have another reference and other text, so they are not comparable either.
+- `--smoke` for both scripts takes 21 of the conversations, for a quick check of a change. Compare its result only with other
+  `--smoke` runs.
+
 ## Inkling 2 Mini IQ4_NL (17.6 GB)
 
 - File: `Inkling-2-Mini-IQ4_NL.gguf`, architecture `inkling2_loop`, 26.07 B parameters.
