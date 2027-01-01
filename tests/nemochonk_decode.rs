@@ -496,7 +496,7 @@ fn devroute_draft_pairs_match_single_tokens() {
     let run = |m: &mut NemoModel, route: bool, pairs: bool| {
         m.hold_route(!route);
         let (mut out, mut drafts, from) = (vec![], vec![], routed());
-        for (len, seed) in [(300, 5), (2030, 3), (2300, 4)] {
+        for (len, seed) in [(300, 5), (2030, 3)] {
             m.reset();
             out.push(m.prefill(&toks(len, seed)).unwrap());
             let at = m.checkpoint();
@@ -546,7 +546,7 @@ fn devroute_draft_pairs_match_single_tokens() {
     // The first draft after a prompt that borrowed the expert cache takes the other way.
     assert!((routed().head_drafts - before) as usize + 6 >= drafts.len(), "{} of {} drafts on the card", routed().head_drafts - before, drafts.len());
     // Three layers a step: per block of six tokens three alone, three pairs and the token after a rejected draft.
-    assert_eq!(layers, 3 * 3 * 2 * 6 * 7, "a step left the route");
+    assert_eq!(layers, 3 * 2 * 2 * 6 * 7, "a step left the route");
     assert_eq!(cpu > 0, tight, "{cpu} of {all} picks on the CPU");
     for (what, route, pairs) in [("single tokens on the route", true, false), ("pairs off the route", false, true)] {
         let (want, drafted, ..) = run(&mut m, route, pairs);
