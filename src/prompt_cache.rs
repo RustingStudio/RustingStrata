@@ -8,8 +8,9 @@
 //! blob per state, deduped by content.
 //!
 //! Entry classes (policy namespaces, not security boundaries): `System` (system/developer prefix), `Shared`
-//! (observed common prefix, same owner only) and `Chat` (conversation continuation). Every entry carries its owner
-//! id; identical bytes under a different owner or layout never share an object.
+//! (reserved for future same-owner common-prefix classification; `Tier::from_snapshot` currently assigns `System` or
+//! `Chat`) and `Chat` (conversation continuation). Every entry carries its owner id; identical bytes under a
+//! different owner or layout never share an object.
 //!
 //! Eviction is `Policy::Lru` (oldest inserted first) or `Policy::Ranked` (a GDSF-style score: expected prefill
 //! milliseconds saved per reclaimable byte, tier-weighted; unhit entries score zero and fall back to insertion
@@ -630,7 +631,10 @@ impl Store {
         let mut hashes = e.blocks.clone();
         hashes.extend([e.tail, e.ckpt]);
         disk.put_obj(OBJ_ENTRY, entry_hash, &record)?;
-        disk.note_refs(entry_hash, &hashes)?;
+        if let Err(e) = disk.note_refs(entry_hash, &hashes) {
+            let _ = disk.remove_entry(entry_hash);
+            return Err(e);
+        }
         self.entries[i].disk_id = Some(entry_hash);
         Ok(())
     }
@@ -762,9 +766,10 @@ impl Store {
         }
         let expected_block = BLOCK_ROWS.checked_mul(row_bytes).context("prompt store block size overflow")?;
         let expected_tail = tail_rows.checked_mul(row_bytes).context("prompt store tail size overflow")?;
-        let expected_ckpt = e.layout.parts.iter()
-            .map(|p| 16usize.checked_add(p.slot.iter().sum::<usize>()).context("prompt store checkpoint size overflow"))
-            .sum::<anyhow::Result<usize>>()?;
+        let expected_ckpt = e.layout.parts.iter().try_fold(0usize, |acc, p| {
+            let slots = p.slot.iter().try_fold(0usize, |s, &len| s.checked_add(len))?;
+            acc.checked_add(16usize.checked_add(slots)?)
+        }).context("prompt store checkpoint size overflow")?;
         // Checkpoint first: small, and it carries the per-part ple_prev and slot buffers.
         let ckpt = self.data_for(OBJ_CKPT, e.ckpt)?;
         anyhow::ensure!(ckpt.len() == expected_ckpt, "invalid prompt store checkpoint length");
@@ -837,14 +842,17 @@ impl Store {
         let n = e.ids.len();
         anyhow::ensure!(n > 0 && !e.layout.parts.is_empty() && e.blocks.len() == n / BLOCK_ROWS,
             "invalid prompt store entry dimensions");
-        let expected_ckpt = e.layout.parts.iter().map(|p| 16usize.saturating_add(p.slot.iter().sum::<usize>())).sum::<usize>();
+        let expected_ckpt = e.layout.parts.iter().try_fold(0usize, |acc, p| {
+            let slots = p.slot.iter().try_fold(0usize, |s, &len| s.checked_add(len))?;
+            acc.checked_add(16usize.checked_add(slots)?)
+        }).context("prompt store checkpoint size overflow")?;
         anyhow::ensure!(self.data_for(OBJ_CKPT, e.ckpt)?.len() == expected_ckpt, "invalid prompt store checkpoint length");
         let row_bytes = e.layout.parts.iter().flat_map(|p| &p.kv).try_fold(0usize, |sum, len| {
             anyhow::ensure!(*len % n == 0, "invalid prompt store KV layout");
-            Ok::<_, anyhow::Error>(sum.saturating_add(*len / n))
+            sum.checked_add(*len / n).context("prompt store KV row width overflow")
         })?;
-        let expected_block = BLOCK_ROWS.saturating_mul(row_bytes);
-        let expected_tail = (n % BLOCK_ROWS).saturating_mul(row_bytes);
+        let expected_block = BLOCK_ROWS.checked_mul(row_bytes).context("prompt store block size overflow")?;
+        let expected_tail = (n % BLOCK_ROWS).checked_mul(row_bytes).context("prompt store tail size overflow")?;
         for &id in &e.blocks {
             anyhow::ensure!(self.data_for(OBJ_BLOCK, id)?.len() == expected_block, "invalid prompt store block length");
         }
@@ -875,8 +883,15 @@ impl Store {
         self.admitted = self.admitted.saturating_add(1);
         let mut persist = self.disk.is_some();
         let n = s.ids.len();
+        // Encode structural layout boundaries (owner, cvec, part count, per-part vector count, and per-row widths)
+        // so two layouts with identical flattened byte counts but different part/vector boundaries never share blobs.
         let mut tag = s.owner.to_le_bytes().to_vec();
-        for p in &layout.parts { for &len in &p.kv { tag.extend_from_slice(&(len / n).to_le_bytes()); } }
+        tag.push(u8::from(s.cvec));
+        tag.extend_from_slice(&(layout.parts.len() as u64).to_le_bytes());
+        for p in &layout.parts {
+            tag.extend_from_slice(&(p.kv.len() as u64).to_le_bytes());
+            for &len in &p.kv { tag.extend_from_slice(&(len / n).to_le_bytes()); }
+        }
         let nb = n / BLOCK_ROWS;
         let mut blocks = Vec::with_capacity(nb);
         let mut prev: Option<u64> = None;
@@ -916,12 +931,19 @@ impl Store {
             }}
         }
         let mut cblob = Vec::new();
+        let mut ctag = s.owner.to_le_bytes().to_vec();
+        ctag.push(u8::from(s.cvec));
+        ctag.extend_from_slice(&(layout.parts.len() as u64).to_le_bytes());
         for p in &s.parts {
             cblob.extend_from_slice(&p.ple_prev[0].to_le_bytes());
             cblob.extend_from_slice(&p.ple_prev[1].to_le_bytes());
-            for d in &p.slot { cblob.extend_from_slice(d); }
+            ctag.extend_from_slice(&(p.slot.len() as u64).to_le_bytes());
+            for d in &p.slot {
+                ctag.extend_from_slice(&(d.len() as u64).to_le_bytes());
+                cblob.extend_from_slice(d);
+            }
         }
-        let (ckpt, add) = intern(&mut self.ckpts, CKPT_SALT, &s.owner.to_le_bytes(), None, &cblob);
+        let (ckpt, add) = intern(&mut self.ckpts, CKPT_SALT, &ctag, None, &cblob);
         self.bytes += add;
         if persist {
             if let Some(disk) = &self.disk { if let Err(e) = disk.put_obj(OBJ_CKPT, ckpt, &cblob) {
@@ -941,10 +963,14 @@ impl Store {
             hashes.extend([entry.tail, entry.ckpt]);
             let record = serialize_entry(&entry);
             let entry_hash = disk_id_of(&entry);
-            if disk.put_obj(OBJ_ENTRY, entry_hash, &record).is_ok() && disk.note_refs(entry_hash, &hashes).is_ok() {
-                entry.disk_id = Some(entry_hash);
+            if disk.put_obj(OBJ_ENTRY, entry_hash, &record).is_ok() {
+                if disk.note_refs(entry_hash, &hashes).is_ok() {
+                    entry.disk_id = Some(entry_hash);
+                } else {
+                    let _ = disk.remove_entry(entry_hash);
+                    let _ = disk.gc();
+                }
             } else {
-                let _ = disk.remove_entry(entry_hash);
                 let _ = disk.gc();
             }
           }
@@ -961,6 +987,7 @@ impl Store {
             // recording decrements so a crash cannot resurrect an entry whose
             // references were already released.
             disk.remove_entry(id)?;
+            disk.remove_stats(e.generation);
             disk.note_unrefs(&hashes)?;
         }
         if e.resident {
@@ -1226,6 +1253,7 @@ fn decode_stats(b: &[u8]) -> Option<StatsSidecar> {
     let estimated = f64::from_le_bytes(b[38..46].try_into().ok()?);
     let consecutive = u16::from_le_bytes(b[46..48].try_into().ok()?);
     let cksum = u64::from_le_bytes(b[48..56].try_into().ok()?);
+    if !estimated.is_finite() || estimated < 0.0 { return None; }
     if crate::gguf::fnv1a64(&b[..48]) != cksum { return None; }
     Some(StatsSidecar { hits, last_access, tokens_reused, observations, estimated_prefill_ms_saved: estimated, consecutive_hits: consecutive })
 }
@@ -1281,22 +1309,25 @@ fn deserialize_entry(b: &[u8]) -> Option<Entry> {
     let cvec = *r.take(1)?.first()? != 0;
     let tier = match *r.take(1)?.first()? { 0 => Tier::System, 1 => Tier::Shared, 2 => Tier::Chat, _ => return None };
     let n_ids = r.u32()? as usize;
-    if n_ids == 0 || n_ids > 1_000_000 { return None; }
+    if n_ids == 0 || n_ids > 1_000_000 || n_ids.checked_mul(4)? > b.len().saturating_sub(r.i) { return None; }
     let mut ids = Vec::with_capacity(n_ids);
     for _ in 0..n_ids { ids.push(r.u32()?); }
     let n_parts = r.u32()? as usize;
-    if n_parts > 4096 { return None; }
+    if n_parts == 0 || n_parts > 4096 || n_parts.checked_mul(8)? > b.len().saturating_sub(r.i) { return None; }
     let mut parts = Vec::with_capacity(n_parts);
     for _ in 0..n_parts {
-        let ns = r.u32()? as usize; if ns > 4096 { return None; }
+        let ns = r.u32()? as usize;
+        if ns > 4096 || ns.checked_mul(8)? > b.len().saturating_sub(r.i) { return None; }
         let mut slot = Vec::with_capacity(ns);
         for _ in 0..ns { slot.push(usize::try_from(r.u64()?).ok()?); }
-        let nk = r.u32()? as usize; if nk > 4096 { return None; }
+        let nk = r.u32()? as usize;
+        if nk > 4096 || nk.checked_mul(8)? > b.len().saturating_sub(r.i) { return None; }
         let mut kv = Vec::with_capacity(nk);
         for _ in 0..nk { kv.push(usize::try_from(r.u64()?).ok()?); }
         parts.push(PartLayout { ple_prev: [0, 0], slot, kv });
     }
-    let nb = r.u32()? as usize; if nb > n_ids / BLOCK_ROWS { return None; }
+    let nb = r.u32()? as usize;
+    if nb != n_ids / BLOCK_ROWS || nb.checked_mul(8)? > b.len().saturating_sub(r.i) { return None; }
     let mut blocks = Vec::with_capacity(nb);
     for _ in 0..nb { blocks.push(r.u64()?); }
     let tail = r.u64()?; let ckpt = r.u64()?;
@@ -2137,5 +2168,218 @@ mod tests {
         st.evict_to(one).unwrap(); // budget fits exactly one entry
         assert!(st.iter().any(|e| e.owner == 2), "hit entry survives eviction");
         assert!(!st.iter().any(|e| e.owner == 1), "older unhit entry evicted first");
+    }
+
+    #[test]
+    fn incompatible_part_layouts_do_not_share_kv_or_ckpt_objects() {
+        let mut st = Store::new();
+        let n = 16;
+        // Layout A: 1 part with 2 KV vectors of width 16 and 2 slot buffers of len 2.
+        let a = Snapshot {
+            ids: ids(n), owner: 1, sys: false, cvec: false,
+            parts: vec![PartSnap {
+                ple_prev: [0, 0],
+                slot: vec![vec![5u8; 2], vec![5u8; 2]],
+                kv: vec![vec![9u8; n as usize * 16], vec![9u8; n as usize * 16]],
+            }],
+        };
+        // Layout B: 2 parts each with 1 KV vector of width 16 and 1 slot buffer of len 2 (same flattened KV bytes!).
+        let b = Snapshot {
+            ids: ids(n), owner: 1, sys: false, cvec: false,
+            parts: vec![
+                PartSnap { ple_prev: [0, 0], slot: vec![vec![5u8; 2]], kv: vec![vec![9u8; n as usize * 16]] },
+                PartSnap { ple_prev: [0, 0], slot: vec![vec![5u8; 2]], kv: vec![vec![9u8; n as usize * 16]] },
+            ],
+        };
+        st.push(a.clone()).unwrap();
+        st.push(b.clone()).unwrap();
+        let eb = st.get(0).unwrap();
+        let ea = st.get(1).unwrap();
+        assert_ne!(ea.blocks[0], eb.blocks[0], "different part/vec boundaries must not share KV blocks");
+        assert_ne!(ea.tail, eb.tail, "different part/vec boundaries must not share tails");
+        assert_ne!(ea.ckpt, eb.ckpt, "different part/slot boundaries must not share checkpoints");
+        assert_same_parts(&st.restore(ea).unwrap(), &a.parts);
+        assert_same_parts(&st.restore(eb).unwrap(), &b.parts);
+    }
+
+    #[test]
+    fn malformed_descriptor_lengths_rejected_safely() {
+        use super::deserialize_entry;
+        // Tiny buffer claiming 1_000_000 token ids.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"STRPCE02");
+        bad.extend_from_slice(&0u64.to_le_bytes()); // owner
+        bad.extend_from_slice(&[0u8, 0u8, 2u8]); // sys, cvec, tier=Chat
+        bad.extend_from_slice(&1_000_000u32.to_le_bytes()); // n_ids
+        assert!(deserialize_entry(&bad).is_none());
+
+        // Zero parts.
+        let mut zero_parts = Vec::new();
+        zero_parts.extend_from_slice(b"STRPCE02");
+        zero_parts.extend_from_slice(&0u64.to_le_bytes());
+        zero_parts.extend_from_slice(&[0u8, 0u8, 2u8]);
+        zero_parts.extend_from_slice(&1u32.to_le_bytes());
+        zero_parts.extend_from_slice(&42u32.to_le_bytes());
+        zero_parts.extend_from_slice(&0u32.to_le_bytes()); // n_parts = 0
+        assert!(deserialize_entry(&zero_parts).is_none());
+
+        // Wrong block count (claims 0 blocks for 16 tokens).
+        let mut bad_nb = Vec::new();
+        bad_nb.extend_from_slice(b"STRPCE02");
+        bad_nb.extend_from_slice(&0u64.to_le_bytes());
+        bad_nb.extend_from_slice(&[0u8, 0u8, 2u8]);
+        bad_nb.extend_from_slice(&16u32.to_le_bytes());
+        for i in 0..16u32 { bad_nb.extend_from_slice(&i.to_le_bytes()); }
+        bad_nb.extend_from_slice(&1u32.to_le_bytes()); // n_parts = 1
+        bad_nb.extend_from_slice(&0u32.to_le_bytes()); // ns = 0
+        bad_nb.extend_from_slice(&0u32.to_le_bytes()); // nk = 0
+        bad_nb.extend_from_slice(&0u32.to_le_bytes()); // nb = 0 (must be 1)
+        assert!(deserialize_entry(&bad_nb).is_none());
+    }
+
+    #[test]
+    fn fault_injection_preserves_old_entry_at_every_stage() {
+        use super::disk::FailPoint;
+        let fps = [
+            FailPoint::PutBlock,
+            FailPoint::PutTail,
+            FailPoint::PutCkpt,
+            FailPoint::PutEntry,
+            FailPoint::NoteRefs,
+        ];
+        for fp in fps {
+            let dir = std::env::temp_dir().join(format!("strata-pc-fault-{fp:?}-{}-{:?}", std::process::id(), std::thread::current().id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let a = snap(1, &ids(17), &[5u8; 17]);
+            let b = snap(1, &ids(33), &[6u8; 33]);
+            {
+                let mut st = Store::with_disk(&dir).unwrap();
+                st.insert(a.clone()).unwrap();
+                let a_disk_id = st.get(0).unwrap().disk_id.expect("A persisted");
+                st.disk.as_ref().unwrap().set_fail_once(Some(fp));
+                st.insert(b.clone()).unwrap();
+                assert!(st.get(0).unwrap().disk_id.is_none(), "failed replacement ({fp:?}) must not claim disk commit");
+                assert!(dir.join("entries").join(format!("{a_disk_id:016x}")).exists(),
+                    "old descriptor must survive fault {fp:?}");
+            }
+            let st = Store::with_disk(&dir).unwrap();
+            assert_eq!(st.len(), 1, "old entry survives restart after fault {fp:?}");
+            assert_eq!(st.get(0).unwrap().ids, ids(17));
+            assert_same_parts(&st.restore(st.get(0).unwrap()).unwrap(), &a.parts);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn corrupt_stats_sidecar_ignored_without_losing_entry() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-bad-stats-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = snap(7, &ids(17), &[3u8; 17]);
+        let entry_gen = {
+            let mut st = Store::with_disk(&dir).unwrap();
+            st.insert(s.clone()).unwrap();
+            let g = st.get(0).unwrap().generation;
+            st.hit(0, 17).unwrap();
+            st.flush_to_disk().unwrap();
+            g
+        };
+        // Overwrite sidecar with a valid checksum but NaN score.
+        let mut bad = super::StatsSidecar {
+            hits: 99,
+            last_access: 999,
+            tokens_reused: 999,
+            observations: 5,
+            estimated_prefill_ms_saved: f64::NAN,
+            consecutive_hits: 3,
+        };
+        let encoded = super::encode_stats(&bad);
+        std::fs::write(dir.join("stats").join(format!("{entry_gen:016x}")), &encoded).unwrap();
+        let st = Store::with_disk(&dir).unwrap();
+        assert_eq!(st.len(), 1, "KV entry must survive corrupt stats sidecar");
+        assert_eq!(st.get(0).unwrap().stats.hits, 0, "NaN stats sidecar must be rejected");
+        assert_same_parts(&st.restore(st.get(0).unwrap()).unwrap(), &s.parts);
+        // Oversized sidecar must also be rejected.
+        bad.estimated_prefill_ms_saved = 1.0;
+        let mut big = super::encode_stats(&bad);
+        big.extend_from_slice(&[0u8; 16]);
+        std::fs::write(dir.join("stats").join(format!("{entry_gen:016x}")), &big).unwrap();
+        drop(st);
+        let st = Store::with_disk(&dir).unwrap();
+        assert_eq!(st.len(), 1);
+        assert_eq!(st.get(0).unwrap().stats.hits, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_sidecar_removed_on_entry_removal() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-stats-rm-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = Store::with_disk(&dir).unwrap();
+        st.insert(snap(1, &ids(17), &[2u8; 17])).unwrap();
+        let entry_gen = st.get(0).unwrap().generation;
+        st.flush_to_disk().unwrap();
+        let path = dir.join("stats").join(format!("{entry_gen:016x}"));
+        assert!(path.exists());
+        st.remove(0).unwrap();
+        assert!(!path.exists(), "stats sidecar must be deleted when its entry is removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_disk_budget_reduction_enforced() {
+        let dir = std::env::temp_dir().join(format!("strata-pc-runtime-budget-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = Store::with_disk(&dir).unwrap().with_policy(Policy::Lru).with_disk_mb(8192);
+        let mut big_a = snap_slot(1, &ids(16), &[1u8; 16], 1);
+        big_a.parts[0].slot = vec![vec![1u8; 700_000]];
+        let mut big_b = snap_slot(2, &ids(16), &[2u8; 16], 2);
+        big_b.parts[0].slot = vec![vec![2u8; 700_000]];
+        st.insert(big_a).unwrap();
+        st.insert(big_b).unwrap();
+        assert!(st.disk_bytes() > 1 << 20);
+        let dropped = st.set_disk_mb(1).unwrap();
+        assert!(dropped >= 1);
+        assert!(st.disk_bytes() <= 1 << 20);
+        assert!(st.iter().any(|e| e.owner == 2), "newest entry survives runtime budget shrink");
+        assert!(!st.iter().any(|e| e.owner == 1), "oldest entry evicted on runtime budget shrink");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_coding_workflow_sessions_multi_sys_compaction() {
+        let mut st = Store::new().with_policy(Policy::Ranked);
+        // Two distinct system prompts (e.g. coding agent A vs review agent B).
+        let sys_a_ids: Vec<u32> = (1000..1016).collect();
+        let sys_b_ids: Vec<u32> = (2000..2016).collect();
+        let mut sys_a = snap_slot(1, &sys_a_ids, &[0xA1; 16], 1);
+        sys_a.sys = true;
+        let mut sys_b = snap_slot(1, &sys_b_ids, &[0xB1; 16], 2);
+        sys_b.sys = true;
+        st.insert(sys_a.clone()).unwrap();
+        st.insert(sys_b.clone()).unwrap();
+        // Session 1 extends sys_a (exact 32 rows -> empty tail).
+        let mut s1_ids = sys_a_ids.clone();
+        s1_ids.extend(3000..3016);
+        let s1 = snap_slot(1, &s1_ids, &[vec![0xA1; 16], vec![0x11; 16]].concat(), 3);
+        st.insert(s1.clone()).unwrap();
+        // Session 2 extends sys_b with partial tail (35 rows).
+        let mut s2_ids = sys_b_ids.clone();
+        s2_ids.extend(4000..4019);
+        let s2 = snap_slot(1, &s2_ids, &[vec![0xB1; 16], vec![0x22; 19]].concat(), 4);
+        st.insert(s2.clone()).unwrap();
+        // Both system prompts survive (neither shadowed by its longer session).
+        assert!(st.iter().any(|e| e.sys && e.ids == sys_a_ids));
+        assert!(st.iter().any(|e| e.sys && e.ids == sys_b_ids));
+        // Compaction: session 1 is shortened to sys_a + 16 compacted rows; sys_a stays reusable!
+        let mut s1_comp_ids = sys_a_ids.clone();
+        s1_comp_ids.extend(5000..5016);
+        let s1_comp = snap_slot(1, &s1_comp_ids, &[vec![0xA1; 16], vec![0x33; 16]].concat(), 5);
+        st.insert(s1_comp.clone()).unwrap();
+        let e_sys_a = st.iter().find(|e| e.sys && e.ids == sys_a_ids).unwrap();
+        let e_s1_comp = st.iter().find(|e| e.ids == s1_comp_ids).unwrap();
+        assert_eq!(e_sys_a.blocks[0], e_s1_comp.blocks[0], "compacted session reuses system prefix block");
+        assert_same_parts(&st.restore(e_sys_a).unwrap(), &sys_a.parts);
+        assert_same_parts(&st.restore(e_s1_comp).unwrap(), &s1_comp.parts);
+        assert_same_parts(&st.restore(st.iter().find(|e| e.ids == s2_ids).unwrap()).unwrap(), &s2.parts);
     }
 }

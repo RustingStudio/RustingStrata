@@ -52,6 +52,17 @@ pub const OBJ_TAIL: u8 = 1;
 pub const OBJ_CKPT: u8 = 2;
 pub const OBJ_ENTRY: u8 = 3;
 
+/// Deterministic fault-injection points for unit tests.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FailPoint {
+    PutBlock,
+    PutTail,
+    PutCkpt,
+    PutEntry,
+    NoteRefs,
+}
+
 /// Exclusive writer lock. `create_new` is atomic on local filesystems, so a second process cannot race an
 /// immutable-object rename. A stale lock after a crash fails closed with a useful message.
 struct WriterLock { path: PathBuf, file: File }
@@ -99,6 +110,8 @@ pub struct DiskStore {
     _lock: WriterLock,
     /// Running write-byte counter.
     bytes_written: Mutex<u64>,
+    #[cfg(test)]
+    fail_once: Mutex<Option<FailPoint>>,
 }
 
 impl DiskStore {
@@ -140,6 +153,8 @@ impl DiskStore {
             meta: Mutex::new(meta),
             _lock: lock,
             bytes_written,
+            #[cfg(test)]
+            fail_once: Mutex::new(None),
         })
         .and_then(|store| {
             if needs_upgrade { store.write_meta()?; }
@@ -183,9 +198,19 @@ impl DiskStore {
                 }
             }
         }
+        if let Ok(rd) = fs::read_dir(dir.join("stats")) {
+            for item in rd.flatten() {
+                let name = item.file_name();
+                if let Some(s) = name.to_str() && s.ends_with(".tmp") {
+                    let _ = fs::remove_file(item.path());
+                }
+            }
+        }
     }
 
     /// Reconcile logical payload accounting after an unclean exit or a partial metadata update.
+    /// Counts object payloads in `blocks`, `tails`, `ckpts`, and `entries` (file size minus the 24-byte header).
+    /// Small control files (`meta`, `writer.lock`, and `stats/` sidecars) are excluded from this payload budget.
     fn measure_disk_bytes(dir: &Path) -> anyhow::Result<u64> {
         let mut total = 0u64;
         for sub in ["blocks", "tails", "ckpts", "entries"] {
@@ -229,9 +254,34 @@ impl DiskStore {
         dir.join(sub).join(format!("{:016x}", hash))
     }
 
+    #[cfg(test)]
+    pub fn set_fail_once(&self, fp: Option<FailPoint>) {
+        *self.fail_once.lock().unwrap() = fp;
+    }
+
+    #[cfg(test)]
+    fn take_fault(&self, fp: FailPoint) -> anyhow::Result<()> {
+        let mut slot = self.fail_once.lock().unwrap();
+        if *slot == Some(fp) {
+            *slot = None;
+            bail!("injected fault: {fp:?}");
+        }
+        Ok(())
+    }
+
     /// Write an immutable object file (tmp + fsync + rename). Returns whether
     /// the file was newly created. `hash` is the RAM store's content address.
     pub fn put_obj(&self, kind: u8, hash: u64, data: &[u8]) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        {
+            let fp = match kind {
+                OBJ_BLOCK => FailPoint::PutBlock,
+                OBJ_TAIL => FailPoint::PutTail,
+                OBJ_CKPT => FailPoint::PutCkpt,
+                _ => FailPoint::PutEntry,
+            };
+            self.take_fault(fp)?;
+        }
         let _write = self.write_gate.lock().unwrap();
         let path = Self::obj_path(&self.dir, kind, hash);
 
@@ -296,6 +346,7 @@ impl DiskStore {
             Ok(m) => {
                 let payload_bytes = m.len().saturating_sub(24);
                 fs::remove_file(&path)?;
+                #[cfg(unix)]
                 if let Some(parent) = path.parent() { if let Ok(d) = File::open(parent) { d.sync_all()?; } }
                 let mut meta = self.meta.lock().unwrap();
                 meta.disk_bytes = meta.disk_bytes.saturating_sub(payload_bytes);
@@ -395,6 +446,8 @@ impl DiskStore {
     /// data itself must already be on disk or in RAM. Reference counts are in memory; committed descriptors are the
     /// authoritative source on recovery.
     pub fn note_refs(&self, _entry_hash: u64, obj_hashes: &[u64]) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.take_fault(FailPoint::NoteRefs)?;
         for &oh in obj_hashes { self.inc_ref(oh); }
         Ok(())
     }
@@ -422,7 +475,16 @@ impl DiskStore {
             f.into_inner()?.sync_all()?;
         }
         fs::rename(&tmp, &path).with_context(|| format!("cannot rename stats sidecar for generation {generation:016x}"))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(df) = File::open(parent) { let _ = df.sync_all(); }
+        }
         Ok(())
+    }
+
+    /// Remove a ranking sidecar when its entry is released. Missing files are ignored.
+    pub fn remove_stats(&self, generation: u64) {
+        let _ = fs::remove_file(self.stats_path(generation));
     }
 
     /// Read a ranking sidecar. A missing or corrupt sidecar is a cache miss for popularity,
@@ -432,7 +494,7 @@ impl DiskStore {
         match File::open(&path) {
             Ok(f) => {
                 let file_len = match f.metadata() { Ok(m) => m.len(), Err(_) => return Ok(None) };
-                if file_len < 56 { return Ok(None); }
+                if file_len != 56 { return Ok(None); }
                 let mut r = BufReader::new(f);
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(file_len as usize).context("stats sidecar too large")?;

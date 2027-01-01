@@ -5318,44 +5318,67 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Install a parked state whose objects were already materialised by `cache_begin`.
-    /// Failure-atomic: validates before modifying live state, keeps the entry pinned during the operation,
-    /// and only removes it after the new state is successfully installed.
+    /// Failure-atomic: Validate -> Prepare -> Transfer -> Restore -> Commit.
+    /// Existing checkpoints stay intact and the target entry stays pinned until Commit;
+    /// any failure before Commit unpins the target entry without silently dropping live checkpoints.
     fn unpark_with_parts(&mut self, i: usize, parts: Vec<crate::prompt_cache::PartSnap>) -> anyhow::Result<()> {
-        // Validate: entry exists and layout fits before modifying anything.
-        let (n, owner, ids, cvec) = {
+        // 1. Validate: entry exists and layout fits before modifying anything.
+        let (n, owner, ids, cvec, entry_gen) = {
             let e = self.parked.get(i).ok_or_else(|| anyhow::anyhow!("no parked state {i}"))?;
             ensure!(self.layout_fits(e), "saved state does not fit this model's buffers");
-            (e.ids.len(), e.owner, e.ids.clone(), e.cvec)
+            (e.ids.len(), e.owner, e.ids.clone(), e.cvec, e.generation)
         };
-        // Pin the entry so it's not evicted during the operation.
-        let entry_gen = self.parked.get(i).unwrap().generation;
+        // 2. Prepare: pin target by generation; unpin on any early error.
         self.parked.pin(i);
-        // Clear checkpoints after validation, before any destructive operations.
-        self.checkpoints.clear();
-        // Park the current conversation (this inserts the current state into the cache at index 0).
-        // If this fails, the entry we want to unpark is still in the cache and pinned.
-        self.park_conversation()?;
-        // The entry we want to unpark may have shifted due to the insert at 0 and shadow rules.
-        // Generation identity is exact even across push() duplicates of the same content.
-        let target_idx = self.parked.iter().position(|e| e.generation == entry_gen)
-            .or_else(|| self.parked.iter().position(|e| e.ids == ids && e.owner == owner && e.cvec == cvec))
-            .ok_or_else(|| anyhow::anyhow!("entry {i} vanished during park_conversation"))?;
-        self.kv_need(self.cur, n)?;
-        // A slot that never saved has no buffers to take the state yet.
-        if self.saved.is_empty() { self.save_state()?; }
-        let mut q = Some(&mut *self);
-        for c in parts {
-            let Some(m) = q else { break };
-            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
-            (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner, m.saved_cvec) = (n, c.ple_prev, ids.clone(), owner, cvec);
-            q = m.next.as_deref_mut();
+        let unpin_gen = |store: &mut Store, g: u64| {
+            let idx = store.iter().position(|e| e.generation == g);
+            if let Some(idx) = idx { store.unpin(idx); }
+        };
+        if let Err(e) = self.park_conversation() {
+            unpin_gen(&mut self.parked, entry_gen);
+            return Err(e);
         }
+        let target_idx = self.parked.iter().position(|e| e.generation == entry_gen);
+        if let Err(e) = self.kv_need(self.cur, n) {
+            unpin_gen(&mut self.parked, entry_gen);
+            return Err(e);
+        }
+        // A slot that never saved has no buffers to take the state yet.
+        if self.saved.is_empty() {
+            if let Err(e) = self.save_state() {
+                unpin_gen(&mut self.parked, entry_gen);
+                return Err(e);
+            }
+        }
+        // 3. Transfer
+        let transfer = (|| -> anyhow::Result<()> {
+            let mut q = Some(&mut *self);
+            for c in parts {
+                let Some(m) = q else { break };
+                for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
+                for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+                (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner, m.saved_cvec) = (n, c.ple_prev, ids.clone(), owner, cvec);
+                q = m.next.as_deref_mut();
+            }
+            Ok(())
+        })();
+        if let Err(e) = transfer {
+            unpin_gen(&mut self.parked, entry_gen);
+            return Err(e);
+        }
+        // 4. Restore
+        if let Err(e) = self.restore_state() {
+            unpin_gen(&mut self.parked, entry_gen);
+            return Err(e);
+        }
+        // 5. Commit: only now clear checkpoints, unpin, and remove the target entry (if `park_conversation`
+        // did not already replace it via shadow rules).
+        self.checkpoints.clear();
         self.reply_kept = false;
-        self.restore_state()?;
-        // Commit: only now remove the original entry and unpin.
-        self.parked.unpin(target_idx);
-        self.parked.remove(target_idx)?;
+        if let Some(idx) = target_idx {
+            self.parked.unpin(idx);
+            self.parked.remove(idx)?;
+        }
         Ok(())
     }
 

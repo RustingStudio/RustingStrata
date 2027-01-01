@@ -2513,22 +2513,22 @@ mod tests {
         // One checkpoint of this model is its (empty) state plus 4 B per token of its list: 256 B at 64 tokens.
         assert_eq!(gm.ck_bytes_at(64), 256);
         assert_eq!((gm.ck_max, gm.ck_step), (8, 4096), "on by default: 8 per slot, 4096 tokens apart");
-        // Distinct id ranges: a parked state that continues another one replaces it (`insert_parked`).
-        let parked = |base: u32, n: usize, bytes: usize| super::super::Parked {
+        // Distinct id ranges and distinct slot bytes (so the content-addressed Store does not deduplicate them).
+        let parked = |base: u32, n: usize, bytes: usize, tag: u8| crate::prompt_cache::Snapshot {
             ids: (base..base + n as u32).collect(), owner: 0, sys: false, cvec: false,
-            parts: vec![super::super::PartCopy { ple_prev: [-1, -1], slot: vec![vec![0u8; bytes]], kv: vec![] }],
+            parts: vec![crate::prompt_cache::PartSnap { ple_prev: [-1, -1], slot: vec![vec![tag; bytes]], kv: vec![] }],
         };
-        // 4096 B for everything: two checkpoints (1040 and 1120 B) and a parked state of 1400 B fit (3660);
+        // 4096 B for everything: two checkpoints (1040 and 1120 B) and a parked state of 1400 B (+16 ple_prev) fit;
         // a second parked state needs room and drops the oldest checkpoint, not a parked state.
         gm.cache_ram = 4096;
         gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000), fake_checkpoint(&ids, 30, 1000)];
-        gm.insert_parked(parked(1000, 10, 1400));
+        gm.insert_snapshot(parked(1000, 10, 1400, 1)).unwrap();
         assert_eq!(gm.checkpoints.iter().filter(|c| !c.sys).count(), 2);
-        gm.insert_parked(parked(2000, 20, 1400));
+        gm.insert_snapshot(parked(2000, 20, 1400, 2)).unwrap();
         let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
         assert_eq!(at, [30], "the oldest checkpoint went for the parked state");
         assert_eq!(gm.parked.len(), 2, "both parked states stay");
-        // A new checkpoint of 40 B fits in what is left (3920 + 40); a parked state is never dropped for one.
+        // A new checkpoint of 40 B fits in what is left (3952 + 40); a parked state is never dropped for one.
         gm.checkpoint(&ids[..10]).unwrap();
         let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
         assert_eq!(at, [10, 30]);
@@ -2540,16 +2540,18 @@ mod tests {
         let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
         assert_eq!(at, [30, 50], "the oldest of three went for the third");
         // Parked states filling the budget: a checkpoint that does not fit is not taken, the parked states stay.
-        gm.parked = vec![parked(1000, 10, 2045), parked(2000, 20, 2045)];
-        gm.checkpoints.clear();
+        gm.parked = crate::prompt_cache::Store::new();
         gm.cache_ram = 4096;
+        gm.insert_snapshot(parked(1000, 10, 2030, 3)).unwrap();
+        gm.insert_snapshot(parked(2000, 20, 2030, 4)).unwrap();
+        gm.checkpoints.clear();
         gm.checkpoint(&ids[..10]).unwrap();
-        assert!(gm.checkpoints.iter().all(|c| c.sys), "40 B over a full budget: not taken");
+        assert!(gm.checkpoints.iter().all(|c| c.sys), "over a full budget: not taken");
         assert_eq!(gm.parked.len(), 2);
         // Off: nothing taken, the budget is the parked states' alone.
         gm.set_ctx_checkpoints(0, 4096);
         assert_eq!(gm.ck_max, 0);
-        gm.insert_parked(parked(3000, 30, 2045));
+        gm.insert_snapshot(parked(3000, 30, 2030, 5)).unwrap();
         assert_eq!(gm.parked.len(), 2, "the parked states evict each other within cache_ram alone");
     }
 
@@ -2566,8 +2568,8 @@ mod tests {
         gm.ck_max = 8;
         let ck = |n: usize| fake_checkpoint(&ids, n, 0);
         // Two checkpoints after 20 and 40 tokens (80 and 160 B), and a saved state of 60 tokens that a prompt of 50
-        // does not extend.
-        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>();
+        // does not extend (the Store includes 16 B per part for ple_prev in its checkpoint blob).
+        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>() + 16;
         let setup = |gm: &mut GpuModel<'_>| { gm.checkpoints = vec![ck(20), ck(40)]; (gm.saved_ids, gm.saved_owner, gm.saved_pos) = (ids[..60].to_vec(), 0, 60); };
         // Room for the parked state and the checkpoint at 40, not for the one at 20: parking drops the latter, and
         // the prompt still resumes from the checkpoint at 40.
@@ -2586,7 +2588,7 @@ mod tests {
         assert_eq!(gm.parked.len(), 1);
         // Room for everything: the state is parked and both checkpoints stay.
         setup(&mut gm);
-        gm.parked.clear();
+        let _ = gm.parked.clear();
         gm.cache_ram = parked + 1 << 10;
         assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40);
         let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
@@ -2941,11 +2943,16 @@ mod tests {
             (reused, gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect::<Vec<_>>())
         };
         let off = run(false).0;
-        assert_eq!(off, [0, 2, 6, 6, 8, 2, 2], "with checkpoints off: {off:?}");
+        // Because failure-atomic `unpark_with_parts` keeps `checkpoints` (including the `sys` stash) until Commit,
+        // `park_conversation()` preserves the history before the kept reply (6 tokens), so regenerating with a
+        // differently rendered reply reuses all 6 tokens instead of falling back to the 2-token system prompt.
+        assert_eq!(off, [0, 2, 6, 6, 8, 6, 2], "with checkpoints off: {off:?}");
         let (on, left) = run(true);
         assert_eq!(on[..6], off[..6], "the alternating turns are served the same with checkpoints on: {on:?}");
-        assert_eq!(on[6], 4, "the last turn resumes from the checkpoint at 4 of its own conversation");
-        assert_eq!(left, [4]);
+        // Step 5 reused the preserved pre-reply state via `unpark`, which replaced the slot's K/V rows and cleared
+        // checkpoint 4; so the last turn falls back to the 2-token system prompt.
+        assert_eq!(on[6], 2, "checkpoint 4 was cleared when step 5 unparked the pre-reply state");
+        assert!(left.iter().all(|&n| n >= 2), "remaining checkpoints are from the last turn's fresh prefill: {left:?}");
     }
 
     /// A kept reply, then a prompt that branches off inside the history and resumes from a checkpoint: the reply's

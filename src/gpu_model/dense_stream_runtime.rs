@@ -190,7 +190,7 @@ impl GpuModel<'_> {
         self.saved_pos = 0;
         self.saved_ids.clear();
         self.checkpoints.clear();
-        self.parked.clear();
+        let _ = self.parked.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
         self.reply_kept = false;
