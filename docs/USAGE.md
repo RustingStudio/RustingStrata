@@ -666,6 +666,11 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 - From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
   load can then differ at near-ties from the same request run alone.
 - An image request (`--mmproj`) takes a slot too. See [VISION.md](VISION.md).
+- `STRATA_IDLE_PREFILL=1` (experimental, off by default) lets a lone Qwen4 text request on a multi-slot CUDA
+  split prefill in 2048-token tiles on different cards at once. It needs a span of at least 8192 uncached tokens,
+  a fixed chunk of at least 2048, resident experts on distinct cards, `--cache-ram 0` and no draft model or MTP.
+  Active or queued work at admission keeps the usual path. A request arriving after the pipeline starts may
+  wait for it to drain. `STRATA_PF_PIPE=0` also disables this path.
 - `STRATA_PIPE_DECODE=1` (off by default, experimental): on a `--device` split the cards decode for different requests at
   the same time, each request's step passing from card to card. Every request then runs the forward it would run alone,
   not the batched one.
