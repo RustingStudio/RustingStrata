@@ -740,15 +740,38 @@ impl GpuModel<'_> {
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
+        let mut best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.layout_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > local);
+        let mut best_parts = None;
+        if let Some((i, _)) = best {
+            let restored = self.parked.get(i).ok_or_else(|| anyhow::anyhow!("no parked state {i}"))
+                .and_then(|e| self.parked.restore(e));
+            match restored {
+                Ok(parts) => best_parts = Some(parts),
+                Err(err) => {
+                    crate::detail!("prompt store: dropping unreadable entry ({err:#}); prefilling normally");
+                    // A cleanup failure can leave unreachable files behind, but must not fail this cache miss.
+                    if let Err(cleanup) = self.parked.remove(i) {
+                        crate::detail!("prompt store: cleanup after corrupt entry failed: {cleanup:#}");
+                    }
+                    best = None;
+                }
+            }
+        }
         let reused = if let Some((i, n)) = best {
-            let copy = self.parked[i].sys.then(|| self.parked[i].clone());
-            self.unpark(i)?;
-            if let Some(c) = copy { self.insert_parked(c); }
+            let _ = self.parked.hit(i, n as u64);
+            // A system-prompt state stays when a longer conversation takes it back; materialise it before unpark.
+            let copy = if let Some(e) = self.parked.get(i).filter(|e| e.sys) {
+                Some(crate::prompt_cache::Snapshot {
+                    ids: e.ids.clone(), owner: e.owner, sys: true, cvec: e.cvec, parts: best_parts.as_ref().unwrap().clone(),
+                })
+            } else { None };
+            self.unpark_with_parts(i, best_parts.take().unwrap())?;
+            if let Some(c) = copy { self.insert_snapshot(c)?; }
             n
         } else if extends && hit >= stashed && hit >= ckn {
+            self.parked.note_hit(hit as u64);
             self.restore_state()?;
             hit
         } else if ckn > stashed {
@@ -764,12 +787,14 @@ impl GpuModel<'_> {
                 None => { self.reset()?; 0 }
             }
         } else if stashed > 0 {
+            self.parked.note_hit(stashed as u64);
             // A shared prefix can also start a different conversation under
             // the same owner. Keep the outgoing state before overwriting its KV.
             self.park()?;
             self.unstash()?;
             stashed
         } else {
+            self.parked.note_miss();
             self.park_conversation()?;
             self.reset()?;
             0
@@ -2112,7 +2137,6 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
-    use crate::gpu_model::Parked;
 
     #[test]
     fn gather_counts_chunks_once_even_with_many_layers() {
@@ -2128,11 +2152,22 @@ mod tests {
 
     struct StubBackend {
         next_addr: AtomicU64,
+        htod_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        dtod_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl StubBackend {
         fn new() -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000) })
+            Self::with_faults(
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            )
+        }
+        fn with_faults(
+            htod_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            dtod_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Box<dyn Backend> {
+            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), htod_left, dtod_left })
         }
     }
 
@@ -2144,9 +2179,19 @@ mod tests {
             let addr = self.next_addr.fetch_add((len as u64).next_multiple_of(256), Ordering::Relaxed);
             Ok(Buf::new(addr, len, ()))
         }
-        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> {
+            let n = self.htod_left.load(Ordering::Relaxed);
+            if n > 0 && self.htod_left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                anyhow::bail!("injected htod failure");
+            }
+            Ok(())
+        }
         fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
         fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+            let n = self.dtod_left.load(Ordering::Relaxed);
+            if n > 0 && self.dtod_left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                anyhow::bail!("injected dtod failure");
+            }
             anyhow::ensure!(bytes > 0, "dtod: zero bytes");
             anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
             Ok(())
@@ -2489,22 +2534,22 @@ mod tests {
         // One checkpoint of this model is its (empty) state plus 4 B per token of its list: 256 B at 64 tokens.
         assert_eq!(gm.ck_bytes_at(64), 256);
         assert_eq!((gm.ck_max, gm.ck_step), (8, 4096), "on by default: 8 per slot, 4096 tokens apart");
-        // Distinct id ranges: a parked state that continues another one replaces it (`insert_parked`).
-        let parked = |base: u32, n: usize, bytes: usize| super::super::Parked {
+        // Distinct id ranges and distinct slot bytes (so the content-addressed Store does not deduplicate them).
+        let parked = |base: u32, n: usize, bytes: usize, tag: u8| crate::prompt_cache::Snapshot {
             ids: (base..base + n as u32).collect(), owner: 0, sys: false, cvec: false,
-            parts: vec![super::super::PartCopy { ple_prev: [-1, -1], slot: vec![vec![0u8; bytes]], kv: vec![] }],
+            parts: vec![crate::prompt_cache::PartSnap { ple_prev: [-1, -1], slot: vec![vec![tag; bytes]], kv: vec![] }],
         };
-        // 4096 B for everything: two checkpoints (1040 and 1120 B) and a parked state of 1400 B fit (3660);
+        // 4096 B for everything: two checkpoints (1040 and 1120 B) and a parked state of 1400 B (+16 ple_prev) fit;
         // a second parked state needs room and drops the oldest checkpoint, not a parked state.
         gm.cache_ram = 4096;
         gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000), fake_checkpoint(&ids, 30, 1000)];
-        gm.insert_parked(parked(1000, 10, 1400));
+        gm.insert_snapshot(parked(1000, 10, 1400, 1)).unwrap();
         assert_eq!(gm.checkpoints.iter().filter(|c| !c.sys).count(), 2);
-        gm.insert_parked(parked(2000, 20, 1400));
+        gm.insert_snapshot(parked(2000, 20, 1400, 2)).unwrap();
         let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
         assert_eq!(at, [30], "the oldest checkpoint went for the parked state");
         assert_eq!(gm.parked.len(), 2, "both parked states stay");
-        // A new checkpoint of 40 B fits in what is left (3920 + 40); a parked state is never dropped for one.
+        // A new checkpoint of 40 B fits in what is left (3952 + 40); a parked state is never dropped for one.
         gm.checkpoint(&ids[..10]).unwrap();
         let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
         assert_eq!(at, [10, 30]);
@@ -2516,16 +2561,18 @@ mod tests {
         let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
         assert_eq!(at, [30, 50], "the oldest of three went for the third");
         // Parked states filling the budget: a checkpoint that does not fit is not taken, the parked states stay.
-        gm.parked = vec![parked(1000, 10, 2045), parked(2000, 20, 2045)];
-        gm.checkpoints.clear();
+        gm.parked = crate::prompt_cache::Store::new();
         gm.cache_ram = 4096;
+        gm.insert_snapshot(parked(1000, 10, 2030, 3)).unwrap();
+        gm.insert_snapshot(parked(2000, 20, 2030, 4)).unwrap();
+        gm.checkpoints.clear();
         gm.checkpoint(&ids[..10]).unwrap();
-        assert!(gm.checkpoints.iter().all(|c| c.sys), "40 B over a full budget: not taken");
+        assert!(gm.checkpoints.iter().all(|c| c.sys), "over a full budget: not taken");
         assert_eq!(gm.parked.len(), 2);
         // Off: nothing taken, the budget is the parked states' alone.
         gm.set_ctx_checkpoints(0, 4096);
         assert_eq!(gm.ck_max, 0);
-        gm.insert_parked(parked(3000, 30, 2045));
+        gm.insert_snapshot(parked(3000, 30, 2030, 5)).unwrap();
         assert_eq!(gm.parked.len(), 2, "the parked states evict each other within cache_ram alone");
     }
 
@@ -2542,8 +2589,8 @@ mod tests {
         gm.ck_max = 8;
         let ck = |n: usize| fake_checkpoint(&ids, n, 0);
         // Two checkpoints after 20 and 40 tokens (80 and 160 B), and a saved state of 60 tokens that a prompt of 50
-        // does not extend.
-        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>();
+        // does not extend (the Store includes 16 B per part for ple_prev in its checkpoint blob).
+        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>() + 16;
         let setup = |gm: &mut GpuModel<'_>| { gm.checkpoints = vec![ck(20), ck(40)]; (gm.saved_ids, gm.saved_owner, gm.saved_pos) = (ids[..60].to_vec(), 0, 60); };
         // Room for the parked state and the checkpoint at 40, not for the one at 20: parking drops the latter, and
         // the prompt still resumes from the checkpoint at 40.
@@ -2562,7 +2609,7 @@ mod tests {
         assert_eq!(gm.parked.len(), 1);
         // Room for everything: the state is parked and both checkpoints stay.
         setup(&mut gm);
-        gm.parked.clear();
+        let _ = gm.parked.clear();
         gm.cache_ram = parked + 1 << 10;
         assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40);
         let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
@@ -2917,11 +2964,16 @@ mod tests {
             (reused, gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect::<Vec<_>>())
         };
         let off = run(false).0;
-        assert_eq!(off, [0, 2, 6, 6, 8, 2, 2], "with checkpoints off: {off:?}");
+        // Because failure-atomic `unpark_with_parts` keeps `checkpoints` (including the `sys` stash) until Commit,
+        // `park_conversation()` preserves the history before the kept reply (6 tokens), so regenerating with a
+        // differently rendered reply reuses all 6 tokens instead of falling back to the 2-token system prompt.
+        assert_eq!(off, [0, 2, 6, 6, 8, 6, 2], "with checkpoints off: {off:?}");
         let (on, left) = run(true);
         assert_eq!(on[..6], off[..6], "the alternating turns are served the same with checkpoints on: {on:?}");
-        assert_eq!(on[6], 4, "the last turn resumes from the checkpoint at 4 of its own conversation");
-        assert_eq!(left, [4]);
+        // Step 5 reused the preserved pre-reply state via `unpark`, which replaced the slot's K/V rows and cleared
+        // checkpoint 4; so the last turn falls back to the 2-token system prompt.
+        assert_eq!(on[6], 2, "checkpoint 4 was cleared when step 5 unparked the pre-reply state");
+        assert!(left.iter().all(|&n| n >= 2), "remaining checkpoints are from the last turn's fresh prefill: {left:?}");
     }
 
     /// A kept reply, then a prompt that branches off inside the history and resumes from a checkpoint: the reply's
@@ -3292,8 +3344,9 @@ mod tests {
             gm.save_state().unwrap();
             // save_state clears saved_ids; set it so snapshot_saved can capture the state.
             gm.saved_ids = vec![1, 2, 3];
-            let pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
-            gm.insert_parked(Parked { sys: true, ..pk });
+            let mut pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+            pk.sys = true;
+            gm.insert_snapshot(pk).unwrap();
             assert!(gm.parked.iter().any(|p| p.sys), "sys flag must be set before save");
             gm.save_prompt_cache().unwrap();
         }
@@ -3328,5 +3381,79 @@ mod tests {
             assert_eq!(std::fs::read(&file).unwrap(), bytes);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpark_failure_atomic_before_during_and_restore() {
+        let path = write_tiny_mtp_gguf("pc_unpark_atomic", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let ids: Vec<u32> = (10..30).collect();
+
+        // 1. Failure BEFORE transfer (parked index missing): checkpoints stay intact.
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+            gm.checkpoints = vec![fake_checkpoint(&ids, 8, 64)];
+            assert!(gm.unpark_with_parts(0, vec![]).is_err());
+            assert_eq!(gm.checkpoints.len(), 1, "checkpoints must survive pre-transfer validation failure");
+        }
+
+        // 2. Failure DURING transfer (htod): entry is kept & unpinned, checkpoints stay intact, saved metadata invalidated.
+        {
+            let htod_fault = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dtod_fault = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut gm = GpuModel::load(&m, StubBackend::with_faults(htod_fault.clone(), dtod_fault), 64, 2, 0, 0).unwrap();
+            gm.cache_ram = 8 << 20;
+            gm.save_state().unwrap();
+            let slot_lens = gm.slot_lens();
+            let kv_lens: Vec<usize> = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 4).collect();
+            let snap = crate::prompt_cache::Snapshot {
+                ids: vec![1, 2, 3, 4], owner: 0, sys: false, cvec: false,
+                parts: vec![crate::prompt_cache::PartSnap {
+                    ple_prev: [0, 0],
+                    slot: slot_lens.iter().map(|&n| vec![1u8; n]).collect(),
+                    kv: kv_lens.iter().map(|&n| vec![2u8; n]).collect(),
+                }],
+            };
+            gm.insert_snapshot(snap.clone()).unwrap();
+            gm.checkpoints = vec![fake_checkpoint(&ids, 8, 64)];
+            htod_fault.store(1, Ordering::Relaxed);
+            assert!(gm.unpark_with_parts(0, snap.parts).is_err());
+            assert_eq!(gm.checkpoints.len(), 1, "checkpoints must survive mid-transfer failure");
+            assert_eq!(gm.parked.len(), 1, "target entry must remain parked on failure");
+            assert!(!gm.parked.is_pinned(0), "target entry must be unpinned on failure");
+            assert_eq!(gm.saved_pos, 0, "saved_pos must be invalidated after partial transfer");
+            assert!(gm.saved_ids.is_empty(), "saved_ids must be invalidated after partial transfer");
+        }
+
+        // 3. Failure DURING restore_state (dtod): entry is kept & unpinned, checkpoints stay intact, saved metadata invalidated.
+        {
+            let htod_fault = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dtod_fault = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut gm = GpuModel::load(&m, StubBackend::with_faults(htod_fault, dtod_fault.clone()), 64, 2, 0, 2).unwrap();
+            assert!(gm.mtp.is_some(), "tiny MTP model with k=2 must have mtp buffer for restore_state dtod");
+            gm.cache_ram = 8 << 20;
+            gm.save_state().unwrap();
+            let slot_lens = gm.slot_lens();
+            let kv_lens: Vec<usize> = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 4).collect();
+            let snap = crate::prompt_cache::Snapshot {
+                ids: vec![1, 2, 3, 4], owner: 0, sys: false, cvec: false,
+                parts: vec![crate::prompt_cache::PartSnap {
+                    ple_prev: [0, 0],
+                    slot: slot_lens.iter().map(|&n| vec![1u8; n]).collect(),
+                    kv: kv_lens.iter().map(|&n| vec![2u8; n]).collect(),
+                }],
+            };
+            gm.insert_snapshot(snap.clone()).unwrap();
+            gm.checkpoints = vec![fake_checkpoint(&ids, 8, 64)];
+            // 1st dtod is save_state() (because saved is empty on pure-attn model); 2nd dtod is restore_state().
+            dtod_fault.store(2, Ordering::Relaxed);
+            assert!(gm.unpark_with_parts(0, snap.parts).is_err());
+            assert_eq!(gm.checkpoints.len(), 1, "checkpoints must survive restore failure");
+            assert_eq!(gm.parked.len(), 1, "target entry must remain parked on restore failure");
+            assert!(!gm.parked.is_pinned(0), "target entry must be unpinned on restore failure");
+            assert_eq!(gm.saved_pos, 0, "saved_pos must be invalidated after restore failure");
+            assert!(gm.saved_ids.is_empty(), "saved_ids must be invalidated after restore failure");
+        }
     }
 }

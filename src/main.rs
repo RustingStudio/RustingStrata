@@ -171,6 +171,9 @@ struct Engine {
     /// directory path must end with `/`.
     #[arg(long, value_name = "PATH")]
     prompt_cache: Option<PathBuf>,
+    /// Directory for the immutable, content-addressed Prompt Store.
+    #[arg(long, value_name = "DIR", conflicts_with = "prompt_cache")]
+    prompt_store_dir: Option<PathBuf>,
     /// Sampling temperature; 0 is greedy [default: the GGUF's `general.sampling.temp`, else 0].
     #[arg(long, value_parser = range(0.0, f32::MAX, false))]
     temp: Option<f32>,
@@ -275,6 +278,17 @@ struct Engine {
     /// Minimum spacing between context checkpoints, in tokens (`--ctx-checkpoints`).
     #[arg(long, default_value_t = rusting_strata::gpu_model::CK_STEP, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     checkpoint_min_step: usize,
+    /// Eviction policy of the prompt store: `ranked` (a GDSF-style score, the default) or `lru` (oldest first).
+    /// Without the flag, `STRATA_PROMPT_STORE_POLICY` decides.
+    #[arg(long, value_name = "POLICY", value_parser = ["lru", "ranked"])]
+    prompt_store_policy: Option<String>,
+    /// Borrowable reservation for the prompt store's System/Shared entries, in MB (without the flag,
+    /// `STRATA_PROMPT_STORE_SYSTEM_RESERVE_MB` decides).
+    #[arg(long, value_name = "MB")]
+    prompt_store_reserve_mb: Option<usize>,
+    /// Maximum persistent Prompt Store size on disk, in MiB (default: 8192 = 8 GiB; 0 = unlimited).
+    #[arg(long, value_name = "MB")]
+    prompt_store_mb: Option<usize>,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -843,6 +857,9 @@ impl Runner<'_> {
                 detail!("device {i}: {}", snap.detail_summary());
             }
             stream_cli::log_transfer_stats(g);
+            if let Err(e) = g.flush_prompt_store_on_exit() {
+                say!("warning: could not flush prompt store on exit: {e:#}");
+            }
             if let Err(e) = g.sync_saved_to_prompt_cache() {
                 say!("warning: could not save prompt cache: {e:#}");
             }
@@ -1203,6 +1220,13 @@ impl Engine {
         let mut e = self.clone();
         if let Some(n) = num("ctx", 256, 1 << 20)? { e.ctx = n; }
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
+        if !v["prompt_store_policy"].is_null() {
+            let s = v["prompt_store_policy"].as_str().with_context(|| "prompt_store_policy must be \"lru\" or \"ranked\"")?;
+            anyhow::ensure!(matches!(s, "lru" | "ranked"), "prompt_store_policy must be \"lru\" or \"ranked\"");
+            e.prompt_store_policy = Some(s.to_string());
+        }
+        if let Some(n) = num("prompt_store_reserve_mb", 0, 65536)? { e.prompt_store_reserve_mb = Some(n); }
+        if let Some(n) = num("prompt_store_mb", 0, 1 << 20)? { e.prompt_store_mb = Some(n); }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if v["chunk"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("dynamic")) { e.chunk = Some(ChunkArg::Dynamic); } else if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(ChunkArg::Fixed(n)); }
         // 0 is the server's own; `serve` puts `--threads` back for it.
@@ -1547,6 +1571,16 @@ impl Engine {
             g.cache_ram = 2048 << 20;
         }
         g.set_ctx_checkpoints(self.ctx_checkpoints, self.checkpoint_min_step);
+        if let Some(dir) = &self.prompt_store_dir {
+            g.set_prompt_store_dir(dir)?;
+        }
+        let policy = match self.prompt_store_policy.as_deref() {
+            None => None,
+            Some("lru") => Some(rusting_strata::prompt_cache::Policy::Lru),
+            Some("ranked") => Some(rusting_strata::prompt_cache::Policy::Ranked),
+            Some(other) => anyhow::bail!("prompt_store_policy must be lru or ranked, not {other:?}"),
+        };
+        g.set_prompt_store_config(policy, self.prompt_store_reserve_mb, self.prompt_store_mb)?;
         if let Some(p) = &self.prompt_cache {
             let path = prompt_cache_path(p, model);
             if let Err(e) = g.load_prompt_cache(&path) {
@@ -4515,12 +4549,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // the server exits. The model thread does that itself, after saving the expert profile (`Serving::stopped`);
             // this thread covers a server with no model or one loading. Two looks 0.2 s apart cover a connection counted
             // just before the signal, and the model thread gets 3 s to save first.
+            // Give `serve_model` enough time to flush the prompt store and expert profile to disk before fallback exit.
             let oc = open_conns.clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(200));
                 if !stop.load(Relaxed) { continue; }
                 let n = oc.load(Relaxed);
-                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(3)); say!("stopped"); std::process::exit(0); } }
+                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(15)); say!("stopped"); std::process::exit(0); } }
                 else { say!("stopping: {n} requests to finish"); std::thread::sleep(Duration::from_secs(5)); }
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
@@ -6732,6 +6767,8 @@ enum Next {
     Load(ModelTarget, TcpStream),
     /// An authenticated POST /api/unload; the outer loop answers after `serve_model` drops the runner.
     Unload(TcpStream),
+    /// `POST /v1/cache/erase`: `serve_model` clears the prompt store before the runner is dropped, then answers.
+    Erase(TcpStream),
     /// `--auto-unload`: no chat request for that long. The caller frees the model.
     Idle,
     /// A chat request came for the model that `--auto-unload` freed, or named another model the server offers; it
@@ -6741,15 +6778,21 @@ enum Next {
     Stop,
 }
 
-/// A flag that SIGTERM sets (instead of ending the process). Never set on Windows.
+/// A flag that SIGTERM, SIGINT (Ctrl+C), or SIGHUP sets (instead of ending the process immediately),
+/// so the server finishes flushing the prompt store and expert profile before exiting. Never set on Windows.
 fn on_sigterm() -> &'static std::sync::atomic::AtomicBool {
     static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(unix)]
     {
         extern "C" fn h(_: i32) { STOP.store(true, Relaxed); }
         unsafe extern "C" { fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize; }
-        // SAFETY: the handler only stores to an atomic, which is async-signal-safe. 15 is SIGTERM on Linux and macOS.
-        unsafe { signal(15, h); }
+        // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+        // 1 = SIGHUP, 2 = SIGINT (Ctrl+C), 15 = SIGTERM on Linux and macOS.
+        unsafe {
+            signal(1, h);
+            signal(2, h);
+            signal(15, h);
+        }
     }
     &STOP
 }
@@ -6785,7 +6828,7 @@ impl Serving {
             self.waiting.fetch_sub(1, Relaxed);
             if chat { last = Instant::now(); }
             if let Err(e) = res { say!("request {i}: {e:#}"); serve::exit_if_gpu_dead(&e); }
-            if let Some(action) = next { return match action { Action::Load(p, w) => Next::Load(p, w), Action::Unload(w) => Next::Unload(w) }; }
+            if let Some(action) = next { return match action { Action::Load(p, w) => Next::Load(p, w), Action::Unload(w) => Next::Unload(w), Action::Erase(w) => Next::Erase(w) }; }
         }
     }
     /// `--auto-unload` freed `model` (or its load failed after that). It stays in the stats and so in the model list,
@@ -7371,7 +7414,7 @@ impl Serving {
                 s.dispatch(g, &jobs, &tx, &self.stats, None, &mut || intake(&mut open, &mut wake));
             }
         });
-        match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
+        match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (Some(Action::Erase(w)), _) => Next::Erase(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
     }
 }
 
@@ -7682,9 +7725,25 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         let b = json!({"loaded": l.name}).to_string();
         let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
-    let next = s.serve(Some(&mut l), &engine);
-    let (own_drafts, ctx) = {
-        let mut st = s.stats.lock().unwrap();
+    let mut next = s.serve(Some(&mut l), &engine);
+    while let Next::Erase(mut conn) = next {
+        // Drain happened in `serve`: no generation is in flight, so clearing is safe mid-conversation.
+        let clear_result = match &mut l.r {
+            Runner::Gpu(g) => g.clear_prompt_store(),
+            _ => Ok(0),
+        };
+        {
+            let mut st = s.stats.lock().unwrap();
+            st.cache = match &l.r { Runner::Gpu(g) => Some(g.prompt_store_summary()), _ => None };
+        }
+        let b = match clear_result {
+            Ok(cleared) => json!({"cleared": cleared}).to_string(),
+            Err(e) => json!({"error": format!("could not clear prompt store: {e:#}")}).to_string(),
+        };
+        let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&conn));
+        next = s.serve(Some(&mut l), &engine);
+    }
+    let (own_drafts, ctx) = {        let mut st = s.stats.lock().unwrap();
         let ctx = st.ctx;
         let d = matches!(l.r, Runner::Own(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
         st.unload(None);
@@ -7753,6 +7812,7 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
+    s.cache = Some(g.prompt_store_summary());
 }
 
 /// Whether to end the process after a failure at `since`: once no request is live, or after 10 s.
@@ -7889,12 +7949,12 @@ fn anthropic_refused(w: &mut TcpStream, r: &Runner) -> bool {
     own
 }
 
-enum Action { Load(ModelTarget, TcpStream), Unload(TcpStream) }
+enum Action { Load(ModelTarget, TcpStream), Unload(TcpStream), Erase(TcpStream) }
 
 /// A parallel request arrived after a model transition was already claimed. Keep the first action and give this
 /// caller an explicit response instead of silently dropping its connection.
 fn reject_pending_action(action: Action) {
-    let mut w = match action { Action::Load(_, w) | Action::Unload(w) => w };
+    let mut w = match action { Action::Load(_, w) | Action::Unload(w) | Action::Erase(w) => w };
     let b = json!({"error": {"message": "another model load or unload is already pending", "type": "conflict"}}).to_string();
     let _ = write!(w, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
 }
@@ -8032,6 +8092,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
+                "prompt_store_policy": e.prompt_store_policy.as_deref().unwrap_or("ranked"),
+                "prompt_store_reserve_mb": e.prompt_store_reserve_mb.unwrap_or(0),
+                "prompt_store_mb": e.prompt_store_mb.unwrap_or(rusting_strata::prompt_cache::DEFAULT_DISK_MB),
                 // The loaded model's projector and n-gram table as the page chose them ("" for the default), and the
                 // projector it uses.
                 "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),
@@ -8155,6 +8218,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
             }
             *next = Some(Action::Unload(w));
+            Ok(())
+        }
+        // `GET /v1/cache` reports what the store holds and did (counts, bytes, tiers, lifetime counters; no ids,
+        // no prompt text). `POST /v1/cache/erase` clears it for the admin; `serve_model` does the clearing before
+        // the runner is dropped, so no generation is in flight.
+        ("GET", "/v1/cache") => {
+            let st = s.stats.lock().unwrap();
+            send(&mut w, "200 OK", json!({"cache": st.cache}))
+        }
+        ("POST", "/v1/cache/erase") => {
+            *next = Some(Action::Erase(w));
             Ok(())
         }
         ("POST", "/api/hf/files") => {
@@ -10906,6 +10980,17 @@ mod prompt_cache_path_tests {
         let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
         assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
+    }
+
+    #[test]
+    fn serve_cli_accepts_prompt_store_directory() {
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-store-dir", "/var/cache/store"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        assert_eq!(engine.prompt_store_dir.as_deref(), Some(Path::new("/var/cache/store")));
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-store-dir", "store"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        assert_eq!(engine.prompt_store_dir.as_deref(), Some(Path::new("store")));
+        assert!(Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "cache.bin", "--prompt-store-dir", "store"]).is_err());
     }
 
     #[test]
