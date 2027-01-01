@@ -141,8 +141,9 @@ impl Drop for PlePreload {
 
 /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
 /// opened only to read its metadata, or the model before a switch, does not make the next one look too large for RAM.
-/// A mapped file; the bool says whether it counts toward the bytes `weights::fits_ram` compares with RAM.
-struct Map(Bytes, PathBuf, bool);
+/// A mapped file; the first bool says whether it counts toward the bytes `weights::fits_ram` compares with RAM, the second whether
+/// weights may be loaded from it (not where only the header is read).
+struct Map(Bytes, PathBuf, bool, bool);
 
 /// A model file's bytes: the file mapped, or a copy in anonymous memory (`arena`). Shared, so a `Mapping` can keep
 /// them mapped past the `Gguf` (a thread that reads them in the background).
@@ -159,7 +160,11 @@ impl std::ops::Deref for Bytes {
 pub struct Mapping(#[allow(dead_code)] Vec<Bytes>);
 
 impl Drop for Map {
-    fn drop(&mut self) { if self.2 { crate::weights::unmapped(self.0.len()); } }
+    fn drop(&mut self) {
+        if self.2 { crate::weights::unmapped(self.0.len()); }
+        // Not for a header alone: this waits for the GPU path, and the model list opens every file of a folder while another model runs.
+        if self.3 { crate::deepseek::mat::forget_weights(&[(self.0.as_ptr() as usize, self.0.len())]); }
+    }
 }
 
 struct Cur<'a> { b: &'a [u8], p: usize }
@@ -543,7 +548,7 @@ impl Gguf {
         if std::env::var_os("STRATA_HUGEPAGE").is_some() {
             let _ = mmap.advise(memmap2::Advice::HugePage);
         }
-        let mut mmap = Map(Bytes::File(std::sync::Arc::new(mmap)), path.to_path_buf(), false);
+        let mut mmap = Map(Bytes::File(std::sync::Arc::new(mmap)), path.to_path_buf(), false, read);
         let mut c = Cur { b: &mmap.0, p: 0 };
         if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }
         let ver = c.u32()?;

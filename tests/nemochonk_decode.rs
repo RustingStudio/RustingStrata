@@ -615,6 +615,61 @@ fn no_room_for_a_draft_on_the_route_leaves_the_model_and_its_head() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A model, then another one of the same shape in the same process, where the first one's weights lay: the card must not take its copies
+/// of those for the second one's. First the experts alone, in host memory the model gives back at its end while both files stay
+/// open, then the dense weights too, whose file is closed before the next one is opened. The second model's logits and drafts are
+/// those it has as the first of the process.
+#[test]
+fn a_model_after_another_has_its_own_weights() {
+    const NAME: &str = "a_model_after_another_has_its_own_weights";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("NEMO_TEST_NEXT").is_none() { return child(NAME, "NEMO_TEST_NEXT", "1", "its own weights"); }
+    if !route_ok() { return; }
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", bk()), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP_MIN_P", "0"), ("STRATA_NEMO_NOADMIT", "1")] { std::env::set_var(k, v); } }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_next_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = |seed: u64| {
+        let path = dir.join(format!("tiny_{seed}.gguf"));
+        if !path.exists() { build(&path, seed, 12, 10, 768, 1024, true); }
+        Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap()
+    };
+    let at = |g: &Gguf| g.bytes(&g.tensors["output.weight"]).as_ptr() as usize;
+    let run = |g: &Gguf| {
+        let mut m = NemoModel::new(g).unwrap();
+        m.attach_mtp(g).unwrap();
+        let mut out = vec![m.prefill(&toks(300, 5)).unwrap()];
+        let mut drafts = vec![];
+        for t in toks(20, 3) { drafts.push(m.draft(t)); out.push(m.step(t).unwrap()); }
+        (out, drafts)
+    };
+    let (first, second) = (open(7), open(8));
+    let want = run(&second);
+    let far = |a: &[Vec<f32>]| a.iter().zip(&want.0).map(|(a, b)| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs() / range).max_by(f32::total_cmp).unwrap()
+    }).max_by(f32::total_cmp).unwrap();
+    rusting_strata::deepseek::mat::dev_free();
+    let other = far(&run(&first).0);
+    assert!(other > 0.1, "the two models are alike");
+    let open_files = run(&second);
+    drop((first, second));
+    rusting_strata::deepseek::mat::dev_free();
+    let first = open(7);
+    let was = at(&first);
+    run(&first);
+    drop(first);
+    let second = open(8);
+    let closed_file = run(&second);
+    eprintln!("its own weights: {:.5} of the range apart after a model whose file is open, {:.5} after one whose file is closed ({} address); the other model {other:.5}",
+        far(&open_files.0), far(&closed_file.0), if at(&second) == was { "the same" } else { "another" });
+    for got in [open_files, closed_file] {
+        assert!(far(&got.0) <= 0.01, "{}", far(&got.0));
+        assert_eq!(got.1, want.1);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A CPU worker that takes longer than the card waits (`STRATA_TEST_WORKER_DELAY`), as with experts read from a cold drive: the
 /// combine gives up, nothing after it runs, and the step goes on from it with the answer. Single tokens, pairs with a draft
 /// taken, one taken back, across and past the indexer's top-k. With the experts where they are the logits and drafts are to the

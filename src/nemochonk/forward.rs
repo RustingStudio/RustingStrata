@@ -206,8 +206,8 @@ pub struct NemoModel<'a> {
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
-    /// The host memory of the expert tensors `expert_homes` moved: the same rule.
-    _homes: Vec<crate::backend::Buf>,
+    /// The host memory of the expert tensors `expert_homes` moved, and its address: the same rule.
+    _homes: Vec<(crate::backend::Buf, usize)>,
     cold: cold::Cold,
 }
 
@@ -446,7 +446,7 @@ fn note_no_transfer_queue() {
 /// copy. The tensors after that stay where the file is (mapped, or in RAM when `--arena` read all of it). The returned
 /// buffers own the memory the `Mat`s of `layers` point into. With `cols`, once all of them moved, the down experts are stored by
 /// column (`down_by_column`). `downs_only`: the ups stay in the file, whose registered pages the card reads in place (`pin_experts`).
-fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>, downs_only: bool) -> Vec<crate::backend::Buf> {
+fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>, downs_only: bool) -> Vec<(crate::backend::Buf, usize)> {
     const SPARE: usize = 6 << 30;
     let Some(d) = crate::deepseek::mat::dev::get() else { return vec![] };
     let d = d.lock().unwrap();
@@ -475,7 +475,7 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize, cols: Option<usize>,
             }
             m.data = unsafe { std::slice::from_raw_parts(at, n) };
             bytes += n;
-            homes.push(b);
+            homes.push((b, at as usize));
             if name == "ffn_down_exps" { downs.push((m, at)); }
         }
     }
@@ -755,6 +755,8 @@ impl Drop for NemoModel<'_> {
             drop(lend);
             d.forget_lent();
         }
+        // The card's copies of the experts in `_homes`, which goes now.
+        crate::deepseek::mat::forget_weights(&self._homes.iter().map(|(b, at)| (*at, b.len())).collect::<Vec<_>>());
     }
 }
 
