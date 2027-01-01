@@ -366,13 +366,13 @@ impl GpuModel<'_> {
     }
 
     fn prefill_with_inner(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        self.prefill_with_ckpt(tokens, None, between)
+        self.prefill_with_ckpt(tokens, None, false, between)
     }
 
     /// `prefill_with` on `tokens`, which are `prompt[from..]`. With `prompt` (the whole prompt the slot is prefilled
     /// with, from its current position on), a context checkpoint is taken at each chunk boundary whose position
     /// reaches `ck_next` (`checkpoint_due`), before the chunk runs.
-    fn prefill_with_ckpt(&mut self, tokens: &[u32], prompt: Option<&[u32]>, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+    fn prefill_with_ckpt(&mut self, tokens: &[u32], prompt: Option<&[u32]>, idle: bool, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         crate::serve::check_prefill()?;
         let short = |s: &mut Self| { let logits = s.step_all_inner(tokens)?; crate::term::prefilled(tokens.len()); Ok(logits) };
         if self.pf_missing() {
@@ -411,7 +411,15 @@ impl GpuModel<'_> {
             }
             pre
         });
-        if self.pipe_ok(every, nchunks) {
+        // The server can also pipeline one long text request on an otherwise idle split.
+        // Confirm eligibility here, after buffer growth and KV reservation. Skip the between()
+        // callback only when no other slot needs service and there are no checkpoints to take.
+        if idle && self.idle_pipe_ok(tokens.len(), chunk, every) {
+            let end = self.pos + tokens.len();
+            self.prefill_pipelined(tokens, IDLE_TILE)?;
+            anyhow::ensure!(self.parts().all(|p| p.pos == end), "incomplete idle prefill");
+            crate::say!("pipelined idle prefill: {} tokens in {} chunks", tokens.len(), tokens.len().div_ceil(IDLE_TILE));
+        } else if self.pipe_ok(every, nchunks) {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
@@ -464,6 +472,15 @@ impl GpuModel<'_> {
     fn pipe_ok(&self, every: usize, nchunks: usize) -> bool {
         self.next.is_some() && nchunks > 1 && every == 0 && self.slots() == 1 && self.pf_mrope.is_none()
             && self.parts().all(|p| p.dflash.is_none() && p.pf.is_some())
+            && std::env::var("STRATA_PF_PIPE").map_or(true, |v| v != "0")
+    }
+
+    fn idle_pipe_ok(&self, tokens: usize, capacity: usize, every: usize) -> bool {
+        idle_span_fits(tokens, capacity, every) && self.m.cfg.arch == "qwen4exp"
+            && self.cache_ram == 0 && self.prompt_cache_path.is_none() && self.pipe_fits()
+            && self.parts().all(|p| p.cur == self.cur && p.pos == self.pos && !p.slot_shifted(p.cur)
+                && p.pf.is_some() && p.pf_auto.is_none() && p.pf_mrope.is_none()
+                && p.kvbits.is_none() && p.drafts_off.is_none())
             && std::env::var("STRATA_PF_PIPE").map_or(true, |v| v != "0")
     }
 
@@ -663,20 +680,28 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        self.prefill_scheduled(tokens, sys, keep, false, between)
+    }
+
+    /// Like `prefill_cached_with`. Set `idle` only for the sole live text request when the
+    /// scheduler has no other work to service between chunks of a long prompt.
+    pub fn prefill_scheduled(&mut self, tokens: &[u32], sys: usize, keep: usize, idle: bool,
+                             between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+        -> anyhow::Result<(Vec<f32>, usize)> {
         self.check_stream_ready()?;
-        let r = self.stream_operation(|model| model.prefill_cached_body(tokens, sys, keep, between));
+        let r = self.stream_operation(|model| model.prefill_cached_body(tokens, sys, keep, idle, between));
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
 
     fn prefill_cached_with_inner(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
-        let r = self.prefill_cached_body(tokens, sys, keep, between);
+        let r = self.prefill_cached_body(tokens, sys, keep, false, between);
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
 
-    fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+    fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, idle: bool, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
         self.ensure_expert_caches_available()?;
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
@@ -689,19 +714,19 @@ impl GpuModel<'_> {
         // ones before it are the slot's already (`cache_begin` keeps those it does not go past).
         self.ck_next = (reused / self.ck_step + 1) * self.ck_step;
         if sys > reused {
-            self.prefill_with_ckpt(&tokens[reused..sys], Some(tokens), between)?;
+            self.prefill_with_ckpt(&tokens[reused..sys], Some(tokens), false, between)?;
             self.stash(&tokens[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            self.prefill_with_ckpt(&tokens[from..keep], Some(tokens), between)?;
+            self.prefill_with_ckpt(&tokens[from..keep], Some(tokens), idle, between)?;
             self.save_state()?;
             (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), self.owner, self.cvec_enabled());
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        let logits = self.prefill_with_ckpt(&tokens[keep..], Some(tokens), between)?;
+        let logits = self.prefill_with_ckpt(&tokens[keep..], Some(tokens), idle, between)?;
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
@@ -2109,8 +2134,25 @@ impl GpuModel<'_> {
     }
 }
 
+// Four tiles amortize thread startup and leave work to overlap on a two or three card split.
+const IDLE_TILE: usize = 2048;
+
+fn idle_span_fits(tokens: usize, capacity: usize, adapt_every: usize) -> bool {
+    tokens >= 4 * IDLE_TILE && capacity >= IDLE_TILE && adapt_every == 0
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_span_needs_a_full_tile_and_no_adaptation() {
+        use super::idle_span_fits;
+        assert!(idle_span_fits(8192, 2048, 0));
+        assert!(idle_span_fits(16385, 4096, 0));
+        assert!(!idle_span_fits(8191, 4096, 0));
+        assert!(!idle_span_fits(8192, 2047, 0));
+        assert!(!idle_span_fits(8192, 4096, 1));
+    }
+
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
     use crate::gpu_model::Parked;
 

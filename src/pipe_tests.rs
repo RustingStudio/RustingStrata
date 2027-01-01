@@ -138,6 +138,26 @@ fn uneven_replies_that_join_and_leave() {
     assert_eq!(r.wide(), 0);
 }
 
+#[test]
+fn idle_prefill_needs_one_request_and_no_pending_work() {
+    let chat = || Job::Chat { ids: vec![1, 2, 3], sys: 0, keep: 2, owner: 0,
+        #[cfg(feature = "cvec")] cvec: false, gone: Default::default(), back: channel().0 };
+    let mut s = Sched { held: vec![false; 2], ..Default::default() };
+    let one = [(0, chat())];
+    assert!(s.solo_text(1, &one));
+    assert!(!s.solo_text(2, &one));
+    assert!(!s.solo_text(1, &[]));
+    assert!(!s.solo_text(1, &[(0, chat()), (1, chat())]));
+    s.held[1] = true;
+    assert!(!s.solo_text(1, &one));
+    s.held[1] = false;
+    s.chats.push_back(chat());
+    assert!(!s.solo_text(1, &one));
+    s.chats.clear();
+    s.steps.push((1, 0, false, channel().0));
+    assert!(!s.solo_text(1, &one));
+}
+
 fn chat(tx: &Sender<Job>) {
     let (back, r) = channel();
     std::mem::forget(r);

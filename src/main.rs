@@ -6982,6 +6982,11 @@ impl Sched {
 
     fn decoding(&self) -> usize { self.held.iter().filter(|&&h| h).count() }
 
+    fn solo_text(&self, live: usize, admitted: &[(usize, Job)]) -> bool {
+        live == 1 && self.decoding() == 0 && self.chats.is_empty() && self.steps.is_empty()
+            && self.slot_jobs.is_empty() && matches!(admitted, [(_, Job::Chat { .. })])
+    }
+
     /// The queued chat to start next: the one whose key holds the fewest slots, the oldest among those, so that one
     /// customer's burst of requests does not hold back the others'. With one key (or none) it is the oldest.
     fn next_chat(&self) -> Option<usize> {
@@ -7300,6 +7305,8 @@ impl Serving {
                     // Between two prefill forwards the decoding slots run for as long as the forward before took, so
                     // long prompts share the GPU with them evenly instead of stalling them.
                     // ponytail: an even share; weigh it (or cap the prompt's chunk) if first-token time matters more.
+                    let idle = n > 1 && s.solo_text(live.load(Relaxed), &adm)
+                        && std::env::var("STRATA_IDLE_PREFILL").as_deref() == Ok("1");
                     let (started, mut t0) = (Instant::now(), Instant::now());
                     let res: Vec<anyhow::Result<(Vec<f32>, usize)>> = {
                         let mut between = |g: &mut GpuModel| {
@@ -7337,7 +7344,7 @@ impl Serving {
                                     vec![serve::PrefillWatch::Flag(gone.clone()).run(|| {
                                         #[cfg(feature = "cvec")]
                                         g.set_slot_cvec(*sl, *cvec)?;
-                                        g.prefill_cached_with(ids, *sys, *keep, &mut between)
+                                        g.prefill_scheduled(ids, *sys, *keep, idle, &mut between)
                                     })]
                                 }
                                 (sl, Job::Image { p, embs, hashes, sys, keep, owner, gone, #[cfg(feature = "cvec")] cvec, .. }) => {
