@@ -433,3 +433,146 @@ fn gpu_model_paged_kv_matches_contiguous_with_dense_weight_streaming() {
     assert!(diff < 1e-4, "paged logits differ with dense weight streaming: {diff}");
     assert_eq!(toks_c, toks_p, "greedy tokens differ with dense weight streaming");
 }
+
+/// End-to-end QSA parity under two distinct resident regimes:
+/// 1. Fully resident across all prefill chunks and decode steps (`STRATA_KV_RESIDENT_MIB=32`), verifying that
+///    every prefill chunk takes the resident bypass (`prev_attended_len == 0`) and produces bitwise-identical
+///    prefill and decode logits to the same paged configuration with `STRATA_KV_DEBUG=1` (bypass disabled).
+/// 2. Split prefill/decode budgets (`STRATA_KV_RESIDENT_MIB=10`, `STRATA_KV_RESIDENT_MIB_DECODE=20`: 2 prefill
+///    slots, 4 decode slots), verifying chunk-by-chunk transition from resident bypass (chunks 0..1) into
+///    eviction + bounded mask scanning (chunks 2..3) and cold-page decode promotion on step 0, with bitwise
+///    logit equality against both the `STRATA_KV_DEBUG=1` non-bypass run and contiguous baseline when
+///    contiguous runs are bitwise deterministic.
+#[test]
+fn gpu_model_paged_qsa_resident_bypass_and_decode_promotion_matches_contiguous() {
+    let gpu = common::gpu_lock();
+    if skip_without_paged_backend() { return; }
+    let dir = std::env::temp_dir().join(format!("strata_paged_qsa_bypass_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = build_model(&dir, true, false);
+    let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
+
+    let to_bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+    let run_contig = || -> (Vec<u32>, Vec<Vec<f32>>) {
+        let _k = common::EnvVar::set(&gpu, "STRATA_KV_K", "q8");
+        let _v = common::EnvVar::set(&gpu, "STRATA_KV_V", "q8");
+        let _kv = common::EnvVar::set(&gpu, "STRATA_KV", "q8");
+        let _q8 = common::EnvVar::set(&gpu, "STRATA_KV_Q8", "1");
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+        let dev: Box<dyn Backend> = common::paged_backend_new().unwrap();
+        let mut gm = GpuModel::load(&m, dev, CTX, CHUNK, 64 << 20, 0).unwrap();
+        assert!(!gm.paged_kv());
+        let pre = gm.prefill(&ids).unwrap();
+        let mut toks = vec![ops::argmax(&pre) as u32];
+        let mut all_logits = vec![pre];
+        for _ in 0..NSTEP {
+            let lg = gm.step(toks[toks.len() - 1]).unwrap();
+            toks.push(ops::argmax(&lg) as u32);
+            all_logits.push(lg);
+        }
+        (toks, all_logits)
+    };
+
+    type StateTrace = (Vec<(usize, usize, usize, usize, usize, usize)>, Vec<(usize, usize, usize, usize, usize, usize)>);
+    let run_budget = |res_mib: &str, dec_mib: Option<&str>, kv_debug: bool| -> (Vec<u32>, Vec<Vec<f32>>, StateTrace) {
+        let _k = common::EnvVar::set(&gpu, "STRATA_KV_K", "q8");
+        let _v = common::EnvVar::set(&gpu, "STRATA_KV_V", "q8");
+        let _kv = common::EnvVar::set(&gpu, "STRATA_KV", "q8");
+        let _q8 = common::EnvVar::set(&gpu, "STRATA_KV_Q8", "1");
+        let _st = common::EnvVar::set(&gpu, "STRATA_KV_STREAM", "1");
+        let _rm = common::EnvVar::set(&gpu, "STRATA_KV_RESIDENT_MIB", res_mib);
+        let _dm = dec_mib.map(|v| common::EnvVar::set(&gpu, "STRATA_KV_RESIDENT_MIB_DECODE", v));
+        let _rg = common::EnvVar::set(&gpu, "STRATA_KV_RING_PAGES", "16");
+        let _dbg = kv_debug.then(|| common::EnvVar::set(&gpu, "STRATA_KV_DEBUG", "1"));
+        let g = Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+        let dev: Box<dyn Backend> = common::paged_backend_new().unwrap();
+        let mut gm = GpuModel::load(&m, dev, CTX, CHUNK, 64 << 20, 0).unwrap();
+        assert!(gm.paged_kv(), "paged KV must be active for budget {res_mib}/{dec_mib:?}");
+        let mut chunk_states = Vec::new();
+        let pre = gm.prefill_with(&ids, &mut |model| {
+            chunk_states.push(model.paged_kv_dbg().unwrap());
+            Ok(())
+        }).unwrap();
+        chunk_states.push(gm.paged_kv_dbg().unwrap());
+        let mut toks = vec![ops::argmax(&pre) as u32];
+        let mut all_logits = vec![pre];
+        let mut step_states = Vec::new();
+        for _ in 0..NSTEP {
+            let lg = gm.step(toks[toks.len() - 1]).unwrap();
+            step_states.push(gm.paged_kv_dbg().unwrap());
+            toks.push(ops::argmax(&lg) as u32);
+            all_logits.push(lg);
+        }
+        (toks, all_logits, (chunk_states, step_states))
+    };
+
+    let (toks_c, logits_c) = run_contig();
+    let (_, logits_c2) = run_contig();
+    let contig_bitwise = logits_c.iter().zip(&logits_c2).all(|(a, b)| to_bits(a) == to_bits(b));
+
+    let (toks_res, logits_res, (res_chunks, _)) = run_budget("32", None, false);
+    let (toks_res_dbg, logits_res_dbg, (res_dbg_chunks, _)) = run_budget("32", None, true);
+    let (toks_pro, logits_pro, (pro_chunks, pro_steps)) = run_budget("10", Some("20"), false);
+    let (toks_pro_dbg, logits_pro_dbg, _) = run_budget("10", Some("20"), true);
+    std::fs::remove_dir_all(&dir).ok();
+
+    // 1. Explicit evidence that resident bypass executed on all 4 chunks for 32 MiB and was disabled by STRATA_KV_DEBUG.
+    assert_eq!(res_chunks.len(), 4, "expected 4 prefill chunks for N_IDS={N_IDS} CHUNK={CHUNK}");
+    for (ci, &(cap_pf, _cap_dec, resident, last_jobs, _prom, prev_len)) in res_chunks.iter().enumerate() {
+        assert!(cap_pf >= 4, "resident test needs >= 4 prefill slots, got {cap_pf}");
+        assert_eq!(resident, ci + 1, "chunk {ci}: all pages written so far must stay resident");
+        assert_eq!(last_jobs, 0, "chunk {ci}: resident bypass must queue 0 ring copies");
+        assert_eq!(prev_len, 0, "chunk {ci}: resident bypass must skip layer_table() / prev_attended append");
+    }
+    assert!(res_dbg_chunks.last().unwrap().5 > 0, "STRATA_KV_DEBUG=1 must disable bypass and populate prev_attended");
+
+    // 2. Explicit evidence of bypass (chunks 0..1) -> eviction + bounded dedup (chunks 2..3) -> decode promotion (step 0).
+    assert_eq!(pro_chunks.len(), 4);
+    for ci in 0..2 {
+        let (cap_pf, cap_dec, resident, last_jobs, _prom, prev_len) = pro_chunks[ci];
+        assert_eq!((cap_pf, cap_dec), (2, 4), "split-budget test expects 2 prefill / 4 decode slots");
+        assert_eq!(resident, ci + 1, "split chunk {ci}: must remain resident");
+        assert_eq!(last_jobs, 0, "split chunk {ci}: bypass must queue 0 ring copies");
+        assert_eq!(prev_len, 0, "split chunk {ci}: must take resident bypass before first eviction");
+    }
+    for ci in 2..4 {
+        let (_cap_pf, _cap_dec, resident, _last_jobs, _prom, prev_len) = pro_chunks[ci];
+        assert_eq!(resident, 2, "split chunk {ci}: eviction must hold residency at cap_prefill=2");
+        assert!(prev_len > 0 && prev_len <= ci + 1,
+            "split chunk {ci}: non-resident path must record deduplicated pages in 1..={}, got {prev_len}", ci + 1);
+    }
+    let (_cap_pf, _cap_dec, dec0_res, _dec0_jobs, dec0_promotes, _dec0_prev) = pro_steps[0];
+    assert!(dec0_promotes >= 1 && dec0_res >= 3,
+        "decode step 0 must promote evicted page(s) into decode slots (promotes={dec0_promotes}, resident={dec0_res})");
+
+    // 3. Bitwise logit equality between bypass and debug-non-bypass across prefill + all decode steps.
+    assert_eq!(toks_res, toks_res_dbg);
+    assert_eq!(toks_pro, toks_pro_dbg);
+    for step in 0..logits_res.len() {
+        assert_eq!(to_bits(&logits_res[step]), to_bits(&logits_res_dbg[step]),
+            "step {step}: resident bypass logits differ bitwise from STRATA_KV_DEBUG non-bypass");
+        assert_eq!(to_bits(&logits_pro[step]), to_bits(&logits_pro_dbg[step]),
+            "step {step}: split-budget logits differ bitwise from STRATA_KV_DEBUG non-bypass");
+    }
+
+    // 4. Parity against contiguous baseline (exact bitwise when contiguous is bitwise deterministic, else < 1e-4).
+    let diff_res = logits_c[0].iter().zip(&logits_res[0]).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    let diff_pro = logits_c[0].iter().zip(&logits_pro[0]).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("QSA resident-bypass max |dlogit| {diff_res:.6}; split-budget max |dlogit| {diff_pro:.6}; contig_bitwise={contig_bitwise}; step0 promotes={dec0_promotes} resident={dec0_res}");
+    assert!(diff_res < 1e-4, "QSA resident-bypass logits differ by {diff_res}");
+    assert_eq!(toks_c, toks_res, "QSA resident-bypass greedy tokens differ");
+    assert!(diff_pro < 1e-4, "QSA split-budget logits differ by {diff_pro}");
+    assert_eq!(toks_c, toks_pro, "QSA split-budget greedy tokens differ");
+    if contig_bitwise {
+        for step in 0..logits_c.len() {
+            assert_eq!(to_bits(&logits_c[step]), to_bits(&logits_res[step]),
+                "step {step}: resident bypass logits differ bitwise from deterministic contiguous");
+            assert_eq!(to_bits(&logits_c[step]), to_bits(&logits_pro[step]),
+                "step {step}: split-budget logits differ bitwise from deterministic contiguous");
+        }
+    }
+}
