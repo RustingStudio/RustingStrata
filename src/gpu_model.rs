@@ -349,6 +349,14 @@ fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<
     saved_lens(layers).map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
 }
 
+/// `STRATA_SAVED_HOST=1` keeps the `save_state` copy of the recurrent state in host RAM also with one slot, as
+/// `--parallel` does for each of its slots.
+fn saved_host_asked() -> bool { std::env::var_os("STRATA_SAVED_HOST").is_some_and(|v| v == "1") }
+
+/// The VRAM of the `save_state` copies in the expert budget: `pending`, the ones allocated at the first `save_state`,
+/// and the `live` ones unless they are in host RAM.
+fn saved_vram(live: usize, pending: usize, in_host: bool) -> usize { if in_host { pending } else { live.saturating_add(pending) } }
+
 /// The lengths of the buffers `alloc_saved` makes: a pair for each recurrent layer.
 fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
     layers.iter().filter_map(|l| match &l.mixer { Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())), _ => None })
@@ -2371,11 +2379,12 @@ impl<'a> GpuModel<'a> {
         // activation scratch the first prompt grows at the largest chunk (`lazy_scratch`, two buffers) and the prefill
         // buffers outside the slab (`pf_extras`, up to six). Each rounds up to a 2 MiB granule on HIP; on the other
         // backends that over-reserves a few MB.
+        let saved_host = saved_host_asked() && gpu.host_buf(4)?.is_some();
         let post_arena = if floor_on {
             let (qsa, qsa_bufs) = if qsa_on {
                 (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
             } else { (0, 0) };
-            let saved_bytes: usize = if ns == 1 { saved_lens(&layers).map(|(c, s)| c + s).sum() } else { 0 };
+            let saved_bytes: usize = if ns == 1 && !saved_host { saved_lens(&layers).map(|(c, s)| c + s).sum() } else { 0 };
             qsa + saved_bytes + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
         } else { 0 };
         let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
@@ -2523,8 +2532,8 @@ impl<'a> GpuModel<'a> {
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
         if ns > 1 {
             for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; }
-        } else if floor_on {
-            seqs[0].saved = alloc_saved(&*gpu, &layers, false).unwrap_or_default();
+        } else if floor_on || saved_host {
+            seqs[0].saved = alloc_saved(&*gpu, &layers, saved_host).unwrap_or_default();
         }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
@@ -2662,7 +2671,7 @@ impl<'a> GpuModel<'a> {
         ledger.set_category(crate::gpu_arena::BudgetCategory::ResidentDense, dense_live_bytes);
         ledger.set_category(crate::gpu_arena::BudgetCategory::Staging, staging_live_bytes);
         ledger.set_category(crate::gpu_arena::BudgetCategory::KvCache, kv_usage.ledger_kv_bytes(uma));
-        ledger.set_category(crate::gpu_arena::BudgetCategory::SavedState, saved_live_bytes.saturating_add(pending_saved));
+        ledger.set_category(crate::gpu_arena::BudgetCategory::SavedState, saved_vram(saved_live_bytes, pending_saved, saved_host));
         ledger.set_category(crate::gpu_arena::BudgetCategory::PrefillScratch, pf_live_bytes.saturating_add(lazy));
         ledger.set_category(crate::gpu_arena::BudgetCategory::AfterPools, after);
         let mut host_pinned = 0usize;
@@ -4502,7 +4511,7 @@ impl<'a> GpuModel<'a> {
     pub(super) fn save_state_inner(&mut self) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
         let g = &self.gpu;
-        if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }
+        if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1 || saved_host_asked())?; }
         let mut it = self.saved.iter();
         for l in &self.layers {
             if let Mixer::Delta { conv, s, .. } = &l.mixer {
@@ -7823,6 +7832,23 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
+
+    /// With the copy in host RAM the experts get its bytes, and nothing is due later.
+    #[test]
+    fn a_saved_state_in_host_ram_leaves_its_vram_to_the_experts() {
+        use crate::gpu_arena::{BudgetCategory, DeviceLedger, StorageStrategy};
+        const M: usize = 1 << 20;
+        let plan = |live: usize, pending: usize, in_host: bool| {
+            // 1282 MB free before the experts, of 5632 at the start, 512 MB margin
+            let free = 1282 * M;
+            let mut l = DeviceLedger::new(6144 * M, 5632 * M, 512 * M, false, StorageStrategy::Contiguous);
+            l.set_category(BudgetCategory::SavedState, super::saved_vram(live, pending, in_host));
+            l.reconcile(free);
+            l.plan_expert_budget(free, pending, 0, 0, StorageStrategy::Contiguous, None).0 / M
+        };
+        assert_eq!(plan(0, 66 * M, false), 704);  // room is kept for a copy that is still to be allocated
+        assert_eq!(plan(66 * M, 0, true), 770);   // the copy is in RAM
+    }
 
     #[test]
     fn decode_attq_follows_projection_input() {
