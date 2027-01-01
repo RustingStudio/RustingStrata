@@ -135,6 +135,7 @@ pub fn has_avx_vnni() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("STRATA_SCALAR").is_none()
             && std::env::var("STRATA_NO_AVXVNNI").as_deref() != Ok("1")
+            && !super::force_avx2()
             && is_x86_feature_detected!("avxvnni")
     })
 }
